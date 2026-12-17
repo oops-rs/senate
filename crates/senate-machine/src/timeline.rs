@@ -12,6 +12,8 @@ mod claude;
 mod codex;
 #[cfg(feature = "timeline-content")]
 mod content;
+#[cfg(feature = "timeline-content")]
+pub(crate) use content::AgyReader;
 pub(crate) mod observe_tools;
 mod parse;
 mod titles;
@@ -142,6 +144,11 @@ impl Transcript {
         }
         self.content = content::Jsonl::open(home, session, self.identity);
         self.content.is_some()
+    }
+
+    #[cfg(feature = "timeline-content")]
+    pub(crate) fn disable_content(&mut self) {
+        self.content = None;
     }
 
     /// Start an append-only watch immediately before a new handoff. Capture

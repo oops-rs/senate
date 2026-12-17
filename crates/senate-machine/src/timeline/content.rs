@@ -13,10 +13,20 @@ use serde_json::json;
 // implementation cannot pass simply by returning the same items.
 #[cfg(all(test, feature = "transcript-content"))]
 thread_local! {
+    pub(super) static AGY_READS: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0,0)) };
+    pub(super) static OPENS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(super) static SELECTED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 pub(super) fn open(home: &Path, session: &Session, file: (u64, u64)) -> Option<Native> {
+    Native::open(resolve(home, session, file)?.source).ok()
+}
+
+fn resolve(
+    home: &Path,
+    session: &Session,
+    file: (u64, u64),
+) -> Option<Box<context::AuthorizedTranscriptSource>> {
     let enabled = match session.runtime {
         Runtime::Codex => cfg!(feature = "timeline-codex"),
         Runtime::Claude => cfg!(feature = "timeline-claude"),
@@ -35,7 +45,7 @@ pub(super) fn open(home: &Path, session: &Session, file: (u64, u64)) -> Option<N
     if (stamp.device, stamp.inode) != file {
         return None;
     }
-    Native::open(source.source).ok()
+    Some(source)
 }
 
 pub(super) struct Jsonl {
@@ -211,12 +221,64 @@ fn plain_message(runtime: Runtime, raw: &Value, r: &ContentRecord) -> bool {
     }
 }
 
+// One in-memory reader per Watch or active search source. Re-resolve
+// authorization on each search slice, including retries after a reset.
+pub(crate) struct AgyReader {
+    registration: context::SessionIdentityBinding,
+    file: context::TranscriptSourceIdentity,
+    reader: Native,
+    edge: Option<(i64, ContentCursor)>,
+}
+
+impl AgyReader {
+    pub(super) fn authorized(
+        home: &Path,
+        session: &Session,
+        file: (u64, u64),
+        cached: Option<Self>,
+    ) -> Option<Self> {
+        let source = resolve(home, session, file)?;
+        if let Some(cached) = cached
+            && cached.registration == source.identity
+            && cached.file.same_file_inode(&source.source_identity)
+        {
+            return Some(cached);
+        }
+        #[cfg(all(test, feature = "transcript-content"))]
+        OPENS.set(OPENS.get() + 1);
+        Some(Self {
+            registration: source.identity,
+            file: source.source_identity,
+            reader: Native::open(source.source).ok()?,
+            edge: None,
+        })
+    }
+
+    pub(super) fn scan(&mut self, high: i64) -> Agy<'_> {
+        let mut scan = Agy::new(&self.reader, false);
+        scan.cursor = self
+            .edge
+            .take()
+            .filter(|(idx, _)| *idx == high)
+            .map(|(_, c)| c);
+        // An index reopened from disk has only the native high-water
+        // mark. Rejoin at the tail, never walk from row zero to catch up.
+        scan.tail = high >= 0 && scan.cursor.is_none();
+        scan
+    }
+
+    pub(super) fn resume(&mut self, high: i64, cursor: Option<ContentCursor>) {
+        self.edge = cursor.map(|cursor| (high, cursor));
+    }
+}
+
 // Follow the SQL snapshot's step order with one bounded page in memory.
 // Content polls use another connection. Match by step index and compare
 // every visible item against that snapshot before accepting a projection.
 pub(super) struct Agy<'a> {
     reader: &'a Native,
     reverse: bool,
+    tail: bool,
     cursor: Option<ContentCursor>,
     records: Vec<ContentRecord>,
     done: bool,
@@ -227,10 +289,20 @@ impl<'a> Agy<'a> {
         Self {
             reader,
             reverse,
+            tail: false,
             cursor: None,
             records: Vec::new(),
             done: false,
         }
+    }
+
+    // Do not save a continuation that ran ahead of our SQL snapshot.
+    pub(super) fn continuation(self, high: i64) -> Option<ContentCursor> {
+        self.cursor.filter(|_| {
+            self.records
+                .last()
+                .is_none_or(|r| r.event.position / 2 == high as u64)
+        })
     }
 
     pub(super) fn project(&mut self, idx: i64, items: &mut Vec<TimelineItem>) {
@@ -256,20 +328,32 @@ impl<'a> Agy<'a> {
                     None => reader.latest(limits),
                     Some(edge) => reader.before(edge, limits),
                 }
+            } else if self.tail {
+                reader.latest(limits)
             } else {
                 reader.poll(self.cursor.get_or_insert_default(), limits)
             };
             let Ok(page) = page else {
+                // An edge can become invalid when a pending step completes.
+                // The native point reads own revisions. Rejoin on the next poll.
+                self.cursor = None;
                 self.done = true;
                 return;
             };
+            #[cfg(all(test, feature = "transcript-content"))]
+            AGY_READS.set((AGY_READS.get().0 + page.records.len(), AGY_READS.get().1));
             self.records = page.records;
+            self.done = self.records.is_empty()
+                || if self.reverse {
+                    page.earlier.is_none()
+                } else {
+                    !page.more
+                };
             self.cursor = if self.reverse {
                 page.earlier
             } else {
-                page.more.then_some(page.next)
+                Some(page.next)
             };
-            self.done = self.cursor.is_none() || self.records.is_empty();
         }
         let start = self
             .records

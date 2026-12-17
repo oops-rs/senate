@@ -285,14 +285,23 @@ async fn stream(
             return;
         }
     };
+    #[cfg(not(feature = "timeline-content"))]
+    let _ = binding;
     let mut previous_working = None;
     let mut last_change = Instant::now();
     loop {
-        // Even an unchanged file can belong to a new registration.
-        let session = shared
-            .timeline_session(id)
-            .ok()
-            .filter(|s| binding.is_none_or(|generation| generation == s.incarnation));
+        let session = shared.timeline_session(id).ok();
+        // Keep the native subscription's identity rules. A replacement
+        // registration must not inherit the previous content cursor.
+        #[cfg(feature = "timeline-content")]
+        if let Some(bound) = binding
+            && session.as_ref().is_some_and(|s| s.incarnation != bound)
+        {
+            match &mut transcript {
+                Source::Jsonl(reader) => reader.disable_content(),
+                Source::Agy(reader) => reader.disable_content(),
+            }
+        }
         let working = session
             .as_ref()
             .is_some_and(|session| shared.timeline_working(session));
@@ -350,6 +359,55 @@ async fn stream(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "timeline-claude")]
+    #[tokio::test(start_paused = true)]
+    async fn same_file_reregistration_preserves_native_stream() -> anyhow::Result<()> {
+        use std::io::Write;
+        use tokio::io::AsyncBufReadExt;
+        let (home, session, path) = crate::context::transcript_fixture(Runtime::Claude);
+        let front = machines::tests::test_front_with(home.path(), "studio", None).await;
+        let shared = front.primary();
+        let mut file = std::fs::File::create(&path)?;
+        let registration = SessionUpsert {
+            session_id: session.session_id,
+            runtime: session.runtime,
+            agent: session.agent,
+            agent_source: session.agent_source,
+            cwd: session.cwd,
+            git_root: None,
+            branch: None,
+            inferred_committee: None,
+            socket: None,
+            token: None,
+            claude_pid: None,
+            ancestor_pids: vec![],
+            transcript_path: session.transcript_path,
+        };
+        let first = shared.store.upsert_session(&registration)?;
+        let (rx, mut tx) = tokio::io::duplex(4096);
+        let mut lines = tokio::io::BufReader::new(rx).lines();
+        let id = &registration.session_id;
+        let read = async {
+            let initial: TimelineUpdate = serde_json::from_str(&lines.next_line().await?.unwrap())?;
+            assert!(!initial.reset);
+            shared.store.set_session_state(id, SessionState::Ended)?;
+            let next = shared.store.upsert_session(&registration)?;
+            assert_ne!(first.incarnation, next.incarnation);
+            writeln!(
+                file,
+                r#"{{"type":"user","message":{{"content":"second"}}}}"#
+            )?;
+            let second: TimelineUpdate = serde_json::from_str(&lines.next_line().await?.unwrap())?;
+            assert!(!second.reset);
+            assert_eq!(second.items.len(), 1);
+            Ok(())
+        };
+        tokio::select! {
+            result = read => result,
+            _ = stream(shared,id,0,&mut tx) => anyhow::bail!("unexpected watch reset"),
+        }
+    }
 
     #[test]
     fn timeline_polling_backs_off_only_after_activity_grace() {

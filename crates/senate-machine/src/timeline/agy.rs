@@ -469,10 +469,10 @@ pub(crate) struct Watch {
     queued: VecDeque<TimelineItem>,
     #[cfg(feature = "timeline-content")]
     #[serde(skip)]
-    content: Option<agentamer::transcript::Transcript>,
+    pub(super) content: Option<super::content::AgyReader>,
     #[cfg(feature = "timeline-content")]
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    settled: Option<[u8; 32]>,
+    settled: Option<Settled>,
 }
 
 impl Watch {
@@ -511,8 +511,23 @@ impl Watch {
     // Only person-authorized views call this. Delivery uses open() alone.
     #[cfg(feature = "timeline-content")]
     pub(crate) fn enable_content(&mut self, home: &Path, session: &Session) -> bool {
-        self.content = super::content::open(home, session, self.id);
+        self.content =
+            super::content::AgyReader::authorized(home, session, self.id, self.content.take());
         self.content.is_some()
+    }
+
+    #[cfg(feature = "timeline-content")]
+    pub(crate) fn disable_content(&mut self) {
+        self.content = None;
+        self.settled = None;
+    }
+
+    #[cfg(feature = "timeline-content")]
+    pub(super) fn audit_pending(&self) -> bool {
+        self.content.is_some()
+            && self.settled.as_ref().is_some_and(|s| {
+                s.audit.is_some() || self.stamp.is_some_and(|stamp| stamp != s.checked)
+            })
     }
 
     pub(crate) fn updates(&mut self, path: &Path) -> Result<Vec<TimelineItem>> {
@@ -527,6 +542,14 @@ impl Watch {
         if self.content.is_some() && self.anchor.is_some() && self.settled.is_none() {
             // Old search checkpoints lack a proof for the settled prefix.
             return Err(Error::Reset);
+        }
+        #[cfg(feature = "timeline-content")]
+        if self.stamp == Some(stamp) && self.audit_pending() {
+            match self.read_changes(stamp) {
+                Ok(()) => {}
+                Err(Error::Busy) => return Ok(Vec::new()),
+                Err(error) => return Err(error),
+            }
         }
         #[cfg(feature = "timeline-content")]
         let check_queue = self.content.is_some();
@@ -571,24 +594,42 @@ impl Watch {
             return Err(Error::Reset);
         }
         #[cfg(feature = "timeline-content")]
-        if self.content.is_some()
-            && let Some(expected) = self.settled
-            && settled_digest(&tx, self.high, &self.pending)? != expected
-        {
-            // Watch sends reset. Search clears documents and stats, then
-            // retries once from the start in its enclosing transaction.
-            return Err(Error::Reset);
-        }
-        // A split frame can outlive its snapshot. Validate before draining
-        // it, but never read ahead or enqueue the same steps again.
-        if !self.queued.is_empty() {
+        let mut settled = self
+            .content
+            .as_ref()
+            .map(|_| Settled::verify(&tx, self, stamp))
+            .transpose()?;
+        let mut point = tx.prepare(&format!("SELECT {STEP_FIELDS} FROM steps WHERE idx = ?1"))?;
+        // A split frame can outlive its snapshot. Check the queued items
+        // themselves if a sweep has not reached that part of the prefix.
+        if !self.queued.is_empty() || self.stamp == Some(stamp) {
+            #[cfg(feature = "timeline-content")]
+            if let Some(state) = settled {
+                if state.checked != stamp {
+                    let mut current: Option<Step> = None;
+                    for item in &self.queued {
+                        let idx = index(item.seq);
+                        if self.pending.contains_key(&idx) {
+                            continue;
+                        }
+                        if current.as_ref().is_none_or(|step| step.idx != idx) {
+                            let mut rows = point.query([idx])?;
+                            current = Some(Step::read(rows.next()?.ok_or(Error::Reset)?)?);
+                        }
+                        if !current
+                            .as_ref()
+                            .is_some_and(|step| step.items.contains(item))
+                        {
+                            return Err(Error::Reset);
+                        }
+                    }
+                }
+                self.settled = Some(state);
+            }
             return Ok(());
         }
         #[cfg(feature = "timeline-content")]
-        let mut content = self
-            .content
-            .as_ref()
-            .map(|r| super::content::Agy::new(r, false));
+        let mut content = self.content.as_mut().map(|reader| reader.scan(self.high));
         #[cfg(feature = "timeline-content")]
         let mut project = |step: &mut Step| {
             if let Some(scan) = &mut content {
@@ -597,14 +638,13 @@ impl Watch {
         };
         #[cfg(not(feature = "timeline-content"))]
         let project = |_: &mut Step| {};
-        let mut point = tx.prepare(&format!("SELECT {STEP_FIELDS} FROM steps WHERE idx = ?1"))?;
         let mut changed = BTreeMap::new();
         let mut pending = self.pending.clone();
         let mut anchor = self.anchor.clone();
         for (&idx, old) in &self.pending {
             let mut rows = point.query([idx])?;
-            let mut step = Step::read(rows.next()?.ok_or(Error::Reset)?)?;
-            project(&mut step);
+            // Pending revisions are behind the forward content cursor.
+            let step = Step::read(rows.next()?.ok_or(Error::Reset)?)?;
             if old
                 .iter()
                 .any(|old| !step.items.iter().any(|item| old.seq == item.seq))
@@ -618,6 +658,10 @@ impl Watch {
                 pending.insert(idx, step.items);
             } else {
                 pending.remove(&idx);
+                #[cfg(feature = "timeline-content")]
+                if let Some(state) = &mut settled {
+                    state.add(&step)?;
+                }
             }
         }
 
@@ -657,6 +701,11 @@ impl Watch {
             anchor = Some(step.anchor());
             if proto::running(step.status) {
                 pending.insert(step.idx, step.items.clone());
+            } else {
+                #[cfg(feature = "timeline-content")]
+                if let Some(state) = &mut settled {
+                    state.add(&step)?;
+                }
             }
             changed.extend(
                 step.items
@@ -666,8 +715,12 @@ impl Watch {
             );
         }
         #[cfg(feature = "timeline-content")]
-        if self.content.is_some() {
-            self.settled = Some(settled_digest(&tx, high, &pending)?);
+        {
+            let edge = content.and_then(|scan| scan.continuation(high));
+            if let Some(reader) = &mut self.content {
+                reader.resume(high, edge);
+            }
+            self.settled = settled;
         }
         self.stamp = (scanned < ROWS_PER_POLL).then_some(stamp);
         self.high = high;
@@ -678,42 +731,105 @@ impl Watch {
     }
 }
 
-// A fixed cursor window cannot prove that an earlier, completed step
-// stayed unchanged. Bind the entire consumed prefix in the same SQLite
-// snapshot. Outstanding steps have their own point checks and may change.
-// Store only one aggregate in the private index, never per-step payloads.
+// Each committed step contributes once. Include its unique index so the
+// order-independent aggregate can add a newly settled pending step without
+// replaying its successors. This detects edits, it is not authentication.
 #[cfg(feature = "timeline-content")]
-fn settled_digest(
-    db: &Connection,
-    high: i64,
-    pending: &BTreeMap<i64, Vec<TimelineItem>>,
-) -> Result<[u8; 32]> {
+fn include(digest: &mut [u8; 32], step: &Step) -> Result<()> {
     use sha2::{Digest, Sha256};
     let mut hash = Sha256::new();
-    let mut query = db.prepare(&format!(
-        "SELECT {STEP_FIELDS} FROM steps WHERE idx <= ?1 ORDER BY idx"
-    ))?;
-    let mut rows = query.query([high])?;
-    while let Some(row) = rows.next()? {
-        let idx: i64 = row.get(0)?;
-        if pending.contains_key(&idx) {
-            continue;
-        }
-        for column in 0..4 {
-            hash.update(row.get::<_, i64>(column)?.to_le_bytes());
-        }
-        let mut length = 0_i64;
-        for column in 4..6 {
-            let n = row.get::<_, Option<i64>>(column)?.unwrap_or_default();
-            hash.update(n.to_le_bytes());
-            length = length.saturating_add(n);
-        }
-        if length <= MAX_STEP_BYTES {
-            hash.update(bytes(row, 6)?);
-            hash.update(bytes(row, 7)?);
-        }
+    hash.update(step.idx.to_le_bytes());
+    hash.update(step.kind.to_le_bytes());
+    hash.update([proto::running(step.status) as u8]);
+    serde_json::to_writer(&mut hash, &step.items).map_err(|_| Error::Unreadable)?;
+    for (byte, part) in digest.iter_mut().zip(hash.finalize()) {
+        *byte ^= part;
     }
-    Ok(hash.finalize().into())
+    Ok(())
+}
+
+#[cfg(feature = "timeline-content")]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+struct Settled {
+    digest: [u8; 32],
+    checked: Stamp,
+    audit: Option<Audit>,
+}
+
+// Check a fixed prefix a slice at a time. A concurrent append cannot
+// move the finish line. If the stamp changed during the sweep, another
+// sweep is due even if the writer is now idle.
+#[cfg(feature = "timeline-content")]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+struct Audit {
+    stamp: Stamp,
+    after: i64,
+    through: i64,
+    remaining: [u8; 32],
+}
+
+#[cfg(feature = "timeline-content")]
+impl Settled {
+    fn verify(db: &Connection, watch: &Watch, stamp: Stamp) -> Result<Self> {
+        let mut state = watch.settled.clone().unwrap_or(Self {
+            digest: [0; 32],
+            checked: stamp,
+            audit: None,
+        });
+        // A live subscription can start at the last item of a tail page.
+        // Establish its baseline once. A fresh search starts before row 0.
+        let initial = watch.settled.is_none();
+        if !initial && state.checked == stamp && state.audit.is_none() {
+            return Ok(state);
+        }
+        let audit = state.audit.get_or_insert(Audit {
+            stamp,
+            after: -1,
+            through: watch.high,
+            remaining: state.digest,
+        });
+        let mut query = db.prepare(&format!(
+            "SELECT {STEP_FIELDS} FROM steps WHERE idx > ?1 AND idx <= ?2 ORDER BY idx LIMIT ?3"
+        ))?;
+        let limit = if initial { -1 } else { 2 * ROWS_PER_POLL };
+        let mut rows = query.query(params![audit.after, audit.through, limit])?;
+        let mut count = 0;
+        while let Some(row) = rows.next()? {
+            audit.after = row.get(0)?;
+            count += 1;
+            if !watch.pending.contains_key(&audit.after) {
+                #[cfg(all(test, feature = "transcript-content"))]
+                {
+                    use super::content::AGY_READS;
+                    AGY_READS.set((AGY_READS.get().0, AGY_READS.get().1 + 1));
+                }
+                include(&mut audit.remaining, &Step::read(row)?)?;
+            }
+        }
+        if initial {
+            state.digest = audit.remaining;
+            state.audit = None;
+        } else if count < limit || audit.after == audit.through {
+            if audit.remaining != [0; 32] {
+                return Err(Error::Reset);
+            }
+            state.checked = audit.stamp;
+            state.audit = None;
+        }
+        Ok(state)
+    }
+
+    fn add(&mut self, step: &Step) -> Result<()> {
+        include(&mut self.digest, step)?;
+        // A pending step can settle ahead of the verification frontier.
+        if let Some(audit) = &mut self.audit
+            && step.idx > audit.after
+            && step.idx <= audit.through
+        {
+            include(&mut audit.remaining, step)?;
+        }
+        Ok(())
+    }
 }
 
 #[derive(Default)]

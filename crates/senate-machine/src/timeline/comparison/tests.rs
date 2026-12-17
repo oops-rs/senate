@@ -763,17 +763,198 @@ fn settled_agy_revision_beyond_a_page_resets_watch_and_rebuilds_search() {
 fn agy_checks_revisions_before_draining_a_split_frame() {
     let f = Fixture::new(Runtime::Agy);
     let large = "z".repeat(62000);
-    for i in 0..64 {
-        f.prompt(i, if i < 21 { &large } else { "small" });
+    for i in 0..192 {
+        f.prompt(
+            i,
+            if (128..149).contains(&i) {
+                &large
+            } else {
+                "small"
+            },
+        );
     }
-    f.prompt(64, "beyond");
-    // Draining the split frame does not exhaust the next database page.
-    let index = indexed(&f);
-    assert_eq!(hits(&index, &f.session.session_id, "beyond").len(), 1);
-    let mut watch = agy::Watch::open(f.path.clone(), 0).unwrap();
+    // The queued edit is beyond the first verification slice.
+    let mut watch = agy::Watch::open(f.path.clone(), 128 * agy::SLOTS).unwrap();
     assert!(watch.enable_content(f.home.path(), &f.session));
     let first = watch.updates(&f.path).unwrap();
     assert!((1..19).contains(&first.len()));
-    f.prompt(18, "corrected");
+    f.prompt(146, "corrected");
     assert!(matches!(watch.updates(&f.path), Err(agy::Error::Reset)));
+}
+
+#[test]
+fn agy_append_reuses_content_and_bounds_verification() {
+    use crate::timeline::content::{AGY_READS, OPENS};
+    let f = Fixture::new(Runtime::Agy);
+    let db = f.db.as_ref().unwrap();
+    for i in 0..500 {
+        if i == 400 {
+            db::tool(db, i, 2, "run_command", SHELL, None);
+        } else {
+            f.prompt(i, "prior");
+        }
+    }
+    let mut watch = agy::Watch::open(f.path.clone(), 0).unwrap();
+    assert!(watch.enable_content(f.home.path(), &f.session));
+    while !watch.updates(&f.path).unwrap().is_empty() {}
+    let mut index = indexed(&f);
+    AGY_READS.set((0, 0));
+    OPENS.set(0);
+    SELECTED.set(0);
+    // A step ahead of the current verification slice settles in place.
+    db::tool(
+        db,
+        400,
+        3,
+        "run_command",
+        SHELL,
+        Some(db::shell_result(0, "done")),
+    );
+    for i in 500..502 {
+        // The history worker opens the index afresh on each pass.
+        let reader = index.agy_reader().take();
+        index = Index::open(f.home.path()).unwrap();
+        *index.agy_reader() = reader;
+        f.prompt(i, "tick");
+        let updates = watch.updates(&f.path).unwrap();
+        assert_eq!(updates.len(), if i == 500 { 2 } else { 1 });
+        assert!(index.refresh_one(&f.session).unwrap().0);
+    }
+    assert_eq!(SELECTED.get(), 4);
+    let (projected, verified) = AGY_READS.get();
+    assert_eq!(projected, 4);
+    assert!(verified <= 4 * 128);
+    assert_eq!(OPENS.get(), 0);
+
+    // Edit behind the sweep, then stop writing. Both readers must still
+    // complete another sweep, even after the last append was emitted.
+    f.prompt(12, "corrected");
+    // The first sweep must finish cleanly despite the completed tool.
+    // A second sweep covers the edit made behind it.
+    for _ in 0..5 {
+        assert!(watch.updates(&f.path).unwrap().is_empty());
+        assert_eq!(index.refresh_one(&f.session).unwrap(), (false, false));
+        assert!(index.audit_pending());
+    }
+    assert!(matches!(watch.updates(&f.path), Err(agy::Error::Reset)));
+    assert!(index.refresh_one(&f.session).unwrap().0);
+    assert_eq!(hits(&index, &f.session.session_id, "corrected").len(), 1);
+    assert_eq!(OPENS.get(), 0);
+}
+
+#[test]
+fn agy_irrelevant_metadata_and_equivalent_status_do_not_reset() {
+    let f = Fixture::new(Runtime::Agy);
+    f.prompt(0, "stable");
+    let mut watch = agy::Watch::open(f.path.clone(), 0).unwrap();
+    assert!(watch.enable_content(f.home.path(), &f.session));
+    assert_eq!(watch.updates(&f.path).unwrap().len(), 1);
+    let mut index = indexed(&f);
+    let db = f.db.as_ref().unwrap();
+    // Unknown protobuf metadata, followed by a status that does not
+    // change the rendered user message. Keep mirrored status in sync.
+    db.execute(
+        "UPDATE steps SET metadata=CAST(metadata || ?1 AS BLOB)",
+        [db::number(90, 1)],
+    )
+    .unwrap();
+    assert!(watch.updates(&f.path).unwrap().is_empty());
+    assert_eq!(index.refresh_one(&f.session).unwrap(), (false, false));
+    db::step(
+        db,
+        0,
+        14,
+        4,
+        4,
+        vec![],
+        db::field(19, db::field(3, db::field(1, "stable"))),
+    );
+    assert!(watch.updates(&f.path).unwrap().is_empty());
+    assert_eq!(index.refresh_one(&f.session).unwrap(), (false, false));
+    db.execute("UPDATE steps SET status=5", []).unwrap();
+    assert!(matches!(watch.updates(&f.path), Err(agy::Error::Reset)));
+    assert!(index.refresh_one(&f.session).unwrap().0);
+    assert!(hits(&index, &f.session.session_id, "stable").is_empty());
+}
+
+#[test]
+fn stale_plain_message_cannot_override_native_scope_or_injection() {
+    for runtime in [Runtime::Codex, Runtime::Claude] {
+        let f = Fixture::new(runtime);
+        f.prompt(0, "same");
+        let lines = fs::read_to_string(&f.path).unwrap();
+        let original = lines.lines().last().unwrap();
+        let position = lines.rfind(original).unwrap() as u64;
+        let mut context = codex::Context::default();
+        if runtime == Runtime::Codex {
+            codex::events(
+                &serde_json::from_str(lines.lines().next().unwrap()).unwrap(),
+                &mut context,
+            );
+        }
+        let mut check = |raw: Value| {
+            let mut reader = crate::timeline::content::Jsonl::open(
+                f.home.path(),
+                &f.session,
+                identity(&fs::metadata(&f.path).unwrap()),
+            )
+            .unwrap();
+            let got = reader.select(position, &raw, &mut context).unwrap();
+            assert!(got == native_events(runtime, &raw, &mut context));
+        };
+        let mut raw: Value = serde_json::from_str(original).unwrap();
+        if runtime == Runtime::Codex {
+            raw["payload"]["thread_id"] = json!("foreign");
+            check(raw);
+        } else {
+            for flag in [
+                "isMeta",
+                "isVisibleInTranscriptOnly",
+                "isCompactSummary",
+                "isSidechain",
+            ] {
+                raw[flag] = json!(true);
+                check(raw.clone());
+                raw[flag] = json!(false);
+            }
+        }
+    }
+}
+
+// The same append feeds both warmed readers. Alternate which one observes
+// the write first, and exclude fixture generation and the write itself.
+#[test]
+#[ignore = "synthetic release measurement"]
+fn measure_agy_append() {
+    for n in [500, 2000] {
+        let f = Fixture::new(Runtime::Agy);
+        let body = "w".repeat(4096);
+        for i in 0..n {
+            f.prompt(i, &body);
+        }
+        let mut watches = [false, true].map(|enabled| {
+            let mut watch = agy::Watch::open(f.path.clone(), 0).unwrap();
+            if enabled {
+                assert!(watch.enable_content(f.home.path(), &f.session));
+            }
+            while !watch.updates(&f.path).unwrap().is_empty() {}
+            watch
+        });
+        let mut elapsed = [std::time::Duration::ZERO; 2];
+        for i in 0..10 {
+            f.prompt(n + i, "tick");
+            for j in if i % 2 == 0 { [0, 1] } else { [1, 0] } {
+                let start = Instant::now();
+                let items = watches[j].updates(&f.path).unwrap();
+                elapsed[j] += start.elapsed();
+                assert_eq!(items.len(), 1);
+                assert_eq!(items[0].seq, (n + i + 1) as u64 * agy::SLOTS);
+            }
+        }
+        println!(
+            "steps={n} mean native={:?} content={:?}",
+            elapsed[0] / 10,
+            elapsed[1] / 10
+        );
+    }
 }

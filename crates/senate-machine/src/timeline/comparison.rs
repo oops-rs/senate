@@ -138,3 +138,23 @@ fn measure() {
     }
     println!("runtime={runtime:?} reader={reader} count={count} micros={micros}");
 }
+
+#[test]
+fn draining_a_split_agy_frame_does_not_exhaust_the_next_sql_page() {
+    let f = Fixture::new(Runtime::Agy);
+    let large = "z".repeat(62000);
+    for i in 0..64 {
+        f.prompt(i, if i < 21 { &large } else { "small" });
+    }
+    f.prompt(64, "beyond");
+    let mut watch = agy::Watch::open(f.path.clone(), 0).unwrap();
+    let mut items = Vec::new();
+    loop {
+        let (frame, more) = watch.index_batch(&f.path).unwrap();
+        items.extend(frame);
+        if !more {
+            break;
+        }
+    }
+    assert_eq!(items.len(), 65);
+}

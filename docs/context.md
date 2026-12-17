@@ -189,6 +189,8 @@ file identity. Sources outside that scope retain their existing Timeline
 path. Content cursors live in memory only. Context metadata, usage, titles,
 delivery checks, host evidence and recovery keep their own readers.
 The IPC format and the people allowed to read transcripts are unchanged.
+A new registration of the same file drops the previous content cursor.
+Watch continues with the native reader under its existing reset rules.
 
 | Harness | Default paths | Presentation policy |
 | --- | --- | --- |
@@ -204,22 +206,51 @@ Senate fills omitted reasoning slots from the native row, including between
 Claude blocks. Reasoning stays out of search. A missing row, unsupported
 tool field, concurrent revision or other visible difference keeps that
 whole native row. Only one sequence reaches the reducer or index writer.
+
+These projections reproduce the existing Timeline. Agentamer 0.3.1 adds
+no new visible fields here. The native Claude reader already reports
+“Context compacted”. Agentamer omits reasoning and cannot locate its
+original slot within a line. A summary's leaf ID identifies that summary's
+branch but cannot choose an active branch. The native agy reader already
+prefers executed command and directory evidence to requested values and
+parses the request fields covered by `AgyToolArguments`.
+
 A content read error ends projection for that scan. Resumed JSONL searches
 use native byte checkpoints because an opaque Agentamer cursor cannot be
 constructed from a byte offset. This preserves pending calls, Codex context
 and the per-slice scan limit.
 
-An agy step can change after completion. `verify_agy_steps` covers only
-the saved window. When the database or WAL stamp changes, Watch and search
-also recheck the complete consumed prefix in the verified SQLite snapshot.
-The private search checkpoint stores one SHA-256 digest over settled step
-indices, kinds, statuses, formats, lengths and supported-size blobs.
-Pending steps are rechecked individually. A settled mismatch sends the
-existing Watch reset, including before a queued frame drains. Search
-clears that source's documents and statistics and rescans from the start.
-An older populated agy checkpoint without the digest rebuilds once.
-No content cursor enters the metadata store. Changes that preserve every
-observed file stamp can require a [manual rebuild](workflow.md#troubleshooting).
+Each agy Watch retains its forward content cursor across appends. Search
+retains the most recent agy reader and cursor across slices, retries and
+background passes. It checks authorization, registration and file identity
+again before reuse. When only a native checkpoint remains, or a pending
+step invalidates the content cursor, the reader rejoins at the latest page.
+Earlier rows outside that page and updates to pending steps use native
+point or range reads. Only a cursor aligned with the SQL batch can advance.
+
+#### Late agy revisions
+
+Agentamer's `verify_agy_steps` covers only its cursor window. Senate also
+checks the settled prefix. A Watch starting at a nonzero position reads
+that prefix once. Each newly settled step contributes the SHA-256 of its
+index, type, running flag and capped Timeline items to an XOR aggregate.
+Metadata or status rewrites that leave the rendered items and running
+state unchanged do not invalidate it. Pending steps are checked by index.
+The aggregate detects changes in a local file and provides no authenticity
+guarantee.
+
+After a database or WAL change, each verification slice checks up to 128
+old rows against a fixed end position. New writes during a sweep schedule
+another sweep. Watch keeps checking on idle polls, and search continues
+on subsequent background passes even if writes stop. A correction may
+therefore take up to two sweeps to reach Watch and search. Queued settled
+items are checked before a split frame drains. A mismatch resets Watch and
+restarts search from row zero after invalidating that source's documents
+and statistics in the same transaction. A populated checkpoint lacking
+the new aggregate rebuilds once. The private index stores aggregate values
+and sweep progress. No content cursor enters the metadata store. Changes
+that preserve every observed file stamp can require a
+[manual rebuild](workflow.md#troubleshooting).
 
 Run the synthetic comparisons in an isolated home with the locked dependencies.
 
@@ -230,25 +261,36 @@ cargo test --locked --offline -p senate --features senate-machine/transcript-con
 
 #### Synthetic release measurement
 
-This measurement covers the initial staged reader at `538df594`, before
-multi-page agy reads and settled-step verification. Each run opens a
-fresh reader, requests a tail page with turn previews and derives search
-bodies for 240 prompts of 4,096 bytes each. Elapsed time
-excludes setup. Peak RSS covers the whole process, including fixture
-generation. The table shows medians on macOS arm64 from 12 alternating
-pairs per harness. Only the reader changed within a pair. These numbers
-cover warm files and exclude SQLite FTS writes and live Watch latency.
+These measurements cover the candidate with incremental agy verification
+and reader reuse. Each page measurement opens a fresh reader, requests a
+tail page with turn previews and derives search bodies for 240 prompts of
+4,096 bytes each. Elapsed time excludes setup. Peak RSS covers the whole
+process, including fixture generation. The table shows medians on macOS
+arm64 from 12 alternating pairs per harness. Only the reader changed within
+a pair. These numbers cover warm files and exclude SQLite FTS writes and
+live Watch latency.
 
 | Harness | Native ms | Staged ms | Native peak MiB | Staged peak MiB |
 | --- | ---: | ---: | ---: | ---: |
-| Codex | 2.755 | 3.465 | 13.50 | 15.33 |
-| Claude Code | 2.678 | 3.275 | 13.53 | 15.27 |
-| agy | 4.310 | 5.163 | 16.46 | 17.70 |
+| Codex | 2.804 | 3.495 | 13.71 | 14.61 |
+| Claude Code | 2.729 | 3.342 | 13.68 | 15.41 |
+| agy | 4.403 | 7.274 | 16.58 | 18.23 |
+
+A separate agy Watch measurement starts both readers at zero and drains
+the same history of 4,096-byte prompts. Each row shows the mean time in
+`updates()` for ten single-step appends. The readers alternate going first
+on each write. Timing excludes setup, the initial scan and the write.
+It includes the content reader's incremental check of older steps.
+
+| Prior steps | Native ms per append | Content ms per append |
+| ---: | ---: | ---: |
+| 500 | 0.131 | 3.269 |
+| 2,000 | 0.128 | 3.915 |
 
 The extra reads and compatibility checks cost time and memory on all
-three harnesses. To repeat the workload, build once and
-set `BIN` to the printed test executable. Compare `micros` and maximum
-resident set size (bytes on macOS) for each reader.
+three harnesses. To repeat the workloads, build once and set `BIN` to
+the printed test executable. Compare `micros` and maximum resident set
+size (bytes on macOS) for each page reader.
 
 ```sh
 cargo test --release --locked --offline -p senate-machine --lib --features transcript-content --no-run
@@ -260,6 +302,7 @@ for runtime in codex claude agy; do
     done
   done
 done
+"$BIN" --ignored --exact timeline::comparison::tests::measure_agy_append --nocapture
 ```
 
 ### Checking the reader upgrade
