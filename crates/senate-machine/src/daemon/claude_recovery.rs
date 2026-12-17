@@ -5,7 +5,8 @@
 //! Two independent signals are combined so recovery is both reliable and free
 //! of false positives:
 //!
-//! 1. **Claude JSONL transcript tail** (`session.transcript_path`): Claude Code
+//! 1. **Claude JSONL transcript tail** (`session.transcript_path`, read
+//!    backwards through Agentamer's content records): Claude Code
 //!    records mid-response drops as `{"type":"assistant","isApiErrorMessage":true,"error":"server_error",...}`
 //!    (and non-retryable failures as `authentication_failed` / `rate_limit`),
 //!    while a normal completed turn ends with `stop_reason: "end_turn"`. A clean
@@ -24,15 +25,15 @@
 //! without a clean turn, notifying the person once via the desktop notifier.
 
 use std::collections::{HashMap, HashSet};
-use std::fs::File;
-use std::io::{Read as _, Seek as _, SeekFrom};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use agentamer::transcript::{
+    Block, ContentOrigin, Diagnostic, Event, Kind, Limits, Role, Source, Transcript,
+};
 use chrono::{DateTime, Utc};
 use senate_core::{EventId, Locale, Mention};
-use serde_json::Value;
 use tokio::sync::watch;
 
 use super::Shared;
@@ -45,8 +46,8 @@ use crate::session::{Runtime, Session};
 
 /// How often the recovery loop checks live hosted Claude sessions.
 const POLL: Duration = Duration::from_secs(2);
-/// Tail slice read from a Claude JSONL transcript.
-const TAIL_BYTES: u64 = 64 * 1024;
+/// The largest Claude transcript record read from the end of the file.
+const TAIL_BYTES: usize = 64 * 1024;
 /// Drops recorded in JSONL earlier than `daemon_started_at - FRESHNESS_GRACE`
 /// are treated as stale history from a prior run and ignored.
 const FRESHNESS_GRACE: Duration = Duration::from_secs(120);
@@ -317,136 +318,105 @@ fn detect_drop(
     }
 }
 
-/// Inspect the tail of a Claude Code JSONL transcript file to classify the
-/// latest substantive turn state.
+/// Classify the latest substantive turn from the last records of a Claude
+/// Code transcript, read backwards through Agentamer.
 pub(crate) fn inspect_claude_transcript(path: &Path) -> TranscriptSignal {
-    let Ok(mut file) = File::open(path) else {
+    let limits = Limits {
+        records: 256,
+        bytes: 2 * TAIL_BYTES,
+        record_bytes: TAIL_BYTES,
+    };
+    let Ok(reader) = Transcript::open(Source::claude(path)) else {
         return TranscriptSignal::Unavailable;
     };
-    let Ok(len) = file.metadata().map(|m| m.len()) else {
+    let Ok(page) = reader.content().latest(limits) else {
         return TranscriptSignal::Unavailable;
     };
-    let seeked = len > TAIL_BYTES;
-    if seeked && file.seek(SeekFrom::End(-(TAIL_BYTES as i64))).is_err() {
-        return TranscriptSignal::Unavailable;
-    }
-    let mut buf = Vec::new();
-    if file.read_to_end(&mut buf).is_err() {
-        return TranscriptSignal::Unavailable;
-    }
-    let text = String::from_utf8_lossy(&buf);
-    let body = if seeked {
-        match text.find('\n') {
-            Some(pos) => &text[pos + 1..],
-            None => return TranscriptSignal::Unavailable,
-        }
-    } else {
-        &text
-    };
-    inspect_claude_jsonl_lines(body)
-}
-
-pub(crate) fn inspect_claude_jsonl_lines(body: &str) -> TranscriptSignal {
-    for line in body.lines().rev() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
+    for record in page.records.iter().rev() {
+        let event = &record.event;
+        if event.sidechain {
             continue;
         }
-        let Ok(record) = serde_json::from_str::<Value>(trimmed) else {
-            continue;
+        let text = |error: bool| {
+            record
+                .blocks
+                .iter()
+                .filter_map(|block| match block {
+                    Block::Error(s) if error => Some(s.as_str()),
+                    Block::Text(s) if !error => Some(s.as_str()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
         };
-        if record["isSidechain"] == true {
-            continue;
-        }
-        match record["type"].as_str() {
-            Some("assistant") => {
-                if record["isApiErrorMessage"] == true {
-                    let error_kind = record["error"].as_str();
-                    let msg_text = extract_message_text(&record["message"]["content"]);
-                    let transient = match error_kind {
-                        Some("server_error") => {
-                            msg_text.is_empty() || prompt::is_transient_api_drop_text(&msg_text)
-                        }
-                        None => prompt::is_transient_api_drop_text(&msg_text),
-                        Some(_) => false,
-                    };
-                    if transient {
-                        return TranscriptSignal::TransientApiDrop {
-                            key: record_key(&record, &msg_text),
-                            timestamp: record_timestamp(&record),
-                        };
-                    }
-                    return TranscriptSignal::NonTransientError;
-                }
-                let stop_reason = record["message"]["stop_reason"].as_str();
-                if stop_reason == Some("end_turn") {
-                    let key = record_key(&record, "end_turn");
-                    return TranscriptSignal::CleanEndTurn { key };
-                }
-                return TranscriptSignal::InProgress;
-            }
-            Some("system") => match record["subtype"].as_str() {
-                Some("api_error" | "error") => {
-                    let msg_text = record["content"]
-                        .as_str()
-                        .or_else(|| record["message"].as_str())
-                        .unwrap_or_default();
-                    if prompt::is_transient_api_drop_text(msg_text) {
-                        return TranscriptSignal::TransientApiDrop {
-                            key: record_key(&record, msg_text),
-                            timestamp: record_timestamp(&record),
-                        };
-                    }
-                    return TranscriptSignal::NonTransientError;
-                }
-                _ => continue,
-            },
-            Some("user") => {
-                if record["isMeta"] == true
-                    || record["isVisibleInTranscriptOnly"] == true
-                    || record["isCompactSummary"] == true
+        let stop = record.blocks.iter().find_map(|block| match block {
+            Block::Stop(reason) => Some(reason.as_str()),
+            _ => None,
+        });
+        match event.kind {
+            Kind::RuntimeError => {
+                let msg_text = text(true);
+                let class = record.blocks.iter().find_map(|block| match block {
+                    Block::ErrorClass(class) => Some(class.as_str()),
+                    _ => None,
+                });
+                // A system error is classified by its text alone.
+                let transient = match class.filter(|_| record.origin != ContentOrigin::ClaudeSystem)
                 {
-                    continue;
+                    Some("server_error") => {
+                        msg_text.is_empty() || prompt::is_transient_api_drop_text(&msg_text)
+                    }
+                    None => prompt::is_transient_api_drop_text(&msg_text),
+                    Some(_) => false,
+                };
+                if transient {
+                    return TranscriptSignal::TransientApiDrop {
+                        key: record_key(event, &msg_text),
+                        timestamp: record_timestamp(event),
+                    };
                 }
-                let text = extract_message_text(&record["message"]["content"]);
-                if text.trim() == control::CONTINUE_LINE {
-                    return TranscriptSignal::ContinuePending;
-                }
+                return TranscriptSignal::NonTransientError;
+            }
+            // Only an assistant line has a stop reason. Synthetic replies
+            // are injected; meta prompts are injected without one.
+            Kind::Message(Role::Assistant | Role::Injected) | Kind::ToolCall
+                if stop == Some("end_turn") =>
+            {
+                return TranscriptSignal::CleanEndTurn {
+                    key: record_key(event, "end_turn"),
+                };
+            }
+            Kind::Message(Role::Assistant) | Kind::ToolCall => {
                 return TranscriptSignal::InProgress;
             }
-            _ => continue,
+            Kind::Message(Role::Injected) if stop.is_some() => {
+                return TranscriptSignal::InProgress;
+            }
+            Kind::Message(Role::User) if text(false).trim() == control::CONTINUE_LINE => {
+                return TranscriptSignal::ContinuePending;
+            }
+            Kind::Message(Role::User) | Kind::ToolResult => return TranscriptSignal::InProgress,
+            // A record too large to read hides what follows the older ones.
+            Kind::Diagnostic(Diagnostic::Oversized) => return TranscriptSignal::Unavailable,
+            _ => {}
         }
     }
     TranscriptSignal::Unavailable
 }
 
-fn extract_message_text(content: &Value) -> String {
-    if let Some(s) = content.as_str() {
-        return s.to_owned();
-    }
-    let Some(blocks) = content.as_array() else {
-        return String::new();
-    };
-    blocks
-        .iter()
-        .filter(|b| b["type"].as_str() == Some("text"))
-        .filter_map(|b| b["text"].as_str())
-        .collect::<Vec<_>>()
-        .join("\n")
-}
-
-fn record_timestamp(record: &Value) -> Option<DateTime<Utc>> {
-    record["timestamp"]
-        .as_str()
+fn record_timestamp(event: &Event) -> Option<DateTime<Utc>> {
+    event
+        .timestamp
+        .as_deref()
         .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
         .map(|dt| dt.with_timezone(&Utc))
 }
 
-fn record_key(record: &Value, fallback_text: &str) -> String {
-    if let Some(uuid) = record["uuid"].as_str().filter(|s| !s.is_empty()) {
+fn record_key(event: &Event, fallback_text: &str) -> String {
+    if let Some(uuid) = event.native_id.as_deref().filter(|s| !s.is_empty()) {
         return uuid.to_owned();
     }
-    let ts = record["timestamp"].as_str().unwrap_or("");
+    let ts = event.timestamp.as_deref().unwrap_or("");
     let mut hash: u64 = 0xcbf29ce484222325;
     for b in fallback_text.as_bytes() {
         hash ^= u64::from(*b);
@@ -642,6 +612,13 @@ mod tests {
         EventId::derived(1, seed)
     }
 
+    fn inspect(body: &str) -> TranscriptSignal {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("session.jsonl");
+        std::fs::write(&path, body).unwrap();
+        inspect_claude_transcript(&path)
+    }
+
     #[test]
     fn parses_real_claude_jsonl_signals() {
         // Real Claude Code mid-response disconnect record followed by bookkeeping.
@@ -656,7 +633,7 @@ mod tests {
             "\n",
         );
         assert!(matches!(
-            inspect_claude_jsonl_lines(drop_log),
+            inspect(drop_log),
             TranscriptSignal::TransientApiDrop { ref key, .. } if key == "err-1"
         ));
 
@@ -665,19 +642,13 @@ mod tests {
             r#"{"type":"assistant","uuid":"rl-1","timestamp":"2026-12-13T02:00:00Z","error":"rate_limit","isApiErrorMessage":true,"message":{"content":[{"type":"text","text":"You've hit your 5-hour limit · resets 4:30pm"}]}}"#,
             "\n",
         );
-        assert_eq!(
-            inspect_claude_jsonl_lines(rate_limit),
-            TranscriptSignal::NonTransientError
-        );
+        assert_eq!(inspect(rate_limit), TranscriptSignal::NonTransientError);
 
         let auth_err = concat!(
             r#"{"type":"assistant","uuid":"auth-1","timestamp":"2026-12-13T02:00:00Z","error":"authentication_failed","isApiErrorMessage":true,"message":{"content":[{"type":"text","text":"Login reached its time limit · Please run /login"}]}}"#,
             "\n",
         );
-        assert_eq!(
-            inspect_claude_jsonl_lines(auth_err),
-            TranscriptSignal::NonTransientError
-        );
+        assert_eq!(inspect(auth_err), TranscriptSignal::NonTransientError);
 
         // Clean end_turn after an earlier API error must report CleanEndTurn.
         let recovered = concat!(
@@ -689,19 +660,24 @@ mod tests {
             "\n",
         );
         assert_eq!(
-            inspect_claude_jsonl_lines(recovered),
+            inspect(recovered),
             TranscriptSignal::CleanEndTurn { key: "ok-2".into() }
         );
+
+        // A record too large to read leaves the turn unknown.
+        let oversized = format!(
+            "{}\n{{\"type\":\"user\",\"message\":{{\"content\":\"{}\"}}}}\n",
+            drop_log.lines().nth(1).unwrap(),
+            "x".repeat(TAIL_BYTES + 1)
+        );
+        assert_eq!(inspect(&oversized), TranscriptSignal::Unavailable);
 
         // Already sent CONTINUE_LINE -> ContinuePending.
         let pending = format!(
             "{{\"type\":\"user\",\"message\":{{\"content\":\"{}\"}}}}\n",
             control::CONTINUE_LINE
         );
-        assert_eq!(
-            inspect_claude_jsonl_lines(&pending),
-            TranscriptSignal::ContinuePending
-        );
+        assert_eq!(inspect(&pending), TranscriptSignal::ContinuePending);
 
         // Sidechain errors must be ignored.
         let sidechain = concat!(
@@ -711,7 +687,7 @@ mod tests {
             "\n",
         );
         assert_eq!(
-            inspect_claude_jsonl_lines(sidechain),
+            inspect(sidechain),
             TranscriptSignal::CleanEndTurn { key: "ok-1".into() }
         );
     }

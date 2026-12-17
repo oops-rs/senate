@@ -106,7 +106,8 @@ impl Tools {
             let Some(tail) = tails.get_mut(id) else {
                 continue;
             };
-            let Ok(observations) = tail.observation.read(session.runtime, id, aliases) else {
+            let Ok(observations) = tail.observation.read(id, aliases) else {
+                tails.remove(id);
                 continue;
             };
             for item in observations {

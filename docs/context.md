@@ -196,7 +196,12 @@ A Claude file resets if a second session ID follows. Provider reasoning
 summaries (`reasoning_summaries()`) appear only in the authorized Timeline
 and Watch. Search, titles and delivery checks read placeholders. Every agy reader
 pins the conversation its database file names, as the native reader
-required. Context metadata, host evidence and recovery keep their own readers.
+required. Context metadata and host evidence keep their own readers.
+Claude API-drop recovery classifies the last records Agentamer reads
+backwards; an oversized last record leaves the turn unknown, as the native
+64 KiB tail did. Live tool previews follow Claude and Codex transcripts
+through Agentamer from the end, pinned to the session: a record from
+another session restarts the preview at the new end.
 
 [Transcript contract](transcript-contract.md) covers retiring the native
 readers: the audit, the Agentamer contract, measurements and parity

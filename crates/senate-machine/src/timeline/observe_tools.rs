@@ -1,27 +1,27 @@
-//! Bounded tail of native structured records. Tool previews use only the
-//! runtime's call type and correlation key, never a transcript DTO.
+//! Bounded tail of a session's transcript, read through Agentamer. Tool
+//! previews use only the call's tool name and correlation key.
 
-use crate::fsmode::{FileExt, MetadataExt};
 use std::collections::BTreeMap;
-use std::fs::File;
-use std::io;
 use std::path::{Path, PathBuf};
 
-use serde_json::Value;
+use agentamer::transcript::{
+    ContentCursor, ContentOrigin, ContentRecord, Error as ContentError, Kind, Limits, Source,
+    Transcript,
+};
 
 use crate::session::Runtime;
 
-const MAX_STEP_BYTES: usize = 256 * 1024;
+const LIMITS: Limits = Limits {
+    records: 256,
+    bytes: 256 * 1024,
+    record_bytes: 256 * 1024,
+};
 const MAX_ID_BYTES: usize = 256;
 
 pub(crate) struct Tail {
     path: PathBuf,
-    file: File,
-    device: u64,
-    inode: u64,
-    offset: u64,
-    skip_to_newline: bool,
-    anchor: Vec<u8>,
+    reader: Transcript,
+    cursor: ContentCursor,
 }
 
 pub(crate) struct Observation {
@@ -65,196 +65,75 @@ pub(crate) fn verified_path(
 }
 
 impl Tail {
-    pub(crate) fn open(path: PathBuf, runtime: Runtime, native_id: &str) -> io::Result<Self> {
-        let file = super::open_file(&path)?;
-        let metadata = file.metadata()?;
-        if runtime == Runtime::Codex && !codex_owner(&file, native_id)? {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "transcript session does not match",
-            ));
-        }
-        let offset = metadata.len();
-        let anchor = anchor(&file, offset)?;
+    /// Start after the last complete record, pinned to the native session.
+    pub(crate) fn open(
+        path: PathBuf,
+        runtime: Runtime,
+        native_id: &str,
+    ) -> Result<Self, ContentError> {
+        let source = match runtime {
+            Runtime::Codex => Source::codex(&path),
+            _ => Source::claude(&path),
+        };
+        let reader = Transcript::open(source.expect_session(native_id))?;
+        let cursor = reader.content().at_end(LIMITS)?;
         Ok(Self {
             path,
-            file,
-            device: metadata.dev(),
-            inode: metadata.ino(),
-            offset,
-            skip_to_newline: false,
-            anchor,
+            reader,
+            cursor,
         })
     }
 
     pub(crate) fn matches(&self, path: &Path) -> bool {
         self.path == path
-            && path.symlink_metadata().is_ok_and(|metadata| {
-                metadata.is_file()
-                    && metadata.dev() == self.device
-                    && metadata.ino() == self.inode
-                    && metadata.len() >= self.offset
-            })
-            && anchor(&self.file, self.offset).is_ok_and(|value| value == self.anchor)
     }
 
+    /// Calls appended since the last read. A replaced or rewritten file, or a
+    /// record from another session, is an error: the caller reopens at the
+    /// new end.
     pub(crate) fn read(
         &mut self,
-        runtime: Runtime,
         native_session: &str,
         aliases: &BTreeMap<String, String>,
-    ) -> io::Result<Vec<Observation>> {
-        let mut bytes = vec![0; MAX_STEP_BYTES];
-        let len = self.file.read_at(&mut bytes, self.offset)?;
-        bytes.truncate(len);
-        let mut result = Vec::new();
-        let mut consumed = 0;
-        for record in bytes.split_inclusive(|byte| *byte == b'\n') {
-            if !record.ends_with(b"\n") {
-                break;
-            }
-            consumed += record.len();
-            if self.skip_to_newline {
-                self.skip_to_newline = false;
-                continue;
-            }
-            if let Ok(value) = serde_json::from_slice(record) {
-                classify(runtime, native_session, &value, aliases, &mut result);
-            }
-        }
-        if consumed == 0 && len == MAX_STEP_BYTES {
-            self.skip_to_newline = true;
-            consumed = len;
-        }
-        self.offset += consumed as u64;
-        if consumed > 0 {
-            self.anchor = anchor(&self.file, self.offset)?;
-        }
-        Ok(result)
+    ) -> Result<Vec<Observation>, ContentError> {
+        let page = self.reader.content().poll(&self.cursor, LIMITS)?;
+        self.cursor = page.next;
+        Ok(page
+            .records
+            .iter()
+            .filter_map(|record| observe(record, native_session, aliases))
+            .collect())
     }
 }
 
-fn codex_owner(file: &File, native_id: &str) -> io::Result<bool> {
-    let mut bytes = vec![0; 64 * 1024];
-    let len = file.read_at(&mut bytes, 0)?;
-    let first_line = bytes[..len].iter().position(|&byte| byte == b'\n');
-    Ok(first_line
-        .and_then(|end| serde_json::from_slice::<Value>(&bytes[..end]).ok())
-        .is_some_and(|meta| {
-            meta["type"] == "session_meta"
-                && meta["payload"]["id"]
-                    .as_str()
-                    .or_else(|| meta["payload"]["session_id"].as_str())
-                    == Some(native_id)
-        }))
-}
-
-fn anchor(file: &File, offset: u64) -> io::Result<Vec<u8>> {
-    let mut bytes = vec![0; offset.min(32) as usize];
-    file.read_exact_at(&mut bytes, offset.saturating_sub(32))?;
-    Ok(bytes)
-}
-
-fn classify(
-    runtime: Runtime,
+fn observe(
+    record: &ContentRecord,
     native_session: &str,
-    record: &Value,
     aliases: &BTreeMap<String, String>,
-    result: &mut Vec<Observation>,
-) {
-    let mut add = |id: &Value, prefix: &str, kind: Option<String>, started: bool| {
-        if let Some(id) = id
-            .as_str()
-            .filter(|id| !id.is_empty() && id.len() <= MAX_ID_BYTES)
-        {
-            result.push(Observation {
-                call_id: format!("{prefix}{id}"),
-                kind,
-                started,
-            });
-        }
+) -> Option<Observation> {
+    let event = &record.event;
+    let started = match event.kind {
+        Kind::ToolCall => true,
+        Kind::ToolResult => false,
+        _ => return None,
     };
-    match runtime {
-        Runtime::Claude
-            if record["isSidechain"] != true
-                && record["sessionId"].as_str() == Some(native_session) =>
-        {
-            let assistant = record["type"] == "assistant";
-            let user = record["type"] == "user";
-            if !assistant && !user {
-                return;
-            }
-            for block in record["message"]["content"]
-                .as_array()
-                .into_iter()
-                .flatten()
-            {
-                match block["type"].as_str() {
-                    Some("tool_use") if assistant => add(
-                        &block["id"],
-                        "",
-                        Some(kind(block["name"].as_str(), aliases)),
-                        true,
-                    ),
-                    Some("tool_result") if user => add(&block["tool_use_id"], "", None, false),
-                    _ => {}
-                }
-            }
-        }
-        Runtime::Codex => {
-            let payload = &record["payload"];
-            if payload["thread_id"]
-                .as_str()
-                .is_some_and(|id| id != native_session)
-            {
-                return;
-            }
-            match (record["type"].as_str(), payload["type"].as_str()) {
-                (
-                    Some("response_item"),
-                    Some("function_call" | "custom_tool_call" | "local_shell_call"),
-                ) => {
-                    let id = if payload["call_id"].is_string() {
-                        &payload["call_id"]
-                    } else {
-                        &payload["id"]
-                    };
-                    add(
-                        id,
-                        "",
-                        Some(kind(
-                            payload["name"].as_str().or(Some("local_shell")),
-                            aliases,
-                        )),
-                        true,
-                    );
-                }
-                (
-                    Some("response_item"),
-                    Some("function_call_output" | "custom_tool_call_output"),
-                ) => {
-                    add(&payload["call_id"], "", None, false);
-                }
-                (Some("event_msg"), Some("item_started" | "item_completed")) => {
-                    let item = &payload["item"];
-                    let (prefix, class) = match item["type"].as_str() {
-                        Some("CommandExecution") => ("command:", "command"),
-                        Some("FileChange") => ("edit:", "edit"),
-                        Some("Extension") if item["kind"] == "web.search" => ("web:", "web"),
-                        _ => return,
-                    };
-                    add(
-                        &item["id"],
-                        prefix,
-                        Some(class.into()),
-                        payload["type"] == "item_started",
-                    );
-                }
-                _ => {}
-            }
-        }
-        _ => {}
+    let name = event.tool_name.as_deref();
+    // A Codex web_search_call response item never records an output.
+    let unfinished = record.origin == ContentOrigin::Native
+        && event.runtime == agentamer::transcript::Runtime::Codex
+        && name == Some("web_search");
+    if event.sidechain || event.session_id.as_deref() != Some(native_session) || unfinished {
+        return None;
     }
+    let call_id = event
+        .call_id
+        .clone()
+        .filter(|id| !id.is_empty() && id.len() <= MAX_ID_BYTES)?;
+    Some(Observation {
+        call_id,
+        kind: started.then(|| kind(name, aliases)),
+        started,
+    })
 }
 
 fn kind(name: Option<&str>, aliases: &BTreeMap<String, String>) -> String {
@@ -281,113 +160,103 @@ fn kind(name: Option<&str>, aliases: &BTreeMap<String, String>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Write;
+
+    fn appended(
+        runtime: Runtime,
+        first: &str,
+        records: &[serde_json::Value],
+    ) -> Result<Vec<Observation>, ContentError> {
+        let aliases = BTreeMap::from([("private-server".into(), "directory".into())]);
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        writeln!(file, "{first}").unwrap();
+        let mut tail = Tail::open(file.path().to_owned(), runtime, "native").unwrap();
+        for record in records {
+            writeln!(file, "{record}").unwrap();
+        }
+        tail.read("native", &aliases)
+    }
 
     #[test]
     fn only_runtime_call_types_and_configured_aliases_are_classified() {
-        let aliases = BTreeMap::from([("private-server".into(), "directory".into())]);
-        let record = serde_json::json!({
-            "type": "assistant",
-            "sessionId": "native-session",
-            "message": { "content": [
-                { "type": "tool_use", "id": "call-a", "name": "Bash", "input": { "command": "secret-canary" } },
-                { "type": "tool_use", "id": "call-b", "name": "mcp__private-server__find", "input": { "path": "/private" } },
-                { "type": "tool_use", "id": "call-c", "name": "mcp__other__find" },
-                { "type": "text", "text": "tool_use from terminal" }
-            ] }
-        });
-        let mut observations = Vec::new();
-        classify(
+        let user =
+            serde_json::json!({"type":"user","sessionId":"native","message":{"content":"go"}});
+        let calls = appended(
             Runtime::Claude,
-            "native-session",
-            &record,
-            &aliases,
-            &mut observations,
-        );
+            &user.to_string(),
+            &[serde_json::json!({
+                "type": "assistant",
+                "sessionId": "native",
+                "message": { "role": "assistant", "content": [
+                    { "type": "tool_use", "id": "call-a", "name": "Bash", "input": { "command": "secret-canary" } },
+                    { "type": "tool_use", "id": "call-b", "name": "mcp__private-server__find", "input": { "path": "/private" } },
+                    { "type": "tool_use", "id": "call-c", "name": "mcp__other__find", "input": {} },
+                    { "type": "text", "text": "tool_use from terminal" }
+                ] }
+            })],
+        )
+        .unwrap();
         assert_eq!(
-            observations
+            calls
                 .iter()
                 .map(|row| row.kind.as_deref())
                 .collect::<Vec<_>>(),
             [Some("command"), Some("mcp:directory"), Some("other")]
         );
-        assert!(observations.iter().all(|row| row.started));
-        let mut foreign = Vec::new();
-        classify(
-            Runtime::Codex,
-            "native-session",
-            &serde_json::json!({
-                "type": "response_item", "payload": {
-                    "thread_id": "elsewhere", "type": "function_call", "call_id": "call-d", "name": "Read"
-                }
-            }),
-            &aliases,
-            &mut foreign,
-        );
-        assert!(foreign.is_empty());
+        assert!(calls.iter().all(|row| row.started));
     }
 
     #[test]
-    fn a_tail_starts_at_demand_and_correlates_appended_records() -> io::Result<()> {
-        use std::io::Write;
-
-        let mut file = tempfile::NamedTempFile::new()?;
-        writeln!(
-            file,
-            "{}",
-            serde_json::json!({"type":"session_meta","payload":{"id":"native"}})
-        )?;
+    fn a_tail_starts_at_demand_and_correlates_appended_records() -> Result<(), ContentError> {
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        let meta = serde_json::json!({"type":"session_meta","payload":{"id":"native"}});
+        writeln!(file, "{meta}").unwrap();
         assert!(Tail::open(file.path().to_owned(), Runtime::Codex, "other").is_err());
-        writeln!(
-            file,
-            "{}",
-            serde_json::json!({
-                "type": "response_item", "payload": { "type": "function_call", "name": "Read", "call_id": "old" }
-            })
-        )?;
+        let old = serde_json::json!({
+            "type": "response_item", "payload": { "type": "function_call", "name": "Read", "call_id": "old" }
+        });
+        writeln!(file, "{old}").unwrap();
         let mut tail = Tail::open(file.path().to_owned(), Runtime::Codex, "native")?;
-        assert!(
-            tail.read(Runtime::Codex, "native", &BTreeMap::new())?
-                .is_empty()
-        );
-        for kind in ["function_call", "function_call_output"] {
+        assert!(tail.read("native", &BTreeMap::new())?.is_empty());
+        for payload in [
+            serde_json::json!({ "type": "function_call", "name": "Read", "call_id": "new", "arguments": "{}" }),
+            serde_json::json!({ "type": "function_call_output", "call_id": "new", "output": "ok" }),
+            serde_json::json!({ "type": "web_search_call", "id": "ws", "status": "completed" }),
+            serde_json::json!({ "thread_id": "elsewhere", "type": "function_call", "call_id": "foreign", "name": "Read", "arguments": "{}" }),
+        ] {
             writeln!(
                 file,
                 "{}",
-                serde_json::json!({
-                    "type": "response_item", "payload": { "type": kind, "name": "Read", "call_id": "new" }
-                })
-            )?;
+                serde_json::json!({"type":"response_item","payload":payload})
+            )
+            .unwrap();
         }
-        let calls = tail.read(Runtime::Codex, "native", &BTreeMap::new())?;
+        let calls = tail.read("native", &BTreeMap::new())?;
         assert_eq!(calls.len(), 2);
         assert_eq!(calls[0].call_id, calls[1].call_id);
         assert!(calls[0].started && !calls[1].started);
-        assert!(
-            tail.read(Runtime::Codex, "native", &BTreeMap::new())?
-                .is_empty()
-        );
+        assert!(tail.read("native", &BTreeMap::new())?.is_empty());
         Ok(())
-    }
-    #[test]
-    fn claude_records_from_another_session_are_ignored() {
-        let mut observations = Vec::new();
-        let record = serde_json::json!({
-            "sessionId":"foreign","type":"assistant","message":{"content":[
-                {"type":"tool_use","id":"x","name":"Bash"}
-            ]}
-        });
-        classify(
-            Runtime::Claude,
-            "native",
-            &record,
-            &BTreeMap::new(),
-            &mut observations,
-        );
-        assert!(observations.is_empty());
     }
 
     #[test]
-    fn rejects_other_roots_and_runtime_filenames() -> io::Result<()> {
+    fn claude_records_from_another_session_are_refused() {
+        let user =
+            serde_json::json!({"type":"user","sessionId":"native","message":{"content":"go"}});
+        let calls = appended(
+            Runtime::Claude,
+            &user.to_string(),
+            &[serde_json::json!({
+                "sessionId":"foreign","type":"assistant","message":{"role":"assistant","content":[
+                    {"type":"tool_use","id":"x","name":"Bash","input":{}}
+                ]}
+            })],
+        );
+        assert!(matches!(calls, Err(ContentError::SessionMismatch)));
+    }
+
+    #[test]
+    fn rejects_other_roots_and_runtime_filenames() -> std::io::Result<()> {
         let directory = tempfile::tempdir()?;
         let root = directory.path().join("projects");
         std::fs::create_dir(&root)?;
