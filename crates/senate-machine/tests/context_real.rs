@@ -60,6 +60,8 @@ fn verify_fixture() -> anyhow::Result<()> {
     else {
         unreachable!()
     };
+    #[cfg(feature = "transcript-content")]
+    verify_content(&src, &id)?;
     let full = scan_full(&src, Default::default(), || false, now)?;
     let refresh = || {
         observe_session(
@@ -151,4 +153,49 @@ fn verify_fixture() -> anyhow::Result<()> {
         report.quality.discontinuities
     );
     Ok(())
+}
+
+// This opt-in check runs only against the local provider fixtures. No
+// content, cursor or identity is emitted or added to the metadata index.
+#[cfg(feature = "transcript-content")]
+fn verify_content(src: &AuthorizedTranscriptSource, id: &str) -> anyhow::Result<()> {
+    use agentamer::transcript::{Block, ContentCursor, Limits, Source, Transcript};
+    let path = &src.source_identity.path;
+    let (source, marker) = match src.identity.runtime {
+        Runtime::Codex => (Source::codex(path), "Reply ok"),
+        Runtime::Claude => (Source::claude(path), "Reply ok"),
+        Runtime::Agy => (Source::agy_database(path), "Run the probe."),
+        _ => unreachable!(),
+    };
+    let file = Transcript::open(source.expect_session(id))?;
+    let view = file.content();
+    let mut cursor = ContentCursor::default();
+    let mut found = false;
+    let limits = Limits {
+        records: 1,
+        ..Default::default()
+    };
+    for _ in 0..2048 {
+        let page = view.poll(&cursor, limits)?;
+        found |= page.records.iter().any(|record| {
+            record.blocks.iter().any(|block| {
+                matches!(block, Block::Text(text) | Block::Query(text) if text.contains(marker))
+            })
+        });
+        cursor = page.next;
+        if !page.more {
+            anyhow::ensure!(
+                cursor.session_id() == Some(id),
+                "unexpected content identity"
+            );
+            anyhow::ensure!(found, "missing synthetic prompt");
+            let tail = view.poll(&cursor, limits)?;
+            anyhow::ensure!(
+                tail.records.is_empty() && !tail.more,
+                "unstable fixture tail"
+            );
+            return Ok(());
+        }
+    }
+    anyhow::bail!("fixture exceeded content page budget")
 }
