@@ -302,9 +302,7 @@ pub enum RosterError {
     },
     #[error("the Speaker is always backed by a model, and {0} is a person")]
     SpeakerIsAPerson(SenatorName),
-    #[error(
-        "the Speaker {0} is not seated and this Senate has several people: list it under agents with its owner"
-    )]
+    #[error("list the Speaker {0} under agents with an explicit owner")]
     SpeakerWithoutOwner(SenatorName),
     #[error("a Senate has one Speaker: {0} is named, and the built-in Speaker runs too")]
     TwoSpeakers(SenatorName),
@@ -642,6 +640,10 @@ pub enum DelegationPresence {
 #[serde(try_from = "RosterConfig", into = "RosterConfig")]
 pub struct Roster {
     speaker: Option<SpeakerName>,
+    /// Configuration may infer a new agent Speaker before the server has
+    /// recovered any seats. Keep that default distinct from an explicit owner.
+    #[serde(skip)]
+    inferred_speaker: bool,
     principals: Vec<Principal>,
     agents: Vec<SeatedAgent>,
     secretaries: BTreeMap<SenatorName, Vec<SenatorName>>,
@@ -657,6 +659,7 @@ impl Roster {
     pub fn new(principals: Vec<Principal>, agents: Vec<SeatedAgent>) -> Result<Self, RosterError> {
         let mut roster = Self {
             speaker: None,
+            inferred_speaker: false,
             principals: Vec::with_capacity(principals.len()),
             agents: Vec::with_capacity(agents.len()),
             secretaries: BTreeMap::new(),
@@ -711,6 +714,7 @@ impl Roster {
             .collect();
         Self {
             speaker: self.speaker.clone(),
+            inferred_speaker: self.inferred_speaker,
             principals,
             agents,
             secretaries: self.secretaries.clone(),
@@ -733,6 +737,7 @@ impl Roster {
     /// is the parent's senator: the Senate above checks it when this one
     /// registers there.
     pub fn name_speaker(&mut self, speaker: Option<SpeakerName>) -> Result<(), RosterError> {
+        let mut inferred = false;
         if let Some(speaker) = &speaker
             && speaker.id.senate().is_none()
         {
@@ -741,16 +746,33 @@ impl Roster {
             let built_in = self.built_in.as_ref() == Some(name);
             if !principal && !built_in && self.owner_of(name).is_none() {
                 match self.principals.as_slice() {
-                    [only] => {
+                    [only] if !self.is_agent(name) => {
                         let owner = only.handle.clone();
                         self.seat(name.clone(), &owner)?;
+                        inferred = true;
                     }
                     _ => return Err(RosterError::SpeakerWithoutOwner(name.clone())),
                 }
+            } else {
+                inferred = self.inferred_speaker && self.named_speaker() == Some(name);
             }
         }
+        self.inferred_speaker = inferred;
         self.speaker = speaker;
         Ok(())
+    }
+
+    /// Defer the one-principal default until after ownership recovery.
+    /// The Speaker stays named. The server must check the returned claim
+    /// against the recovered roster before serving any requests.
+    pub fn defer_inferred_speaker(&mut self) -> Option<(SenatorName, Name)> {
+        if !self.inferred_speaker {
+            return None;
+        }
+        let agent = self.named_speaker()?.clone();
+        let owner = self.owner_of(&agent)?.clone();
+        self.unseat(&agent);
+        Some((agent, owner))
     }
 
     /// The Speaker as configured.
@@ -1070,6 +1092,9 @@ impl Roster {
     /// Remove `agent` from this Senate. Returns whether it sat here. Its
     /// person stays: people are not seated, so they are not unseated.
     pub fn unseat(&mut self, agent: &SenatorName) -> bool {
+        if self.named_speaker() == Some(agent) {
+            self.inferred_speaker = false;
+        }
         let before = self.agents.len();
         self.agents.retain(|a| &a.name != agent);
         self.agents.len() != before
@@ -1108,14 +1133,19 @@ impl Roster {
         }
     }
 
-    /// The unchecked form this roster is written as.
+    /// Keep the one-principal default implicit when rebuilding a roster.
+    /// Otherwise a round trip would turn inference into an explicit grant.
     pub fn to_config(&self) -> RosterConfig {
+        let mut agents = self.agents.clone();
+        if self.inferred_speaker {
+            agents.retain(|agent| self.named_speaker() != Some(&agent.name));
+        }
         RosterConfig {
             speaker: self.speaker.clone(),
             secretaries: self.secretaries.clone(),
             execution_proxies: self.execution_proxies.clone(),
             principals: self.principals.clone(),
-            agents: self.agents.clone(),
+            agents,
         }
     }
 
@@ -1619,6 +1649,10 @@ mod tests {
         let mut one = Roster::of_person(name("wendell"));
         assert_eq!(one.seat_again(senator("claude")), Ok(true));
         assert_eq!(one.owner_of(&senator("claude")), None);
+        assert!(matches!(
+            one.name_speaker(Some(senator("claude").into())),
+            Err(RosterError::SpeakerWithoutOwner(_))
+        ));
         assert!(
             one.may_act_as(&name("wendell"), &senator("claude"))
                 .is_err()
@@ -1643,6 +1677,27 @@ mod tests {
                 .may_act_as(&name("wendell"), &senator("claude"))
                 .is_err()
         );
+    }
+
+    #[test]
+    fn speaker_defaults_remain_implicit_across_configuration_round_trips() {
+        let mut roster = Roster::of_person(name("alice"));
+        roster.name_speaker(Some(senator("clerk").into())).unwrap();
+        assert_eq!(roster.owner_of(&senator("clerk")), Some(&name("alice")));
+        assert!(roster.to_config().agents.is_empty());
+        let mut round_trip: Roster =
+            serde_json::from_value(serde_json::to_value(&roster).unwrap()).unwrap();
+        assert_eq!(round_trip, roster);
+        assert_eq!(
+            round_trip.defer_inferred_speaker(),
+            Some((senator("clerk"), name("alice")))
+        );
+        assert_eq!(round_trip.named_speaker(), Some(&senator("clerk")));
+        assert!(!round_trip.knows(&senator("clerk")));
+        round_trip.seat(senator("clerk"), &name("alice")).unwrap();
+        let mut explicit = Roster::try_from(round_trip.to_config()).unwrap();
+        assert_eq!(explicit.defer_inferred_speaker(), None);
+        assert_eq!(explicit.owner_of(&senator("clerk")), Some(&name("alice")));
     }
 
     #[test]

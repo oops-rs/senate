@@ -46,9 +46,8 @@ use senate_core::{
     Address, AgentPresence, Appended, ArchiveFold, ChairPayload, CommitteeArchive, CommitteeId,
     CommitteeSeatAction, CommitteeSeatChange, CommitteeSeatPolicy, CommitteeSeatPolicyChange,
     CommitteeSeats, CommitteeVisibility, Event, EventId, ExternalBotSeatChange,
-    ExternalBotSeatFold, HubError, Kind, Locale, Name, NewEvent, People, PresenceBoard,
-    PresencePayload, SeatPolicyFold, SenatorName, Seq, VisibilityFold, presence_event,
-    reassign_event,
+    ExternalBotSeatFold, HubError, Kind, Locale, Name, NewEvent, PresenceBoard, PresencePayload,
+    SeatPolicyFold, SenatorName, Seq, VisibilityFold, presence_event, reassign_event,
 };
 use senate_log::{LogError, LogStore};
 use tokio::sync::{broadcast, mpsc};
@@ -987,7 +986,7 @@ impl CommitteeState {
 async fn restore_views(
     store: &dyn LogStore,
     committee: &CommitteeId,
-    people: &People,
+    seats: &Seats,
 ) -> Result<
     (
         PresenceBoard,
@@ -1002,6 +1001,8 @@ async fn restore_views(
 > {
     let mut board = PresenceBoard::new();
     let mut authors = BTreeSet::new();
+    let mut desk_actors = BTreeSet::new();
+    let people = seats.snapshot().people();
     let mut chair = ChairView::new(people.clone());
     let mut archive = ArchiveFold::default();
     let mut visibility = VisibilityFold::default();
@@ -1018,12 +1019,28 @@ async fn restore_views(
             }
             if let Some(agent) = people.as_agent(&event.from) {
                 authors.insert(agent.clone());
+            } else if event.from == Address::Speaker
+                && let Some(actor) = event
+                    .meta
+                    .get(senate_core::meta::ACTED_BY)
+                    .and_then(|value| value.as_str())
+                    .and_then(|name| name.parse::<SenatorName>().ok())
+                && !people.is_person(&actor)
+            {
+                desk_actors.insert(actor);
             }
             chair.observe(event);
             archive.observe(event);
             visibility.observe(event);
             seat_policy.observe(event);
             bot_seats.observe(event);
+        }
+    }
+    // An old office action may be the only evidence of the actor's name.
+    // It establishes neither ownership nor a committee seat for chair selection.
+    for actor in desk_actors {
+        if let Err(e) = seats.seat_again(actor) {
+            tracing::debug!("desk actor not seated again: {e}");
         }
     }
     Ok((
@@ -1049,9 +1066,8 @@ impl Actor for CommitteeActor {
     ) -> Result<CommitteeState, ActorProcessingErr> {
         let head = args.store.head(&args.committee).await?;
         let mut leases = Leases::new(args.leases);
-        let people = args.seats.snapshot().people();
         let (board, authors, chair, archive, visibility, seat_policy, bot_seats) =
-            restore_views(args.store.as_ref(), &args.committee, &people).await?;
+            restore_views(args.store.as_ref(), &args.committee, &args.seats).await?;
         let seats = board.seats().clone();
         let active = board.agents();
         for agent in seats.unseated() {

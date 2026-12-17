@@ -234,6 +234,7 @@ impl ServerBuilder {
             built_in.clone(),
             config.locale,
         )?;
+        let inferred_speaker = roster.defer_inferred_speaker();
         // What was registered at runtime, over the configuration's: who
         // runs each agent, the secretaries, the child Senates.
         let loaded = load_registry(store.as_ref(), &mut roster).await?;
@@ -333,6 +334,15 @@ impl ServerBuilder {
                 .start_writers()
                 .await
                 .map_err(|error| ServerError::Spawn(error.to_string()))?;
+            // Both the registry and every committee's replay now reserve
+            // historical names. Only a new name can take the default owner.
+            if let Some((agent, owner)) = inferred_speaker {
+                hub.act_as(&owner, &agent).await.map_err(|error| {
+                    ConfigError::Invalid(format!(
+                        "cannot infer the owner of Speaker {agent}: {error}. List the agent with its owner"
+                    ))
+                })?;
+            }
             // Seats are known once the writers run: only now can the
             // Senate-wide aliases of before move to their agents' committees.
             hub.migrate_global_aliases()

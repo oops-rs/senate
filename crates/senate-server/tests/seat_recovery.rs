@@ -9,9 +9,9 @@ use std::sync::Arc;
 
 use common::{ALICE, BOB, TestServer, agent_addr, committee, name, path, seated};
 use reqwest::{Method, StatusCode};
-use senate_core::{Hub, Kind, NewEvent, Principal, api, roster::PrincipalKind};
+use senate_core::{Address, Hub, Kind, NewEvent, Principal, api, meta, roster::PrincipalKind};
 use senate_log::{LogStore, MemoryStore, SqliteStore};
-use senate_server::TokenConfig;
+use senate_server::{Server, ServerConfig, ServerError, TokenConfig};
 use serde_json::json;
 
 const SERVICE: &str = "fixture-service";
@@ -173,6 +173,134 @@ async fn a_sole_service_cannot_inherit_a_legacy_or_damaged_seat() {
         StatusCode::OK
     );
     repaired.running.shutdown().await.unwrap();
+}
+
+fn sole_speaker_config(speaker: &str) -> ServerConfig {
+    let mut roster = common::roster();
+    roster.principals = vec![robot()];
+    roster.speaker = Some(path(speaker).into());
+    ServerConfig::new(
+        roster,
+        vec![TokenConfig::with_token(name("robot"), SERVICE)],
+    )
+}
+
+#[tokio::test]
+async fn a_sole_service_cannot_inherit_a_recovered_speaker() {
+    let store = Arc::new(MemoryStore::new());
+    store
+        .put_registry("seat:former", Some(json!({"owner":"alice"})))
+        .await
+        .unwrap();
+    store
+        .put_registry("seat:broken", Some(json!({})))
+        .await
+        .unwrap();
+    store.append(note("legacy")).await.unwrap();
+    for speaker in ["former", "broken", "legacy"] {
+        let key = format!("seat:{speaker}");
+        let before = store.registry_value(&key).await.unwrap();
+        let result = Server::start(sole_speaker_config(speaker), store.clone()).await;
+        match result {
+            Err(ServerError::Config(error)) => {
+                assert!(error.to_string().contains(speaker), "{error}");
+            }
+            Err(error) => panic!("unexpected startup error: {error}"),
+            Ok(server) => {
+                let owner = server.hub.roster_now().owner_of(&path(speaker)).cloned();
+                server.shutdown().await.unwrap();
+                panic!("{speaker} was inherited by {owner:?}");
+            }
+        }
+        assert_eq!(store.registry_value(&key).await.unwrap(), before);
+    }
+}
+
+#[tokio::test]
+async fn a_speaker_action_reserves_the_actor_without_seating_a_committee_chair() {
+    let store = Arc::new(MemoryStore::new());
+    store
+        .append(
+            NewEvent::new(committee(), Kind::Note, Address::Speaker, "old desk")
+                .with_meta(meta::ACTED_BY, json!("former")),
+        )
+        .await
+        .unwrap();
+    // Metadata on ordinary events carries no authority.
+    store
+        .append(note("alice").with_meta(meta::ACTED_BY, json!("newcomer")))
+        .await
+        .unwrap();
+    let denied = Server::start(sole_speaker_config("former"), store.clone()).await;
+    assert!(matches!(denied, Err(ServerError::Config(_))));
+    assert_eq!(store.registry_value("seat:former").await.unwrap(), None);
+
+    let server = TestServer::start_with(store, None).await;
+    let hub = &server.running.hub;
+    assert_eq!(hub.roster_now().owner_of(&path("former")), None);
+    assert_eq!(server.act_as(ALICE, "former").await, StatusCode::FORBIDDEN);
+    assert!(hub.committee_agents(&committee()).await.unwrap().is_empty());
+    assert_eq!(server.act_as(ALICE, "newcomer").await, StatusCode::OK);
+    assert_eq!(
+        hub.chair(&committee()).await.unwrap().chair,
+        Some(path("newcomer"))
+    );
+    server.running.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_new_speaker_claim_survives_restart_without_prior_activity() {
+    let store = Arc::new(MemoryStore::new());
+    store.append(note("unrelated")).await.unwrap();
+    for _ in 0..2 {
+        let server = Server::start(sole_speaker_config("fresh"), store.clone())
+            .await
+            .unwrap();
+        assert_eq!(
+            server.hub.roster_now().owner_of(&path("fresh")),
+            Some(&name("robot"))
+        );
+        server.shutdown().await.unwrap();
+        assert_eq!(
+            store.registry_value("seat:fresh").await.unwrap(),
+            Some(json!({"owner":"robot"}))
+        );
+    }
+    let mut changed = sole_speaker_config("fresh");
+    changed.roster.principals = vec![Principal::new(name("alice"))];
+    changed.tokens = vec![TokenConfig::with_token(name("alice"), ALICE)];
+    assert!(matches!(
+        Server::start(changed, store).await,
+        Err(ServerError::Config(_))
+    ));
+}
+
+#[tokio::test]
+async fn missing_speaker_owner_requires_explicit_repair_and_releases_sqlite() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = Arc::new(
+        SqliteStore::open(temp.path().join("speaker.db"))
+            .await
+            .unwrap(),
+    );
+    store.append(note("former")).await.unwrap();
+    let config = sole_speaker_config("former");
+    let prebuilt = config.roster().unwrap();
+    let denied = Server::builder(config, store.clone())
+        .roster(prebuilt)
+        .start()
+        .await;
+    assert!(matches!(denied, Err(ServerError::Config(_))));
+    assert_eq!(store.registry_value("seat:former").await.unwrap(), None);
+    let mut repaired = sole_speaker_config("former");
+    repaired.roster.agents.push(seated("former", "robot"));
+    let server = Server::start(repaired, store.clone()).await.unwrap();
+    assert_eq!(
+        server.hub.roster_now().owner_of(&path("former")),
+        Some(&name("robot"))
+    );
+    server.shutdown().await.unwrap();
+    store.close().await.unwrap();
 }
 
 async fn office(store: Arc<dyn LogStore>) -> TestServer {
