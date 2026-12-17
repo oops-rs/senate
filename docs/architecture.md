@@ -435,6 +435,57 @@ question routing (`senate_core::triage`, [Built-in session decoupling](builtin-s
   bridges hold unruled `question`s briefly for a verdict (falling back to
   `unsure` on timeout).
 
+### Delegating a request to local workers
+
+Ordinary approval covers its named request only. A person can instead
+approve a request addressed to their current committee chair and a list of
+child requests together. Run `senate thread authorize 42 --committee ledger
+--delegate plan.json` from a personal terminal. Review the entire plan first.
+For example, replace the expiry below with a UTC time within the next 24 hours.
+
+```json
+{
+  "expires_at": "2026-12-17T10:00:00Z",
+  "children": [
+    {"scope": "SDK tests", "worker": {"seat": "tester"}, "body": "Run the SDK tests."},
+    {"scope": "GUI tests", "worker": "any_owned", "body": "Run the GUI tests."}
+  ]
+}
+```
+
+Each entry permits one request. A plan has one to eight entries, so at most
+eight children can be in flight. Slots are never recycled. A named seat uses
+its primary name. `any_owned` lets the chair select a different agent of the
+same person seated on this committee, including one seated after approval.
+Only the human owner can grant this authority. A proxy cannot issue it.
+
+The chair uses MCP `ask` with `request=true` for a seated worker, or `spawn`
+with an initial prompt for a new one. Both accept
+`delegation={"committee":"ledger","parent":42,"slot":0}`. Slots start at
+zero. The body or prompt must match the approved text exactly. Starting a
+session still requires ordinary spawn authority. The bridge submits its
+prompt separately after launch. If submission fails, use the returned seat
+with `ask` or retry the same spawn attempt. An assignment of mailbox
+responsibility alone confers no execution authority.
+
+The committee writer checks the direct grant on the parent thread,
+the current chair, both seats, human ownership, scope and expiry. A valid
+parent with a scope mismatch produces an ordinary request requiring human
+review. Unverified callers and expired or revoked plans are refused.
+The server writes `meta.delegation` only for display. A covered child
+carries a separate `execution_auth` in mode `delegated`, bound to one
+parent decision, slot, chair and recipient. It grants no rights to delegate
+further, cross committees, appoint roles or issue action dispatches.
+The scope limits what Senate can dispatch. It does not restrict what
+a worker's operating system or development tools can do.
+
+Run `senate thread authorize 42 --committee ledger --revoke-delegation`
+to append a revocation on the parent thread. A takeover, archive or later
+suspension of the parent also stops pending handoffs. Retries pass the same
+checks, including after restart. The machine checks before automatic wake
+and before push or hook handoff. A2A checks again after writing processing
+status. Revocation cannot recall work already handed over.
+
 ## Escalation
 
 An agent hands a task thread to a person with `escalate` (a `status`:

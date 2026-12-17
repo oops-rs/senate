@@ -181,6 +181,7 @@ pub(crate) fn router(state: AppState) -> Router {
             get(batch_context),
         )
         .route("/v1/committees/{committee}/seat-grants", get(seat_grants))
+        .route("/v1/committees/{committee}/delegation", get(delegation))
         .route(
             "/v1/committees/{committee}/checkpoints/latest",
             get(latest_checkpoint),
@@ -495,6 +496,30 @@ async fn batch_context(
         people: roster.human_people(),
         agents: roster.agents(),
     }))
+}
+
+#[derive(serde::Deserialize)]
+struct DelegationQuery {
+    seq: senate_core::Seq,
+}
+
+async fn delegation(
+    State(state): State<AppState>,
+    person: Person,
+    caller: CallerCommittee,
+    path: Result<Path<String>, PathRejection>,
+    params: Result<Query<DelegationQuery>, QueryRejection>,
+) -> Result<Json<Option<senate_core::DelegationPermit>>, ApiFailure> {
+    let committee = committee_path(path)?;
+    state
+        .require_committee_access(&person, &committee, caller.0.as_ref())
+        .await?;
+    Ok(Json(
+        state
+            .hub
+            .delegation(&committee, query(params)?.seq, &person.0)
+            .await?,
+    ))
 }
 
 /// `GET .../seat-grants`: folded seat grants on a committee.

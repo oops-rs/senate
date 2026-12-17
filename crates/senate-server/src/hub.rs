@@ -2277,6 +2277,19 @@ impl ServerHub {
         Ok(info)
     }
 
+    pub(crate) async fn delegation(
+        &self,
+        committee: &CommitteeId,
+        seq: Seq,
+        owner: &Name,
+    ) -> Result<Option<senate_core::DelegationPermit>, HubError> {
+        self.ask_writer(committee, |reply| {
+            CommitteeMsg::Delegation(seq, owner.clone(), reply)
+        })
+        .await?
+        .map_err(log_error)
+    }
+
     /// Internal producers deliberately deduplicate by event ID alone.
     async fn commit(&self, event: NewEvent) -> Result<Appended, HubError> {
         self.commit_scoped(event, None).await
@@ -2868,7 +2881,12 @@ impl AppendReceipt {
         let decision = self.command && event.kind == Kind::Decision;
         let grant = self.command
             && (event.meta.contains_key(meta::EXECUTION_REFUSED)
-                || (event.thread.is_some() && event.meta.contains_key(meta::EXECUTION_AUTH)));
+                || event.meta.contains_key(meta::DELEGATION_REVOKED)
+                || (event.thread.is_some() && event.meta.contains_key(meta::EXECUTION_AUTH))
+                || matches!(
+                    senate_core::ExecutionAuthPayload::of_new(&event).map(|a| a.mode),
+                    Some(senate_core::ExecutionAuthMode::Delegated { .. })
+                ));
         if event.id == self.id || decision || grant {
             let redirected = event.committee != self.committee || event.id != self.id;
             if redirected

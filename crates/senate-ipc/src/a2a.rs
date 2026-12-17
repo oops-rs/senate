@@ -43,6 +43,13 @@ impl SenateApi for ApiClient {
         }
         Ok(events)
     }
+    async fn delegation(
+        &self,
+        committee: &CommitteeId,
+        seq: Seq,
+    ) -> anyhow::Result<Option<senate_core::DelegationPermit>> {
+        Ok(self.delegation(committee, seq).await?)
+    }
     async fn heartbeat(
         &self,
         committee: &CommitteeId,

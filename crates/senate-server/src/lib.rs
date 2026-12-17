@@ -61,6 +61,7 @@ mod actors;
 mod auth;
 mod chairs;
 mod config;
+mod delegation;
 pub mod embedded;
 #[cfg(feature = "http")]
 mod http;

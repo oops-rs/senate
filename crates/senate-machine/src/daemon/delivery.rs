@@ -491,7 +491,9 @@ impl Shared {
                     {
                         wakes
                             .entry(s.agent.clone())
-                            .or_insert_with(|| s.session_id.clone());
+                            .or_insert_with(|| (s.session_id.clone(), Vec::new()))
+                            .1
+                            .push(item);
                     }
                 }
                 Route::To(s) => plan.entry(s.session_id.clone()).or_default().push(item),
@@ -592,7 +594,22 @@ impl Shared {
             items.sort_by_key(QueueItem::key);
             again |= self.deliver_to(session, items).await?;
         }
-        for (agent, sid) in wakes {
+        for (agent, (sid, items)) in wakes {
+            // Another delivery can suspend after routing. Check delegated
+            // work here and again before the woken session receives it.
+            if items
+                .iter()
+                .all(|i| senate_core::delegation::grant_id(&i.event).is_some())
+            {
+                let (ready, checks) = self.recheck_batches(items).await?;
+                let keys = ready.iter().map(QueueItem::key).collect();
+                if checks
+                    .claim(self, keys, |current| Ok(current.to_vec()))?
+                    .is_empty()
+                {
+                    continue;
+                }
+            }
             let name = AliasName::bare(agent.clone());
             if let Err(error) =
                 on_heap(|| self.wake(&name, hibernation::Trigger::Message(&sid))).await

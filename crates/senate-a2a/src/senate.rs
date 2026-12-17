@@ -85,6 +85,13 @@ pub trait SenateApi: Send + Sync {
         let _ = (committee, query);
         Err(anyhow!("batch_context is not supported by this SenateApi"))
     }
+    async fn delegation(
+        &self,
+        _committee: &CommitteeId,
+        _seq: Seq,
+    ) -> anyhow::Result<Option<senate_core::DelegationPermit>> {
+        Err(anyhow!("delegation is not supported by this SenateApi"))
+    }
     /// `GET .../seat-grants`: folded seat grants on `committee`.
     async fn seat_grants(
         &self,
@@ -381,6 +388,21 @@ impl SenateApi for HttpSenate {
         Ok(checked(response, "batch_context").await?.json().await?)
     }
 
+    async fn delegation(
+        &self,
+        committee: &CommitteeId,
+        seq: Seq,
+    ) -> anyhow::Result<Option<senate_core::DelegationPermit>> {
+        let response = self
+            .authed(
+                self.http
+                    .get(self.url(&api::delegation_path(committee, seq))),
+            )
+            .send()
+            .await
+            .context("checking delegation")?;
+        Ok(checked(response, "delegation").await?.json().await?)
+    }
     async fn seat_grants(
         &self,
         committee: &CommitteeId,

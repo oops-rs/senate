@@ -477,6 +477,13 @@ pub struct ExecutionAuthPayload {
 pub enum ExecutionAuthMode {
     /// Confirmed directly by the human principal via signed App / Touch ID.
     Direct,
+    /// One approved child of a direct human decision in this committee.
+    Delegated {
+        parent: Seq,
+        grant_id: EventId,
+        slot: u8,
+        worker: crate::SenatorName,
+    },
     /// Issued by the server under an active standing mandate.
     Joint { name: CommitteeId },
     /// Issued by a Secretary holding an active execution proxy grant from the Speaker.
@@ -514,7 +521,8 @@ impl ExecutionAuthPayload {
                         .is_some_and(|from| match &auth.mode {
                             ExecutionAuthMode::Direct => from.name() == &auth.authorized_by,
                             ExecutionAuthMode::SecretaryProxy { secretary } => from == secretary,
-                            ExecutionAuthMode::Joint { .. } => false,
+                            ExecutionAuthMode::Joint { .. }
+                            | ExecutionAuthMode::Delegated { .. } => false,
                         }))
         })
     }
@@ -531,6 +539,7 @@ impl ExecutionAuthPayload {
     /// Wire name of the authorization mode.
     pub fn mode_wire(&self) -> &'static str {
         match &self.mode {
+            ExecutionAuthMode::Delegated { .. } => "delegated",
             ExecutionAuthMode::Direct => "direct",
             ExecutionAuthMode::Joint { .. } => "joint",
             ExecutionAuthMode::SecretaryProxy { .. } => "secretary_proxy",
@@ -541,6 +550,10 @@ impl ExecutionAuthPayload {
     pub fn badge(&self, locale: Locale) -> String {
         let who = Address::senior(&self.authorized_by).in_text();
         match &self.mode {
+            ExecutionAuthMode::Delegated { parent, .. } => locale.pick(
+                format!("由 {who} 在 #{parent} 授权委派"),
+                format!("delegated under {who}'s approval of #{parent}"),
+            ),
             ExecutionAuthMode::Joint { name } => crate::joint::JointProvenance {
                 name: name.clone(),
                 authorized_by: Address::senior(&self.authorized_by),
@@ -866,6 +879,11 @@ pub mod meta {
     pub const JOINT_RECIPIENT: &str = "joint_recipient";
     pub const JOINT_AUTHORIZER: &str = "joint_authorizer";
     pub const EXECUTION_AUTH: &str = "execution_auth";
+    pub const DELEGATION: &str = "delegation";
+    /// Parent seq for a scope mismatch. Forces the human review path.
+    pub const DELEGATION_PENDING: &str = "delegation_pending";
+    pub const DELEGATION_PLAN: &str = "delegation_plan";
+    pub const DELEGATION_REVOKED: &str = "delegation_revoked";
     /// On a person's `note` in an evaluation's thread: a
     /// [`BatchPlan`](crate::batch_plan::BatchPlan), the person's typed,
     /// scoped grant for an agent's batch dispatches. Only a person writes it,

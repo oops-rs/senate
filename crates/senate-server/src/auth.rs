@@ -136,6 +136,12 @@ pub(crate) struct Proof {
 pub(crate) enum Grant {
     /// Acting for the Speaker's office as this senator.
     Office(senate_core::SenatorName),
+    Delegation {
+        owner: Name,
+        chair: senate_core::SenatorName,
+        worker: Option<senate_core::SenatorName>,
+        expires_at: chrono::DateTime<chrono::Utc>,
+    },
     /// A desk secretary's execution proxy, issued by this person.
     Proxy {
         secretary: senate_core::SenatorName,
@@ -144,8 +150,22 @@ pub(crate) enum Grant {
 }
 
 impl Grant {
-    fn holds(&self, roster: &senate_core::Roster, person: &Name) -> bool {
+    pub(crate) fn holds(&self, roster: &senate_core::Roster, person: &Name) -> bool {
         match self {
+            Self::Delegation {
+                owner,
+                chair,
+                worker,
+                expires_at,
+            } => {
+                person == owner
+                    && roster.principal(owner).is_some_and(|p| p.kind.is_person())
+                    && roster.owner_of(chair) == Some(owner)
+                    && worker
+                        .as_ref()
+                        .is_none_or(|seat| seat != chair && roster.owner_of(seat) == Some(owner))
+                    && chrono::Utc::now() < *expires_at
+            }
             Self::Office(acted_by) => roster.may_act_for_office(person, acted_by),
             Self::Proxy {
                 secretary,
@@ -189,8 +209,7 @@ pub(crate) fn rely(grant: Grant) {
 }
 
 pub(crate) const REVOKED: &str = "bearer no longer identifies the admitted principal";
-pub(crate) const GRANT_LAPSED: &str =
-    "the office or execution proxy grant this write relied on is no longer current";
+pub(crate) const GRANT_LAPSED: &str = "the grant this write relied on is no longer current";
 
 tokio::task_local! {
     static REQUEST: OnceLock<Arc<Proof>>;

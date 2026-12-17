@@ -897,7 +897,8 @@ fn execution_auth_words(
 ) -> (String, String) {
     let who = Address::senior(&auth.authorized_by).in_text();
     let via = match &auth.mode {
-        senate_core::ExecutionAuthMode::Joint { .. } => auth.badge(locale),
+        senate_core::ExecutionAuthMode::Joint { .. }
+        | senate_core::ExecutionAuthMode::Delegated { .. } => auth.badge(locale),
         senate_core::ExecutionAuthMode::Direct => match locale {
             Locale::Zh => format!("已由 {who} 当面确认授权执行"),
             Locale::En => format!("execution authorized directly by {who}"),
@@ -1049,6 +1050,16 @@ pub fn footer(event: &Event, me: &Reader, locale: Locale) -> Option<String> {
     };
     let escalate = format!("mcp__senate__escalate(thread={root}, to=…)");
     if let Some(auth) = verified_execution_grant(event, me) {
+        if let Some(plan) = event.meta.get(meta::DELEGATION_PLAN)
+            && matches!(auth.mode, senate_core::ExecutionAuthMode::Direct)
+        {
+            let committee = &event.committee;
+            let example = serde_json::json!({"committee":committee,"parent":root,"slot":0});
+            return Some(locale.pick(
+                format!("↳ 本人已批准 #{root} 和下列子任务。仅按计划使用 ask(request=true) 或 spawn，传入 delegation={example}，slot 从 0 开始，body 或 prompt 必须与计划完全一致。启动会话仍需独立权限。完成后用 {answer} 回复。\n{plan}"),
+                format!("↳ Person approved #{root} and the listed child requests. Use ask(request=true) or spawn with delegation={example}, a zero-based slot and the exact approved body or prompt. Spawn still requires independent permission. Report with {answer}.\n{plan}"),
+            ));
+        }
         let (via, note) = execution_auth_words(&auth, locale);
         return Some(match locale {
             Locale::Zh => format!(
@@ -1060,6 +1071,17 @@ pub fn footer(event: &Event, me: &Reader, locale: Locale) -> Option<String> {
                 event.committee
             ),
         });
+    }
+    if let Some(auth) = verified_execution_auth(event, me)
+        && matches!(auth.mode, senate_core::ExecutionAuthMode::Delegated { .. })
+    {
+        let badge = auth.badge(locale);
+        return Some(locale.pick(
+            format!("↳ {badge}。只执行本项任务，不能再次委派。完成后用 {answer} 回复。"),
+            format!(
+                "↳ {badge}. Execute only this request. No further delegation. Report with {answer}."
+            ),
+        ));
     }
     if is_forwarded_request(event) && !unsure(event) {
         if let Some(auth) = verified_execution_auth(event, me) {

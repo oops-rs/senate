@@ -577,6 +577,18 @@ pub(crate) fn request_reason(
                 format!("转发并授权 {committee} #{thread} 给 {to}"),
                 format!("Forward and authorize {committee} #{thread} for {to}"),
             ),
+            senate_core::api::ThreadOperation::AuthorizeDelegation { plan } => {
+                let count = plan.children.len();
+                let until = plan.expires_at;
+                locale.pick(
+                    format!("授权执行 {committee} #{thread} 并允许委派 {count} 项任务，有效至 {until}"),
+                    format!("Authorize {committee} #{thread} and {count} delegated requests until {until}"),
+                )
+            }
+            senate_core::api::ThreadOperation::RevokeDelegation => locale.pick(
+                format!("撤销 {committee} #{thread} 的委派"),
+                format!("Revoke delegation for {committee} #{thread}"),
+            ),
             senate_core::api::ThreadOperation::Authorize { refuse: true } => locale.pick(
                 format!("拒绝授权 {committee} #{thread}"),
                 format!("Refuse execution authorization for {committee} #{thread}"),

@@ -21,6 +21,16 @@ released or cancel an admitted storage operation. A client that loses the
 reply should retry the same operation with its original ID and current
 credentials. Local bridges use their own process identity checks.
 
+An optional [delegation plan](architecture.md#delegating-a-request-to-local-workers)
+records the exact child prompts, eligible seats, summaries and expiry on the
+parent committee log. They are visible to readers of that committee, even
+for unused entries. Before waking a worker or handing off a request, the
+bridge or A2A seat checks `GET /v1/committees/{committee}/delegation?seq={seq}`
+on the configured Senate server. The check sends the committee and event
+number with normal authentication. It returns only the current owner's
+event and grant IDs, seat, owner and expiry, or no permit. It contacts no
+additional service.
+
 ## Local session context
 
 [Context observation](context.md) is on by default. Senate reads metadata

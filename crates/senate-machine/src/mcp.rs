@@ -183,7 +183,51 @@ struct CardParams {
 
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 #[schemars(crate = "rmcp::schemars")]
+#[serde(deny_unknown_fields)]
+pub struct DelegationParams {
+    /// Current committee of the chair.
+    committee: String,
+    /// Root seq of a person-approved delegable request.
+    parent: u64,
+    /// Zero-based index of the approved child request.
+    slot: u8,
+}
+
+impl DelegationParams {
+    fn command(
+        self,
+        session: SessionSelector,
+        worker: senate_core::SenatorName,
+        body: String,
+        id: EventId,
+    ) -> Result<Request, String> {
+        if session == SessionSelector::default() || self.parent == 0 || body.trim().is_empty() {
+            return Err("delegation needs a chair session, a parent root and a prompt".into());
+        }
+        Ok(Request::ThreadMutate {
+            session,
+            committee: self
+                .committee
+                .parse::<CommitteeId>()
+                .map_err(|e| e.to_string())?,
+            thread: Seq(self.parent),
+            id,
+            operation: senate_core::api::ThreadOperation::Delegate {
+                worker,
+                slot: self.slot,
+                body,
+            },
+        })
+    }
+}
+
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[schemars(crate = "rmcp::schemars")]
 pub struct AskParams {
+    /// For a new request to one named worker, use the exact approved body.
+    /// Scope mismatches go to the person for approval.
+    #[serde(default)]
+    pub delegation: Option<DelegationParams>,
     /// Who to ask: `senator::codex`, `codex` or `senator::*`;
     /// comma-separated for several.
     pub to: String,
@@ -566,6 +610,7 @@ fn launch_request(
     locale: Locale,
 ) -> Result<Request, String> {
     let SpawnLaunchParams {
+        delegation: None,
         worktree,
         base,
         branch,
@@ -583,7 +628,10 @@ fn launch_request(
         secretary,
         prompt,
         machine,
-    } = args;
+    } = args
+    else {
+        return Err("delegated prompts must use the thread operation".into());
+    };
     let (runtime, profile) = match profile {
         Some(name) => (None, Some(crate::ipc::SpawnProfile { name, runtime })),
         None => (runtime, None),
@@ -663,6 +711,10 @@ fn stop_request(
 #[serde(deny_unknown_fields)]
 #[schemars(crate = "rmcp::schemars", inline)]
 struct SpawnLaunchParams {
+    /// Send the exact approved prompt as a scoped child after normal spawn
+    /// admission. This grants no authority to start or appoint a session.
+    #[serde(default)]
+    delegation: Option<DelegationParams>,
     /// Isolated worktree name under the configured worktree root.
     worktree: Option<String>,
     /// Starting ref for a new worktree branch (default HEAD).
@@ -2294,6 +2346,20 @@ impl SenateMcp {
     async fn ask(&self, params: Parameters<AskParams>) -> Result<String, String> {
         let p = params.0;
         let l = self.locale;
+        if let Some(delegation) = p.delegation {
+            if !p.request || p.thread.is_some() || p.refs.is_some() {
+                return Err("delegation requires a new request without refs".into());
+            }
+            let posted = self
+                .append(delegation.command(
+                    self.selector.clone(),
+                    parse_senator(&p.to)?,
+                    p.body,
+                    EventId::new(),
+                )?)
+                .await?;
+            return serde_json::to_string_pretty(&posted).map_err(|e| e.to_string());
+        }
         let refs = p.refs.map(|r| Refs {
             path: r.path,
             commit: r.commit,
@@ -3600,8 +3666,33 @@ impl SenateMcp {
         let client = self
             .clone()
             .with_call_timeout(self.call_timeout.max(crate::host::REQUEST_TIMEOUT));
+        // Starting a session and authorizing its prompt are independent.
+        // A retried spawn receipt must still go through current thread
+        // admission before returning a child request.
+        let mut child = None;
         let request = match params.0 {
-            SpawnParams::Spawn(args) => launch_request(session, *args, self.locale)?,
+            SpawnParams::Spawn(mut args) => {
+                if let Some(delegation) = args.delegation.take() {
+                    if delegation.committee != args.committee
+                        || args.chair
+                        || args.secretary
+                        || delegation.parent == 0
+                    {
+                        return Err("delegate to an ordinary worker in the parent committee".into());
+                    }
+                    let body = args
+                        .prompt
+                        .take()
+                        .filter(|s| !s.trim().is_empty())
+                        .ok_or("delegation requires a prompt")?;
+                    let attempt = args
+                        .attempt_id
+                        .get_or_insert_with(ipc::new_spawn_attempt_id);
+                    let id = EventId::derived(0, &format!("spawn-prompt:{attempt}"));
+                    child = Some((delegation, body, id));
+                }
+                launch_request(session, *args, self.locale)?
+            }
             SpawnParams::Restore {
                 senator,
                 model,
@@ -3623,12 +3714,23 @@ impl SenateMcp {
                 return serde_json::to_string_pretty(&reply).map_err(|error| error.to_string());
             }
         };
-        let reply: SpawnReply = if matches!(request, Request::Spawn { .. }) {
+        let mut reply: SpawnReply = if matches!(request, Request::Spawn { .. }) {
             ipc::request_spawn(&client.daemon_socket, &request, client.call_timeout).await
         } else {
             client.call(&request).await
         }
         .map_err(|error| describe(error, self.locale))?;
+        if let Some((delegation, body, id)) = child {
+            if reply.committee.as_str() != delegation.committee {
+                return Err("spawn returned another committee, no prompt sent".into());
+            }
+            let command =
+                delegation.command(self.selector.clone(), reply.senator.clone(), body, id)?;
+            let posted = self.append(command).await.map_err(|e| {
+                format!("{} started, child request unconfirmed: {e}", reply.senator)
+            })?;
+            reply.request = Some(posted.seq);
+        }
         serde_json::to_string_pretty(&reply).map_err(|error| error.to_string())
     }
 
@@ -6347,6 +6449,7 @@ mod tests {
             .with_call_timeout(Duration::from_millis(300));
         let text = server
             .ask(Parameters(AskParams {
+                delegation: None,
                 to: "senator::claude".into(),
                 body: "which header?".into(),
                 refs: None,
@@ -6396,6 +6499,61 @@ mod tests {
         (path, seen)
     }
 
+    #[tokio::test]
+    async fn delegation_spawn_and_ask_issue_only_scoped_thread_commands() {
+        if crate::testenv::code_identity() {
+            return;
+        }
+        use serde_json::json;
+        let dir = tempfile::tempdir().unwrap();
+        let (path, seen) = recording_daemon(
+            dir.path(),
+            json!({
+                "committee":"refund-v2","senator":"worker","session_id":"worker-session",
+                "seq":17,"to":["senator::worker"],"duplicate":false
+            }),
+        );
+        let server = SenateMcp::new(
+            path,
+            SessionSelector {
+                session_id: Some("lead-session".into()),
+                claude_pid: None,
+            },
+        );
+        let delegation = json!({"committee":"refund-v2","parent":7,"slot":1});
+        let spawn = serde_json::from_value(
+            json!({"action":"spawn","committee":"refund-v2","cwd":dir.path(),
+            "runtime":"codex","prompt":"test GUI","delegation":delegation}),
+        )
+        .unwrap();
+        let reply = server.spawn(Parameters(spawn)).await.unwrap();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&reply).unwrap()["request"],
+            17
+        );
+        let ask = serde_json::from_value(
+            json!({"request":true,"to":"worker","body":"test GUI","delegation":delegation}),
+        )
+        .unwrap();
+        server.ask(Parameters(ask)).await.unwrap();
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 3);
+        assert!(seen[0]["prompt"].is_null());
+        for req in &seen[1..] {
+            let Request::ThreadMutate {
+                thread, operation, ..
+            } = serde_json::from_value(req.clone()).unwrap()
+            else {
+                panic!("unscoped request")
+            };
+            assert_eq!(thread, Seq(7));
+            assert_eq!(
+                json!(operation),
+                json!({"action":"delegate","slot":1,"worker":"worker","body":"test GUI"})
+            );
+        }
+    }
+
     /// `ask` with `thread` follows up in that thread (an opener asking for
     /// changes), rather than an `answer` that would settle its own thread.
     #[tokio::test]
@@ -6413,6 +6571,7 @@ mod tests {
         let server = SenateMcp::new(path, SessionSelector::default());
         let text = server
             .ask(Parameters(AskParams {
+                delegation: None,
                 to: "codex".into(),
                 body: "Please also cover the retry path.".into(),
                 refs: None,
@@ -6434,6 +6593,7 @@ mod tests {
         // A follow-up stays on this committee.
         let err = server
             .ask(Parameters(AskParams {
+                delegation: None,
                 to: "ledger::codex".into(),
                 body: "?".into(),
                 refs: None,

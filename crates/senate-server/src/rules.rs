@@ -64,7 +64,11 @@ const STATE_KINDS: [Kind; 6] = [
 /// the Speaker writes (triage, level, work runs, provisional answers,
 /// takeover), and an external bot seat change. [`meta::BOT_CALL_ID`] is
 /// not one: it only correlates a solicited bot reply with its call.
-pub(crate) const STATE_KEYS: [&str; 24] = [
+pub(crate) const STATE_KEYS: [&str; 28] = [
+    meta::DELEGATION,
+    meta::DELEGATION_PENDING,
+    meta::DELEGATION_PLAN,
+    meta::DELEGATION_REVOKED,
     meta::DIGEST,
     meta::MEMORY,
     meta::BINDING,

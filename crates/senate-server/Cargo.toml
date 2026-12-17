@@ -115,6 +115,10 @@ name = "continuity"
 required-features = ["http"]
 
 [[test]]
+name = "delegation"
+required-features = ["http"]
+
+[[test]]
 name = "deterministic_lifecycle"
 required-features = ["http"]
 

@@ -142,6 +142,11 @@ pub(crate) enum CommitteeMsg {
     IsArchived(RpcReplyPort<Option<Seq>>),
     /// Read behind any pending append, even if its RPC caller was cancelled.
     ReadEffect(Seq, RpcReplyPort<Result<Option<Event>, LogError>>),
+    Delegation(
+        Seq,
+        Name,
+        RpcReplyPort<Result<Option<senate_core::DelegationPermit>, LogError>>,
+    ),
     /// Archive or unarchive the committee (the Speaker in person, checked
     /// by the caller). Refused while an agent is connected to it.
     SetArchive {
@@ -266,6 +271,92 @@ pub(crate) struct CommitteeState {
 pub(crate) struct CommitteeActor;
 
 impl CommitteeState {
+    /// Serialized with revocations and seat changes. Read the durable
+    /// thread even on duplicate admission and after a lost append reply.
+    async fn delegation_permit(
+        &self,
+        event: &Event,
+        parent: Seq,
+        issuing: bool,
+    ) -> Result<Option<senate_core::DelegationPermit>, LogError> {
+        let mut history = self.args.store.thread(&self.args.committee, parent).await?;
+        if issuing && !history.iter().any(|e| e.id == event.id) {
+            if history
+                .iter()
+                .any(|e| senate_core::ExecutionAuthPayload::grant_of(e).is_some())
+            {
+                return Ok(None);
+            }
+            history.push(event.clone());
+        }
+        let Some(mandate) = crate::delegation::Mandate::read(&history) else {
+            return Ok(None);
+        };
+        if self.archive.archived().is_some() || !self.visibility.allows_person(&mandate.owner) {
+            return Ok(None);
+        }
+        Ok(mandate.permit(
+            event,
+            &history,
+            &self.args.seats.snapshot(),
+            self.chair.chair().map(|(seat, _)| seat),
+            |seat| self.joined.contains(seat),
+        ))
+    }
+
+    async fn delegation(
+        &self,
+        seq: Seq,
+        owner: &Name,
+    ) -> Result<Option<senate_core::DelegationPermit>, LogError> {
+        let Some(event) = self.args.store.get(&self.args.committee, seq).await? else {
+            return Ok(None);
+        };
+        let Some(auth) = senate_core::ExecutionAuthPayload::of(&event) else {
+            return Ok(None);
+        };
+        let Some(parent) = crate::delegation::parent(
+            &auth,
+            event.thread,
+            event.meta.contains_key(senate_core::meta::DELEGATION_PLAN),
+        ) else {
+            return Ok(None);
+        };
+        if &auth.authorized_by != owner {
+            return Ok(None);
+        }
+        self.delegation_permit(&event, parent, false).await
+    }
+
+    async fn check_delegation(&self, event: &NewEvent) -> Result<(), LogError> {
+        let Some(auth) = senate_core::ExecutionAuthPayload::of_new(event) else {
+            return Ok(());
+        };
+        let issuing = event.meta.contains_key(senate_core::meta::DELEGATION_PLAN);
+        let Some(parent) = crate::delegation::parent(&auth, event.thread, issuing) else {
+            return Ok(());
+        };
+        let mut candidate = event
+            .clone()
+            .into_event(self.fanned.next(), senate_log::now());
+        if issuing
+            && let Some(stored) = self
+                .args
+                .store
+                .get_by_id(&event.committee, &event.id)
+                .await?
+        {
+            if !AppendReceipt::matches(event.clone(), &stored) {
+                return Err(LogError::Invalid(APPEND_CONFLICT.into()));
+            }
+            candidate = stored;
+        }
+        self.delegation_permit(&candidate, parent, issuing)
+            .await?
+            .ok_or_else(|| LogError::Invalid(crate::delegation::LAPSED.into()))?;
+        Ok(())
+    }
+
     async fn proxy(
         &mut self,
         myself: &ActorRef<CommitteeMsg>,
@@ -1422,6 +1513,10 @@ impl Actor for CommitteeActor {
                         return Ok(());
                     }
                 }
+                if let Err(error) = state.check_delegation(&event).await {
+                    reply_or_log(reply, Err(error));
+                    return Ok(());
+                }
                 // An asynchronous verifier can consume the remainder of a lease.
                 if let Some((_, lease_until, _)) = &expected
                     && senate_log::now() >= *lease_until
@@ -1521,6 +1616,9 @@ impl Actor for CommitteeActor {
                 seats.sort_by_key(|(_, seq)| std::cmp::Reverse(*seq));
                 seats.truncate(12);
                 reply_or_log(reply, seats);
+            }
+            CommitteeMsg::Delegation(seq, owner, reply) => {
+                reply_or_log(reply, state.delegation(seq, &owner).await);
             }
             CommitteeMsg::ReadEffect(seq, reply) => {
                 reply_or_log(

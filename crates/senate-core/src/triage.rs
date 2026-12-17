@@ -231,8 +231,11 @@ pub fn deterministic_root_triage(
         );
     }
     if event.kind == Kind::Request {
-        if let Some(matched) =
-            authorize_seat_grant_event(event, seat_grants, roster, committee_agents, now)
+        // The chair explicitly submitted this as scoped work. If it
+        // missed that scope, do not silently switch to another grant.
+        if !event.meta.contains_key(meta::DELEGATION_PENDING)
+            && let Some(matched) =
+                authorize_seat_grant_event(event, seat_grants, roster, committee_agents, now)
         {
             return Some(ruled_triage(
                 TriageVerdict::Agent,

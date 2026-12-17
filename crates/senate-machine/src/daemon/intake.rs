@@ -891,6 +891,15 @@ impl Shared {
             }
             changed = true;
         }
+        if let Some(id) = event
+            .meta
+            .get(meta::DELEGATION_REVOKED)
+            .and_then(|value| serde_json::from_value::<EventId>(value.clone()).ok())
+        {
+            let _ = lock(&self.seat_revocations).send((event.committee.clone(), id));
+            self.batch_recheck_due(Instant::now());
+            changed = true;
+        }
         // A shared verdict can name several seats' grants. Only the
         // authoritative per-seat delivery check can refuse this copy.
         if let Some(revoke) = senate_core::SeatGrantRevocation::verified(event, &self.people()) {
@@ -2646,6 +2655,7 @@ mod tests {
         preparation: Mutex<Option<Arc<Notify>>>,
         checking_proxy: Mutex<Option<Arc<Notify>>>,
         me: Mutex<serde_json::Value>,
+        delegation: Mutex<serde_json::Value>,
         seat_grants: Mutex<serde_json::Value>,
         events: Mutex<Vec<Event>>,
     }
@@ -2664,6 +2674,7 @@ mod tests {
                 "people": ["alice", "bob"],
                 "triaged": true,
             })),
+            delegation: Mutex::new(serde_json::Value::Null),
             seat_grants: Mutex::new(serde_json::json!({
                 "committee": "project",
                 "head": 0,
@@ -2709,6 +2720,7 @@ mod tests {
                         }
                         lock(&mock.me).to_string()
                     }
+                    "/v1/committees/project/delegation" => lock(&mock.delegation).to_string(),
                     "/v1/committees/project/seat-grants" => lock(&mock.seat_grants).to_string(),
                     "/v1/committees/project/events" => {
                         let after = request
@@ -2801,6 +2813,68 @@ mod tests {
             shared
                 .store
                 .item(&agent, &project, desk.seq)?
+                .unwrap()
+                .status,
+            ItemStatus::Cancelled
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn delegation_checked_after_sleep_and_again_at_claim() -> anyhow::Result<()> {
+        let home = tempfile::tempdir()?;
+        let (shared, _, mock) = auth_recheck_fixture(home.path(), Timing::default());
+        let worker: SenatorName = "worker".parse()?;
+        let project: CommitteeId = "project".parse()?;
+        let grant_id = EventId::new();
+        let now = chrono::Utc::now();
+        let auth = senate_core::ExecutionAuthPayload {
+            authorized_by: "alice".parse()?,
+            target_event_id: None,
+            note: None,
+            mode: senate_core::ExecutionAuthMode::Delegated {
+                parent: Seq(1),
+                grant_id: grant_id.clone(),
+                slot: 0,
+                worker: worker.clone(),
+            },
+        };
+        let event = NewEvent::new(
+            project.clone(),
+            Kind::Request,
+            Address::senator(&"lead".parse()?),
+            "test SDK",
+        )
+        .to(Address::senator(&worker))
+        .with_meta(meta::EXECUTION_AUTH, auth.value())
+        .into_event(Seq(3), now);
+        shared.store.enqueue(&worker, &event)?;
+        let item = shared.store.item(&worker, &project, event.seq)?.unwrap();
+        *lock(&mock.delegation) = serde_json::json!({"event_id":event.id,"grant_id":grant_id,"seat":worker,
+            "owner":"alice","expires_at":now+chrono::Duration::hours(1)});
+        let (ready, checks) = shared.recheck_batches(vec![item.clone()]).await?;
+        assert_eq!(ready.len(), 1);
+        let revoke = NewEvent::new(
+            project.clone(),
+            Kind::Note,
+            Address::senator(&"alice".parse()?),
+            "revoked",
+        )
+        .in_thread(Seq(1))
+        .with_meta(meta::DELEGATION_REVOKED, serde_json::json!(grant_id))
+        .into_event(Seq(4), now);
+        shared.observe_task(&worker, &revoke)?;
+        assert!(
+            checks
+                .claim(&shared, vec![item.key()], |keys| Ok(keys.to_vec()))?
+                .is_empty()
+        );
+        *lock(&mock.delegation) = serde_json::Value::Null;
+        assert!(shared.recheck_batches(vec![item]).await?.0.is_empty());
+        assert_eq!(
+            shared
+                .store
+                .item(&worker, &project, event.seq)?
                 .unwrap()
                 .status,
             ItemStatus::Cancelled

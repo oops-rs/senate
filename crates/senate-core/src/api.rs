@@ -248,6 +248,11 @@ pub fn batch_context_path(committee: &CommitteeId) -> String {
     format!("/v1/committees/{committee}/batch-context")
 }
 
+/// Validate a queued delegation against the committee writer at handover.
+pub fn delegation_path(committee: &CommitteeId, seq: Seq) -> String {
+    format!("/v1/committees/{committee}/delegation?seq={seq}")
+}
+
 /// `GET .../seat-grants`: folded seat grants on a committee
 /// ([`crate::seat_grant::SeatGrantsPage`]).
 pub fn seat_grants_path(committee: &CommitteeId) -> String {
@@ -1280,6 +1285,15 @@ pub enum ThreadOperation {
         #[serde(default)]
         refuse: bool,
     },
+    AuthorizeDelegation {
+        plan: crate::DelegationPlan,
+    },
+    RevokeDelegation,
+    Delegate {
+        worker: crate::SenatorName,
+        slot: u8,
+        body: String,
+    },
     Assign {
         to: Locator,
     },
@@ -1307,6 +1321,8 @@ impl ThreadOperation {
                 authorize: true,
                 ..
             } | Self::Authorize { .. }
+                | Self::AuthorizeDelegation { .. }
+                | Self::RevokeDelegation
         )
     }
 
