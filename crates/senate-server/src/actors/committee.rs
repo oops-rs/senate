@@ -1249,11 +1249,19 @@ impl Actor for CommitteeActor {
                 // Last admission point before handing off to storage. Once
                 // handed off, revocation or client cancellation cannot undo
                 // an append that may already have become durable.
-                if let Some(proof) = proof
-                    && !proof.valid(|| state.args.seats.snapshot()).await
-                {
-                    reply_or_log(reply, Err(LogError::Invalid(crate::auth::REVOKED.into())));
-                    return Ok(());
+                if let Some(proof) = &proof {
+                    if !proof.valid(|| state.args.seats.snapshot()).await {
+                        reply_or_log(reply, Err(LogError::Invalid(crate::auth::REVOKED.into())));
+                        return Ok(());
+                    }
+                    // After the verifier: the roster it could have waited on.
+                    if !proof.grants_current(&state.args.seats.snapshot(), &event) {
+                        reply_or_log(
+                            reply,
+                            Err(LogError::Invalid(crate::auth::GRANT_LAPSED.into())),
+                        );
+                        return Ok(());
+                    }
                 }
                 // An asynchronous verifier can consume the remainder of a lease.
                 if let Some((_, lease_until, _)) = &expected
