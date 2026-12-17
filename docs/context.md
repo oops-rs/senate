@@ -239,8 +239,16 @@ a tool call. The last two steps and tracked pending steps can be revised
 in place. A Watch keeps recent bodies in memory to suppress unchanged
 updates. The checkpoint retains only the recent slot positions and search
 categories for detecting retractions. Search upserts by session and slot.
-A removed slot or an Agentamer reset invalidates Watch and causes search
-to clear and rebuild that source's documents and statistics transactionally.
+A removed slot or a reset on an established follow invalidates Watch.
+Search clears that source's documents and statistics and starts rebuilding
+them in the same transaction. Later batches resume from the new checkpoint.
+
+Writer contention (`Busy`) defers the poll. If Agentamer returns `Reset`
+on a fresh scan or at join time, or reports another content error, Senate
+discards the unfinished projection and retries from the native checkpoint.
+It logs the error category once per fallback, without transcript data.
+Watch stays on the native reader for the rest of the subscription. Search
+finishes the current scan natively and can rejoin on the next source change.
 
 Outside the tracked set each poll scans row headers. A step insertion,
 deletion or change of type, status, format or payload length causes a
@@ -252,9 +260,12 @@ all observed file stamps may require a
 [manual rebuild](workflow.md#troubleshooting).
 
 The native per-step limit is 8 MiB. The 16 MiB content budget covers
-pending metadata and payloads outside the recent window. Agentamer tracks
-up to 256 steps in total. Pending steps beyond either budget fall back
-to shape checks, so a status change can require a reset. Keep the byte
+pending metadata and payloads outside the recent window. The private
+follow stores each tracked step's index and the first 16 bytes of its
+SHA-256 digest. The 256-step cap includes the latest two steps, leaving
+room for up to 254 earlier pending steps. Agentamer maintains a separate
+shape summary for all other steps. Pending steps beyond either budget
+use that summary, so a status change can require a reset. Keep the byte
 budget at least as large as the largest supported pending step.
 
 Run the synthetic comparisons in an isolated home with the locked dependencies.

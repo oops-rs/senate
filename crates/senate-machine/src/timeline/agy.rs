@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 #[cfg(feature = "timeline-content")]
-use agentamer::transcript::{AgyFollow, ContentRecord};
+use agentamer::transcript::{AgyFollow, ContentRecord, Error as ContentError};
 use chrono::{DateTime, Utc};
 use rusqlite::{
     Connection, ErrorCode, OpenFlags, OptionalExtension, Row, config::DbConfig, params,
@@ -28,6 +28,11 @@ pub(super) const SLOTS: u64 = 65_536;
 const ROWS_PER_POLL: i64 = 64;
 const MAX_STEP_BYTES: i64 = 8 * 1024 * 1024;
 const BUSY_TIMEOUT: Duration = Duration::from_millis(25);
+
+#[cfg(all(test, feature = "transcript-content"))]
+thread_local! {
+    pub(super) static POLL_ERROR: std::cell::Cell<Option<ContentError>> = const { std::cell::Cell::new(None) };
+}
 
 // Fingerprint of the version-1 table and column layout observed on 1.5.15.
 const SCHEMA: &str = "battle_mode_infos/idx:INTEGER:1,data:BLOB:0\n\
@@ -62,6 +67,8 @@ pub(crate) enum Error {
     Unsupported,
     Unreadable,
     Reset,
+    #[cfg(feature = "timeline-content")]
+    Content(ContentError),
 }
 
 impl Error {
@@ -475,6 +482,11 @@ pub(crate) struct Watch {
     #[cfg(feature = "timeline-content")]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     follow: Option<AgyFollow>,
+    // Keep one failure episode across search slices, without storing
+    // the error, its source, or any transcript text.
+    #[cfg(feature = "timeline-content")]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    native_fallback: bool,
     #[cfg(feature = "timeline-content")]
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     recent: BTreeMap<i64, Recent>,
@@ -511,6 +523,8 @@ impl Watch {
             #[cfg(feature = "timeline-content")]
             follow: None,
             #[cfg(feature = "timeline-content")]
+            native_fallback: false,
+            #[cfg(feature = "timeline-content")]
             recent: BTreeMap::new(),
         })
     }
@@ -518,9 +532,18 @@ impl Watch {
     // Only person-authorized views call this. Delivery uses open() alone.
     #[cfg(feature = "timeline-content")]
     pub(crate) fn enable_content(&mut self, home: &Path, session: &Session) -> bool {
+        // Finish a split batch natively. A later source change can rejoin
+        // from the committed high index without replaying the failed scan.
+        if self.native_fallback && (self.stamp.is_none() || !self.queued.is_empty()) {
+            return false;
+        }
         self.content =
             super::content::AgyReader::authorized(home, session, self.id, self.content.take());
-        if self.content.is_some() && self.follow.is_none() && self.high >= 0 {
+        if self.content.is_some()
+            && self.follow.is_none()
+            && self.high >= 0
+            && !self.native_fallback
+        {
             self.stamp = None;
         }
         self.content.is_some()
@@ -551,6 +574,24 @@ impl Watch {
                 Ok(()) => {}
                 // Do not reset a watch on transient writer contention.
                 Err(Error::Busy) => return Ok(Vec::new()),
+                #[cfg(feature = "timeline-content")]
+                Err(Error::Content(ContentError::Reset))
+                    if self.follow.as_ref().and_then(AgyFollow::step).is_some() =>
+                {
+                    // An established edge was invalidated. Watch must
+                    // reconnect and search must rebuild this source.
+                    return Err(Error::Reset);
+                }
+                #[cfg(feature = "timeline-content")]
+                Err(Error::Content(reason)) => {
+                    // The projection failed before any batch state was
+                    // committed. Discard partial work and retry natively.
+                    if !self.native_fallback {
+                        tracing::warn!(?reason, "agy content read failed, using the native reader");
+                    }
+                    self.native_fallback = true;
+                    self.disable_content();
+                }
                 Err(error) => return Err(error),
             }
         }
@@ -694,6 +735,7 @@ impl Watch {
                 self.recent.pop_first();
             }
             self.follow = Some(follow);
+            self.native_fallback = false;
         }
         self.stamp = next_stamp;
         self.high = high;
@@ -734,6 +776,10 @@ impl Watch {
             (None, None) => AgyFollow::default(),
         };
         loop {
+            #[cfg(all(test, feature = "transcript-content"))]
+            if let Some(error) = POLL_ERROR.get() {
+                return Err(error.into());
+            }
             let changes = view.poll_agy(&follow, Some(through), limits)?;
             let (revised, new) = changes.records.split_at(changes.revised);
             for records in revised.chunk_by(same_step).chain(new.chunk_by(same_step)) {
@@ -765,13 +811,11 @@ fn same_step(a: &ContentRecord, b: &ContentRecord) -> bool {
 }
 
 #[cfg(feature = "timeline-content")]
-impl From<agentamer::transcript::Error> for Error {
-    fn from(error: agentamer::transcript::Error) -> Self {
-        use agentamer::transcript::Error as ReadError;
+impl From<ContentError> for Error {
+    fn from(error: ContentError) -> Self {
         match error {
-            ReadError::Reset | ReadError::InvalidCursor | ReadError::SessionMismatch => Self::Reset,
-            ReadError::Busy | ReadError::Io => Self::Busy,
-            _ => Self::Unsupported,
+            ContentError::Busy => Self::Busy,
+            reason => Self::Content(reason),
         }
     }
 }

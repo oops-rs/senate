@@ -829,6 +829,96 @@ fn agy_checks_revisions_before_draining_a_split_frame() {
 }
 
 #[test]
+fn agy_watch_falls_back_on_content_failure_without_replaying_or_stalling() {
+    for error in [Error::Io, Error::Unsupported, Error::Reset] {
+        let f = Fixture::new(Runtime::Agy);
+        f.prompt(0, "anchor");
+        f.prompt(1, "next");
+        let mut watch = agy::Watch::open(f.path.clone(), agy::SLOTS).unwrap();
+        assert!(watch.enable_content(f.home.path(), &f.session));
+        agy::POLL_ERROR.set(Some(Error::Busy));
+        assert!(watch.updates(&f.path).unwrap().is_empty());
+        assert!(watch.content.is_some());
+        agy::POLL_ERROR.set(Some(error));
+        let mut native = agy::Watch::open(f.path.clone(), agy::SLOTS).unwrap();
+        let first = native.updates(&f.path).unwrap();
+        assert_eq!(first.len(), 2);
+        assert_eq!(watch.updates(&f.path).unwrap(), first);
+        assert!(watch.content.is_none());
+        f.prompt(2, "more");
+        assert_eq!(
+            watch.updates(&f.path).unwrap(),
+            native.updates(&f.path).unwrap()
+        );
+        assert!(watch.updates(&f.path).unwrap().is_empty());
+        agy::POLL_ERROR.set(None);
+    }
+}
+
+#[test]
+fn agy_fallback_while_draining_a_frame_keeps_new_rows_due() {
+    let f = Fixture::new(Runtime::Agy);
+    let large = "z".repeat(62_000);
+    for i in 0..21 {
+        f.prompt(i, &large);
+    }
+    let mut watch = agy::Watch::open(f.path.clone(), 0).unwrap();
+    assert!(watch.enable_content(f.home.path(), &f.session));
+    let (mut items, mut more) = watch.index_batch(&f.path).unwrap();
+    assert!(more);
+    f.prompt(21, "appended");
+    agy::POLL_ERROR.set(Some(Error::Io));
+    while more {
+        let (frame, continuing) = watch.index_batch(&f.path).unwrap();
+        items.extend(frame);
+        more = continuing;
+    }
+    agy::POLL_ERROR.set(None);
+    assert!(
+        items
+            .iter()
+            .map(|item| item.seq)
+            .eq((1..=22).map(|i| i * agy::SLOTS))
+    );
+}
+
+#[test]
+fn agy_search_falls_back_on_persistent_content_errors_and_reset_during_rebuild() {
+    for error in [Error::Unsupported, Error::Io, Error::Reset] {
+        let f = Fixture::new(Runtime::Agy);
+        f.prompt(0, "original");
+        let mut index = indexed(&f);
+        agy::POLL_ERROR.set(Some(error));
+        // Reset on a saved follow must still invalidate the old index.
+        // Reset again on the fresh scan must keep the native rebuild.
+        if error == Error::Reset {
+            f.prompt(0, "corrected");
+        }
+        for i in 1..=65 {
+            f.prompt(i, "appended");
+        }
+        while index.refresh_one(&f.session).unwrap().1 {}
+        let id = &f.session.session_id;
+        assert_eq!(hits(&index, id, "appended").len(), 65);
+        assert_eq!(
+            hits(&index, id, "original").len(),
+            usize::from(error != Error::Reset)
+        );
+        assert_eq!(
+            hits(&index, id, "corrected").len(),
+            usize::from(error == Error::Reset)
+        );
+        assert_eq!(index.refresh_one(&f.session).unwrap(), (false, false));
+        agy::POLL_ERROR.set(None);
+        f.prompt(66, "recovered");
+        SELECTED.set(0);
+        assert_eq!(index.refresh_one(&f.session).unwrap(), (true, false));
+        assert!(SELECTED.get() > 0);
+        assert_eq!(hits(&index, id, "recovered").len(), 1);
+    }
+}
+
+#[test]
 fn agy_follow_reuses_the_reader_and_replaces_revised_slots_once() {
     use crate::timeline::content::OPENS;
     let f = Fixture::new(Runtime::Agy);
