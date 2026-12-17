@@ -73,7 +73,7 @@ fn codex_lifecycle() -> Vec<Op> {
             codex(json!({"type": "reasoning", "summary": [{"type": "summary_text", "text": "VISIBLE-SUMMARY codex"}],
                 "encrypted_content": "CANARY-HIDDEN-codex-encrypted"})),
             codex(json!({"type": "function_call", "name": "exec_command", "call_id": "call-1", "arguments": "{\"cmd\":\"ls src\"}"})),
-            codex(json!({"type": "function_call_output", "call_id": "call-1", "output": "Process exited with code 0\nok"})),
+            codex(json!({"type": "function_call_output", "call_id": "call-1", "output": "Chunk ID: c1\nWall time: 0.0 seconds\nProcess exited with code 0\nOriginal token count: 1\nOutput:\nok"})),
             event(json!({"type": "item_completed", "item": {"type": "CommandExecution", "id": "cmd-1",
                 "command": "cargo test", "aggregated_output": "passed", "exit_code": 0, "status": "completed"}})),
             tokens(100, 10),
@@ -432,19 +432,25 @@ fn compare(native: &[TimelineItem], other: &[TimelineItem]) -> Value {
     if native == other {
         return json!({"matches_native": true});
     }
-    // Agentamer 0.3.2 supplies no reasoning text: compare the rest in order.
-    let visible = |items: &[TimelineItem]| -> Vec<TimelineKind> {
+    // Agentamer 0.3.2 supplies only reasoning placeholders. Compare
+    // everything else, sequence numbers included, with reasoning text blank.
+    let blank = |items: &[TimelineItem]| -> Vec<TimelineItem> {
         items
             .iter()
-            .filter(|i| !matches!(i.kind, TimelineKind::Reasoning { .. }))
-            .map(|i| i.kind.clone())
+            .cloned()
+            .map(|mut i| {
+                if let TimelineKind::Reasoning { text } = &mut i.kind {
+                    text.clear();
+                }
+                i
+            })
             .collect()
     };
     let theirs: BTreeMap<_, _> = other.iter().map(|i| (i.seq, i)).collect();
     let ours: BTreeMap<_, _> = native.iter().map(|i| (i.seq, i)).collect();
     json!({
         "matches_native": false,
-        "matches_except_reasoning": visible(native) == visible(other),
+        "matches_except_reasoning": blank(native) == blank(other),
         "missing": seqs(native).into_iter().filter(|s| !theirs.contains_key(s)).collect::<Vec<_>>(),
         "extra": seqs(other).into_iter().filter(|s| !ours.contains_key(s)).collect::<Vec<_>>(),
         "changed": native.iter().filter(|i| theirs.get(&i.seq).is_some_and(|o| *o != *i)).map(|i| i.seq).collect::<Vec<_>>(),

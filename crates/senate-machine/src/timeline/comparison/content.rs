@@ -88,7 +88,10 @@ impl Shadow {
     fn drain(&mut self, f: &Fixture, limits: Limits) -> Result<bool, Error> {
         let reader = self.reader(f)?;
         while let Some(follow) = &self.follow {
-            let changes = reader.content().poll_agy(follow, None, limits)?;
+            let changes = reader
+                .content()
+                .reasoning_placeholders()
+                .poll_agy(follow, None, limits)?;
             self.apply(&changes.records);
             self.follow = Some(changes.next);
             if !changes.more {
@@ -96,7 +99,10 @@ impl Shadow {
             }
         }
         loop {
-            let page = reader.content().poll(&self.live, limits)?;
+            let page = reader
+                .content()
+                .reasoning_placeholders()
+                .poll(&self.live, limits)?;
             self.check(&page)?;
             self.apply(&page.records);
             self.live = page.next;
@@ -110,13 +116,21 @@ impl Shadow {
     // in source order, and retain only the latest page's forward continuation.
     pub fn reverse(f: &Fixture, limits: Limits) -> Result<Self, Error> {
         let mut view = Self::open(f)?;
-        let latest = view.reader(f)?.content().latest(limits)?;
+        let latest = view
+            .reader(f)?
+            .content()
+            .reasoning_placeholders()
+            .latest(limits)?;
         view.check(&latest)?;
         view.live = latest.next;
         let mut earlier = latest.earlier;
         let mut pages = vec![latest.records];
         while let Some(edge) = earlier {
-            let page = view.reader(f)?.content().before(&edge, limits)?;
+            let page = view
+                .reader(f)?
+                .content()
+                .reasoning_placeholders()
+                .before(&edge, limits)?;
             view.check(&page)?;
             pages.push(page.records);
             earlier = page.earlier;
@@ -138,7 +152,11 @@ impl Shadow {
                 records: 1,
                 ..Default::default()
             };
-            let page = view.reader(f)?.content().poll(&cursor, limits)?;
+            let page = view
+                .reader(f)?
+                .content()
+                .reasoning_placeholders()
+                .poll(&cursor, limits)?;
             view.check(&page)?;
             if let Some(first) = page.records.first()
                 && !first.event.sidechain
@@ -194,7 +212,17 @@ impl Shadow {
             }
             for r in row {
                 let ts = r.event.timestamp.as_deref().and_then(|v| v.parse().ok());
-                for event in events(runtime, r, self.cwd.as_deref()) {
+                // A placeholder keeps the reasoning slot, as the Timeline's
+                // native item does. Agentamer 0.3.2 supplies no text for it.
+                let placeholder = (r.event.kind == Kind::Reasoning).then(|| {
+                    Event::Item(TimelineKind::Reasoning {
+                        text: String::new(),
+                    })
+                });
+                for event in placeholder
+                    .into_iter()
+                    .chain(events(runtime, r, self.cwd.as_deref()))
+                {
                     if let Some(change) = self.fold.apply(event, ts) {
                         self.items.insert(change.item.seq, change.item);
                     }

@@ -512,7 +512,7 @@ fn claude_siblings_need_an_explicit_leaf_before_correlating_shared_call_ids() {
 }
 
 #[test]
-fn redacted_reasoning_shifts_jsonl_search_positions_but_not_agy_slots() {
+fn reasoning_placeholders_keep_search_positions() {
     for runtime in [Runtime::Claude, Runtime::Codex, Runtime::Agy] {
         let f = Fixture::new(runtime);
         match runtime {
@@ -538,15 +538,20 @@ fn redacted_reasoning_shifts_jsonl_search_positions_but_not_agy_slots() {
         let view = Shadow::reverse(&f, ONE).unwrap();
         assert_eq!(old.items.len(), 2);
         assert!(matches!(old.items[0].kind, TimelineKind::Reasoning { .. }));
-        assert_eq!(view.items.len(), 1);
-        let reply = view.items.values().next().unwrap();
+        // JSONL placeholders and agy's reserved slot keep the reply's seq.
+        // Agentamer 0.3.2 has no agy placeholder, so its slot stays empty.
+        assert_eq!(
+            view.items.len(),
+            if runtime == Runtime::Agy { 1 } else { 2 }
+        );
+        let reply = view.items.values().last().unwrap();
         assert!(reply.kind == old.items[1].kind);
         let index = indexed(&f);
         let id = &f.session.session_id;
         assert!(hits(&index, id, "hidden").is_empty());
         let hit = hits(&index, id, "public");
         assert_eq!(hit[0].seq, old.items[1].seq);
-        assert_eq!(reply.seq == hit[0].seq, runtime == Runtime::Agy);
+        assert_eq!(reply.seq, hit[0].seq);
     }
 }
 
@@ -1120,4 +1125,19 @@ fn measure_agy_append() {
             elapsed[1] / 10
         );
     }
+}
+
+#[test]
+fn agy_steps_the_reader_cannot_decode_keep_the_native_notice() {
+    let f = Fixture::new(Runtime::Agy);
+    db::user(f.db.as_ref().unwrap(), 0, 4, "prompt");
+    db::step(f.db.as_ref().unwrap(), 1, 999, 3, 2, vec![], vec![]);
+    SELECTED.set(0);
+    let view = Shadow::reverse(&f, ONE).unwrap();
+    compare_page(&f, &view, Tail, None, MAX_ITEMS);
+    assert!(SELECTED.get() >= 1);
+    assert!(matches!(
+        &view.items.values().last().unwrap().kind,
+        TimelineKind::Notice { text, .. } if text == "Unsupported Antigravity record"
+    ));
 }

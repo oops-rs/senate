@@ -30,7 +30,7 @@ Ownership rule, set by Wendell: Agentamer owns physical parsing, source identity
 | Codex/Claude Watch | The same double read on every append (daemon/session_timeline.rs:141, 269-302). | duplicate read | C1 |
 | Codex/Claude search | Native documents, plus usage (`Usage::jsonl`, timeline.rs:283), plus the content compare (search.rs:630-662). | duplicate read; usage needs a second pass | C1, C8, C10 |
 | Codex thread scope | Native filters foreign `thread_id`s after a header only (codex.rs:16-21). | gap | C3 |
-| Codex exit code and output body | Native parses `Process exited with code` and `Output:` (codex.rs:139-155). | gap | C5 |
+| Codex exit code and output body | Native parses `Process exited with code` and `Output:` (codex.rs:139-155). | duplicate parsing | exists (`Event.exit_code`), see §7 |
 | Reducer: seq ordinals, pending tools, current cwd (timeline.rs:564) | Senate's own state over the events. | Senate semantics | stays |
 | `SearchCheckpoint` (timeline.rs:87-94, 164-203) | The business checkpoint, with a byte offset and a 64-byte anchor. | Senate semantics; offset and anchor are a gap | C2 |
 | Delivery confirmation (delivery_check.rs:459) | `watch_from_end` on Claude. | gap | C2 |
@@ -79,14 +79,14 @@ Line counts are for the code that Plan C, once complete, lets Senate delete. App
 | C2 | `ContentCursor::line_boundary() -> Option<u64>` and `ContentReader::at_end(limits)` | refine (answer c) | Agentamer | easy | SearchCheckpoint anchor/offset after one release (timeline.rs:164-203, ~40); `watch_from_end` for Claude delivery (timeline.rs:153-160) |
 | C3 | Codex `expect_session` scope without a header | refine (answer b) | Agentamer | easy | `codex::Context.thread_id` filter (timeline/codex.rs:8-36, ~28) |
 | C4 | Opt-in `reasoning_summaries()` | refine | Agentamer | easy; the policy is set (below) | Senate's reasoning text extraction: codex.rs:56-61, claude.rs:24-26, agy/proto.rs:209-218. This is the last item that keeps any native decoder alive. |
-| C5 | Codex tool-output header semantics: exit code and output body | refine (new) | Agentamer | easy | `codex::exit_code`/`shell_output` (timeline/codex.rs:139-155, ~17); content.rs:503-509 |
+| C5 | Codex exit code | withdrawn: exists | Agentamer | none | Agentamer's `shell_exit` takes the code only from the `Chunk ID:` header block, which is stricter and more correct than Senate's native rule (any of the first 8 lines). Retires `codex::exit_code` (codex.rs:139-144). Senate keeps `shell_output` (codex.rs:146-155), the presentation of the body. See §7. |
 | C6 | Runtime-injected user text classification | refine (new) | Agentamer | medium | `plain_user_text` harness prefixes and `strip_reminders` (parse.rs:96-141, ~45); `unwrap_user_request` for agy SYSTEM_SDK (parse.rs:50-68, ~19) |
 | C7 | Typed tool categories | refine (new, optional) | Agentamer for the category, Senate for display | medium | name and argument-key tables in `tool_kind`/`todo` (parse.rs:297-368, ~70); `codex::arguments` apply_patch path parsing (codex.rs:118-137, ~20); `agy_tool` (content.rs:594-643, ~50) |
 | C8 | `poll_both` single pass for search (JSONL); agy in one transaction | agree | Agentamer | medium-hard | the second physical pass in search: usage plus documents (search.rs:640-662). Needed to meet the native byte baseline; Timeline page and Watch need content only. |
 | C9 | agy follow as the only agy change detector | agree (exists) | Agentamer | none for Agentamer; Senate side medium | native Watch tracking anchor/high/pending (agy.rs:462-760, ~300), `Step::read` + `proto::decode` (agy.rs:250-330, proto.rs:121-389, ~350), `verify` (agy.rs:181-248) if Agentamer's source checks are confirmed equivalent |
 | C10 | agy and Codex usage through metadata usage events | agree (exists) | Agentamer events, Senate accounting | easy-medium (Senate side; stats rebuild) | `Usage::jsonl` (scan.rs:174-210, ~37), `agy::stats_usage` (agy.rs:904-942, ~39), `proto::usage` (proto.rs:390-449, ~60) |
 | C11 | agy follow cost bounded by change, not by trajectory | refine (new, measured) | Agentamer | medium | Nothing directly. This blocks moving agy Watch to follow only: every `follow` re-scans the shape of every consumed step (agy/follow.rs:225-236, `shapes` :105-130). Measured at 2000 turns (16 MB db): an idle poll reads 8.28 MB, versus 0 B native; one append reads 8.27 MB, versus 41 kB native; initial catch-up reads 113 MB Agentamer-only and 429 MB combined, versus 27 MB native. Ask: either an incremental settled check (e.g. verify the tail window plus a cheap whole-table witness such as max(rowid)/count/page change counter, and detect deletion and revision through it) or a documented O(steps) cost so Senate can rate-limit. |
-| — | agy unsupported step notice | not a gap | Senate | easy | Agentamer already emits `Diagnostic(UnknownRecord)` at the step (agy/decode.rs:272-273). Senate's projection drops it (content.rs:430-521 has no Diagnostic arm). Map it to today's "Unsupported Antigravity record" notice (agy.rs:284-291). |
+| — | agy unsupported step notice | not a gap; fixed in Senate | Senate | done | Agentamer emits a step `Diagnostic` (agy/decode.rs:272-273). `agy_step` now maps it to native's "Unsupported Antigravity record" notice at slot 0 (agy.rs:284-291). |
 | — | Oversized records (> `record_bytes`, max 32 MiB) | refine (ask) | Agentamer | medium | Senate decodes lines of any length today. Request a positioned `Diagnostic(Oversized)` that carries `call_id`/`tool_name` when a bounded prefix scan finds them, so Senate can close the pending call instead of leaving it Running. |
 
 ### C4 reasoning: signature and privacy
@@ -132,7 +132,7 @@ If Agentamer declines C4, the native reader cannot be fully retired. The smalles
 | timeline/codex.rs:38-55 | message roles and block types | Agentamer | exists (`Kind::Message`) |
 | timeline/codex.rs:56-61 | reasoning summary and raw text | Agentamer | C4 (summaries); raw text excluded |
 | timeline/codex.rs:62-72, 118-137 | function_call / custom_tool_call / local_shell_call, apply_patch path parsing | Agentamer | exists, plus C7 for patch paths |
-| timeline/codex.rs:73-97, 139-155 | output text, exit-code header, Chunk ID body | Agentamer | C5 |
+| timeline/codex.rs:73-97, 139-155 | output text, exit-code header, Chunk ID body | Agentamer for the exit code, Senate for body presentation | exists (`Event.exit_code`); `shell_output` stays |
 | timeline/codex.rs:98-114 | web_search_call | Agentamer | to verify (not in the fixtures) |
 | timeline/codex.rs:157-208 | turn_aborted, context_compacted, error, task_complete error class | Agentamer | exists (TurnInterrupted, Compaction, RuntimeError + ErrorClass) |
 | timeline/codex.rs:209-271 | CommandExecution, FileChange, web.search items | Agentamer | exists (CodexNotification records) |
@@ -162,8 +162,8 @@ If Agentamer declines C4, the native reader cannot be fully retired. The smalles
 Senate migrates a harness only once the matching Agentamer items exist.
 
 1. **Claude Timeline page.** It is stateless, has no scope issue, and the parity fixture already matches except for reasoning. Gated on C4.
-2. **Claude Watch** (cursor in memory), then **Claude search.** Old `SearchCheckpoint {identity, offset, anchor, reduced, codex_context}` loads, the 64-byte anchor is validated as today, and `at_line(offset)` follows. The new checkpoint adds `#[serde(default)] cursor` and keeps writing `offset` for one release (C2). Search document seqs stay identical as long as the projection matches, so there is no `PARSER_REVISION` bump.
-3. **Codex:** the same three steps after C3 and C5. Stats rekey by line start, with a stats-scan version bump and rebuild (C10).
+2. **Claude Watch** (cursor in memory), then **Claude search.** Old `SearchCheckpoint {identity, offset, anchor, reduced, codex_context}` loads, the 64-byte anchor is validated as today, and `at_line(offset)` follows. The new checkpoint adds `#[serde(default)] cursor` and keeps writing `offset` for one release (C2). Agentamer gives every stored reasoning block a placeholder slot, including Claude `redacted_thinking` and Codex reasoning with only `encrypted_content`. Native Senate gives those no item. Senate adopts Agentamer's slots, hides placeholders without a summary, and bumps `PARSER_REVISION` once for that harness, so search reindexes with the new seqs (§7).
+3. **Codex:** the same three steps after C3. Stats rekey by line start, with a stats-scan version bump and rebuild (C10).
 4. **agy:** Watch and search already persist `AgyFollow`; legacy checkpoints join at `high` (agy.rs:534-549). Switch the page to content plus follow, then retire `Step::read`. Usage moves with C10.
 5. Search adopts `poll_both` (C8) once released. Until then Agentamer-only search would need two passes.
 
@@ -194,9 +194,9 @@ Readers:
 - **agentamer**: Agentamer 0.3.2 content only, through the test `Shadow`.
 
 Caveats for **agentamer**:
-- It omits reasoning (the Shadow does not request placeholders), so items and digests differ from native.
+- The tables below come from 410af9a1, whose Shadow did not yet request reasoning placeholders. Bytes, calls and time are unaffected; for digests see §7.
 - Its search is document extraction only, without the SQLite FTS write that native search includes, so search wall and CPU are **not comparable**; bytes are.
-- Its page rebuilds ordinals by walking `before` pages back to the start, holding every page. So its peak live heap and RSS are a harness cost, not an Agentamer cost.
+- Its page drains the whole history into the Shadow's item map before taking the tail. So its peak live heap and RSS are a harness cost, not an Agentamer cost.
 
 ### 2000 turns (codex 16.0 MB, claude 17.0 MB, agy 16.0 MB)
 
@@ -237,7 +237,7 @@ Caveats for **agentamer**:
 
 Correctness:
 - Native, combined and follow produce identical digests in every cell (the output is selected to equal native).
-- The agentamer digests differ from native. The parity fixtures attribute this to reasoning omission, plus Codex `exit_code` (C5), in page and Watch. The agentamer *search* digests for Codex and Claude also differ, which is not yet attributed. The likely cause is ordinal shift from the Shadow omitting reasoning placeholders; unverified. The agy search digest matches native.
+- Agentamer-only digests are reconciled in §7.
 
 `bench.py table` prints the 240-turn table in the same shape. Combined costs ≈2.0× native read bytes and ≈2× allocations on JSONL. agy Watch and search cost 11 to 16× because of AgyFollow (C11).
 
@@ -255,3 +255,23 @@ Scenarios:
 - claude_lifecycle;
 - agy_lifecycle (pending tool, redacted thinking canary, delivery source 6, checkpoint/error/cleared/unknown steps, completion, restart, revision of last step, deletion).
 
+## 7. Agentamer-only digest reconciliation
+
+Checked with a Shadow that requests `reasoning_placeholders()`, as production does. `measure_paths` prints two digests: `digest` over full items, and `visible` over items other than reasoning. Search rows never contain reasoning, so for search the two are the same.
+
+At 60 turns:
+- Search: the Agentamer-only `digest` equals native for Codex, Claude and agy.
+- Page and Watch: `visible` equals native for every harness; the full `digest` differs only in reasoning text.
+
+In the parity fixtures, every remaining difference is one of these:
+
+| Difference | Where | Explanation | Resolution |
+| --- | --- | --- | --- |
+| Search seqs shifted (earlier report) | Codex, Claude | The Shadow did not request placeholders, so later items moved up a slot. Confirmed: with placeholders, search digests match. | Senate test harness fixed. |
+| Reasoning text empty | Codex, Claude | 0.3.2 supplies placeholders only. | C4 (opt-in summaries) under the fixed policy. |
+| agy planner reasoning missing | agy | 0.3.2 has no agy reasoning; the slot stays reserved, so seqs are unchanged. | Excluded until Agentamer confirms the field holds provider summaries. |
+| An extra reasoning slot, with later seqs one higher | Claude `redacted_thinking` (also Codex reasoning with only `encrypted_content`) | Agentamer gives every stored reasoning block a placeholder; native Senate gives hidden ones no item. | Senate adopts Agentamer's slots, hides placeholders without a summary, and bumps `PARSER_REVISION` once per harness at migration. No Agentamer change. |
+| `exit_code` null | Codex | The fixture used `Process exited with code 0` without the `Chunk ID:` header. Native accepts any of the first 8 lines; Agentamer requires the header block, which is right for Codex unified exec output. | The fixtures now use the real format, and the outputs agree. C5 withdrawn. |
+| "Unsupported Antigravity record" missing | agy | Senate's projection dropped the step `Diagnostic`. | Fixed in `agy_step`, with a regression test. |
+| Everything empty, SessionMismatch | Codex without a header | 0.3.2 adopts the first-seen thread. | C3. |
+| Different stale text after a rewrite combined with growth | Codex, Claude | Neither reader can detect it. Agentamer caught the preceding same-size rewrite; native did not. | Accepted (answer d). |

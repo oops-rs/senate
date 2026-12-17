@@ -51,8 +51,10 @@ env -i HOME=/tmp/senate-perf/transcript TMPDIR=/tmp/senate-perf/transcript/tmp \
 ```
 
 The `--nocapture` output ends with `runtime= path= reader= turns= items=
-micros= append_micros= idle_micros= selected= source= digest=`. `selected`
-counts rows on which production took the Agentamer projection.
+micros= append_micros= idle_micros= selected= source= digest= visible=`.
+`selected` counts rows on which production took the Agentamer projection.
+`digest` covers every item; `visible` leaves out reasoning items, whose text
+Agentamer 0.3.2 does not supply.
 
 ### What the numbers mean
 

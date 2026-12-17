@@ -154,7 +154,7 @@ impl Fixture {
                 json!({"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":prompt}]}}),
                 json!({"type":"response_item","payload":{"type":"reasoning","summary":[{"type":"summary_text","text":thought}],"encrypted_content":"e".repeat(512)}}),
                 json!({"type":"response_item","payload":{"type":"function_call","name":"exec_command","call_id":format!("call-{i}"),"arguments":json!({"cmd":cmd}).to_string()}}),
-                json!({"type":"response_item","payload":{"type":"function_call_output","call_id":format!("call-{i}"),"output":format!("Process exited with code 0\n{out}")}}),
+                json!({"type":"response_item","payload":{"type":"function_call_output","call_id":format!("call-{i}"),"output":format!("Chunk ID: c{i}\nWall time: 0.0 seconds\nProcess exited with code 0\nOriginal token count: 1\nOutput:\n{out}")}}),
                 json!({"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":reply}]}}),
             ]),
             Runtime::Claude => self.append(&[
@@ -191,6 +191,7 @@ fn mark(label: &str) {
 // build). SENATE_BENCH_RUNTIME=codex|claude|agy,
 // SENATE_BENCH_PATH=page|watch|search, SENATE_BENCH_TURNS (default 240).
 // The digest must match across readers wherever the reader can produce it.
+// `visible` leaves out reasoning, whose text Agentamer 0.3.2 does not supply.
 #[test]
 #[ignore = "synthetic path measurement"]
 fn measure_paths() {
@@ -209,6 +210,14 @@ fn measure_paths() {
         f.turn(i);
     }
     let mut digest = Sha256::new();
+    let mut visible = Sha256::new();
+    let mut seen = |items: &[TimelineItem]| {
+        let shown: Vec<_> = items
+            .iter()
+            .filter(|i| !matches!(i.kind, TimelineKind::Reasoning { .. }))
+            .collect();
+        visible.update(serde_json::to_vec(&shown).unwrap());
+    };
     let mut appends = std::time::Duration::ZERO;
     let mut idle = std::time::Duration::ZERO;
     let mut initial = None;
@@ -237,6 +246,7 @@ fn measure_paths() {
             let page = f.read_page(TimelineDirection::Tail, None, MAX_ITEMS, true);
             digest.update(serde_json::to_vec(&page.items).unwrap());
             digest.update(serde_json::to_vec(&page.turns).unwrap());
+            seen(&page.items);
             page.items.len()
         }
         ("build", "watch") => {
@@ -266,6 +276,7 @@ fn measure_paths() {
             }
             let items: Vec<_> = items.into_values().collect();
             digest.update(serde_json::to_vec(&items).unwrap());
+            seen(&items);
             items.len()
         }
         ("build", "search") => {
@@ -281,6 +292,7 @@ fn measure_paths() {
                 .collect::<Result<_, _>>()
                 .unwrap();
             digest.update(serde_json::to_vec(&rows).unwrap());
+            visible.update(serde_json::to_vec(&rows).unwrap());
             rows.len()
         }
         // Agentamer 0.3.2 alone, through the same Senate projection and
@@ -292,6 +304,7 @@ fn measure_paths() {
             let page = view.page(TimelineDirection::Tail, None, MAX_ITEMS);
             digest.update(serde_json::to_vec(&page.items).unwrap());
             digest.update(serde_json::to_vec(&page.turns).unwrap());
+            seen(&page.items);
             page.items.len()
         }
         #[cfg(feature = "transcript-content")]
@@ -302,6 +315,7 @@ fn measure_paths() {
             });
             let items: Vec<_> = view.items.values().cloned().collect();
             digest.update(serde_json::to_vec(&items).unwrap());
+            seen(&items);
             items.len()
         }
         #[cfg(feature = "transcript-content")]
@@ -318,6 +332,7 @@ fn measure_paths() {
                 })
                 .collect();
             digest.update(serde_json::to_vec(&rows).unwrap());
+            visible.update(serde_json::to_vec(&rows).unwrap());
             rows.len()
         }
         _ => panic!("unknown or disabled reader and path"),
@@ -331,11 +346,12 @@ fn measure_paths() {
     #[cfg(not(feature = "transcript-content"))]
     let selected = 0;
     println!(
-        "runtime={runtime:?} path={path} reader={reader} turns={turns} items={count} micros={micros} append_micros={} idle_micros={} selected={selected} source={} digest={}",
+        "runtime={runtime:?} path={path} reader={reader} turns={turns} items={count} micros={micros} append_micros={} idle_micros={} selected={selected} source={} digest={} visible={}",
         appends.as_micros() / 10,
         idle.as_micros(),
         std::fs::metadata(&f.path).unwrap().len(),
         hex::encode(&digest.finalize()[..8]),
+        hex::encode(&visible.finalize()[..8]),
     );
 }
 

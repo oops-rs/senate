@@ -375,6 +375,9 @@ pub(super) fn agy_step(row: &[ContentRecord]) -> Option<Vec<TimelineItem>> {
         };
         let projected = if r.event.kind == Kind::ToolCall {
             agy_tool(step, r, row.get(1)).into_iter().collect()
+        } else if matches!(r.event.kind, Kind::Diagnostic(_)) && r.event.position % 2 == 0 {
+            // A step the reader cannot decode, as the native reader shows it.
+            vec![parse::notice("warning", "Unsupported Antigravity record")]
         } else {
             events(Runtime::Agy, r, None)
         };

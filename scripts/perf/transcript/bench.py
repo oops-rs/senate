@@ -84,6 +84,7 @@ def measure(a):
                         ms = [int(x["micros"]) / 1000 for x in ok]
                         row |= {"items": int(ok[0]["items"]), "source": int(ok[0]["source"]),
                                 "digest": sorted({x["digest"] for x in ok} | ({c["digest"]} if "digest" in c else set())),
+                                "visible": sorted({x["visible"] for x in ok}),
                                 "wall_p50": statistics.median(ms), "wall_p95": pct(ms, 0.95),
                                 "rss_mib": statistics.median(x["rss"] for x in ok) / 2**20}
                         if path == "watch":
@@ -105,7 +106,7 @@ def table(a):
     mb = lambda x: "-" if x is None else f"{x / 1e6:.2f}"
     for turns in sorted({r["turns"] for r in rows}):
         print(f"\n### {turns} turns\n")
-        print("| harness | path | reader | items | digest | wall p50/p95 ms | CPU ms | read MB (calls) "
+        print("| harness | path | reader | items | digest / visible | wall p50/p95 ms | CPU ms | read MB (calls) "
               "| allocs k (MB) | peak live MB | RSS MiB | append read | idle read |")
         print("| --- | --- | --- | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |")
         for r in (r for r in rows if r["turns"] == turns):
@@ -114,7 +115,7 @@ def table(a):
                 continue
             append = f'{r["append_read_bytes"] / 1e3:.1f} kB' if r["path"] == "watch" else ""
             idle = f'{r["idle_read_bytes"]:.0f} B' if r["path"] == "watch" else ""
-            print(f'| {r["runtime"]} | {r["path"]} | {r["reader"]} | {r["items"]} | {",".join(d[:8] for d in r["digest"])} '
+            print(f'| {r["runtime"]} | {r["path"]} | {r["reader"]} | {r["items"]} | {",".join(d[:8] for d in r["digest"])} / {",".join(d[:8] for d in r.get("visible", []))} '
                   f'| {r["wall_p50"]:.1f}/{r["wall_p95"]:.1f} | {r["cpu_us"] / 1000:.1f} '
                   f'| {mb(r["read_bytes"])} ({r["read_calls"]:.0f}) | {r["alloc_calls"] / 1000:.0f} ({mb(r["alloc_bytes"])}) '
                   f'| {mb(r["peak_live"])} | {r["rss_mib"]:.1f} '
