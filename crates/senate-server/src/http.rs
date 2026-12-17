@@ -245,6 +245,11 @@ pub(crate) fn router(state: AppState) -> Router {
         )
         .fallback(|| async { ApiFailure::not_found("no such route") })
         .method_not_allowed_fallback(|| async { ApiFailure::method_not_allowed() })
+        .layer(axum::middleware::from_fn(
+            |req: axum::extract::Request, next: axum::middleware::Next| {
+                crate::auth::request(next.run(req))
+            },
+        ))
         // Outermost, so errors and fallbacks carry it too.
         .layer(map_response_with_state(epoch, stamp_epoch))
         // Outside even that: the epoch header is set before the body is
@@ -299,9 +304,7 @@ impl FromRequestParts<AppState> for Person {
             // An order intake capability is good for its intake alone.
             .filter(|token| !token.starts_with(senate_core::standing_order::ORDER_TOKEN_PREFIX))
             .ok_or_else(refused)?;
-        state
-            .auth
-            .authenticate(token)
+        crate::auth::Proof::identify(&state.auth, &state.hub, token)
             .await
             .map(Person)
             .ok_or_else(refused)
@@ -458,7 +461,7 @@ impl AppState {
             }
         };
         if office.built_in.as_ref() == Some(&acted_by)
-            || !roster.may_act_for_office(&person.0, &acted_by)
+            || !crate::auth::office(&roster, &person.0, &acted_by)
         {
             return Err(ApiFailure::forbidden(format!(
                 "{} may not act for the office of the Speaker {speaker} as {}: only the Speaker, or a secretary of the Speaker that {} runs",
@@ -551,6 +554,10 @@ impl AppState {
                             "secretary_proxy authorized_by must match the Speaker's human principal",
                         ));
                     }
+                    crate::auth::rely(crate::auth::Grant::Proxy {
+                        secretary: secretary.clone(),
+                        authorized_by: auth.authorized_by.clone(),
+                    });
                 }
             }
         }
@@ -564,7 +571,8 @@ impl AppState {
                 .as_str()
                 .and_then(|s| s.parse::<SenatorName>().ok())
                 .filter(|secretary| {
-                    office.works_desk(secretary) && roster.may_act_for_office(&person.0, secretary)
+                    office.works_desk(secretary)
+                        && crate::auth::office(&roster, &person.0, secretary)
                 });
             if !in_person || initiated.is_none() {
                 return Err(ApiFailure::forbidden(format!(
@@ -727,11 +735,14 @@ async fn set_alias(
     }
     let roster = state.hub.roster_now();
     let runs_it = roster.may_act_as(&person.0, &primary);
-    let office = request.acted_by.as_ref().is_some_and(|agent| {
-        state.hub.built_in() != Some(agent) && roster.may_act_for_office(&person.0, agent)
-    });
+    // Only when the person does not run it does the office's grant count.
+    let office = || {
+        request.acted_by.as_ref().is_some_and(|agent| {
+            state.hub.built_in() != Some(agent) && crate::auth::office(&roster, &person.0, agent)
+        })
+    };
     if let Err(error) = &runs_it
-        && !office
+        && !office()
     {
         return Err(ApiFailure::forbidden(error.to_string()));
     }
@@ -1016,7 +1027,9 @@ async fn append(
     check_companion(&roster, &event)?;
     check_status(&state, &roster, &event).await?;
     check_proposal(&state, &person, &event).await?;
-    let appended = roles::append_routed(&state, &roster, sender, event).await?;
+    let appended = crate::hub::AppendReceipt::new(&person.0, &event)?
+        .scope(roles::append_routed(&state, &roster, sender, event))
+        .await?;
     if action_outcome {
         // A verified terminal receipt: remember the outcome now. The order
         // engine's sweep writes it later should this fail.
@@ -2356,6 +2369,7 @@ async fn stream(
     let after = last_event_id(&headers)?.unwrap_or(params.after);
     // Before attaching, so a refused stream never counts toward presence.
     reject_cursor_ahead(&state, &committee, after).await?;
+    let opened = state.hub.head(&committee).await?;
     // Live first, so the backlog read cannot miss a commit.
     let live = state
         .hub
@@ -2372,7 +2386,10 @@ async fn stream(
         state.ping_every,
         sse::Access::Committee {
             person: person.0,
-            senator: agent.filter(|_| watch_conferences),
+            senator: agent.clone().filter(|_| watch_conferences),
+            caller: caller.0,
+            agent,
+            opened,
         },
     );
     let mut response = Sse::new(feed).into_response();

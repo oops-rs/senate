@@ -24,7 +24,7 @@
 //! `PRAGMA user_version` counts the migrations applied; opening a file runs
 //! the ones after it, in one transaction each.
 
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::Duration;
 use std::{fs, io, path::Path};
 
@@ -34,6 +34,7 @@ use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
 use senate_core::api::Heartbeat;
 use senate_core::hub::{matches_terms, search_terms};
 use senate_core::{Appended, CommitteeId, Event, EventId, MirrorRef, NewEvent, SenatorName, Seq};
+use tokio::sync::{OwnedMutexGuard, oneshot};
 
 use crate::error::LogError;
 use crate::foreign;
@@ -64,6 +65,50 @@ pub const PRE_FLAT_NAMES: &str = "pre-flat-names";
 #[derive(Clone)]
 pub struct SqliteStore {
     conn: Arc<Mutex<Option<Connection>>>,
+    access: Access,
+}
+
+#[derive(Clone)]
+enum Access {
+    // Clones share a slot, including for a private :memory: connection.
+    Raw(Arc<tokio::sync::Mutex<Option<SqliteFile>>>),
+    Engine(Weak<EngineLock>),
+}
+
+struct EngineLock {
+    _file: Option<fs::File>,
+    _slot: OwnedMutexGuard<Option<SqliteFile>>,
+    // Drop last so a waiter can immediately claim both locks.
+    _released: oneshot::Sender<()>,
+}
+
+/// Exclusive server ownership. Dropping the lease retires the engine's
+/// handles without closing the embedding's original store.
+pub struct EngineLease {
+    store: Arc<SqliteStore>,
+    owner: Arc<EngineLock>,
+    released: oneshot::Receiver<()>,
+}
+
+impl EngineLease {
+    /// A handle valid only while this server owns the database.
+    pub fn store(&self) -> Arc<dyn LogStore> {
+        self.store.clone()
+    }
+
+    /// Also wait for SQLite work whose async caller was cancelled.
+    pub async fn release(self) {
+        drop(self.owner);
+        let _ = self.released.await;
+    }
+}
+
+fn engine_busy() -> LogError {
+    io::Error::new(
+        io::ErrorKind::WouldBlock,
+        "SQLite log already owned by another Senate server",
+    )
+    .into()
 }
 
 // SQLite derives Unix sidecar permissions from the database. Reserve
@@ -143,6 +188,42 @@ fn identity(meta: &fs::Metadata) -> (u64, u64) {
 }
 
 impl SqliteFile {
+    // Never open the primary or SHM for locking. Keep the empty lock file
+    // between runs: unlinking it would let two owners lock different inodes.
+    fn lock_engine(&self) -> Result<fs::File, LogError> {
+        self.verify()?;
+        let mut name = self.path.as_os_str().to_owned();
+        name.push(".senate-engine.lock");
+        let path = Path::new(&name);
+        reserve(path)?;
+        let before = checked_metadata(path)?;
+        if before.len() != 0 {
+            return Err(io::Error::other("expected empty SQLite engine lock file").into());
+        }
+        let mut options = fs::OpenOptions::new();
+        options.write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            Self::require_private(Some(&before))?;
+            options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+        }
+        let file = options.open(path)?;
+        match file.try_lock() {
+            Ok(()) => {}
+            Err(fs::TryLockError::WouldBlock) => return Err(engine_busy()),
+            Err(fs::TryLockError::Error(e)) => return Err(e.into()),
+        }
+        #[cfg(unix)]
+        if identity(&before) != identity(&file.metadata()?)
+            || identity(&before) != identity(&checked_metadata(path)?)
+        {
+            return Err(io::Error::other("SQLite engine lock file replaced").into());
+        }
+        self.verify()?;
+        Ok(file)
+    }
+
     #[cfg(unix)]
     fn same_file(&self, other: &Self) -> bool {
         self.before.as_ref().map(identity) == other.before.as_ref().map(identity)
@@ -412,13 +493,18 @@ impl SqliteStore {
     /// that cannot be converted is refused, unchanged
     /// ([`LogError::Flatten`]).
     pub async fn open(path: impl AsRef<Path>) -> Result<Self, LogError> {
-        let path = path.as_ref().to_path_buf();
-        let file = (path.as_os_str() != ":memory:").then(|| path.clone());
-        let conn = tokio::task::spawn_blocking(move || -> Result<Connection, LogError> {
+        let path = path.as_ref();
+        let file = (path.as_os_str() != ":memory:").then(|| path.to_path_buf());
+        tokio::task::spawn_blocking(move || {
+            let mut primary = None;
             let mut conn = if let Some(file) = &file {
                 reserve(file)?;
-                let files = check_files(file)?;
-                open_reserved(file, &files)?
+                let mut files = check_files(file)?;
+                let conn = open_reserved(file, &files)?;
+                let mut db = files.remove(0);
+                db.path = std::path::absolute(&db.path)?;
+                primary = Some(db);
+                conn
             } else {
                 let conn = Connection::open_in_memory()?;
                 conn.busy_timeout(Duration::from_secs(5))?;
@@ -428,13 +514,13 @@ impl SqliteStore {
             let _mode: String = conn.query_row("PRAGMA journal_mode = WAL", [], |r| r.get(0))?;
             conn.pragma_update(None, "synchronous", "NORMAL")?;
             migrate(&mut conn, file.as_deref())?;
-            Ok(conn)
+            Ok(Self {
+                conn: Arc::new(Mutex::new(Some(conn))),
+                access: Access::Raw(Arc::new(tokio::sync::Mutex::new(primary))),
+            })
         })
         .await
-        .map_err(task_failed)??;
-        Ok(Self {
-            conn: Arc::new(Mutex::new(Some(conn))),
-        })
+        .map_err(task_failed)?
     }
 
     /// What the file at `path` is, reading only ([`crate::inspect`]).
@@ -472,9 +558,19 @@ impl SqliteStore {
         &self,
         f: impl FnOnce(&mut Connection) -> Result<T, LogError> + Send + 'static,
     ) -> Result<T, LogError> {
-        let conn = self.conn.clone();
+        let store = self.clone();
         tokio::task::spawn_blocking(move || {
-            let mut conn = conn.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut conn = store.conn.lock().unwrap_or_else(PoisonError::into_inner);
+            // Pin ownership only inside the connection mutex. A cancelled
+            // call may finish, but a queued call cannot inherit its pin.
+            let _owner = match store.access {
+                Access::Raw(_) => None,
+                Access::Engine(owner) => Some(
+                    owner
+                        .upgrade()
+                        .ok_or_else(|| LogError::Invalid("SQLite engine stopped".into()))?,
+                ),
+            };
             f(conn
                 .as_mut()
                 .ok_or_else(|| LogError::Invalid("SQLite store closed".into()))?)
@@ -754,7 +850,39 @@ fn decode_mirror(row: &Row<'_>) -> Result<MirrorRef, LogError> {
 
 #[async_trait]
 impl LogStore for SqliteStore {
+    async fn acquire_engine(&self) -> Result<Option<EngineLease>, LogError> {
+        let Access::Raw(slot) = &self.access else {
+            return Err(engine_busy());
+        };
+        let slot = slot.clone().try_lock_owned().map_err(|_| engine_busy())?;
+        let conn = self.conn.clone();
+        tokio::task::spawn_blocking(move || {
+            let file = slot.as_ref().map(SqliteFile::lock_engine).transpose()?;
+            let (release, released) = oneshot::channel();
+            let owner = Arc::new(EngineLock {
+                _file: file,
+                _slot: slot,
+                _released: release,
+            });
+            Ok(Some(EngineLease {
+                store: Arc::new(SqliteStore {
+                    conn,
+                    access: Access::Engine(Arc::downgrade(&owner)),
+                }),
+                owner,
+                released,
+            }))
+        })
+        .await
+        .map_err(task_failed)?
+    }
+
     async fn close(&self) -> Result<(), LogError> {
+        if matches!(self.access, Access::Engine(_)) {
+            return Err(LogError::Invalid(
+                "only the original SQLite store can close its connection".into(),
+            ));
+        }
         // Aborting a caller cannot stop its spawn_blocking job. Serialize
         // the final SQLite close with those jobs, even when actors retain
         // handles. A queued job that acquires the mutex later sees None.
@@ -1273,6 +1401,52 @@ mod file_tests {
     use super::*;
     use std::os::unix::fs::{PermissionsExt, symlink};
 
+    #[tokio::test]
+    async fn engine_handoff_drains_cancelled_work_but_rejects_queued_work() -> Result<(), LogError>
+    {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("log");
+        let raw = SqliteStore::open(&path).await?;
+        let peer = SqliteStore::open(&path).await?;
+        let lease = raw.acquire_engine().await?.unwrap();
+        let scoped = lease.store.clone();
+        let worker = scoped.clone();
+        let (entered, running) = oneshot::channel();
+        let (resume, paused) = std::sync::mpsc::channel();
+        let task = tokio::spawn(async move {
+            worker
+                .run(move |conn| {
+                    entered.send(()).unwrap();
+                    paused.recv().unwrap();
+                    conn.execute_batch("SELECT 1")?;
+                    Ok(())
+                })
+                .await
+        });
+        running.await.unwrap();
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        let mut queued = std::pin::pin!(scoped.put_registry("stale", Some(true.into())));
+        let mut releasing = std::pin::pin!(lease.release());
+        tokio::select! {
+            biased;
+            result = &mut queued => panic!("ran while the connection was busy: {result:?}"),
+            () = &mut releasing => panic!("released the file while SQLite work was active"),
+            () = std::future::ready(()) => {}
+        }
+        assert!(matches!(
+            peer.acquire_engine().await,
+            Err(LogError::Io(e)) if e.kind() == io::ErrorKind::WouldBlock
+        ));
+        resume.send(()).unwrap();
+        releasing.await;
+        let _next = peer.acquire_engine().await?.unwrap();
+        assert!(queued.await.is_err());
+        assert!(scoped.close().await.is_err());
+        assert_eq!(raw.registry_value("stale").await?, None);
+        Ok(())
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn close_drains_cancelled_work_and_retires_retained_handles() -> Result<(), LogError> {
         let dir = tempfile::tempdir()?;
@@ -1654,7 +1828,7 @@ mod file_tests {
             fs::set_permissions(dir.path().join(name), fs::Permissions::from_mode(0o644))?;
         }
         probe()?;
-        let _second = SqliteStore::open(&path).await?;
+        let second = SqliteStore::open(&path).await?;
         for name in ["log", "log-wal", "log-shm"] {
             assert_eq!(
                 fs::metadata(dir.path().join(name))?.permissions().mode() & 0o777,
@@ -1662,6 +1836,35 @@ mod file_tests {
             );
         }
         probe()?;
+        let lease = store.acquire_engine().await?.unwrap();
+        assert!(matches!(
+            second.acquire_engine().await,
+            Err(LogError::Io(e)) if e.kind() == io::ErrorKind::WouldBlock
+        ));
+        lease.release().await;
+        probe()?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn refuses_redirected_or_replaced_engine_files() -> Result<(), LogError> {
+        let dir = tempfile::tempdir()?;
+        let db = dir.path().join("log");
+        let store = SqliteStore::open(&db).await?;
+        let lock = dir.path().join("log.senate-engine.lock");
+        assert!(!lock.exists());
+        symlink(&db, &lock)?;
+        assert!(store.acquire_engine().await.is_err());
+        fs::remove_file(&lock)?;
+        fs::hard_link(&db, &lock)?;
+        assert!(store.acquire_engine().await.is_err());
+        fs::remove_file(&lock)?;
+        let lease = store.acquire_engine().await?.unwrap();
+        lease.release().await;
+        assert_eq!(fs::metadata(&lock)?.permissions().mode() & 0o777, 0o600);
+        fs::rename(&db, dir.path().join("saved"))?;
+        fs::write(&db, b"other")?;
+        assert!(store.acquire_engine().await.is_err());
         Ok(())
     }
 

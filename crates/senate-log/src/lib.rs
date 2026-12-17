@@ -13,6 +13,16 @@
 //!
 //! Both pass the same conformance suite (`tests/conformance.rs`).
 //!
+//! # SQLite server ownership
+//!
+//! Each server claims an [engine lease](LogStore::acquire_engine) before
+//! recovery. Its writers and live notifications belong to that server.
+//! On disk the lease uses an advisory lock on `<file>.senate-engine.lock`.
+//! Keep the database and this empty file together in a trusted directory.
+//! Leave the lock file in place across restarts. The OS releases the lock
+//! on close or process exit. Raw stores can still open the log concurrently
+//! and their direct writes do not publish server notifications.
+//!
 //! # Logs written when senators were paths
 //!
 //! A log from before senators were flat names ([`flatten`]) is converted
@@ -73,7 +83,7 @@ mod store;
 
 pub use error::LogError;
 pub use memory::MemoryStore;
-pub use sqlite::SqliteStore;
+pub use sqlite::{EngineLease, SqliteStore};
 pub use store::{
     CursorOwner, HeartbeatRecord, Inspection, LogStore, MEMORY_URL, SQLITE_PREFIX, connect,
     inspect, now,

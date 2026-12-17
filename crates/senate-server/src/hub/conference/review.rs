@@ -8,6 +8,7 @@ use senate_core::{Address, Hub, Kind, Locale, Name, NewEvent, Roster, SenatorNam
 use serde_json::json;
 
 use super::{ConferenceError, ConferenceRecord, ServerHub};
+use crate::auth::{admit, consequence};
 
 impl ConferenceRecord {
     pub(super) fn ledger_at(&self, now: DateTime<Utc>) -> Vec<SignoffRow> {
@@ -204,7 +205,7 @@ impl ServerHub {
         })?;
         if record.state == ConferenceState::Adjourned {
             if !record.publications.is_empty() {
-                return self.publish_adjournment(&mut record).await;
+                return self.resume_adjournment(&mut record).await;
             }
             return Err(ConferenceError::Conflict(
                 self.locale()
@@ -236,6 +237,9 @@ impl ServerHub {
                 updated_at: Utc::now(),
             });
             self.save_conference(&record).await?;
+        } else {
+            // Replaying an existing position skips the guarded registry write.
+            admit(self).await?;
         }
         // The persisted position supplies the same event ID on a repeated sign-off.
         let seat = &record.seats[idx];
@@ -255,15 +259,16 @@ impl ServerHub {
             body.push_str(": ");
             body.push_str(note);
         }
-        self.commit(
-            NewEvent::new(record.id.as_committee_id(), Kind::Note, actor, body)
-                .with_id(id)
-                .with_to(record.push_participants())
-                .with_meta(meta::CONFERENCE_ID, json!(record.id))
-                .with_meta(meta::CONFERENCE_STATE, json!(record.state)),
-        )
-        .await?;
-        self.maybe_auto_adjourn(&mut record, &roster).await
+        let event = NewEvent::new(record.id.as_committee_id(), Kind::Note, actor, body)
+            .with_id(id)
+            .with_to(record.push_participants())
+            .with_meta(meta::CONFERENCE_ID, json!(record.id))
+            .with_meta(meta::CONFERENCE_STATE, json!(record.state));
+        consequence(async {
+            self.commit(event).await?;
+            self.maybe_auto_adjourn(&mut record, &roster).await
+        })
+        .await
     }
 
     pub(super) async fn maybe_auto_adjourn(

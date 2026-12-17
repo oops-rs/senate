@@ -21,6 +21,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use super::{ServerHub, log_error};
+use crate::auth::{admit, consequence};
 use crate::rules::{SPEAKER_KEYS, check_may_change_state};
 
 const CONFERENCE_KEY_PREFIX: &str = "conference:";
@@ -37,7 +38,7 @@ pub(crate) enum ConferenceError {
 impl From<HubError> for ConferenceError {
     fn from(error: HubError) -> Self {
         match error {
-            HubError::Rejected(msg) => Self::BadRequest(msg),
+            HubError::Rejected(msg) if msg != crate::auth::REVOKED => Self::BadRequest(msg),
             HubError::NotFound(msg) => Self::NotFound(msg),
             other => Self::Hub(other),
         }
@@ -210,6 +211,9 @@ impl ServerHub {
 
     async fn save_conference(&self, record: &ConferenceRecord) -> Result<(), ConferenceError> {
         let val = serde_json::to_value(record).map_err(|e| HubError::Other(Box::new(e)))?;
+        // For registry-first transitions this is the admission point. Once
+        // saved, completing the transition belongs to the server.
+        admit(self).await?;
         self.store
             .put_registry(&registry_key(&record.id), Some(val))
             .await
@@ -503,12 +507,23 @@ impl ServerHub {
                 }
             }
         }
-        for (idx, committee, recipient, target) in pending_invites {
+        let mut invites = pending_invites.into_iter();
+        if let Some((idx, committee, recipient, target)) = invites.next() {
+            // The first invite goes through the guarded writer. Finish the
+            // refresh without rechecking its caller between durable effects.
             self.send_committee_invite(&committee, &recipient, record, &target)
                 .await?;
             record.invited_indices.insert(idx);
-        }
-        if changed {
+            consequence(async {
+                for (idx, committee, recipient, target) in invites {
+                    self.send_committee_invite(&committee, &recipient, record, &target)
+                        .await?;
+                    record.invited_indices.insert(idx);
+                }
+                self.save_conference(record).await
+            })
+            .await?;
+        } else if changed {
             self.save_conference(record).await?;
         }
         Ok(changed)
@@ -535,7 +550,8 @@ impl ServerHub {
         if let Some((k, v)) = extra_meta {
             event = event.with_meta(k, v);
         }
-        self.commit(event).await?;
+        // State notes always describe a transition already in the registry.
+        consequence(self.commit(event)).await?;
         Ok(())
     }
 
@@ -674,12 +690,15 @@ impl ServerHub {
             .await?;
         self.conference_changes.send_replace(());
 
-        for (_, committee, recipient, target) in pending_invites {
-            self.send_committee_invite(&committee, &recipient, &record, &target)
-                .await?;
-        }
-        // Keep record fresh if committees just materialized.
-        let _ = self.refresh_absent_seats(&mut record).await?;
+        consequence(async {
+            for (_, committee, recipient, target) in pending_invites {
+                self.send_committee_invite(&committee, &recipient, &record, &target)
+                    .await?;
+            }
+            // Keep record fresh if committees just materialized.
+            self.refresh_absent_seats(&mut record).await
+        })
+        .await?;
         Ok(record.summary())
     }
 
@@ -837,7 +856,7 @@ impl ServerHub {
 
         if record.state == ConferenceState::Adjourned {
             if !record.publications.is_empty() {
-                return self.publish_adjournment(&mut record).await;
+                return self.resume_adjournment(&mut record).await;
             }
             return Err(ConferenceError::Conflict(format!(
                 "conference {id} is already adjourned"
@@ -989,7 +1008,7 @@ impl ServerHub {
                 .await?;
         }
 
-        self.maybe_auto_adjourn(&mut record, &roster).await
+        consequence(self.maybe_auto_adjourn(&mut record, &roster)).await
     }
 
     pub(crate) async fn start_conference(
@@ -1008,7 +1027,7 @@ impl ServerHub {
         }
         if record.state == ConferenceState::Adjourned {
             if !record.publications.is_empty() {
-                return self.publish_adjournment(&mut record).await;
+                return self.resume_adjournment(&mut record).await;
             }
             return Err(ConferenceError::Conflict(format!(
                 "conference {id} is already adjourned"
@@ -1031,7 +1050,7 @@ impl ServerHub {
             None,
         )
         .await?;
-        self.maybe_auto_adjourn(&mut record, &roster).await
+        consequence(self.maybe_auto_adjourn(&mut record, &roster)).await
     }
 
     pub(crate) async fn post_conference_event(
@@ -1129,7 +1148,8 @@ impl ServerHub {
         check_may_change_state(&new_event).map_err(ConferenceError::BadRequest)?;
 
         let appended = self.commit(new_event).await?;
-        self.save_conference(&record).await?;
+        // The guarded message append already admitted this floor update.
+        consequence(self.save_conference(&record)).await?;
 
         Ok(PostConferenceEventResponse {
             event: appended.event,
@@ -1158,7 +1178,7 @@ impl ServerHub {
         }
         if record.state == ConferenceState::Adjourned {
             if !record.publications.is_empty() {
-                return self.publish_adjournment(&mut record).await;
+                return self.resume_adjournment(&mut record).await;
             }
             return Err(ConferenceError::Conflict(format!(
                 "conference {id} is already adjourned"
@@ -1169,6 +1189,16 @@ impl ServerHub {
 
         self.close_conference(&mut record, &actor, request, &roster)
             .await
+    }
+
+    async fn resume_adjournment(
+        &self,
+        record: &mut ConferenceRecord,
+    ) -> Result<ConferenceSummary, ConferenceError> {
+        // A retry needs fresh authority to trigger replay. The saved close
+        // already determines every publication and its idempotency key.
+        admit(self).await?;
+        consequence(self.publish_adjournment(record)).await
     }
 
     async fn close_conference(
@@ -1294,6 +1324,6 @@ impl ServerHub {
         }
 
         self.save_conference(record).await?;
-        self.publish_adjournment(record).await
+        consequence(self.publish_adjournment(record)).await
     }
 }

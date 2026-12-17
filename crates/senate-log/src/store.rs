@@ -100,6 +100,14 @@ pub(crate) fn check_storable(event: &NewEvent) -> Result<(), LogError> {
 /// See the crate docs for the semantics every implementation keeps.
 #[async_trait]
 pub trait LogStore: Send + Sync + 'static {
+    /// Claim this log for a server before recovery. Use the returned lease's
+    /// store for all server work and keep the lease until shutdown. Stores
+    /// with no such restriction return `None`. Wrappers over SQLite must
+    /// forward this call to preserve single-server ownership.
+    async fn acquire_engine(&self) -> Result<Option<crate::EngineLease>, LogError> {
+        Ok(None)
+    }
+
     /// Release resources owned by this store after its producers have stopped.
     /// Call only for a store you own. This may invalidate every shared handle.
     /// Stores without external resources need no shutdown step.

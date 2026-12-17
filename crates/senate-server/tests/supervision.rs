@@ -21,6 +21,7 @@ use senate_log::{CursorOwner, HeartbeatRecord, LogError, LogStore, MemoryStore};
 use tokio::sync::broadcast::error::TryRecvError;
 
 const NO_FAULT: u8 = 0;
+const HOLD_IN_STORE: u8 = 3;
 /// The next append commits, then the writer panics: the worst moment for it
 /// to die, in the log but not fanned out.
 const CRASH_AFTER_COMMIT: u8 = 1;
@@ -33,6 +34,8 @@ const LOSE_ACK_AFTER_COMMIT: u8 = 2;
 struct Faulty {
     inner: MemoryStore,
     fault: AtomicU8,
+    entered: tokio::sync::Notify,
+    release: tokio::sync::Notify,
 }
 
 impl Faulty {
@@ -44,12 +47,34 @@ impl Faulty {
 #[async_trait]
 impl LogStore for Faulty {
     async fn append(&self, event: NewEvent) -> Result<Appended, LogError> {
+        let fault = self.fault.swap(NO_FAULT, Ordering::SeqCst);
+        if fault == HOLD_IN_STORE {
+            self.entered.notify_one();
+            self.release.notified().await;
+        }
         let result = self.inner.append(event).await;
-        match self.fault.swap(NO_FAULT, Ordering::SeqCst) {
+        match fault {
             CRASH_AFTER_COMMIT => panic!("injected crash after commit"),
             LOSE_ACK_AFTER_COMMIT => Err(LogError::Task("lost ack after commit".into())),
             _ => result,
         }
+    }
+
+    async fn registry(&self, prefix: &str) -> Result<Vec<(String, serde_json::Value)>, LogError> {
+        self.inner.registry(prefix).await
+    }
+    async fn registry_value(&self, key: &str) -> Result<Option<serde_json::Value>, LogError> {
+        self.inner.registry_value(key).await
+    }
+    async fn insert_registry(&self, key: &str, value: serde_json::Value) -> Result<bool, LogError> {
+        self.inner.insert_registry(key, value).await
+    }
+    async fn put_registry(
+        &self,
+        key: &str,
+        value: Option<serde_json::Value>,
+    ) -> Result<(), LogError> {
+        self.inner.put_registry(key, value).await
     }
     async fn epoch(&self) -> Result<String, LogError> {
         self.inner.epoch().await
@@ -384,6 +409,67 @@ async fn shutdown_ends_open_streams() {
 }
 
 #[tokio::test]
+async fn retrying_an_unseat_after_a_lost_ack_finishes_alias_cleanup_once() {
+    use senate_core::api::CommitteeSeatInfo;
+    use serde_json::json;
+
+    let store = Arc::new(Faulty::default());
+    let server = TestServer::start_configured(store.clone(), |config| {
+        config.roster.agents = vec![seated("claude-review", "alice")];
+    })
+    .await;
+    let c = committee();
+    let alias = path("reviewer");
+    let hub = &server.running.hub;
+    server
+        .request(Method::PUT, "/v1/aliases/claude-review", ALICE)
+        .json(&json!({"alias":alias,"committee":c}))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    let route = senate_core::api::committee_seat_path(&c);
+    let request =
+        json!({"id":senate_core::EventId::new(),"action":"unseat","senator":"claude-review"});
+    let unseat = || {
+        server
+            .request(Method::PUT, &route, ALICE)
+            .json(&request)
+            .send()
+    };
+    store.arm(LOSE_ACK_AFTER_COMMIT);
+    api_error(
+        unseat().await.unwrap(),
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "internal",
+    )
+    .await;
+    assert_eq!(
+        hub.aliases().await.unwrap().get(&c, &alias),
+        Some(&path("claude-review"))
+    );
+    let retry = unseat()
+        .await
+        .unwrap()
+        .json::<CommitteeSeatInfo>()
+        .await
+        .unwrap();
+    assert!(retry.duplicate);
+    assert_eq!(hub.aliases().await.unwrap().get(&c, &alias), None);
+    assert_eq!(retry.removed_aliases, [alias]);
+    let again = unseat()
+        .await
+        .unwrap()
+        .json::<CommitteeSeatInfo>()
+        .await
+        .unwrap();
+    assert!(again.removed_aliases.is_empty());
+    assert_eq!(hub.head(&c).await.unwrap(), retry.seq);
+    server.running.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn a_writer_rebuilds_the_seat_fence_after_a_lost_commit_ack() {
     use senate_core::api::{
         CommitteeSeatInfo, CommitteeSeatStatus, SetCommitteeSeat, committee_seat_path,
@@ -479,5 +565,116 @@ async fn a_writer_rebuilds_the_seat_fence_after_a_lost_commit_ack() {
         hub.is_agent_connected(&committee_id, &agent)
     })
     .await;
+    server.running.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn cancellation_after_writer_admission_needs_an_authorized_retry() {
+    use senate_server::{Authenticate, Server, ServerConfig};
+    use std::sync::atomic::AtomicBool;
+    struct Gate(AtomicBool);
+    #[async_trait]
+    impl Authenticate for Gate {
+        async fn authenticate(&self, token: &str) -> Option<senate_core::Name> {
+            (token == ALICE && self.0.load(Ordering::SeqCst)).then(|| name("alice"))
+        }
+    }
+    let gate = Arc::new(Gate(AtomicBool::new(true)));
+    let store = Arc::new(Faulty::default());
+    let running = Server::builder(ServerConfig::new(roster(), tokens()), store.clone())
+        .auth(gate.clone())
+        .start()
+        .await
+        .unwrap();
+    let server = TestServer {
+        running,
+        client: reqwest::Client::new(),
+    };
+    let mut sub = server.running.hub.subscribe();
+    let input = note("one");
+    store.arm(HOLD_IN_STORE);
+    {
+        let pending = server.post_event(ALICE, &input);
+        tokio::select! {
+            entered = tokio::time::timeout(WAIT,store.entered.notified()) => entered.unwrap(),
+            _ = pending => panic!("append returned before store release"),
+        }
+    }
+    gate.0.store(false, Ordering::SeqCst);
+    store.release.notify_one();
+    let event = tokio::time::timeout(WAIT, sub.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(event.id, input.id);
+    assert_eq!(
+        server.post_event(ALICE, &input).await.status(),
+        StatusCode::UNAUTHORIZED
+    );
+    gate.0.store(true, Ordering::SeqCst);
+    let receipt = server
+        .post_event(ALICE, &input)
+        .await
+        .json::<AppendResponse>()
+        .await
+        .unwrap();
+    assert!(receipt.duplicate);
+    assert_eq!(receipt.event, event);
+    assert!(matches!(sub.try_recv(), Err(TryRecvError::Empty)));
+    assert_eq!(store.head(&committee()).await.unwrap(), Seq(1));
+    server.running.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_lost_visibility_ack_cannot_reopen_the_log_to_nonmembers() {
+    use senate_core::api::{CommitteeVisibilityInfo, committee_visibility_path};
+    let store = Arc::new(Faulty::default());
+    let server = TestServer::start_configured(store.clone(), |config| {
+        config.roster.speaker = Some("senator::alice".parse().unwrap());
+    })
+    .await;
+    let root = server.append("public").await;
+    let route = committee_visibility_path(&committee());
+    let request = serde_json::json!({"private":true,"id":senate_core::EventId::new()});
+    let change = || {
+        server
+            .request(Method::PUT, &route, ALICE)
+            .json(&request)
+            .send()
+    };
+    store.arm(LOSE_ACK_AFTER_COMMIT);
+    api_error(
+        change().await.unwrap(),
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "internal",
+    )
+    .await;
+    let seq = root.seq.next();
+    let event = store.get(&committee(), seq).await.unwrap().unwrap();
+    assert!(
+        senate_core::CommitteeVisibility::of(&event)
+            .unwrap()
+            .private
+    );
+    let visibility = server
+        .running
+        .hub
+        .committee_visibility(&committee())
+        .await
+        .unwrap();
+    assert!(visibility.private);
+    assert_eq!(visibility.seq, Some(seq));
+    assert_eq!(
+        server.try_stream(BOB, None, None, None).await.status(),
+        StatusCode::NOT_FOUND
+    );
+    let retry = change()
+        .await
+        .unwrap()
+        .json::<CommitteeVisibilityInfo>()
+        .await
+        .unwrap();
+    assert!(retry.private);
+    assert_eq!(store.head(&committee()).await.unwrap(), seq);
     server.running.shutdown().await.unwrap();
 }

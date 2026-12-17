@@ -81,7 +81,7 @@ pub const BROADCAST_CAPACITY: usize = 4096;
 /// the client replays from its `Last-Event-ID`).
 pub const STREAM_BUFFER: usize = 1024;
 
-const CALL_TIMEOUT: Duration = Duration::from_secs(30);
+pub(crate) const CALL_TIMEOUT: Duration = Duration::from_secs(30);
 
 fn log_error(error: LogError) -> HubError {
     match error {
@@ -661,9 +661,17 @@ impl ServerHub {
         secretaries: Vec<SenatorName>,
         execution_proxies: Option<Vec<ExecutionProxyGrant>>,
     ) -> Result<Secretaries, HubError> {
+        // Keep principal refresh from changing the grantor or delegate
+        // between validation, persistence and publication.
+        let _principals = self.aliases.read().await;
         let mut check = self.seats.snapshot();
+        if execution_proxies.is_some() && !check.is_human_person(&principal) {
+            return Err(HubError::Rejected(
+                "only a human principal may change execution proxy grants".into(),
+            ));
+        }
         for secretary in &secretaries {
-            if !check.is_agent(secretary) && !check.is_person(secretary) {
+            if check.owner_of(secretary).is_none() && check.built_in() != Some(secretary) {
                 return Err(HubError::Rejected(format!(
                     "{} is no agent seated in this Senate: a secretary is an agent of the Senate or the built-in session",
                     Address::senator(secretary)
@@ -682,12 +690,19 @@ impl ServerHub {
             }
             None => check.execution_proxies_of(&principal).to_vec(),
         };
+        // A crash between the two legacy registry keys must never pair a
+        // new desk with an old, possibly orphaned, execution grant.
+        registry::put_execution_proxies(self.store.as_ref(), &principal, &[])
+            .await
+            .map_err(log_error)?;
         registry::put_secretaries(self.store.as_ref(), &principal, &secretaries)
             .await
             .map_err(log_error)?;
-        registry::put_execution_proxies(self.store.as_ref(), &principal, &final_proxies)
-            .await
-            .map_err(log_error)?;
+        if !final_proxies.is_empty() {
+            registry::put_execution_proxies(self.store.as_ref(), &principal, &final_proxies)
+                .await
+                .map_err(log_error)?;
+        }
         self.seats
             .update(|roster| -> Result<(), senate_core::RosterError> {
                 roster.set_secretaries(principal.clone(), secretaries)?;
@@ -769,6 +784,12 @@ impl ServerHub {
         {
             return Err(HubError::Rejected(format!(
                 "{person} cannot set an alias for {primary}"
+            )));
+        }
+        // Serialize this fence check with cleanup of an unacknowledged unseat.
+        if self.is_explicitly_unseated(&committee, primary).await? {
+            return Err(HubError::Rejected(format!(
+                "{primary} must explicitly join {committee} before taking an alias"
             )));
         }
         let alias = request.alias;
@@ -855,12 +876,12 @@ impl ServerHub {
         Ok(())
     }
 
-    /// Remove every alias standing for `primary` on `committee`. Returns the
-    /// removed alias names (sorted), empty when none existed.
-    pub(crate) async fn remove_all_aliases_on_committee(
+    /// Release aliases only while this exact unseat is still current.
+    async fn remove_all_aliases_on_committee(
         &self,
         committee: &CommitteeId,
         primary: &SenatorName,
+        unseat_id: &EventId,
     ) -> Result<Vec<SenatorName>, HubError> {
         let mut aliases = self.aliases.write().await;
         let to_remove: Vec<SenatorName> = aliases
@@ -869,6 +890,19 @@ impl ServerHub {
             .map(|q| q.alias)
             .collect();
         if to_remove.is_empty() {
+            return Ok(Vec::new());
+        }
+        // A join and a later unseat with keep_alias can leave the seat
+        // retired again. Check the current event under the alias write lock
+        // so a binding from the next join cannot slip in before removal.
+        let Some(seq) = self.unseated_at(committee, primary).await? else {
+            return Ok(Vec::new());
+        };
+        if self
+            .get(committee, seq)
+            .await?
+            .is_none_or(|event| event.id != *unseat_id)
+        {
             return Ok(Vec::new());
         }
         let mut next = aliases.clone();
@@ -900,7 +934,7 @@ impl ServerHub {
         acted_by: Option<&SenatorName>,
     ) -> bool {
         let roster = self.seats.snapshot();
-        let office = |by: &SenatorName| roster.may_act_for_office(person, by);
+        let office = |by: &SenatorName| crate::auth::office(&roster, person, by);
         roster.may_act_as(person, primary).is_ok()
             || acted_by.is_some_and(office)
             || SenatorName::try_from(person.clone()).is_ok_and(|me| office(&me))
@@ -1477,19 +1511,12 @@ impl ServerHub {
     /// Start the writer of every committee in the log (see [`Server::start`]).
     ///
     /// [`Server::start`]: crate::Server::start
-    pub(crate) async fn start_writers(self: Arc<Self>) {
-        let committees = match self.committees().await {
-            Ok(committees) => committees,
-            Err(e) => {
-                tracing::warn!("listing committees to start their writers: {e}");
-                return;
-            }
-        };
-        for committee in committees {
-            if let Err(e) = self.writer(&committee).await {
-                tracing::warn!(%committee, "starting the committee's writer: {e}");
-            }
+    pub(crate) async fn start_writers(self: Arc<Self>) -> Result<(), HubError> {
+        // An incomplete replay could leave an established name available.
+        for committee in self.committees().await? {
+            self.writer(&committee).await?;
         }
+        Ok(())
     }
 
     /// The committee's live writer, from the registry or the supervisor.
@@ -1525,7 +1552,14 @@ impl ServerHub {
     {
         for _ in 0..2 {
             let writer = self.writer(committee).await?;
-            match writer.call(&build, Some(CALL_TIMEOUT)).await {
+            let (denied, mut refusal) = tokio::sync::oneshot::channel();
+            match writer
+                .call(|reply| build(reply).guard(denied), Some(CALL_TIMEOUT))
+                .await
+            {
+                Ok(CallResult::SenderError) if let Ok(reason) = refusal.try_recv() => {
+                    return Err(HubError::Rejected(reason.into()));
+                }
                 Ok(CallResult::Success(value)) => return Ok(value),
                 Ok(CallResult::Timeout) => {
                     return Err(HubError::Unavailable(format!(
@@ -1585,16 +1619,32 @@ impl ServerHub {
                 taken: "an alias",
             });
         }
-        let seated = self.seats.act_as(person, senator)?;
-        if seated.new {
+        if !self.seats.needs_registration(person, senator)? {
+            return Ok(false);
+        }
+        // First contact claims an owner before any committee writer runs.
+        crate::auth::admit(self)
+            .await
+            .map_err(|_| RosterError::NotYours {
+                person: person.clone(),
+                senator: senator.clone(),
+                reason: crate::auth::REVOKED,
+            })?;
+        registry::put_seat(self.store.as_ref(), senator, person)
+            .await
+            .map_err(|e| {
+                tracing::warn!(%person, agent = %senator, "seat registration failed: {e}");
+                RosterError::NotYours {
+                    person: person.clone(),
+                    senator: senator.clone(),
+                    reason: "seat ownership could not be established",
+                }
+            })?;
+        let new = self.seats.act_as(person, senator)?;
+        if new {
             tracing::info!(%person, agent = %senator, "agent seated on first contact");
         }
-        if seated.owner_set
-            && let Err(e) = registry::put_seat(self.store.as_ref(), senator, person).await
-        {
-            tracing::warn!(%person, agent = %senator, "who runs the agent is not kept: {e}");
-        }
-        Ok(seated.new)
+        Ok(new)
     }
 
     /// An agent took a seat on `committee` (first contact there: a cursor;
@@ -1717,6 +1767,8 @@ impl ServerHub {
         name: &str,
         seq: Seq,
     ) -> Result<(), HubError> {
+        // Contact is best effort and a person's cursor skips it entirely.
+        crate::auth::admit(self).await?;
         self.store
             .set_cursor(committee, &CursorOwner::from(owner), name, seq)
             .await
@@ -1781,6 +1833,14 @@ impl ServerHub {
         committee: &CommitteeId,
         senator: &SenatorName,
     ) -> Result<bool, HubError> {
+        Ok(self.unseated_at(committee, senator).await?.is_some())
+    }
+
+    async fn unseated_at(
+        &self,
+        committee: &CommitteeId,
+        senator: &SenatorName,
+    ) -> Result<Option<Seq>, HubError> {
         self.ask_writer(committee, |reply| {
             CommitteeMsg::IsUnseated(senator.clone(), reply)
         })
@@ -1870,6 +1930,31 @@ impl ServerHub {
     ) -> Result<senate_core::api::CommitteeVisibilityInfo, HubError> {
         self.ask_writer(committee, |reply| CommitteeMsg::SetVisibility {
             change: change.clone(),
+            public_only: false,
+            id: id.clone(),
+            locale: self.locale,
+            reply,
+        })
+        .await?
+        .map_err(log_error)
+    }
+
+    /// A reader may confirm an already public state, never make a
+    /// committee public if it became private while the request waited.
+    pub(crate) async fn check_public_visibility(
+        &self,
+        committee: &CommitteeId,
+        by: Name,
+        id: EventId,
+    ) -> Result<senate_core::api::CommitteeVisibilityInfo, HubError> {
+        self.ask_writer(committee, |reply| CommitteeMsg::SetVisibility {
+            change: senate_core::CommitteeVisibility {
+                private: false,
+                members: Vec::new(),
+                owner: None,
+                by: by.clone(),
+            },
+            public_only: true,
             id: id.clone(),
             locale: self.locale,
             reply,
@@ -2042,7 +2127,11 @@ impl ServerHub {
                 "only a Senate owner (or Speaker in person) or a committee owner may change the external bot seats of `{committee}`; {by} is not"
             )));
         }
-        if let senate_core::ExternalBotSeatChange::Register(seat) = &change {
+        // The writer verifies existing IDs against the original operation.
+        // Alias availability and quota apply only to a new registration.
+        if let senate_core::ExternalBotSeatChange::Register(seat) = &change
+            && self.get_by_id(committee, &id).await?.is_none()
+        {
             let seat = seat
                 .clone()
                 .normalized()
@@ -2106,38 +2195,86 @@ impl ServerHub {
         id: EventId,
         keep_alias: bool,
     ) -> Result<CommitteeSeatInfo, HubError> {
+        let request = senate_core::api::SetCommitteeSeat {
+            senator: change.senator.clone(),
+            action: change.action,
+            id,
+            acted_by: None,
+            duty: None,
+            keep_alias,
+        };
+        self.set_seat_request(committee, change, request).await
+    }
+
+    /// Admission can write a duty or retire another seat. Skip it for a
+    /// replay and reject IDs bound to a different (possibly derived) effect.
+    pub(crate) async fn new_seat_request(
+        &self,
+        committee: &CommitteeId,
+        change: &CommitteeSeatChange,
+        request: &senate_core::api::SetCommitteeSeat,
+    ) -> Result<bool, HubError> {
+        let command = crate::actors::committee::seat_command(committee, change, request);
+        AppendReceipt::new(&change.by, &command)?
+            .check_binding(self.store.as_ref(), committee)
+            .await
+            .map_err(log_error)?;
+        Ok(self.get_by_id(committee, &request.id).await?.is_none())
+    }
+
+    pub(crate) async fn set_seat_request(
+        &self,
+        committee: &CommitteeId,
+        change: CommitteeSeatChange,
+        request: senate_core::api::SetCommitteeSeat,
+    ) -> Result<CommitteeSeatInfo, HubError> {
         let (mut info, fresh) = self
             .ask_writer(committee, |reply| CommitteeMsg::SetSeat {
                 change: change.clone(),
-                id: id.clone(),
+                request: request.clone(),
                 locale: self.locale,
                 reply,
             })
             .await?
             .map_err(log_error)?;
-        if info.action == senate_core::CommitteeSeatAction::Join {
-            self.name_session(committee, &info.senator, None).await;
-            if fresh && !info.duplicate {
-                let _ = self.joins.send((committee.clone(), info.senator.clone()));
-            }
-        } else {
-            if let Err(error) = self.close_gone_seat_questions(committee).await {
+        if !info.duplicate {
+            if info.action == senate_core::CommitteeSeatAction::Join {
+                self.name_session(committee, &info.senator, None).await;
+                if fresh {
+                    let _ = self.joins.send((committee.clone(), info.senator.clone()));
+                }
+            } else if let Err(error) = self.close_gone_seat_questions(committee).await {
                 tracing::warn!(%committee, %error, "closing gone seat questions on unseat failed");
             }
-            if !keep_alias {
-                info.removed_aliases = self
-                    .remove_all_aliases_on_committee(committee, &info.senator)
-                    .await?;
-            }
+        }
+        // A lost commit acknowledgement can leave the original cleanup pending.
+        if request.action == senate_core::CommitteeSeatAction::Unseat && !request.keep_alias {
+            info.removed_aliases = self
+                .remove_all_aliases_on_committee(committee, &info.senator, &request.id)
+                .await?;
         }
         Ok(info)
     }
 
-    /// Send `event` to its committee's writer.
+    /// Internal producers deliberately deduplicate by event ID alone.
     async fn commit(&self, event: NewEvent) -> Result<Appended, HubError> {
+        self.commit_scoped(event, None).await
+    }
+
+    async fn commit_scoped(
+        &self,
+        event: NewEvent,
+        receipt: Option<Arc<AppendReceipt>>,
+    ) -> Result<Appended, HubError> {
         let committee = event.committee.clone();
         self.ask_writer(&committee, |reply| {
-            CommitteeMsg::Append(Box::new(event.clone()), None, reply)
+            CommitteeMsg::Append(
+                Box::new(event.clone()),
+                None,
+                crate::auth::Proof::current(),
+                receipt.clone(),
+                reply,
+            )
         })
         .await?
         .map_err(log_error)
@@ -2156,6 +2293,8 @@ impl ServerHub {
             CommitteeMsg::Append(
                 Box::new(event.clone()),
                 Some((head, lease_until, guard.clone())),
+                crate::auth::Proof::current(),
+                None,
                 reply,
             )
         })
@@ -2565,6 +2704,181 @@ impl ServerHub {
     }
 }
 
+// Routing may rewrite the committee, sender, recipients or even the entire
+// event. Carry the authenticated input to the writer without putting the
+// credential, command or fingerprint on the public log.
+tokio::task_local! {
+    static APPEND_RECEIPT: Arc<AppendReceipt>;
+}
+
+pub(crate) struct AppendReceipt {
+    committee: CommitteeId,
+    id: EventId,
+    digest: String,
+    command: bool,
+}
+
+impl AppendReceipt {
+    pub(crate) fn new(principal: &Name, request: &NewEvent) -> Result<Self, HubError> {
+        use sha2::{Digest, Sha256};
+        let mut input =
+            serde_json::to_value((principal, request)).map_err(|e| HubError::Other(Box::new(e)))?;
+        // Also stable if a downstream consumer enables serde_json/preserve_order.
+        input.sort_all_objects();
+        let bytes = serde_json::to_vec(&input).map_err(|e| HubError::Other(Box::new(e)))?;
+        Ok(Self {
+            committee: request.committee.clone(),
+            id: request.id.clone(),
+            digest: hex::encode(Sha256::digest(bytes)),
+            command: request
+                .meta
+                .contains_key(senate_core::api::ThreadOperation::META_KEY),
+        })
+    }
+
+    pub(crate) async fn scope<F: Future>(self, future: F) -> F::Output {
+        APPEND_RECEIPT.scope(Arc::new(self), future).await
+    }
+
+    fn conflict() -> LogError {
+        LogError::Invalid(crate::actors::committee::APPEND_CONFLICT.into())
+    }
+
+    fn key(&self, committee: &CommitteeId) -> String {
+        format!("append-receipt:{committee}:{}", self.id)
+    }
+
+    fn value(&self, target: &CommitteeId) -> serde_json::Value {
+        serde_json::json!({"v1": self.digest, "target": target})
+    }
+
+    pub(crate) async fn check_binding(
+        &self,
+        store: &dyn LogStore,
+        target: &CommitteeId,
+    ) -> Result<(), LogError> {
+        let expected = self.value(target);
+        for key in self.keys(target) {
+            if let Some(binding) = store.registry_value(&key).await?
+                && binding != expected
+            {
+                return Err(Self::conflict());
+            }
+        }
+        Ok(())
+    }
+
+    // A direct send consumes the ID at both ends. Its resolved destination
+    // event must not double as the receipt of a local command there.
+    fn keys(&self, target: &CommitteeId) -> impl Iterator<Item = String> {
+        std::iter::once(self.key(&self.committee))
+            .chain((target != &self.committee).then(|| self.key(target)))
+    }
+
+    pub(crate) async fn reserve(
+        &self,
+        store: &dyn LogStore,
+        target: &CommitteeId,
+    ) -> Result<(), LogError> {
+        let value = self.value(target);
+        let mut claimed = None;
+        for key in self.keys(target) {
+            if store.insert_registry(&key, value.clone()).await? {
+                claimed = Some(key);
+            } else if store.registry_value(&key).await?.as_ref() != Some(&value) {
+                // Another route won the destination key. Undo only our
+                // fresh source reservation. A matching request can run only
+                // on this same destination writer, behind us in its mailbox.
+                if let Some(source) = claimed {
+                    store.put_registry(&source, None).await?;
+                }
+                return Err(Self::conflict());
+            }
+        }
+        Ok(())
+    }
+
+    /// A fully delivered joint can replay directly without calling append.
+    pub(crate) async fn check_replay(hub: &ServerHub, prior: &Event) -> Result<(), HubError> {
+        if let Ok(receipt) = APPEND_RECEIPT.try_with(Arc::clone) {
+            receipt
+                .check_binding(hub.store.as_ref(), &prior.committee)
+                .await
+                .map_err(log_error)?;
+        }
+        Ok(())
+    }
+
+    // Older logs have only the resolved event. Compare every field other
+    // than the store's stamp. A discussion keeps the originally pinned chair
+    // when the same intended chair is resolved again after a succession.
+    pub(crate) fn matches(mut expected: NewEvent, stored: &Event) -> bool {
+        if expected.thread.is_none()
+            && stored.is_chair_discussion()
+            && let Some(marker) = expected.meta.get_mut(meta::CHAIR_DISCUSSION)
+            && marker.is_string()
+            && let Some(pin) = stored.meta.get(meta::CHAIR_DISCUSSION)
+        {
+            *marker = pin.clone();
+        }
+        expected.into_event(stored.seq, stored.ts) == *stored
+    }
+
+    pub(crate) async fn append(
+        &self,
+        store: &dyn LogStore,
+        event: NewEvent,
+    ) -> Result<Appended, LogError> {
+        // Refuse unrepresentable SQL thread numbers before reserving an ID.
+        if let Some(seq) = event.thread
+            && i64::try_from(seq.0).is_err()
+        {
+            return Err(LogError::Invalid(format!("seq {seq} exceeds i64::MAX")));
+        }
+        let prior = store.get_by_id(&event.committee, &event.id).await?;
+        if let Some(stored) = &prior
+            && !Self::matches(event.clone(), stored)
+        {
+            return Err(Self::conflict());
+        }
+        // A close writes its optional decision first. Authorization uses a
+        // single derived ID across issuers. Other derived deliveries are
+        // checked against their own stored event, never bound as new inputs.
+        let decision = self.command && event.kind == Kind::Decision;
+        let grant = self.command
+            && (event.meta.contains_key(meta::EXECUTION_REFUSED)
+                || (event.thread.is_some() && event.meta.contains_key(meta::EXECUTION_AUTH)));
+        if event.id == self.id || decision || grant {
+            let redirected = event.committee != self.committee || event.id != self.id;
+            if redirected
+                && (!decision || prior.is_none())
+                && store.get_by_id(&self.committee, &self.id).await?.is_some()
+            {
+                return Err(Self::conflict());
+            }
+            // A prior event without a binding predates scoped receipts. A
+            // bad retry must not claim its key. Reserve a new command before
+            // the first effect, even if the client drops its reply channel.
+            if prior.is_some() && !grant {
+                self.check_binding(store, &event.committee).await?;
+            } else {
+                self.reserve(store, &event.committee).await?;
+            }
+        }
+        if let Some(event) = prior {
+            return Ok(Appended {
+                event,
+                duplicate: true,
+            });
+        }
+        let result = store.append(event.clone()).await?;
+        if result.duplicate && !Self::matches(event, &result.event) {
+            return Err(Self::conflict());
+        }
+        Ok(result)
+    }
+}
+
 #[async_trait]
 impl Hub for ServerHub {
     /// A stored event names concrete senators, so one still holding
@@ -2604,39 +2918,47 @@ impl Hub for ServerHub {
             ));
         }
         check_may_change_state(&event).map_err(HubError::Rejected)?;
-        let appended = self.commit(event).await?;
-        if !appended.duplicate
-            && let Some(agent) = appended.event.from.as_senator()
-        {
-            self.name_session(&appended.event.committee, agent, None)
-                .await;
-        }
-        self.deliver_secretary_summon(&appended.event).await?;
-        if !appended.duplicate {
-            if self.office().is_some()
-                && let Err(e) = self.triage_deterministic_root(&appended.event).await
+        let receipt = APPEND_RECEIPT.try_with(Arc::clone).ok();
+        let appended = self.commit_scoped(event, receipt).await?;
+        // Everything below is the server's own follow-up to a durable,
+        // admitted event. It runs without the caller's bearer: revoking it
+        // now must not strand a relay a retry would skip as a duplicate.
+        crate::auth::consequence(async {
+            if !appended.duplicate
+                && let Some(agent) = appended.event.from.as_senator()
             {
-                tracing::warn!(
-                    committee = %appended.event.committee,
-                    seq = %appended.event.seq,
-                    "deterministic root triage on append failed: {e}"
-                );
+                self.name_session(&appended.event.committee, agent, None)
+                    .await;
             }
-            if let Err(e) = self.note_offline_child_hold(&appended.event).await {
-                tracing::warn!(
-                    committee = %appended.event.committee,
-                    seq = %appended.event.seq,
-                    "offline child hold notice on append failed: {e}"
-                );
+            self.deliver_secretary_summon(&appended.event).await?;
+            if !appended.duplicate {
+                if self.office().is_some()
+                    && let Err(e) = self.triage_deterministic_root(&appended.event).await
+                {
+                    tracing::warn!(
+                        committee = %appended.event.committee,
+                        seq = %appended.event.seq,
+                        "deterministic root triage on append failed: {e}"
+                    );
+                }
+                if let Err(e) = self.note_offline_child_hold(&appended.event).await {
+                    tracing::warn!(
+                        committee = %appended.event.committee,
+                        seq = %appended.event.seq,
+                        "offline child hold notice on append failed: {e}"
+                    );
+                }
+                if let Err(e) = self.relay_answer(&appended.event).await {
+                    tracing::warn!(
+                        committee = %appended.event.committee,
+                        seq = %appended.event.seq,
+                        "relaying the answer back to where it was asked: {e}"
+                    );
+                }
             }
-            if let Err(e) = self.relay_answer(&appended.event).await {
-                tracing::warn!(
-                    committee = %appended.event.committee,
-                    seq = %appended.event.seq,
-                    "relaying the answer back to where it was asked: {e}"
-                );
-            }
-        }
+            Ok::<_, HubError>(())
+        })
+        .await?;
         Ok(appended)
     }
 
@@ -2739,7 +3061,11 @@ impl Hub for ServerHub {
     }
 
     async fn registry(&self, prefix: &str) -> Result<Vec<(String, serde_json::Value)>, HubError> {
-        self.store.registry(prefix).await.map_err(log_error)
+        let mut entries = self.store.registry(prefix).await.map_err(log_error)?;
+        // A broad query (including an empty prefix) must not reveal
+        // private command fingerprints.
+        entries.retain(|(key, _)| !key.starts_with(registry::APPEND_RECEIPT));
+        Ok(entries)
     }
 
     async fn put_registry(
@@ -2747,6 +3073,11 @@ impl Hub for ServerHub {
         key: &str,
         value: Option<serde_json::Value>,
     ) -> Result<(), HubError> {
+        if registry::is_privileged(key) {
+            return Err(HubError::Rejected(
+                "use the authorized registration operation for this key".into(),
+            ));
+        }
         self.store.put_registry(key, value).await.map_err(log_error)
     }
 

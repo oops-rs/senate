@@ -351,6 +351,10 @@ async fn store_with_old_beat(age_secs: i64) -> (Arc<dyn LogStore>, chrono::DateT
     // A committee exists once it has an event; its writer starts with the
     // server.
     store.append(note("hello")).await.unwrap();
+    store
+        .put_registry("seat:claude", Some(json!({"owner":"alice"})))
+        .await
+        .unwrap();
     let at = senate_log::now() - chrono::Duration::seconds(age_secs);
     store
         .record_heartbeat(
@@ -511,6 +515,20 @@ async fn a_sqlite_store_restarts_into_what_the_clock_says() {
         assert_eq!(states(hub.as_ref()).await, [PresenceState::Disconnected]);
         server.running.shutdown().await.unwrap();
     }
+}
+
+#[tokio::test]
+async fn a_heartbeat_alone_does_not_identify_the_principal_on_reconnect() {
+    let (store, _) = store_with_old_beat(1000).await;
+    store.put_registry("seat:claude", None).await.unwrap();
+    let server = TestServer::start_configured(store, restart_config).await;
+    for token in [ALICE, BOB] {
+        assert_eq!(
+            server.heartbeat(token, "claude").await.status(),
+            StatusCode::FORBIDDEN
+        );
+    }
+    server.running.shutdown().await.unwrap();
 }
 
 #[tokio::test]

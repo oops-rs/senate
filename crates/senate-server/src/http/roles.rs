@@ -423,7 +423,7 @@ pub(super) async fn put_chair(
     };
     let by = match query(params)?.acted_by {
         Some(actor) => {
-            if !roster.may_act_for_office(&person.0, &actor)
+            if !crate::auth::office(&roster, &person.0, &actor)
                 || roster
                     .office()
                     .is_some_and(|office| office.built_in.as_ref() == Some(&actor))
@@ -483,10 +483,13 @@ pub(super) async fn put_secretaries(
     }
     let itself = senator == person.0;
     let runs_it = roster.owner_of(&senator) == Some(&person.0);
-    let office = acted_by.as_ref().is_some_and(|acted_by| {
-        state.hub.built_in() != Some(acted_by) && roster.may_act_for_office(&person.0, acted_by)
-    });
-    if !(itself || runs_it || office) {
+    let office = || {
+        acted_by.as_ref().is_some_and(|acted_by| {
+            state.hub.built_in() != Some(acted_by)
+                && crate::auth::office(&roster, &person.0, acted_by)
+        })
+    };
+    if !(itself || runs_it || office()) {
         return Err(ApiFailure::forbidden(format!(
             "{} may not register secretaries for {}: the senator itself, the principal that runs it, or the Speaker's office does",
             person.0,

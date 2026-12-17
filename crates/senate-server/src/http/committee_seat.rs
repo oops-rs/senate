@@ -52,22 +52,19 @@ pub(super) async fn put_seat(
     state
         .require_committee_access(&person, &committee, caller.0.as_ref())
         .await?;
-    let SetCommitteeSeat {
-        senator,
-        action,
-        id,
-        acted_by,
-        duty,
-        keep_alias,
-    } = json_body(body)?;
-    let mut senator = state.hub.primary_name(&senator, Some(&committee)).await?;
+    let mut request = json_body(body)?;
+    let action = request.action;
+    let mut senator = state
+        .hub
+        .primary_name(&request.senator, Some(&committee))
+        .await?;
     let roster = state.hub.roster_now();
     // An unseat by alias releases that alias on the first call. If the client
     // retries with the same `id` and alias name, recover the primary senator
     // from the already-recorded event so idempotent replay still succeeds.
     if !roster.is_agent(&senator)
         && action == senate_core::CommitteeSeatAction::Unseat
-        && let Some(existing) = state.hub.get_by_id(&committee, &id).await?
+        && let Some(existing) = state.hub.get_by_id(&committee, &request.id).await?
         && let Some(recorded) = CommitteeSeatChange::of(&existing)
         && recorded.action == action
     {
@@ -80,9 +77,12 @@ pub(super) async fn put_seat(
         )));
     }
     let owns = roster.owner_of(&senator) == Some(&person.0);
-    let office = acted_by.as_ref().is_some_and(|agent| {
-        state.hub.built_in() != Some(agent) && roster.may_act_for_office(&person.0, agent)
-    });
+    // The office's grant counts, and is rechecked at the writer, only when
+    // the person does not own the agent.
+    let office = !owns
+        && request.acted_by.as_ref().is_some_and(|agent| {
+            state.hub.built_in() != Some(agent) && crate::auth::office(&roster, &person.0, agent)
+        });
     let may_unseat_as_admin = action == senate_core::CommitteeSeatAction::Unseat
         && caller.0.is_none()
         && state
@@ -96,21 +96,35 @@ pub(super) async fn put_seat(
             Address::senator(&senator)
         )));
     }
-    if action == senate_core::CommitteeSeatAction::Join {
-        // Only its owner says an agent's duty for it; the office seats one
-        // whose duty is already set.
-        let duty = duty.as_deref().filter(|_| owns);
-        super::seat_duty::check_seat(&state, &committee, &senator, duty).await?;
-    }
     let change = CommitteeSeatChange {
         senator,
         action,
         by: person.0,
     };
+    // Bind only the effective options. Keep the original lookup name so
+    // an unrelated, unknown alias cannot replay a released alias's ID.
+    let join = action == senate_core::CommitteeSeatAction::Join;
+    request.acted_by = request.acted_by.filter(|_| office);
+    request.keep_alias &= !join;
+    request.duty = request
+        .duty
+        .as_deref()
+        .filter(|_| owns && join)
+        .map(senate_core::normalize_duty)
+        .filter(|duty| !duty.is_empty());
+    if join
+        && state
+            .hub
+            .new_seat_request(&committee, &change, &request)
+            .await?
+    {
+        super::seat_duty::check_seat(&state, &committee, &change.senator, request.duty.as_deref())
+            .await?;
+    }
     Ok(Json(
         state
             .hub
-            .set_committee_seat(&committee, change, id, keep_alias)
+            .set_seat_request(&committee, change, request)
             .await?,
     ))
 }
@@ -416,10 +430,12 @@ pub(super) async fn put_visibility(
     } else if !current.private {
         if !private {
             state.require_read_committee(&person, &committee)?;
-            return Ok(Json(CommitteeVisibilityInfo {
-                seq: None,
-                ..current
-            }));
+            return Ok(Json(
+                state
+                    .hub
+                    .check_public_visibility(&committee, person.0, id)
+                    .await?,
+            ));
         }
         if !speaker_in_person {
             return Err(ApiFailure::forbidden(format!(
