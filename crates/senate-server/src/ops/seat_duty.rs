@@ -343,7 +343,7 @@ fn refused_quality(locale: Locale, error: &senate_core::DutyQualityError) -> Api
     ))
 }
 
-/// A duty note the sender may write ([`super::append`]):
+/// A duty note the sender may write ([`super::append()`]):
 /// - Under `seat_duty_policy = "require"`, it neither clears the duty of an
 ///   agent seated on the committee nor sets one that says too little.
 /// - Under `DuplicateDutyPolicy` (`reject` / `replace_own`), a non-empty duty

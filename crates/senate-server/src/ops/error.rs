@@ -13,6 +13,7 @@ mod status {
     pub(super) const UNAUTHORIZED: u16 = 401;
     pub(super) const FORBIDDEN: u16 = 403;
     pub(super) const NOT_FOUND: u16 = 404;
+    #[cfg(feature = "http")]
     pub(super) const METHOD_NOT_ALLOWED: u16 = 405;
     pub(super) const CONFLICT: u16 = 409;
     pub(super) const INTERNAL_SERVER_ERROR: u16 = 500;
@@ -106,6 +107,7 @@ impl ApiFailure {
         )
     }
 
+    #[cfg(feature = "http")]
     pub(crate) fn method_not_allowed() -> Self {
         Self::new(
             status::METHOD_NOT_ALLOWED,

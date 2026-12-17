@@ -75,6 +75,7 @@ pub(crate) async fn identify(ctx: &Context, token: Option<&str>) -> Result<Perso
 
 /// A committee an operation names. Conference streams are reached through
 /// their own operations only.
+#[cfg(feature = "http")]
 pub(crate) fn committee_id(raw: &str) -> Result<CommitteeId, ApiFailure> {
     let id = CommitteeId::new(raw).map_err(|e| ApiFailure::bad_request(e.to_string()))?;
     require_committee(&id)?;
@@ -94,12 +95,14 @@ impl Context {
     /// `person` acts as `senator`: themselves, or an agent under their own
     /// name that could sit in this Senate, which is seated if this is its
     /// first contact. Anyone else's, and the built-in session, is 403.
+    #[cfg(feature = "http")]
     pub(crate) fn can_read_committee(&self, person: &Person, committee: &CommitteeId) -> bool {
         self.hub
             .roster_now()
             .can_read_committee(&person.0, committee)
     }
 
+    #[cfg(feature = "http")]
     pub(crate) fn require_read_committee(
         &self,
         person: &Person,
@@ -367,6 +370,7 @@ impl Context {
 
     /// Like [`Context::connect_as`], for a request that may name no
     /// senator: it is then the person's own.
+    #[cfg(feature = "http")]
     pub(crate) async fn act_as_or_self(
         &self,
         person: &Person,

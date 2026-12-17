@@ -1,29 +1,41 @@
 //! Starting and stopping the server.
+//!
+//! [`ServerBuilder::start`] serves the HTTP API (with the `http` feature);
+//! [`ServerBuilder::start_embedded`] starts the very same supervision tree,
+//! writers and schedules with no listener at all. Both go through one
+//! startup path (`ServerBuilder::launch`) and stop through one [`Core`].
 
+#[cfg(feature = "http")]
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
+#[cfg(feature = "http")]
 use axum::http::HeaderValue;
 use ractor::{Actor, ActorCell};
+#[cfg(feature = "http")]
 use senate_core::chat_sim::ChatSimulator;
 use senate_core::{Roster, SenatorName};
 use senate_log::{EngineLease, LogStore};
+#[cfg(feature = "http")]
 use tokio::net::TcpListener;
-use tokio::sync::{broadcast, oneshot};
+use tokio::sync::broadcast;
+#[cfg(feature = "http")]
+use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 
 use crate::actors::presence::Presence;
 use crate::actors::supervisor::{Registry, SenateSupervisor, SupervisorArgs};
 use crate::auth::{Authenticate, StaticTokens};
 use crate::config::{ConfigError, ServerConfig};
+#[cfg(feature = "http")]
 use crate::http::{self, AppState};
 use crate::hub::{BROADCAST_CAPACITY, HubParts, ServerHub};
 use crate::office::{self, default_built_in_name};
 use crate::registry;
 use crate::seats::Seats;
 
-/// How long [`Running::shutdown`] waits for each stage.
+/// How long a shutdown waits for each stage.
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(10);
 
 #[derive(Debug, thiserror::Error)]
@@ -70,6 +82,7 @@ impl Server {
     /// Start with everything from `config`: its tokens authenticate
     /// ([`StaticTokens`]) and its roster says who exists. Shorthand for
     /// `Server::builder(config, store).start()`.
+    #[cfg(feature = "http")]
     pub async fn start(
         config: ServerConfig,
         store: Arc<dyn LogStore>,
@@ -87,10 +100,8 @@ impl Server {
             roster: None,
             triaged: false,
             built_in: None,
-            simulator: None,
-            observe: None,
-            local_person: None,
-            managed_owners: Default::default(),
+            #[cfg(feature = "http")]
+            http: HttpOptions::default(),
         }
     }
 }
@@ -111,27 +122,36 @@ pub struct ServerBuilder {
     roster: Option<Roster>,
     triaged: bool,
     built_in: Option<SenatorName>,
+    #[cfg(feature = "http")]
+    http: HttpOptions,
+}
+
+/// What only the HTTP transport uses.
+#[cfg(feature = "http")]
+#[derive(Default)]
+struct HttpOptions {
     simulator: Option<Arc<dyn ChatSimulator>>,
     observe: Option<Arc<senate_observe::Registry>>,
     local_person: Option<senate_core::Name>,
     managed_owners: std::collections::BTreeSet<senate_core::Name>,
 }
 
+#[cfg(feature = "http")]
 impl ServerBuilder {
     /// Prepare private transports for configured seat owners only.
     pub fn managed_owner(mut self, owner: senate_core::Name) -> Self {
-        self.managed_owners.insert(owner);
+        self.http.managed_owners.insert(owner);
         self
     }
 
     /// Permit this persona on the in-memory router only.
     pub fn local_person(mut self, person: senate_core::Name) -> Self {
-        self.local_person = Some(person);
+        self.http.local_person = Some(person);
         self
     }
     /// Mount the machine-owned observer on its embedded loopback listener.
     pub fn observe(mut self, registry: Arc<senate_observe::Registry>) -> Self {
-        self.observe = Some(registry);
+        self.http.observe = Some(registry);
         self
     }
 
@@ -139,10 +159,12 @@ impl ServerBuilder {
     /// through `simulator`, the mounted chat gateway. Without one, those
     /// requests are answered that this Senate has no chat platform.
     pub fn chat_simulator(mut self, simulator: Arc<dyn ChatSimulator>) -> Self {
-        self.simulator = Some(simulator);
+        self.http.simulator = Some(simulator);
         self
     }
+}
 
+impl ServerBuilder {
     /// Authenticate with `auth` instead of the configured tokens. With this
     /// set, `config.tokens` is not read.
     pub fn auth(mut self, auth: Arc<dyn Authenticate>) -> Self {
@@ -188,16 +210,159 @@ impl ServerBuilder {
     /// Spawn the supervision tree over the store, bind `config.listen`, and
     /// serve the HTTP API. The returned [`Running::hub`] is the same hub the
     /// HTTP layer uses; attach the gateway and the Speaker to it.
+    #[cfg(feature = "http")]
     pub async fn start(self) -> Result<Running, ServerError> {
         self.serve(None).await
     }
 
     /// Start on the listener already bound by a local embedded Senate.
+    #[cfg(feature = "http")]
     pub async fn start_with_listener(self, listener: TcpListener) -> Result<Running, ServerError> {
         self.serve(Some(listener)).await
     }
 
-    async fn serve(self, listener: Option<TcpListener>) -> Result<Running, ServerError> {
+    /// Start the server with no listener: the same supervision tree,
+    /// roster and Speaker's office, engine lease, committee writers, alias
+    /// migration, triage catch-up, triggers, standing orders and watchdog as
+    /// `ServerBuilder::start`, but nothing bound and nothing served. A
+    /// Rust host in this process calls it through
+    /// [`Embedded::client`](crate::Embedded::client), with bearer tokens
+    /// checked exactly as over HTTP.
+    ///
+    /// The HTTP-only settings (`observe`, `chat_simulator`, `local_person`,
+    /// `managed_owner`) mount nothing here.
+    pub async fn start_embedded(self) -> Result<crate::Embedded, ServerError> {
+        #[cfg(feature = "http")]
+        let machine = self.http.local_person.is_some();
+        #[cfg(not(feature = "http"))]
+        let machine = false;
+        let launched = self.launch(machine, |_| Ok(()), async { Ok(()) }).await?;
+        tracing::info!("senate server started embedded, with no listener");
+        Ok(crate::Embedded::new(launched.core, launched.ops))
+    }
+
+    #[cfg(feature = "http")]
+    async fn serve(mut self, listener: Option<TcpListener>) -> Result<Running, ServerError> {
+        let HttpOptions {
+            simulator,
+            observe,
+            local_person,
+            managed_owners,
+        } = std::mem::take(&mut self.http);
+        let embedded = listener.is_some();
+        let listen = self.config.listen.clone();
+        let bind = async move {
+            let listener = match listener {
+                Some(listener) => Ok(listener),
+                None => TcpListener::bind(&listen).await,
+            }
+            .map_err(|source| ServerError::Bind {
+                addr: listen.clone(),
+                source,
+            })?;
+            let local_addr = listener.local_addr().map_err(|source| ServerError::Bind {
+                addr: listen.clone(),
+                source,
+            })?;
+            Ok((listener, local_addr))
+        };
+        let epoch_header = |epoch: &str| {
+            HeaderValue::from_str(epoch)
+                .map_err(|_| ServerError::Epoch(format!("{epoch:?} is not a valid header value")))
+        };
+        let Launched {
+            core,
+            ops,
+            store,
+            triggers,
+            epoch: epoch_header,
+            bound: (listener, local_addr),
+        } = self
+            .launch(local_person.is_some(), epoch_header, bind)
+            .await?;
+        let hub = ops.hub.clone();
+        let managed = ops.managed.clone();
+        let workers = local_person
+            .as_ref()
+            .map(|_| Arc::new(http::worker::Book::new(store)));
+        let observe = observe.filter(|registry| embedded && registry.address() == local_addr);
+        let mut app = http::router(AppState {
+            ops,
+            cards: observe.clone(),
+            triggers,
+            orders: core.orders.clone(),
+            bound: local_addr,
+            workers,
+            epoch_header,
+            simulator,
+        });
+        let seat_transports = managed_owners
+            .into_iter()
+            .map(|owner| {
+                let transport = LocalBridge {
+                    app: app
+                        .clone()
+                        .layer(axum::Extension(http::ManagedOwner(owner.clone()))),
+                };
+                (owner, transport)
+            })
+            .collect();
+        let local_bridge = local_person.map(|person| LocalBridge {
+            app: app
+                .clone()
+                .layer(axum::Extension(http::LocalPerson(person))),
+        });
+        let observe_enabled = observe.is_some();
+        if let Some(registry) = &observe {
+            registry.attach_senate(Arc::new(crate::observe::Source::new(&hub, registry)));
+            app = app.merge(senate_observe::router(registry.clone()));
+        }
+        let (stop_http, stopped) = oneshot::channel::<()>();
+        let http_task = tokio::spawn(async move {
+            let shutdown = async move {
+                // Either an explicit shutdown or `Running` was dropped.
+                if stopped.await.is_err() {
+                    tracing::debug!("server handle dropped; shutting down HTTP");
+                }
+                if let Some(registry) = observe {
+                    registry.shutdown_observation();
+                }
+            };
+            if embedded && local_addr.ip().is_loopback() {
+                serve_embedded_http(listener, app, observe_enabled, shutdown).await;
+                Ok(())
+            } else {
+                axum::serve(listener, app)
+                    .with_graceful_shutdown(shutdown)
+                    .await
+            }
+        });
+        tracing::info!(%local_addr, "senate server listening");
+
+        Ok(Running {
+            supervisor: core.supervisor.clone(),
+            core,
+            managed,
+            seat_transports,
+            local_bridge,
+            hub,
+            local_addr,
+            stop_http: Some(stop_http),
+            http_task: Some(http_task),
+        })
+    }
+
+    /// The one startup path, whatever serves the result. `check_epoch` checks the
+    /// log's epoch before anything starts (the HTTP layer stamps it on every
+    /// response); `bind` binds the listener, if any, once the writers run
+    /// and before the schedules start. A failure at either stops what had
+    /// started.
+    async fn launch<E, T>(
+        self,
+        machine: bool,
+        check_epoch: impl FnOnce(&str) -> Result<E, ServerError>,
+        bind: impl Future<Output = Result<T, ServerError>>,
+    ) -> Result<Launched<E, T>, ServerError> {
         let Self {
             config,
             store,
@@ -205,10 +370,8 @@ impl ServerBuilder {
             roster,
             triaged,
             built_in,
-            simulator,
-            observe,
-            local_person,
-            managed_owners,
+            // The HTTP options, if any, are `serve`'s.
+            ..
         } = self;
         config.validate_intervals()?;
         // Claim the actual store (which may differ from config.database_url)
@@ -276,8 +439,7 @@ impl ServerBuilder {
             .epoch()
             .await
             .map_err(|e| ServerError::Epoch(e.to_string()))?;
-        let epoch_header = HeaderValue::from_str(&epoch)
-            .map_err(|_| ServerError::Epoch(format!("{epoch:?} is not a valid header value")))?;
+        let checked_epoch = check_epoch(&epoch)?;
 
         let (events, _) = broadcast::channel(BROADCAST_CAPACITY);
         let presence = Arc::new(Presence::new(config.presence_grace()));
@@ -298,11 +460,8 @@ impl ServerBuilder {
         .map_err(|e| ServerError::Spawn(e.to_string()))?;
         let mut starting = Starting(Some(supervisor.get_cell()));
         tracing::info!(%epoch, "log epoch");
-        let workers = local_person
-            .as_ref()
-            .map(|_| Arc::new(http::worker::Book::new(store.clone())));
         let hub = Arc::new(ServerHub::new(HubParts {
-            store,
+            store: store.clone(),
             epoch,
             supervisor: supervisor.clone(),
             registry,
@@ -322,7 +481,6 @@ impl ServerBuilder {
             parent: config.parent.clone(),
         }));
 
-        let embedded = listener.is_some();
         let ready = async {
             // Every committee's writer runs its presence leases, so start them all
             // now: after a restart an agent that never comes back must still go
@@ -350,27 +508,16 @@ impl ServerBuilder {
                 .map_err(|e| ServerError::Aliases(e.to_string()))?;
             hub.catch_up_deterministic_triage().await;
 
-            let listener = match listener {
-                Some(listener) => Ok(listener),
-                None => TcpListener::bind(&config.listen).await,
-            }
-            .map_err(|source| ServerError::Bind {
-                addr: config.listen.clone(),
-                source,
-            })?;
-            let local_addr = listener.local_addr().map_err(|source| ServerError::Bind {
-                addr: config.listen.clone(),
-                source,
-            })?;
+            let bound = bind.await?;
 
             let triggers = Arc::new(crate::hub::triggers::Triggers::new(
                 &config.triggers,
                 hub.clone(),
             )?);
-            Ok((listener, local_addr, triggers))
+            Ok((bound, triggers))
         }
         .await;
-        let (listener, local_addr, triggers) = match ready {
+        let (bound, triggers) = match ready {
             Ok(ready) => ready,
             Err(error) => {
                 drop(starting);
@@ -378,90 +525,139 @@ impl ServerBuilder {
                 return Err(error);
             }
         };
-        let observe = observe.filter(|registry| embedded && registry.address() == local_addr);
         let scheduler = triggers.start().await;
         let orders = Arc::new(crate::hub::orders::OrderEngine::new(hub.clone()));
         let order_scheduler = orders.start();
         let watchdog = crate::watchdog::Watchdog::new(hub.clone(), config.watchdog.clone()).start();
         let managed = senate_core::managed::Health::default();
-        let app_orders = orders.clone();
-        let mut app = http::router(AppState {
+
+        starting.0 = None;
+        Ok(Launched {
+            core: Core {
+                lease,
+                scheduler,
+                order_scheduler: Some(order_scheduler),
+                orders,
+                watchdog,
+                supervisor: supervisor.get_cell(),
+                supervisor_task: Some(supervisor_task),
+            },
             ops: crate::ops::Context {
-                managed: managed.clone(),
-                machine: local_person.is_some(),
-                hub: hub.clone(),
+                hub,
                 auth,
+                managed,
+                machine,
                 ping_every: config.sse_ping_interval(),
                 triaged,
             },
-            cards: observe.clone(),
+            store,
             triggers,
-            orders: app_orders,
-            bound: local_addr,
-            workers,
-            epoch_header,
-            simulator,
-        });
-        let seat_transports = managed_owners
-            .into_iter()
-            .map(|owner| {
-                let transport = LocalBridge {
-                    app: app
-                        .clone()
-                        .layer(axum::Extension(http::ManagedOwner(owner.clone()))),
-                };
-                (owner, transport)
-            })
-            .collect();
-        let local_bridge = local_person.map(|person| LocalBridge {
-            app: app
-                .clone()
-                .layer(axum::Extension(http::LocalPerson(person))),
-        });
-        let observe_enabled = observe.is_some();
-        if let Some(registry) = &observe {
-            registry.attach_senate(Arc::new(crate::observe::Source::new(&hub, registry)));
-            app = app.merge(senate_observe::router(registry.clone()));
-        }
-        let (stop_http, stopped) = oneshot::channel::<()>();
-        let http_task = tokio::spawn(async move {
-            let shutdown = async move {
-                // Either an explicit shutdown or `Running` was dropped.
-                if stopped.await.is_err() {
-                    tracing::debug!("server handle dropped; shutting down HTTP");
-                }
-                if let Some(registry) = observe {
-                    registry.shutdown_observation();
-                }
-            };
-            if embedded && local_addr.ip().is_loopback() {
-                serve_embedded_http(listener, app, observe_enabled, shutdown).await;
-                Ok(())
-            } else {
-                axum::serve(listener, app)
-                    .with_graceful_shutdown(shutdown)
-                    .await
-            }
-        });
-        tracing::info!(%local_addr, "senate server listening");
-
-        starting.0 = None;
-        Ok(Running {
-            lease,
-            managed,
-            seat_transports,
-            scheduler,
-            order_scheduler: Some(order_scheduler),
-            orders,
-            watchdog,
-            local_bridge,
-            hub,
-            local_addr,
-            supervisor: supervisor.get_cell(),
-            stop_http: Some(stop_http),
-            http_task: Some(http_task),
-            supervisor_task: Some(supervisor_task),
+            epoch: checked_epoch,
+            bound,
         })
+    }
+}
+
+/// What [`ServerBuilder::launch`] started, before anything serves it.
+struct Launched<E, T> {
+    core: Core,
+    ops: crate::ops::Context,
+    /// The store the engine lease names.
+    #[cfg_attr(not(feature = "http"), allow(dead_code))]
+    store: Arc<dyn LogStore>,
+    #[cfg_attr(not(feature = "http"), allow(dead_code))]
+    triggers: Arc<crate::hub::triggers::Triggers>,
+    /// What the epoch check returned.
+    #[cfg_attr(not(feature = "http"), allow(dead_code))]
+    epoch: E,
+    /// What `bind` returned.
+    #[cfg_attr(not(feature = "http"), allow(dead_code))]
+    bound: T,
+}
+
+/// The supervision tree and the server's own tasks: what every way of
+/// running the server stops the same way. Dropping it stops the server
+/// without waiting.
+pub(crate) struct Core {
+    lease: Option<EngineLease>,
+    scheduler: Option<JoinHandle<()>>,
+    /// The standing-order engine's scheduler ([`crate::hub::orders`]).
+    order_scheduler: Option<JoinHandle<()>>,
+    orders: Arc<crate::hub::orders::OrderEngine>,
+    /// The obligation watchdog ([`crate::watchdog`]), when enabled.
+    watchdog: Option<JoinHandle<()>>,
+    /// The root of the supervision tree.
+    supervisor: ActorCell,
+    supervisor_task: Option<JoinHandle<()>>,
+}
+
+impl Core {
+    /// Evaluate every standing order's schedule as of `now`.
+    pub(crate) async fn tick_standing_orders(&self, now: chrono::DateTime<chrono::Utc>) {
+        self.orders.tick(now).await;
+    }
+
+    /// Stop the trigger, standing-order and watchdog schedules.
+    async fn stop_schedules(&mut self) {
+        for task in [
+            self.scheduler.take(),
+            self.order_scheduler.take(),
+            self.watchdog.take(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            task.abort();
+            let _ = task.await;
+        }
+    }
+
+    /// Stop the supervision tree, which ends every open stream, and wait for
+    /// it.
+    async fn stop_tree(&mut self) -> Result<(), ServerError> {
+        self.supervisor.stop(Some("shutdown".into()));
+        if let Some(task) = self.supervisor_task.take() {
+            wait_for_supervisor(task).await?;
+        }
+        Ok(())
+    }
+
+    /// Release the engine lease on the log.
+    async fn release(&mut self) -> Result<(), ServerError> {
+        if let Some(lease) = self.lease.take() {
+            tokio::time::timeout(SHUTDOWN_GRACE, lease.release())
+                .await
+                .map_err(|_| ServerError::ShutdownTimeout("the log"))?;
+        }
+        Ok(())
+    }
+
+    /// Stop with nothing in front of the tree: the schedules, then the
+    /// tree, then the lease.
+    pub(crate) async fn shutdown(mut self) -> Result<(), ServerError> {
+        self.stop_schedules().await;
+        self.stop_tree().await?;
+        self.release().await
+    }
+}
+
+impl Drop for Core {
+    fn drop(&mut self) {
+        for task in [
+            self.scheduler.take(),
+            self.order_scheduler.take(),
+            self.watchdog.take(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            task.abort();
+        }
+        if self.supervisor_task.is_some() {
+            // Not shut down explicitly: dropping `stop_http` starts the HTTP
+            // shutdown; stop the tree so open streams end too.
+            self.supervisor.stop(Some("server handle dropped".into()));
+        }
     }
 }
 
@@ -537,9 +733,12 @@ async fn load_registry(
 // The bridge holds an open SSE stream per seat. Hyper's default limit of
 // 200 streams queues excess seats forever when all the streams are SSE.
 // Change that limit only on the machine-owned loopback listener.
+#[cfg(feature = "http")]
 const EMBEDDED_CONNECTION_LIMIT: usize = 64;
+#[cfg(feature = "http")]
 const FIRST_HTTP_REQUEST: Duration = Duration::from_secs(5);
 
+#[cfg(feature = "http")]
 async fn serve_embedded_http(
     mut listener: TcpListener,
     app: axum::Router,
@@ -627,16 +826,13 @@ async fn serve_embedded_http(
 
 /// A started server. Dropping it stops the server without waiting; prefer
 /// [`Running::shutdown`].
+#[cfg(feature = "http")]
 pub struct Running {
-    lease: Option<EngineLease>,
+    /// First, so that dropping the handle stops the tree before the HTTP
+    /// task is told to stop, as it always has.
+    core: Core,
     pub managed: senate_core::managed::Health,
     pub seat_transports: std::collections::BTreeMap<senate_core::Name, LocalBridge>,
-    scheduler: Option<JoinHandle<()>>,
-    /// The standing-order engine's scheduler ([`crate::hub::orders`]).
-    order_scheduler: Option<JoinHandle<()>>,
-    orders: Arc<crate::hub::orders::OrderEngine>,
-    /// The obligation watchdog ([`crate::watchdog`]), when enabled.
-    watchdog: Option<JoinHandle<()>>,
     pub local_bridge: Option<LocalBridge>,
     pub hub: Arc<ServerHub>,
     pub local_addr: SocketAddr,
@@ -644,15 +840,16 @@ pub struct Running {
     pub supervisor: ActorCell,
     stop_http: Option<oneshot::Sender<()>>,
     http_task: Option<JoinHandle<std::io::Result<()>>>,
-    supervisor_task: Option<JoinHandle<()>>,
 }
 
 /// A handle to the machine-private router. No socket or bearer grants access.
+#[cfg(feature = "http")]
 #[derive(Clone)]
 pub struct LocalBridge {
     app: axum::Router,
 }
 
+#[cfg(feature = "http")]
 impl LocalBridge {
     pub async fn send(
         &self,
@@ -701,13 +898,14 @@ async fn wait_for_supervisor(task: JoinHandle<()>) -> Result<(), ServerError> {
     Ok(())
 }
 
+#[cfg(feature = "http")]
 impl Running {
     /// Evaluate every standing order's schedule as of `now`, at once. The
     /// server does this by itself every few seconds; tests call it to
     /// pass a tick without waiting for the clock.
     #[doc(hidden)]
     pub async fn tick_standing_orders(&self, now: chrono::DateTime<chrono::Utc>) {
-        self.orders.tick(now).await;
+        self.core.tick_standing_orders(now).await;
     }
 
     /// `http://<local_addr>`.
@@ -718,64 +916,27 @@ impl Running {
     /// Stop accepting connections, stop the supervision tree (which ends
     /// every open SSE stream), then wait for in-flight requests to finish.
     pub async fn shutdown(mut self) -> Result<(), ServerError> {
-        for task in [
-            self.scheduler.take(),
-            self.order_scheduler.take(),
-            self.watchdog.take(),
-        ]
-        .into_iter()
-        .flatten()
-        {
-            task.abort();
-            let _ = task.await;
-        }
+        self.core.stop_schedules().await;
         if let Some(stop) = self.stop_http.take() {
             // Err means the HTTP task already exited; awaiting it reports why.
             if stop.send(()).is_err() {
                 tracing::debug!("HTTP server already stopped");
             }
         }
-        self.supervisor.stop(Some("shutdown".into()));
-        if let Some(task) = self.supervisor_task.take() {
-            wait_for_supervisor(task).await?;
-        }
+        self.core.stop_tree().await?;
         if let Some(task) = self.http_task.take() {
             tokio::time::timeout(SHUTDOWN_GRACE, task)
                 .await
                 .map_err(|_| ServerError::ShutdownTimeout("in-flight HTTP requests"))??
                 .map_err(ServerError::Serve)?;
         }
-        if let Some(lease) = self.lease.take() {
-            tokio::time::timeout(SHUTDOWN_GRACE, lease.release())
-                .await
-                .map_err(|_| ServerError::ShutdownTimeout("the log"))?;
-        }
+        self.core.release().await?;
         tracing::info!("senate server stopped");
         Ok(())
     }
 }
 
-impl Drop for Running {
-    fn drop(&mut self) {
-        for task in [
-            self.scheduler.take(),
-            self.order_scheduler.take(),
-            self.watchdog.take(),
-        ]
-        .into_iter()
-        .flatten()
-        {
-            task.abort();
-        }
-        if self.supervisor_task.is_some() {
-            // Not shut down explicitly: dropping `stop_http` starts the HTTP
-            // shutdown; stop the tree so open streams end too.
-            self.supervisor.stop(Some("server handle dropped".into()));
-        }
-    }
-}
-
-#[cfg(test)]
+#[cfg(all(test, feature = "http"))]
 mod embedded_tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -815,7 +976,7 @@ mod embedded_tests {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "http"))]
 mod cap_test {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};

@@ -310,7 +310,8 @@ impl ServerHub {
     }
 }
 
-#[cfg(test)]
+// These start the HTTP server to reach its hub.
+#[cfg(all(test, feature = "http"))]
 mod tests {
     use super::*;
     use crate::{Server, ServerConfig};

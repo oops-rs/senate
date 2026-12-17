@@ -60,6 +60,8 @@ pub(crate) enum Access {
         /// after it ends this connection.
         opened: Seq,
     },
+    // Opened only by the HTTP conference routes.
+    #[cfg_attr(not(feature = "http"), allow(dead_code))]
     Conference {
         person: Name,
         id: ConferenceId,

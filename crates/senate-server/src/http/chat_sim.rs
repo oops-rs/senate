@@ -5,7 +5,7 @@
 //!   nobody or themselves, the message from them or from another person.
 //!   The event names who injected it (`Source::simulated_by`).
 //! - The Speaker's office (`office`), as any person on the roster: who acts
-//!   is checked as for any write for the office ([`AppState::preside`]).
+//!   is checked as for any write for the office ([`Context::preside`](crate::ops::Context::preside)).
 //! - Never an agent (`by` naming one the person runs: the bridge names the
 //!   coding session that called it), and never as a guest or an agent: the
 //!   message is from a person on the roster.

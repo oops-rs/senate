@@ -884,7 +884,7 @@ async fn threads(
 }
 
 /// `GET /v1/resolve`: whether a qualified name is in this Senate, answered
-/// for this Senate alone ([`ServerHub::resolve`]).
+/// for this Senate alone ([`ServerHub::resolve`](crate::ServerHub::resolve)).
 async fn resolve(
     State(state): State<AppState>,
     person: Person,

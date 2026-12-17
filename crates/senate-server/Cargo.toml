@@ -12,26 +12,34 @@ default = ["http"]
 # The HTTP/SSE transport: the API bridges call, its listener, and the
 # observer cards. Without it the server starts only embedded
 # (`ServerBuilder::start_embedded`) and is called in process.
-http = []
+http = [
+    "dep:axum",
+    "dep:flate2",
+    "dep:hyper-util",
+    "dep:reqwest",
+    "dep:senate-observe",
+    "dep:senate-observe-protocol",
+    "dep:tower",
+]
 
 [dependencies]
-senate-observe.workspace = true
-senate-observe-protocol.workspace = true
+senate-observe = { workspace = true, optional = true }
+senate-observe-protocol = { workspace = true, optional = true }
 senate-core = { workspace = true }
 senate-log = { workspace = true }
 anyhow = { workspace = true }
 async-trait = { workspace = true }
-axum = { workspace = true }
-hyper-util = { version = "0.1", features = ["server-auto", "server-graceful", "service", "tokio"] }
+axum = { workspace = true, optional = true }
+hyper-util = { version = "0.1", features = ["server-auto", "server-graceful", "service", "tokio"], optional = true }
 chrono = { workspace = true }
-flate2 = { workspace = true }
+flate2 = { workspace = true, optional = true }
 futures = { workspace = true }
 getrandom = "0.4"
 subtle = { workspace = true }
 hex = { workspace = true }
 ractor = { workspace = true }
-reqwest = { workspace = true }
-tower = { workspace = true }
+reqwest = { workspace = true, optional = true }
+tower = { workspace = true, optional = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 ring.workspace = true
@@ -46,6 +54,173 @@ rusqlite.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "net", "sync", "time"] }
 tempfile = { workspace = true }
 eventsource-stream = { workspace = true }
+
+# The integration tests below drive the HTTP API. `tests/embedded.rs` runs
+# with and without the `http` feature.
+
+[[test]]
+name = "actions"
+required-features = ["http"]
+
+[[test]]
+name = "aliases"
+required-features = ["http"]
+
+[[test]]
+name = "api"
+required-features = ["http"]
+
+[[test]]
+name = "append_receipts"
+required-features = ["http"]
+
+[[test]]
+name = "archive"
+required-features = ["http"]
+
+[[test]]
+name = "authority_boundary"
+required-features = ["http"]
+
+[[test]]
+name = "batch_plan"
+required-features = ["http"]
+
+[[test]]
+name = "brief"
+required-features = ["http"]
+
+[[test]]
+name = "chair_archival"
+required-features = ["http"]
+
+[[test]]
+name = "command_receipts"
+required-features = ["http"]
+
+[[test]]
+name = "committee_seats"
+required-features = ["http"]
+
+[[test]]
+name = "compression"
+required-features = ["http"]
+
+[[test]]
+name = "conference"
+required-features = ["http"]
+
+[[test]]
+name = "continuity"
+required-features = ["http"]
+
+[[test]]
+name = "deterministic_lifecycle"
+required-features = ["http"]
+
+[[test]]
+name = "deterministic_triage"
+required-features = ["http"]
+
+[[test]]
+name = "direct_admission"
+required-features = ["http"]
+
+[[test]]
+name = "directory"
+required-features = ["http"]
+
+[[test]]
+name = "duty"
+required-features = ["http"]
+
+[[test]]
+name = "external_bot_seats"
+required-features = ["http"]
+
+[[test]]
+name = "external_discovery"
+required-features = ["http"]
+
+[[test]]
+name = "governance"
+required-features = ["http"]
+
+[[test]]
+name = "intelligent_tasks"
+required-features = ["http"]
+
+[[test]]
+name = "joint"
+required-features = ["http"]
+
+[[test]]
+name = "memory"
+required-features = ["http"]
+
+[[test]]
+name = "memory_decoupling"
+required-features = ["http"]
+
+[[test]]
+name = "model"
+required-features = ["http"]
+
+[[test]]
+name = "private_committee"
+required-features = ["http"]
+
+[[test]]
+name = "roles"
+required-features = ["http"]
+
+[[test]]
+name = "seat_duty_policy"
+required-features = ["http"]
+
+[[test]]
+name = "seat_grant"
+required-features = ["http"]
+
+[[test]]
+name = "seat_policy"
+required-features = ["http"]
+
+[[test]]
+name = "seat_recovery"
+required-features = ["http"]
+
+[[test]]
+name = "secretary_summons"
+required-features = ["http"]
+
+[[test]]
+name = "secretary_work"
+required-features = ["http"]
+
+[[test]]
+name = "speaker_seat"
+required-features = ["http"]
+
+[[test]]
+name = "sqlite_engine"
+required-features = ["http"]
+
+[[test]]
+name = "state_machine_exploration"
+required-features = ["http"]
+
+[[test]]
+name = "supervision"
+required-features = ["http"]
+
+[[test]]
+name = "triggers"
+required-features = ["http"]
+
+[[test]]
+name = "unicode_alias"
+required-features = ["http"]
 
 [lints]
 workspace = true
