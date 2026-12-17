@@ -24,19 +24,21 @@ checksum = "320119579fcad9c21884f5c4861d16174d0e06250625266f50fe6898340abefa"
 
 [[package]]
 name = "agentamer"
-version = "0.2.0"
+version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2953a10c6bd7dbe50018829ae2f9ba8b68ca58f313a18ad63e2703658cb702cd"
+checksum = "d826a2befa08dba737e096ee9a3c841d410a9a9dd7b9957fd4bc7f1a8e77fe00"
 dependencies = [
  "anyhow",
  "hmac 0.12.1",
  "libc",
+ "memchr",
  "pty-process",
  "rusqlite",
  "rustix",
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "sha2 0.11.3",
  "thiserror",
  "tokio",
  "toml 0.8.23",
@@ -2871,8 +2873,8 @@ dependencies = [
  "pty-process",
  "rcgen",
  "reqwest",
- "rmcp",
  "ring",
+ "rmcp",
  "rusqlite",
  "rustix",
  "rustls",
