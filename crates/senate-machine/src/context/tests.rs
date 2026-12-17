@@ -1631,3 +1631,57 @@ fn agy_reset_after_256_records_and_busy_yield() {
     );
     assert!(partial.quality.more_pending);
 }
+// Version 3 could have lost Codex child scope at a sparse resume header.
+// Keep a matching stamp and valid cursor so a version check is the only
+// reason to reject the old projection, including a suspended rebuild.
+#[test]
+fn legacy_child_scope_rebuilds_before_cache_hit_or_resume() {
+    for staged in [false, true] {
+        let (home, s, file) = fixture(Runtime::Codex);
+        let home = home.path();
+        let mut child = meta();
+        child["payload"]["parent_thread_id"] = json!("parent");
+        append(&file, &[child, meta(), count(100, 20, 100, 20)]);
+        assert_eq!(report(home, &s).requests.observed_requests, 0);
+        let db = Index::open_with_context(home, true).unwrap().0;
+        let vault = cursor::Vault::open(home).unwrap();
+        let mut old = vault.decode::<Value>(ID, committed(&db, ID)).unwrap();
+        assert_eq!(old["cursor"]["codex"]["child"], true);
+        old["version"] = json!(3);
+        old["cursor"]["codex"]["child"] = json!(false);
+        old["state"]["snapshot"]["requests"] = json!(1);
+        let blob = vault.seal(ID, &old).unwrap();
+        db.execute(
+            "UPDATE context_observations SET committed=?1, staging=?2 WHERE session_id=?3",
+            rusqlite::params![blob, staged.then_some(&blob), ID],
+        )
+        .unwrap();
+        if staged {
+            append(&file, &[count(120, 22, 20, 2)]);
+        }
+        let partial = observe_session(
+            home,
+            &s,
+            RefreshOptions {
+                max_batches: 1,
+                limits: agentamer::transcript::Limits {
+                    records: 1,
+                    ..Default::default()
+                },
+                ..opts()
+            },
+            || false,
+        )
+        .unwrap();
+        assert!(partial.quality.more_pending);
+        assert_eq!(partial.requests.observed_requests, 0);
+        assert_eq!(committed(&db, ID), blob);
+        drop(db);
+        let recovered = report(home, &s);
+        assert_eq!(recovered.requests.observed_requests, 0);
+        assert_eq!(recovered.quality.discontinuities, 1);
+        assert_eq!(report(home, &s), recovered);
+        append(&file, &[count(130, 23, 10, 1)]);
+        assert_eq!(report(home, &s).requests.observed_requests, 0);
+    }
+}

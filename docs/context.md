@@ -186,6 +186,15 @@ fixtures. Never use those cursors to update usage or confirm delivery.
 
 ### Checking the reader upgrade
 
+Although Agentamer 0.3.0 can decode 0.2.0 metadata cursors, an older
+aggregate can include Codex child usage after a sparse resume header or
+out-of-order agy generations. Senate rebuilds native projections from
+the authorized source on the next enabled observation (projection version
+4). This includes unfinished rebuilds. Large histories can report catching
+up while the bounded rescan runs. Missing sources remain unavailable.
+The first completed rebuild records a discontinuity. This change leaves
+ACP occupancy and search documents alone.
+
 With Python 3.12 or newer and a disposable `CARGO_HOME` containing the
 cached crates.io archives for both versions and their dependencies, run
 `python3 -I scripts/check-agentamer-upgrade.py`. The published Rust fixture

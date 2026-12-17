@@ -22,7 +22,10 @@ use crate::session::Runtime;
 
 /// Reader schema version stored alongside persisted cursors and aggregates.
 /// Bumping this version triggers an atomic rescan on next observation.
-pub const READER_STATE_VERSION: u32 = 3;
+/// Version 4 rebuilds pre-Agentamer 0.3 projections. A decodable cursor
+/// may already have lost Codex child scope or counted late agy usage out
+/// of order. Neither the committed aggregate nor staging is safe to resume.
+pub const READER_STATE_VERSION: u32 = 4;
 
 /// Default request-window sizes used for `--history` comparisons when the
 /// caller specifies no explicit `--window`.
