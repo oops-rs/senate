@@ -196,20 +196,16 @@ impl Audit {
     }
 }
 
-/// A person chose where this machine's remote keys are kept
-/// (`senate setup remote key-store`): which store, and the identities that
-/// moved, by label. Kept with the important entries; never a key.
-pub(super) fn key_store(
-    dir: &Path,
-    store: &str,
-    moved: &[String],
-    cleaned: &[String],
-) -> io::Result<()> {
+/// One remote identity's key moved between stores (`senate setup remote
+/// key-store`), or an old copy of it was removed: which store, which
+/// identity (by label) and what happened, written as each happens and kept
+/// with the important entries. Never a key.
+pub(super) fn key_store(dir: &Path, store: &str, identity: &str, event: &str) -> io::Result<()> {
     append(
         &dir.join("audit-important.jsonl"),
         &json!({
             "at": chrono::Utc::now(), "action": "key_store", "store": store,
-            "moved": moved, "cleaned": cleaned,
+            "identity": identity, "event": event,
         }),
         CRITICAL_FILE_LIMIT,
     )

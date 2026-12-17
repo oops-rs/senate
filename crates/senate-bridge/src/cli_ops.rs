@@ -466,7 +466,7 @@ pub(super) fn run_status(
     if let Some(note) = crate::remote::experimental_notice(&paths) {
         println!("{note}");
     }
-    if let Some(check) = crate::remote::key_store_check(&paths) {
+    if let Some(check) = crate::remote::key_store_check(&paths, false) {
         println!(
             "{}",
             view.locale.pick(

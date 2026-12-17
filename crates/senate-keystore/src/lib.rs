@@ -1,9 +1,14 @@
 //! Where a remote identity's private key lives: the macOS Keychain (service
 //! [`SERVICE`], the key id as the account) or `key-<id>.json` in the
 //! private remote state directory. Plain synchronous calls, no logging and
-//! no network. With the `fake-keychain` feature (tests only) an in-memory
-//! Keychain stands in for the real one, so no test can read or write the
-//! person's login Keychain.
+//! no network.
+//!
+//! The `fake-keychain` feature (tests only) compiles an in-memory Keychain
+//! in place of the real one. A build that unifies it into a binary (`cargo
+//! test --workspace` builds `senate` and `senated` with it) must not lose
+//! keys: until a test calls [`keychain::use_fake`], every Keychain call
+//! fails, so such a binary neither reaches the login Keychain nor keeps a
+//! key in memory that vanishes on exit.
 
 pub mod private;
 
@@ -12,14 +17,20 @@ use security_framework as _;
 
 use std::path::Path;
 
-use anyhow::{Context, ensure};
+use anyhow::{Context, bail, ensure};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-use serde::{Deserialize, Serialize};
 
 /// The Keychain service: part of the persisted credential lookup,
 /// independent of the GUI bundle identifier and the signed daemon's.
-#[cfg(any(target_os = "macos", test, feature = "fake-keychain"))]
-const SERVICE: &str = "dev.senate.remote";
+pub const SERVICE: &str = "dev.senate.remote";
+
+/// What adding a Keychain item found.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Added {
+    New,
+    /// An item for this account was already there; it is unchanged.
+    Exists,
+}
 
 /// Where one key is.
 #[derive(Clone, Copy, Debug)]
@@ -30,10 +41,8 @@ pub enum Store<'a> {
     File(&'a Path),
 }
 
-/// Which store new keys go to: a person's choice, persisted as the
-/// lowercase name.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(rename_all = "lowercase")]
+/// Which kind of store: for a person's choice of where new keys go.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
     Keychain,
     File,
@@ -69,7 +78,8 @@ pub fn keychain_available() -> bool {
     cfg!(target_os = "macos")
 }
 
-fn path(dir: &Path, id: &str) -> std::path::PathBuf {
+/// The file that holds key `id` in directory `dir`.
+pub fn key_path(dir: &Path, id: &str) -> std::path::PathBuf {
     dir.join(format!("key-{id}.json"))
 }
 
@@ -78,12 +88,16 @@ fn valid(id: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Store a new key. Never replaces one: a key file is created exclusively.
+/// Store a new key. Never replaces one: a key file and a Keychain item are
+/// both created only where none is.
 pub fn create(store: Store<'_>, id: &str, secret: &[u8]) -> anyhow::Result<()> {
     valid(id)?;
     match store {
-        Store::Keychain => keychain::write(id, secret),
-        Store::File(dir) => private::save_new(&path(dir, id), &URL_SAFE_NO_PAD.encode(secret)),
+        Store::Keychain => match keychain::add(id, secret)? {
+            Added::New => Ok(()),
+            Added::Exists => bail!("a Keychain item for remote key {id} already exists"),
+        },
+        Store::File(dir) => private::save_new(&key_path(dir, id), &URL_SAFE_NO_PAD.encode(secret)),
     }
 }
 
@@ -98,7 +112,7 @@ pub fn read(store: Store<'_>, id: &str) -> anyhow::Result<Vec<u8>> {
 }
 
 fn read_file(dir: &Path, id: &str) -> anyhow::Result<Vec<u8>> {
-    let encoded: String = private::read(&path(dir, id))?;
+    let encoded: String = private::read(&key_path(dir, id))?;
     Ok(URL_SAFE_NO_PAD.decode(encoded)?)
 }
 
@@ -107,7 +121,7 @@ pub fn delete(store: Store<'_>, id: &str) -> anyhow::Result<bool> {
     valid(id)?;
     match store {
         Store::Keychain => keychain::delete(id),
-        Store::File(dir) => match std::fs::remove_file(path(dir, id)) {
+        Store::File(dir) => match std::fs::remove_file(key_path(dir, id)) {
             Ok(()) => {
                 sync_dir(dir)?;
                 Ok(true)
@@ -141,7 +155,9 @@ pub fn read_to_move(store: Store<'_>, id: &str) -> anyhow::Result<Vec<u8>> {
 /// holds the key; after 2, the reference names `to`, which does. A
 /// different key already at `to` is an error and nothing changes. Returns
 /// whether 3 removed the old copy; an error there leaves the moved key in
-/// use and the old copy behind.
+/// use and the old copy behind. A Keychain item is added, never updated:
+/// one already there must hold the same bytes, so neither its data nor its
+/// access list changes.
 pub fn migrate(
     from: Store<'_>,
     to: Store<'_>,
@@ -157,17 +173,31 @@ pub fn migrate(
                     ensure!(
                         existing == secret,
                         "{} holds a different key; move it aside and run again",
-                        path(dir, id).display()
+                        key_path(dir, id).display()
                     );
                 }
-                Err(_) if !path(dir, id).exists() => {
+                Err(_) if !key_path(dir, id).exists() => {
                     create(to, id, secret)?;
                 }
                 Err(error) => return Err(error),
             }
             sync_dir(dir)?;
         }
-        Store::Keychain => keychain::write(id, secret)?,
+        Store::Keychain => {
+            if keychain::add(id, secret)? == Added::Exists {
+                // Left by an interrupted run, or anything else: only the
+                // same bytes count, and an item is never overwritten.
+                let existing = keychain::read(id).with_context(|| {
+                    format!(
+                        "a Keychain item for remote key {id} already exists and cannot be read; remove it in Keychain Access (service {SERVICE}) and run again"
+                    )
+                })?;
+                ensure!(
+                    existing == secret,
+                    "the Keychain already holds a different key for remote key {id}; remove it in Keychain Access (service {SERVICE}) and run again"
+                );
+            }
+        }
     }
     ensure!(
         read(to, id).context("read the moved key back")? == secret,
@@ -188,11 +218,12 @@ fn sync_dir(dir: &Path) -> anyhow::Result<()> {
 
 #[cfg(all(target_os = "macos", not(any(test, feature = "fake-keychain"))))]
 mod keychain {
-    use super::SERVICE;
+    use super::{Added, SERVICE};
     use anyhow::{Context, bail};
     use security_framework::passwords;
 
     const NOT_FOUND: i32 = -25300;
+    const DUPLICATE: i32 = -25299;
 
     // An existing credential may be inaccessible after an ad-hoc signature
     // changes. Do not prompt, export it to disk, or silently generate a
@@ -221,9 +252,22 @@ mod keychain {
         })
     }
 
-    pub(super) fn write(account: &str, secret: &[u8]) -> anyhow::Result<()> {
-        passwords::set_generic_password(SERVICE, account, secret)
-            .context("store remote private key in macOS Keychain")
+    // Never `set_generic_password`: on a duplicate it updates the item in
+    // place, keeping whatever access list it had.
+    pub(super) fn add(account: &str, secret: &[u8]) -> anyhow::Result<Added> {
+        use security_framework::item::{ItemAddOptions, ItemAddValue, ItemClass};
+        let added = ItemAddOptions::new(ItemAddValue::Data {
+            class: ItemClass::generic_password(),
+            data: core_foundation::data::CFData::from_buffer(secret),
+        })
+        .set_service(SERVICE)
+        .set_account_name(account)
+        .add();
+        match added {
+            Ok(()) => Ok(Added::New),
+            Err(error) if error.code() == DUPLICATE => Ok(Added::Exists),
+            Err(error) => Err(error).context("store remote private key in macOS Keychain"),
+        }
     }
 
     pub(super) fn delete(account: &str) -> anyhow::Result<bool> {
@@ -237,6 +281,7 @@ mod keychain {
 
 #[cfg(all(not(target_os = "macos"), not(any(test, feature = "fake-keychain"))))]
 mod keychain {
+    use super::Added;
     use anyhow::bail;
 
     pub(super) fn read(_: &str) -> anyhow::Result<Vec<u8>> {
@@ -247,7 +292,7 @@ mod keychain {
         bail!("this key is in a macOS Keychain")
     }
 
-    pub(super) fn write(_: &str, _: &[u8]) -> anyhow::Result<()> {
+    pub(super) fn add(_: &str, _: &[u8]) -> anyhow::Result<Added> {
         bail!("there is no macOS Keychain here")
     }
 
@@ -258,13 +303,16 @@ mod keychain {
 
 /// The Keychain tests see: an in-memory map that counts every call per
 /// account, and can refuse an account as a locked or denied Keychain
-/// would.
+/// would. Until [`use_fake`] is called in this process, every call fails:
+/// a binary built with the feature neither reaches the login Keychain nor
+/// keeps a key in memory only.
 #[cfg(any(test, feature = "fake-keychain"))]
 pub mod keychain {
-    use super::SERVICE;
+    use super::{Added, SERVICE};
     use anyhow::{bail, ensure};
     use std::collections::BTreeMap;
     use std::sync::Mutex;
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     #[derive(Default)]
     struct Item {
@@ -274,8 +322,23 @@ pub mod keychain {
     }
 
     static ITEMS: Mutex<BTreeMap<String, Item>> = Mutex::new(BTreeMap::new());
+    static ON: AtomicBool = AtomicBool::new(false);
 
-    fn with<T>(account: &str, count: bool, f: impl FnOnce(&mut Item) -> T) -> T {
+    /// Let this process's Keychain calls reach the in-memory Keychain.
+    /// Only tests call it.
+    pub fn use_fake() {
+        ON.store(true, Ordering::SeqCst);
+    }
+
+    fn with<T>(
+        account: &str,
+        count: bool,
+        f: impl FnOnce(&mut Item) -> anyhow::Result<T>,
+    ) -> anyhow::Result<T> {
+        ensure!(
+            ON.load(Ordering::SeqCst),
+            "this build has the test Keychain (senate-keystore feature fake-keychain) and refuses Keychain access; use a build without it (cargo build -p senated, not a test build)"
+        );
         let mut items = ITEMS.lock().unwrap_or_else(|error| error.into_inner());
         let item = items.entry(account.to_owned()).or_default();
         if count {
@@ -305,36 +368,48 @@ pub mod keychain {
         })
     }
 
-    pub(super) fn write(account: &str, secret: &[u8]) -> anyhow::Result<()> {
+    pub(super) fn add(account: &str, secret: &[u8]) -> anyhow::Result<Added> {
         let _ = SERVICE;
         with(account, true, |item| {
             ensure!(!item.denied, "Keychain write refused");
+            if item.secret.is_some() {
+                return Ok(Added::Exists);
+            }
             item.secret = Some(secret.to_vec());
-            Ok(())
+            Ok(Added::New)
         })
     }
 
     pub(super) fn delete(account: &str) -> anyhow::Result<bool> {
-        with(account, true, |item| Ok(item.secret.take().is_some()))
+        with(account, true, |item| {
+            ensure!(!item.denied, "Keychain delete refused");
+            Ok(item.secret.take().is_some())
+        })
     }
 
     /// Put an item, as an earlier version would have, without counting.
     pub fn put(account: &str, secret: &[u8]) {
-        with(account, false, |item| item.secret = Some(secret.to_vec()));
+        let _ = with(account, false, |item| {
+            item.secret = Some(secret.to_vec());
+            Ok(())
+        });
     }
 
     /// Refuse every later call for `account`.
     pub fn deny(account: &str) {
-        with(account, false, |item| item.denied = true);
+        let _ = with(account, false, |item| {
+            item.denied = true;
+            Ok(())
+        });
     }
 
     pub fn holds(account: &str) -> bool {
-        with(account, false, |item| item.secret.is_some())
+        with(account, false, |item| Ok(item.secret.is_some())).unwrap_or(false)
     }
 
     /// How many calls reached the Keychain for `account`.
     pub fn calls(account: &str) -> usize {
-        with(account, false, |item| item.calls)
+        with(account, false, |item| Ok(item.calls)).unwrap_or(0)
     }
 }
 
@@ -355,6 +430,7 @@ mod tests {
 
     #[test]
     fn migrate_resumes_after_each_step_without_changing_the_key() -> anyhow::Result<()> {
+        keychain::use_fake();
         let dir = private_dir()?;
         let to = Store::File(dir.path());
         let id = new_id();
@@ -388,6 +464,7 @@ mod tests {
 
     #[test]
     fn a_denied_keychain_read_is_an_error_and_counts_as_a_call() {
+        keychain::use_fake();
         let id = new_id();
         keychain::put(&id, b"secret");
         keychain::deny(&id);
@@ -397,13 +474,29 @@ mod tests {
     }
 
     #[test]
-    fn the_choice_persists_as_its_lowercase_name() -> anyhow::Result<()> {
-        assert_eq!(serde_json::to_string(&Kind::File)?, "\"file\"");
-        assert_eq!(
-            serde_json::from_str::<Kind>("\"keychain\"")?,
-            Kind::Keychain
-        );
-        assert!(serde_json::from_str::<Kind>("\"plain\"").is_err());
+    fn a_move_into_the_keychain_never_overwrites_an_item() -> anyhow::Result<()> {
+        keychain::use_fake();
+        let dir = private_dir()?;
+        let from = Store::File(dir.path());
+
+        let id = new_id();
+        create(from, &id, b"mine")?;
+        keychain::put(&id, b"theirs");
+        let refused = migrate(from, Store::Keychain, &id, b"mine", || Ok(()));
+        assert!(format!("{:#}", refused.unwrap_err()).contains("different key"));
+        assert_eq!(read(Store::Keychain, &id)?, b"theirs");
+        assert_eq!(read(from, &id)?, b"mine");
+
+        // The same bytes from an interrupted run are the key itself.
+        let resumed = new_id();
+        create(from, &resumed, b"same")?;
+        keychain::put(&resumed, b"same");
+        assert!(migrate(from, Store::Keychain, &resumed, b"same", || Ok(
+            ()
+        ))??);
+        assert!(!key_path(dir.path(), &resumed).exists());
+        assert!(create(Store::Keychain, &resumed, b"other").is_err());
+        assert_eq!(read(Store::Keychain, &resumed)?, b"same");
         Ok(())
     }
 }

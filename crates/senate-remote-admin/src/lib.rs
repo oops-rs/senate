@@ -234,6 +234,12 @@ pub struct Profile {
     approved: BTreeMap<String, i64>,
     #[serde(default)]
     revoked: BTreeMap<String, i64>,
+    /// The person chose (`key-store file`) to keep this user's new remote
+    /// TLS keys in private files instead of the macOS Keychain. Written
+    /// only when true, so a profile without that choice keeps its earlier
+    /// form for every reader.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub keys_in_files: bool,
 }
 
 impl Default for Profile {
@@ -247,6 +253,7 @@ impl Default for Profile {
             history: Vec::new(),
             approved: BTreeMap::new(),
             revoked: BTreeMap::new(),
+            keys_in_files: false,
         }
     }
 }
@@ -586,6 +593,15 @@ impl Profile {
                 self.devices.insert(device.id.clone(), device.clone());
                 ("enroll", device.id.clone())
             }
+            Command::KeyStore { files } => {
+                ensure!(
+                    self.keys_in_files != *files,
+                    "remote keys already go to {}",
+                    if *files { "files" } else { "the Keychain" }
+                );
+                self.keys_in_files = *files;
+                ("key_store", if *files { "file" } else { "keychain" }.into())
+            }
             Command::Revoke(id) => {
                 let device = self.devices.remove(id).context("unknown device")?;
                 // A revoked permanent key stays refused for good.
@@ -683,6 +699,11 @@ enum Command {
     Disable,
     Enroll(Enrollment),
     Revoke(String),
+    /// Where this user's new remote TLS keys go: private files, or the
+    /// macOS Keychain.
+    KeyStore {
+        files: bool,
+    },
 }
 
 fn parse(args: impl IntoIterator<Item = String>) -> anyhow::Result<Command> {
@@ -692,8 +713,13 @@ fn parse(args: impl IntoIterator<Item = String>) -> anyhow::Result<Command> {
         (Some("disable"), None, None) => Command::Disable,
         (Some("enroll"), Some(request), None) => Command::Enroll(decode(&request)?),
         (Some("revoke"), Some(id), None) if pin(&id) => Command::Revoke(id),
+        (Some("key-store"), Some(store), None) if store == "file" || store == "keychain" => {
+            Command::KeyStore {
+                files: store == "file",
+            }
+        }
         _ => bail!(
-            "usage: senate-remote-admin enable REQUEST | disable | enroll REQUEST | revoke DEVICE-SPKI"
+            "usage: senate-remote-admin enable REQUEST | disable | enroll REQUEST | revoke DEVICE-SPKI | key-store file|keychain"
         ),
     };
     Ok(command)
@@ -864,6 +890,20 @@ fn authorize(
             let device = profile.devices.get(id).context("unknown device")?;
             writeln!(tty, "Revoke {} (SPKI {}).", device.name, device.id)?;
             "revoke".into()
+        }
+        Command::KeyStore { files: true } => {
+            writeln!(
+                tty,
+                "Keep this user's new remote TLS private keys in unencrypted files in its Senate home instead of the macOS Keychain. Any process running as this user, its coding agents included, can read them."
+            )?;
+            "file".into()
+        }
+        Command::KeyStore { files: false } => {
+            writeln!(
+                tty,
+                "Keep this user's new remote TLS private keys in the macOS Keychain."
+            )?;
+            "keychain".into()
         }
     };
     if !matches!(command, Command::Enroll(_)) {
@@ -1804,6 +1844,56 @@ mod tests {
         fs::write(&victim, serde_json::to_vec(&Profile::default())?)?;
         symlink(&victim, store.profile_path(&dir))?;
         assert!(store.read().is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn only_the_typed_word_records_where_remote_keys_go() -> anyhow::Result<()> {
+        let root = tempfile::tempdir()?;
+        let store = Store::isolated(root.path());
+        let file = ["key-store".into(), "file".into()];
+        let keychain = ["key-store".into(), "keychain".into()];
+        assert!(!store.read()?.keys_in_files);
+        assert!(test_authorize(store.clone(), &file, "keychain").is_err());
+        assert!(!store.read()?.keys_in_files);
+
+        let said = test_authorize(store.clone(), &file, "file")?;
+        assert!(
+            said.contains("unencrypted") && said.contains("coding agents"),
+            "{said}"
+        );
+        let profile = store.read()?;
+        assert!(profile.keys_in_files);
+        let last = profile.history.last().context("history")?;
+        assert_eq!(
+            (last.action.as_str(), last.subject.as_str()),
+            ("key_store", "file")
+        );
+        assert!(test_authorize(store.clone(), &file, "file").is_err());
+
+        test_authorize(store.clone(), &keychain, "keychain")?;
+        assert!(!store.read()?.keys_in_files);
+        assert!(parse(["key-store".into(), "plain".into()]).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn a_profile_without_the_key_store_choice_keeps_its_form() -> anyhow::Result<()> {
+        // As every earlier helper wrote it, and as this one still writes it
+        // unless the person chose files: no `keys_in_files` field.
+        let old = serde_json::json!({
+            "version": VERSION, "generation": 3, "policy": null, "devices": {},
+            "history": [{"generation": 3, "at": 1, "action": "disable", "subject": ""}],
+        });
+        let profile: Profile = serde_json::from_value(old)?;
+        assert!(!profile.keys_in_files);
+        let written = serde_json::to_value(&profile)?;
+        assert!(written.get("keys_in_files").is_none(), "{written}");
+        let chosen = serde_json::to_value(Profile {
+            keys_in_files: true,
+            ..profile
+        })?;
+        assert_eq!(chosen["keys_in_files"], true);
         Ok(())
     }
 

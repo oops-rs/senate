@@ -111,7 +111,7 @@ pub(super) enum KeyStoreArg {
     Keychain,
 }
 
-impl From<KeyStoreArg> for remote::keystore::Kind {
+impl From<KeyStoreArg> for remote::KeyStore {
     fn from(store: KeyStoreArg) -> Self {
         match store {
             KeyStoreArg::File => Self::File,
@@ -348,6 +348,12 @@ pub(super) fn run(command: Command) -> anyhow::Result<()> {
         }
         Command::Enable { listen } => {
             let request: String = local(&rt, &paths, Control::PrepareEnable { listen })?;
+            if let Some(line) = key_location_line(&paths, None, locale) {
+                println!(
+                    "{}",
+                    locale.pick(format!("主机密钥：{line}"), format!("Host key: {line}"))
+                );
+            }
             #[cfg(windows)]
             {
                 validate_admin_argument(Some(&request))?;
@@ -518,6 +524,9 @@ pub(super) fn run(command: Command) -> anyhow::Result<()> {
                     format!("Paired {machine} as {}", id.name),
                 )
             );
+            if let Some(line) = key_location_line(&paths, Some(&machine), locale) {
+                println!("{line}");
+            }
         }
         Command::KeyStore { store: None } => {
             println!("{}", key_store_line(&paths, locale));
@@ -724,43 +733,61 @@ fn status_lines_in(paths: &Paths, is_windows: bool, locale: Locale) -> Vec<Strin
 }
 /// Where new remote keys go and where the existing ones are.
 fn key_store_line(paths: &Paths, locale: Locale) -> String {
-    match remote::key_store_check(paths) {
-        Some(check) => locale.pick(
-            format!("远程密钥：{}", check.found),
-            format!("Remote keys: {}", check.found),
-        ),
-        None => locale.pick(
-            format!(
-                "远程密钥：尚无；新密钥存入 {}",
-                remote::key_store_status(paths).kind.as_str()
-            ),
-            format!(
-                "Remote keys: none yet; new keys go to {}",
-                remote::key_store_status(paths).kind.as_str()
-            ),
-        ),
-    }
+    let found = remote::key_store_check(paths, true)
+        .map(|check| check.found)
+        .unwrap_or_default();
+    locale.pick(
+        format!("远程密钥：{found}"),
+        format!("Remote keys: {found}"),
+    )
+}
+
+/// Where the key just made for `machine` (`None`: this host) is kept.
+fn key_location_line(paths: &Paths, machine: Option<&Name>, locale: Locale) -> Option<String> {
+    let at = remote::key_location(paths, machine)?;
+    Some(locale.pick(
+        format!("私钥保存在：{at}"),
+        format!("Its private key is kept in {at}."),
+    ))
 }
 
 /// What `key-store <store>` did, the trade-off of key files, and what to
 /// do next.
 fn key_store_report(
     paths: &Paths,
-    kind: remote::keystore::Kind,
+    kind: remote::KeyStore,
     report: &remote::KeyStoreReport,
     locale: Locale,
 ) -> Vec<String> {
     let mut lines = Vec::new();
+    let word = kind.as_str();
+    if report.needs_administrator {
+        lines.push(locale.pick(
+            format!("请先在本机终端运行以下管理员命令，输入 {word} 确认；然后再次运行 `senate setup remote key-store {word}` 移动现有密钥："),
+            format!("First run this administrator command in your own terminal on this machine and type {word} to confirm; then run `senate setup remote key-store {word}` again to move the existing keys:"),
+        ));
+        lines.push(format!(
+            "sudo -k {} key-store {word}",
+            remote::authority::HELPER
+        ));
+        if kind == remote::KeyStore::File {
+            lines.push(locale.pick(
+                "这一选择保存在 root 拥有的管理员存储中，以你的用户身份运行的进程（包括编码代理）无法更改它。".to_owned(),
+                "The choice is kept in the root-owned administrator store: no process running as your user, coding agents included, can change it.".to_owned(),
+            ));
+        }
+        return lines;
+    }
     let dir = paths.home().join("remote");
     lines.push(match kind {
-        remote::keystore::Kind::File => locale.pick(
+        remote::KeyStore::File => locale.pick(
             format!("本机远程密钥（含新密钥）保存在 {} 下的私有文件中。", dir.display()),
             format!(
                 "This machine's remote keys, new ones included, are kept in private files under {}.",
                 dir.display()
             ),
         ),
-        remote::keystore::Kind::Keychain => locale.pick(
+        remote::KeyStore::Keychain => locale.pick(
             "本机远程密钥（含新密钥）保存在 macOS 登录钥匙串中。".to_owned(),
             "This machine's remote keys, new ones included, are kept in the macOS login Keychain."
                 .to_owned(),
@@ -795,19 +822,24 @@ fn key_store_report(
     }
     for (label, reason) in &report.left_behind {
         lines.push(locale.pick(
-            format!("warn: {label} 已移动，但旧副本未能删除（{reason}）；再次运行此命令可清除。"),
+            format!("warn: {label} 的旧副本仍在（{reason}）；再次运行此命令可清除。"),
             format!(
-                "warn: {label} moved, but its old copy could not be removed ({reason}); run this command again to remove it."
+                "warn: an old copy of {label}'s key remains ({reason}); run this command again to remove it."
             ),
         ));
     }
     if let Some(error) = &report.audit_error {
         lines.push(format!("warn: remote audit: {error}"));
     }
-    if kind == remote::keystore::Kind::File {
+    if kind == remote::KeyStore::File {
+        let (zh, en) = if cfg!(windows) {
+            ("仅所有者可访问", "owner-only")
+        } else {
+            ("目录 0700、文件 0600", "directory 0700, files 0600")
+        };
         lines.push(locale.pick(
-            "注意：这些文件保存未加密的私钥（目录 0700、文件 0600）。以你的用户身份运行的任何进程（包括你的编码代理）都能读取它们，钥匙串不再保护它们。".to_owned(),
-            "Note: these files hold unencrypted private keys (directory 0700, files 0600). Any process running as your user, your coding agents included, can read them; the Keychain no longer guards them.".to_owned(),
+            format!("注意：这些文件保存未加密的私钥（{zh}）。以你的用户身份运行的任何进程（包括你的编码代理）都能读取它们，钥匙串不再保护它们。"),
+            format!("Note: these files hold unencrypted private keys ({en}). Any process running as your user, your coding agents included, can read them; the Keychain no longer guards them."),
         ));
     } else if !report.moved.is_empty() {
         lines.push(locale.pick(
@@ -1209,32 +1241,31 @@ mod tests {
 
     #[test]
     fn remote_status_says_where_keys_go_and_warns_about_key_files() -> anyhow::Result<()> {
-        // This home has no remote identity, so nothing here reaches the
-        // Keychain (this crate builds senate-machine without its fake one).
+        // No remote identity here: nothing reaches a Keychain.
         let dir = tempfile::tempdir()?;
         let paths = Paths::new(dir.path().join("home"));
         let lines = status_lines(&paths, false).join("\n");
-        assert!(
-            lines.contains("Remote keys: none yet; new keys go to"),
-            "{lines}"
-        );
-        let report = remote::set_key_store(&paths, remote::keystore::Kind::File)?;
-        let lines = status_lines(&paths, false).join("\n");
-        if remote::keystore::keychain_available() {
-            assert!(
-                lines.contains("Remote keys: new keys: file (chosen)"),
-                "{lines}"
-            );
-            assert!(lines.contains("unencrypted"), "{lines}");
-        } else {
-            assert!(lines.contains("new keys go to file"), "{lines}");
-        }
-        let said =
-            key_store_report(&paths, remote::keystore::Kind::File, &report, Locale::En).join("\n");
-        assert!(
-            said.contains("unencrypted private keys") && said.contains("No key needed to move"),
-            "{said}"
-        );
+        assert!(lines.contains("Remote keys: new keys: "), "{lines}");
+
+        let file = remote::KeyStore::File;
+        let pending = remote::KeyStoreReport {
+            needs_administrator: true,
+            ..Default::default()
+        };
+        let said = key_store_report(&paths, file, &pending, Locale::En).join("\n");
+        let helper = format!("sudo -k {} key-store file", remote::authority::HELPER);
+        assert!(said.contains(&helper), "{said}");
+        assert!(said.contains("root-owned administrator store"), "{said}");
+        assert!(!said.contains("Moved"), "{said}");
+
+        let moved = remote::KeyStoreReport {
+            moved: vec!["host key".into()],
+            ..Default::default()
+        };
+        let said = key_store_report(&paths, file, &moved, Locale::En).join("\n");
+        assert!(said.contains("unencrypted private keys"), "{said}");
+        assert_eq!(said.contains("0600"), cfg!(unix), "{said}");
+        assert!(said.contains("senate setup service restart"), "{said}");
         Ok(())
     }
 
