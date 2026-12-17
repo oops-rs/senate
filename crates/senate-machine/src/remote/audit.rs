@@ -196,6 +196,21 @@ impl Audit {
     }
 }
 
+/// One remote identity's key moved between stores (`senate setup remote
+/// key-store`), or an old copy of it was removed: which store, which
+/// identity (by label) and what happened, written as each happens and kept
+/// with the important entries. Never a key.
+pub(super) fn key_store(dir: &Path, store: &str, identity: &str, event: &str) -> io::Result<()> {
+    append(
+        &dir.join("audit-important.jsonl"),
+        &json!({
+            "at": chrono::Utc::now(), "action": "key_store", "store": store,
+            "identity": identity, "event": event,
+        }),
+        CRITICAL_FILE_LIMIT,
+    )
+}
+
 fn open(path: &Path) -> io::Result<File> {
     let mut options = OpenOptions::new();
     options.create(true).append(true).mode(0o600);

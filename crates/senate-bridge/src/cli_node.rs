@@ -136,6 +136,15 @@ fn join(
     }
     std::fs::write(&config_path, joined)
         .with_context(|| format!("writing {}", config_path.display()))?;
+    if let Some(at) = remote::key_location(paths, Some(&hub)) {
+        println!(
+            "{}",
+            locale.pick(
+                format!("本机用于 {hub} 的私钥保存在：{at}"),
+                format!("This machine's private key for {hub} is kept in {at}.")
+            )
+        );
+    }
     println!(
         "{}",
         locale.pick(

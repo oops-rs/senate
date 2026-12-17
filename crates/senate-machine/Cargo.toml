@@ -45,6 +45,7 @@ senate-ipc.workspace = true
 senate-observe.workspace = true
 senate-observe-protocol.workspace = true
 senate-remote-admin.workspace = true
+senate-keystore.workspace = true
 senate-core = { workspace = true }
 senate-markdown = { workspace = true }
 senate-a2a = { workspace = true }
@@ -116,9 +117,6 @@ windows-sys = { version = "0.61", features = [
     "Win32_System_Threading",
 ] }
 
-[target.'cfg(target_os = "macos")'.dependencies]
-security-framework = { version = "3.7", default-features = false }
-
 [build-dependencies]
 cc = "1"
 
@@ -127,6 +125,8 @@ pty-process.workspace = true
 
 [dev-dependencies]
 agentamer = { workspace = true, features = ["test-support", "acp-test-support"] }
+# Tests see an in-memory Keychain, never the person's login Keychain.
+senate-keystore = { workspace = true, features = ["fake-keychain"] }
 senate-server.workspace = true
 senate-log.workspace = true
 axum = { workspace = true }

@@ -1,0 +1,45 @@
+[package]
+name = "senate-keystore"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Where a Senate machine keeps its remote TLS private keys: the macOS login Keychain or private files, and moving a key between them without changing it."
+readme = "README.md"
+
+[features]
+# An in-memory Keychain in place of the real one, for tests. Every
+# Keychain call fails until a test calls `keychain::use_fake()`, so a
+# binary that feature unification builds with it neither reaches the
+# login Keychain nor keeps keys in memory. Only dev-dependencies turn it
+# on (scripts/check-fake-keychain.sh).
+fake-keychain = []
+
+[dependencies]
+anyhow.workspace = true
+base64 = "0.22"
+serde.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
+uuid.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+agentamer.workspace = true
+windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+security-framework = { version = "3.7", default-features = false }
+# `CFData` for adding a Keychain item (security-framework's own dependency).
+core-foundation = "0.10"
+
+[dev-dependencies]
+# tests/fake_refuses.rs: a build with the feature, as `cargo test
+# --workspace` makes `senate` and `senated`.
+senate-keystore = { path = ".", features = ["fake-keychain"] }
+
+[lints]
+workspace = true

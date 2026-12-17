@@ -70,6 +70,9 @@ senate-scene.workspace = true
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util"] }
+# Tests see the in-memory Keychain, which refuses every call until a test
+# asks for it: never the person's login Keychain.
+senate-keystore = { workspace = true, features = ["fake-keychain"] }
 
 [lints]
 workspace = true

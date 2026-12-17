@@ -380,8 +380,8 @@ mod tests {
         let dir = tempfile::tempdir()?;
         #[cfg(windows)]
         crate::win::OwnerOnly::current()?.apply(dir.path())?;
-        let host = Identity::create(dir.path(), true)?;
-        let client_identity = Identity::create(dir.path(), true)?;
+        let host = Identity::create(dir.path(), crate::remote::keystore::Kind::File)?;
+        let client_identity = Identity::create(dir.path(), crate::remote::keystore::Kind::File)?;
         let policy = authority::Policy {
             revision: 1,
             listener: authority::Listener {

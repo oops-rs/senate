@@ -392,6 +392,7 @@ pub(super) fn run_doctor(json: bool, fix: bool) -> anyhow::Result<()> {
         locale,
     ));
     checks.extend(crate::remote::authority::installation_checks(&paths));
+    checks.extend(crate::remote::key_store_check(&paths, false));
     if let Some(line) = crate::remote::authority::latest_history(&paths) {
         checks.push(crate::doctor::Check::ok("remote.last_administration", line));
     }

@@ -38,6 +38,79 @@ result on reconnect. If macOS denies access, remote calls stay offline for
 the lifetime of that client. Restore access and restart the service to try
 again. The pairing is preserved.
 
+Keys kept in private files need no Keychain lookup; see
+[Where Remote Keys Are Kept](#where-remote-keys-are-kept).
+
+## Where Remote Keys Are Kept
+
+This machine's remote TLS keys are its host key and its device key for each
+machine it pairs with, a compute node's key for its control plane included.
+On macOS new keys go to the login Keychain by default. When the daemon loses
+access, for example after an upgrade changes `senated`'s ad-hoc signature,
+someone has to enter the password at that Mac. To keep the keys in private
+files instead, run these on that Mac, in your own terminal in its login
+session (not over SSH, where the Keychain is locked). It needs the
+[root helper](#installing-the-root-helper) from the same release; install
+it again if it is older.
+
+```sh
+senate setup remote key-store file
+sudo -k /usr/local/libexec/senate-remote-admin key-store file
+senate setup remote key-store file
+senate setup service restart
+```
+
+The first command changes nothing: it prints the second one. The helper
+asks you to type `file` and records the choice in the root-owned
+administrator store (`/etc/senate/remote`), with a `key_store` history
+entry. A process running as your user, a coding agent included, cannot
+change that store, so it cannot make new keys plaintext files.
+`senate.toml` does not hold this choice for the same reason: hosted agents
+can edit it. If the administrator store is missing or cannot be read, new
+keys go to the Keychain, never to files.
+
+The third command moves the existing keys. It reads each Keychain key once
+(macOS may ask for your login password: choose **Allow**) and checks it
+against its certificate. It writes `remote/key-<id>.json` (mode `0600`),
+points `host.json` or `machines/<name>.json` at the file, and only then
+deletes the Keychain item. The keys, certificates and pins stay the same,
+so the grants stay valid and nothing is re-paired. New keys (`enable`,
+`connect`, `senate node join`) go to files from then on, and each of those
+commands prints where its key is kept.
+
+The move reads every key before it changes anything. If one cannot be
+read, nothing changes and the command says which key failed. Run it again
+at the Mac, or replace that identity: pair it again under a new name. For
+the host key, remove `remote/host.json`, run `enable` again and re-pair its
+devices. An interrupted run finishes when you run it again. One run at a
+time changes the identity references: a second one, a pairing, `forget` or
+the daemon making a host key is refused while it runs. Each key it moves,
+and each old copy it removes, gets a `key_store` entry in
+`remote/audit-important.jsonl` as it happens. An old copy it cannot remove
+is reported. Restart the daemon (on a compute node too): until it restarts,
+it keeps the key references it read at startup.
+
+`senate setup remote key-store` with no argument, `senate setup remote
+status`, `senate status` and `senate setup doctor` (`remote.keys`) show
+where new keys go and where the existing ones are.
+
+An older Senate cannot read an administrator store that records files. To
+downgrade, first move the keys back to the Keychain.
+
+**Trade-off.** The key files hold unencrypted private keys. Any process
+running as your user can read them, your coding agents included, and use
+them to act as this machine or device toward the machines it is paired with
+until you revoke the grant. Keep the files out of shared backups. The
+Keychain, by contrast, releases a key only to the code it trusts.
+
+To go back, run the same steps with `keychain`. The keys move back
+unchanged. An existing Keychain item for a key is never overwritten: one
+with other data stops the move. The `senate` command then owns the Keychain
+items, and the daemon reads the Keychain without prompting: if remote TLS
+stays offline after the restart, move them back to files. On other
+platforms remote keys are always private files, and `key-store keychain` is
+refused.
+
 ## Installing the Root Helper
 
 Use matching builds on both machines. On the target, inspect the helper artifact from the trusted release or build:
@@ -163,6 +236,6 @@ Revoke a node like any device: `senate setup remote revoke <device-id>` on the c
 - **TLS 1.3 & comparison digest:** TLS 1.3 pins the offered host certificate and authenticates device public keys by SPKI hash. Client and daemon verify a TLS-exporter proof for offer and approval fields; the typed 100-bit digest binds the approved host key, device key, name, scopes, expiry (a permanent grant under its own domain tag, so no expiry time can stand for `never`), and approval deadline. Administrator authentication and terminal control remain the authorization boundary.
 - **Protected policy store:** The root helper owns `/etc/senate/remote`. Editing same-user files cannot authorize the official daemon's listener, add a grant, or restore a revoked grant.
 - **Sudo isolation:** Printed commands use `sudo -k` and the sudoers rule sets `timestamp_timeout=0`. Keep the helper out of passwordless sudo rules, run it in a native terminal outside tmux/editors/hosted sessions, and never authenticate an unexpected sudo or Touch ID prompt.
-- **Client/host keys:** Key references live in `$SENATE_HOME/remote/host.json` and `remote/machines/<name>.json`. New macOS CLI and daemon keys use the Keychain service `dev.senate.remote`. A failed write does not fall back to a file. The separate macOS app uses `ai.elata.senate.macos.machines`. Existing file-backed identities remain readable without migrating or rotating a pairing. File-based keys on Unix require private files (mode `0600`) and directories (`0700`). Windows uses owner-only ACLs.
-- **Audit logs:** Routine records go to `remote/audit.jsonl`, sampled attach records (and every attach a device confirmed with Face ID / Touch ID under its `attach` + `app_speaker` grants) to `remote/audit-attach.jsonl`, and pair/revoke records to `remote/audit-important.jsonl`. `senate status` and `senate setup doctor` show the latest protected entry.
+- **Client/host keys:** Key references live in `$SENATE_HOME/remote/host.json` and `remote/machines/<name>.json`. By default new macOS CLI and daemon keys use the Keychain service `dev.senate.remote`. Once the person records files with the root helper (`sudo senate-remote-admin key-store file`), new keys go to private files instead and `senate setup remote key-store file` moves the existing ones ([Where Remote Keys Are Kept](#where-remote-keys-are-kept)). If the administrator store is missing or unreadable, new keys go to the Keychain. A failed Keychain write never falls back to a file. The daemon never calls the Keychain for a file-backed identity. The separate macOS app uses `ai.elata.senate.macos.machines`. Existing file-backed identities remain readable without migrating or rotating a pairing. File-based keys on Unix require private files (mode `0600`) and directories (`0700`). Windows uses owner-only ACLs. Key files hold unencrypted keys that any process running as the same user can read.
+- **Audit logs:** Routine records go to `remote/audit.jsonl`, sampled attach records (and every attach a device confirmed with Face ID / Touch ID under its `attach` + `app_speaker` grants) to `remote/audit-attach.jsonl`, and pair/revoke records and key store moves to `remote/audit-important.jsonl`. `senate status` and `senate setup doctor` show the latest protected entry.
 - **Scope:** Use a private LAN or mesh network. This opt-in sends session metadata and approved terminal content only; timeline bodies, replies, approvals, lifecycle, and relay remain outside this API.

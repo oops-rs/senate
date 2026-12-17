@@ -2747,6 +2747,7 @@ dependencies = [
  "semver",
  "senate-a2a",
  "senate-core",
+ "senate-keystore",
  "senate-machine",
  "senate-markdown",
  "senate-observe",
@@ -2832,6 +2833,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "senate-keystore"
+version = "0.38.0"
+dependencies = [
+ "agentamer",
+ "anyhow",
+ "base64 0.22.1",
+ "core-foundation",
+ "libc",
+ "security-framework",
+ "senate-keystore",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "uuid",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "senate-log"
 version = "0.38.0"
 dependencies = [
@@ -2878,11 +2897,11 @@ dependencies = [
  "rusqlite",
  "rustix",
  "rustls",
- "security-framework",
  "semver",
  "senate-a2a",
  "senate-core",
  "senate-ipc",
+ "senate-keystore",
  "senate-log",
  "senate-markdown",
  "senate-observe",
