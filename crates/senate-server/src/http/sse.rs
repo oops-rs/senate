@@ -37,6 +37,9 @@ pub(crate) enum Access {
         /// The agent this stream is the connection of. Its seat bounds
         /// the stream: nothing after its own unseating is released.
         agent: Option<SenatorName>,
+        /// The committee's head before the stream attached: an unseating
+        /// after it ends this connection.
+        opened: Seq,
     },
     Conference {
         person: Name,
@@ -185,17 +188,32 @@ impl Feed {
         }
     }
 
-    /// Whether a named connection may still be told `pending`. Once its
-    /// agent is unseated, its own unseating is the last thing it is told;
-    /// anything else, the backlog included, ends the stream instead. An
-    /// agent seated again reads its earlier unseatings as history.
+    /// Whether a named connection may still be told `pending`. Its agent's
+    /// unseating is the last thing it is told: one written after the
+    /// connection opened ends it even if the agent was seated again since;
+    /// an earlier one is history unless the agent is unseated now.
     async fn seated(&mut self, pending: &Pending) -> bool {
         let Access::Committee {
-            agent: Some(agent), ..
+            agent: Some(agent),
+            opened,
+            ..
         } = &self.access
         else {
             return true;
         };
+        let unseating = match pending {
+            Pending::Event(event) => senate_core::CommitteeSeatChange::of(event)
+                .filter(|change| {
+                    &change.senator == agent
+                        && change.action == senate_core::CommitteeSeatAction::Unseat
+                })
+                .map(|_| event.seq),
+            _ => None,
+        };
+        if unseating.is_some_and(|seq| seq > *opened) {
+            self.retired = true;
+            return true;
+        }
         // The writer's fence, ordered with seat changes and rebuilt after an
         // uncertain commit; presence bookkeeping is not.
         match self
@@ -205,13 +223,8 @@ impl Feed {
         {
             Ok(false) => true,
             Ok(true) => {
-                let farewell = matches!(pending, Pending::Event(event)
-                if senate_core::CommitteeSeatChange::of(event).is_some_and(|change| {
-                    &change.senator == agent
-                        && change.action == senate_core::CommitteeSeatAction::Unseat
-                }));
-                self.retired = farewell;
-                farewell
+                self.retired = unseating.is_some();
+                self.retired
             }
             Err(_) => false,
         }

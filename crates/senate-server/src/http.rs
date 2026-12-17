@@ -2369,6 +2369,7 @@ async fn stream(
     let after = last_event_id(&headers)?.unwrap_or(params.after);
     // Before attaching, so a refused stream never counts toward presence.
     reject_cursor_ahead(&state, &committee, after).await?;
+    let opened = state.hub.head(&committee).await?;
     // Live first, so the backlog read cannot miss a commit.
     let live = state
         .hub
@@ -2388,6 +2389,7 @@ async fn stream(
             senator: agent.clone().filter(|_| watch_conferences),
             caller: caller.0,
             agent,
+            opened,
         },
     );
     let mut response = Sse::new(feed).into_response();

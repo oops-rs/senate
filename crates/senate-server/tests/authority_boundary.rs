@@ -757,7 +757,8 @@ async fn an_office_withdrawn_during_admission_refuses_a_seat_change_for_another_
 const SEAT_ADMISSION: usize = 2;
 
 #[tokio::test]
-async fn a_named_stream_unseated_while_its_first_frame_is_pending_replays_nothing_after() {
+async fn a_named_stream_unseated_while_its_first_frame_is_pending_ends_there_even_if_seated_again()
+{
     use senate_core::api::{SetCommitteeSeat, committee_seat_path};
     let mut roster = common::roster();
     roster.agents = vec![common::seated("claude", "alice")];
@@ -802,6 +803,22 @@ async fn a_named_stream_unseated_while_its_first_frame_is_pending_replays_nothin
             })
             .send()
             .await
+            .unwrap();
+        // Seated again before the old connection resumes: it still ends at
+        // its unseating, while a new connection may read that as history.
+        s.request(Method::PUT, &committee_seat_path(&committee()), ALICE)
+            .json(&SetCommitteeSeat {
+                senator: common::path("claude"),
+                action: senate_core::CommitteeSeatAction::Join,
+                id: EventId::new(),
+                acted_by: None,
+                duty: None,
+                keep_alias: false,
+            })
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
             .unwrap();
         s.running
             .hub
