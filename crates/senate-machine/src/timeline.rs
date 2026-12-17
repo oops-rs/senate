@@ -135,14 +135,14 @@ impl Transcript {
         })
     }
 
-    // Only the person's Timeline, its watch and a fresh search scan opt in.
+    // Only the person's Timeline, its watch and search scans opt in.
     // Delivery also opens Transcript, including at nonzero handoff offsets.
     #[cfg(feature = "timeline-content")]
     pub(crate) fn enable_content(&mut self, home: &Path, session: &Session) -> bool {
-        if self.offset != 0 || self.runtime != session.runtime {
+        if !self.record.is_empty() || self.runtime != session.runtime {
             return false;
         }
-        self.content = content::Jsonl::open(home, session, self.identity);
+        self.content = content::Jsonl::open(home, session, self.identity, self.offset);
         self.content.is_some()
     }
 

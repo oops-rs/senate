@@ -956,7 +956,7 @@ The Speaker and gateways reach the log only through the `Hub` seam in
 `senate-core`. Only `senated` assembles them. On a developer machine,
 `senated`, `senate-app-core` and `senate-bridge` use `senate-machine`, which
 combines `senate-ipc` with the external [oops-rs/agentamer](https://github.com/oops-rs/agentamer)
-0.3.1 [host runtime](host-runtime.md). Machine enables `runtime` for process
+0.3.2 [host runtime](host-runtime.md). Machine enables `runtime` for process
 identity, PTY/ConPTY, terminal state and native agent protocols. It enables
 `acp` for [ACP transport and host services](acp-migration.md) and selects
 the three native transcript readers for [session context](context.md). On Windows,

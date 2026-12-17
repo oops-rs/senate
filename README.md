@@ -113,7 +113,7 @@ See [Setup & Deployment — Uninstall](docs/setup.md#uninstall) for exactly what
 - **[Native macOS Companion App](apps/macos/README.md)** — SwiftUI menu-bar app for live inboxes, approvals, Speaker's desk, and history.
 - **Specialized guides:** [Observe a Senate](docs/observe.md) · [Build your own scene](docs/observe/build-your-own-scene.md) · [Chat Gateway IPC](docs/chat-gateway-ipc.md) · [Person Guard](docs/person-guard.md) · [Worker Credentials](docs/worker-credentials.md) · [Release Process](docs/release.md)
 
-[Agentamer 0.3.1](https://github.com/oops-rs/agentamer) hosts native agents,
+[Agentamer 0.3.2](https://github.com/oops-rs/agentamer) hosts native agents,
 runs the ACP client and reads native transcript metadata. Senate controls
 [session ownership and delivery](docs/host-runtime.md) and
 [ACP permissions and restoration](docs/acp-migration.md).

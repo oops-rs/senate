@@ -176,7 +176,7 @@ above and preserving local-day attribution, including linked agy steps.
 
 ### Timeline content readers
 
-Default builds use Agentamer 0.3.1 for authorized Codex, Claude Code and
+Default builds use Agentamer 0.3.2 for authorized Codex, Claude Code and
 agy history. The `senate-machine` default feature `transcript-content`
 enables `timeline-codex`, `timeline-claude` and `timeline-agy`. To exercise
 the native readers, build `senate-machine` with `--no-default-features`.
@@ -186,71 +186,76 @@ that would otherwise enable these readers.
 
 The content reader uses the registered session, authorized profile and
 file identity. Sources outside that scope retain their existing Timeline
-path. Content cursors live in memory only. Context metadata, usage, titles,
-delivery checks, host evidence and recovery keep their own readers.
+path. Context metadata, usage, titles, delivery checks, host evidence and
+recovery keep their own readers.
 The IPC format and the people allowed to read transcripts are unchanged.
-A new registration of the same file drops the previous content cursor.
-Watch continues with the native reader under its existing reset rules.
+If a session re-registers the same file during a live Watch, the stream
+drops its content cursor and continues under the native reset rules.
 
 | Harness | Default paths | Presentation policy |
 | --- | --- | --- |
-| Codex | Timeline, live Watch and fresh search scans | Show the selected file even when its header marks a child. Check explicit thread IDs against native scope and suppress notification mirrors. |
-| Claude Code | Timeline, live Watch and fresh search scans | Keep the physical non-sidechain view. A stored summary's `leafUuid` does not select the active branch. Show a notice for the injected compact summary and hide the stored summary. |
+| Codex | Timeline, live Watch and search | Show the selected file even when its header marks a child. Check explicit thread IDs against native scope and suppress notification mirrors. |
+| Claude Code | Timeline, live Watch and search | Keep the physical non-sidechain view. A stored summary's `leafUuid` does not select the active branch. Show a notice for the injected compact summary and hide the stored summary. |
 | agy | Timeline, live Watch and search | Read content in pages of up to 64 steps, matching sparse indices and typed command directories against the verified SQLite snapshot. Keep native turn summaries, cursor checks and pending-step tracking. |
 
-JSONL uses physical line offsets for alignment. The existing scan owns
-newline completion, snapshot boundaries, resets and usage. A single plain
-message with matching role and text can use the projection directly.
-For complex lines and agy steps the ordered visible events must agree.
-Senate fills omitted reasoning slots from the native row, including between
-Claude blocks. Reasoning stays out of search. A missing row, unsupported
-tool field, concurrent revision or other visible difference keeps that
-whole native row. Only one sequence reaches the reducer or index writer.
+JSONL uses physical line offsets. A search checkpoint still restores
+the reducer, pending tools, Codex scope and the native byte anchor. After
+that anchor passes validation, `at_line` creates a content cursor at the
+same complete line boundary. The authorized source supplies the expected
+session ID, including when the Claude cursor skips the identifying line.
+JSONL content cursors stay in memory.
 
-These projections reproduce the existing Timeline. Agentamer 0.3.1 adds
-no new visible fields here. The native Claude reader already reports
-“Context compacted”. Agentamer omits reasoning and cannot locate its
-original slot within a line. A summary's leaf ID identifies that summary's
-branch but cannot choose an active branch. The native agy reader already
-prefers executed command and directory evidence to requested values and
-parses the request fields covered by `AgyToolArguments`.
+Codex and Claude enable `reasoning_placeholders()` both when joining and
+when polling. Switching this setting invalidates the cursor. Each empty
+placeholder must match a native reasoning slot at the same index. The
+native line still supplies its text for the person's Timeline. Reasoning
+stays out of search. The agy planner uses fixed slots for reasoning and
+the visible reply.
 
-A content read error ends projection for that scan. Resumed JSONL searches
-use native byte checkpoints because an opaque Agentamer cursor cannot be
-constructed from a byte offset. This preserves pending calls, Codex context
-and the per-slice scan limit.
+A plain message with matching scope, role and text can use the projection
+directly. For complex lines and agy steps the ordered items must agree.
+Missing fields, scope differences or a mismatched position keep the
+native row. A failed JSONL content read leaves the native scan in charge.
+Only one sequence reaches the reducer or index writer. Claude still shows
+“Context compacted” for injected summaries. A stored summary's leaf ID
+alone cannot select an active branch. Executed agy command and directory
+evidence still takes precedence over the requested values.
 
-Each agy Watch retains its forward content cursor across appends. Search
-retains the most recent agy reader and cursor across slices, retries and
-background passes. It checks authorization, registration and file identity
-again before reuse. When only a native checkpoint remains, or a pending
-step invalidates the content cursor, the reader rejoins at the latest page.
-Earlier rows outside that page and updates to pending steps use native
-point or range reads. Only a cursor aligned with the SQL batch can advance.
+#### Live agy and offline revisions
 
-#### Late agy revisions
+An agy Watch or search scan uses `AgyFollow`. New scans start before the
+first step. A nonzero Watch and a legacy search checkpoint join at their
+native high-water index with `agy_follow`. This establishes a baseline from
+row headers. Earlier edits already present at that first join cannot be
+distinguished from the baseline. Search saves the follow with the private
+checkpoint, so later refreshes can detect changes made while Senate was
+stopped. Its identities and digests never enter the metadata store or IPC.
+Search rechecks authorization, registration and file identity before
+reusing the last reader across slices, retries and background passes.
 
-Agentamer's `verify_agy_steps` covers only its cursor window. Senate also
-checks the settled prefix. A Watch starting at a nonzero position reads
-that prefix once. Each newly settled step contributes the SHA-256 of its
-index, type, running flag and capped Timeline items to an XOR aggregate.
-Metadata or status rewrites that leave the rendered items and running
-state unchanged do not invalidate it. Pending steps are checked by index.
-The aggregate detects changes in a local file and provides no authenticity
-guarantee.
+Each native batch fixes an upper step index. Senate drains `poll_agy`
+through that index and groups records by step, including both halves of
+a tool call. The last two steps and tracked pending steps can be revised
+in place. A Watch keeps recent bodies in memory to suppress unchanged
+updates. The checkpoint retains only the recent slot positions and search
+categories for detecting retractions. Search upserts by session and slot.
+A removed slot or an Agentamer reset invalidates Watch and causes search
+to clear and rebuild that source's documents and statistics transactionally.
 
-After a database or WAL change, each verification slice checks up to 128
-old rows against a fixed end position. New writes during a sweep schedule
-another sweep. Watch keeps checking on idle polls, and search continues
-on subsequent background passes even if writes stop. A correction may
-therefore take up to two sweeps to reach Watch and search. Queued settled
-items are checked before a split frame drains. A mismatch resets Watch and
-restarts search from row zero after invalidating that source's documents
-and statistics in the same transaction. A populated checkpoint lacking
-the new aggregate rebuilds once. The private index stores aggregate values
-and sweep progress. No content cursor enters the metadata store. Changes
-that preserve every observed file stamp can require a
+Outside the tracked set each poll scans row headers. A step insertion,
+deletion or change of type, status, format or payload length causes a
+reset. This check still scales with the row count but avoids reading old
+blobs. Routine metadata updates do not reset settled history. **Equal-length
+payload edits and metadata-only changes, including tool arguments, can go
+undetected outside the tracked set.** Such edits or changes preserving
+all observed file stamps may require a
 [manual rebuild](workflow.md#troubleshooting).
+
+The native per-step limit is 8 MiB. The 16 MiB content budget covers
+pending metadata and payloads outside the recent window. Agentamer tracks
+up to 256 steps in total. Pending steps beyond either budget fall back
+to shape checks, so a status change can require a reset. Keep the byte
+budget at least as large as the largest supported pending step.
 
 Run the synthetic comparisons in an isolated home with the locked dependencies.
 
@@ -261,31 +266,36 @@ cargo test --locked --offline -p senate --features senate-machine/transcript-con
 
 #### Synthetic release measurement
 
-These measurements cover the candidate with incremental agy verification
-and reader reuse. Each page measurement opens a fresh reader, requests a
-tail page with turn previews and derives search bodies for 240 prompts of
-4,096 bytes each. Elapsed time excludes setup. Peak RSS covers the whole
-process, including fixture generation. The table shows medians on macOS
-arm64 from 12 alternating pairs per harness. Only the reader changed within
-a pair. These numbers cover warm files and exclude SQLite FTS writes and
-live Watch latency.
+These measurements cover the Agentamer 0.3.2 candidate. Each run opens a
+fresh reader, requests a tail page with turn previews and derives search
+bodies for 240 prompts of 4,096 bytes each. Elapsed time excludes setup.
+Peak RSS covers the whole process, including fixture generation. The
+table shows medians on macOS arm64 from 12 alternating pairs per harness.
+Only the reader changed within a pair. These numbers cover warm files
+and exclude SQLite FTS writes and live Watch latency.
 
 | Harness | Native ms | Staged ms | Native peak MiB | Staged peak MiB |
 | --- | ---: | ---: | ---: | ---: |
-| Codex | 2.804 | 3.495 | 13.71 | 14.61 |
-| Claude Code | 2.729 | 3.342 | 13.68 | 15.41 |
-| agy | 4.403 | 7.274 | 16.58 | 18.23 |
+| Codex | 2.678 | 3.254 | 13.54 | 15.32 |
+| Claude Code | 2.482 | 3.029 | 13.50 | 15.32 |
+| agy | 3.966 | 6.558 | 16.50 | 18.06 |
 
 A separate agy Watch measurement starts both readers at zero and drains
 the same history of 4,096-byte prompts. Each row shows the mean time in
 `updates()` for ten single-step appends. The readers alternate going first
 on each write. Timing excludes setup, the initial scan and the write.
-It includes the content reader's incremental check of older steps.
+It includes the content reader's check of older step shapes.
+
+Before replacing the temporary reader on the rebased branch (`d625aef5`),
+a probe paired native Watch with the same Watch plus a bounded 0.3.2
+`poll_agy`, projection and comparison. Native and probe means were 0.139
+and 0.427 ms at 500 steps, then 0.206 and 0.903 ms at 2,000 steps.
+The table below measures the integrated Watch paths.
 
 | Prior steps | Native ms per append | Content ms per append |
 | ---: | ---: | ---: |
-| 500 | 0.131 | 3.269 |
-| 2,000 | 0.128 | 3.915 |
+| 500 | 0.118 | 0.399 |
+| 2,000 | 0.104 | 0.694 |
 
 The extra reads and compatibility checks cost time and memory on all
 three harnesses. To repeat the workloads, build once and set `BIN` to
@@ -317,12 +327,12 @@ The first completed rebuild records a discontinuity. This change leaves
 ACP occupancy and search documents alone.
 
 With Python 3.12 or newer and a disposable `CARGO_HOME` containing the
-cached crates.io archives for 0.2.0, 0.3.0 and 0.3.1 and their dependencies,
+cached crates.io archives for 0.2.0, 0.3.0, 0.3.1, 0.3.2 and their dependencies,
 run `python3 -I scripts/check-agentamer-upgrade.py`. The published Rust
-fixture creates synthetic Codex, Claude and agy sources. It saves 0.2.0 and
-0.3.0 checkpoints and checks their bytes, incremental summaries and fresh
-scans on 0.3.1 with the content feature off and on. The fixture compares
-metadata only.
+fixture creates synthetic Codex, Claude and agy sources. It saves 0.2.0,
+0.3.0 and 0.3.1 checkpoints and checks their bytes, incremental summaries
+and fresh scans on 0.3.2 with the content feature off and on. The fixture
+compares metadata only.
 
 The macOS loopback test in `senate-machine/tests/context_real.rs` also
 checks synthetic prompts in the installed tools' native transcripts when

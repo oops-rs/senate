@@ -551,6 +551,29 @@ fn redacted_reasoning_shifts_jsonl_search_positions_but_not_agy_slots() {
 }
 
 #[test]
+fn claude_reasoning_must_align_at_the_original_block_index() {
+    let f = Fixture::new(Runtime::Claude);
+    let mut row = json!({"type":"assistant","message":{"content":[{"type":"thinking","thinking":"hidden"},{"type":"text","text":"visible"}]}});
+    f.append(&[row.clone()]);
+    for expected in [1, 0] {
+        let mut reader = crate::timeline::content::Jsonl::open(
+            f.home.path(),
+            &f.session,
+            identity(&fs::metadata(&f.path).unwrap()),
+            0,
+        )
+        .unwrap();
+        SELECTED.set(0);
+        let mut context = codex::Context::default();
+        let events = reader.select(0, &row, &mut context).unwrap();
+        assert!(events == native_events(Runtime::Claude, &row, &mut context));
+        assert_eq!(SELECTED.get(), expected);
+        // Same visible text, different reasoning slot between physical reads.
+        row["message"]["content"].as_array_mut().unwrap().reverse();
+    }
+}
+
+#[test]
 fn native_source_gaps_are_detectable_before_cutover() {
     // Claude summary origins match the Timeline: a notice for the injected
     // compact summary and nothing for the stored summary record.
@@ -678,7 +701,13 @@ fn staged_watch_and_index_keep_native_positions_across_content_pages_and_reset()
         assert!(delta == control.updates(end, 305).unwrap());
         assert_eq!(delta.len(), 1);
         assert_eq!(delta[0].seq, 306);
+        SELECTED.set(0);
         index.refresh_one(&f.session).unwrap();
+        assert_eq!(
+            SELECTED.get(),
+            1,
+            "only the valid appended row should be selected"
+        );
         let id = &f.session.session_id;
         assert_eq!(hits(&index, id, "last")[0].seq, 306);
         assert!(hits(&index, id, "omitted").is_empty());
@@ -698,7 +727,7 @@ fn staged_watch_and_index_keep_native_positions_across_content_pages_and_reset()
                 .resume_search(serde_json::from_slice(&checkpoint).unwrap())
                 .unwrap()
         );
-        assert!(!resumed.enable_content(f.home.path(), &f.session));
+        assert!(resumed.enable_content(f.home.path(), &f.session));
         f.prompt(306, "resumed");
         let resumed_end = resumed.snapshot_len().unwrap();
         assert!(
@@ -722,20 +751,24 @@ fn settled_agy_revision_beyond_a_page_resets_watch_and_rebuilds_search() {
     SELECTED.set(0);
     while !watch.updates(&f.path).unwrap().is_empty() {}
     let live = SELECTED.replace(0);
-    let mut index = indexed(&f);
+    let index = indexed(&f);
     assert_eq!((live, SELECTED.get()), (71, 71));
     let id = &f.session.session_id;
     assert_eq!(hits(&index, id, "obsolete").len(), 1);
+    // No process-local edge survives. The private checkpoint must catch
+    // an offline edit outside the recent window on the very next refresh.
+    drop(index);
     f.prompt(0, "revised");
     f.prompt(71, "appended");
+    let mut index = Index::open(f.home.path()).unwrap();
     while index.refresh_one(&f.session).unwrap().1 {}
     assert!(hits(&index, id, "obsolete").is_empty());
     assert_eq!(hits(&index, id, "revised")[0].seq, agy::SLOTS);
     assert_eq!(hits(&index, id, "appended").len(), 1);
     assert_eq!(index.refresh_one(&f.session).unwrap(), (false, false));
     assert!(matches!(watch.updates(&f.path), Err(agy::Error::Reset)));
-    // An old checkpoint from a native-only scan has no settled digest.
-    // It must rebuild once, then stay quiet on an unchanged source.
+    // A legacy checkpoint has no follow. Join at high without replaying
+    // historical effects, then persist the new opaque continuation.
     let mut old = agy::Watch::open(f.path.clone(), 0).unwrap();
     while old.index_batch(&f.path).unwrap().1 {}
     index
@@ -745,8 +778,20 @@ fn settled_agy_revision_beyond_a_page_resets_watch_and_rebuilds_search() {
             rusqlite::params![serde_json::to_vec(&old).unwrap(), id],
         )
         .unwrap();
-    assert!(index.refresh_one(&f.session).unwrap().0);
-    while index.refresh_one(&f.session).unwrap().1 {}
+    assert_eq!(index.refresh_one(&f.session).unwrap(), (false, false));
+    let checkpoint: Vec<u8> = index
+        .0
+        .query_row(
+            "SELECT checkpoint FROM sources WHERE session_id=?1",
+            [id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let checkpoint: Value = serde_json::from_slice(&checkpoint).unwrap();
+    let follow: agentamer::transcript::AgyFollow =
+        serde_json::from_value(checkpoint["follow"].clone()).unwrap();
+    assert_eq!(follow.step(), Some(71));
+    assert!(!checkpoint["follow"].to_string().contains("revised"));
     assert_eq!(index.refresh_one(&f.session).unwrap(), (false, false));
     let count: i64 = index
         .0
@@ -762,7 +807,8 @@ fn settled_agy_revision_beyond_a_page_resets_watch_and_rebuilds_search() {
 #[test]
 fn agy_checks_revisions_before_draining_a_split_frame() {
     let f = Fixture::new(Runtime::Agy);
-    let large = "z".repeat(62000);
+    // A single native batch also spans two 16 MiB content polls.
+    let large = "z".repeat(820_000);
     for i in 0..192 {
         f.prompt(
             i,
@@ -773,7 +819,7 @@ fn agy_checks_revisions_before_draining_a_split_frame() {
             },
         );
     }
-    // The queued edit is beyond the first verification slice.
+    // The queued edit is outside the tracked steps.
     let mut watch = agy::Watch::open(f.path.clone(), 128 * agy::SLOTS).unwrap();
     assert!(watch.enable_content(f.home.path(), &f.session));
     let first = watch.updates(&f.path).unwrap();
@@ -783,8 +829,8 @@ fn agy_checks_revisions_before_draining_a_split_frame() {
 }
 
 #[test]
-fn agy_append_reuses_content_and_bounds_verification() {
-    use crate::timeline::content::{AGY_READS, OPENS};
+fn agy_follow_reuses_the_reader_and_replaces_revised_slots_once() {
+    use crate::timeline::content::OPENS;
     let f = Fixture::new(Runtime::Agy);
     let db = f.db.as_ref().unwrap();
     for i in 0..500 {
@@ -798,10 +844,9 @@ fn agy_append_reuses_content_and_bounds_verification() {
     assert!(watch.enable_content(f.home.path(), &f.session));
     while !watch.updates(&f.path).unwrap().is_empty() {}
     let mut index = indexed(&f);
-    AGY_READS.set((0, 0));
     OPENS.set(0);
     SELECTED.set(0);
-    // A step ahead of the current verification slice settles in place.
+    // An old pending step settles while the tail grows.
     db::tool(
         db,
         400,
@@ -820,22 +865,28 @@ fn agy_append_reuses_content_and_bounds_verification() {
         assert_eq!(updates.len(), if i == 500 { 2 } else { 1 });
         assert!(index.refresh_one(&f.session).unwrap().0);
     }
-    assert_eq!(SELECTED.get(), 4);
-    let (projected, verified) = AGY_READS.get();
-    assert_eq!(projected, 4);
-    assert!(verified <= 4 * 128);
+    // Two new rows plus the revised pending tool in both readers.
+    assert_eq!(SELECTED.get(), 6);
     assert_eq!(OPENS.get(), 0);
-
-    // Edit behind the sweep, then stop writing. Both readers must still
-    // complete another sweep, even after the last append was emitted.
+    assert_eq!(hits(&index, &f.session.session_id, "done").len(), 1);
+    // A recent equal-length revision must replace its slot immediately.
+    f.prompt(500, "tock");
+    let changed = watch.updates(&f.path).unwrap();
+    assert_eq!(changed.len(), 1);
+    assert_eq!(changed[0].seq, 501 * agy::SLOTS);
+    assert!(watch.updates(&f.path).unwrap().is_empty());
+    assert!(index.refresh_one(&f.session).unwrap().0);
+    assert_eq!(hits(&index, &f.session.session_id, "tock").len(), 1);
+    assert_eq!(hits(&index, &f.session.session_id, "tick").len(), 1);
+    // Older metadata-only writes are deliberately outside the shape.
+    db.execute(
+        "UPDATE steps SET metadata=CAST(metadata || ?1 AS BLOB) WHERE idx=12",
+        [db::number(90, 1)],
+    )
+    .unwrap();
+    assert!(watch.updates(&f.path).unwrap().is_empty());
+    assert_eq!(index.refresh_one(&f.session).unwrap(), (false, false));
     f.prompt(12, "corrected");
-    // The first sweep must finish cleanly despite the completed tool.
-    // A second sweep covers the edit made behind it.
-    for _ in 0..5 {
-        assert!(watch.updates(&f.path).unwrap().is_empty());
-        assert_eq!(index.refresh_one(&f.session).unwrap(), (false, false));
-        assert!(index.audit_pending());
-    }
     assert!(matches!(watch.updates(&f.path), Err(agy::Error::Reset)));
     assert!(index.refresh_one(&f.session).unwrap().0);
     assert_eq!(hits(&index, &f.session.session_id, "corrected").len(), 1);
@@ -871,6 +922,23 @@ fn agy_irrelevant_metadata_and_equivalent_status_do_not_reset() {
     );
     assert!(watch.updates(&f.path).unwrap().is_empty());
     assert_eq!(index.refresh_one(&f.session).unwrap(), (false, false));
+    // A recent step becoming pending again must have only one owner.
+    db::step(
+        db,
+        0,
+        14,
+        2,
+        4,
+        vec![],
+        db::field(19, db::field(3, db::field(1, "updated"))),
+    );
+    assert_eq!(watch.updates(&f.path).unwrap().len(), 1);
+    db.execute(
+        "UPDATE steps SET metadata=CAST(metadata || ?1 AS BLOB)",
+        [db::number(91, 1)],
+    )
+    .unwrap();
+    assert!(watch.updates(&f.path).unwrap().is_empty());
     db.execute("UPDATE steps SET status=5", []).unwrap();
     assert!(matches!(watch.updates(&f.path), Err(agy::Error::Reset)));
     assert!(index.refresh_one(&f.session).unwrap().0);
@@ -897,6 +965,7 @@ fn stale_plain_message_cannot_override_native_scope_or_injection() {
                 f.home.path(),
                 &f.session,
                 identity(&fs::metadata(&f.path).unwrap()),
+                0,
             )
             .unwrap();
             let got = reader.select(position, &raw, &mut context).unwrap();

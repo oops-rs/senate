@@ -152,7 +152,7 @@ strings alone cannot establish these capabilities.
 The published `senate-acp` package through 0.38.0 remains on crates.io.
 It has left the workspace and release sequence. There is no compatibility
 facade. Existing pinned builds can continue to use the published versions.
-For new builds, use published `agentamer` 0.3.1 with default features off
+For new builds, use published `agentamer` 0.3.2 with default features off
 and feature `acp`. The old and new Rust types have distinct identities.
 Update code constructing Senate launch and permission values together with
 the machine and bridge crates in a coordinated breaking release. Publish

@@ -37,7 +37,6 @@ pub(crate) struct Index(
 struct Content {
     home: PathBuf,
     reader: Option<super::content::AgyReader>,
-    audit_pending: bool,
 }
 
 use crate::stats;
@@ -108,11 +107,6 @@ impl Index {
     #[cfg(feature = "timeline-content")]
     pub(crate) fn agy_reader(&mut self) -> &mut Option<super::AgyReader> {
         &mut self.1.reader
-    }
-
-    #[cfg(feature = "timeline-content")]
-    pub(crate) fn audit_pending(&self) -> bool {
-        self.1.audit_pending
     }
 
     pub(crate) fn exists(home: &Path) -> bool {
@@ -330,10 +324,6 @@ impl Index {
     }
 
     pub(crate) fn refresh_one(&mut self, session: &Session) -> anyhow::Result<(bool, bool)> {
-        #[cfg(feature = "timeline-content")]
-        {
-            self.1.audit_pending = false;
-        }
         let tx = self.0.transaction()?;
         stats::session(&tx, session)?;
         let Some(path) = super::path(session) else {
@@ -587,7 +577,6 @@ fn index_source(
             let batch = watch.index_batch(&stamp.path);
             #[cfg(feature = "timeline-content")]
             {
-                content.audit_pending = watch.audit_pending();
                 content.reader = watch.content.take();
             }
             let (items, continuing) = match batch {
@@ -643,10 +632,11 @@ fn index_source(
         if cursor.is_none_or(|cursor| !transcript.resume_search(cursor).unwrap_or(false)) {
             reset = clear(tx, id)?;
             scan = stats::Scan::default();
-            // A resumed scan has a native byte anchor, not a content cursor.
-            #[cfg(feature = "timeline-content")]
-            transcript.enable_content(&content.home, session);
         }
+        // The native checkpoint restores the reducer and validates the
+        // byte anchor. Bind a fresh content cursor to that line boundary.
+        #[cfg(feature = "timeline-content")]
+        transcript.enable_content(&content.home, session);
         transcript.usage = Some(Vec::new());
         // Publish a giant JSONL in chunks. If a physical record spans the
         // boundary, extend just far enough to make progress on that record.

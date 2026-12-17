@@ -108,7 +108,7 @@ struct Walked {
     full_at: Instant,
     facts: Facts,
     sources: Arc<Sources>,
-    // Retain one continuation between passes, never a SQLite handle or
+    // Retain one reader between passes, never a SQLite handle or
     // page of text. Index rechecks the binding before using this reader.
     #[cfg(feature = "timeline-content")]
     agy_reader: Option<timeline::AgyReader>,
@@ -371,12 +371,6 @@ fn refresh_index(shared: &Shared, shutdown: &watch::Receiver<bool>) -> anyhow::R
                             }
                         }
                         let (changed, mut more) = index.refresh_one(&session)?;
-                        // Continue a bounded old-step check on the next pass
-                        // even if no further WAL writes wake this session.
-                        #[cfg(feature = "timeline-content")]
-                        if index.audit_pending() {
-                            written.remove(&old.session_id);
-                        }
                         if poll_context
                             && verified
                             && session.is_live()

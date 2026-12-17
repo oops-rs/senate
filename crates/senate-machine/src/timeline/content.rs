@@ -13,7 +13,6 @@ use serde_json::json;
 // implementation cannot pass simply by returning the same items.
 #[cfg(all(test, feature = "transcript-content"))]
 thread_local! {
-    pub(super) static AGY_READS: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0,0)) };
     pub(super) static OPENS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(super) static SELECTED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
@@ -57,10 +56,27 @@ pub(super) struct Jsonl {
 }
 
 impl Jsonl {
-    pub(super) fn open(home: &Path, session: &Session, file: (u64, u64)) -> Option<Box<Self>> {
+    pub(super) fn open(
+        home: &Path,
+        session: &Session,
+        file: (u64, u64),
+        offset: u64,
+    ) -> Option<Box<Self>> {
+        // The authorized source already has expect_session, including
+        // for Claude resumes that skip the first identifying line.
+        let reader = open(home, session, file)?;
+        let cursor = if offset == 0 {
+            ContentCursor::default()
+        } else {
+            reader
+                .content()
+                .reasoning_placeholders()
+                .at_line(offset, Limits::default())
+                .ok()?
+        };
         Some(Box::new(Self {
-            reader: open(home, session, file)?,
-            cursor: ContentCursor::default(),
+            reader,
+            cursor,
             records: Vec::new(),
             next: 0,
             runtime: session.runtime,
@@ -77,6 +93,7 @@ impl Jsonl {
             let page = self
                 .reader
                 .content()
+                .reasoning_placeholders()
                 .poll(&self.cursor, Limits::default())?;
             self.cursor = page.next;
             self.records = page.records;
@@ -138,40 +155,43 @@ fn select_row(
     } else {
         codex.cwd.as_deref()
     };
-    let projected = row
-        .iter()
-        .flat_map(|r| events(runtime, r, cwd))
-        .collect::<Vec<_>>();
+    let mut projected = Vec::new();
+    for record in row {
+        if record.event.kind == Kind::Reasoning {
+            projected.push(None);
+        } else {
+            projected.extend(events(runtime, record, cwd).into_iter().map(Some));
+        }
+    }
     align(projected, fallback, |event| {
         matches!(event, Event::Item(TimelineKind::Reasoning { .. }))
     })
 }
 
-// Content omits reasoning. Preserve its exact native positions, including
-// between blocks in the same row. A missing visible item invalidates the
-// entire row before any pending tool or Timeline ordinal can change.
-fn align<T: PartialEq>(projected: Vec<T>, native: Vec<T>, hidden: impl Fn(&T) -> bool) -> Vec<T> {
-    if !projected
-        .iter()
-        .eq(native.iter().filter(|item| !hidden(item)))
+// A placeholder occupies exactly one slot. Only the matching native
+// slot can supply its text. Reject the entire row on an index mismatch.
+fn align<T: PartialEq>(
+    projected: Vec<Option<T>>,
+    native: Vec<T>,
+    hidden: impl Fn(&T) -> bool,
+) -> Vec<T> {
+    if projected.len() != native.len()
+        || !projected
+            .iter()
+            .zip(&native)
+            .all(|(candidate, item)| match candidate {
+                Some(value) => value == item,
+                None => hidden(item),
+            })
     {
         return native;
     }
     #[cfg(all(test, feature = "transcript-content"))]
     SELECTED.set(SELECTED.get() + 1);
-    if projected.len() == native.len() {
-        return projected;
-    }
-    let mut visible = projected.into_iter();
-    native
+    projected
         .into_iter()
-        .map(|item| {
-            if hidden(&item) {
-                item
-            } else {
-                visible.next().unwrap_or(item)
-            }
-        })
+        .zip(native)
+        .map(|(value, item)| value.unwrap_or(item))
         .collect()
 }
 
@@ -226,8 +246,7 @@ fn plain_message(runtime: Runtime, raw: &Value, r: &ContentRecord) -> bool {
 pub(crate) struct AgyReader {
     registration: context::SessionIdentityBinding,
     file: context::TranscriptSourceIdentity,
-    reader: Native,
-    edge: Option<(i64, ContentCursor)>,
+    pub(super) native: Native,
 }
 
 impl AgyReader {
@@ -249,26 +268,8 @@ impl AgyReader {
         Some(Self {
             registration: source.identity,
             file: source.source_identity,
-            reader: Native::open(source.source).ok()?,
-            edge: None,
+            native: Native::open(source.source).ok()?,
         })
-    }
-
-    pub(super) fn scan(&mut self, high: i64) -> Agy<'_> {
-        let mut scan = Agy::new(&self.reader, false);
-        scan.cursor = self
-            .edge
-            .take()
-            .filter(|(idx, _)| *idx == high)
-            .map(|(_, c)| c);
-        // An index reopened from disk has only the native high-water
-        // mark. Rejoin at the tail, never walk from row zero to catch up.
-        scan.tail = high >= 0 && scan.cursor.is_none();
-        scan
-    }
-
-    pub(super) fn resume(&mut self, high: i64, cursor: Option<ContentCursor>) {
-        self.edge = cursor.map(|cursor| (high, cursor));
     }
 }
 
@@ -278,7 +279,6 @@ impl AgyReader {
 pub(super) struct Agy<'a> {
     reader: &'a Native,
     reverse: bool,
-    tail: bool,
     cursor: Option<ContentCursor>,
     records: Vec<ContentRecord>,
     done: bool,
@@ -289,20 +289,10 @@ impl<'a> Agy<'a> {
         Self {
             reader,
             reverse,
-            tail: false,
             cursor: None,
             records: Vec::new(),
             done: false,
         }
-    }
-
-    // Do not save a continuation that ran ahead of our SQL snapshot.
-    pub(super) fn continuation(self, high: i64) -> Option<ContentCursor> {
-        self.cursor.filter(|_| {
-            self.records
-                .last()
-                .is_none_or(|r| r.event.position / 2 == high as u64)
-        })
     }
 
     pub(super) fn project(&mut self, idx: i64, items: &mut Vec<TimelineItem>) {
@@ -328,32 +318,20 @@ impl<'a> Agy<'a> {
                     None => reader.latest(limits),
                     Some(edge) => reader.before(edge, limits),
                 }
-            } else if self.tail {
-                reader.latest(limits)
             } else {
                 reader.poll(self.cursor.get_or_insert_default(), limits)
             };
             let Ok(page) = page else {
-                // An edge can become invalid when a pending step completes.
-                // The native point reads own revisions. Rejoin on the next poll.
-                self.cursor = None;
                 self.done = true;
                 return;
             };
-            #[cfg(all(test, feature = "transcript-content"))]
-            AGY_READS.set((AGY_READS.get().0 + page.records.len(), AGY_READS.get().1));
             self.records = page.records;
-            self.done = self.records.is_empty()
-                || if self.reverse {
-                    page.earlier.is_none()
-                } else {
-                    !page.more
-                };
             self.cursor = if self.reverse {
                 page.earlier
             } else {
-                Some(page.next)
+                page.more.then_some(page.next)
             };
+            self.done = self.cursor.is_none() || self.records.is_empty();
         }
         let start = self
             .records
@@ -361,11 +339,21 @@ impl<'a> Agy<'a> {
         let end = self
             .records
             .partition_point(|r| r.event.position <= position);
-        if let Some(projected) = agy_step(&self.records[start..end]) {
-            *items = align(projected, std::mem::take(items), |item| {
-                matches!(item.kind, TimelineKind::Reasoning { .. })
-            });
-        }
+        project_agy(&self.records[start..end], items);
+    }
+}
+
+pub(super) fn project_agy(records: &[ContentRecord], items: &mut Vec<TimelineItem>) {
+    if let Some(projected) = agy_step(records) {
+        // agy reserves slot zero for planner reasoning independently of
+        // JSONL's optional placeholders. The visible reply starts at one.
+        let reasoning = |item: &TimelineItem| matches!(item.kind, TimelineKind::Reasoning { .. });
+        let slots = items.first().filter(|item| reasoning(item)).map(|_| None);
+        let projected = slots
+            .into_iter()
+            .chain(projected.into_iter().map(Some))
+            .collect();
+        *items = align(projected, std::mem::take(items), reasoning);
     }
 }
 

@@ -11,6 +11,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
+#[cfg(feature = "timeline-content")]
+use agentamer::transcript::{AgyFollow, ContentRecord};
 use chrono::{DateTime, Utc};
 use rusqlite::{
     Connection, ErrorCode, OpenFlags, OptionalExtension, Row, config::DbConfig, params,
@@ -472,7 +474,10 @@ pub(crate) struct Watch {
     pub(super) content: Option<super::content::AgyReader>,
     #[cfg(feature = "timeline-content")]
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    settled: Option<Settled>,
+    follow: Option<AgyFollow>,
+    #[cfg(feature = "timeline-content")]
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    recent: BTreeMap<i64, Recent>,
 }
 
 impl Watch {
@@ -504,7 +509,9 @@ impl Watch {
             #[cfg(feature = "timeline-content")]
             content: None,
             #[cfg(feature = "timeline-content")]
-            settled: None,
+            follow: None,
+            #[cfg(feature = "timeline-content")]
+            recent: BTreeMap::new(),
         })
     }
 
@@ -513,21 +520,17 @@ impl Watch {
     pub(crate) fn enable_content(&mut self, home: &Path, session: &Session) -> bool {
         self.content =
             super::content::AgyReader::authorized(home, session, self.id, self.content.take());
+        if self.content.is_some() && self.follow.is_none() && self.high >= 0 {
+            self.stamp = None;
+        }
         self.content.is_some()
     }
 
     #[cfg(feature = "timeline-content")]
     pub(crate) fn disable_content(&mut self) {
         self.content = None;
-        self.settled = None;
-    }
-
-    #[cfg(feature = "timeline-content")]
-    pub(super) fn audit_pending(&self) -> bool {
-        self.content.is_some()
-            && self.settled.as_ref().is_some_and(|s| {
-                s.audit.is_some() || self.stamp.is_some_and(|stamp| stamp != s.checked)
-            })
+        self.follow = None;
+        self.recent.clear();
     }
 
     pub(crate) fn updates(&mut self, path: &Path) -> Result<Vec<TimelineItem>> {
@@ -537,19 +540,6 @@ impl Watch {
         let stamp = Stamp::read(path)?;
         if stamp.main.id != self.id {
             return Err(Error::Reset);
-        }
-        #[cfg(feature = "timeline-content")]
-        if self.content.is_some() && self.anchor.is_some() && self.settled.is_none() {
-            // Old search checkpoints lack a proof for the settled prefix.
-            return Err(Error::Reset);
-        }
-        #[cfg(feature = "timeline-content")]
-        if self.stamp == Some(stamp) && self.audit_pending() {
-            match self.read_changes(stamp) {
-                Ok(()) => {}
-                Err(Error::Busy) => return Ok(Vec::new()),
-                Err(error) => return Err(error),
-            }
         }
         #[cfg(feature = "timeline-content")]
         let check_queue = self.content.is_some();
@@ -593,243 +583,221 @@ impl Watch {
         if verify(&tx, &self.path, false)? != self.trajectory {
             return Err(Error::Reset);
         }
-        #[cfg(feature = "timeline-content")]
-        let mut settled = self
-            .content
-            .as_ref()
-            .map(|_| Settled::verify(&tx, self, stamp))
-            .transpose()?;
         let mut point = tx.prepare(&format!("SELECT {STEP_FIELDS} FROM steps WHERE idx = ?1"))?;
-        // A split frame can outlive its snapshot. Check the queued items
-        // themselves if a sweep has not reached that part of the prefix.
-        if !self.queued.is_empty() || self.stamp == Some(stamp) {
-            #[cfg(feature = "timeline-content")]
-            if let Some(state) = settled {
-                if state.checked != stamp {
-                    let mut current: Option<Step> = None;
-                    for item in &self.queued {
-                        let idx = index(item.seq);
-                        if self.pending.contains_key(&idx) {
-                            continue;
-                        }
-                        if current.as_ref().is_none_or(|step| step.idx != idx) {
-                            let mut rows = point.query([idx])?;
-                            current = Some(Step::read(rows.next()?.ok_or(Error::Reset)?)?);
-                        }
-                        if !current
-                            .as_ref()
-                            .is_some_and(|step| step.items.contains(item))
-                        {
-                            return Err(Error::Reset);
-                        }
-                    }
-                }
-                self.settled = Some(state);
-            }
-            return Ok(());
-        }
-        #[cfg(feature = "timeline-content")]
-        let mut content = self.content.as_mut().map(|reader| reader.scan(self.high));
-        #[cfg(feature = "timeline-content")]
-        let mut project = |step: &mut Step| {
-            if let Some(scan) = &mut content {
-                scan.project(step.idx, &mut step.items);
-            }
-        };
-        #[cfg(not(feature = "timeline-content"))]
-        let project = |_: &mut Step| {};
-        let mut changed = BTreeMap::new();
-        let mut pending = self.pending.clone();
-        let mut anchor = self.anchor.clone();
-        for (&idx, old) in &self.pending {
+        let mut read = |idx| {
             let mut rows = point.query([idx])?;
-            // Pending revisions are behind the forward content cursor.
-            let step = Step::read(rows.next()?.ok_or(Error::Reset)?)?;
-            if old
-                .iter()
-                .any(|old| !step.items.iter().any(|item| old.seq == item.seq))
-            {
+            Step::read(rows.next()?.ok_or(Error::Reset)?)
+        };
+        let mut batch = BTreeMap::new();
+        let mut anchor = self.anchor.clone();
+        if self.high >= 0 {
+            let last = read(self.high)?;
+            if anchor.as_ref().is_some_and(|old| *old != last.anchor()) {
                 return Err(Error::Reset);
             }
-            if step.items != *old {
-                changed.extend(step.items.iter().cloned().map(|item| (item.seq, item)));
+            anchor = Some(last.anchor());
+            if self.anchor.is_none() || self.pending.contains_key(&last.idx) {
+                batch.insert(last.idx, last);
             }
-            if proto::running(step.status) {
-                pending.insert(idx, step.items);
-            } else {
-                pending.remove(&idx);
-                #[cfg(feature = "timeline-content")]
-                if let Some(state) = &mut settled {
-                    state.add(&step)?;
-                }
+        }
+        for &idx in self.pending.keys() {
+            if idx != self.high {
+                batch.insert(idx, read(idx)?);
             }
         }
 
-        if self.high >= 0 {
-            let mut rows = point.query([self.high])?;
-            let mut last = Step::read(rows.next()?.ok_or(Error::Reset)?)?;
-            if anchor
-                .as_ref()
-                .is_some_and(|anchor| *anchor != last.anchor())
-            {
-                return Err(Error::Reset);
-            }
-            if anchor.is_none() && !self.pending.contains_key(&last.idx) {
-                project(&mut last);
-                // Re-send the cursor row in case it changed between the page
-                // and subscription. The consumer merges by seq.
-                changed.extend(last.items.iter().cloned().map(|item| (item.seq, item)));
-                if proto::running(last.status) {
-                    pending
-                        .entry(last.idx)
-                        .or_insert_with(|| last.items.clone());
-                }
-            }
-            anchor = Some(last.anchor());
-        }
-        let mut query = tx.prepare(&format!(
-            "SELECT {STEP_FIELDS} FROM steps WHERE idx > ?1 ORDER BY idx LIMIT ?2"
-        ))?;
-        let mut rows = query.query(params![self.high, ROWS_PER_POLL])?;
-        let mut scanned = 0;
+        // The native snapshot fixes the upper bound. A split frame can
+        // receive revisions but must not run ahead of its queued rows.
         let mut high = self.high;
-        while let Some(row) = rows.next()? {
-            let mut step = Step::read(row)?;
-            project(&mut step);
-            scanned += 1;
-            high = step.idx;
-            anchor = Some(step.anchor());
-            if proto::running(step.status) {
-                pending.insert(step.idx, step.items.clone());
-            } else {
-                #[cfg(feature = "timeline-content")]
-                if let Some(state) = &mut settled {
-                    state.add(&step)?;
-                }
+        let mut next_stamp = None;
+        if self.queued.is_empty() {
+            let mut query = tx.prepare(&format!(
+                "SELECT {STEP_FIELDS} FROM steps WHERE idx > ?1 ORDER BY idx LIMIT ?2"
+            ))?;
+            let mut rows = query.query(params![self.high, ROWS_PER_POLL])?;
+            let mut scanned = 0;
+            while let Some(row) = rows.next()? {
+                let step = Step::read(row)?;
+                scanned += 1;
+                high = step.idx;
+                anchor = Some(step.anchor());
+                batch.insert(high, step);
             }
-            changed.extend(
-                step.items
-                    .into_iter()
-                    .filter(|item| item.seq > self.after)
-                    .map(|item| (item.seq, item)),
-            );
+            next_stamp = (scanned < ROWS_PER_POLL).then_some(stamp);
+        }
+
+        #[cfg(feature = "timeline-content")]
+        let follow = if let Some(reader) = &self.content {
+            let next = self.project_changes(reader, high, &mut batch, read)?;
+            // poll_agy uses another connection. Never checkpoint a newer
+            // follow alongside items from an older SQL snapshot.
+            if Stamp::read(&self.path)? != stamp {
+                return Err(Error::Busy);
+            }
+            Some(next)
+        } else {
+            None
+        };
+
+        let mut changed = BTreeMap::new();
+        let mut pending = BTreeMap::new();
+        for (idx, step) in &batch {
+            let mut emit = *idx > self.high || (*idx == self.high && self.anchor.is_none());
+            if let Some(old) = self.pending.get(idx) {
+                if old
+                    .iter()
+                    .any(|old| !step.items.iter().any(|item| old.seq == item.seq))
+                {
+                    return Err(Error::Reset);
+                }
+                emit = *old != step.items;
+            }
+            #[cfg(feature = "timeline-content")]
+            if let Some(old) = self.recent.get(idx) {
+                // A replacement can update a slot, but the Watch protocol
+                // cannot retract one. Rebuild on a layout change.
+                if old.slots != slots(step) {
+                    return Err(Error::Reset);
+                }
+                emit = old.items != step.items;
+            }
+            if emit {
+                changed.extend(
+                    step.items
+                        .iter()
+                        .filter(|item| *idx <= self.high || item.seq > self.after)
+                        .cloned()
+                        .map(|item| (item.seq, item)),
+                );
+            }
+            if proto::running(step.status) {
+                pending.insert(*idx, step.items.clone());
+            }
         }
         #[cfg(feature = "timeline-content")]
-        {
-            let edge = content.and_then(|scan| scan.continuation(high));
-            if let Some(reader) = &mut self.content {
-                reader.resume(high, edge);
+        if let Some(follow) = follow {
+            // Mirror the default last-two window. In-flight rows already
+            // have their own replacement logic, irrespective of age.
+            self.recent.retain(|idx, _| !pending.contains_key(idx));
+            for (idx, step) in batch.into_iter().rev().take(2) {
+                if !pending.contains_key(&idx) {
+                    self.recent.insert(
+                        idx,
+                        Recent {
+                            slots: slots(&step),
+                            items: step.items,
+                        },
+                    );
+                }
             }
-            self.settled = settled;
+            while self.recent.len() > 2 {
+                self.recent.pop_first();
+            }
+            self.follow = Some(follow);
         }
-        self.stamp = (scanned < ROWS_PER_POLL).then_some(stamp);
+        self.stamp = next_stamp;
         self.high = high;
         self.anchor = anchor;
         self.pending = pending;
+        if !self.queued.is_empty() && !changed.is_empty() {
+            for item in self.queued.drain(..) {
+                changed.entry(item.seq).or_insert(item);
+            }
+        }
         self.queued.extend(changed.into_values());
         Ok(())
     }
-}
 
-// Each committed step contributes once. Include its unique index so the
-// order-independent aggregate can add a newly settled pending step without
-// replaying its successors. This detects edits, it is not authentication.
-#[cfg(feature = "timeline-content")]
-fn include(digest: &mut [u8; 32], step: &Step) -> Result<()> {
-    use sha2::{Digest, Sha256};
-    let mut hash = Sha256::new();
-    hash.update(step.idx.to_le_bytes());
-    hash.update(step.kind.to_le_bytes());
-    hash.update([proto::running(step.status) as u8]);
-    serde_json::to_writer(&mut hash, &step.items).map_err(|_| Error::Unreadable)?;
-    for (byte, part) in digest.iter_mut().zip(hash.finalize()) {
-        *byte ^= part;
-    }
-    Ok(())
-}
-
-#[cfg(feature = "timeline-content")]
-#[derive(Clone, serde::Serialize, serde::Deserialize)]
-struct Settled {
-    digest: [u8; 32],
-    checked: Stamp,
-    audit: Option<Audit>,
-}
-
-// Check a fixed prefix a slice at a time. A concurrent append cannot
-// move the finish line. If the stamp changed during the sweep, another
-// sweep is due even if the writer is now idle.
-#[cfg(feature = "timeline-content")]
-#[derive(Clone, serde::Serialize, serde::Deserialize)]
-struct Audit {
-    stamp: Stamp,
-    after: i64,
-    through: i64,
-    remaining: [u8; 32],
-}
-
-#[cfg(feature = "timeline-content")]
-impl Settled {
-    fn verify(db: &Connection, watch: &Watch, stamp: Stamp) -> Result<Self> {
-        let mut state = watch.settled.clone().unwrap_or(Self {
-            digest: [0; 32],
-            checked: stamp,
-            audit: None,
-        });
-        // A live subscription can start at the last item of a tail page.
-        // Establish its baseline once. A fresh search starts before row 0.
-        let initial = watch.settled.is_none();
-        if !initial && state.checked == stamp && state.audit.is_none() {
-            return Ok(state);
-        }
-        let audit = state.audit.get_or_insert(Audit {
-            stamp,
-            after: -1,
-            through: watch.high,
-            remaining: state.digest,
-        });
-        let mut query = db.prepare(&format!(
-            "SELECT {STEP_FIELDS} FROM steps WHERE idx > ?1 AND idx <= ?2 ORDER BY idx LIMIT ?3"
-        ))?;
-        let limit = if initial { -1 } else { 2 * ROWS_PER_POLL };
-        let mut rows = query.query(params![audit.after, audit.through, limit])?;
-        let mut count = 0;
-        while let Some(row) = rows.next()? {
-            audit.after = row.get(0)?;
-            count += 1;
-            if !watch.pending.contains_key(&audit.after) {
-                #[cfg(all(test, feature = "transcript-content"))]
-                {
-                    use super::content::AGY_READS;
-                    AGY_READS.set((AGY_READS.get().0, AGY_READS.get().1 + 1));
-                }
-                include(&mut audit.remaining, &Step::read(row)?)?;
+    #[cfg(feature = "timeline-content")]
+    fn project_changes(
+        &self,
+        reader: &super::content::AgyReader,
+        high: i64,
+        batch: &mut BTreeMap<i64, Step>,
+        mut read: impl FnMut(i64) -> Result<Step>,
+    ) -> Result<AgyFollow> {
+        use agentamer::transcript::Limits;
+        let Ok(through) = u64::try_from(high) else {
+            return Ok(AgyFollow::default());
+        };
+        // Allow at least one maximum-size pending step outside the window.
+        let limits = Limits {
+            records: ROWS_PER_POLL as usize,
+            record_bytes: MAX_STEP_BYTES as usize,
+            bytes: 2 * MAX_STEP_BYTES as usize,
+        };
+        let view = reader.native.content();
+        let mut follow = match (&self.follow, u64::try_from(self.high).ok()) {
+            (Some(saved), edge) if saved.step() == edge => saved.clone(),
+            (Some(_), _) => return Err(Error::Reset),
+            (None, Some(edge)) => view.agy_follow(Some(edge), limits)?,
+            (None, None) => AgyFollow::default(),
+        };
+        loop {
+            let changes = view.poll_agy(&follow, Some(through), limits)?;
+            let (revised, new) = changes.records.split_at(changes.revised);
+            for records in revised.chunk_by(same_step).chain(new.chunk_by(same_step)) {
+                let idx = (records[0].event.position / 2) as i64;
+                let step = match batch.entry(idx) {
+                    std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+                    std::collections::btree_map::Entry::Vacant(entry) if idx <= self.high => {
+                        entry.insert(read(idx)?)
+                    }
+                    _ => return Err(Error::Reset),
+                };
+                super::content::project_agy(records, &mut step.items);
+            }
+            follow = changes.next;
+            if !changes.more {
+                return if follow.step() == Some(through) {
+                    Ok(follow)
+                } else {
+                    Err(Error::Reset)
+                };
             }
         }
-        if initial {
-            state.digest = audit.remaining;
-            state.audit = None;
-        } else if count < limit || audit.after == audit.through {
-            if audit.remaining != [0; 32] {
-                return Err(Error::Reset);
-            }
-            state.checked = audit.stamp;
-            state.audit = None;
-        }
-        Ok(state)
     }
+}
 
-    fn add(&mut self, step: &Step) -> Result<()> {
-        include(&mut self.digest, step)?;
-        // A pending step can settle ahead of the verification frontier.
-        if let Some(audit) = &mut self.audit
-            && step.idx > audit.after
-            && step.idx <= audit.through
-        {
-            include(&mut audit.remaining, step)?;
+#[cfg(feature = "timeline-content")]
+fn same_step(a: &ContentRecord, b: &ContentRecord) -> bool {
+    a.event.position / 2 == b.event.position / 2
+}
+
+#[cfg(feature = "timeline-content")]
+impl From<agentamer::transcript::Error> for Error {
+    fn from(error: agentamer::transcript::Error) -> Self {
+        use agentamer::transcript::Error as ReadError;
+        match error {
+            ReadError::Reset | ReadError::InvalidCursor | ReadError::SessionMismatch => Self::Reset,
+            ReadError::Busy | ReadError::Io => Self::Busy,
+            _ => Self::Unsupported,
         }
-        Ok(())
     }
+}
+
+// Keep recent bodies only in the live Watch. On search resume, the
+// database upsert deduplicates unchanged bodies. Save just slot positions
+// and search categories so a retraction also invalidates stale hits.
+#[cfg(feature = "timeline-content")]
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Recent {
+    slots: Vec<(u64, Option<u8>)>,
+    #[serde(skip)]
+    items: Vec<TimelineItem>,
+}
+
+#[cfg(feature = "timeline-content")]
+fn slots(step: &Step) -> Vec<(u64, Option<u8>)> {
+    step.items
+        .iter()
+        .map(|item| {
+            (
+                item.seq,
+                super::search::text(&item.kind).map(|(kind, _)| kind),
+            )
+        })
+        .collect()
 }
 
 #[derive(Default)]
