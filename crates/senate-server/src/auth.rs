@@ -161,9 +161,11 @@ impl Grant {
                 person == owner
                     && roster.principal(owner).is_some_and(|p| p.kind.is_person())
                     && roster.owner_of(chair) == Some(owner)
-                    && worker
-                        .as_ref()
-                        .is_none_or(|seat| seat != chair && roster.owner_of(seat) == Some(owner))
+                    && worker.as_ref().is_none_or(|seat| {
+                        seat != chair
+                            && roster.owner_of(seat) == Some(owner)
+                            && !crate::delegation::privileged(roster, owner, seat)
+                    })
                     && chrono::Utc::now() < *expires_at
             }
             Self::Office(acted_by) => roster.may_act_for_office(person, acted_by),
@@ -277,14 +279,31 @@ impl Proof {
         {
             return false;
         }
-        if let Some(auth) = ExecutionAuthPayload::of_new(event)
-            && let ExecutionAuthMode::SecretaryProxy { secretary } = &auth.mode
-        {
-            let owner = roster
-                .office()
-                .and_then(|office| office.desk_owner().cloned());
-            return roster.is_active_execution_proxy(secretary, chrono::Utc::now())
-                && owner.is_some_and(|owner| owner.name() == &auth.authorized_by);
+        // The writer decides whether to spend a slot or hold for human
+        // approval. Recheck that choice after the async verifier.
+        if event.meta.contains_key(meta::DELEGATION_PENDING) {
+            return event
+                .to
+                .first()
+                .and_then(Address::as_senator)
+                .and_then(|seat| roster.owner_of(seat))
+                == Some(&self.person);
+        }
+        if let Some(auth) = ExecutionAuthPayload::of_new(event) {
+            match &auth.mode {
+                ExecutionAuthMode::Delegated { worker, .. } => {
+                    return roster.owner_of(worker) == Some(&self.person)
+                        && !crate::delegation::privileged(roster, &self.person, worker);
+                }
+                ExecutionAuthMode::SecretaryProxy { secretary } => {
+                    let owner = roster
+                        .office()
+                        .and_then(|office| office.desk_owner().cloned());
+                    return roster.is_active_execution_proxy(secretary, chrono::Utc::now())
+                        && owner.is_some_and(|owner| owner.name() == &auth.authorized_by);
+                }
+                _ => {}
+            }
         }
         true
     }

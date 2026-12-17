@@ -123,8 +123,12 @@ async fn apply(
             let history = state.hub.thread(&root.committee, root.seq).await?;
             let mandate = crate::delegation::Mandate::read(&history)
                 .ok_or_else(|| ApiFailure::forbidden(crate::delegation::LAPSED))?;
-            let authority = mandate.authority(Some(worker.clone()));
+            // Admit a request under the parent. Only the serialized
+            // writer can decide whether this worker may use a slot.
+            let authority = mandate.authority(None);
             if from != Address::senator(mandate.chair)
+                || &worker == mandate.chair
+                || roster.owner_of(&worker) != Some(&mandate.owner)
                 || !authority.holds(&roster, &person.0)
                 || !mandate.active(&history, &roster)
                 || !is_current_chair(state, &root.committee, &from).await?
@@ -640,37 +644,34 @@ async fn decide_execution(
         auth.target_event_id = Some(root.id.clone());
         event = event.with_meta(meta::EXECUTION_AUTH, auth.value());
     }
-    if !refuse && local_person && auth.mode == ExecutionAuthMode::Direct {
-        // A retry keeps the original stamp (or its absence). A later chair
-        // appointment or policy change cannot upgrade a prior decision.
-        let budget = if let Some(prior) = prior {
-            if let Some(budget) = prior.meta.get(meta::DELEGATION_BUDGET) {
-                event = event.with_meta(meta::DELEGATION_BUDGET, budget.clone());
-            }
-            None
-        } else {
-            let offered =
-                crate::delegation::offered_budget(&state.hub, root, roster, &auth.authorized_by)
-                    .await?;
-            if let Some(preview) = confirmation {
-                match (offered, preview.budget) {
-                    (Some(max), Some(shown))
-                        if max.limit == shown.limit
-                            && shown.expires_at <= max.expires_at
-                            && shown.expires_at > chrono::Utc::now() =>
-                    {
-                        Some(shown)
-                    }
-                    (None, None) => None,
-                    _ => {
-                        return Err(ApiFailure::conflict(
-                            "delegation terms changed, confirm again",
-                        ));
-                    }
+    if let Some(prior) = prior {
+        // Even a caller who cannot issue a new budget must replay the
+        // original stamp (or its absence). The writer checks the issuer.
+        if let Some(budget) = prior.meta.get(meta::DELEGATION_BUDGET) {
+            event = event.with_meta(meta::DELEGATION_BUDGET, budget.clone());
+        }
+    } else if !refuse && local_person && auth.mode == ExecutionAuthMode::Direct {
+        let offered =
+            crate::delegation::offered_budget(&state.hub, root, roster, &auth.authorized_by)
+                .await?;
+        let budget = if let Some(preview) = confirmation {
+            match (offered, preview.budget) {
+                (Some(max), Some(shown))
+                    if max.limit == shown.limit
+                        && shown.expires_at <= max.expires_at
+                        && shown.expires_at > chrono::Utc::now() =>
+                {
+                    Some(shown)
                 }
-            } else {
-                offered
+                (None, None) => None,
+                _ => {
+                    return Err(ApiFailure::conflict(
+                        "delegation terms changed, confirm again",
+                    ));
+                }
             }
+        } else {
+            offered
         };
         if let Some(budget) = budget {
             let chair = root.to[0]

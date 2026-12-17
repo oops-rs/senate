@@ -367,18 +367,17 @@ impl CommitteeState {
                     .meta
                     .contains_key(senate_core::meta::DELEGATION_PENDING)
             });
-        let usage = mandate.allocate(assignments, joined, held, event)?;
+        let roster = self.args.seats.snapshot();
         // Held children still require a valid parent and the same owner.
-        if self.chair.since() > mandate.grant.seq
+        if worker == mandate.chair
+            || roster.owner_of(worker) != Some(&mandate.owner)
+            || self.chair.since() > mandate.grant.seq
             || !self.visibility.allows_person(&mandate.owner)
-            || !mandate
-                .authority(Some(usage.worker.clone()))
-                .holds(&self.args.seats.snapshot(), &mandate.owner)
             || mandate
                 .permit(
                     mandate.grant,
                     &history,
-                    &self.args.seats.snapshot(),
+                    &roster,
                     self.chair.chair().map(|(seat, _)| seat),
                     |seat| self.joined.contains(seat),
                 )
@@ -386,6 +385,8 @@ impl CommitteeState {
         {
             return Err(lapsed());
         }
+        let held = held || crate::delegation::privileged(&roster, &mandate.owner, worker);
+        let usage = mandate.allocate(assignments, joined, held, event)?;
         Ok(Some((parent, usage)))
     }
 
@@ -471,12 +472,19 @@ impl CommitteeState {
         });
         if let Some(stored) = prior {
             event.id = stored.id.clone();
-            if let Some(stamp) = stored.meta.get(meta::DELEGATION_BUDGET)
-                && event.meta.contains_key(meta::DELEGATION_BUDGET)
-            {
+            if revoking {
+                // The grantor can repeat a revocation already recorded by
+                // the committee on an ownership change. Keep its provenance.
+                event.from.clone_from(&stored.from);
+                event.body.clone_from(&stored.body);
+            } else if let Some(stamp) = stored.meta.get(meta::DELEGATION_BUDGET) {
                 event
                     .meta
                     .insert(meta::DELEGATION_BUDGET.into(), stamp.clone());
+            } else {
+                // A concurrent direct approval without a budget won.
+                // A locally computed offer must not change its terms.
+                event.meta.remove(meta::DELEGATION_BUDGET);
             }
             if !AppendReceipt::matches(event.clone(), stored) {
                 return Err(LogError::Invalid(APPEND_CONFLICT.into()));

@@ -14,6 +14,17 @@ use crate::auth::Grant;
 
 pub(crate) const LAPSED: &str = "delegation missing, expired, revoked or out of scope";
 
+/// An assignment must not carry a second path to authorize work or
+/// speak for the office. Check the current roster on every handoff.
+pub(crate) fn privileged(roster: &Roster, owner: &Name, seat: &SenatorName) -> bool {
+    roster
+        .secretaries()
+        .values()
+        .any(|list| list.contains(seat))
+        || roster.is_active_execution_proxy(seat, chrono::Utc::now())
+        || roster.may_act_for_office(owner, seat)
+}
+
 pub(crate) fn eligible(root: &Event, roster: &Roster) -> bool {
     root.thread.is_none()
         && root.kind == Kind::Request
@@ -243,6 +254,8 @@ impl<'a> Mandate<'a> {
             }
             Some(worker)
         };
+        // A worker promoted to secretary or desk duty after allocation
+        // must no longer receive the pending grant.
         self.authority(worker.clone())
             .holds(roster, &self.owner)
             .then(|| DelegationPermit {

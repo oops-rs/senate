@@ -191,6 +191,47 @@ async fn never_accept_client_delegation_keys_or_upgrade_old_grants() {
 }
 
 #[tokio::test]
+async fn a_budgetless_decision_winning_the_writer_race_stays_budgetless() {
+    let s = start(Arc::new(MemoryStore::new())).await;
+    let root = parent(&s).await;
+    let first = s
+        .request(
+            Method::POST,
+            &senate_core::api::events_path(&committee()),
+            ALICE,
+        )
+        .header(senate_core::api::CALLER_COMMITTEE_HEADER, "commons")
+        .json(&approval(root.seq))
+        .send()
+        .await
+        .unwrap()
+        .json::<AppendResponse>()
+        .await
+        .unwrap()
+        .event;
+    assert!(!first.meta.contains_key(meta::DELEGATION_BUDGET));
+
+    // Deliver the local decision computed before the cross-committee
+    // approval reached the serialized writer. Only the first terms count.
+    let late = NewEvent::new(committee(), Kind::Note, first.from.clone(), &first.body)
+        .in_thread(root.seq)
+        .with_to(first.to.clone())
+        .with_meta(
+            meta::EXECUTION_AUTH,
+            first.meta[meta::EXECUTION_AUTH].clone(),
+        )
+        .with_meta(
+            meta::DELEGATION_BUDGET,
+            json!({
+                "limit": 8, "expires_at": Utc::now() + Duration::hours(24)
+            }),
+        );
+    let replay = s.running.hub.append(late).await.unwrap();
+    assert!(replay.duplicate);
+    assert_eq!(replay.event, first);
+}
+
+#[tokio::test]
 async fn no_delegation_to_grandchildren_or_by_other_seats() {
     let s = start(Arc::new(MemoryStore::new())).await;
     let root = parent(&s).await;
@@ -343,6 +384,21 @@ async fn forwarded_parent_cannot_expand_to_other_owners_committees_or_roles() {
         .event;
     let grant = post(&s, &approval(root.seq)).await.event;
     assert!(active(&s, &grant).await);
+    let replay = s
+        .request(
+            Method::POST,
+            &senate_core::api::events_path(&committee()),
+            ALICE,
+        )
+        .header(senate_core::api::CALLER_COMMITTEE_HEADER, "commons")
+        .json(&approval(root.seq))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(replay.status(), StatusCode::OK);
+    let replay = replay.json::<AppendResponse>().await.unwrap();
+    assert!(replay.duplicate);
+    assert_eq!(replay.event, grant);
     assert!(s.heartbeat(BOB, "elsewhere").await.status().is_success());
     for seat in ["lead", "elsewhere", "alice"] {
         assert!(
@@ -546,6 +602,83 @@ async fn unrelated_participant_status_does_not_revoke_the_grant() {
 }
 
 #[tokio::test]
+async fn privileged_workers_require_a_person_even_when_promoted_after_assignment() {
+    let s = start(Arc::new(MemoryStore::new())).await;
+    let root = parent(&s).await;
+    post(&s, &approval(root.seq)).await;
+    let first = assign(root.seq, "existing", "review");
+    let child = post(&s, &first).await.event;
+    assert!(active(&s, &child).await);
+    let route = senate_core::api::secretaries_of_path(&path("alice"));
+    let response = s
+        .request(Method::PUT, &route, ALICE)
+        .json(&json!({
+            "secretaries": ["existing"],
+            "execution_proxies": [{"secretary": "existing", "expires_at": null}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let next = assign(root.seq, "existing", "another review");
+    let pending = post(&s, &next).await.event;
+    parked(&s, &pending).await;
+    assert!(post(&s, &next).await.duplicate);
+    assert!(!active(&s, &child).await);
+    assert_eq!(
+        s.post_event(ALICE, &first).await.status(),
+        StatusCode::FORBIDDEN
+    );
+    // Removing the privilege cannot upgrade a held request on replay.
+    let response = s
+        .request(Method::PUT, &route, ALICE)
+        .json(&json!({"secretaries": [], "execution_proxies": []}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let replay = post(&s, &next).await;
+    assert!(replay.duplicate);
+    assert_eq!(replay.event, pending);
+    assert!(s.heartbeat(ALICE, "fresh").await.status().is_success());
+    let normal = post(&s, &assign(root.seq, "fresh", "test")).await.event;
+    assert_eq!(normal.meta["delegation"]["slot"], 1);
+}
+
+#[tokio::test]
+async fn secretary_outside_the_speaker_desk_still_needs_a_person() {
+    let s = TestServer::start_configured(Arc::new(MemoryStore::new()), |c| {
+        c.roster.speaker = Some("senator::alice".parse().unwrap());
+        c.roster.agents = ["lead", "sec"].map(|a| seated(a, "alice")).into();
+        c.roster.secretaries = [(path("lead"), vec![path("sec")])].into_iter().collect();
+    })
+    .await;
+    for a in ["lead", "sec"] {
+        assert!(s.heartbeat(ALICE, a).await.status().is_success());
+    }
+    let root = parent(&s).await;
+    post(&s, &approval(root.seq)).await;
+    let pending = post(&s, &assign(root.seq, "sec", "test")).await.event;
+    parked(&s, &pending).await;
+}
+
+#[tokio::test]
+async fn an_agent_working_the_desk_without_a_proxy_needs_a_person() {
+    let s = TestServer::start_configured(Arc::new(MemoryStore::new()), |c| {
+        c.roster.speaker = Some("senator::desk".parse().unwrap());
+        c.roster.agents = ["lead", "desk"].map(|a| seated(a, "alice")).into();
+    })
+    .await;
+    for a in ["lead", "desk"] {
+        assert!(s.heartbeat(ALICE, a).await.status().is_success());
+    }
+    let root = parent(&s).await;
+    post(&s, &approval(root.seq)).await;
+    let pending = post(&s, &assign(root.seq, "desk", "test")).await.event;
+    parked(&s, &pending).await;
+}
+
+#[tokio::test]
 async fn an_unjoined_local_worker_needs_a_person() {
     let s = start(Arc::new(MemoryStore::new())).await;
     let root = parent(&s).await;
@@ -675,10 +808,23 @@ async fn owner_change_survives_return_to_original_owner() {
     assert!(!active(&s, &child).await);
     assert!(!s.post_event(ALICE, &req).await.status().is_success());
     let history = s.running.hub.thread(&committee(), root.seq).await.unwrap();
-    assert!(
+    let revoked = history
+        .iter()
+        .find(|e| e.meta.get(meta::DELEGATION_REVOKED) == Some(&json!(grant.id)))
+        .unwrap();
+    let revoke = command(
+        root.seq,
+        person_addr("alice"),
+        json!({"action":"revoke_delegation"}),
+    );
+    for _ in 0..2 {
+        let replay = post(&s, &revoke).await;
+        assert!(replay.duplicate);
+        assert_eq!(&replay.event, revoked);
+    }
+    assert_eq!(
+        s.running.hub.thread(&committee(), root.seq).await.unwrap(),
         history
-            .iter()
-            .any(|e| e.meta.get(meta::DELEGATION_REVOKED) == Some(&json!(grant.id)))
     );
 }
 

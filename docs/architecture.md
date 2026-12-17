@@ -445,12 +445,18 @@ upgrade carry no delegation budget. Retrying a decision preserves its
 original terms. The macOS confirmation shows the exact limit and
 deadline. The server checks both again against the current policy and
 root before issuing the grant. If the terms have changed, a fresh
-confirmation may be required.
+confirmation may be required. On other platforms the daemon does not
+show a preview before approval. The same ordinary approval still grants
+a budget for an eligible chair. Read the authorization note on the parent
+thread to see the terms.
 
 The server stamps the limit and deadline on the authorization note in
 `meta.delegation_budget`. The defaults allow eight local child requests
 over 24 hours. To change the defaults for future approvals, configure the
-server's policy. Zero for either setting disables new budgets.
+server's policy. `max_children` caps the total number of delegated requests
+per approval (maximum 255). Finishing a request never returns its slot.
+`ttl_seconds` sets the lifetime from approval (maximum 4,294,967,295
+seconds). Zero for either setting disables new budgets.
 
 ```toml
 [delegation]
@@ -466,13 +472,17 @@ authority. The bridge submits the prompt separately after launch. If the
 response is lost, retry the same spawn attempt. A seat may already have
 started even if its prompt was refused. The daemon checks the binding of
 a newly hosted local session through normal cursor admission. An owned
-worker without a confirmed committee seat requires a human decision. A
-worker explicitly removed from the committee cannot be assigned work.
+worker without a confirmed committee seat requires a human decision.
+Secretaries, active execution proxies and workers who can act for the
+Speaker's office also need separate human approval and consume no slot.
+A worker who gains one of these privileges cannot receive an outstanding
+delegated request while privileged. A worker explicitly removed from the
+committee cannot be assigned work.
 
 The committee writer checks the direct grant, the current chair and its
 term, both seats, human ownership, scope and expiry. Each accepted child
-uses one permanent, zero-based slot. The default is therefore at most eight
-in flight. A concurrent retry with the same command ID takes the same slot.
+uses one permanent, zero-based slot. A concurrent retry with the same
+command ID takes the same slot.
 The next request after exhaustion waits for a separate human decision,
 even when a seat grant would otherwise apply. A revoked or expired grant
 cannot submit more children. A child has no authority to delegate again,
