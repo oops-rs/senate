@@ -1,7 +1,7 @@
 //! Agentamer content reads. Claude, Codex and agy are read only through
 //! Agentamer, projected into Senate's Timeline items before the reducer.
 use super::*;
-#[cfg(feature = "timeline-content")]
+#[cfg(feature = "transcript-content")]
 use crate::context::{self, ResolvedSessionSource};
 use agentamer::transcript::{
     Block, BothCursor, ContentCursor, ContentOrigin, ContentReader, ContentRecord, Diagnostic,
@@ -9,18 +9,18 @@ use agentamer::transcript::{
 };
 use serde_json::json;
 
-#[cfg(feature = "timeline-content")]
+#[cfg(feature = "transcript-content")]
 pub(super) fn open(home: &Path, session: &Session, file: (u64, u64)) -> Option<Native> {
     Native::open(resolve(home, session, file)?.source).ok()
 }
 
 /// Whether `file` is the session's own transcript in its authorized profile.
-#[cfg(feature = "timeline-content")]
+#[cfg(feature = "transcript-content")]
 pub(super) fn authorized(home: &Path, session: &Session, file: (u64, u64)) -> bool {
     resolve(home, session, file).is_some()
 }
 
-#[cfg(feature = "timeline-content")]
+#[cfg(feature = "transcript-content")]
 fn resolve(
     home: &Path,
     session: &Session,
@@ -49,7 +49,7 @@ pub(super) fn reads(runtime: Runtime) -> bool {
 pub(super) struct Jsonl {
     reader: Native,
     /// Provider summaries at reasoning positions, for the person's Timeline.
-    #[cfg(feature = "timeline-content")]
+    #[cfg(feature = "transcript-content")]
     summaries: bool,
     cursor: ContentCursor,
     /// Joint continuation when usage is read in the same pass.
@@ -62,7 +62,7 @@ impl Jsonl {
     fn new(reader: Native) -> Box<Self> {
         Box::new(Self {
             reader,
-            #[cfg(feature = "timeline-content")]
+            #[cfg(feature = "transcript-content")]
             summaries: false,
             cursor: ContentCursor::default(),
             both: None,
@@ -88,20 +88,20 @@ impl Jsonl {
     }
 
     /// The session's authorized source, pinned to the registered session.
-    #[cfg(feature = "timeline-content")]
+    #[cfg(feature = "transcript-content")]
     pub(super) fn open(home: &Path, session: &Session, file: (u64, u64)) -> Option<Box<Self>> {
         Some(Self::new(open(home, session, file)?))
     }
 
     /// Show provider summaries. Call before the first read: the cursor is
     /// bound to the reasoning mode.
-    #[cfg(feature = "timeline-content")]
+    #[cfg(feature = "transcript-content")]
     pub(super) fn show_summaries(&mut self) {
         self.summaries = true;
     }
 
     fn view(&self) -> ContentReader<'_> {
-        #[cfg(feature = "timeline-content")]
+        #[cfg(feature = "transcript-content")]
         if self.summaries {
             return self.reader.content().reasoning_summaries();
         }

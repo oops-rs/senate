@@ -145,7 +145,7 @@ impl Transcript {
     // registered thread and unscoped rows. Claude stays on the hook's file:
     // pinned, Agentamer rejects a leading record without a session ID.
     // Provider summaries are for the Timeline and Watch only.
-    #[cfg(feature = "timeline-content")]
+    #[cfg(feature = "transcript-content")]
     pub(crate) fn enable_content(
         &mut self,
         home: &Path,

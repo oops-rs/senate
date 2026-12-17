@@ -79,11 +79,11 @@ impl Fixture {
             return agy::page_for(&self.path, direction, cursor, limit, Some("alex")).unwrap();
         }
         let mut transcript = Transcript::open(self.path.clone(), self.session.runtime).unwrap();
-        #[cfg(feature = "timeline-content")]
+        #[cfg(feature = "transcript-content")]
         if staged {
             assert!(transcript.enable_content(self.home.path(), &self.session, true));
         }
-        #[cfg(not(feature = "timeline-content"))]
+        #[cfg(not(feature = "transcript-content"))]
         let _ = staged;
         transcript
             .page_for(direction, cursor, limit, Some("alex"))
@@ -263,7 +263,7 @@ fn measure_paths() {
                 follow(&mut || drain(&mut || watch.updates(&f.path).unwrap()));
             } else {
                 let mut watch = Transcript::open(f.path.clone(), runtime).unwrap();
-                #[cfg(feature = "timeline-content")]
+                #[cfg(feature = "transcript-content")]
                 assert!(watch.enable_content(f.home.path(), &f.session, true));
                 follow(&mut || {
                     drain(&mut || {

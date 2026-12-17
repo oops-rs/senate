@@ -9,10 +9,10 @@ description = "The developer-machine side of Senate: sessions, delivery, hosted 
 
 [features]
 default = ["transcript-content"]
-# Person-only readers. Transcripts are read only through Agentamer: a build
-# without `timeline-content` has no transcript Timeline or search.
-transcript-content = ["timeline-content"]
-timeline-content = ["agentamer/transcript-reasoning-summaries"]
+# The person's transcript Timeline and search. Transcripts are read only
+# through Agentamer, in every build: delivery checks, titles and usage need
+# it. A build without this feature has no transcript Timeline or search.
+transcript-content = ["agentamer/transcript-reasoning-summaries"]
 # Only for building Senate.app itself from source without Senate's Developer
 # ID certificate (a plain `cargo install senate senated` needs no feature and
 # pairs with the official Senate.app): code identity becomes the signing

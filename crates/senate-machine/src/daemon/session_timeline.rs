@@ -105,9 +105,9 @@ impl Shared {
         let read_at = Utc::now().timestamp_millis();
         let runtime = session.runtime;
         let path = timeline::path(&session);
-        #[cfg(feature = "timeline-content")]
+        #[cfg(feature = "transcript-content")]
         let view = Some((self.home.clone(), session.clone()));
-        #[cfg(not(feature = "timeline-content"))]
+        #[cfg(not(feature = "transcript-content"))]
         let view: Option<(PathBuf, Session)> = None;
         let limit = limit.unwrap_or(60).clamp(1, 300);
         let person = self.person().to_string();
@@ -119,7 +119,7 @@ impl Shared {
                 .as_ref()
                 .map(|(home, session)| (home.as_path(), session));
             if runtime == Runtime::Agy {
-                // agy has no Timeline without Timeline content.
+                // agy has no Timeline without transcript content.
                 if view.is_none() {
                     return Ok((None, None));
                 }
@@ -133,11 +133,11 @@ impl Shared {
             let Ok(mut transcript) = Transcript::open(path, runtime) else {
                 return Ok((None, None));
             };
-            #[cfg(feature = "timeline-content")]
+            #[cfg(feature = "transcript-content")]
             if let Some((home, session)) = view {
                 transcript.enable_content(home, session, true);
             }
-            #[cfg(not(feature = "timeline-content"))]
+            #[cfg(not(feature = "transcript-content"))]
             if transcript.content_driven() {
                 return Ok((None, None));
             }
@@ -270,14 +270,14 @@ fn watch_source(
     after: u64,
 ) -> Result<(Source, Option<u64>), IpcError> {
     let mut source = Source::open(path, session.runtime, after)?;
-    #[cfg(feature = "timeline-content")]
+    #[cfg(feature = "transcript-content")]
     let enabled = match &mut source {
         Source::Jsonl(reader) => {
             reader.enable_content(_home, session, true) || reader.content_driven()
         }
         Source::Agy(_) => true,
     };
-    #[cfg(not(feature = "timeline-content"))]
+    #[cfg(not(feature = "transcript-content"))]
     let enabled = match &mut source {
         Source::Jsonl(reader) if !reader.content_driven() => false,
         _ => {
@@ -394,7 +394,7 @@ async fn stream(
 mod tests {
     use super::*;
 
-    #[cfg(feature = "timeline-content")]
+    #[cfg(feature = "transcript-content")]
     #[tokio::test(start_paused = true)]
     async fn same_file_reregistration_continues_the_stream() -> anyhow::Result<()> {
         use std::io::Write;

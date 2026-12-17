@@ -178,9 +178,9 @@ above and preserving local-day attribution, including linked agy steps.
 
 Codex, Claude Code and agy history is read only through Agentamer 0.4.0,
 in every build: delivery checks, titles and usage need it. The
-`senate-machine` default feature `transcript-content` enables
-`timeline-content`. Without `timeline-content` there is no transcript
-Timeline or search. Cargo unifies features, so downstream builds must
+`senate-machine` default feature `transcript-content` adds the person's
+transcript Timeline and search, with provider reasoning summaries. Without
+it there is no transcript Timeline or search. Cargo unifies features, so downstream builds must
 disable defaults on every dependency that would otherwise enable them.
 
 Delivery checks and titles read the file the session's hook reported, as

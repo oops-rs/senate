@@ -32,10 +32,10 @@ const SNIPPET: usize = 320;
 
 pub(crate) struct Index(
     pub(crate) Connection,
-    #[cfg(feature = "timeline-content")] Content,
+    #[cfg(feature = "transcript-content")] Content,
 );
 
-#[cfg(feature = "timeline-content")]
+#[cfg(feature = "transcript-content")]
 #[derive(Default)]
 struct Content {
     home: PathBuf,
@@ -98,7 +98,7 @@ impl Index {
     fn new(conn: Connection, _home: &Path) -> Self {
         Self(
             conn,
-            #[cfg(feature = "timeline-content")]
+            #[cfg(feature = "transcript-content")]
             Content {
                 home: _home.to_owned(),
             },
@@ -354,7 +354,7 @@ impl Index {
             &tx,
             session,
             &mut stamp,
-            #[cfg(feature = "timeline-content")]
+            #[cfg(feature = "transcript-content")]
             &mut self.1,
         )?;
         if changed {
@@ -500,7 +500,7 @@ fn index_source(
     tx: &Transaction<'_>,
     session: &Session,
     stamp: &mut Stamp,
-    #[cfg(feature = "timeline-content")] content: &mut Content,
+    #[cfg(feature = "transcript-content")] content: &mut Content,
 ) -> anyhow::Result<(bool, bool)> {
     let id = session.session_id.as_str();
     let previous: Option<(Vec<u8>, Vec<u8>)> = tx
@@ -546,8 +546,8 @@ fn index_source(
         .unwrap_or_default();
     let mut reset = false;
     let mut more = false;
-    // agy has no search without Timeline content.
-    if stamp.runtime == Runtime::Agy && !cfg!(feature = "timeline-content") {
+    // agy has no search without transcript content.
+    if stamp.runtime == Runtime::Agy && !cfg!(feature = "transcript-content") {
         return Ok((clear(tx, id)?, false));
     }
     if stamp.runtime == Runtime::Agy {
@@ -607,11 +607,10 @@ fn index_source(
             return Ok((clear(tx, id)?, false));
         };
         // Select the source before resuming the cursor bound to it. A
-        // transcript read only through Agentamer has no search without
-        // Timeline content.
-        #[cfg(feature = "timeline-content")]
+        // transcript has no search without `transcript-content`.
+        #[cfg(feature = "transcript-content")]
         transcript.enable_content(&content.home, session, false);
-        #[cfg(not(feature = "timeline-content"))]
+        #[cfg(not(feature = "transcript-content"))]
         if transcript.content_driven() {
             return Ok((clear(tx, id)?, false));
         }
@@ -836,8 +835,8 @@ mod tests {
         Ok(())
     }
 
-    // Claude has no search without Timeline content.
-    #[cfg(feature = "timeline-content")]
+    // Claude has no search without transcript content.
+    #[cfg(feature = "transcript-content")]
     #[test]
     fn a_reader_sees_committed_hits_before_one_large_transcript_finishes() -> anyhow::Result<()> {
         use std::io::Write;
