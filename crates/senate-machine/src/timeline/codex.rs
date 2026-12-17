@@ -7,7 +7,7 @@ use crate::ipc::{
 
 #[derive(Default, serde::Serialize, serde::Deserialize)]
 pub(super) struct Context {
-    cwd: Option<String>,
+    pub(super) cwd: Option<String>,
     thread_id: Option<String>,
 }
 

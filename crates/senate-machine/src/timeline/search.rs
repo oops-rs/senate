@@ -328,7 +328,7 @@ impl Index {
                 return Ok((false, false));
             }
         };
-        let (changed, more) = index_source(&tx, &session.session_id, &mut stamp)?;
+        let (changed, more) = index_source(&tx, session, &mut stamp)?;
         if changed {
             bump(&tx)?;
         }
@@ -468,7 +468,12 @@ fn remember(
     Ok(())
 }
 
-fn index_source(tx: &Transaction<'_>, id: &str, stamp: &mut Stamp) -> anyhow::Result<(bool, bool)> {
+fn index_source(
+    tx: &Transaction<'_>,
+    session: &Session,
+    stamp: &mut Stamp,
+) -> anyhow::Result<(bool, bool)> {
+    let id = session.session_id.as_str();
     let previous: Option<(Vec<u8>, Vec<u8>)> = tx
         .query_row(
             "SELECT stamp, checkpoint FROM sources WHERE session_id=?1",
@@ -582,6 +587,14 @@ fn index_source(tx: &Transaction<'_>, id: &str, stamp: &mut Stamp) -> anyhow::Re
         if cursor.is_none_or(|cursor| !transcript.resume_search(cursor).unwrap_or(false)) {
             reset = clear(tx, id)?;
             scan = stats::Scan::default();
+            // A resumed scan has a native byte anchor, not a content cursor.
+            #[cfg(feature = "timeline-content")]
+            if let Some(home) = tx
+                .path()
+                .and_then(|path| Path::new(path).parent()?.parent())
+            {
+                transcript.enable_content(home, session);
+            }
         }
         transcript.usage = Some(Vec::new());
         // Publish a giant JSONL in chunks. If a physical record spans the

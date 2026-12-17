@@ -17,6 +17,14 @@ fn compare_page(
     limit: usize,
 ) {
     let old = f.page(dir, cursor, limit);
+    let staged = f.read_page(dir, cursor, limit, true);
+    assert!(
+        old.items == staged.items
+            && old.turns == staged.turns
+            && old.has_older == staged.has_older
+            && old.has_newer == staged.has_newer,
+        "staged page mismatch at {dir:?} {cursor:?}"
+    );
     let new = shadow.page(dir, cursor, limit);
     assert_eq!(old.has_older, new.has_older);
     assert_eq!(old.has_newer, new.has_newer);
@@ -281,6 +289,7 @@ fn jsonl_partial_result_completes_once_across_live_and_search_cursors() {
         f.prompt(1, "later");
         let mut view = Shadow::reverse(&f, ONE).unwrap();
         let mut watch = Transcript::open(f.path.clone(), runtime).unwrap();
+        watch.enable_content(f.home.path(), &f.session);
         let mut index = indexed(&f);
         let id = &f.session.session_id;
         let mut out = OpenOptions::new().append(true).open(&f.path).unwrap();
@@ -420,6 +429,8 @@ fn agy_changes_outside_the_step_window_require_rescan() {
         let mut view = Shadow::open(&f).unwrap();
         view.agy_window = window as usize;
         let initial = watch.updates(&f.path).unwrap();
+        let reader = view.reader(&f).unwrap();
+        let edge = reader.content().latest(ONE).unwrap().next;
         view.refresh(&f, ONE).unwrap();
         assert!(view.items.values().eq(initial.iter()));
         let mut index = indexed(&f);
@@ -435,10 +446,13 @@ fn agy_changes_outside_the_step_window_require_rescan() {
         assert_eq!(changes.len(), 1);
         assert_eq!(changes[0].seq, agy::SLOTS);
         let result = view.refresh(&f, ONE);
+        let check = reader.content().verify_agy_steps(&edge, ONE);
         if distance < window {
+            assert_eq!(check, Err(Error::Reset));
             assert_eq!(result, Err(Error::Reset));
             assert!(view.items.is_empty());
         } else {
+            assert!(check.is_ok());
             assert_eq!(result, Ok(false));
             assert!(
                 view.items[&agy::SLOTS] != changes[0],
@@ -447,6 +461,8 @@ fn agy_changes_outside_the_step_window_require_rescan() {
         }
         let rebuilt = Shadow::reverse(&f, ONE).unwrap();
         assert!(rebuilt.items[&agy::SLOTS] == changes[0]);
+        compare_page(&f, &rebuilt, Tail, None, MAX_ITEMS);
+        assert!(watch.updates(&f.path).unwrap().is_empty());
         index.refresh_one(&f.session).unwrap();
         assert_eq!(hits(&index, &f.session.session_id, "settled").len(), 1);
     }
@@ -507,6 +523,11 @@ fn redacted_reasoning_shifts_jsonl_search_positions_but_not_agy_slots() {
             _=>unreachable!()
         }
         let old = f.page(Tail, None, MAX_ITEMS);
+        let staged = f.read_page(Tail, None, MAX_ITEMS, true);
+        assert!(
+            old.items == staged.items,
+            "{runtime:?} hidden positions changed"
+        );
         let view = Shadow::reverse(&f, ONE).unwrap();
         assert_eq!(old.items.len(), 2);
         assert!(matches!(old.items[0].kind, TimelineKind::Reasoning { .. }));
@@ -532,6 +553,12 @@ fn native_source_gaps_are_detectable_before_cutover() {
         json!({"type":"summary","summary":"stored","leafUuid":"a"}),
     ]);
     let view = Shadow::reverse(&f, ONE).unwrap();
+    let reader = view.reader(&f).unwrap();
+    let page = reader.content().latest(Default::default()).unwrap();
+    use agentamer::transcript::ContentOrigin;
+    assert_eq!(page.records[0].origin, ContentOrigin::ClaudeCompactSummary);
+    assert_eq!(page.records[1].origin, ContentOrigin::ClaudeSummary);
+    assert_eq!(page.records[1].leaf_id.as_deref(), Some("a"));
     assert!(matches!(
         view.items.values().collect::<Vec<_>>()[..],
         [TimelineItem {
@@ -548,6 +575,8 @@ fn native_source_gaps_are_detectable_before_cutover() {
     f.append(&[json!({"type":"session_meta","payload":{"id":ID,"parent_thread_id":"parent"}})]);
     f.prompt(0, "child");
     assert_eq!(f.page(Tail, None, 1).items.len(), 1);
+    assert!(f.page(Tail, None, 1).items == f.read_page(Tail, None, 1, true).items);
+    assert_eq!(hits(&indexed(&f), &f.session.session_id, "child").len(), 1);
     assert!(Shadow::reverse(&f, ONE).unwrap().items.is_empty());
 
     // The typed agy result can carry a cwd absent from the original input.
@@ -606,5 +635,68 @@ fn metadata_cursor_and_uncommitted_content_replay_are_independent() {
         assert!(
             serde_json::to_vec(&after.next).unwrap() == serde_json::to_vec(&next.next).unwrap()
         );
+    }
+}
+
+#[test]
+fn staged_watch_and_index_keep_native_positions_across_content_pages_and_reset() {
+    for runtime in [Runtime::Claude, Runtime::Codex] {
+        let f = Fixture::new(runtime);
+        for i in 0..305 {
+            f.prompt(i, "needle");
+        }
+        let mut control = Transcript::open(f.path.clone(), runtime).unwrap();
+        let mut staged = Transcript::open(f.path.clone(), runtime).unwrap();
+        assert!(staged.enable_content(f.home.path(), &f.session));
+        let end = control.snapshot_len().unwrap();
+        for size in [MAX_ITEMS, 5, 0] {
+            let expected = control.updates(end, 0).unwrap();
+            assert_eq!(expected.len(), size);
+            assert!(expected == staged.updates(end, 0).unwrap());
+        }
+        let mut index = indexed(&f);
+        // A noncanonical string is projected as assistant text by Agentamer,
+        // but occupies no Timeline position. Fallback must not renumber
+        // the subsequent valid update or lose it on checkpoint resume.
+        match runtime {
+            Runtime::Claude => f.append(&[json!({"type":"assistant","message":{"content":"omitted"}})]),
+            Runtime::Codex => f.append(&[json!({"type":"response_item","payload":{"type":"message","role":"assistant","content":"omitted"}})]),
+            _=>unreachable!()
+        }
+        f.prompt(305, "last");
+        let end = staged.refreshed_len(&f.path, runtime).unwrap().unwrap();
+        let delta = staged.updates(end, 305).unwrap();
+        assert!(delta == control.updates(end, 305).unwrap());
+        assert_eq!(delta.len(), 1);
+        assert_eq!(delta[0].seq, 306);
+        index.refresh_one(&f.session).unwrap();
+        let id = &f.session.session_id;
+        assert_eq!(hits(&index, id, "last")[0].seq, 306);
+        assert!(hits(&index, id, "omitted").is_empty());
+        assert_eq!(index.refresh_one(&f.session).unwrap(), (false, false));
+        // The native search checkpoint keeps its original shape and positions.
+        let checkpoint: Vec<u8> = index
+            .0
+            .query_row(
+                "SELECT checkpoint FROM sources WHERE session_id=?1",
+                [id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let mut resumed = Transcript::open(f.path.clone(), runtime).unwrap();
+        assert!(
+            resumed
+                .resume_search(serde_json::from_slice(&checkpoint).unwrap())
+                .unwrap()
+        );
+        assert!(!resumed.enable_content(f.home.path(), &f.session));
+        f.prompt(306, "resumed");
+        let resumed_end = resumed.snapshot_len().unwrap();
+        assert!(
+            resumed.updates(resumed_end, 306).unwrap() == staged.updates(resumed_end, 306).unwrap()
+        );
+        fs::write(&f.path, []).unwrap();
+        assert!(staged.refreshed_len(&f.path, runtime).unwrap().is_none());
+        assert!(control.refreshed_len(&f.path, runtime).unwrap().is_none());
     }
 }

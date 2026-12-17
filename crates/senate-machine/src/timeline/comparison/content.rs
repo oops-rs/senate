@@ -3,9 +3,9 @@
 //! evidence, never Timeline sequence numbers or proof of delivery.
 use super::*;
 use crate::context::{self, AuthorizedTranscriptSource, ResolvedSessionSource};
+use crate::timeline::content::{agy_step, directory, events};
 use agentamer::transcript::{
-    Block, ContentCursor, ContentOrigin, ContentPage, ContentRecord, Error, Kind, Limits, Role,
-    Status, Transcript as Native,
+    ContentCursor, ContentPage, ContentRecord, Error, Kind, Limits, Transcript as Native,
 };
 
 pub(super) struct Shadow {
@@ -153,7 +153,9 @@ impl Shadow {
                 continue;
             }
             if runtime == Runtime::Agy {
-                self.agy_step(row);
+                for item in agy_step(row).expect("fixture step index") {
+                    self.items.insert(item.seq, item);
+                }
                 continue;
             }
             // Claude cwd applies to all blocks on one line. Codex cwd is
@@ -175,43 +177,6 @@ impl Shadow {
                     if let Some(change) = self.fold.apply(event, ts) {
                         self.items.insert(change.item.seq, change.item);
                     }
-                }
-            }
-        }
-    }
-
-    fn agy_step(&mut self, row: &[ContentRecord]) {
-        let first = &row[0].event;
-        let ts = first.timestamp.as_deref().and_then(|t| {
-            let (sec, ns) = t.split_once('.')?;
-            DateTime::from_timestamp(sec.parse().ok()?, ns.parse().ok()?)
-        });
-        let step = first.position / 2;
-        let base = (step + 1)
-            .checked_mul(agy::SLOTS)
-            .expect("fixture step index");
-        for r in row {
-            let slot = match r.event.kind {
-                Kind::Message(Role::Assistant) => 1,
-                Kind::TurnInterrupted => 2,
-                Kind::ToolResult => continue, // part of the same committed row
-                _ => 0,
-            };
-            let projected = if r.event.kind == Kind::ToolCall {
-                agy_tool(step, r, row.get(1)).into_iter().collect()
-            } else {
-                events(Runtime::Agy, r, None)
-            };
-            for (i, event) in projected.into_iter().enumerate() {
-                if let Event::Item(kind) = event {
-                    let mut item = TimelineItem {
-                        seq: base + slot + i as u64,
-                        ts,
-                        truncated: false,
-                        kind,
-                    };
-                    parse::cap(&mut item);
-                    self.items.insert(item.seq, item);
                 }
             }
         }
@@ -264,249 +229,4 @@ impl Shadow {
             .is_some_and(|(a, b)| *a > b);
         page
     }
-}
-
-fn directory(r: &ContentRecord) -> Option<String> {
-    r.blocks.iter().find_map(|b| match b {
-        Block::WorkingDirectory(path) => Some(path.clone()),
-        _ => None,
-    })
-}
-
-fn arguments(r: &ContentRecord) -> Option<&str> {
-    r.blocks.iter().find_map(|b| match b {
-        Block::Arguments(s) => Some(s.as_str()),
-        _ => None,
-    })
-}
-
-fn failed(r: &ContentRecord) -> bool {
-    matches!(r.event.status, Some(Status::Failure | Status::Interrupted))
-}
-
-fn output(r: &ContentRecord) -> Option<String> {
-    let parts: Vec<_> = r
-        .blocks
-        .iter()
-        .filter_map(|b| match b {
-            Block::Output(v) | Block::Stderr(v) if !v.is_empty() => Some(v.as_str()),
-            _ => None,
-        })
-        .collect();
-    (!parts.is_empty()).then(|| parts.join("\n"))
-}
-
-fn events(runtime: Runtime, r: &ContentRecord, cwd: Option<&str>) -> Vec<Event> {
-    let e = &r.event;
-    let text = r.blocks.iter().filter_map(|b| match b {
-        Block::Text(v) => Some(v.as_str()),
-        _ => None,
-    });
-    let notification = r.origin == ContentOrigin::CodexNotification;
-    match e.kind {
-        // Both Claude summaries carry this role. Like the Timeline, show the
-        // injected compact summary as a notice and hide the stored record.
-        Kind::Message(Role::Summary) if r.origin == ContentOrigin::ClaudeCompactSummary => {
-            vec![parse::notice("info", "Context compacted")]
-        }
-        Kind::Message(_) if notification => vec![], // response_item is authoritative
-        Kind::Message(Role::User) => text.flat_map(parse::user_text).collect(),
-        Kind::Message(Role::Assistant) => {
-            let parts: Vec<_> = text.collect();
-            if parts.is_empty() || (runtime == Runtime::Agy && parts[0].trim().is_empty()) {
-                return vec![];
-            }
-            vec![Event::Item(TimelineKind::AssistantMessage {
-                text: parts.join("\n"),
-            })]
-        }
-        Kind::Message(_) if r.origin == ContentOrigin::ClaudeAttachment => {
-            text.flat_map(parse::delivered_only).collect()
-        }
-        Kind::Message(Role::Injected) if runtime != Runtime::Codex => {
-            text.flat_map(parse::delivered_only).collect()
-        }
-        Kind::Message(Role::System) if runtime == Runtime::Claude => {
-            text.map(|v| parse::notice("info", v)).collect()
-        }
-        Kind::Compaction(_) => vec![parse::notice(
-            "info",
-            if runtime == Runtime::Agy {
-                "Conversation compacted"
-            } else {
-                "Context compacted"
-            },
-        )],
-        Kind::TurnInterrupted => vec![parse::notice("warning", "Turn interrupted")],
-        Kind::RuntimeError => {
-            let Some(message) = r.blocks.iter().find_map(|b| match b {
-                Block::Error(s) => Some(s),
-                _ => None,
-            }) else {
-                return vec![];
-            };
-            let class = r.blocks.iter().find_map(|b| match b {
-                Block::ErrorClass(s) if runtime == Runtime::Codex => Some(s),
-                _ => None,
-            });
-            vec![parse::notice(
-                "error",
-                class.map_or_else(|| message.clone(), |c| format!("[{c}] {message}")),
-            )]
-        }
-        Kind::ToolCall | Kind::ToolResult if notification => native_tool(r),
-        Kind::ToolCall => {
-            let (Some(id), Some(name)) = (&e.call_id, &e.tool_name) else {
-                return vec![];
-            };
-            let raw = arguments(r).unwrap_or_default();
-            let args = match serde_json::from_str(raw) {
-                Ok(v) => v,
-                Err(_) if name == "apply_patch" => codex::arguments(&json!({"input":raw}), name),
-                Err(_) => Value::Null,
-            };
-            vec![parse::todo(name, &args).unwrap_or_else(|| parse::tool(id, name, &args, cwd))]
-        }
-        Kind::ToolResult => e
-            .call_id
-            .iter()
-            .map(|id| Event::Result {
-                id: id.clone(),
-                result: ToolResult {
-                    failed: failed(r),
-                    exit_code: e.exit_code.map(i64::from),
-                    output: output(r).map(|s| {
-                        if runtime == Runtime::Codex {
-                            codex::shell_output(s)
-                        } else {
-                            s
-                        }
-                    }),
-                    detail: None,
-                },
-            })
-            .collect(),
-        _ => vec![],
-    }
-}
-
-fn native_tool(r: &ContentRecord) -> Vec<Event> {
-    let e = &r.event;
-    let Some(id) = &e.call_id else { return vec![] };
-    let complete = e.kind == Kind::ToolResult;
-    let status = if failed(r) {
-        TimelineToolStatus::Failed
-    } else {
-        TimelineToolStatus::Completed
-    };
-    match e.tool_name.as_deref() {
-        Some("exec_command") => {
-            let key = format!("command:{id}");
-            let command = r
-                .blocks
-                .iter()
-                .find_map(|b| match b {
-                    Block::Command(cmd) => Some(
-                        serde_json::from_str::<Vec<String>>(cmd)
-                            .map_or_else(|_| cmd.clone(), |parts| parts.join(" ")),
-                    ),
-                    _ => None,
-                })
-                .unwrap_or_default();
-            vec![Event::Call {
-                kind: parse::tool_kind(
-                    &key,
-                    "exec_command",
-                    &json!({"command":command}),
-                    directory(r).as_deref(),
-                ),
-                id: key,
-                result: complete.then(|| ToolResult {
-                    failed: failed(r),
-                    output: output(r),
-                    exit_code: e.exit_code.map(i64::from),
-                    detail: None,
-                }),
-            }]
-        }
-        Some("apply_patch") if complete => r
-            .blocks
-            .iter()
-            .filter_map(|b| match b {
-                Block::Diff {
-                    path: Some(path),
-                    patch,
-                    ..
-                } => Some((path, patch)),
-                _ => None,
-            })
-            .enumerate()
-            .map(|(i, (path, patch))| {
-                Event::Item(TimelineKind::ToolCall {
-                    name: "apply_patch".into(),
-                    call_id: format!("file_change:{id}:{i}"),
-                    status,
-                    output: None,
-                    detail: TimelineToolDetail::Edit {
-                        path: path.clone(),
-                        unified_diff: patch.clone(),
-                        old: None,
-                        new: None,
-                    },
-                })
-            })
-            .collect(),
-        _ => vec![],
-    }
-}
-
-fn agy_tool(step: u64, call: &ContentRecord, result: Option<&ContentRecord>) -> Option<Event> {
-    let name = call.event.tool_name.as_deref()?;
-    let args: Value = serde_json::from_str(arguments(call).unwrap_or_default()).unwrap_or_default();
-    if let Some(todo) = parse::todo(name, &args) {
-        return Some(todo);
-    }
-    let mut output = result.and_then(output);
-    let path = || parse::string(&args, &["Path"]).unwrap_or_default();
-    let detail = match name {
-        "run_command" => TimelineToolDetail::Shell {
-            command: call
-                .blocks
-                .iter()
-                .find_map(|b| match b {
-                    Block::Command(s) => Some(s.clone()),
-                    _ => None,
-                })
-                .or_else(|| parse::string(&args, &["CommandLine"]))
-                .unwrap_or_default(),
-            // The typed RunCommand cwd wins over the requested one.
-            cwd: directory(call).or_else(|| parse::string(&args, &["Cwd"])),
-            exit_code: result.and_then(|r| r.event.exit_code).map(i64::from),
-            output: output.take(),
-        },
-        "edit_file" => TimelineToolDetail::Edit {
-            path: path(),
-            unified_diff: None,
-            old: parse::string(&args, &["Target"]),
-            new: parse::string(&args, &["Replacement"]),
-        },
-        "read_file" => TimelineToolDetail::Read { path: path() },
-        "write_file" => TimelineToolDetail::Write { path: path() },
-        _ => return None,
-    };
-    Some(Event::Item(TimelineKind::ToolCall {
-        call_id: call
-            .event
-            .call_id
-            .clone()
-            .unwrap_or_else(|| format!("agy-step:{step}")),
-        name: name.into(),
-        status: match result {
-            None => TimelineToolStatus::Running,
-            Some(r) if failed(r) => TimelineToolStatus::Failed,
-            _ => TimelineToolStatus::Completed,
-        },
-        detail,
-        output,
-    }))
 }

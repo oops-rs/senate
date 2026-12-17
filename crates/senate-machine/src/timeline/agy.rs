@@ -329,6 +329,7 @@ pub(crate) fn page_for(
     cursor: Option<u64>,
     limit: usize,
     person: Option<&str>,
+    _view: Option<(&Path, &Session)>,
 ) -> Result<Page> {
     let stamp = Stamp::read(path)?;
     let db = open(path, stamp)?;
@@ -347,7 +348,27 @@ pub(crate) fn page_for(
         Direction::Before => item.seq < pivot,
         Direction::After => item.seq > pivot,
     };
-    let (mut items, more) = collect(&tx, lo, hi, last_first, limit, keep)?;
+    // Load one bounded content page. A separate connection cannot share
+    // this WAL snapshot, so only use steps that agree in full. In particular,
+    // never erase a planner's reasoning slot or replace a revised step.
+    #[cfg(feature = "timeline-content")]
+    let records = _view.and_then(|(home, session)| {
+        super::content::agy_records(home, session, stamp.main.id, last_first)
+    });
+    let (mut items, more) = collect(&tx, lo, hi, last_first, limit, keep, |_step| {
+        #[cfg(feature = "timeline-content")]
+        if let Some(records) = &records {
+            let position = _step.idx as u64 * 2;
+            let start = records.partition_point(|r| r.event.position < position);
+            let end = records.partition_point(|r| r.event.position <= position);
+            if start < end
+                && let Some(items) = super::content::agy_step(&records[start..end])
+                && items == _step.items
+            {
+                _step.items = items;
+            }
+        }
+    })?;
     if last_first {
         items.reverse();
     }
@@ -360,15 +381,21 @@ pub(crate) fn page_for(
         Direction::Tail => false,
         Direction::Before => {
             let last = items.last().map_or(pivot, |i| i.seq);
-            !collect(&tx, index(last).max(0), i64::MAX, false, 1, |i| {
-                i.seq > last
-            })?
+            !collect(
+                &tx,
+                index(last).max(0),
+                i64::MAX,
+                false,
+                1,
+                |i| i.seq > last,
+                |_| {},
+            )?
             .0
             .is_empty()
         }
         Direction::After => {
             let first = items.first().map_or(pivot, |i| i.seq);
-            !collect(&tx, 0, index(first), true, 1, |i| i.seq < first)?
+            !collect(&tx, 0, index(first), true, 1, |i| i.seq < first, |_| {})?
                 .0
                 .is_empty()
         }
@@ -404,6 +431,7 @@ fn collect(
     descending: bool,
     limit: usize,
     keep: impl Fn(&TimelineItem) -> bool,
+    mut project: impl FnMut(&mut Step),
 ) -> Result<(Vec<TimelineItem>, bool)> {
     let order = if descending { "DESC" } else { "ASC" };
     let mut query = db.prepare(&format!(
@@ -414,6 +442,7 @@ fn collect(
     let mut size = 0;
     while let Some(row) = rows.next()? {
         let mut step = Step::read(row)?;
+        project(&mut step);
         if descending {
             step.items.reverse();
         }
@@ -859,7 +888,7 @@ mod tests {
         .unwrap();
 
         // Initial page returns the in-flight partial reply at idx = 0.
-        let page = page_for(&db_path, Direction::Tail, None, 20, None).unwrap();
+        let page = page_for(&db_path, Direction::Tail, None, 20, None, None).unwrap();
         let after = page.items.last().unwrap().seq;
         let mut watch = Watch::open(db_path.clone(), after).unwrap();
         let _ = watch.updates(&db_path).unwrap();

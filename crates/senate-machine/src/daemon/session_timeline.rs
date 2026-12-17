@@ -105,15 +105,29 @@ impl Shared {
         let read_at = Utc::now().timestamp_millis();
         let runtime = session.runtime;
         let path = timeline::path(&session);
+        #[cfg(feature = "timeline-content")]
+        let view = Some((self.home.clone(), session.clone()));
+        #[cfg(not(feature = "timeline-content"))]
+        let view: Option<(PathBuf, Session)> = None;
         let limit = limit.unwrap_or(60).clamp(1, 300);
         let person = self.person().to_string();
         let (page, unavailable_reason) = tokio::task::spawn_blocking(move || {
             let Some(path) = path else {
                 return Ok((None, None));
             };
+            let view = view
+                .as_ref()
+                .map(|(home, session)| (home.as_path(), session));
             if runtime == Runtime::Agy {
                 return Ok(
-                    match timeline::agy::page_for(&path, direction, cursor, limit, Some(&person)) {
+                    match timeline::agy::page_for(
+                        &path,
+                        direction,
+                        cursor,
+                        limit,
+                        Some(&person),
+                        view,
+                    ) {
                         Ok(page) => (Some(page), None),
                         Err(error) => (None, error.reason()),
                     },
@@ -122,6 +136,10 @@ impl Shared {
             let Ok(mut transcript) = Transcript::open(path, runtime) else {
                 return Ok((None, None));
             };
+            #[cfg(feature = "timeline-content")]
+            if let Some((home, session)) = view {
+                transcript.enable_content(home, session);
+            }
             transcript
                 .page_for(direction, cursor, limit, Some(&person))
                 .map(|page| (Some(page), None))
@@ -240,11 +258,23 @@ async fn stream(
         let path = timeline::path(&session).ok_or_else(|| {
             IpcError::bad_request("the session has no readable timeline transcript")
         })?;
-        tokio::task::spawn_blocking(move || Source::open(path, runtime, after))
-            .await
-            .map_err(IpcError::internal)?
+        #[cfg(feature = "timeline-content")]
+        let home = shared.home.clone();
+        tokio::task::spawn_blocking(move || {
+            let source = Source::open(path, runtime, after)?;
+            #[cfg(feature = "timeline-content")]
+            if let Source::Jsonl(mut transcript) = source {
+                let binding = transcript
+                    .enable_content(&home, &session)
+                    .then_some(session.incarnation);
+                return Ok((Source::Jsonl(transcript), binding));
+            }
+            Ok((source, None))
+        })
+        .await
+        .map_err(IpcError::internal)?
     };
-    let mut transcript = match start.await {
+    let (mut transcript, binding): (Source, Option<u64>) = match start.await {
         Ok(transcript) => transcript,
         Err(error) => {
             send_ipc_line(write, &Reply::err(error)).await;
@@ -254,7 +284,11 @@ async fn stream(
     let mut previous_working = None;
     let mut last_change = Instant::now();
     loop {
-        let session = shared.timeline_session(id).ok();
+        // Even an unchanged file can belong to a new registration.
+        let session = shared
+            .timeline_session(id)
+            .ok()
+            .filter(|s| binding.is_none_or(|generation| generation == s.incarnation));
         let working = session
             .as_ref()
             .is_some_and(|session| shared.timeline_working(session));

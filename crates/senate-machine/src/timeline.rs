@@ -10,6 +10,8 @@ mod acp;
 pub(crate) mod agy;
 mod claude;
 mod codex;
+#[cfg(feature = "timeline-content")]
+mod content;
 pub(crate) mod observe_tools;
 mod parse;
 mod titles;
@@ -103,6 +105,8 @@ pub(crate) struct Transcript {
     // when a watch batch hits the wire limit.
     changes: VecDeque<Change>,
     usage: Option<Vec<crate::stats::Usage>>,
+    #[cfg(feature = "timeline-content")]
+    content: Option<Box<content::Jsonl>>,
 }
 
 fn identity(meta: &Metadata) -> (u64, u64) {
@@ -124,7 +128,20 @@ impl Transcript {
             reduced: Reducer::default(),
             changes: VecDeque::new(),
             usage: None,
+            #[cfg(feature = "timeline-content")]
+            content: None,
         })
+    }
+
+    // Only the person's Timeline, its watch and a fresh search scan opt in.
+    // Delivery also opens Transcript, including at nonzero handoff offsets.
+    #[cfg(feature = "timeline-content")]
+    pub(crate) fn enable_content(&mut self, home: &Path, session: &Session) -> bool {
+        if self.offset != 0 || self.runtime != session.runtime {
+            return false;
+        }
+        self.content = content::Jsonl::open(home, session, self.identity);
+        self.content.is_some()
     }
 
     /// Start an append-only watch immediately before a new handoff. Capture
@@ -229,6 +246,20 @@ impl Transcript {
         Ok(false)
     }
 
+    fn decode(&mut self, record: &Value) -> Vec<Event> {
+        #[cfg(feature = "timeline-content")]
+        if let Some(reader) = &mut self.content {
+            let position = self.offset - self.record.len() as u64;
+            if let Ok(events) = reader.select(position, record, &mut self.codex_context) {
+                return events;
+            }
+            // Do not retry a broken content edge on every subsequent line.
+            // The native file, anchor and reducer never stopped advancing.
+            self.content = None;
+        }
+        native_events(self.runtime, record, &mut self.codex_context)
+    }
+
     fn next(&mut self, until: u64) -> io::Result<Option<Change>> {
         loop {
             if let Some(change) = self.changes.pop_front() {
@@ -247,13 +278,7 @@ impl Transcript {
                 {
                     usage.push(value);
                 }
-                let events = match self.runtime {
-                    Runtime::Claude => claude::events(&record),
-                    Runtime::Codex => codex::events(&record, &mut self.codex_context),
-                    Runtime::Acp => acp::events(&record),
-                    _ => Vec::new(),
-                };
-                for event in events {
+                for event in self.decode(&record) {
                     if let Some(change) = self.reduced.apply(event, ts) {
                         self.changes.push_back(change);
                     }
@@ -361,6 +386,15 @@ impl Transcript {
         }
         self.remember_offset()?;
         Ok(batch.into_values().collect())
+    }
+}
+
+fn native_events(runtime: Runtime, record: &Value, codex: &mut codex::Context) -> Vec<Event> {
+    match runtime {
+        Runtime::Claude => claude::events(record),
+        Runtime::Codex => codex::events(record, codex),
+        Runtime::Acp => acp::events(record),
+        _ => Vec::new(),
     }
 }
 
@@ -472,6 +506,7 @@ struct Change {
     position: u64,
 }
 
+#[derive(PartialEq)]
 enum Event {
     Item(TimelineKind),
     Call {
@@ -485,6 +520,7 @@ enum Event {
     },
 }
 
+#[derive(PartialEq)]
 struct ToolResult {
     failed: bool,
     output: Option<String>,
