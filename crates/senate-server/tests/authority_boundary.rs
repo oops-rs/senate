@@ -13,7 +13,7 @@ use senate_core::{
 use senate_server::{Authenticate, Server, ServerConfig};
 use std::sync::{
     Arc,
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 use tokio::sync::Notify;
 
@@ -21,6 +21,8 @@ use tokio::sync::Notify;
 struct Directory {
     revoked: AtomicBool,
     pause: AtomicBool,
+    call: AtomicUsize,
+    pause_at: AtomicUsize,
     observed: Notify,
     resume: Notify,
 }
@@ -30,10 +32,15 @@ impl Authenticate for Directory {
         if token == "robot" {
             return Some(name("robot"));
         }
+        if token == common::BOB {
+            return Some(name("bob"));
+        }
         if token != ALICE || self.revoked.load(Ordering::SeqCst) {
             return None;
         }
-        if self.pause.swap(false, Ordering::SeqCst) {
+        if self.pause.swap(false, Ordering::SeqCst)
+            || self.call.fetch_add(1, Ordering::SeqCst) + 1 == self.pause_at.load(Ordering::SeqCst)
+        {
             self.observed.notify_one();
             self.resume.notified().await;
         }
@@ -199,5 +206,62 @@ async fn revoked_speaker_cannot_archive_after_a_stale_lookup() {
     assert_eq!(s.running.hub.head(&committee()).await.unwrap(), note.seq);
     auth.revoked.store(false, Ordering::SeqCst);
     assert!(archive().await.unwrap().status().is_success());
+    s.running.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn privatizing_while_the_first_frame_is_pending_also_stops_replay() {
+    use senate_core::api;
+    let mut roster = common::roster();
+    roster.speaker = Some("senator::bob".parse().unwrap());
+    let (auth, s) = start_with_roster(roster).await;
+    s.running.hub.append(common::note("public")).await.unwrap();
+    // Extractor, Watch admission, initial office frame.
+    auth.pause_at.store(3, Ordering::SeqCst);
+    let reader = async {
+        s.request(Method::GET, &api::stream_path(&committee()), ALICE)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap()
+    };
+    let change = async {
+        auth.observed.notified().await;
+        let vis = api::SetCommitteeVisibility {
+            private: true,
+            members: Some(vec![name("bob")]),
+            id: EventId::new(),
+        };
+        s.request(
+            Method::PUT,
+            &api::committee_visibility_path(&committee()),
+            common::BOB,
+        )
+        .json(&vis)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+        s.running
+            .hub
+            .append(NewEvent::new(
+                committee(),
+                Kind::Note,
+                person_addr("bob"),
+                "after",
+            ))
+            .await
+            .unwrap();
+        auth.resume.notify_one();
+    };
+    let (bytes, ()) = tokio::time::timeout(common::WAIT, async { tokio::join!(reader, change) })
+        .await
+        .unwrap();
+    assert!(bytes.is_empty());
     s.running.shutdown().await.unwrap();
 }

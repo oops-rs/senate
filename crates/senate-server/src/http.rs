@@ -2376,6 +2376,7 @@ async fn stream(
         sse::Access::Committee {
             person: person.0,
             senator: agent.filter(|_| watch_conferences),
+            caller: caller.0,
         },
     );
     let mut response = Sse::new(feed).into_response();

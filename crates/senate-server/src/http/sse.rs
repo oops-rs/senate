@@ -32,6 +32,8 @@ pub(crate) enum Access {
     Committee {
         person: Name,
         senator: Option<SenatorName>,
+        /// The committee the caller acts from, as admitted at open.
+        caller: Option<CommitteeId>,
     },
     Conference {
         person: Name,
@@ -91,6 +93,21 @@ fn ping_frame() -> sse::Event {
 }
 
 impl Feed {
+    /// Whether the reader may still see this committee. Visibility and
+    /// membership can change while a frame is pending; nothing, the office
+    /// included, is released once they no longer admit the reader.
+    async fn admitted(&self) -> bool {
+        match &self.access {
+            Access::Committee { person, caller, .. } => self
+                .hub
+                .can_access_committee(person, &self.committee, caller.as_ref())
+                .await
+                .unwrap_or(false),
+            // Rechecked per event in `frame`, with the room's own rules.
+            Access::Conference { .. } => true,
+        }
+    }
+
     async fn frame(&self, event: &Event) -> Option<sse::Event> {
         match &self.access {
             Access::Committee { person, .. } if ServerHub::is_secretary_notice(event) => {
@@ -131,6 +148,7 @@ impl Feed {
                 && let Access::Committee {
                     person,
                     senator: Some(senator),
+                    ..
                 } = &self.access
             {
                 changes.borrow_and_update();
@@ -243,6 +261,9 @@ pub(crate) fn feed(
         if let Some(auth) = &proof
             && !auth.valid(|| feed.hub.roster_now()).await
         {
+            return None;
+        }
+        if !feed.admitted().await {
             return None;
         }
         Some((Ok(frame), (feed, proof)))
