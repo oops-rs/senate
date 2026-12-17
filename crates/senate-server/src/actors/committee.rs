@@ -135,7 +135,8 @@ pub(crate) enum CommitteeMsg {
     PresenceTick,
     /// Record activity and re-evaluate the lease in seat-change order.
     Heartbeat(Heartbeat, RpcReplyPort<Result<bool, LogError>>),
-    IsUnseated(SenatorName, RpcReplyPort<bool>),
+    /// The seq of the current explicit unseat, if any.
+    IsUnseated(SenatorName, RpcReplyPort<Option<Seq>>),
     RetiredSeats(RpcReplyPort<Vec<(SenatorName, Seq)>>),
     /// Whether the committee is archived: the seq it was archived at.
     IsArchived(RpcReplyPort<Option<Seq>>),
@@ -1500,7 +1501,11 @@ impl Actor for CommitteeActor {
                 reply_or_log(reply, state.heartbeat(heartbeat).await);
             }
             CommitteeMsg::IsUnseated(senator, reply) => {
-                reply_or_log(reply, state.seats.is_unseated(&senator));
+                let unseated_at = match state.seats.status(&senator) {
+                    Some((seq, CommitteeSeatAction::Unseat)) => Some(seq),
+                    _ => None,
+                };
+                reply_or_log(reply, unseated_at);
             }
             CommitteeMsg::RetiredSeats(reply) => {
                 let mut seats: Vec<_> = state

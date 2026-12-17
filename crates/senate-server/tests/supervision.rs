@@ -409,6 +409,67 @@ async fn shutdown_ends_open_streams() {
 }
 
 #[tokio::test]
+async fn retrying_an_unseat_after_a_lost_ack_finishes_alias_cleanup_once() {
+    use senate_core::api::CommitteeSeatInfo;
+    use serde_json::json;
+
+    let store = Arc::new(Faulty::default());
+    let server = TestServer::start_configured(store.clone(), |config| {
+        config.roster.agents = vec![seated("claude-review", "alice")];
+    })
+    .await;
+    let c = committee();
+    let alias = path("reviewer");
+    let hub = &server.running.hub;
+    server
+        .request(Method::PUT, "/v1/aliases/claude-review", ALICE)
+        .json(&json!({"alias":alias,"committee":c}))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    let route = senate_core::api::committee_seat_path(&c);
+    let request =
+        json!({"id":senate_core::EventId::new(),"action":"unseat","senator":"claude-review"});
+    let unseat = || {
+        server
+            .request(Method::PUT, &route, ALICE)
+            .json(&request)
+            .send()
+    };
+    store.arm(LOSE_ACK_AFTER_COMMIT);
+    api_error(
+        unseat().await.unwrap(),
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "internal",
+    )
+    .await;
+    assert_eq!(
+        hub.aliases().await.unwrap().get(&c, &alias),
+        Some(&path("claude-review"))
+    );
+    let retry = unseat()
+        .await
+        .unwrap()
+        .json::<CommitteeSeatInfo>()
+        .await
+        .unwrap();
+    assert!(retry.duplicate);
+    assert_eq!(hub.aliases().await.unwrap().get(&c, &alias), None);
+    assert_eq!(retry.removed_aliases, [alias]);
+    let again = unseat()
+        .await
+        .unwrap()
+        .json::<CommitteeSeatInfo>()
+        .await
+        .unwrap();
+    assert!(again.removed_aliases.is_empty());
+    assert_eq!(hub.head(&c).await.unwrap(), retry.seq);
+    server.running.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn a_writer_rebuilds_the_seat_fence_after_a_lost_commit_ack() {
     use senate_core::api::{
         CommitteeSeatInfo, CommitteeSeatStatus, SetCommitteeSeat, committee_seat_path,

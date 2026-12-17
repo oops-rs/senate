@@ -786,6 +786,12 @@ impl ServerHub {
                 "{person} cannot set an alias for {primary}"
             )));
         }
+        // Serialize this fence check with cleanup of an unacknowledged unseat.
+        if self.is_explicitly_unseated(&committee, primary).await? {
+            return Err(HubError::Rejected(format!(
+                "{primary} must explicitly join {committee} before taking an alias"
+            )));
+        }
         let alias = request.alias;
         let qualified = |alias: &SenatorName| QualifiedAlias {
             committee: committee.clone(),
@@ -870,12 +876,12 @@ impl ServerHub {
         Ok(())
     }
 
-    /// Remove every alias standing for `primary` on `committee`. Returns the
-    /// removed alias names (sorted), empty when none existed.
-    pub(crate) async fn remove_all_aliases_on_committee(
+    /// Release aliases only while this exact unseat is still current.
+    async fn remove_all_aliases_on_committee(
         &self,
         committee: &CommitteeId,
         primary: &SenatorName,
+        unseat_id: &EventId,
     ) -> Result<Vec<SenatorName>, HubError> {
         let mut aliases = self.aliases.write().await;
         let to_remove: Vec<SenatorName> = aliases
@@ -884,6 +890,19 @@ impl ServerHub {
             .map(|q| q.alias)
             .collect();
         if to_remove.is_empty() {
+            return Ok(Vec::new());
+        }
+        // A join and a later unseat with keep_alias can leave the seat
+        // retired again. Check the current event under the alias write lock
+        // so a binding from the next join cannot slip in before removal.
+        let Some(seq) = self.unseated_at(committee, primary).await? else {
+            return Ok(Vec::new());
+        };
+        if self
+            .get(committee, seq)
+            .await?
+            .is_none_or(|event| event.id != *unseat_id)
+        {
             return Ok(Vec::new());
         }
         let mut next = aliases.clone();
@@ -1814,6 +1833,14 @@ impl ServerHub {
         committee: &CommitteeId,
         senator: &SenatorName,
     ) -> Result<bool, HubError> {
+        Ok(self.unseated_at(committee, senator).await?.is_some())
+    }
+
+    async fn unseated_at(
+        &self,
+        committee: &CommitteeId,
+        senator: &SenatorName,
+    ) -> Result<Option<Seq>, HubError> {
         self.ask_writer(committee, |reply| {
             CommitteeMsg::IsUnseated(senator.clone(), reply)
         })
@@ -2210,23 +2237,21 @@ impl ServerHub {
             })
             .await?
             .map_err(log_error)?;
-        if info.duplicate {
-            return Ok(info);
-        }
-        if info.action == senate_core::CommitteeSeatAction::Join {
-            self.name_session(committee, &info.senator, None).await;
-            if fresh {
-                let _ = self.joins.send((committee.clone(), info.senator.clone()));
-            }
-        } else {
-            if let Err(error) = self.close_gone_seat_questions(committee).await {
+        if !info.duplicate {
+            if info.action == senate_core::CommitteeSeatAction::Join {
+                self.name_session(committee, &info.senator, None).await;
+                if fresh {
+                    let _ = self.joins.send((committee.clone(), info.senator.clone()));
+                }
+            } else if let Err(error) = self.close_gone_seat_questions(committee).await {
                 tracing::warn!(%committee, %error, "closing gone seat questions on unseat failed");
             }
-            if !request.keep_alias {
-                info.removed_aliases = self
-                    .remove_all_aliases_on_committee(committee, &info.senator)
-                    .await?;
-            }
+        }
+        // A lost commit acknowledgement can leave the original cleanup pending.
+        if request.action == senate_core::CommitteeSeatAction::Unseat && !request.keep_alias {
+            info.removed_aliases = self
+                .remove_all_aliases_on_committee(committee, &info.senator, &request.id)
+                .await?;
         }
         Ok(info)
     }

@@ -47,6 +47,42 @@ fn change(senator: &str, action: CommitteeSeatAction) -> SetCommitteeSeat {
 }
 
 #[tokio::test]
+async fn an_earlier_unseat_cannot_release_an_alias_kept_by_a_later_unseat() {
+    let server = TestServer::start_configured(Arc::new(MemoryStore::new()), |config| {
+        config.roster.agents = vec![seated(PRIMARY, "alice")];
+    })
+    .await;
+    let bind = |alias: &str| {
+        server
+            .request(Method::PUT, &format!("/v1/aliases/{PRIMARY}"), ALICE)
+            .json(&serde_json::json!({"alias":alias,"committee":committee()}))
+            .send()
+    };
+    let first = change(PRIMARY, CommitteeSeatAction::Unseat);
+    change_seat(&server, ALICE, &first).await;
+    change_seat(&server, ALICE, &change(PRIMARY, CommitteeSeatAction::Join)).await;
+    assert_eq!(bind("reviewer").await.unwrap().status(), StatusCode::OK);
+    let mut second = change(PRIMARY, CommitteeSeatAction::Unseat);
+    second.keep_alias = true;
+    let latest = change_seat(&server, ALICE, &second).await;
+    let retry = change_seat(&server, ALICE, &first).await;
+    assert!(retry.duplicate);
+    assert_eq!(retry.seq, latest.seq);
+    assert!(retry.removed_aliases.is_empty());
+    let aliases = server.running.hub.aliases().await.unwrap();
+    assert_eq!(
+        aliases.get(&committee(), &path("reviewer")),
+        Some(&path(PRIMARY))
+    );
+    assert_eq!(
+        bind("replacement").await.unwrap().status(),
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(server.running.hub.aliases().await.unwrap(), aliases);
+    server.running.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn unseating_an_alias_retires_one_seat_until_an_explicit_join() {
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("senate.db");
