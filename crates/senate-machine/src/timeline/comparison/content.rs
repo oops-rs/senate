@@ -5,12 +5,15 @@ use super::*;
 use crate::context::{self, AuthorizedTranscriptSource, ResolvedSessionSource};
 use crate::timeline::content::{agy_step, directory, events};
 use agentamer::transcript::{
-    ContentCursor, ContentPage, ContentRecord, Error, Kind, Limits, Transcript as Native,
+    AgyFollow, ContentCursor, ContentPage, ContentRecord, Error, Kind, Limits, Transcript as Native,
 };
 
 pub(super) struct Shadow {
     source: Box<AuthorizedTranscriptSource>,
     live: ContentCursor,
+    // Opt-in for agy: follow revisions of pending and recent steps, as a
+    // Watch does, instead of a plain forward poll.
+    follow: Option<AgyFollow>,
     fold: Reducer,
     cwd: Option<String>,
     /// Agy steps rechecked on each poll. Any width but two needs fresh cursors.
@@ -30,11 +33,17 @@ impl Shadow {
         Ok(Self {
             source: Self::resolve(f)?,
             live: ContentCursor::default(),
+            follow: None,
             fold: Reducer::default(),
             cwd: None,
             agy_window: 2,
             items: BTreeMap::new(),
         })
+    }
+
+    pub fn following(mut self) -> Self {
+        self.follow = (self.source.identity.runtime == Runtime::Agy).then(AgyFollow::default);
+        self
     }
 
     // Check the trusted registration again at every boundary, even when a
@@ -67,6 +76,7 @@ impl Shadow {
             Err(Error::Reset | Error::SessionMismatch | Error::InvalidSource)
         ) {
             self.live = ContentCursor::default();
+            self.follow = self.follow.take().map(|_| AgyFollow::default());
             self.items.clear();
             self.fold = Reducer::default();
             self.cwd = None;
@@ -74,9 +84,19 @@ impl Shadow {
         result
     }
 
+    // Authorize once per refresh, as a Watch tick or search slice does.
     fn drain(&mut self, f: &Fixture, limits: Limits) -> Result<bool, Error> {
+        let reader = self.reader(f)?;
+        while let Some(follow) = &self.follow {
+            let changes = reader.content().poll_agy(follow, None, limits)?;
+            self.apply(&changes.records);
+            self.follow = Some(changes.next);
+            if !changes.more {
+                return Ok(false);
+            }
+        }
         loop {
-            let page = self.reader(f)?.content().poll(&self.live, limits)?;
+            let page = reader.content().poll(&self.live, limits)?;
             self.check(&page)?;
             self.apply(&page.records);
             self.live = page.next;
@@ -149,7 +169,8 @@ impl Shadow {
         let runtime = self.source.identity.runtime;
         for row in records.chunk_by(|a, b| a.event.position == b.event.position) {
             let first = &row[0];
-            if first.event.sidechain {
+            // As the Timeline does: Codex shows a selected child file.
+            if first.event.sidechain && runtime != Runtime::Codex {
                 continue;
             }
             if runtime == Runtime::Agy {

@@ -599,7 +599,8 @@ fn native_source_gaps_are_detectable_before_cutover() {
     compare_page(&f, &view, Tail, None, MAX_ITEMS);
 
     // Codex scope is inherited even when the selected file itself describes
-    // a child. Existing Timeline shows the file, this projection excludes it.
+    // a child. Agentamer marks its records as a sidechain; the Timeline, and
+    // this projection with it, still shows the selected file.
     let f = Fixture::new(Runtime::Codex);
     fs::write(&f.path, []).unwrap();
     f.append(&[json!({"type":"session_meta","payload":{"id":ID,"parent_thread_id":"parent"}})]);
@@ -609,7 +610,10 @@ fn native_source_gaps_are_detectable_before_cutover() {
     assert!(f.page(Tail, None, 1).items == f.read_page(Tail, None, 1, true).items);
     assert!(SELECTED.get() >= 1);
     assert_eq!(hits(&indexed(&f), &f.session.session_id, "child").len(), 1);
-    assert!(Shadow::reverse(&f, ONE).unwrap().items.is_empty());
+    let view = Shadow::reverse(&f, ONE).unwrap();
+    assert!(view.items.values().eq(f.page(Tail, None, 1).items.iter()));
+    let latest = view.reader(&f).unwrap().content().latest(ONE).unwrap();
+    assert!(latest.records.iter().all(|r| r.event.sidechain));
 
     // The typed agy result can carry a cwd absent from the original input.
     // Content pages expose it as a working-directory block.

@@ -12,6 +12,8 @@ use std::{io::Write, time::Instant};
 #[cfg(feature = "transcript-content")]
 mod content;
 #[cfg(feature = "transcript-content")]
+mod parity;
+#[cfg(feature = "transcript-content")]
 mod tests;
 
 struct Fixture {
@@ -137,6 +139,204 @@ fn measure() {
         assert!(*kind == 0 && *body == format!("{i:04}{}", "x".repeat(4092)));
     }
     println!("runtime={runtime:?} reader={reader} count={count} micros={micros}");
+}
+
+impl Fixture {
+    // One mixed turn: a prompt, reasoning, a shell call with its result and
+    // a reply, so complex rows are compared as well as plain messages.
+    fn turn(&self, i: i64) {
+        let prompt = format!("{i:04}{}", "x".repeat(4092));
+        let (thought, reply) = ("r".repeat(512), "a".repeat(1024));
+        let out = format!("{i:04}{}", "o".repeat(1020));
+        let cmd = format!("echo {i}");
+        match self.session.runtime {
+            Runtime::Codex => self.append(&[
+                json!({"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":prompt}]}}),
+                json!({"type":"response_item","payload":{"type":"reasoning","summary":[{"type":"summary_text","text":thought}],"encrypted_content":"e".repeat(512)}}),
+                json!({"type":"response_item","payload":{"type":"function_call","name":"exec_command","call_id":format!("call-{i}"),"arguments":json!({"cmd":cmd}).to_string()}}),
+                json!({"type":"response_item","payload":{"type":"function_call_output","call_id":format!("call-{i}"),"output":format!("Process exited with code 0\n{out}")}}),
+                json!({"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":reply}]}}),
+            ]),
+            Runtime::Claude => self.append(&[
+                json!({"type":"user","message":{"role":"user","content":prompt}}),
+                json!({"type":"assistant","message":{"role":"assistant","content":[{"type":"thinking","thinking":thought},{"type":"tool_use","id":format!("toolu-{i}"),"name":"Bash","input":{"command":cmd}}]}}),
+                json!({"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":format!("toolu-{i}"),"content":out}]},"toolUseResult":{"stdout":out,"stderr":""}}),
+                json!({"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":reply}]}}),
+            ]),
+            Runtime::Agy => {
+                let conn = self.db.as_ref().unwrap();
+                db::user(conn, 3 * i, 4, &prompt);
+                db::planner(conn, 3 * i + 1, &reply, &thought);
+                let args = json!({"CommandLine":cmd,"Cwd":"/tmp/fixtures"}).to_string();
+                db::tool(conn, 3 * i + 2, 3, "run_command", &args, Some(db::shell_result(0, &out)));
+            }
+            Runtime::Acp => unreachable!(),
+        }
+    }
+}
+
+// Mark a phase for an optional read counter preloaded with
+// DYLD_INSERT_LIBRARIES. It counts the bytes read(2) and pread(2) return
+// from the transcript source and reports them at each marker.
+fn mark(label: &str) {
+    // One write(2), so the counter sees the whole marker.
+    let line = format!("BENCH-MARK {label}\n");
+    std::io::stderr().write_all(line.as_bytes()).unwrap();
+}
+
+// One harness, path and reader per process. SENATE_BENCH_READER=build
+// measures the build's own path: default features read twice and compare,
+// --no-default-features reads natively. SENATE_BENCH_READER=agentamer
+// derives the same output from Agentamer 0.3.2 content alone (default
+// build). SENATE_BENCH_RUNTIME=codex|claude|agy,
+// SENATE_BENCH_PATH=page|watch|search, SENATE_BENCH_TURNS (default 240).
+// The digest must match across readers wherever the reader can produce it.
+#[test]
+#[ignore = "synthetic path measurement"]
+fn measure_paths() {
+    use sha2::{Digest, Sha256};
+    let runtime = match std::env::var("SENATE_BENCH_RUNTIME").as_deref() {
+        Ok("claude") => Runtime::Claude,
+        Ok("agy") => Runtime::Agy,
+        Ok("codex") | Err(_) => Runtime::Codex,
+        _ => panic!("unknown runtime"),
+    };
+    let path = std::env::var("SENATE_BENCH_PATH").unwrap_or_else(|_| "page".into());
+    let reader = std::env::var("SENATE_BENCH_READER").unwrap_or_else(|_| "build".into());
+    let turns: i64 = std::env::var("SENATE_BENCH_TURNS").map_or(240, |n| n.parse().unwrap());
+    let f = Fixture::new(runtime);
+    for i in 0..turns {
+        f.turn(i);
+    }
+    let mut digest = Sha256::new();
+    let mut appends = std::time::Duration::ZERO;
+    let mut idle = std::time::Duration::ZERO;
+    let mut initial = None;
+    mark("setup");
+    let start = Instant::now();
+    // Drain the history, time ten single-turn appends, then one idle poll.
+    let mut follow = |poll: &mut dyn FnMut()| {
+        poll();
+        initial = Some(start.elapsed());
+        mark("initial");
+        for i in turns..turns + 10 {
+            f.turn(i);
+            mark("append-setup");
+            let at = Instant::now();
+            poll();
+            appends += at.elapsed();
+            mark("append");
+        }
+        let at = Instant::now();
+        poll();
+        idle = at.elapsed();
+        mark("idle");
+    };
+    let count = match (reader.as_str(), path.as_str()) {
+        ("build", "page") => {
+            let page = f.read_page(TimelineDirection::Tail, None, MAX_ITEMS, true);
+            digest.update(serde_json::to_vec(&page.items).unwrap());
+            digest.update(serde_json::to_vec(&page.turns).unwrap());
+            page.items.len()
+        }
+        ("build", "watch") => {
+            let mut items = BTreeMap::new();
+            let mut drain = |poll: &mut dyn FnMut() -> Vec<TimelineItem>| loop {
+                let batch = poll();
+                if batch.is_empty() {
+                    break;
+                }
+                items.extend(batch.into_iter().map(|item| (item.seq, item)));
+            };
+            if runtime == Runtime::Agy {
+                let mut watch = agy::Watch::open(f.path.clone(), 0).unwrap();
+                #[cfg(feature = "timeline-content")]
+                assert!(watch.enable_content(f.home.path(), &f.session));
+                follow(&mut || drain(&mut || watch.updates(&f.path).unwrap()));
+            } else {
+                let mut watch = Transcript::open(f.path.clone(), runtime).unwrap();
+                #[cfg(feature = "timeline-content")]
+                assert!(watch.enable_content(f.home.path(), &f.session));
+                follow(&mut || {
+                    drain(&mut || {
+                        let end = watch.snapshot_len().unwrap();
+                        watch.updates(end, 0).unwrap()
+                    });
+                });
+            }
+            let items: Vec<_> = items.into_values().collect();
+            digest.update(serde_json::to_vec(&items).unwrap());
+            items.len()
+        }
+        ("build", "search") => {
+            let mut index = Index::open(f.home.path()).unwrap();
+            while index.refresh_one(&f.session).unwrap().1 {}
+            let mut query = index
+                .0
+                .prepare("SELECT seq, kind, ts, body FROM documents ORDER BY seq")
+                .unwrap();
+            let rows: Vec<(i64, i64, Option<i64>, String)> = query
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap();
+            digest.update(serde_json::to_vec(&rows).unwrap());
+            rows.len()
+        }
+        // Agentamer 0.3.2 alone, through the same Senate projection and
+        // reducer. Search covers documents only: statistics are a gap.
+        #[cfg(feature = "transcript-content")]
+        ("agentamer", "page") => {
+            let mut view = content::Shadow::open(&f).unwrap();
+            view.refresh(&f, Default::default()).unwrap();
+            let page = view.page(TimelineDirection::Tail, None, MAX_ITEMS);
+            digest.update(serde_json::to_vec(&page.items).unwrap());
+            digest.update(serde_json::to_vec(&page.turns).unwrap());
+            page.items.len()
+        }
+        #[cfg(feature = "transcript-content")]
+        ("agentamer", "watch") => {
+            let mut view = content::Shadow::open(&f).unwrap().following();
+            follow(&mut || {
+                view.refresh(&f, Default::default()).unwrap();
+            });
+            let items: Vec<_> = view.items.values().cloned().collect();
+            digest.update(serde_json::to_vec(&items).unwrap());
+            items.len()
+        }
+        #[cfg(feature = "transcript-content")]
+        ("agentamer", "search") => {
+            let mut view = content::Shadow::open(&f).unwrap();
+            view.refresh(&f, Default::default()).unwrap();
+            let rows: Vec<(i64, i64, Option<i64>, String)> = view
+                .items
+                .values()
+                .filter_map(|item| {
+                    let (kind, body) = search::text(&item.kind)?;
+                    let ts = item.ts.map(|t| t.timestamp_millis());
+                    Some((item.seq as i64, i64::from(kind), ts, body))
+                })
+                .collect();
+            digest.update(serde_json::to_vec(&rows).unwrap());
+            rows.len()
+        }
+        _ => panic!("unknown or disabled reader and path"),
+    };
+    let micros = initial.unwrap_or_else(|| start.elapsed()).as_micros();
+    if initial.is_none() {
+        mark("initial");
+    }
+    #[cfg(feature = "transcript-content")]
+    let selected = super::content::SELECTED.get();
+    #[cfg(not(feature = "transcript-content"))]
+    let selected = 0;
+    println!(
+        "runtime={runtime:?} path={path} reader={reader} turns={turns} items={count} micros={micros} append_micros={} idle_micros={} selected={selected} source={} digest={}",
+        appends.as_micros() / 10,
+        idle.as_micros(),
+        std::fs::metadata(&f.path).unwrap().len(),
+        hex::encode(&digest.finalize()[..8]),
+    );
 }
 
 #[test]
