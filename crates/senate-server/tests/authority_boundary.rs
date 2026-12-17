@@ -25,6 +25,10 @@ struct Directory {
     pause_at: AtomicUsize,
     /// The token whose lookups `pause` and `pause_at` count; Alice's if unset.
     watched: std::sync::Mutex<Option<&'static str>>,
+    /// Bob's lookups so far, and after how many his token stops working
+    /// (`0`: never).
+    bob_calls: AtomicUsize,
+    bob_until: AtomicUsize,
     observed: Notify,
     resume: Notify,
 }
@@ -35,7 +39,14 @@ impl Authenticate for Directory {
             return Some(name("robot"));
         }
         let person = match token {
-            common::BOB => name("bob"),
+            common::BOB => {
+                let call = self.bob_calls.fetch_add(1, Ordering::SeqCst) + 1;
+                let until = self.bob_until.load(Ordering::SeqCst);
+                if until != 0 && call > until {
+                    return None;
+                }
+                name("bob")
+            }
             common::CAROL => name("carol"),
             ALICE if !self.revoked.load(Ordering::SeqCst) => name("alice"),
             _ => return None,
@@ -402,3 +413,91 @@ async fn replacing_a_delegate_while_the_first_frame_is_pending_stops_the_room_st
     assert!(bytes.is_empty(), "{}", String::from_utf8_lossy(&bytes));
     s.running.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn an_admitted_answer_is_relayed_even_if_its_bearer_is_revoked_right_after() {
+    use senate_core::{Address, CommitteeId, Origin};
+    let mut roster = common::roster();
+    roster.speaker = Some("senator::alice".parse().unwrap());
+    roster.agents = vec![
+        common::seated("claude", "alice"),
+        common::seated("codex", "bob"),
+    ];
+    roster.secretaries = [(common::path("alice"), vec![common::path("claude")])]
+        .into_iter()
+        .collect();
+    let (auth, server) = start_with_roster(roster).await;
+    let ledger = CommitteeId::new("ledger").unwrap();
+    let s = &server;
+    let post = |token: &'static str, event: NewEvent| async move {
+        let response = s.post_event(token, &event).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        response.json::<AppendResponse>().await.unwrap()
+    };
+    post(
+        ALICE,
+        NewEvent::new(ledger.clone(), Kind::Note, person_addr("alice"), "opens"),
+    )
+    .await;
+    let asked = post(
+        ALICE,
+        NewEvent::new(
+            committee(),
+            Kind::Question,
+            person_addr("claude"),
+            "frozen?",
+        ),
+    )
+    .await
+    .event;
+    let origin = Origin {
+        locator: "/senate::refund-v2::senator::claude".parse().unwrap(),
+        thread: asked.seq,
+    };
+    let forwarded = post(
+        ALICE,
+        NewEvent::new(ledger.clone(), Kind::Question, Address::Speaker, "frozen?")
+            .to(common::agent_addr("codex"))
+            .with_meta(meta::ORIGIN, origin.value()),
+    )
+    .await
+    .event;
+    let answer = NewEvent::new(
+        ledger.clone(),
+        Kind::Answer,
+        common::agent_addr("codex"),
+        "since Monday",
+    )
+    .in_thread(forwarded.seq)
+    .to(Address::Speaker);
+    let relayed = || async {
+        s.running
+            .hub
+            .thread(&committee(), asked.seq)
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|e| e.kind == Kind::Answer)
+            .count()
+    };
+
+    // Bob's token works for the answer's own admission, then no longer.
+    auth.bob_until.store(
+        auth.bob_calls.load(Ordering::SeqCst) + ANSWER_LOOKUPS,
+        Ordering::SeqCst,
+    );
+    assert!(!post(common::BOB, answer.clone()).await.duplicate);
+    assert_eq!(
+        relayed().await,
+        1,
+        "a server-owned consequence of an admitted answer"
+    );
+
+    auth.bob_until.store(0, Ordering::SeqCst);
+    assert!(post(common::BOB, answer).await.duplicate);
+    assert_eq!(relayed().await, 1);
+    server.running.shutdown().await.unwrap();
+}
+
+/// The extractor's, then admission at the ledger's writer.
+const ANSWER_LOOKUPS: usize = 2;

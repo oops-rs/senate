@@ -2816,38 +2816,45 @@ impl Hub for ServerHub {
         check_may_change_state(&event).map_err(HubError::Rejected)?;
         let receipt = APPEND_RECEIPT.try_with(Arc::clone).ok();
         let appended = self.commit_scoped(event, receipt).await?;
-        if !appended.duplicate
-            && let Some(agent) = appended.event.from.as_senator()
-        {
-            self.name_session(&appended.event.committee, agent, None)
-                .await;
-        }
-        self.deliver_secretary_summon(&appended.event).await?;
-        if !appended.duplicate {
-            if self.office().is_some()
-                && let Err(e) = self.triage_deterministic_root(&appended.event).await
+        // Everything below is the server's own follow-up to a durable,
+        // admitted event. It runs without the caller's bearer: revoking it
+        // now must not strand a relay a retry would skip as a duplicate.
+        crate::auth::consequence(async {
+            if !appended.duplicate
+                && let Some(agent) = appended.event.from.as_senator()
             {
-                tracing::warn!(
-                    committee = %appended.event.committee,
-                    seq = %appended.event.seq,
-                    "deterministic root triage on append failed: {e}"
-                );
+                self.name_session(&appended.event.committee, agent, None)
+                    .await;
             }
-            if let Err(e) = self.note_offline_child_hold(&appended.event).await {
-                tracing::warn!(
-                    committee = %appended.event.committee,
-                    seq = %appended.event.seq,
-                    "offline child hold notice on append failed: {e}"
-                );
+            self.deliver_secretary_summon(&appended.event).await?;
+            if !appended.duplicate {
+                if self.office().is_some()
+                    && let Err(e) = self.triage_deterministic_root(&appended.event).await
+                {
+                    tracing::warn!(
+                        committee = %appended.event.committee,
+                        seq = %appended.event.seq,
+                        "deterministic root triage on append failed: {e}"
+                    );
+                }
+                if let Err(e) = self.note_offline_child_hold(&appended.event).await {
+                    tracing::warn!(
+                        committee = %appended.event.committee,
+                        seq = %appended.event.seq,
+                        "offline child hold notice on append failed: {e}"
+                    );
+                }
+                if let Err(e) = self.relay_answer(&appended.event).await {
+                    tracing::warn!(
+                        committee = %appended.event.committee,
+                        seq = %appended.event.seq,
+                        "relaying the answer back to where it was asked: {e}"
+                    );
+                }
             }
-            if let Err(e) = self.relay_answer(&appended.event).await {
-                tracing::warn!(
-                    committee = %appended.event.committee,
-                    seq = %appended.event.seq,
-                    "relaying the answer back to where it was asked: {e}"
-                );
-            }
-        }
+            Ok::<_, HubError>(())
+        })
+        .await?;
         Ok(appended)
     }
 
