@@ -6,7 +6,7 @@ use std::time::SystemTime;
 use chrono::{DateTime, Utc};
 use serde_json::Value;
 
-use super::{Event, agy, claude, codex, identity, open_file};
+use super::{Event, agy, codex, content, identity, open_file};
 use crate::ipc::TimelineKind;
 use crate::session::Runtime;
 
@@ -32,11 +32,11 @@ struct TitleEntry {
     runtime: Runtime,
     stamp: Option<Stamp>,
     codex_context: codex::Context,
+    /// A transcript read only through Agentamer, from the hook's path.
+    content: Option<Box<content::Jsonl>>,
     offset: u64,
     pending_line: Vec<u8>,
     title: Option<String>,
-    #[cfg(test)]
-    bytes_scanned: u64,
 }
 
 impl TitleCache {
@@ -110,17 +110,19 @@ impl TitleEntry {
             runtime,
             stamp: None,
             codex_context: codex::Context::default(),
+            content: None,
             offset: 0,
             pending_line: Vec::new(),
             title: None,
-            #[cfg(test)]
-            bytes_scanned: 0,
         }
     }
 
     fn continue_search(&mut self, path: &Path, stamp: Stamp) -> io::Result<()> {
         if self.offset == stamp.len {
             return Ok(());
+        }
+        if content::reads(self.runtime) {
+            return self.continue_content(path, stamp);
         }
         let mut file = open_file(path)?;
         if identity(&file.metadata()?) != stamp.identity {
@@ -138,10 +140,6 @@ impl TitleEntry {
                 }
             };
             self.offset += read as u64;
-            #[cfg(test)]
-            {
-                self.bytes_scanned += read as u64;
-            }
             if read == 0 || self.pending_line.last() != Some(&b'\n') {
                 return Ok(());
             }
@@ -160,9 +158,37 @@ impl TitleEntry {
         }
     }
 
+    fn continue_content(&mut self, path: &Path, stamp: Stamp) -> io::Result<()> {
+        if self.content.is_none() {
+            self.content = content::Jsonl::at_path(path, self.runtime)?;
+        }
+        let Some(reader) = &mut self.content else {
+            return Ok(());
+        };
+        loop {
+            let row = match reader.pull(stamp.len, &mut None) {
+                Ok(Some((row, boundary))) => {
+                    self.offset = boundary;
+                    row
+                }
+                Ok(None) => return Ok(()),
+                Err(error) => {
+                    // Start over: the next refresh reads the new file.
+                    self.content = None;
+                    self.offset = 0;
+                    return Err(io::Error::other(error));
+                }
+            };
+            if let Some(title) = first_line(content::row_events(self.runtime, &row)) {
+                self.title = Some(title);
+                self.content = None;
+                return Ok(());
+            }
+        }
+    }
+
     fn title_from(&mut self, record: &Value) -> Option<String> {
-        match self.runtime {
-            Runtime::Claude => claude::user_events(record, false),
+        first_line(match self.runtime {
             Runtime::Codex
                 if record["type"] == "session_meta"
                     || (record["type"] == "response_item"
@@ -171,16 +197,18 @@ impl TitleEntry {
                 codex::events(record, &mut self.codex_context)
             }
             _ => Vec::new(),
-        }
-        .into_iter()
-        .find_map(|event| match event {
-            Event::Item(TimelineKind::UserMessage { text }) => text
-                .lines()
-                .next()
-                .map(|first| first.chars().take(60).collect()),
-            _ => None,
         })
     }
+}
+
+fn first_line(events: Vec<Event>) -> Option<String> {
+    events.into_iter().find_map(|event| match event {
+        Event::Item(TimelineKind::UserMessage { text }) => text
+            .lines()
+            .next()
+            .map(|first| first.chars().take(60).collect()),
+        _ => None,
+    })
 }
 
 #[cfg(test)]
@@ -202,33 +230,24 @@ mod tests {
         let session = || vec![("test".to_string(), Runtime::Claude, path.clone())];
 
         assert!(cache.refresh(session())["test"].title.is_none());
-        let first = cache.entries[&path].bytes_scanned;
+        let first = cache.entries[&path].offset;
         assert_eq!(first, (record.len() + 1) as u64);
-        assert!(cache.refresh(session())["test"].title.is_none());
-        assert_eq!(cache.entries[&path].bytes_scanned, first);
 
+        // An unfinished line waits at the last line boundary.
         let prompt = r#"{"type":"user","message":{"content":"First prompt\ncontinued"}}"#;
         let split = prompt.len() / 2;
         write!(file, "{}", &prompt[..split]).unwrap();
-        assert!(cache.refresh(session())["test"].title.is_none());
-        assert_eq!(cache.entries[&path].offset, first + split as u64);
-        assert_eq!(cache.entries[&path].bytes_scanned, first + split as u64);
-        assert!(cache.refresh(session())["test"].title.is_none());
-        assert_eq!(cache.entries[&path].bytes_scanned, first + split as u64);
+        for _ in 0..2 {
+            assert!(cache.refresh(session())["test"].title.is_none());
+            assert_eq!(cache.entries[&path].offset, first);
+        }
         writeln!(file, "{}", &prompt[split..]).unwrap();
         assert_eq!(
             cache.refresh(session())["test"].title.as_deref(),
             Some("First prompt")
         );
-        assert_eq!(
-            cache.entries[&path].offset,
-            first + (prompt.len() + 1) as u64
-        );
-        assert_eq!(
-            cache.entries[&path].bytes_scanned,
-            first + (prompt.len() + 1) as u64
-        );
-        let titled = cache.entries[&path].bytes_scanned;
+        let titled = first + (prompt.len() + 1) as u64;
+        assert_eq!(cache.entries[&path].offset, titled);
 
         writeln!(
             file,
@@ -239,7 +258,7 @@ mod tests {
             cache.refresh(session())["test"].title.as_deref(),
             Some("First prompt")
         );
-        assert_eq!(cache.entries[&path].bytes_scanned, titled);
+        assert_eq!(cache.entries[&path].offset, titled);
 
         drop(file);
         let mut replacement = tempfile::NamedTempFile::new_in(path.parent().unwrap()).unwrap();

@@ -83,7 +83,7 @@ impl Fixture {
         let mut transcript = Transcript::open(self.path.clone(), self.session.runtime).unwrap();
         #[cfg(feature = "timeline-content")]
         if let Some((home, session)) = view {
-            assert!(transcript.enable_content(home, session));
+            assert!(transcript.enable_content(home, session, true));
         }
         transcript
             .page_for(direction, cursor, limit, Some("alex"))
@@ -266,7 +266,7 @@ fn measure_paths() {
             } else {
                 let mut watch = Transcript::open(f.path.clone(), runtime).unwrap();
                 #[cfg(feature = "timeline-content")]
-                assert!(watch.enable_content(f.home.path(), &f.session));
+                assert!(watch.enable_content(f.home.path(), &f.session, true));
                 follow(&mut || {
                     drain(&mut || {
                         let end = watch.snapshot_len().unwrap();

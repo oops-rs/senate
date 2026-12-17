@@ -212,17 +212,8 @@ impl Shadow {
             }
             for r in row {
                 let ts = r.event.timestamp.as_deref().and_then(|v| v.parse().ok());
-                // A placeholder keeps the reasoning slot, as the Timeline's
-                // native item does. Agentamer 0.3.2 supplies no text for it.
-                let placeholder = (r.event.kind == Kind::Reasoning).then(|| {
-                    Event::Item(TimelineKind::Reasoning {
-                        text: String::new(),
-                    })
-                });
-                for event in placeholder
-                    .into_iter()
-                    .chain(events(runtime, r, self.cwd.as_deref()))
-                {
+                // A placeholder keeps the reasoning slot, empty.
+                for event in events(runtime, r, self.cwd.as_deref()) {
                     if let Some(change) = self.fold.apply(event, ts) {
                         self.items.insert(change.item.seq, change.item);
                     }

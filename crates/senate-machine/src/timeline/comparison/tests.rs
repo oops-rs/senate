@@ -290,7 +290,7 @@ fn jsonl_partial_result_completes_once_across_live_and_search_cursors() {
         f.prompt(1, "later");
         let mut view = Shadow::reverse(&f, ONE).unwrap();
         let mut watch = Transcript::open(f.path.clone(), runtime).unwrap();
-        watch.enable_content(f.home.path(), &f.session);
+        watch.enable_content(f.home.path(), &f.session, true);
         let mut index = indexed(&f);
         let id = &f.session.session_id;
         let mut out = OpenOptions::new().append(true).open(&f.path).unwrap();
@@ -520,26 +520,40 @@ fn reasoning_placeholders_keep_search_positions() {
                 json!({"type":"response_item","payload":{"type":"reasoning","summary":[{"type":"summary_text","text":"hidden"}]}}),
                 json!({"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"public"}]}})
             ]),
-            Runtime::Claude=>f.append(&[json!({"type":"assistant","message":{"content":[{"type":"thinking","thinking":"hidden"},{"type":"text","text":"public"}]}})]),
+            // A provider summary from a reviewed model, as Agentamer requires,
+            // after a stored summary without a session ID.
+            Runtime::Claude=>f.append(&[
+                json!({"type":"summary","summary":"earlier","leafUuid":"leaf"}),
+                json!({"type":"assistant","sessionId":ID,"message":{"role":"assistant","model":"claude-opus-4-5","content":[{"type":"thinking","thinking":"hidden"},{"type":"text","text":"public"}]}})
+            ]),
             Runtime::Agy=>db::planner(f.db.as_ref().unwrap(),0,"public","hidden"),
             _=>unreachable!()
         }
-        let old = f.page(Tail, None, MAX_ITEMS);
+        let mut old = f.page(Tail, None, MAX_ITEMS);
         SELECTED.set(0);
         let staged = f.read_page(Tail, None, MAX_ITEMS, true);
-        assert_eq!(
-            SELECTED.get(),
-            if runtime == Runtime::Codex { 3 } else { 1 }
+        assert!(
+            matches!(&staged.items[0].kind, TimelineKind::Reasoning { text } if text == "hidden")
         );
+        if runtime == Runtime::Claude {
+            // Only the authorized Timeline shows the summary. The hook's
+            // path keeps the slot hidden.
+            assert_eq!(old.items.len(), 1);
+            old.items.insert(0, staged.items[0].clone());
+        } else {
+            assert_eq!(
+                SELECTED.get(),
+                if runtime == Runtime::Codex { 3 } else { 1 }
+            );
+        }
         assert!(
             old.items == staged.items,
             "{runtime:?} hidden positions changed"
         );
         let view = Shadow::reverse(&f, ONE).unwrap();
         assert_eq!(old.items.len(), 2);
-        assert!(matches!(old.items[0].kind, TimelineKind::Reasoning { .. }));
         // JSONL placeholders and agy's reserved slot keep the reply's seq.
-        // Agentamer 0.3.2 has no agy placeholder, so its slot stays empty.
+        // Agentamer has no agy placeholder, so its slot stays empty.
         assert_eq!(
             view.items.len(),
             if runtime == Runtime::Agy { 1 } else { 2 }
@@ -552,29 +566,6 @@ fn reasoning_placeholders_keep_search_positions() {
         let hit = hits(&index, id, "public");
         assert_eq!(hit[0].seq, old.items[1].seq);
         assert_eq!(reply.seq, hit[0].seq);
-    }
-}
-
-#[test]
-fn claude_reasoning_must_align_at_the_original_block_index() {
-    let f = Fixture::new(Runtime::Claude);
-    let mut row = json!({"type":"assistant","message":{"content":[{"type":"thinking","thinking":"hidden"},{"type":"text","text":"visible"}]}});
-    f.append(&[row.clone()]);
-    for expected in [1, 0] {
-        let mut reader = crate::timeline::content::Jsonl::open(
-            f.home.path(),
-            &f.session,
-            identity(&fs::metadata(&f.path).unwrap()),
-            0,
-        )
-        .unwrap();
-        SELECTED.set(0);
-        let mut context = codex::Context::default();
-        let events = reader.select(0, &row, &mut context).unwrap();
-        assert!(events == native_events(Runtime::Claude, &row, &mut context));
-        assert_eq!(SELECTED.get(), expected);
-        // Same visible text, different reasoning slot between physical reads.
-        row["message"]["content"].as_array_mut().unwrap().reverse();
     }
 }
 
@@ -681,14 +672,15 @@ fn metadata_cursor_and_uncommitted_content_replay_are_independent() {
 
 #[test]
 fn staged_watch_and_index_keep_native_positions_across_content_pages_and_reset() {
-    for runtime in [Runtime::Claude, Runtime::Codex] {
+    {
+        let runtime = Runtime::Codex;
         let f = Fixture::new(runtime);
         for i in 0..305 {
             f.prompt(i, "needle");
         }
         let mut control = Transcript::open(f.path.clone(), runtime).unwrap();
         let mut staged = Transcript::open(f.path.clone(), runtime).unwrap();
-        assert!(staged.enable_content(f.home.path(), &f.session));
+        assert!(staged.enable_content(f.home.path(), &f.session, true));
         let end = control.snapshot_len().unwrap();
         for size in [MAX_ITEMS, 5, 0] {
             let expected = control.updates(end, 0).unwrap();
@@ -699,11 +691,7 @@ fn staged_watch_and_index_keep_native_positions_across_content_pages_and_reset()
         // A noncanonical string is projected as assistant text by Agentamer,
         // but occupies no Timeline position. Fallback must not renumber
         // the subsequent valid update or lose it on checkpoint resume.
-        match runtime {
-            Runtime::Claude => f.append(&[json!({"type":"assistant","message":{"content":"omitted"}})]),
-            Runtime::Codex => f.append(&[json!({"type":"response_item","payload":{"type":"message","role":"assistant","content":"omitted"}})]),
-            _=>unreachable!()
-        }
+        f.append(&[json!({"type":"response_item","payload":{"type":"message","role":"assistant","content":"omitted"}})]);
         f.prompt(305, "last");
         let end = staged.refreshed_len(&f.path, runtime).unwrap().unwrap();
         let delta = staged.updates(end, 305).unwrap();
@@ -736,7 +724,7 @@ fn staged_watch_and_index_keep_native_positions_across_content_pages_and_reset()
                 .resume_search(serde_json::from_slice(&checkpoint).unwrap())
                 .unwrap()
         );
-        assert!(resumed.enable_content(f.home.path(), &f.session));
+        assert!(resumed.enable_content(f.home.path(), &f.session, true));
         f.prompt(306, "resumed");
         let resumed_end = resumed.snapshot_len().unwrap();
         assert!(
@@ -1046,47 +1034,27 @@ fn agy_irrelevant_metadata_and_equivalent_status_do_not_reset() {
 
 #[test]
 fn stale_plain_message_cannot_override_native_scope_or_injection() {
-    for runtime in [Runtime::Codex, Runtime::Claude] {
-        let f = Fixture::new(runtime);
-        f.prompt(0, "same");
-        let lines = fs::read_to_string(&f.path).unwrap();
-        let original = lines.lines().last().unwrap();
-        let position = lines.rfind(original).unwrap() as u64;
-        let mut context = codex::Context::default();
-        if runtime == Runtime::Codex {
-            codex::events(
-                &serde_json::from_str(lines.lines().next().unwrap()).unwrap(),
-                &mut context,
-            );
-        }
-        let mut check = |raw: Value| {
-            let mut reader = crate::timeline::content::Jsonl::open(
-                f.home.path(),
-                &f.session,
-                identity(&fs::metadata(&f.path).unwrap()),
-                0,
-            )
-            .unwrap();
-            let got = reader.select(position, &raw, &mut context).unwrap();
-            assert!(got == native_events(runtime, &raw, &mut context));
-        };
-        let mut raw: Value = serde_json::from_str(original).unwrap();
-        if runtime == Runtime::Codex {
-            raw["payload"]["thread_id"] = json!("foreign");
-            check(raw);
-        } else {
-            for flag in [
-                "isMeta",
-                "isVisibleInTranscriptOnly",
-                "isCompactSummary",
-                "isSidechain",
-            ] {
-                raw[flag] = json!(true);
-                check(raw.clone());
-                raw[flag] = json!(false);
-            }
-        }
-    }
+    let f = Fixture::new(Runtime::Codex);
+    f.prompt(0, "same");
+    let lines = fs::read_to_string(&f.path).unwrap();
+    let original = lines.lines().last().unwrap();
+    let position = lines.rfind(original).unwrap() as u64;
+    let mut context = codex::Context::default();
+    codex::events(
+        &serde_json::from_str(lines.lines().next().unwrap()).unwrap(),
+        &mut context,
+    );
+    let mut reader = crate::timeline::content::Jsonl::open(
+        f.home.path(),
+        &f.session,
+        identity(&fs::metadata(&f.path).unwrap()),
+        0,
+    )
+    .unwrap();
+    let mut raw: Value = serde_json::from_str(original).unwrap();
+    raw["payload"]["thread_id"] = json!("foreign");
+    let got = reader.select(position, &raw, &mut context).unwrap();
+    assert!(got == native_events(Runtime::Codex, &raw, &mut context));
 }
 
 // The same append feeds both warmed readers. Alternate which one observes
@@ -1140,4 +1108,57 @@ fn agy_steps_the_reader_cannot_decode_keep_the_native_notice() {
         &view.items.values().last().unwrap().kind,
         TimelineKind::Notice { text, .. } if text == "Unsupported Antigravity record"
     ));
+}
+
+// A checkpoint the native reader wrote has revision 2 and no Agentamer
+// cursor. Either rebuilds once at Agentamer's positions, then resumes.
+#[test]
+fn claude_search_rebuilds_native_checkpoints_once() {
+    let f = Fixture::new(Runtime::Claude);
+    f.append(&[json!({"type":"assistant","message":{"content":[{"type":"redacted_thinking","data":"x"},{"type":"text","text":"needle"}]}})]);
+    let mut index = indexed(&f);
+    let id = &f.session.session_id;
+    // The redacted block keeps Agentamer's slot.
+    assert_eq!(hits(&index, id, "needle")[0].seq, 2);
+    let legacy = |index: &Index, revision: u32| {
+        let (stamp, checkpoint): (Vec<u8>, Vec<u8>) = index
+            .0
+            .query_row(
+                "SELECT stamp, checkpoint FROM sources WHERE session_id=?1",
+                [id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        let mut stamp: Value = serde_json::from_slice(&stamp).unwrap();
+        stamp["parser_revision"] = json!(revision);
+        let mut checkpoint: Value = serde_json::from_slice(&checkpoint).unwrap();
+        assert!(
+            checkpoint
+                .as_object_mut()
+                .unwrap()
+                .remove("cursor")
+                .is_some()
+        );
+        index
+            .0
+            .execute(
+                "UPDATE sources SET stamp=?2, checkpoint=?3 WHERE session_id=?1",
+                rusqlite::params![
+                    id,
+                    serde_json::to_vec(&stamp).unwrap(),
+                    serde_json::to_vec(&checkpoint).unwrap()
+                ],
+            )
+            .unwrap();
+    };
+    for (revision, prompt, seq) in [(3, "second", 3), (2, "third", 4)] {
+        legacy(&index, revision);
+        f.prompt(0, prompt);
+        assert_eq!(index.refresh_one(&f.session).unwrap(), (true, false));
+        assert_eq!(hits(&index, id, "needle")[0].seq, 2);
+        assert_eq!(hits(&index, id, prompt)[0].seq, seq);
+    }
+    f.prompt(0, "resumed");
+    assert_eq!(index.refresh_one(&f.session).unwrap(), (true, false));
+    assert_eq!(hits(&index, id, "resumed")[0].seq, 5);
 }

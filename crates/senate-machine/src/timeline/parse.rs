@@ -44,31 +44,11 @@ pub(super) fn delivered_only(text: &str) -> Vec<Event> {
     }
 }
 
-/// Strip an outer `<USER_REQUEST>...</USER_REQUEST>` wrapper (and any
-/// trailing `<ADDITIONAL_METADATA>...</ADDITIONAL_METADATA>` block) that
-/// Antigravity CLI attaches to `SYSTEM_SDK` hook deliveries.
-fn unwrap_user_request(text: &str) -> &str {
-    let Some(rest) = text.strip_prefix("<USER_REQUEST>") else {
-        return text;
-    };
-    let Some(end) = rest.find("</USER_REQUEST>") else {
-        return text;
-    };
-    let after = rest[end + "</USER_REQUEST>".len()..].trim();
-    if !after.is_empty()
-        && !(after.starts_with("<ADDITIONAL_METADATA>")
-            && after.ends_with("</ADDITIONAL_METADATA>"))
-    {
-        return text;
-    }
-    rest[..end].trim()
-}
-
 /// Split off the envelope while keeping a real prompt before a batched
 /// delivery. Claude's peer transport adds a line of its own there, and agy
 /// wraps SYSTEM_SDK hook deliveries in `<USER_REQUEST>...</USER_REQUEST>`.
 fn delivery(text: &str) -> Option<(&str, &str)> {
-    let text = unwrap_user_request(text.trim());
+    let text = agentamer::transcript::unwrap_user_request(text);
     let starts_delivery =
         |text: &str| text.starts_with("[senate]") || text.starts_with("[senate · ");
     if starts_delivery(text) {
@@ -93,50 +73,19 @@ fn delivery(text: &str) -> Option<(&str, &str)> {
     None
 }
 
+/// Agentamer classifies runtime context and interruption markers. A
+/// Senate envelope is never a person's prompt.
 fn plain_user_text(text: &str) -> Vec<Event> {
-    // Codex adds workspace context as a user role record. Claude can put
-    // hook output in a reminder surrounding a genuine user prompt.
-    let text = strip_reminders(text);
-    let text = text.trim();
-    if text.starts_with("[Request interrupted by user") && text.ends_with(']') {
-        return vec![notice("warning", "Turn interrupted")];
+    use agentamer::transcript::UserText;
+    match agentamer::transcript::plain_user_text(text) {
+        UserText::Interrupted => vec![notice("warning", "Turn interrupted")],
+        UserText::Prompt(text) if !text.starts_with("[senate]") => {
+            vec![Event::Item(Kind::UserMessage {
+                text: text.into_owned(),
+            })]
+        }
+        _ => Vec::new(),
     }
-    if text.is_empty()
-        || [
-            "# AGENTS.md instructions",
-            "<environment_context>",
-            "<local-command",
-            "<command-name>",
-            "<user_action>",
-            "<subagent_notification>",
-            "<task-notification>",
-            "<queued-command",
-            "[senate]",
-        ]
-        .iter()
-        .any(|prefix| text.starts_with(prefix))
-    {
-        return Vec::new();
-    }
-    vec![Event::Item(Kind::UserMessage {
-        text: text.to_owned(),
-    })]
-}
-
-fn strip_reminders(text: &str) -> String {
-    const OPEN: &str = "<system-reminder>";
-    const CLOSE: &str = "</system-reminder>";
-    let mut clean = String::new();
-    let mut rest = text;
-    while let Some((before, after)) = rest.split_once(OPEN) {
-        clean.push_str(before);
-        let Some((_, tail)) = after.split_once(CLOSE) else {
-            return clean;
-        };
-        rest = tail;
-    }
-    clean.push_str(rest);
-    clean
 }
 
 fn senate_messages(text: &str) -> Vec<Event> {

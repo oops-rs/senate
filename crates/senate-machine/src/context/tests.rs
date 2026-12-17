@@ -1085,7 +1085,14 @@ fn identical_native_ids_never_share_logical_occupancy() {
 #[test]
 fn disabled_observation_and_unidentified_usage_leave_no_projection() {
     let (home, session, path) = fixture(Runtime::Codex);
-    append(&path, &[count(100, 20, 100, 20)]);
+    // Headerless rows count for the registered thread; a foreign one does not.
+    append(
+        &path,
+        &[
+            json!({"type":"session_meta","payload":{"id":"wrong"}}),
+            count(100, 20, 100, 20),
+        ],
+    );
     let home = home.path();
     let disabled = ContextConfig {
         enabled: false,

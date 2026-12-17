@@ -138,7 +138,11 @@ impl Shared {
             };
             #[cfg(feature = "timeline-content")]
             if let Some((home, session)) = view {
-                transcript.enable_content(home, session);
+                transcript.enable_content(home, session, true);
+            }
+            #[cfg(not(feature = "timeline-content"))]
+            if transcript.content_driven() {
+                return Ok((None, None));
             }
             transcript
                 .page_for(direction, cursor, limit, Some(&person))
@@ -246,60 +250,78 @@ impl Source {
     }
 }
 
+/// A Watch's source and the registration its content reader is bound to.
+fn watch_source(
+    _home: &Path,
+    session: &Session,
+    path: PathBuf,
+    after: u64,
+) -> Result<(Source, Option<u64>), IpcError> {
+    let mut source = Source::open(path, session.runtime, after)?;
+    #[cfg(feature = "timeline-content")]
+    let enabled = match &mut source {
+        Source::Jsonl(reader) => {
+            reader.enable_content(_home, session, true) || reader.content_driven()
+        }
+        Source::Agy(reader) => reader.enable_content(_home, session),
+    };
+    #[cfg(not(feature = "timeline-content"))]
+    let enabled = match &mut source {
+        Source::Jsonl(reader) if reader.content_driven() => {
+            return Err(IpcError::bad_request(
+                "the session has no readable timeline transcript",
+            ));
+        }
+        _ => false,
+    };
+    Ok((source, enabled.then_some(session.incarnation)))
+}
+
 async fn stream(
     shared: &Shared,
     id: &str,
-    after: u64,
+    mut after: u64,
     write: &mut (impl AsyncWrite + Unpin + Send),
 ) {
     let start = async {
         let session = shared.timeline_session(id)?;
-        let runtime = session.runtime;
         let path = timeline::path(&session).ok_or_else(|| {
             IpcError::bad_request("the session has no readable timeline transcript")
         })?;
-        #[cfg(feature = "timeline-content")]
         let home = shared.home.clone();
-        tokio::task::spawn_blocking(move || {
-            let source = Source::open(path, runtime, after)?;
-            #[cfg(feature = "timeline-content")]
-            let (source, binding) = {
-                let mut source = source;
-                let enabled = match &mut source {
-                    Source::Jsonl(reader) => reader.enable_content(&home, &session),
-                    Source::Agy(reader) => reader.enable_content(&home, &session),
-                };
-                (source, enabled.then_some(session.incarnation))
-            };
-            #[cfg(not(feature = "timeline-content"))]
-            let binding = None;
-            Ok((source, binding))
-        })
-        .await
-        .map_err(IpcError::internal)?
+        tokio::task::spawn_blocking(move || watch_source(&home, &session, path, after))
+            .await
+            .map_err(IpcError::internal)?
     };
-    let (mut transcript, binding): (Source, Option<u64>) = match start.await {
+    let (mut transcript, mut binding): (Source, Option<u64>) = match start.await {
         Ok(transcript) => transcript,
         Err(error) => {
             send_ipc_line(write, &Reply::err(error)).await;
             return;
         }
     };
-    #[cfg(not(feature = "timeline-content"))]
-    let _ = binding;
     let mut previous_working = None;
     let mut last_change = Instant::now();
     loop {
         let session = shared.timeline_session(id).ok();
         // Keep the native subscription's identity rules. A replacement
-        // registration must not inherit the previous content cursor.
-        #[cfg(feature = "timeline-content")]
+        // registration must not inherit the previous content cursor. A
+        // source read only through Agentamer reopens for it instead, past
+        // what was already sent.
+        let mut reopen = None;
         if let Some(bound) = binding
-            && session.as_ref().is_some_and(|s| s.incarnation != bound)
+            && let Some(session) = session.as_ref().filter(|s| s.incarnation != bound)
         {
             match &mut transcript {
+                Source::Jsonl(reader) if reader.content_driven() => {
+                    reopen = Some((shared.home.clone(), session.clone()));
+                }
+                #[cfg(feature = "timeline-content")]
                 Source::Jsonl(reader) => reader.disable_content(),
+                #[cfg(feature = "timeline-content")]
                 Source::Agy(reader) => reader.disable_content(),
+                #[cfg(not(feature = "timeline-content"))]
+                _ => {}
             }
         }
         let working = session
@@ -311,13 +333,16 @@ async fn stream(
             .and_then(|session| Some((timeline::path(session)?, session.runtime)));
         let read = tokio::task::spawn_blocking(move || {
             let (path, runtime) = state?;
+            if let Some((home, session)) = reopen {
+                (transcript, binding) = watch_source(&home, &session, path.clone(), after).ok()?;
+            }
             let items = transcript.updates(&path, runtime, after)?;
-            Some((transcript, items))
+            Some((transcript, binding, items))
         })
         .await
         .ok()
         .flatten();
-        let Some((next, items)) = read else {
+        let Some((next, bound, items)) = read else {
             send_ipc_line(
                 write,
                 &TimelineUpdate {
@@ -329,7 +354,8 @@ async fn stream(
             .await;
             return;
         };
-        transcript = next;
+        (transcript, binding) = (next, bound);
+        after = items.iter().map(|item| item.seq).fold(after, u64::max);
         let sent = !items.is_empty() || previous_working != Some(working);
         if sent {
             last_change = Instant::now();
@@ -360,9 +386,9 @@ async fn stream(
 mod tests {
     use super::*;
 
-    #[cfg(feature = "timeline-claude")]
+    #[cfg(feature = "timeline-content")]
     #[tokio::test(start_paused = true)]
-    async fn same_file_reregistration_preserves_native_stream() -> anyhow::Result<()> {
+    async fn same_file_reregistration_continues_the_stream() -> anyhow::Result<()> {
         use std::io::Write;
         use tokio::io::AsyncBufReadExt;
         let (home, session, path) = crate::context::transcript_fixture(Runtime::Claude);

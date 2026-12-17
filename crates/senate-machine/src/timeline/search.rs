@@ -22,7 +22,10 @@ use crate::session::{Runtime, Session};
 
 const DB: &str = "session-search.sqlite";
 // A parser change can shift timeline ordinals without changing the file.
-const PARSER_REVISION: u32 = 2;
+// Claude moved to Agentamer's reasoning slots in revision 3.
+fn parser_revision(runtime: Runtime) -> u32 {
+    if super::content::reads(runtime) { 3 } else { 2 }
+}
 const TOOL_OUTPUT: usize = 512;
 const TOOL_BODY: usize = 4 * 1024;
 const SNIPPET: usize = 320;
@@ -72,7 +75,7 @@ impl Stamp {
             device: meta.dev(),
             inode: meta.ino(),
             incomplete: false,
-            parser_revision: PARSER_REVISION,
+            parser_revision: parser_revision(runtime),
         })
     }
 
@@ -618,6 +621,12 @@ fn index_source(
         let Ok(mut transcript) = Transcript::open(stamp.path.clone(), stamp.runtime) else {
             return Ok((clear(tx, id)?, false));
         };
+        // A transcript read only through Agentamer has no search without
+        // Timeline content.
+        #[cfg(not(feature = "timeline-content"))]
+        if transcript.content_driven() {
+            return Ok((clear(tx, id)?, false));
+        }
         let cursor = prior
             .filter(|(old, _)| {
                 old.same_file(stamp)
@@ -636,8 +645,8 @@ fn index_source(
         // The native checkpoint restores the reducer and validates the
         // byte anchor. Bind a fresh content cursor to that line boundary.
         #[cfg(feature = "timeline-content")]
-        transcript.enable_content(&content.home, session);
-        transcript.usage = Some(Vec::new());
+        transcript.enable_content(&content.home, session, false);
+        transcript.with_usage();
         // Publish a giant JSONL in chunks. If a physical record spans the
         // boundary, extend just far enough to make progress on that record.
         const CHUNK: u64 = 4 * 1024 * 1024;
@@ -645,7 +654,14 @@ fn index_source(
         let start = transcript.offset;
         let mut end = length.min(start + CHUNK);
         loop {
-            while let Some(change) = transcript.next(end)? {
+            loop {
+                let change = match transcript.next(end) {
+                    Ok(Some(change)) => change,
+                    Ok(None) => break,
+                    // A changed source is rebuilt from the start next pass.
+                    Err(_) if transcript.content_driven() => return Ok((clear(tx, id)?, false)),
+                    Err(error) => return Err(error.into()),
+                };
                 scan.timeline(tx, id, &change.item)?;
                 put(change.item)?;
             }
@@ -659,7 +675,12 @@ fn index_source(
             }
             end = length.min(end + CHUNK);
         }
-        more = end < length;
+        // Agentamer pages end at a record and leave a partial line unread.
+        more = if transcript.content_driven() {
+            end <= transcript.offset && transcript.offset < length
+        } else {
+            end < length
+        };
         stamp.incomplete = more;
         remember(tx, id, stamp, &transcript.search_checkpoint()?)?;
     }
@@ -747,7 +768,6 @@ fn snippet(body: &str, needle: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::Write;
 
     #[test]
     fn tool_body_limit_preserves_utf8_and_leaves_messages_intact() {
@@ -832,8 +852,11 @@ mod tests {
         Ok(())
     }
 
+    // Claude has no search without Timeline content.
+    #[cfg(feature = "timeline-content")]
     #[test]
     fn a_reader_sees_committed_hits_before_one_large_transcript_finishes() -> anyhow::Result<()> {
+        use std::io::Write;
         let home = tempfile::tempdir()?;
         let file = home.path().join("source.jsonl");
         let mut transcript = fs::File::create(&file)?;
@@ -843,7 +866,8 @@ mod tests {
             serde_json::json!({"type":"user","message":{"content":"first indexed prompt"}})
         )?;
         let ignored = serde_json::json!({"type":"user","isMeta":true,"message":{"content":"x".repeat(128 * 1024)}}).to_string();
-        for _ in 0..40 {
+        // Past one Agentamer page, which holds at least one 8 MiB record.
+        for _ in 0..72 {
             writeln!(transcript, "{ignored}")?;
         }
         writeln!(

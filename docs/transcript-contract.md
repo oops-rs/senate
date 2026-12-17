@@ -167,6 +167,8 @@ Senate migrates a harness only once the matching Agentamer items exist.
 4. **agy:** Watch and search already persist `AgyFollow`; legacy checkpoints join at `high` (agy.rs:534-549). Switch the page to content plus follow, then retire `Step::read`. Usage moves with C10.
 5. Search adopts `poll_both` (C8) once released. Until then Agentamer-only search would need two passes.
 
+Status with Agentamer 0.4.0: Claude has moved (steps 1, 2 and 5 for Claude). Its native parser and `timeline-claude` are gone. Old Claude checkpoints still load, but the revision bump rebuilds them, so `at_line` is not reached for Claude. Search uses `poll_both`. Claude reads the hook's file without `expect_session`, as native did: with it, Agentamer rejects a file whose first content record has no `sessionId`, such as a leading stored `summary`.
+
 Rollback at each step: keep the native path behind the existing features until the harness's parity fixtures pass on the Agentamer-only path. After that, no native parser stays as a runtime fallback. A build that disables transcript content has no Timeline content for that harness, which Wendell accepted.
 
 Before any production reader is removed, all of these must hold:

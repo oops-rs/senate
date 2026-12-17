@@ -166,7 +166,13 @@ fn claude_folds_tool_results_and_keeps_only_the_main_conversation() {
         r#"{"type":"user","isSidechain":true,"message":{"content":[{"type":"tool_result","tool_use_id":"b","content":"child data"}]}}"#,
     );
     let large_output = "é".repeat(9 * 1024 * 1024);
-    append(&mut file, &serde_json::json!({"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"a","content":large_output}]}}).to_string());
+    // In Claude's field order: the call ID precedes the output.
+    append(
+        &mut file,
+        &format!(
+            r#"{{"type":"user","message":{{"content":[{{"type":"tool_result","tool_use_id":"a","content":"{large_output}"}}]}}}}"#
+        ),
+    );
     append(
         &mut file,
         r#"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"todos","name":"TodoWrite","input":{"todos":[{"content":"Finish","status":"in_progress"}]}}]}}"#,
@@ -192,40 +198,45 @@ fn claude_folds_tool_results_and_keeps_only_the_main_conversation() {
     );
     let mut reader = Transcript::open(file.path().into(), Runtime::Claude).unwrap();
     let page = reader.page(TimelineDirection::Tail, None, 60).unwrap();
+    // Thinking without a provider summary keeps its slot, hidden.
     assert_eq!(
         page.items.iter().map(|item| item.seq).collect::<Vec<_>>(),
-        (1..=7).collect::<Vec<_>>()
+        [1, 3, 4, 5, 6, 7]
     );
-    assert!(matches!(&page.items[1].kind, TimelineKind::Reasoning { text } if text == "Think"));
     assert_eq!(
-        page.items[2].ts.unwrap().to_rfc3339(),
+        page.items[1].ts.unwrap().to_rfc3339(),
         "2024-01-01T00:00:00+00:00"
     );
-    assert!(matches!(&page.items[2].kind, TimelineKind::ToolCall {
-        status: Completed, detail: TimelineToolDetail::Shell { output: Some(output), .. }, ..
-    } if output.len() == 64 * 1024));
-    assert!(page.items[2].truncated);
+    // A result past Agentamer's record limit closes its call without output.
     assert!(matches!(
-        &page.items[3].kind,
+        &page.items[1].kind,
+        TimelineKind::ToolCall {
+            status: Completed,
+            detail: TimelineToolDetail::Shell { output: None, .. },
+            ..
+        }
+    ));
+    assert!(matches!(
+        &page.items[2].kind,
         TimelineKind::ToolCall {
             status: Running,
             ..
         }
     ));
     assert!(
-        matches!(&page.items[4].kind, TimelineKind::Todo { items } if items[0].text == "Finish")
+        matches!(&page.items[3].kind, TimelineKind::Todo { items } if items[0].text == "Finish")
     );
-    assert!(matches!(&page.items[5].kind, TimelineKind::SenateMessage {
+    assert!(matches!(&page.items[4].kind, TimelineKind::SenateMessage {
         seq: Some(7), thread: Some(5), from: Some(from), text, ..
     } if from == "[senator::app]" && text == "Hi\n\nAgain"));
-    assert!(matches!(&page.items[6].kind, TimelineKind::Notice { .. }));
-    let wire = serde_json::to_value(&page.items[5]).unwrap();
+    assert!(matches!(&page.items[5].kind, TimelineKind::Notice { .. }));
+    let wire = serde_json::to_value(&page.items[4]).unwrap();
     assert_eq!(wire["seq"], 6);
     assert_eq!(wire["senate_seq"], 7);
     assert_eq!(wire["kind"], "senate_message");
     assert_eq!(
         serde_json::from_value::<TimelineItem>(wire).unwrap(),
-        page.items[5]
+        page.items[4]
     );
 }
 
@@ -348,22 +359,17 @@ fn append_scans_only_new_bytes_and_detects_a_rewrite_past_the_old_offset() {
     let offset = reader.offset;
     assert_eq!(first[0].seq, 1);
 
+    // An unfinished line waits for its newline at the last line boundary.
     write!(file, r#"{{"type":"user","#).unwrap();
-    assert!(
-        reader
-            .updates(reader.snapshot_len().unwrap(), 0)
-            .unwrap()
-            .is_empty()
-    );
-    assert!(reader.offset > offset);
-    let partial_end = reader.offset;
-    assert!(
-        reader
-            .updates(reader.snapshot_len().unwrap(), 0)
-            .unwrap()
-            .is_empty()
-    );
-    assert_eq!(reader.offset, partial_end);
+    for _ in 0..2 {
+        assert!(
+            reader
+                .updates(reader.snapshot_len().unwrap(), 0)
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(reader.offset, offset);
+    }
     append(&mut file, r#""message":{"content":"second"}}"#);
     let next = reader.updates(reader.snapshot_len().unwrap(), 0).unwrap();
     assert_eq!(next[0].seq, 2);

@@ -1,11 +1,13 @@
-//! Staged physical content reads for the local person's Timeline. The native
-//! stream owns the snapshot, hidden positions, tool state and search checkpoints.
-//! Select one event list before the reducer, never merge two sets of effects.
+//! Agentamer content reads. Claude is read only through Agentamer. Codex
+//! and agy still read natively and select a projected row only when it
+//! equals the native one. Select one event list before the reducer, never
+//! merge two sets of effects.
 use super::*;
+#[cfg(feature = "timeline-content")]
 use crate::context::{self, ResolvedSessionSource};
 use agentamer::transcript::{
-    Block, ContentCursor, ContentOrigin, ContentRecord, Kind, Limits, Role, Status,
-    Transcript as Native,
+    Block, BothCursor, ContentCursor, ContentOrigin, ContentReader, ContentRecord, Diagnostic,
+    Error, Kind, Limits, Role, Status, Transcript as Native,
 };
 use serde_json::json;
 
@@ -17,10 +19,18 @@ thread_local! {
     pub(super) static SELECTED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+#[cfg(feature = "timeline-content")]
 pub(super) fn open(home: &Path, session: &Session, file: (u64, u64)) -> Option<Native> {
     Native::open(resolve(home, session, file)?.source).ok()
 }
 
+/// Whether `file` is the session's own transcript in its authorized profile.
+#[cfg(feature = "timeline-content")]
+pub(super) fn authorized(home: &Path, session: &Session, file: (u64, u64)) -> bool {
+    resolve(home, session, file).is_some()
+}
+
+#[cfg(feature = "timeline-content")]
 fn resolve(
     home: &Path,
     session: &Session,
@@ -28,7 +38,7 @@ fn resolve(
 ) -> Option<Box<context::AuthorizedTranscriptSource>> {
     let enabled = match session.runtime {
         Runtime::Codex => cfg!(feature = "timeline-codex"),
-        Runtime::Claude => cfg!(feature = "timeline-claude"),
+        Runtime::Claude => true,
         Runtime::Agy => cfg!(feature = "timeline-agy"),
         Runtime::Acp => false,
     };
@@ -47,15 +57,50 @@ fn resolve(
     Some(source)
 }
 
+/// Transcripts Senate reads only through Agentamer.
+pub(super) fn reads(runtime: Runtime) -> bool {
+    runtime == Runtime::Claude
+}
+
 pub(super) struct Jsonl {
     reader: Native,
+    /// Provider summaries at reasoning positions, for the person's Timeline.
+    #[cfg(feature = "timeline-content")]
+    summaries: bool,
     cursor: ContentCursor,
-    records: Vec<ContentRecord>,
-    next: usize,
-    runtime: Runtime,
+    /// Joint continuation when usage is read in the same pass.
+    both: Option<BothCursor>,
+    records: VecDeque<ContentRecord>,
+    drained: bool,
 }
 
 impl Jsonl {
+    fn new(reader: Native) -> Box<Self> {
+        Box::new(Self {
+            reader,
+            #[cfg(feature = "timeline-content")]
+            summaries: false,
+            cursor: ContentCursor::default(),
+            both: None,
+            records: VecDeque::new(),
+            drained: false,
+        })
+    }
+
+    /// The file a session's hook reported, without a session pin: Senate
+    /// reaches what the native reader reached. Agentamer adopts the first
+    /// session it reads and resets if another one follows.
+    pub(super) fn at_path(path: &Path, runtime: Runtime) -> io::Result<Option<Box<Self>>> {
+        if !reads(runtime) {
+            return Ok(None);
+        }
+        let source = agentamer::transcript::Source::claude(path);
+        Ok(Some(Self::new(
+            Native::open(source).map_err(io::Error::other)?,
+        )))
+    }
+
+    #[cfg(feature = "timeline-content")]
     pub(super) fn open(
         home: &Path,
         session: &Session,
@@ -63,84 +108,148 @@ impl Jsonl {
         offset: u64,
     ) -> Option<Box<Self>> {
         // The authorized source already has expect_session, including
-        // for Claude resumes that skip the first identifying line.
-        let reader = open(home, session, file)?;
-        let cursor = if offset == 0 {
-            ContentCursor::default()
-        } else {
-            reader
-                .content()
-                .reasoning_placeholders()
-                .at_line(offset, Limits::default())
-                .ok()?
-        };
-        Some(Box::new(Self {
-            reader,
-            cursor,
-            records: Vec::new(),
-            next: 0,
-            runtime: session.runtime,
-        }))
+        // for resumes that skip the first identifying line.
+        let mut jsonl = Self::new(open(home, session, file)?);
+        if offset != 0 {
+            jsonl.cursor = jsonl.view().at_line(offset, Limits::default()).ok()?;
+        }
+        Some(jsonl)
     }
 
-    fn row(&mut self, position: u64) -> Result<&[ContentRecord], agentamer::transcript::Error> {
+    /// Show provider summaries. Call before the first read: the cursor is
+    /// bound to the reasoning mode.
+    #[cfg(feature = "timeline-content")]
+    pub(super) fn show_summaries(&mut self) {
+        self.summaries = true;
+    }
+
+    fn view(&self) -> ContentReader<'_> {
+        #[cfg(feature = "timeline-content")]
+        if self.summaries {
+            return self.reader.content().reasoning_summaries();
+        }
+        self.reader.content().reasoning_placeholders()
+    }
+
+    /// Read usage in the same pass, from `cursor` or the beginning.
+    pub(super) fn with_usage(&mut self, cursor: Option<BothCursor>) {
+        self.both = Some(cursor.or_else(|| self.both.take()).unwrap_or_default());
+    }
+
+    pub(super) fn usage_cursor(&self) -> Option<BothCursor> {
+        self.both.clone()
+    }
+
+    /// Start after the last complete line.
+    pub(super) fn at_end(&mut self) -> Result<u64, Error> {
+        self.cursor = self.view().at_end(Limits::default())?;
+        Ok(self.cursor.line_boundary().unwrap_or(0))
+    }
+
+    /// The next physical record and the line boundary read so far. `None`
+    /// ends a drain: the last page reached `until` or the end of the file.
+    pub(super) fn pull(
+        &mut self,
+        until: u64,
+        usage: &mut Option<Vec<crate::stats::Usage>>,
+    ) -> Result<Option<(Vec<ContentRecord>, u64)>, Error> {
+        while self.records.is_empty() {
+            if std::mem::take(&mut self.drained) {
+                return Ok(None);
+            }
+            // Stop near `until`, leaving room for one whole record.
+            let room = until.saturating_sub(self.cursor.line_boundary().unwrap_or(0));
+            let limits = Limits::default();
+            let limits = Limits {
+                bytes: usize::try_from(room)
+                    .unwrap_or(usize::MAX)
+                    .clamp(limits.record_bytes + 2, limits.bytes),
+                ..limits
+            };
+            let page = match &self.both {
+                Some(edge) => {
+                    let page = self.view().poll_both(edge, limits)?;
+                    if let Some(usage) = usage {
+                        let events = page.metadata.events.iter();
+                        usage.extend(events.filter_map(crate::stats::Usage::event));
+                    }
+                    self.both = Some(page.next);
+                    page.content
+                }
+                None => self.view().poll(&self.cursor, limits)?,
+            };
+            self.drained = !page.more || page.next.line_boundary().is_some_and(|end| end >= until);
+            self.cursor = page.next;
+            self.records = page.records.into();
+        }
+        let position = self.records[0].event.position;
+        let len = self
+            .records
+            .iter()
+            .take_while(|r| r.event.position == position)
+            .count();
+        let boundary = self.cursor.line_boundary().unwrap_or(0);
+        Ok(Some((self.records.drain(..len).collect(), boundary)))
+    }
+
+    #[cfg(feature = "timeline-content")]
+    fn row(&mut self, position: u64) -> Result<Vec<ContentRecord>, Error> {
         // A foreign Codex thread can leave a hole. Match by start byte,
         // never by event count. Skip records for malformed native lines.
-        while self.next < self.records.len() && self.records[self.next].event.position < position {
-            self.next += 1;
+        while self
+            .records
+            .front()
+            .is_some_and(|r| r.event.position < position)
+        {
+            self.records.pop_front();
         }
-        if self.next == self.records.len() {
-            let page = self
-                .reader
-                .content()
-                .reasoning_placeholders()
-                .poll(&self.cursor, Limits::default())?;
+        if self.records.is_empty() {
+            let page = self.view().poll(&self.cursor, Limits::default())?;
             self.cursor = page.next;
-            self.records = page.records;
-            self.next = self
+            self.records = page
                 .records
-                .partition_point(|r| r.event.position < position);
+                .into_iter()
+                .skip_while(|r| r.event.position < position)
+                .collect();
         }
-        let start = self.next;
-        while self.next < self.records.len() && self.records[self.next].event.position == position {
-            self.next += 1;
-        }
-        Ok(&self.records[start..self.next])
+        let len = self
+            .records
+            .iter()
+            .take_while(|r| r.event.position == position)
+            .count();
+        Ok(self.records.drain(..len).collect())
     }
 
+    #[cfg(feature = "timeline-content")]
     pub(super) fn select(
         &mut self,
         position: u64,
         raw: &Value,
         codex: &mut codex::Context,
-    ) -> Result<Vec<Event>, agentamer::transcript::Error> {
-        let runtime = self.runtime;
+    ) -> Result<Vec<Event>, Error> {
         let row = self.row(position)?;
-        let selected = select_row(runtime, raw, codex, row);
-        if self.next == self.records.len() {
-            // An idle Watch needs the continuation, not the last page's text.
-            self.records.clear();
-            self.next = 0;
-        }
-        Ok(selected)
+        Ok(select_row(raw, codex, &row))
     }
 }
 
-fn select_row(
-    runtime: Runtime,
-    raw: &Value,
-    codex: &mut codex::Context,
-    row: &[ContentRecord],
-) -> Vec<Event> {
-    let Some(first) = row
-        .first()
-        .filter(|r| runtime == Runtime::Codex || !r.event.sidechain)
-    else {
-        // Claude excludes sidechains. Codex shows the selected child file:
-        // explicit foreign thread IDs still go through native scope checks.
+/// The events of one physical Claude record, in Agentamer's slots.
+pub(super) fn row_events(runtime: Runtime, row: &[ContentRecord]) -> Vec<Event> {
+    let cwd = row.iter().find_map(directory);
+    row.iter()
+        .filter(|r| !r.event.sidechain)
+        .flat_map(|r| events(runtime, r, cwd.as_deref()))
+        .collect()
+}
+
+#[cfg(feature = "timeline-content")]
+fn select_row(raw: &Value, codex: &mut codex::Context, row: &[ContentRecord]) -> Vec<Event> {
+    let runtime = Runtime::Codex;
+    // Codex shows the selected child file: explicit foreign thread IDs
+    // still go through native scope checks.
+    let Some(first) = row.first() else {
         return native_events(runtime, raw, codex);
     };
-    if row.len() == 1 && plain_message(runtime, raw, first) {
+    if row.len() == 1 && plain_message(raw, first) {
         #[cfg(all(test, feature = "transcript-content"))]
         SELECTED.set(SELECTED.get() + 1);
         return events(runtime, first, None);
@@ -149,12 +258,7 @@ fn select_row(
     // tool fields. Compare the whole ordered row before touching pending
     // calls. Native decoding also maintains the Codex header and cwd.
     let fallback = native_events(runtime, raw, codex);
-    let dir = directory(first);
-    let cwd = if runtime == Runtime::Claude {
-        dir.as_deref()
-    } else {
-        codex.cwd.as_deref()
-    };
+    let cwd = codex.cwd.as_deref();
     let mut projected = Vec::new();
     for record in row {
         if record.event.kind == Kind::Reasoning {
@@ -168,6 +272,7 @@ fn select_row(
     })
 }
 
+#[cfg(feature = "timeline-content")]
 // A placeholder occupies exactly one slot. Only the matching native
 // slot can supply its text. Reject the entire row on an index mismatch.
 fn align<T: PartialEq>(
@@ -195,10 +300,11 @@ fn align<T: PartialEq>(
         .collect()
 }
 
+#[cfg(feature = "timeline-content")]
 // Direct cutover for ordinary single-text messages. Match the physical
 // bytes' text and role too: a concurrent write between the two file reads
 // must never substitute a different body, scope or injected context.
-fn plain_message(runtime: Runtime, raw: &Value, r: &ContentRecord) -> bool {
+fn plain_message(raw: &Value, r: &ContentRecord) -> bool {
     let [Block::Text(text)] = r.blocks.as_slice() else {
         return false;
     };
@@ -209,46 +315,30 @@ fn plain_message(runtime: Runtime, raw: &Value, r: &ContentRecord) -> bool {
         matches!(parts.as_array().map(Vec::as_slice),
             Some([b]) if b["type"] == ty && b["text"].as_str() == Some(text))
     };
-    match (runtime, r.event.kind) {
-        (Runtime::Codex, Kind::Message(role)) => {
-            let p = &raw["payload"];
-            raw["type"] == "response_item"
-                && p["type"] == "message"
-                && p["thread_id"].is_null()
-                && match role {
-                    Role::User => p["role"] == "user" && single(&p["content"], "input_text"),
-                    Role::Assistant => {
-                        p["role"] == "assistant" && single(&p["content"], "output_text")
-                    }
-                    _ => false,
-                }
+    let Kind::Message(role) = r.event.kind else {
+        return false;
+    };
+    let p = &raw["payload"];
+    raw["type"] == "response_item"
+        && p["type"] == "message"
+        && p["thread_id"].is_null()
+        && match role {
+            Role::User => p["role"] == "user" && single(&p["content"], "input_text"),
+            Role::Assistant => p["role"] == "assistant" && single(&p["content"], "output_text"),
+            _ => false,
         }
-        (Runtime::Claude, Kind::Message(role)) if raw["isSidechain"] != true => {
-            let body = &raw["message"]["content"];
-            match role {
-                Role::User => {
-                    raw["type"] == "user"
-                        && raw["isMeta"] != true
-                        && raw["isVisibleInTranscriptOnly"] != true
-                        && raw["isCompactSummary"] != true
-                        && (body.as_str() == Some(text) || single(body, "text"))
-                }
-                Role::Assistant => raw["type"] == "assistant" && single(body, "text"),
-                _ => false,
-            }
-        }
-        _ => false,
-    }
 }
 
 // One in-memory reader per Watch or active search source. Re-resolve
 // authorization on each search slice, including retries after a reset.
+#[cfg(feature = "timeline-content")]
 pub(crate) struct AgyReader {
     registration: context::SessionIdentityBinding,
     file: context::TranscriptSourceIdentity,
     pub(super) native: Native,
 }
 
+#[cfg(feature = "timeline-content")]
 impl AgyReader {
     pub(super) fn authorized(
         home: &Path,
@@ -276,6 +366,7 @@ impl AgyReader {
 // Follow the SQL snapshot's step order with one bounded page in memory.
 // Content polls use another connection. Match by step index and compare
 // every visible item against that snapshot before accepting a projection.
+#[cfg(feature = "timeline-content")]
 pub(super) struct Agy<'a> {
     reader: &'a Native,
     reverse: bool,
@@ -284,6 +375,7 @@ pub(super) struct Agy<'a> {
     done: bool,
 }
 
+#[cfg(feature = "timeline-content")]
 impl<'a> Agy<'a> {
     pub(super) fn new(reader: &'a Native, reverse: bool) -> Self {
         Self {
@@ -343,6 +435,7 @@ impl<'a> Agy<'a> {
     }
 }
 
+#[cfg(feature = "timeline-content")]
 pub(super) fn project_agy(records: &[ContentRecord], items: &mut Vec<TimelineItem>) {
     if let Some(projected) = agy_step(records) {
         // agy reserves slot zero for planner reasoning independently of
@@ -357,6 +450,7 @@ pub(super) fn project_agy(records: &[ContentRecord], items: &mut Vec<TimelineIte
     }
 }
 
+#[cfg(feature = "timeline-content")]
 pub(super) fn agy_step(row: &[ContentRecord]) -> Option<Vec<TimelineItem>> {
     let mut items = Vec::new();
     let first = &row.first()?.event;
@@ -472,6 +566,18 @@ pub(super) fn events(runtime: Runtime, r: &ContentRecord, cwd: Option<&str>) -> 
             },
         )],
         Kind::TurnInterrupted => vec![parse::notice("warning", "Turn interrupted")],
+        // A slot with no provider summary stays hidden (`timeline::hidden`).
+        Kind::Reasoning => vec![Event::Item(TimelineKind::Reasoning {
+            text: r
+                .blocks
+                .iter()
+                .filter_map(|b| match b {
+                    Block::ReasoningSummary(v) => Some(v.as_str()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+                .join("\n"),
+        })],
         Kind::RuntimeError => {
             let Some(message) = r.blocks.iter().find_map(|b| match b {
                 Block::Error(s) => Some(s),
@@ -487,6 +593,30 @@ pub(super) fn events(runtime: Runtime, r: &ContentRecord, cwd: Option<&str>) -> 
                 "error",
                 class.map_or_else(|| message.clone(), |c| format!("[{c}] {message}")),
             )]
+        }
+        // A record past the size limit names its call at most. Close the
+        // call it names, without output, rather than leave it running.
+        Kind::Diagnostic(Diagnostic::Oversized) => {
+            let Some(id) = &e.call_id else {
+                return vec![];
+            };
+            let result = ToolResult {
+                failed: false,
+                output: None,
+                exit_code: None,
+                detail: None,
+            };
+            vec![match &e.tool_name {
+                Some(name) => Event::Call {
+                    id: id.clone(),
+                    kind: parse::tool_kind(id, name, &Value::Null, cwd),
+                    result: Some(result),
+                },
+                None => Event::Result {
+                    id: id.clone(),
+                    result,
+                },
+            }]
         }
         Kind::ToolCall | Kind::ToolResult if notification => native_tool(r),
         Kind::ToolCall => {
@@ -594,6 +724,7 @@ fn native_tool(r: &ContentRecord) -> Vec<Event> {
     }
 }
 
+#[cfg(feature = "timeline-content")]
 fn agy_tool(step: u64, call: &ContentRecord, result: Option<&ContentRecord>) -> Option<Event> {
     let name = call.event.tool_name.as_deref()?;
     let args: Value = serde_json::from_str(arguments(call).unwrap_or_default()).unwrap_or_default();

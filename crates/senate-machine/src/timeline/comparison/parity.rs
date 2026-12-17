@@ -353,7 +353,7 @@ impl Live {
         // A source the content reader declines stays native, as in the daemon.
         if combined {
             match &mut live {
-                Live::Jsonl(t) => t.enable_content(f.home.path(), &f.session),
+                Live::Jsonl(t) => t.enable_content(f.home.path(), &f.session, true),
                 Live::Agy(w) => w.enable_content(f.home.path(), &f.session),
             };
         }
@@ -395,7 +395,7 @@ fn state(f: &Fixture, combined: bool) -> Vec<TimelineItem> {
             .items;
     }
     let mut transcript = Transcript::open(f.path.clone(), f.session.runtime).unwrap();
-    transcript.enable_content(f.home.path(), &f.session);
+    transcript.enable_content(f.home.path(), &f.session, true);
     transcript
         .page_for(TimelineDirection::Tail, None, MAX_ITEMS, Some("alex"))
         .unwrap()

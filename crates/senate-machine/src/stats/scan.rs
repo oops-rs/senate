@@ -177,41 +177,44 @@ impl Usage {
         at: DateTime<Utc>,
         offset: u64,
     ) -> Option<Self> {
-        use crate::session::Runtime;
-        let (key, usage, cumulative) = match runtime {
-            Runtime::Claude if value["type"] == "assistant" && value["isSidechain"] != true => {
-                let message = &value["message"];
-                (
-                    format!("c{}", message["id"].as_str()?),
-                    &message["usage"],
-                    false,
-                )
-            }
-            Runtime::Codex
-                if value["type"] == "event_msg" && value["payload"]["type"] == "token_count" =>
-            {
-                (
-                    format!("x{offset}"),
-                    &value["payload"]["info"]["total_token_usage"],
-                    true,
-                )
-            }
-            _ => return None,
-        };
-        let mut input = usage["input_tokens"].as_u64()?;
-        if !cumulative {
-            input = input
-                .checked_add(usage["cache_creation_input_tokens"].as_u64().unwrap_or(0))?
-                .checked_add(usage["cache_read_input_tokens"].as_u64().unwrap_or(0))?;
+        if runtime != crate::session::Runtime::Codex
+            || value["type"] != "event_msg"
+            || value["payload"]["type"] != "token_count"
+        {
+            return None;
         }
+        let usage = &value["payload"]["info"]["total_token_usage"];
         Some(Self {
-            key,
+            key: format!("x{offset}"),
             at: at.timestamp(),
             tokens: Tokens {
-                input,
+                input: usage["input_tokens"].as_u64()?,
                 output: usage["output_tokens"].as_u64()?,
             },
-            cumulative,
+            cumulative: true,
+        })
+    }
+
+    /// A Claude request's usage, keyed by its request identity. Sidechains
+    /// are not charged, and absent cache components count as zero.
+    pub(crate) fn event(event: &agentamer::transcript::Event) -> Option<Self> {
+        use agentamer::transcript::{Kind, Runtime};
+        if event.kind != Kind::Usage || event.runtime != Runtime::Claude || event.sidechain {
+            return None;
+        }
+        let usage = event.usage?;
+        let at: DateTime<Utc> = event.timestamp.as_deref()?.parse().ok()?;
+        Some(Self {
+            key: format!("c{}", event.request_id.as_deref()?),
+            at: at.timestamp(),
+            tokens: Tokens {
+                input: usage
+                    .uncached?
+                    .checked_add(usage.creation.unwrap_or(0))?
+                    .checked_add(usage.cached.unwrap_or(0))?,
+                output: usage.output?,
+            },
+            cumulative: false,
         })
     }
 }

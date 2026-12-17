@@ -176,25 +176,35 @@ above and preserving local-day attribution, including linked agy steps.
 
 ### Timeline content readers
 
-Default builds use Agentamer 0.3.2 for authorized Codex, Claude Code and
-agy history. The `senate-machine` default feature `transcript-content`
-enables `timeline-codex`, `timeline-claude` and `timeline-agy`. To exercise
-the native readers, build `senate-machine` with `--no-default-features`.
-Add just the desired harness features to select a subset. Cargo unifies
-features, so downstream builds must disable defaults on every dependency
-that would otherwise enable these readers.
+Default builds use Agentamer 0.4.0 for authorized Codex, Claude Code and
+agy history. Claude is read only through Agentamer, in every build:
+delivery checks, titles and usage need it. The `senate-machine` default
+feature `transcript-content` enables `timeline-content`, `timeline-codex`
+and `timeline-agy`. Without `timeline-content` there is no Claude Timeline
+or search. To exercise the remaining native Codex and agy readers, build
+`senate-machine` with `--no-default-features --features timeline-content`.
+Cargo unifies features, so downstream builds must disable defaults on
+every dependency that would otherwise enable these readers.
 
-The content reader uses the registered session, authorized profile and
-file identity. Sources outside that scope retain their existing Timeline
-path. Context metadata, usage, titles, delivery checks, host evidence and
+Claude is read from the file the session's hook reported, as the native
+reader did. Agentamer adopts the first session ID it reads and resets if
+another one follows. Records without a session ID, such as a leading
+stored summary, stay readable. Provider reasoning summaries
+(`reasoning_summaries()`) appear only in the person's Timeline and Watch,
+and only when that file is the registered session's own transcript in
+its authorized profile. Search, titles and delivery checks read
+placeholders. The Codex and agy content readers use the registered
+session, authorized profile and file identity; sources outside that scope
+retain their native Timeline path. Context metadata, host evidence and
 recovery keep their own readers.
 
 [Transcript contract](transcript-contract.md) covers retiring the native
 readers: the audit, the Agentamer contract, measurements and parity
 fixtures.
 The IPC format and the people allowed to read transcripts are unchanged.
-If a session re-registers the same file during a live Watch, the stream
-drops its content cursor and continues under the native reset rules.
+If a session re-registers the same file during a live Watch, a Claude
+stream reopens and continues after the last item it sent. Codex and agy
+drop their content cursor and continue under the native reset rules.
 
 | Harness | Default paths | Presentation policy |
 | --- | --- | --- |
@@ -202,28 +212,35 @@ drops its content cursor and continues under the native reset rules.
 | Claude Code | Timeline, live Watch and search | Keep the physical non-sidechain view. A stored summary's `leafUuid` does not select the active branch. Show a notice for the injected compact summary and hide the stored summary. |
 | agy | Timeline, live Watch and search | Read content in pages of up to 64 steps, matching sparse indices and typed command directories against the verified SQLite snapshot. Keep native turn summaries, cursor checks and pending-step tracking. |
 
-JSONL uses physical line offsets. A search checkpoint still restores
-the reducer, pending tools, Codex scope and the native byte anchor. After
-that anchor passes validation, `at_line` creates a content cursor at the
-same complete line boundary. The authorized source supplies the expected
-session ID, including when the Claude cursor skips the identifying line.
-JSONL content cursors stay in memory.
+Claude uses Agentamer's cursor. A Claude search checkpoint stores the
+reducer and Agentamer's joint content and usage cursor (`poll_both`), so
+search reads each line once. Claude search reindexes once after the
+upgrade (parser revision 3): Agentamer gives every stored reasoning block a
+slot, including `redacted_thinking`, which the native reader skipped. A
+checkpoint without that cursor rebuilds. Empty placeholders keep their
+position and are never shown or indexed. A record too large to read closes
+its tool call without output. Claude usage is keyed by Agentamer's request
+ID and excludes synthetic and API-error records.
 
-Codex and Claude enable `reasoning_placeholders()` both when joining and
-when polling. Switching this setting invalidates the cursor. Each empty
-placeholder must match a native reasoning slot at the same index. The
-native line still supplies its text for the person's Timeline. Reasoning
-stays out of search. The agy planner uses fixed slots for reasoning and
-the visible reply.
+Codex uses physical line offsets. A search checkpoint still restores the
+reducer, pending tools, Codex scope and the native byte anchor. After that
+anchor passes validation, `at_line` creates a content cursor at the same
+complete line boundary. JSONL content cursors stay in memory. Codex
+enables `reasoning_placeholders()` both when joining and when polling.
+Switching this setting invalidates the cursor. Each empty placeholder must
+match a native reasoning slot at the same index. The native line still
+supplies its text for the person's Timeline. Reasoning stays out of
+search. The agy planner uses fixed slots for reasoning and the visible
+reply.
 
-A plain message with matching scope, role and text can use the projection
-directly. For complex lines and agy steps the ordered items must agree.
-Missing fields, scope differences or a mismatched position keep the
-native row. A failed JSONL content read leaves the native scan in charge.
-Only one sequence reaches the reducer or index writer. Claude still shows
-“Context compacted” for injected summaries. A stored summary's leaf ID
-alone cannot select an active branch. Executed agy command and directory
-evidence still takes precedence over the requested values.
+A Codex plain message with matching scope, role and text can use the
+projection directly. For complex lines and agy steps the ordered items
+must agree. Missing fields, scope differences or a mismatched position
+keep the native row. A failed Codex content read leaves the native scan in
+charge. Only one sequence reaches the reducer or index writer. Claude
+still shows “Context compacted” for injected summaries. A stored summary's
+leaf ID alone cannot select an active branch. Executed agy command and
+directory evidence still takes precedence over the requested values.
 
 #### Live agy and offline revisions
 

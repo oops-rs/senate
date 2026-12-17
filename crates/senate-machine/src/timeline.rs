@@ -8,9 +8,7 @@
 
 mod acp;
 pub(crate) mod agy;
-mod claude;
 mod codex;
-#[cfg(feature = "timeline-content")]
 mod content;
 #[cfg(feature = "timeline-content")]
 pub(crate) use content::AgyReader;
@@ -91,6 +89,10 @@ struct SearchCheckpoint {
     anchor: Vec<u8>,
     reduced: Reducer,
     codex_context: codex::Context,
+    /// The joint continuation of a source read through Agentamer. Its
+    /// offset and anchor still name the line boundary it reached.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    cursor: Option<agentamer::transcript::BothCursor>,
 }
 
 pub(crate) struct Transcript {
@@ -107,7 +109,6 @@ pub(crate) struct Transcript {
     // when a watch batch hits the wire limit.
     changes: VecDeque<Change>,
     usage: Option<Vec<crate::stats::Usage>>,
-    #[cfg(feature = "timeline-content")]
     content: Option<Box<content::Jsonl>>,
 }
 
@@ -121,7 +122,6 @@ impl Transcript {
         Ok(Self {
             identity: identity(&file.metadata()?),
             file: BufReader::new(file),
-            path,
             runtime,
             codex_context: codex::Context::default(),
             offset: 0,
@@ -130,20 +130,53 @@ impl Transcript {
             reduced: Reducer::default(),
             changes: VecDeque::new(),
             usage: None,
-            #[cfg(feature = "timeline-content")]
-            content: None,
+            content: content::Jsonl::at_path(&path, runtime)?,
+            path,
         })
     }
 
-    // Only the person's Timeline, its watch and search scans opt in.
-    // Delivery also opens Transcript, including at nonzero handoff offsets.
+    /// Whether the transcript is read only through Agentamer.
+    pub(crate) fn content_driven(&self) -> bool {
+        content::reads(self.runtime)
+    }
+
+    // Only the person's Timeline, its watch and search scans opt in, through
+    // the session's authorized source. Delivery also opens Transcript,
+    // including at nonzero handoff offsets. A transcript read only through
+    // Agentamer keeps reading the hook's file. Authorization only adds
+    // provider summaries, which only the Timeline and Watch ask for.
     #[cfg(feature = "timeline-content")]
-    pub(crate) fn enable_content(&mut self, home: &Path, session: &Session) -> bool {
+    pub(crate) fn enable_content(
+        &mut self,
+        home: &Path,
+        session: &Session,
+        summaries: bool,
+    ) -> bool {
         if !self.record.is_empty() || self.runtime != session.runtime {
             return false;
         }
+        if self.content_driven() {
+            if let Some(content) = &mut self.content
+                && summaries
+                && self.offset == 0
+                && content::authorized(home, session, self.identity)
+            {
+                content.show_summaries();
+            }
+            return true;
+        }
         self.content = content::Jsonl::open(home, session, self.identity, self.offset);
         self.content.is_some()
+    }
+
+    /// Collect usage as the transcript is read.
+    pub(crate) fn with_usage(&mut self) {
+        self.usage = Some(Vec::new());
+        if self.content_driven()
+            && let Some(content) = &mut self.content
+        {
+            content.with_usage(None);
+        }
     }
 
     #[cfg(feature = "timeline-content")]
@@ -156,7 +189,10 @@ impl Transcript {
     pub(crate) fn watch_from_end(path: PathBuf, runtime: Runtime) -> io::Result<Self> {
         use std::io::{Seek, SeekFrom};
         let mut transcript = Self::open(path, runtime)?;
-        transcript.offset = transcript.file.seek(SeekFrom::End(0))?;
+        transcript.offset = match &mut transcript.content {
+            Some(content) => content.at_end().map_err(io::Error::other)?,
+            None => transcript.file.seek(SeekFrom::End(0))?,
+        };
         transcript.remember_offset()?;
         Ok(transcript)
     }
@@ -176,9 +212,17 @@ impl Transcript {
         if bytes != checkpoint.anchor {
             return Ok(false);
         }
+        if self.content_driven() && checkpoint.cursor.is_none() {
+            return Ok(false);
+        }
         use std::io::{Seek, SeekFrom};
         self.file.seek(SeekFrom::Start(checkpoint.offset))?;
         self.offset = checkpoint.offset;
+        if self.content_driven()
+            && let Some(content) = &mut self.content
+        {
+            content.with_usage(checkpoint.cursor);
+        }
         self.reduced = checkpoint.reduced;
         self.codex_context = checkpoint.codex_context;
         Ok(true)
@@ -197,6 +241,10 @@ impl Transcript {
             anchor,
             reduced: self.reduced,
             codex_context: self.codex_context,
+            cursor: self
+                .content
+                .filter(|_| content::reads(self.runtime))
+                .and_then(|content| content.usage_cursor()),
         })
     }
 
@@ -253,6 +301,33 @@ impl Transcript {
         Ok(false)
     }
 
+    /// The next record of a transcript read only through Agentamer.
+    fn pull(&mut self, until: u64) -> io::Result<bool> {
+        let content = self.content.as_mut().ok_or(io::ErrorKind::NotFound)?;
+        let Some((row, boundary)) = content
+            .pull(until, &mut self.usage)
+            .map_err(io::Error::other)?
+        else {
+            return Ok(false);
+        };
+        self.offset = boundary;
+        let ts = row[0]
+            .event
+            .timestamp
+            .as_deref()
+            .and_then(|t| t.parse().ok());
+        for event in content::row_events(self.runtime, &row) {
+            // Search counts a reasoning slot as agent activity and never
+            // indexes its text. Only the Timeline drops an empty slot.
+            if let Some(change) = self.reduced.apply(event, ts)
+                && (self.usage.is_some() || !hidden(&change.item))
+            {
+                self.changes.push_back(change);
+            }
+        }
+        Ok(true)
+    }
+
     fn decode(&mut self, record: &Value) -> Vec<Event> {
         #[cfg(feature = "timeline-content")]
         if let Some(reader) = &mut self.content {
@@ -271,6 +346,12 @@ impl Transcript {
         loop {
             if let Some(change) = self.changes.pop_front() {
                 return Ok(Some(change));
+            }
+            if self.content_driven() {
+                if !self.pull(until)? {
+                    return Ok(None);
+                }
+                continue;
             }
             if !self.read_record(until)? {
                 return Ok(None);
@@ -398,11 +479,15 @@ impl Transcript {
 
 fn native_events(runtime: Runtime, record: &Value, codex: &mut codex::Context) -> Vec<Event> {
     match runtime {
-        Runtime::Claude => claude::events(record),
         Runtime::Codex => codex::events(record, codex),
         Runtime::Acp => acp::events(record),
         _ => Vec::new(),
     }
+}
+
+/// A reasoning slot without a provider summary keeps its ordinal only.
+fn hidden(item: &TimelineItem) -> bool {
+    matches!(&item.kind, TimelineKind::Reasoning { text } if text.is_empty())
 }
 
 fn wire_size(item: &TimelineItem) -> usize {
@@ -669,7 +754,7 @@ pub(crate) fn legacy_stats_and_notices(
         }
     } else {
         let mut transcript = Transcript::open(path.to_path_buf(), runtime)?;
-        transcript.usage = Some(Vec::new());
+        transcript.with_usage();
         let end = transcript.snapshot_len()?;
         while let Some(change) = transcript.next(end)? {
             if !change.replacement
