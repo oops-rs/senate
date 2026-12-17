@@ -856,3 +856,25 @@ async fn assignment_expiry_is_exclusive_at_handoff() {
     ));
     assert!(!permit.allows(&child, &path("existing"), &permit.owner, permit.expires_at));
 }
+
+#[tokio::test]
+async fn an_unjoined_chair_still_takes_a_direct_approval_and_delegates_once_joined() {
+    let s = TestServer::start_configured(Arc::new(MemoryStore::new()), |c| {
+        c.roster.speaker = Some("senator::alice".parse().unwrap());
+        c.roster.agents = ["lead", "existing"].map(|a| seated(a, "alice")).into();
+    })
+    .await;
+    // The chair takes its seat by writing, as an embedded host's agent does,
+    // without ever joining through a heartbeat.
+    let note = NewEvent::new(committee(), Kind::Note, agent_addr("lead"), "ready");
+    assert!(s.post_event(ALICE, &note).await.status().is_success());
+    assert!(s.heartbeat(ALICE, "existing").await.status().is_success());
+    let root = parent(&s).await;
+    let decision = post(&s, &approval(root.seq)).await.event;
+    assert!(ExecutionAuthPayload::of(&decision).is_some());
+    let req = assign(root.seq, "existing", "review");
+    assert!(!s.post_event(ALICE, &req).await.status().is_success());
+    assert!(s.heartbeat(ALICE, "lead").await.status().is_success());
+    let child = post(&s, &req).await.event;
+    assert!(active(&s, &child).await);
+}

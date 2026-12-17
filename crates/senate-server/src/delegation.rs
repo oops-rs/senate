@@ -217,10 +217,16 @@ impl<'a> Mandate<'a> {
         chair: Option<&SenatorName>,
         joined: impl Fn(&SenatorName) -> bool,
     ) -> Option<DelegationPermit> {
-        if chair != Some(self.chair) || !joined(self.chair) || !self.active(history, roster) {
+        // Issuing a budget is the person's direct decision, which must not
+        // depend on whether the chair has joined yet. Each child still does.
+        let issuing = event.id == self.grant.id;
+        if chair != Some(self.chair)
+            || (!issuing && !joined(self.chair))
+            || !self.active(history, roster)
+        {
             return None;
         }
-        let worker = if event.id == self.grant.id {
+        let worker = if issuing {
             if event != self.grant {
                 return None;
             }
