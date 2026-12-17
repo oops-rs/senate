@@ -51,11 +51,12 @@ fn stealth() -> CommitteeId {
 }
 
 /// Bearer tokens that can be revoked while the server runs. It counts the
-/// checks, and holds the next one at `hold` when set.
+/// checks, and holds the one [`Directory::hold`] names.
 struct Directory {
     revoked: Mutex<BTreeSet<&'static str>>,
     checks: AtomicUsize,
-    hold: Mutex<Option<Arc<Hold>>>,
+    /// The check to hold, counted from 1 over the directory's life.
+    hold: Mutex<Option<(usize, Arc<Hold>)>>,
 }
 
 /// A check held: `entered` once it waits, until `resume`.
@@ -74,6 +75,14 @@ impl Directory {
         })
     }
 
+    /// Hold the `nth` check from now on (1 is the next).
+    fn hold(&self, nth: usize) -> Arc<Hold> {
+        let hold = Arc::new(Hold::default());
+        let at = self.checks.load(Ordering::SeqCst) + nth;
+        *self.hold.lock().unwrap() = Some((at, hold.clone()));
+        hold
+    }
+
     fn revoke(&self, token: &'static str) {
         self.revoked.lock().unwrap().insert(token);
     }
@@ -82,8 +91,17 @@ impl Directory {
 #[async_trait::async_trait]
 impl Authenticate for Directory {
     async fn authenticate(&self, token: &str) -> Option<Name> {
-        self.checks.fetch_add(1, Ordering::SeqCst);
-        let hold = self.hold.lock().unwrap().take();
+        let this = self.checks.fetch_add(1, Ordering::SeqCst) + 1;
+        let hold = {
+            let mut held = self.hold.lock().unwrap();
+            match held.take() {
+                Some((at, hold)) if at == this => Some(hold),
+                other => {
+                    *held = other;
+                    None
+                }
+            }
+        };
         if let Some(hold) = hold {
             hold.entered.notify_one();
             hold.resume.notified().await;
@@ -953,18 +971,17 @@ async fn a_client_kept_past_shutdown_or_drop_is_refused_and_writes_nothing() {
     }
 }
 
-/// A call held in the bearer check while the server shuts down finishes
-/// that check, then is refused before the first contact would seat `scout`:
-/// the log keeps nothing new.
-#[tokio::test]
-async fn a_call_held_in_its_bearer_check_across_shutdown_seats_nothing() {
+/// A first contact held in a bearer check while the server shuts down
+/// finishes that check, then is refused before it seats `scout`: the log
+/// keeps nothing new. The first check is the call's own; the second, the
+/// registration's admission, after the client's stop checks.
+async fn held_across_shutdown(nth: usize) {
     let store = memory().await;
     let before = kept(store.as_ref()).await;
     let auth = Directory::new();
     let senate = start_embedded(store.clone(), auth.clone()).await;
     let client = senate.client();
-    let hold = Arc::new(Hold::default());
-    *auth.hold.lock().unwrap() = Some(hold.clone());
+    let hold = auth.hold(nth);
     let call = tokio::spawn(async move {
         client
             .append(&Credentials::bearer(BOB), first_contact())
@@ -982,4 +999,14 @@ async fn a_call_held_in_its_bearer_check_across_shutdown_seats_nothing() {
         .unwrap_err();
     assert_eq!((failure.status(), failure.code()), (503, "internal"));
     assert_eq!(kept(store.as_ref()).await, before);
+}
+
+#[tokio::test]
+async fn a_call_held_in_its_bearer_check_across_shutdown_seats_nothing() {
+    held_across_shutdown(1).await;
+}
+
+#[tokio::test]
+async fn a_first_contact_held_in_its_admission_across_shutdown_seats_nothing() {
+    held_across_shutdown(2).await;
 }

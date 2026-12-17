@@ -181,13 +181,18 @@ impl Context {
         person: &Person,
         senator: &SenatorName,
     ) -> Result<(), ApiFailure> {
-        // First contact registers the agent's owner.
+        // First contact registers the agent's owner: not once stopped,
+        // checked here and again after its bearer check.
         self.running()?;
-        self.hub
-            .act_as(&person.0, senator)
+        match self
+            .hub
+            .act_as_until(&person.0, senator, self.stopped.as_ref())
             .await
-            .map(|_| ())
-            .map_err(|e| ApiFailure::forbidden(e.to_string()))
+        {
+            Ok(Some(_)) => Ok(()),
+            Ok(None) => Err(ApiFailure::stopped()),
+            Err(e) => Err(ApiFailure::forbidden(e.to_string())),
+        }
     }
 
     /// `person` writes for the Speaker's office (`from: speaker`), naming
