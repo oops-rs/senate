@@ -22,7 +22,7 @@ use crate::session::{Runtime, Session, agy_session_key};
 
 // A step can be split into reasoning/reply or multiple Senate messages.
 // Reserve stable positions without renumbering a record when its text changes.
-const SLOTS: u64 = 65_536;
+pub(super) const SLOTS: u64 = 65_536;
 const ROWS_PER_POLL: i64 = 64;
 const MAX_STEP_BYTES: i64 = 8 * 1024 * 1024;
 const BUSY_TIMEOUT: Duration = Duration::from_millis(25);

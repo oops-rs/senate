@@ -663,4 +663,6 @@ pub(crate) fn legacy_stats_and_notices(
 }
 
 #[cfg(test)]
+mod comparison;
+#[cfg(test)]
 mod tests;

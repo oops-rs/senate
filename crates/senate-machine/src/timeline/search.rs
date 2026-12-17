@@ -616,7 +616,7 @@ fn index_source(tx: &Transaction<'_>, id: &str, stamp: &mut Stamp) -> anyhow::Re
     Ok((changed || reset, more))
 }
 
-fn text(kind: &TimelineKind) -> Option<(u8, String)> {
+pub(super) fn text(kind: &TimelineKind) -> Option<(u8, String)> {
     match kind {
         TimelineKind::UserMessage { text } => Some((0, text.clone())),
         TimelineKind::AssistantMessage { text } => Some((1, text.clone())),

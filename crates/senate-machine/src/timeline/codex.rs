@@ -115,7 +115,7 @@ fn response(payload: &Value, cwd: Option<&str>) -> Vec<Event> {
     }
 }
 
-fn arguments(payload: &Value, name: &str) -> Value {
+pub(super) fn arguments(payload: &Value, name: &str) -> Value {
     let input = payload
         .get("arguments")
         .or_else(|| payload.get("input"))
@@ -143,7 +143,7 @@ fn exit_code(output: &str) -> Option<i64> {
     })
 }
 
-fn shell_output(text: String) -> String {
+pub(super) fn shell_output(text: String) -> String {
     if text.starts_with("Chunk ID:") {
         for marker in ["\nFinal output:\n", "\nOutput:\n"] {
             if let Some((_, output)) = text.split_once(marker) {

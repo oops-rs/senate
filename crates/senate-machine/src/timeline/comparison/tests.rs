@@ -1,0 +1,608 @@
+use super::*;
+use agentamer::transcript::{Error, Limits};
+use content::Shadow;
+
+const ONE: Limits = Limits {
+    records: 1,
+    record_bytes: 1 << 20,
+    bytes: 2 << 20,
+};
+
+fn compare_page(
+    f: &Fixture,
+    shadow: &Shadow,
+    dir: TimelineDirection,
+    cursor: Option<u64>,
+    limit: usize,
+) {
+    let old = f.page(dir, cursor, limit);
+    let new = shadow.page(dir, cursor, limit);
+    assert_eq!(old.has_older, new.has_older);
+    assert_eq!(old.has_newer, new.has_newer);
+    assert_eq!(old.items.len(), new.items.len(), "{dir:?} {cursor:?}");
+    for (a, b) in old.items.iter().zip(&new.items) {
+        assert!(a == b, "Timeline mismatch at seq {}", a.seq);
+    }
+    assert!(old.turns == new.turns, "turn previews differ");
+}
+
+#[test]
+fn paged_replay_matches_legacy() {
+    for runtime in [Runtime::Codex, Runtime::Claude, Runtime::Agy] {
+        let f = Fixture::new(runtime);
+        f.prompt(0, "first");
+        f.prompt(2, "second");
+        let mut view = Shadow::reverse(&f, ONE).unwrap();
+        compare_page(&f, &view, TimelineDirection::Tail, None, 60);
+        f.prompt(3, "third");
+        view.refresh(&f, ONE).unwrap();
+        compare_page(&f, &view, TimelineDirection::Tail, None, 60);
+    }
+}
+
+use crate::ipc::{
+    SessionSearchHit,
+    TimelineDirection::{After, Before, Tail},
+};
+
+fn indexed(f: &Fixture) -> Index {
+    let mut index = Index::open(f.home.path()).unwrap();
+    while index.refresh_one(&f.session).unwrap().1 {}
+    index
+}
+
+fn hits(index: &Index, id: &str, needle: &str) -> Vec<SessionSearchHit> {
+    let mut all = vec![];
+    let mut cursor = None;
+    loop {
+        let reply = index
+            .search(
+                needle,
+                None,
+                cursor.as_deref(),
+                1,
+                &HashMap::from([(id, true)]),
+            )
+            .unwrap();
+        all.extend(reply.hits);
+        cursor = reply.next_cursor;
+        if cursor.is_none() {
+            return all;
+        }
+    }
+}
+
+fn compare_search(f: &Fixture, shadow: &Shadow) {
+    let id = &f.session.session_id;
+    let old = indexed(f);
+    // Use a separate, disposable FTS database. No production source,
+    // checkpoint, history writer or counter is updated by the candidate.
+    let temp = tempfile::tempdir().unwrap();
+    let new = Index::open(temp.path()).unwrap();
+    for item in shadow.items.values() {
+        if let Some((kind, body)) = search::text(&item.kind) {
+            new.0
+                .execute(
+                    "INSERT INTO documents(session_id,seq,kind,ts,body) VALUES (?1,?2,?3,?4,?5)",
+                    rusqlite::params![
+                        id,
+                        i64::try_from(item.seq).unwrap(),
+                        kind,
+                        item.ts.map(|t| t.timestamp_millis()),
+                        body
+                    ],
+                )
+                .unwrap();
+        }
+    }
+    let documents = |idx: &Index| {
+        idx.0
+            .prepare("SELECT seq,kind,ts,body FROM documents ORDER BY seq")
+            .unwrap()
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, u8>(1)?,
+                    r.get::<_, Option<i64>>(2)?,
+                    r.get::<_, String>(3)?,
+                ))
+            })
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap()
+    };
+    assert!(
+        documents(&old) == documents(&new),
+        "search documents differ"
+    );
+    for needle in ["needle", "输出", "fixture.rs", "omitted"] {
+        let expected = hits(&old, id, needle);
+        assert!(expected == hits(&new, id, needle), "search results differ");
+        match needle {
+            "needle" => assert!(expected.len() >= 2),
+            "omitted" => assert!(expected.is_empty()),
+            _ => assert_eq!(expected.len(), 1),
+        }
+    }
+    assert!(
+        new.search("needle", None, None, 5, &HashMap::new())
+            .unwrap()
+            .hits
+            .is_empty()
+    );
+}
+
+fn verify(f: &Fixture) -> Shadow {
+    let mut view = Shadow::open(f).unwrap();
+    assert!(!view.refresh(f, ONE).unwrap());
+    let back = Shadow::reverse(f, ONE).unwrap();
+    assert!(back.items == view.items, "reverse and forward folds differ");
+    compare_page(f, &view, Tail, None, MAX_ITEMS);
+    compare_page(f, &view, Tail, None, 2);
+    for &seq in view.items.keys() {
+        compare_page(f, &view, Before, Some(seq), 2);
+        compare_page(f, &view, After, Some(seq), 2);
+    }
+    compare_search(f, &view);
+    view
+}
+
+#[test]
+fn codex_filters_mirrors_and_foreign_threads_and_folds_native_tools() {
+    let f = Fixture::new(Runtime::Codex);
+    f.prompt(0, "needle prompt");
+    f.append(&[
+        json!({"type":"event_msg","payload":{"type":"user_message","message":"needle prompt"}}),
+        json!({"type":"response_item","payload":{"type":"function_call","name":"exec_command","call_id":"a","arguments":r#"{"cmd":"false"}"#}}),
+        json!({"type":"response_item","payload":{"thread_id":"child","type":"function_call_output","call_id":"a","output":"omitted"}}),
+        json!({"type":"response_item","payload":{"type":"function_call_output","call_id":"a","output":"Chunk ID: xyz\nProcess exited with code 9\nOutput:\n输出"}}),
+        json!({"type":"event_msg","payload":{"type":"item_started","item":{"type":"CommandExecution","id":"a","command":["echo","needle"],"cwd":"/work"}}}),
+        json!({"type":"event_msg","payload":{"type":"item_completed","item":{"type":"CommandExecution","id":"a","command":["echo","needle"],"cwd":"/work","exit_code":0,"aggregated_output":"ok"}}}),
+        json!({"type":"event_msg","payload":{"type":"item_completed","item":{"type":"FileChange","id":"diff","status":"completed","changes":{"fixture.rs":{"type":"update","unified_diff":"-a\n+b"},"file2":{"type":"add","content":"new"}}}}}),
+        json!({"type":"response_item","payload":{"type":"custom_tool_call","name":"apply_patch","call_id":"b","input":"*** Begin Patch\n*** Add File: more.rs\n+line\n*** End Patch"}}),
+        json!({"type":"response_item","payload":{"type":"custom_tool_call_output","call_id":"b","output":"ok"}}),
+        json!({"type":"event_msg","payload":{"type":"task_complete","error":{"message":"stopped","codex_error_info":{"unavailable":{}}}}}),
+        json!({"type":"compacted","payload":{"message":"omitted","replacement_history":[{"text":"omitted"}]}}),
+        json!({"type":"event_msg","payload":{"type":"context_compacted"}}),
+        json!({"type":"event_msg","payload":{"type":"turn_aborted"}}),
+        json!({"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"needle reply"}]}}),
+        json!({"type":"event_msg","payload":{"type":"agent_message","message":"needle reply"}}),
+    ]);
+    let view = verify(&f);
+    assert!(matches!(
+        &view.items[&2].kind,
+        TimelineKind::ToolCall {
+            status: TimelineToolStatus::Failed,
+            detail: TimelineToolDetail::Shell {
+                exit_code: Some(9),
+                ..
+            },
+            ..
+        }
+    ));
+    assert_eq!(view.items.len(), 11);
+}
+
+#[test]
+fn claude_selects_main_chain_filters_envelopes_and_preserves_block_order() {
+    let f = Fixture::new(Runtime::Claude);
+    let delivery = "[senate · demo · seq 42 · from [senator::alex] · note]\n│ omitted\n";
+    f.append(&[
+        json!({"type":"user","uuid":"a","message":{"content":"needle prompt"}}),
+        json!({"type":"attachment","attachment":{"type":"queued_command","prompt":"omitted"}}),
+        json!({"type":"attachment","attachment":{"type":"hook_additional_context","content":[delivery]}}),
+        json!({"type":"assistant","parentUuid":"a","uuid":"b","cwd":"/work","message":{"content":[
+            {"type":"text","text":"needle reply"},
+            {"type":"tool_use","name":"Bash","id":"call","input":{"command":"printf test"}},
+            {"type":"tool_use","name":"Edit","id":"edit","input":{"file_path":"fixture.rs","old_string":"old","new_string":"new"}}
+        ]}}),
+        json!({"type":"user","isSidechain":true,"sessionId":"other","message":{"content":[{"type":"tool_result","tool_use_id":"call","content":"omitted"}]}}),
+        json!({"type":"user","uuid":"c","parentUuid":"b","toolUseResult":{"stdout":"输出","stderr":"issue","exit_code":3},"message":{"content":[{"type":"tool_result","tool_use_id":"call","content":"omitted"}]}}),
+        json!({"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"edit","content":"ok"}]}}),
+        json!({"type":"system","subtype":"api_error","content":"server error"}),
+        json!({"type":"system","subtype":"compact_boundary"}),
+        json!({"type":"system","subtype":"microcompact_boundary"}),
+        json!({"type":"user","isMeta":true,"message":{"content":"omitted"}}),
+    ]);
+    let view = verify(&f);
+    assert!(matches!(
+        &view.items[&2].kind,
+        TimelineKind::SenateMessage { seq: Some(42), .. }
+    ));
+}
+
+const SHELL: &str = r#"{"CommandLine":"echo needle","Cwd":"/tmp/fixtures"}"#;
+
+#[test]
+fn agy_sparse_slots_tool_pairs_checkpoints_and_visible_errors() {
+    use db::{field, number};
+    let f = Fixture::new(Runtime::Agy);
+    let conn = f.db.as_ref().unwrap();
+    f.prompt(0, "needle prompt");
+    db::user(conn, 1, 6, "omitted");
+    db::step(conn, 2, 14, 3, 4, vec![], field(19, field(1, "omitted")));
+    db::tool(
+        conn,
+        8,
+        3,
+        "run_command",
+        SHELL,
+        Some(db::shell_result(7, "输出")),
+    );
+    db::tool(
+        conn,
+        9,
+        3,
+        "edit_file",
+        r#"{"Path":"fixture.rs","Target":"old","Replacement":"new"}"#,
+        Some(field(1, "ok")),
+    );
+    db::step(conn, 10, 23, 3, 2, vec![], field(30, field(5, "omitted")));
+    db::step(
+        conn,
+        11,
+        17,
+        3,
+        2,
+        vec![],
+        field(24, [field(3, field(1, "issue")), number(5, 1)].concat()),
+    );
+    db::step(
+        conn,
+        12,
+        17,
+        3,
+        2,
+        vec![],
+        field(24, field(3, field(1, "omitted"))),
+    );
+    db::planner(conn, 16, "needle reply", "");
+    let view = verify(&f);
+    assert_eq!(view.items.len(), 6);
+    assert!(view.items.contains_key(&(17 * agy::SLOTS + 1)));
+}
+
+#[test]
+fn jsonl_partial_result_completes_once_across_live_and_search_cursors() {
+    for runtime in [Runtime::Codex, Runtime::Claude] {
+        let f = Fixture::new(runtime);
+        let (call, result) = match runtime {
+            Runtime::Codex => (
+                json!({"type":"response_item","payload":{"type":"function_call","name":"exec_command","call_id":"x","arguments":{"cmd":"echo"}}}),
+                json!({"type":"response_item","payload":{"type":"function_call_output","call_id":"x","output":"输出"}}),
+            ),
+            _ => (
+                json!({"type":"assistant","message":{"content":[{"type":"tool_use","id":"x","name":"Bash","input":{"command":"echo"}}]}}),
+                json!({"sessionId":ID,"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"x","content":"输出"}]}}),
+            ),
+        };
+        f.append(&[call]);
+        f.prompt(1, "later");
+        let mut view = Shadow::reverse(&f, ONE).unwrap();
+        let mut watch = Transcript::open(f.path.clone(), runtime).unwrap();
+        let mut index = indexed(&f);
+        let id = &f.session.session_id;
+        let mut out = OpenOptions::new().append(true).open(&f.path).unwrap();
+        let bytes = serde_json::to_vec(&result).unwrap();
+        let cut = bytes.windows(3).position(|w| w == "输".as_bytes()).unwrap() + 1;
+        for chunk in [&bytes[..cut], &bytes[cut..]] {
+            out.write_all(chunk).unwrap();
+            assert!(view.refresh(&f, ONE).unwrap());
+            assert!(
+                watch
+                    .updates(watch.snapshot_len().unwrap(), 2)
+                    .unwrap()
+                    .is_empty()
+            );
+            assert!(matches!(
+                view.items[&1].kind,
+                TimelineKind::ToolCall {
+                    status: TimelineToolStatus::Running,
+                    ..
+                }
+            ));
+            index.refresh_one(&f.session).unwrap();
+            assert!(hits(&index, id, "输出").is_empty());
+        }
+        writeln!(out).unwrap();
+        assert!(!view.refresh(&f, ONE).unwrap());
+        let delta = watch.updates(watch.snapshot_len().unwrap(), 2).unwrap();
+        assert!(delta.len() == 1 && delta[0] == view.items[&1]);
+        compare_page(&f, &view, Tail, None, 60);
+        assert!(matches!(
+            view.items[&1].kind,
+            TimelineKind::ToolCall {
+                status: TimelineToolStatus::Completed,
+                ..
+            }
+        ));
+        let checkpoint = || {
+            Index::open_read(f.home.path())
+                .unwrap()
+                .0
+                .query_row(
+                    "SELECT checkpoint FROM sources WHERE session_id=?1",
+                    [id],
+                    |r| r.get::<_, Vec<u8>>(0),
+                )
+                .unwrap()
+        };
+        let before = checkpoint();
+        let second = Shadow::reverse(&f, ONE).unwrap();
+        assert!(second.items == view.items);
+        assert!(before == checkpoint(), "content read changed search state");
+        index.refresh_one(&f.session).unwrap();
+        let updated = hits(&index, id, "输出");
+        assert_eq!(updated.len(), 1);
+        assert_eq!(updated[0].seq, 1);
+        assert!(!view.refresh(&f, ONE).unwrap());
+        assert!(view.items == second.items);
+        assert!(
+            watch
+                .updates(watch.snapshot_len().unwrap(), 2)
+                .unwrap()
+                .is_empty()
+        );
+    }
+}
+
+#[test]
+fn identity_and_registration_changes_discard_existing_content() {
+    for runtime in [Runtime::Claude, Runtime::Codex, Runtime::Agy] {
+        let mut f = Fixture::new(runtime);
+        f.prompt(0, "before");
+        let mut view = Shadow::reverse(&f, ONE).unwrap();
+        f.session.incarnation += 1;
+        assert_eq!(view.refresh(&f, ONE), Err(Error::Reset));
+        assert!(view.items.is_empty());
+        let mut view = Shadow::reverse(&f, ONE).unwrap();
+        match runtime {
+            Runtime::Codex => {
+                f.append(&[json!({"type":"session_meta","payload":{"id":"unrelated"}})])
+            }
+            Runtime::Claude => f.append(&[
+                json!({"sessionId":"unrelated","type":"user","message":{"content":"other"}}),
+            ]),
+            Runtime::Agy => {
+                f.db.as_ref()
+                    .unwrap()
+                    .execute_batch("UPDATE trajectory_meta SET cascade_id='unrelated'")
+                    .unwrap()
+            }
+            _ => unreachable!(),
+        }
+        assert_eq!(view.refresh(&f, ONE), Err(Error::SessionMismatch));
+        assert!(view.items.is_empty());
+    }
+}
+
+#[test]
+fn jsonl_regrowth_and_rotation_invalidate_both_readers() {
+    for runtime in [Runtime::Claude, Runtime::Codex] {
+        for replace in [false, true] {
+            let f = Fixture::new(runtime);
+            f.prompt(0, "before");
+            let mut view = Shadow::reverse(&f, ONE).unwrap();
+            let watch = Transcript::watch_from_end(f.path.clone(), runtime).unwrap();
+            let mut index = indexed(&f);
+            if replace {
+                fs::rename(&f.path, f.path.with_extension("old")).unwrap();
+            } else {
+                fs::write(&f.path, []).unwrap();
+            }
+            if runtime == Runtime::Codex {
+                f.append(&[json!({"type":"session_meta","payload":{"id":ID}})]);
+            }
+            f.prompt(0, &"after".repeat(100));
+            assert_eq!(view.refresh(&f, ONE), Err(Error::Reset));
+            assert!(view.items.is_empty());
+            assert!(watch.refreshed_len(&f.path, runtime).unwrap().is_none());
+            let rebuilt = Shadow::reverse(&f, ONE).unwrap();
+            compare_page(&f, &rebuilt, Tail, None, MAX_ITEMS);
+            index.refresh_one(&f.session).unwrap();
+            assert!(hits(&index, &f.session.session_id, "before").is_empty());
+            assert_eq!(hits(&index, &f.session.session_id, "after").len(), 1);
+        }
+    }
+}
+
+#[test]
+fn agy_changes_outside_two_row_window_require_rescan() {
+    for distance in [0, 1, 2] {
+        let f = Fixture::new(Runtime::Agy);
+        let conn = f.db.as_ref().unwrap();
+        db::tool(conn, 0, 2, "run_command", SHELL, None);
+        for idx in 1..=distance {
+            f.prompt(idx, "next");
+        }
+        let mut watch = agy::Watch::open(f.path.clone(), 0).unwrap();
+        let mut view = Shadow::open(&f).unwrap();
+        let initial = watch.updates(&f.path).unwrap();
+        view.refresh(&f, ONE).unwrap();
+        assert!(view.items.values().eq(initial.iter()));
+        let mut index = indexed(&f);
+        db::tool(
+            conn,
+            0,
+            3,
+            "run_command",
+            SHELL,
+            Some(db::shell_result(0, "settled")),
+        );
+        let changes = watch.updates(&f.path).unwrap();
+        assert_eq!(changes.len(), 1);
+        assert_eq!(changes[0].seq, agy::SLOTS);
+        let result = view.refresh(&f, ONE);
+        if distance < 2 {
+            assert_eq!(result, Err(Error::Reset));
+            assert!(view.items.is_empty());
+        } else {
+            assert_eq!(result, Ok(false));
+            assert!(
+                view.items[&agy::SLOTS] != changes[0],
+                "review agy correction support"
+            );
+        }
+        let rebuilt = Shadow::reverse(&f, ONE).unwrap();
+        assert!(rebuilt.items[&agy::SLOTS] == changes[0]);
+        index.refresh_one(&f.session).unwrap();
+        assert_eq!(hits(&index, &f.session.session_id, "settled").len(), 1);
+    }
+}
+
+#[test]
+fn claude_siblings_need_an_explicit_leaf_before_correlating_shared_call_ids() {
+    let f = Fixture::new(Runtime::Claude);
+    f.append(&[
+        json!({"type":"user","uuid":"root","message":{"content":"prompt"}}),
+        json!({"type":"assistant","uuid":"left","parentUuid":"root","message":{"content":[{"type":"tool_use","id":"x","name":"Bash","input":{"command":"left"}}]}}),
+        json!({"type":"assistant","uuid":"right","parentUuid":"root","message":{"content":[{"type":"tool_use","id":"x","name":"Bash","input":{"command":"right"}}]}}),
+        json!({"type":"user","uuid":"selected","parentUuid":"left","message":{"content":[{"type":"tool_result","tool_use_id":"x","content":"done"}]}}),
+        json!({"type":"user","uuid":"unrelated","parentUuid":"right","message":{"content":"different"}}),
+    ]);
+    let branch = Shadow::branch(&f, "selected").unwrap();
+    assert_eq!(branch.len(), 2);
+    assert!(
+        matches!(&branch[1].kind,TimelineKind::ToolCall{status:TimelineToolStatus::Completed,
+        detail:TimelineToolDetail::Shell{command,output:Some(output),..},..} if command=="left" && output=="done")
+    );
+    let right = Shadow::branch(&f, "unrelated").unwrap();
+    assert!(matches!(
+        right[1].kind,
+        TimelineKind::ToolCall {
+            status: TimelineToolStatus::Running,
+            ..
+        }
+    ));
+    assert!(matches!(
+        Shadow::branch(&f, "absent"),
+        Err(Error::Unsupported)
+    ));
+    // Both physical readers include both siblings. Their non-sidechain
+    // selection cannot establish authority to choose a particular leaf.
+    let physical = Shadow::reverse(&f, ONE).unwrap();
+    compare_page(&f, &physical, Tail, None, MAX_ITEMS);
+    assert_eq!(physical.items.len(), 4);
+    assert_eq!(hits(&indexed(&f), &f.session.session_id, "done")[0].seq, 3);
+    f.append(&[json!({"type":"user","uuid":"root","message":{"content":"duplicate"}})]);
+    assert!(matches!(
+        Shadow::branch(&f, "selected"),
+        Err(Error::Unsupported)
+    ));
+}
+
+#[test]
+fn redacted_reasoning_shifts_jsonl_search_positions_but_not_agy_slots() {
+    for runtime in [Runtime::Claude, Runtime::Codex, Runtime::Agy] {
+        let f = Fixture::new(runtime);
+        match runtime {
+            Runtime::Codex=>f.append(&[
+                json!({"type":"response_item","payload":{"type":"reasoning","summary":[{"type":"summary_text","text":"hidden"}]}}),
+                json!({"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"public"}]}})
+            ]),
+            Runtime::Claude=>f.append(&[json!({"type":"assistant","message":{"content":[{"type":"thinking","thinking":"hidden"},{"type":"text","text":"public"}]}})]),
+            Runtime::Agy=>db::planner(f.db.as_ref().unwrap(),0,"public","hidden"),
+            _=>unreachable!()
+        }
+        let old = f.page(Tail, None, MAX_ITEMS);
+        let view = Shadow::reverse(&f, ONE).unwrap();
+        assert_eq!(old.items.len(), 2);
+        assert!(matches!(old.items[0].kind, TimelineKind::Reasoning { .. }));
+        assert_eq!(view.items.len(), 1);
+        let reply = view.items.values().next().unwrap();
+        assert!(reply.kind == old.items[1].kind);
+        let index = indexed(&f);
+        let id = &f.session.session_id;
+        assert!(hits(&index, id, "hidden").is_empty());
+        let hit = hits(&index, id, "public");
+        assert_eq!(hit[0].seq, old.items[1].seq);
+        assert_eq!(reply.seq == hit[0].seq, runtime == Runtime::Agy);
+    }
+}
+
+#[test]
+fn native_source_gaps_are_detectable_before_cutover() {
+    // Claude maps a summary to the same role whether or not it is a
+    // compacted user message. The Timeline still emits a dedicated notice.
+    let f = Fixture::new(Runtime::Claude);
+    f.append(&[json!({"type":"user","isCompactSummary":true,"message":{"content":"summary"}})]);
+    let view = Shadow::reverse(&f, ONE).unwrap();
+    assert!(view.items.is_empty());
+    assert!(matches!(
+        f.page(Tail, None, 1).items[0].kind,
+        TimelineKind::Notice { .. }
+    ));
+
+    // Codex scope is inherited even when the selected file itself describes
+    // a child. Existing Timeline shows the file, this projection excludes it.
+    let f = Fixture::new(Runtime::Codex);
+    fs::write(&f.path, []).unwrap();
+    f.append(&[json!({"type":"session_meta","payload":{"id":ID,"parent_thread_id":"parent"}})]);
+    f.prompt(0, "child");
+    assert_eq!(f.page(Tail, None, 1).items.len(), 1);
+    assert!(Shadow::reverse(&f, ONE).unwrap().items.is_empty());
+
+    // The typed agy result can carry a cwd absent from the original input.
+    let f = Fixture::new(Runtime::Agy);
+    db::tool(
+        f.db.as_ref().unwrap(),
+        0,
+        3,
+        "run_command",
+        r#"{"CommandLine":"echo"}"#,
+        Some(db::shell_result(0, "done")),
+    );
+    let view = Shadow::reverse(&f, ONE).unwrap();
+    let old = f.page(Tail, None, 1);
+    assert!(matches!(
+        old.items[0].kind,
+        TimelineKind::ToolCall {
+            detail: TimelineToolDetail::Shell { cwd: Some(_), .. },
+            ..
+        }
+    ));
+    assert!(matches!(
+        view.items[&agy::SLOTS].kind,
+        TimelineKind::ToolCall {
+            detail: TimelineToolDetail::Shell { cwd: None, .. },
+            ..
+        }
+    ));
+    assert_eq!(
+        hits(&indexed(&f), &f.session.session_id, "/tmp/fixtures").len(),
+        1
+    );
+}
+
+#[test]
+fn metadata_cursor_and_uncommitted_content_replay_are_independent() {
+    use agentamer::transcript::{ContentCursor, Cursor};
+    for runtime in [Runtime::Codex, Runtime::Claude, Runtime::Agy] {
+        let f = Fixture::new(runtime);
+        for i in 0..3 {
+            f.prompt(i, "private-marker");
+        }
+        let mut view = Shadow::open(&f).unwrap();
+        let reader = view.reader(&f).unwrap();
+        let metadata = reader.poll(&Cursor::default(), ONE).unwrap();
+        let next = reader.poll(&metadata.next, ONE).unwrap();
+        let first = reader
+            .content()
+            .poll(&ContentCursor::default(), ONE)
+            .unwrap();
+        let replay = reader.content().poll(&first.next, ONE).unwrap();
+        let serialized = serde_json::to_vec(&first.next).unwrap();
+        assert!(!String::from_utf8_lossy(&serialized).contains("private-marker"));
+        let edge = serde_json::from_slice(&serialized).unwrap();
+        let repeated = reader.content().poll(&edge, ONE).unwrap();
+        assert!(repeated.records == replay.records && !replay.records.is_empty());
+        assert!(!format!("{:?}", repeated.records).contains("private-marker"));
+        assert!(!view.refresh(&f, ONE).unwrap());
+        assert_eq!(view.items.len(), 3);
+        let after = reader.poll(&metadata.next, ONE).unwrap();
+        assert!(after.events == next.events);
+        assert!(
+            serde_json::to_vec(&after.next).unwrap() == serde_json::to_vec(&next.next).unwrap()
+        );
+    }
+}
