@@ -262,7 +262,7 @@ struct ExecutionRequestSection: View {
                 decide: { refuse in
                     Task { await store.decideExecution(committee: committee, root: root, refuse: refuse) }
                 },
-                openParent: { store.openThreadFocus(committee: committee, seq: $0) }
+                open: { store.openThreadFocus(committee: committee, seq: $0) }
             )
             .frame(maxWidth: Theme.readingWidth)
             .padding(.horizontal, Theme.Space.xl)

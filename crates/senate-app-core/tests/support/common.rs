@@ -2081,13 +2081,16 @@ fn decide_execution(events: &mut Vec<Event>, refuse: bool) -> Result<Posted, Str
 
 /// Requests on refund-v2 that wait on a person's execution decision, and
 /// the shapes around them (`World::execution`):
-/// - #280, a parent request alice authorized; the authority it delegated
-///   was later revoked (`meta.delegation_revoked`, `feat/delegate-auth`).
+/// - #280, a parent request alice authorized with a budget of two
+///   children: #300 in its first slot, then one over it; the authority it
+///   delegated was later revoked (`meta.delegation_revoked`,
+///   `feat/delegate-auth`).
 /// - #300, a child of #280 still pending, with its typed parent record.
 /// - #310, a request from before delegation: no parent.
 /// - #320, a child authorized through #280's delegation.
 /// - #330, a request to two senators: no execution decision applies.
 /// - #340, a request already closed.
+/// - #350, a request to refund-v2's chair (`claude`, with `roles()`).
 pub fn execution_fixture(w: &mut World) {
     use senate_core::{ExecutionAuthMode, ExecutionAuthPayload, meta};
     let event = |seq: u64, root: u64, kind: Kind, from: &str, to: &[&str], body: &str| Event {
@@ -2131,8 +2134,25 @@ pub fn execution_fixture(w: &mut World) {
         target_event_id: Some(parent.id.clone()),
     };
     grant.meta.insert(meta::EXECUTION_AUTH.into(), auth.value());
+    grant.meta.insert(
+        "delegation_budget".into(),
+        serde_json::json!({ "limit": 2, "expires_at": "2026-12-31T00:00:00Z" }),
+    );
+    let usage = |seq: u64, child: u64, slot: Option<u32>, used: u32| {
+        let mut e = event(seq, 280, Kind::Note, "lead", &[], "Delegated.");
+        let mut value = serde_json::json!({
+            "grant_id": grant.id, "child": child, "worker": "codex",
+            "used": used, "remaining": 2 - used,
+        });
+        if let Some(slot) = slot {
+            value["slot"] = slot.into();
+        }
+        e.meta.insert("delegation_usage".into(), value);
+        e
+    };
+    let (first, over) = (usage(282, 300, Some(0), 1), usage(283, 360, None, 1));
     let mut revoked = event(
-        282,
+        284,
         280,
         Kind::Note,
         "lead",
@@ -2148,6 +2168,7 @@ pub fn execution_fixture(w: &mut World) {
         "parent_id": parent.id,
         "scope": "refund-export/csv",
         "expires_at": "2026-12-31T00:00:00Z",
+        "slot": 0,
         "issued_by": "a field the GUI does not know",
     });
     let mut pending = event(
@@ -2191,6 +2212,14 @@ pub fn execution_fixture(w: &mut World) {
         &["codex", "claude"],
         "Both of you, review",
     );
+    let to_chair = event(
+        350,
+        350,
+        Kind::Request,
+        "tester",
+        &["claude"],
+        "Plan the export work",
+    );
     let closed = event(
         340,
         340,
@@ -2205,12 +2234,13 @@ pub fn execution_fixture(w: &mut World) {
         senate_core::StatusPayload::new(StatusState::Archived).value(),
     );
     w.execution = [
-        (280, vec![parent, grant, revoked]),
+        (280, vec![parent, grant, first, over, revoked]),
         (300, vec![pending]),
         (310, vec![legacy]),
         (320, vec![delegated]),
         (330, vec![two]),
         (340, vec![closed, close]),
+        (350, vec![to_chair]),
     ]
     .into();
 }

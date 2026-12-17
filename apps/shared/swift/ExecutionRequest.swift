@@ -79,7 +79,8 @@ struct ExecutionRequestCard: View {
     /// The person can decide here now (online, and the grant to).
     let enabled: Bool
     let decide: (_ refuse: Bool) -> Void
-    var openParent: ((UInt64) -> Void)?
+    /// Open another thread on the committee: the parent, or a child.
+    var open: ((UInt64) -> Void)?
     @State private var confirmRefuse = false
 
     var body: some View {
@@ -103,6 +104,12 @@ struct ExecutionRequestCard: View {
                 .foregroundStyle(Theme.onSurfaceVariant)
             if let parent = request.parent {
                 parentLine(parent)
+                if parent.slot == nil, request.state == .pending {
+                    note(L("execution.over_budget"), tint: Theme.attention)
+                }
+            }
+            if let budget = request.budget {
+                budgetLines(budget)
             }
             if let decided = request.decided {
                 Text(verbatim: decided)
@@ -110,6 +117,9 @@ struct ExecutionRequestCard: View {
                     .foregroundStyle(Theme.onSurfaceVariant)
             }
             if request.state == .pending {
+                if request.delegates {
+                    note(L("execution.delegates_hint"), tint: Theme.onSurfaceVariant)
+                }
                 choices
             }
         }
@@ -128,22 +138,48 @@ struct ExecutionRequestCard: View {
         }
     }
 
-    @ViewBuilder private func parentLine(_ parent: ExecutionParent) -> some View {
+    private func parentLine(_ parent: ExecutionParent) -> some View {
         let until = parent.expiresAt.formatted(date: .abbreviated, time: .shortened)
-        let text = L("execution.parent", Int64(parent.seq), parent.scope, until)
-        if let openParent {
-            Button { openParent(parent.seq) } label: {
-                Label(text, systemImage: "arrow.turn.left.up")
-            }
-            .buttonStyle(.plain)
-            .font(Theme.Fonts.meta)
-            .foregroundStyle(Theme.primary)
+        var text = L("execution.parent", Int64(parent.seq), parent.scope, until)
+        if let slot = parent.slot { text += " · " + L("execution.slot", Int64(slot) + 1) }
+        return link(text, seq: parent.seq, symbol: "arrow.turn.left.up")
             .accessibilityIdentifier("execution.parent")
+    }
+
+    /// What the authorization let the chair delegate, in the past tense:
+    /// expiry, revocation or a new chair may have ended it since.
+    @ViewBuilder private func budgetLines(_ budget: ExecutionBudget) -> some View {
+        let until = budget.expiresAt.formatted(date: .abbreviated, time: .shortened)
+        note(L("execution.budget", Int64(budget.limit), until, Int64(budget.used), Int64(budget.remaining)),
+             tint: Theme.onSurfaceVariant)
+            .accessibilityIdentifier("execution.budget")
+        if budget.revoked {
+            note(L("execution.budget_revoked"), tint: Theme.danger)
+        }
+        ForEach(budget.children, id: \.seq) { child in
+            let place = child.slot.map { L("execution.slot", Int64($0) + 1) } ?? L("execution.child_over_budget")
+            link("#\(child.seq) → \(child.worker) · \(place)", seq: child.seq, symbol: "arrow.turn.down.right")
+        }
+    }
+
+    private func note(_ text: String, tint: Color) -> some View {
+        Text(verbatim: text)
+            .font(Theme.Fonts.meta)
+            .foregroundStyle(tint)
+            .fixedSize(horizontal: false, vertical: true)
+    }
+
+    /// A line naming another thread: a link when it can be opened here.
+    @ViewBuilder private func link(_ text: String, seq: UInt64, symbol: String) -> some View {
+        if let open {
+            Button { open(seq) } label: { Label(text, systemImage: symbol) }
+                .buttonStyle(.plain)
+                .font(Theme.Fonts.meta)
+                .foregroundStyle(Theme.primary)
         } else {
-            Label(text, systemImage: "arrow.turn.left.up")
+            Label(text, systemImage: symbol)
                 .font(Theme.Fonts.meta)
                 .foregroundStyle(Theme.onSurfaceVariant)
-                .accessibilityIdentifier("execution.parent")
         }
     }
 

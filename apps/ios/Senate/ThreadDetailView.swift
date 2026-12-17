@@ -162,7 +162,7 @@ struct ThreadDetailView: View {
                         await load()
                     }
                 },
-                openParent: { parent = Router.ThreadRef(committee: ref.committee, root: $0) }
+                open: { parent = Router.ThreadRef(committee: ref.committee, root: $0) }
             )
             .padding(.horizontal, 12)
             .padding(.vertical, 8)

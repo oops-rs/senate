@@ -38,6 +38,10 @@ const DELEGATION: &str = "delegation";
 /// On a note in the parent's thread: the parent grant whose delegated
 /// authority is withdrawn, for every child it covered.
 const DELEGATION_REVOKED: &str = "delegation_revoked";
+/// On the parent's authorization note: what its chair may delegate.
+const DELEGATION_BUDGET: &str = "delegation_budget";
+/// On a note in the parent's thread, one per child delegated under it.
+const DELEGATION_USAGE: &str = "delegation_usage";
 
 /// Where a request stands on execution.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
@@ -67,6 +71,38 @@ pub struct ExecutionRequest {
     pub parent: Option<ExecutionParent>,
     /// Who decided and how, once decided.
     pub decided: Option<String>,
+    /// Pending and addressed to its committee's current chair: an
+    /// Authorize also lets the chair delegate subtasks to the person's
+    /// agents on the committee, one level, within the server's policy
+    /// (which the app cannot read before: the budget shows once granted).
+    pub delegates: bool,
+    /// What its authorization let its chair delegate, and what was.
+    pub budget: Option<ExecutionBudget>,
+}
+
+/// The delegation a request's authorization gave its chair, as its thread
+/// records it. A record of what was granted and used, not of what still
+/// holds: expiry, revocation or a new chair end it without a word here.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct ExecutionBudget {
+    pub limit: u32,
+    pub expires_at: SystemTime,
+    pub used: u32,
+    pub remaining: u32,
+    pub revoked: bool,
+    /// The children delegated under it, oldest first.
+    pub children: Vec<DelegatedChild>,
+}
+
+/// One child request delegated under a parent's budget.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct DelegatedChild {
+    pub seq: u64,
+    /// Who it went to, as a mention.
+    pub worker: String,
+    /// Its place in the budget (from 0); `None`: over the budget, so it
+    /// waits on a person.
+    pub slot: Option<u32>,
 }
 
 /// A delegated child's parent request, on the same committee.
@@ -76,6 +112,9 @@ pub struct ExecutionParent {
     /// The approved part of the parent's work this child is.
     pub scope: String,
     pub expires_at: SystemTime,
+    /// Its place in the parent's budget (from 0); `None`: outside it, so
+    /// it waits on a person.
+    pub slot: Option<u32>,
 }
 
 /// The result of [`AppCore::decide_execution`].
@@ -95,6 +134,25 @@ struct Delegation {
     parent: u64,
     scope: String,
     expires_at: chrono::DateTime<chrono::Utc>,
+    #[serde(default)]
+    slot: Option<u32>,
+}
+
+#[derive(Deserialize)]
+struct Budget {
+    limit: u32,
+    expires_at: chrono::DateTime<chrono::Utc>,
+}
+
+#[derive(Deserialize)]
+struct Usage {
+    grant_id: String,
+    child: u64,
+    worker: String,
+    #[serde(default)]
+    slot: Option<u32>,
+    used: u32,
+    remaining: u32,
 }
 
 /// The request `events` (root first) opens, as the person decides on it;
@@ -125,6 +183,7 @@ pub(crate) fn request(
             seq: d.parent,
             scope: d.scope,
             expires_at: d.expires_at.into(),
+            slot: d.slot,
         });
     let shown = |e: &Event| crate::reads::thread_event(e, None, locale);
     let decision = events.iter().find(|e| {
@@ -172,7 +231,51 @@ pub(crate) fn request(
         destination: root.to[0].in_text(),
         parent,
         decided,
+        delegates: false,
+        budget: budget(events),
     })
+}
+
+/// The budget an authorization note in `events` records, with the usage
+/// and revocation notes that name it.
+fn budget(events: &[Event]) -> Option<ExecutionBudget> {
+    let (grant, budget) = events.iter().find_map(|e| {
+        let budget = Budget::deserialize(e.meta.get(DELEGATION_BUDGET)?).ok()?;
+        Some((e.id.to_string(), budget))
+    })?;
+    let names = |key: &str, e: &Event| {
+        e.meta.get(key).and_then(serde_json::Value::as_str) == Some(grant.as_str())
+    };
+    let usage: Vec<Usage> = events
+        .iter()
+        .filter_map(|e| Usage::deserialize(e.meta.get(DELEGATION_USAGE)?).ok())
+        .filter(|u| u.grant_id == grant)
+        .collect();
+    Some(ExecutionBudget {
+        limit: budget.limit,
+        expires_at: budget.expires_at.into(),
+        used: usage.last().map_or(0, |u| u.used),
+        remaining: usage.last().map_or(budget.limit, |u| u.remaining),
+        revoked: events.iter().any(|e| names(DELEGATION_REVOKED, e)),
+        children: usage
+            .into_iter()
+            .map(|u| DelegatedChild {
+                seq: u.child,
+                worker: u.worker.parse::<senate_core::SenatorName>().map_or_else(
+                    |_| u.worker.clone(),
+                    |w| senate_core::Address::senator(&w).in_text(),
+                ),
+                slot: u.slot,
+            })
+            .collect(),
+    })
+}
+
+/// Say what an Authorize also gives when `request` waits and is addressed
+/// to its committee's current `chair`.
+pub(crate) fn note_chair(request: &mut ExecutionRequest, chair: Option<&senate_core::SenatorName>) {
+    request.delegates = request.state == ExecutionState::Pending
+        && chair.is_some_and(|c| senate_core::Address::senator(c).in_text() == request.destination);
 }
 
 /// The thread's last status (an assignment aside) archived it.
@@ -533,5 +636,41 @@ mod tests {
         };
         assert_eq!(at(&[other]), ExecutionState::Authorized);
         assert_eq!(at(&[revocation]), ExecutionState::Revoked);
+    }
+
+    #[test]
+    fn a_budget_counts_only_its_own_grant_and_an_unreadable_one_shows_nothing() {
+        let root = event(1, Kind::Request, &["claude"]);
+        let mut grant = grant(&root, 2);
+        grant.meta.insert(
+            DELEGATION_BUDGET.into(),
+            serde_json::json!({ "limit": 3, "expires_at": "2026-12-31T00:00:00Z" }),
+        );
+        let usage = |seq, grant_id: &str, used| {
+            let mut e = event(seq, Kind::Note, &[]);
+            e.meta.insert(
+                DELEGATION_USAGE.into(),
+                serde_json::json!({ "grant_id": grant_id, "child": 9, "worker": "codex",
+                    "slot": 0, "used": used, "remaining": 3 - used }),
+            );
+            e
+        };
+        let id = grant.id.to_string();
+        let events = [
+            root.clone(),
+            grant.clone(),
+            usage(3, &id, 1),
+            usage(4, "other", 2),
+        ];
+        let shown = budget(&events).unwrap();
+        assert_eq!((shown.limit, shown.used, shown.remaining), (3, 1, 2));
+        assert_eq!(shown.children.len(), 1);
+        assert!(!shown.revoked);
+
+        grant.meta.insert(
+            DELEGATION_BUDGET.into(),
+            serde_json::json!({ "limit": "many" }),
+        );
+        assert_eq!(budget(&[root, grant]), None);
     }
 }
