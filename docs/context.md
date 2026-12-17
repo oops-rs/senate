@@ -176,71 +176,75 @@ above and preserving local-day attribution, including linked agy steps.
 
 ### Timeline content readers
 
-Default builds use Agentamer 0.4.0 for authorized Codex, Claude Code and
-agy history. Claude is read only through Agentamer, in every build:
+Default builds use Agentamer 0.4.0 for Codex, Claude Code and agy
+history. Claude and Codex are read only through Agentamer, in every build:
 delivery checks, titles and usage need it. The `senate-machine` default
-feature `transcript-content` enables `timeline-content`, `timeline-codex`
-and `timeline-agy`. Without `timeline-content` there is no Claude Timeline
-or search. To exercise the remaining native Codex and agy readers, build
-`senate-machine` with `--no-default-features --features timeline-content`.
-Cargo unifies features, so downstream builds must disable defaults on
-every dependency that would otherwise enable these readers.
+feature `transcript-content` enables `timeline-content` and `timeline-agy`.
+Without `timeline-content` there is no Claude or Codex Timeline or search.
+To exercise the remaining native agy reader, build `senate-machine` with
+`--no-default-features --features timeline-content`. Cargo unifies
+features, so downstream builds must disable defaults on every dependency
+that would otherwise enable these readers.
 
-Claude is read from the file the session's hook reported, as the native
-reader did. Agentamer adopts the first session ID it reads and resets if
-another one follows. Records without a session ID, such as a leading
-stored summary, stay readable. Provider reasoning summaries
-(`reasoning_summaries()`) appear only in the person's Timeline and Watch,
-and only when that file is the registered session's own transcript in
-its authorized profile. Search, titles and delivery checks read
-placeholders. The Codex and agy content readers use the registered
-session, authorized profile and file identity; sources outside that scope
-retain their native Timeline path. Context metadata, host evidence and
-recovery keep their own readers.
+Delivery checks and titles read the file the session's hook reported, as
+the native reader did, without a session pin: Agentamer adopts the first
+session ID it reads. The person's Timeline, Watch and search check first
+that the file is the registered session's own transcript in its
+authorized profile. Codex is then read with that session pinned
+(`expect_session`): its own thread and unscoped rows show, rows that name
+another thread do not, even before a header. Claude stays on the hook's
+file without a pin, because pinned Agentamer rejects a Claude file whose
+first content record has no session ID, such as a leading stored summary.
+A Claude file resets if a second session ID follows. Provider reasoning
+summaries (`reasoning_summaries()`) appear only in the authorized Timeline
+and Watch. Search, titles and delivery checks read placeholders. The agy
+content reader uses the registered session, authorized profile and file
+identity; agy sources outside that scope retain their native Timeline
+path. Context metadata, host evidence and recovery keep their own readers.
 
 [Transcript contract](transcript-contract.md) covers retiring the native
 readers: the audit, the Agentamer contract, measurements and parity
 fixtures.
 The IPC format and the people allowed to read transcripts are unchanged.
-If a session re-registers the same file during a live Watch, a Claude
-stream reopens and continues after the last item it sent. Codex and agy
-drop their content cursor and continue under the native reset rules.
+If a session re-registers the same file during a live Watch, a Claude or
+Codex stream reopens and continues after the last item it sent. agy drops
+its content cursor and continues under the native reset rules.
 
 | Harness | Default paths | Presentation policy |
 | --- | --- | --- |
-| Codex | Timeline, live Watch and search | Show the selected file even when its header marks a child. Check explicit thread IDs against native scope and suppress notification mirrors. |
+| Codex | Timeline, live Watch and search | Show the selected file even when its header marks a child. Suppress notification mirrors. |
 | Claude Code | Timeline, live Watch and search | Keep the physical non-sidechain view. A stored summary's `leafUuid` does not select the active branch. Show a notice for the injected compact summary and hide the stored summary. |
 | agy | Timeline, live Watch and search | Read content in pages of up to 64 steps, matching sparse indices and typed command directories against the verified SQLite snapshot. Keep native turn summaries, cursor checks and pending-step tracking. |
 
-Claude uses Agentamer's cursor. A Claude search checkpoint stores the
-reducer and Agentamer's joint content and usage cursor (`poll_both`), so
-search reads each line once. Claude search reindexes once after the
-upgrade (parser revision 3): Agentamer gives every stored reasoning block a
-slot, including `redacted_thinking`, which the native reader skipped. A
-checkpoint without that cursor rebuilds. Empty placeholders keep their
-position and are never shown or indexed. A record too large to read closes
-its tool call without output. Claude usage is keyed by Agentamer's request
-ID and excludes synthetic and API-error records.
+Claude and Codex use Agentamer's cursor. A search checkpoint stores the
+reducer, the inherited Codex working directory and Agentamer's joint
+content and usage cursor (`poll_both`), so search reads each line once.
+Search reindexes each of them once after the upgrade (parser revision 3):
+Agentamer gives every stored reasoning block a slot, including Claude
+`redacted_thinking` and Codex reasoning with only encrypted content, which
+the native readers skipped. A checkpoint without that cursor rebuilds.
+Empty placeholders keep their position and are never shown or indexed.
+Search still counts them as agent activity.
 
-Codex uses physical line offsets. A search checkpoint still restores the
-reducer, pending tools, Codex scope and the native byte anchor. After that
-anchor passes validation, `at_line` creates a content cursor at the same
-complete line boundary. JSONL content cursors stay in memory. Codex
-enables `reasoning_placeholders()` both when joining and when polling.
-Switching this setting invalidates the cursor. Each empty placeholder must
-match a native reasoning slot at the same index. The native line still
-supplies its text for the person's Timeline. Reasoning stays out of
-search. The agy planner uses fixed slots for reasoning and the visible
-reply.
+Visible changes from the native readers:
 
-A Codex plain message with matching scope, role and text can use the
-projection directly. For complex lines and agy steps the ordered items
-must agree. Missing fields, scope differences or a mismatched position
-keep the native row. A failed Codex content read leaves the native scan in
-charge. Only one sequence reaches the reducer or index writer. Claude
-still shows “Context compacted” for injected summaries. A stored summary's
-leaf ID alone cannot select an active branch. Executed agy command and
-directory evidence still takes precedence over the requested values.
+- A record too large to read (over 8 MiB) closes its tool call without
+  output. The native reader showed the first 64 KiB.
+- A Codex exit code comes only from the `Chunk ID:` header block, whose
+  header Agentamer also removes from the output (`codex_shell_output`).
+- A Codex message whose content is a plain string, not a list of parts,
+  shows its text.
+- A same-length rewrite of a line already read resets a Watch.
+- Claude usage is keyed by Agentamer's request ID and excludes synthetic
+  and API-error records. Codex thread totals are keyed by line start.
+
+The agy planner uses fixed slots for reasoning and the visible reply. For
+agy steps the ordered items must agree with the native step; a mismatch
+keeps the native row. Only one sequence reaches the reducer or index
+writer. Claude still shows “Context compacted” for injected summaries. A
+stored summary's leaf ID alone cannot select an active branch. Executed
+agy command and directory evidence still takes precedence over the
+requested values.
 
 #### Live agy and offline revisions
 

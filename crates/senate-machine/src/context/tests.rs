@@ -250,10 +250,11 @@ fn codex_shadow_prefix_reset_total_only_foreign_thread() {
     let mut foreign = count(999, 99, 9, 9);
     foreign["payload"]["thread_id"] = json!("foreign");
     append(&path, &[foreign]);
+    // Senate's own usage now skips another thread's totals as well.
     let diff = shadow_compare_stats(s.runtime, &path, Some(ID)).unwrap();
     assert_eq!(
         (diff.legacy_input_tokens, diff.agentamer_reported_input),
-        (999, Some(150))
+        (150, Some(150))
     );
     fs::write(&path, "").unwrap();
     append(

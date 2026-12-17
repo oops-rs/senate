@@ -171,39 +171,28 @@ pub(crate) struct Usage {
 }
 
 impl Usage {
-    pub(crate) fn jsonl(
-        runtime: crate::session::Runtime,
-        value: &serde_json::Value,
-        at: DateTime<Utc>,
-        offset: u64,
-    ) -> Option<Self> {
-        if runtime != crate::session::Runtime::Codex
-            || value["type"] != "event_msg"
-            || value["payload"]["type"] != "token_count"
-        {
-            return None;
-        }
-        let usage = &value["payload"]["info"]["total_token_usage"];
-        Some(Self {
-            key: format!("x{offset}"),
-            at: at.timestamp(),
-            tokens: Tokens {
-                input: usage["input_tokens"].as_u64()?,
-                output: usage["output_tokens"].as_u64()?,
-            },
-            cumulative: true,
-        })
-    }
-
-    /// A Claude request's usage, keyed by its request identity. Sidechains
-    /// are not charged, and absent cache components count as zero.
+    /// Usage from a metadata event. A Claude request is keyed by its request
+    /// identity; sidechains are not charged, and absent cache components
+    /// count as zero. Codex thread totals are cumulative, keyed by line.
     pub(crate) fn event(event: &agentamer::transcript::Event) -> Option<Self> {
         use agentamer::transcript::{Kind, Runtime};
+        let at: DateTime<Utc> = event.timestamp.as_deref()?.parse().ok()?;
+        if event.runtime == Runtime::Codex {
+            let total = event.cumulative?;
+            return Some(Self {
+                key: format!("x{}", event.position),
+                at: at.timestamp(),
+                tokens: Tokens {
+                    input: total.input?,
+                    output: total.output?,
+                },
+                cumulative: true,
+            });
+        }
         if event.kind != Kind::Usage || event.runtime != Runtime::Claude || event.sidechain {
             return None;
         }
         let usage = event.usage?;
-        let at: DateTime<Utc> = event.timestamp.as_deref()?.parse().ok()?;
         Some(Self {
             key: format!("c{}", event.request_id.as_deref()?),
             at: at.timestamp(),

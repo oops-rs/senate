@@ -1,7 +1,7 @@
-//! Agentamer content reads. Claude is read only through Agentamer. Codex
-//! and agy still read natively and select a projected row only when it
-//! equals the native one. Select one event list before the reducer, never
-//! merge two sets of effects.
+//! Agentamer content reads. Claude and Codex are read only through
+//! Agentamer. agy still reads natively and selects a projected step only
+//! when it equals the native one. Select one event list before the reducer,
+//! never merge two sets of effects.
 use super::*;
 #[cfg(feature = "timeline-content")]
 use crate::context::{self, ResolvedSessionSource};
@@ -37,8 +37,7 @@ fn resolve(
     file: (u64, u64),
 ) -> Option<Box<context::AuthorizedTranscriptSource>> {
     let enabled = match session.runtime {
-        Runtime::Codex => cfg!(feature = "timeline-codex"),
-        Runtime::Claude => true,
+        Runtime::Codex | Runtime::Claude => true,
         Runtime::Agy => cfg!(feature = "timeline-agy"),
         Runtime::Acp => false,
     };
@@ -59,7 +58,7 @@ fn resolve(
 
 /// Transcripts Senate reads only through Agentamer.
 pub(super) fn reads(runtime: Runtime) -> bool {
-    runtime == Runtime::Claude
+    matches!(runtime, Runtime::Claude | Runtime::Codex)
 }
 
 pub(super) struct Jsonl {
@@ -94,26 +93,19 @@ impl Jsonl {
         if !reads(runtime) {
             return Ok(None);
         }
-        let source = agentamer::transcript::Source::claude(path);
+        let source = match runtime {
+            Runtime::Codex => agentamer::transcript::Source::codex(path),
+            _ => agentamer::transcript::Source::claude(path),
+        };
         Ok(Some(Self::new(
             Native::open(source).map_err(io::Error::other)?,
         )))
     }
 
+    /// The session's authorized source, pinned to the registered session.
     #[cfg(feature = "timeline-content")]
-    pub(super) fn open(
-        home: &Path,
-        session: &Session,
-        file: (u64, u64),
-        offset: u64,
-    ) -> Option<Box<Self>> {
-        // The authorized source already has expect_session, including
-        // for resumes that skip the first identifying line.
-        let mut jsonl = Self::new(open(home, session, file)?);
-        if offset != 0 {
-            jsonl.cursor = jsonl.view().at_line(offset, Limits::default()).ok()?;
-        }
-        Some(jsonl)
+    pub(super) fn open(home: &Path, session: &Session, file: (u64, u64)) -> Option<Box<Self>> {
+        Some(Self::new(open(home, session, file)?))
     }
 
     /// Show provider summaries. Call before the first read: the cursor is
@@ -191,85 +183,36 @@ impl Jsonl {
         let boundary = self.cursor.line_boundary().unwrap_or(0);
         Ok(Some((self.records.drain(..len).collect(), boundary)))
     }
-
-    #[cfg(feature = "timeline-content")]
-    fn row(&mut self, position: u64) -> Result<Vec<ContentRecord>, Error> {
-        // A foreign Codex thread can leave a hole. Match by start byte,
-        // never by event count. Skip records for malformed native lines.
-        while self
-            .records
-            .front()
-            .is_some_and(|r| r.event.position < position)
-        {
-            self.records.pop_front();
-        }
-        if self.records.is_empty() {
-            let page = self.view().poll(&self.cursor, Limits::default())?;
-            self.cursor = page.next;
-            self.records = page
-                .records
-                .into_iter()
-                .skip_while(|r| r.event.position < position)
-                .collect();
-        }
-        let len = self
-            .records
-            .iter()
-            .take_while(|r| r.event.position == position)
-            .count();
-        Ok(self.records.drain(..len).collect())
-    }
-
-    #[cfg(feature = "timeline-content")]
-    pub(super) fn select(
-        &mut self,
-        position: u64,
-        raw: &Value,
-        codex: &mut codex::Context,
-    ) -> Result<Vec<Event>, Error> {
-        let row = self.row(position)?;
-        Ok(select_row(raw, codex, &row))
-    }
 }
 
-/// The events of one physical Claude record, in Agentamer's slots.
-pub(super) fn row_events(runtime: Runtime, row: &[ContentRecord]) -> Vec<Event> {
-    let cwd = row.iter().find_map(directory);
+/// The events of one physical record, in Agentamer's slots.
+pub(super) fn row_events(
+    runtime: Runtime,
+    row: &[ContentRecord],
+    cwd: &mut Option<String>,
+) -> Vec<Event> {
+    let codex = runtime == Runtime::Codex;
+    // Claude cwd applies to all blocks on one line. Codex cwd is inherited
+    // from the most recent session header or turn context.
+    if !codex {
+        *cwd = row.iter().find_map(directory);
+    } else if let Some(dir) = row
+        .first()
+        .filter(|r| {
+            matches!(
+                r.event.kind,
+                Kind::SessionStarted | Kind::SessionResumed | Kind::Metadata
+            )
+        })
+        .and_then(directory)
+    {
+        *cwd = Some(dir);
+    }
+    // Claude excludes sidechains. Codex shows the selected child file.
     row.iter()
-        .filter(|r| !r.event.sidechain)
+        .filter(|r| codex || !r.event.sidechain)
         .flat_map(|r| events(runtime, r, cwd.as_deref()))
         .collect()
-}
-
-#[cfg(feature = "timeline-content")]
-fn select_row(raw: &Value, codex: &mut codex::Context, row: &[ContentRecord]) -> Vec<Event> {
-    let runtime = Runtime::Codex;
-    // Codex shows the selected child file: explicit foreign thread IDs
-    // still go through native scope checks.
-    let Some(first) = row.first() else {
-        return native_events(runtime, raw, codex);
-    };
-    if row.len() == 1 && plain_message(raw, first) {
-        #[cfg(all(test, feature = "transcript-content"))]
-        SELECTED.set(SELECTED.get() + 1);
-        return events(runtime, first, None);
-    }
-    // Complex rows can hide reasoning, mirror another event, or omit
-    // tool fields. Compare the whole ordered row before touching pending
-    // calls. Native decoding also maintains the Codex header and cwd.
-    let fallback = native_events(runtime, raw, codex);
-    let cwd = codex.cwd.as_deref();
-    let mut projected = Vec::new();
-    for record in row {
-        if record.event.kind == Kind::Reasoning {
-            projected.push(None);
-        } else {
-            projected.extend(events(runtime, record, cwd).into_iter().map(Some));
-        }
-    }
-    align(projected, fallback, |event| {
-        matches!(event, Event::Item(TimelineKind::Reasoning { .. }))
-    })
 }
 
 #[cfg(feature = "timeline-content")]
@@ -298,35 +241,6 @@ fn align<T: PartialEq>(
         .zip(native)
         .map(|(value, item)| value.unwrap_or(item))
         .collect()
-}
-
-#[cfg(feature = "timeline-content")]
-// Direct cutover for ordinary single-text messages. Match the physical
-// bytes' text and role too: a concurrent write between the two file reads
-// must never substitute a different body, scope or injected context.
-fn plain_message(raw: &Value, r: &ContentRecord) -> bool {
-    let [Block::Text(text)] = r.blocks.as_slice() else {
-        return false;
-    };
-    if r.origin != ContentOrigin::Native {
-        return false;
-    }
-    let single = |parts: &Value, ty: &str| {
-        matches!(parts.as_array().map(Vec::as_slice),
-            Some([b]) if b["type"] == ty && b["text"].as_str() == Some(text))
-    };
-    let Kind::Message(role) = r.event.kind else {
-        return false;
-    };
-    let p = &raw["payload"];
-    raw["type"] == "response_item"
-        && p["type"] == "message"
-        && p["thread_id"].is_null()
-        && match role {
-            Role::User => p["role"] == "user" && single(&p["content"], "input_text"),
-            Role::Assistant => p["role"] == "assistant" && single(&p["content"], "output_text"),
-            _ => false,
-        }
 }
 
 // One in-memory reader per Watch or active search source. Re-resolve
@@ -579,9 +493,13 @@ pub(super) fn events(runtime: Runtime, r: &ContentRecord, cwd: Option<&str>) -> 
                 .join("\n"),
         })],
         Kind::RuntimeError => {
-            let Some(message) = r.blocks.iter().find_map(|b| match b {
-                Block::Error(s) => Some(s),
+            let message = r.blocks.iter().find_map(|b| match b {
+                Block::Error(s) => Some(s.clone()),
                 _ => None,
+            });
+            // A Codex turn can end with an error that has no message.
+            let Some(message) = message.or_else(|| {
+                (runtime == Runtime::Codex).then(|| "Codex turn ended with an error".into())
             }) else {
                 return vec![];
             };
@@ -626,7 +544,7 @@ pub(super) fn events(runtime: Runtime, r: &ContentRecord, cwd: Option<&str>) -> 
             let raw = arguments(r).unwrap_or_default();
             let args = match serde_json::from_str(raw) {
                 Ok(v) => v,
-                Err(_) if name == "apply_patch" => codex::arguments(&json!({"input":raw}), name),
+                Err(_) if name == "apply_patch" => patch_arguments(raw),
                 Err(_) => Value::Null,
             };
             vec![parse::todo(name, &args).unwrap_or_else(|| parse::tool(id, name, &args, cwd))]
@@ -639,19 +557,28 @@ pub(super) fn events(runtime: Runtime, r: &ContentRecord, cwd: Option<&str>) -> 
                 result: ToolResult {
                     failed: failed(r),
                     exit_code: e.exit_code.map(i64::from),
-                    output: output(r).map(|s| {
-                        if runtime == Runtime::Codex {
-                            codex::shell_output(s)
-                        } else {
-                            s
-                        }
-                    }),
+                    output: if runtime == Runtime::Codex {
+                        r.codex_shell_output().map(String::from)
+                    } else {
+                        output(r)
+                    },
                     detail: None,
                 },
             })
             .collect(),
         _ => vec![],
     }
+}
+
+/// A freeform patch names its file only in its header. Agentamer keeps the
+/// patch text without a path.
+fn patch_arguments(patch: &str) -> Value {
+    let path = patch.lines().find_map(|line| {
+        ["*** Update File: ", "*** Add File: ", "*** Delete File: "]
+            .iter()
+            .find_map(|prefix| line.strip_prefix(prefix))
+    });
+    json!({"path": path, "patch": patch})
 }
 
 fn native_tool(r: &ContentRecord) -> Vec<Event> {

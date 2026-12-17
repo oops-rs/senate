@@ -1,12 +1,11 @@
 use std::collections::{HashMap, HashSet};
-use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom};
+use std::io;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 use chrono::{DateTime, Utc};
-use serde_json::Value;
 
-use super::{Event, agy, codex, content, identity, open_file};
+use super::{Event, agy, content, identity};
 use crate::ipc::TimelineKind;
 use crate::session::Runtime;
 
@@ -31,11 +30,9 @@ struct Stamp {
 struct TitleEntry {
     runtime: Runtime,
     stamp: Option<Stamp>,
-    codex_context: codex::Context,
-    /// A transcript read only through Agentamer, from the hook's path.
+    /// Agentamer's reader, from the hook's path.
     content: Option<Box<content::Jsonl>>,
     offset: u64,
-    pending_line: Vec<u8>,
     title: Option<String>,
 }
 
@@ -109,56 +106,17 @@ impl TitleEntry {
         Self {
             runtime,
             stamp: None,
-            codex_context: codex::Context::default(),
             content: None,
             offset: 0,
-            pending_line: Vec::new(),
             title: None,
         }
     }
 
+    /// The first prompt, reading only what was appended since the last call.
     fn continue_search(&mut self, path: &Path, stamp: Stamp) -> io::Result<()> {
         if self.offset == stamp.len {
             return Ok(());
         }
-        if content::reads(self.runtime) {
-            return self.continue_content(path, stamp);
-        }
-        let mut file = open_file(path)?;
-        if identity(&file.metadata()?) != stamp.identity {
-            return Err(io::Error::other("transcript replaced during title lookup"));
-        }
-        file.seek(SeekFrom::Start(self.offset))?;
-        let mut reader = BufReader::new(file).take(stamp.len - self.offset);
-        loop {
-            let pending = self.pending_line.len();
-            let read = match reader.read_until(b'\n', &mut self.pending_line) {
-                Ok(read) => read,
-                Err(err) => {
-                    self.pending_line.truncate(pending);
-                    return Err(err);
-                }
-            };
-            self.offset += read as u64;
-            if read == 0 || self.pending_line.last() != Some(&b'\n') {
-                return Ok(());
-            }
-            let record = serde_json::from_slice::<Value>(&self.pending_line);
-            // Keep only an incomplete line between calls. Complete records
-            // can reuse a small buffer while this scan continues.
-            self.pending_line.clear();
-            self.pending_line.shrink_to(64 * 1024);
-            if let Ok(record) = record
-                && let Some(title) = self.title_from(&record)
-            {
-                self.title = Some(title);
-                self.pending_line = Vec::new();
-                return Ok(());
-            }
-        }
-    }
-
-    fn continue_content(&mut self, path: &Path, stamp: Stamp) -> io::Result<()> {
         if self.content.is_none() {
             self.content = content::Jsonl::at_path(path, self.runtime)?;
         }
@@ -179,25 +137,13 @@ impl TitleEntry {
                     return Err(io::Error::other(error));
                 }
             };
-            if let Some(title) = first_line(content::row_events(self.runtime, &row)) {
+            let events = content::row_events(self.runtime, &row, &mut None);
+            if let Some(title) = first_line(events) {
                 self.title = Some(title);
                 self.content = None;
                 return Ok(());
             }
         }
-    }
-
-    fn title_from(&mut self, record: &Value) -> Option<String> {
-        first_line(match self.runtime {
-            Runtime::Codex
-                if record["type"] == "session_meta"
-                    || (record["type"] == "response_item"
-                        && record["payload"]["role"] == "user") =>
-            {
-                codex::events(record, &mut self.codex_context)
-            }
-            _ => Vec::new(),
-        })
     }
 }
 

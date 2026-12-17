@@ -255,10 +255,11 @@ fn codex_normalizes_rollout_records_and_native_commands() {
         r#"{"type":"response_item","payload":{"type":"reasoning","summary":[{"type":"summary_text","text":"Plan"}],"encrypted_content":"opaque"}}"#,
         r#"{"type":"response_item","payload":{"type":"function_call","call_id":"a","name":"exec_command","arguments":"{\"cmd\":\"false\"}"}}"#,
         r#"{"type":"response_item","payload":{"type":"function_call","call_id":"b","name":"read_file","arguments":"{\"path\":\"test.txt\"}"}}"#,
-        r#"{"type":"response_item","payload":{"type":"function_call_output","call_id":"a","output":[{"type":"input_text","text":"Process exited with code 23\nOutput:\nno"}]}}"#,
+        r#"{"type":"response_item","payload":{"type":"function_call_output","call_id":"a","output":[{"type":"input_text","text":"Chunk ID: c\nProcess exited with code 23\nOutput:\nno"}]}}"#,
         r#"{"type":"event_msg","payload":{"type":"item_completed","item":{"type":"CommandExecution","id":"native","command":["pwd"],"cwd":"/work","status":"completed","exit_code":0,"aggregated_output":"/work"}}}"#,
         r#"{"type":"event_msg","payload":{"type":"item_completed","thread_id":"child","item":{"type":"CommandExecution","id":"native2","command":["pwd"],"status":"completed"}}}"#,
         r#"{"type":"event_msg","payload":{"type":"turn_aborted","reason":"interrupted"}}"#,
+        r#"{"type":"response_item","payload":{"type":"reasoning","summary":[],"encrypted_content":"opaque"}}"#,
         r#"{"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Done"}]}}"#,
     ];
     for line in lines {
@@ -266,7 +267,8 @@ fn codex_normalizes_rollout_records_and_native_commands() {
     }
     let mut reader = Transcript::open(file.path().into(), Runtime::Codex).unwrap();
     let page = reader.page(TimelineDirection::Tail, None, 60).unwrap();
-    assert_eq!(page.items.len(), 8);
+    // Without the authorized source, the reasoning summary stays hidden.
+    assert_eq!(page.items.len(), 7);
     assert!(
         matches!(&page.items[0].kind, TimelineKind::UserMessage { text } if text == "My first prompt")
     );
@@ -278,26 +280,28 @@ fn codex_normalizes_rollout_records_and_native_commands() {
             ..
         }
     ));
-    assert!(matches!(&page.items[2].kind, TimelineKind::Reasoning { text } if text == "Plan"));
-    assert!(matches!(&page.items[3].kind, TimelineKind::ToolCall {
-        status: Failed, detail: TimelineToolDetail::Shell { exit_code: Some(23), cwd: Some(cwd), .. }, ..
-    } if cwd == "/work"));
+    assert_eq!(page.items[2].seq, 4);
+    assert!(matches!(&page.items[2].kind, TimelineKind::ToolCall {
+        status: Failed, detail: TimelineToolDetail::Shell { exit_code: Some(23), cwd: Some(cwd), output: Some(output), .. }, ..
+    } if cwd == "/work" && output == "no"));
     assert!(matches!(
-        &page.items[4].kind,
+        &page.items[3].kind,
         TimelineKind::ToolCall {
             status: Running,
             ..
         }
     ));
-    assert!(matches!(&page.items[5].kind, TimelineKind::ToolCall {
+    assert!(matches!(&page.items[4].kind, TimelineKind::ToolCall {
         status: Completed, detail: TimelineToolDetail::Shell { exit_code: Some(0), output: Some(output), .. }, ..
     } if output == "/work"));
     assert!(
-        matches!(&page.items[6].kind, TimelineKind::Notice { text, .. } if text == "Turn interrupted")
+        matches!(&page.items[5].kind, TimelineKind::Notice { text, .. } if text == "Turn interrupted")
     );
     assert!(
-        matches!(&page.items[7].kind, TimelineKind::AssistantMessage { text } if text == "Done")
+        matches!(&page.items[6].kind, TimelineKind::AssistantMessage { text } if text == "Done")
     );
+    // Encrypted reasoning keeps a hidden slot, which native Senate gave none.
+    assert_eq!(page.items[6].seq, 9);
 }
 
 /// A turn Codex ends with an error (an OpenAI `cyber_policy` refusal, a

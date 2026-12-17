@@ -3,9 +3,9 @@
 //! evidence, never Timeline sequence numbers or proof of delivery.
 use super::*;
 use crate::context::{self, AuthorizedTranscriptSource, ResolvedSessionSource};
-use crate::timeline::content::{agy_step, directory, events};
+use crate::timeline::content::{agy_step, row_events};
 use agentamer::transcript::{
-    AgyFollow, ContentCursor, ContentPage, ContentRecord, Error, Kind, Limits, Transcript as Native,
+    AgyFollow, ContentCursor, ContentPage, ContentRecord, Error, Limits, Transcript as Native,
 };
 
 pub(super) struct Shadow {
@@ -187,36 +187,20 @@ impl Shadow {
         let runtime = self.source.identity.runtime;
         for row in records.chunk_by(|a, b| a.event.position == b.event.position) {
             let first = &row[0];
-            // As the Timeline does: Codex shows a selected child file.
-            if first.event.sidechain && runtime != Runtime::Codex {
-                continue;
-            }
             if runtime == Runtime::Agy {
                 for item in agy_step(row).expect("fixture step index") {
                     self.items.insert(item.seq, item);
                 }
                 continue;
             }
-            // Claude cwd applies to all blocks on one line. Codex cwd is
-            // inherited from the most recent session header or turn context.
-            if runtime == Runtime::Claude
-                || matches!(
-                    first.event.kind,
-                    Kind::SessionStarted | Kind::SessionResumed | Kind::Metadata
-                )
-            {
-                let cwd = directory(first);
-                if runtime == Runtime::Claude || cwd.is_some() {
-                    self.cwd = cwd;
-                }
-            }
-            for r in row {
-                let ts = r.event.timestamp.as_deref().and_then(|v| v.parse().ok());
-                // A placeholder keeps the reasoning slot, empty.
-                for event in events(runtime, r, self.cwd.as_deref()) {
-                    if let Some(change) = self.fold.apply(event, ts) {
-                        self.items.insert(change.item.seq, change.item);
-                    }
+            let ts = first
+                .event
+                .timestamp
+                .as_deref()
+                .and_then(|v| v.parse().ok());
+            for event in row_events(runtime, row, &mut self.cwd) {
+                if let Some(change) = self.fold.apply(event, ts) {
+                    self.items.insert(change.item.seq, change.item);
                 }
             }
         }

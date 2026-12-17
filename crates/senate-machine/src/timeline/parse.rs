@@ -12,16 +12,6 @@ pub(super) fn string(value: &Value, keys: &[&str]) -> Option<String> {
         .map(str::to_owned)
 }
 
-pub(super) fn block_text(value: &Value, kind: &str) -> Option<String> {
-    let parts: Vec<_> = value
-        .as_array()?
-        .iter()
-        .filter(|block| block["type"] == kind)
-        .filter_map(|block| block["text"].as_str())
-        .collect();
-    (!parts.is_empty()).then(|| parts.join("\n"))
-}
-
 pub(super) fn user_text(text: &str) -> Vec<Event> {
     if text.trim() == crate::host::control::CONTINUE_LINE {
         return vec![notice("info", "Auto-continuing after API disconnect")];

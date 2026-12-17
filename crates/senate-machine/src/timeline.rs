@@ -8,7 +8,6 @@
 
 mod acp;
 pub(crate) mod agy;
-mod codex;
 mod content;
 #[cfg(feature = "timeline-content")]
 pub(crate) use content::AgyReader;
@@ -88,7 +87,9 @@ struct SearchCheckpoint {
     offset: u64,
     anchor: Vec<u8>,
     reduced: Reducer,
-    codex_context: codex::Context,
+    /// The Codex working directory inherited by later records.
+    #[serde(default)]
+    cwd: Option<String>,
     /// The joint continuation of a source read through Agentamer. Its
     /// offset and anchor still name the line boundary it reached.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -99,7 +100,7 @@ pub(crate) struct Transcript {
     file: BufReader<File>,
     path: PathBuf,
     runtime: Runtime,
-    codex_context: codex::Context,
+    cwd: Option<String>,
     identity: (u64, u64),
     offset: u64,
     anchor: Vec<u8>,
@@ -123,7 +124,7 @@ impl Transcript {
             identity: identity(&file.metadata()?),
             file: BufReader::new(file),
             runtime,
-            codex_context: codex::Context::default(),
+            cwd: None,
             offset: 0,
             anchor: Vec::new(),
             record: Vec::new(),
@@ -141,10 +142,11 @@ impl Transcript {
     }
 
     // Only the person's Timeline, its watch and search scans opt in, through
-    // the session's authorized source. Delivery also opens Transcript,
-    // including at nonzero handoff offsets. A transcript read only through
-    // Agentamer keeps reading the hook's file. Authorization only adds
-    // provider summaries, which only the Timeline and Watch ask for.
+    // the session's authorized source, before the first read. Delivery and
+    // titles keep reading the hook's file. Codex then reads only the
+    // registered thread and unscoped rows. Claude stays on the hook's file:
+    // pinned, Agentamer rejects a leading record without a session ID.
+    // Provider summaries are for the Timeline and Watch only.
     #[cfg(feature = "timeline-content")]
     pub(crate) fn enable_content(
         &mut self,
@@ -152,21 +154,20 @@ impl Transcript {
         session: &Session,
         summaries: bool,
     ) -> bool {
-        if !self.record.is_empty() || self.runtime != session.runtime {
+        if !self.content_driven() || self.runtime != session.runtime {
             return false;
         }
-        if self.content_driven() {
-            if let Some(content) = &mut self.content
-                && summaries
-                && self.offset == 0
-                && content::authorized(home, session, self.identity)
+        if self.offset == 0 && content::authorized(home, session, self.identity) {
+            if self.runtime == Runtime::Codex
+                && let Some(pinned) = content::Jsonl::open(home, session, self.identity)
             {
+                self.content = Some(pinned);
+            }
+            if summaries && let Some(content) = &mut self.content {
                 content.show_summaries();
             }
-            return true;
         }
-        self.content = content::Jsonl::open(home, session, self.identity, self.offset);
-        self.content.is_some()
+        true
     }
 
     /// Collect usage as the transcript is read.
@@ -177,11 +178,6 @@ impl Transcript {
         {
             content.with_usage(None);
         }
-    }
-
-    #[cfg(feature = "timeline-content")]
-    pub(crate) fn disable_content(&mut self) {
-        self.content = None;
     }
 
     /// Start an append-only watch immediately before a new handoff. Capture
@@ -224,7 +220,7 @@ impl Transcript {
             content.with_usage(checkpoint.cursor);
         }
         self.reduced = checkpoint.reduced;
-        self.codex_context = checkpoint.codex_context;
+        self.cwd = checkpoint.cwd;
         Ok(true)
     }
 
@@ -240,11 +236,8 @@ impl Transcript {
             offset,
             anchor,
             reduced: self.reduced,
-            codex_context: self.codex_context,
-            cursor: self
-                .content
-                .filter(|_| content::reads(self.runtime))
-                .and_then(|content| content.usage_cursor()),
+            cwd: self.cwd,
+            cursor: self.content.and_then(|content| content.usage_cursor()),
         })
     }
 
@@ -316,7 +309,7 @@ impl Transcript {
             .timestamp
             .as_deref()
             .and_then(|t| t.parse().ok());
-        for event in content::row_events(self.runtime, &row) {
+        for event in content::row_events(self.runtime, &row, &mut self.cwd) {
             // Search counts a reasoning slot as agent activity and never
             // indexes its text. Only the Timeline drops an empty slot.
             if let Some(change) = self.reduced.apply(event, ts)
@@ -326,20 +319,6 @@ impl Transcript {
             }
         }
         Ok(true)
-    }
-
-    fn decode(&mut self, record: &Value) -> Vec<Event> {
-        #[cfg(feature = "timeline-content")]
-        if let Some(reader) = &mut self.content {
-            let position = self.offset - self.record.len() as u64;
-            if let Ok(events) = reader.select(position, record, &mut self.codex_context) {
-                return events;
-            }
-            // Do not retry a broken content edge on every subsequent line.
-            // The native file, anchor and reducer never stopped advancing.
-            self.content = None;
-        }
-        native_events(self.runtime, record, &mut self.codex_context)
     }
 
     fn next(&mut self, until: u64) -> io::Result<Option<Change>> {
@@ -360,13 +339,7 @@ impl Transcript {
                 let ts = record["timestamp"]
                     .as_str()
                     .and_then(|value| value.parse().ok());
-                if let (Some(usage), Some(at)) = (&mut self.usage, ts)
-                    && let Some(value) =
-                        crate::stats::Usage::jsonl(self.runtime, &record, at, self.offset)
-                {
-                    usage.push(value);
-                }
-                for event in self.decode(&record) {
+                for event in acp::events(&record) {
                     if let Some(change) = self.reduced.apply(event, ts) {
                         self.changes.push_back(change);
                     }
@@ -474,14 +447,6 @@ impl Transcript {
         }
         self.remember_offset()?;
         Ok(batch.into_values().collect())
-    }
-}
-
-fn native_events(runtime: Runtime, record: &Value, codex: &mut codex::Context) -> Vec<Event> {
-    match runtime {
-        Runtime::Codex => codex::events(record, codex),
-        Runtime::Acp => acp::events(record),
-        _ => Vec::new(),
     }
 }
 

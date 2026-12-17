@@ -317,10 +317,7 @@ async fn stream(
                     reopen = Some((shared.home.clone(), session.clone()));
                 }
                 #[cfg(feature = "timeline-content")]
-                Source::Jsonl(reader) => reader.disable_content(),
-                #[cfg(feature = "timeline-content")]
                 Source::Agy(reader) => reader.disable_content(),
-                #[cfg(not(feature = "timeline-content"))]
                 _ => {}
             }
         }

@@ -535,16 +535,13 @@ fn reasoning_placeholders_keep_search_positions() {
         assert!(
             matches!(&staged.items[0].kind, TimelineKind::Reasoning { text } if text == "hidden")
         );
-        if runtime == Runtime::Claude {
+        if runtime == Runtime::Agy {
+            assert_eq!(SELECTED.get(), 1);
+        } else {
             // Only the authorized Timeline shows the summary. The hook's
             // path keeps the slot hidden.
             assert_eq!(old.items.len(), 1);
             old.items.insert(0, staged.items[0].clone());
-        } else {
-            assert_eq!(
-                SELECTED.get(),
-                if runtime == Runtime::Codex { 3 } else { 1 }
-            );
         }
         assert!(
             old.items == staged.items,
@@ -602,9 +599,7 @@ fn native_source_gaps_are_detectable_before_cutover() {
     f.append(&[json!({"type":"session_meta","payload":{"id":ID,"parent_thread_id":"parent"}})]);
     f.prompt(0, "child");
     assert_eq!(f.page(Tail, None, 1).items.len(), 1);
-    SELECTED.set(0);
     assert!(f.page(Tail, None, 1).items == f.read_page(Tail, None, 1, true).items);
-    assert!(SELECTED.get() >= 1);
     assert_eq!(hits(&indexed(&f), &f.session.session_id, "child").len(), 1);
     let view = Shadow::reverse(&f, ONE).unwrap();
     assert!(view.items.values().eq(f.page(Tail, None, 1).items.iter()));
@@ -671,7 +666,7 @@ fn metadata_cursor_and_uncommitted_content_replay_are_independent() {
 }
 
 #[test]
-fn staged_watch_and_index_keep_native_positions_across_content_pages_and_reset() {
+fn codex_watch_and_index_keep_positions_across_pages_resume_and_reset() {
     {
         let runtime = Runtime::Codex;
         let f = Fixture::new(runtime);
@@ -688,28 +683,17 @@ fn staged_watch_and_index_keep_native_positions_across_content_pages_and_reset()
             assert!(expected == staged.updates(end, 0).unwrap());
         }
         let mut index = indexed(&f);
-        // A noncanonical string is projected as assistant text by Agentamer,
-        // but occupies no Timeline position. Fallback must not renumber
-        // the subsequent valid update or lose it on checkpoint resume.
-        f.append(&[json!({"type":"response_item","payload":{"type":"message","role":"assistant","content":"omitted"}})]);
         f.prompt(305, "last");
         let end = staged.refreshed_len(&f.path, runtime).unwrap().unwrap();
         let delta = staged.updates(end, 305).unwrap();
         assert!(delta == control.updates(end, 305).unwrap());
         assert_eq!(delta.len(), 1);
         assert_eq!(delta[0].seq, 306);
-        SELECTED.set(0);
         index.refresh_one(&f.session).unwrap();
-        assert_eq!(
-            SELECTED.get(),
-            1,
-            "only the valid appended row should be selected"
-        );
         let id = &f.session.session_id;
         assert_eq!(hits(&index, id, "last")[0].seq, 306);
-        assert!(hits(&index, id, "omitted").is_empty());
         assert_eq!(index.refresh_one(&f.session).unwrap(), (false, false));
-        // The native search checkpoint keeps its original shape and positions.
+        // Search resumes from its checkpoint on the source it was bound to.
         let checkpoint: Vec<u8> = index
             .0
             .query_row(
@@ -719,12 +703,12 @@ fn staged_watch_and_index_keep_native_positions_across_content_pages_and_reset()
             )
             .unwrap();
         let mut resumed = Transcript::open(f.path.clone(), runtime).unwrap();
+        assert!(resumed.enable_content(f.home.path(), &f.session, false));
         assert!(
             resumed
                 .resume_search(serde_json::from_slice(&checkpoint).unwrap())
                 .unwrap()
         );
-        assert!(resumed.enable_content(f.home.path(), &f.session, true));
         f.prompt(306, "resumed");
         let resumed_end = resumed.snapshot_len().unwrap();
         assert!(
@@ -1032,31 +1016,6 @@ fn agy_irrelevant_metadata_and_equivalent_status_do_not_reset() {
     assert!(hits(&index, &f.session.session_id, "stable").is_empty());
 }
 
-#[test]
-fn stale_plain_message_cannot_override_native_scope_or_injection() {
-    let f = Fixture::new(Runtime::Codex);
-    f.prompt(0, "same");
-    let lines = fs::read_to_string(&f.path).unwrap();
-    let original = lines.lines().last().unwrap();
-    let position = lines.rfind(original).unwrap() as u64;
-    let mut context = codex::Context::default();
-    codex::events(
-        &serde_json::from_str(lines.lines().next().unwrap()).unwrap(),
-        &mut context,
-    );
-    let mut reader = crate::timeline::content::Jsonl::open(
-        f.home.path(),
-        &f.session,
-        identity(&fs::metadata(&f.path).unwrap()),
-        0,
-    )
-    .unwrap();
-    let mut raw: Value = serde_json::from_str(original).unwrap();
-    raw["payload"]["thread_id"] = json!("foreign");
-    let got = reader.select(position, &raw, &mut context).unwrap();
-    assert!(got == native_events(Runtime::Codex, &raw, &mut context));
-}
-
 // The same append feeds both warmed readers. Alternate which one observes
 // the write first, and exclude fixture generation and the write itself.
 #[test]
@@ -1110,55 +1069,64 @@ fn agy_steps_the_reader_cannot_decode_keep_the_native_notice() {
     ));
 }
 
-// A checkpoint the native reader wrote has revision 2 and no Agentamer
-// cursor. Either rebuilds once at Agentamer's positions, then resumes.
+// A checkpoint the native reader wrote has revision 2, the native Codex
+// context and no Agentamer cursor. Either rebuilds once at Agentamer's
+// positions, then resumes.
 #[test]
-fn claude_search_rebuilds_native_checkpoints_once() {
-    let f = Fixture::new(Runtime::Claude);
-    f.append(&[json!({"type":"assistant","message":{"content":[{"type":"redacted_thinking","data":"x"},{"type":"text","text":"needle"}]}})]);
-    let mut index = indexed(&f);
-    let id = &f.session.session_id;
-    // The redacted block keeps Agentamer's slot.
-    assert_eq!(hits(&index, id, "needle")[0].seq, 2);
-    let legacy = |index: &Index, revision: u32| {
-        let (stamp, checkpoint): (Vec<u8>, Vec<u8>) = index
-            .0
-            .query_row(
-                "SELECT stamp, checkpoint FROM sources WHERE session_id=?1",
-                [id],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .unwrap();
-        let mut stamp: Value = serde_json::from_slice(&stamp).unwrap();
-        stamp["parser_revision"] = json!(revision);
-        let mut checkpoint: Value = serde_json::from_slice(&checkpoint).unwrap();
-        assert!(
-            checkpoint
-                .as_object_mut()
-                .unwrap()
-                .remove("cursor")
-                .is_some()
-        );
-        index
-            .0
-            .execute(
-                "UPDATE sources SET stamp=?2, checkpoint=?3 WHERE session_id=?1",
-                rusqlite::params![
-                    id,
-                    serde_json::to_vec(&stamp).unwrap(),
-                    serde_json::to_vec(&checkpoint).unwrap()
-                ],
-            )
-            .unwrap();
-    };
-    for (revision, prompt, seq) in [(3, "second", 3), (2, "third", 4)] {
-        legacy(&index, revision);
-        f.prompt(0, prompt);
-        assert_eq!(index.refresh_one(&f.session).unwrap(), (true, false));
+fn search_rebuilds_native_checkpoints_once() {
+    for runtime in [Runtime::Claude, Runtime::Codex] {
+        let f = Fixture::new(runtime);
+        // A reasoning block native Senate gave no slot, then the reply.
+        match runtime {
+            Runtime::Claude => f.append(&[json!({"type":"assistant","message":{"content":[{"type":"redacted_thinking","data":"x"},{"type":"text","text":"needle"}]}})]),
+            _ => f.append(&[
+                json!({"type":"response_item","payload":{"type":"reasoning","summary":[],"encrypted_content":"x"}}),
+                json!({"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"needle"}]}}),
+            ]),
+        }
+        let mut index = indexed(&f);
+        let id = &f.session.session_id;
         assert_eq!(hits(&index, id, "needle")[0].seq, 2);
-        assert_eq!(hits(&index, id, prompt)[0].seq, seq);
+        let legacy = |index: &Index, revision: u32| {
+            let (stamp, checkpoint): (Vec<u8>, Vec<u8>) = index
+                .0
+                .query_row(
+                    "SELECT stamp, checkpoint FROM sources WHERE session_id=?1",
+                    [id],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .unwrap();
+            let mut stamp: Value = serde_json::from_slice(&stamp).unwrap();
+            stamp["parser_revision"] = json!(revision);
+            let mut checkpoint: Value = serde_json::from_slice(&checkpoint).unwrap();
+            let fields = checkpoint.as_object_mut().unwrap();
+            assert!(fields.remove("cursor").is_some());
+            fields.remove("cwd");
+            fields.insert(
+                "codex_context".into(),
+                json!({"cwd": null, "thread_id": ID}),
+            );
+            index
+                .0
+                .execute(
+                    "UPDATE sources SET stamp=?2, checkpoint=?3 WHERE session_id=?1",
+                    rusqlite::params![
+                        id,
+                        serde_json::to_vec(&stamp).unwrap(),
+                        serde_json::to_vec(&checkpoint).unwrap()
+                    ],
+                )
+                .unwrap();
+        };
+        for (revision, prompt, seq) in [(3, "second", 3), (2, "third", 4)] {
+            legacy(&index, revision);
+            f.prompt(0, prompt);
+            assert_eq!(index.refresh_one(&f.session).unwrap(), (true, false));
+            assert_eq!(hits(&index, id, "needle")[0].seq, 2);
+            assert_eq!(hits(&index, id, prompt)[0].seq, seq);
+        }
+        f.prompt(0, "resumed");
+        assert_eq!(index.refresh_one(&f.session).unwrap(), (true, false));
+        assert_eq!(hits(&index, id, "resumed")[0].seq, 5);
     }
-    f.prompt(0, "resumed");
-    assert_eq!(index.refresh_one(&f.session).unwrap(), (true, false));
-    assert_eq!(hits(&index, id, "resumed")[0].seq, 5);
 }

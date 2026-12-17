@@ -621,8 +621,11 @@ fn index_source(
         let Ok(mut transcript) = Transcript::open(stamp.path.clone(), stamp.runtime) else {
             return Ok((clear(tx, id)?, false));
         };
-        // A transcript read only through Agentamer has no search without
+        // Select the source before resuming the cursor bound to it. A
+        // transcript read only through Agentamer has no search without
         // Timeline content.
+        #[cfg(feature = "timeline-content")]
+        transcript.enable_content(&content.home, session, false);
         #[cfg(not(feature = "timeline-content"))]
         if transcript.content_driven() {
             return Ok((clear(tx, id)?, false));
@@ -642,10 +645,6 @@ fn index_source(
             reset = clear(tx, id)?;
             scan = stats::Scan::default();
         }
-        // The native checkpoint restores the reducer and validates the
-        // byte anchor. Bind a fresh content cursor to that line boundary.
-        #[cfg(feature = "timeline-content")]
-        transcript.enable_content(&content.home, session, false);
         transcript.with_usage();
         // Publish a giant JSONL in chunks. If a physical record spans the
         // boundary, extend just far enough to make progress on that record.
