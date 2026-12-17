@@ -260,3 +260,19 @@ mod tests {
         assert_eq!(auth.authenticate("u").await, None);
     }
 }
+
+/// Last check for authenticated operations that write outside the actor.
+pub(crate) async fn admit(hub: &crate::ServerHub) -> Result<(), senate_core::HubError> {
+    if let Some(proof) = Proof::current()
+        && !proof.valid(|| hub.roster_now()).await
+    {
+        return Err(senate_core::HubError::Rejected(REVOKED.into()));
+    }
+    Ok(())
+}
+
+/// Run only a server-owned consequence of an already admitted, durable
+/// operation. Never wrap another client command in this scope.
+pub(crate) async fn consequence<T>(operation: impl std::future::Future<Output = T>) -> T {
+    request(operation).await
+}
