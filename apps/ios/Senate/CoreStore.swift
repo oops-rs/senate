@@ -445,6 +445,21 @@ final class CoreStore {
         return await perform(key, op)
     }
 
+    /// Decisions on requests sent and not yet settled: a retry reuses the id.
+    @ObservationIgnored let executionDecisions = ExecutionDecisions()
+
+    /// Authorize (`refuse` false) or refuse execution of a request in its
+    /// own thread: a Speaker act (the grant, then Face ID or Touch ID
+    /// here), as the person. A failure goes to the banner, a request
+    /// decided elsewhere meanwhile saying so; the caller reads the thread
+    /// again either way.
+    func decideExecution(committee: String, root: UInt64, refuse: Bool) async {
+        let decisions = executionDecisions
+        await speaker("execution:\(committee):\(root)", reason: L("execution.verify", Int64(root))) { core in
+            _ = try await decisions.decide(core, committee: committee, root: root, refuse: refuse, userVerified: true)
+        }
+    }
+
     /// A read whose result the caller shows itself; errors are thrown, not
     /// put in the banner.
     func read<T>(_ op: (any AppCoreProtocol) async throws -> T) async throws -> T {

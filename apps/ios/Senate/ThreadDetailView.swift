@@ -5,7 +5,7 @@ import SwiftUI
 /// the shared conversation page (Markdown with code blocks, highlighting,
 /// tables, status blocks and copy buttons, as on the Mac), with a compact
 /// header + info popover, its actions (Take, Accept, Close with an
-/// optional decision) and a reply box.
+/// optional decision), a request's Authorize and Refuse, and a reply box.
 struct ThreadDetailView: View {
     @Environment(CoreStore.self) private var store
     let ref: Router.ThreadRef
@@ -18,6 +18,7 @@ struct ThreadDetailView: View {
     @State private var decision = ""
     @State private var box = PageBox()
     @State private var bottomInset: CGFloat = 0
+    @State private var parent: Router.ThreadRef?
 
     /// When the thread last changed, as the Inbox knows it: read again then.
     private var revision: UInt64? {
@@ -33,6 +34,8 @@ struct ThreadDetailView: View {
         ConversationView(content: view.map { .thread($0) }, person: store.state?.person,
                          page: page, bottomInset: bottomInset + 12)
             .underBottomBars($bottomInset)
+            // Above the thread, apart from Take and Close at its foot.
+            .safeAreaInset(edge: .top, spacing: 0) { executionCard }
             .overlay(alignment: .trailing) {
                 if page.turns.markers.count >= 2 {
                     TurnScrubber(markers: page.turns.markers, activeID: page.turns.activeID) { page.jumpToTurn($0) }
@@ -141,6 +144,29 @@ struct ThreadDetailView: View {
             }
             .task(id: ref) { await load() }
             .onChange(of: revision) { Task { await load() } }
+            .sheet(item: $parent) { ThreadSheet(ref: $0) }
+    }
+
+    /// The request's execution decision, when its root is a request to one
+    /// senator: Authorize and Refuse while it waits.
+    @ViewBuilder private var executionCard: some View {
+        if let request = view?.execution {
+            ExecutionRequestCard(
+                request: request,
+                root: ref.root,
+                busy: store.busy.contains("execution:\(ref.committee):\(ref.root)"),
+                enabled: store.canSpeak,
+                decide: { refuse in
+                    Task {
+                        await store.decideExecution(committee: ref.committee, root: ref.root, refuse: refuse)
+                        await load()
+                    }
+                },
+                openParent: { parent = Router.ThreadRef(committee: ref.committee, root: $0) }
+            )
+            .padding(.horizontal, 12)
+            .padding(.vertical, 8)
+        }
     }
 
     /// Take, Accept and Close: glass capsules just above the reply card.
