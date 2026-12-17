@@ -208,7 +208,7 @@ impl Body {
         true
     }
 
-    pub fn whole(&self, key: CopyKey) -> Option<String> {
+    pub fn whole(&self, key: CopyKey) -> Option<&str> {
         let page = self.page.as_ref()?;
         match key {
             CopyKey::Markdown => page.markdown(self.cursor.0),

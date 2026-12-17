@@ -367,21 +367,31 @@ impl Selection {
         }
     }
 
-    pub(super) fn hints(&self, locale: Locale, mode: RenderMode) -> Option<&'static str> {
+    pub(super) fn hints(&self, locale: Locale) -> Option<String> {
         let body = self.body.as_ref()?;
         if !body.keyboard && !self.dragged {
             return None;
         }
-        Some(match mode {
-            RenderMode::Chat => locale.pick(
-                "选取 · 空格 定锚 · y 复制 · p 正文 · m 原文 · c 代码 · Esc 退出",
-                "Select · Space anchor · y copy · p text · m Markdown · c code · Esc exit",
-            ),
-            RenderMode::Terminal => locale.pick(
-                "选取 · 方向键 移动 · 空格 定锚 · y 复制 · Esc 退出",
-                "Select · arrows move · Space anchor · y copy · Esc exit",
-            ),
-        })
+        let mut hints = if body.keyboard {
+            locale.pick(
+                "方向键 移动 · 空格 定锚 · y 复制",
+                "Arrows move · Space anchor · y copy",
+            )
+        } else {
+            locale.pick("y 复制选区", "y copy selection")
+        }
+        .to_owned();
+        for (action, label) in [
+            (CopyKey::Message, locale.pick(" · p 正文", " · p text")),
+            (CopyKey::Markdown, locale.pick(" · m 原文", " · m Markdown")),
+            (CopyKey::Code, locale.pick(" · c 代码", " · c code")),
+        ] {
+            if body.whole(action).is_some() {
+                hints.push_str(label);
+            }
+        }
+        hints.push_str(locale.pick(" · Esc 退出", " · Esc exit"));
+        Some(hints)
     }
 }
 
@@ -424,7 +434,7 @@ impl Viewer {
             }
             if let Key::Copy(action @ (CopyKey::Markdown | CopyKey::Code | CopyKey::Message)) = key
             {
-                let text = body.whole(action).unwrap_or_default();
+                let text = body.whole(action).unwrap_or_default().to_owned();
                 self.clipboard.copy(text, true, self.locale);
                 return true;
             }

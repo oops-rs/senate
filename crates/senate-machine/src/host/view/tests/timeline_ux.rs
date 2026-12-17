@@ -387,6 +387,30 @@ async fn streaming_does_not_change_the_pressed_message_or_copy_the_live_tail() {
 }
 
 #[tokio::test]
+async fn selection_hints_follow_the_frozen_message_and_code_range() {
+    let mut v = conversation();
+    v.locale = Locale::En;
+    replace_reply(&v, "Example\n\n```rust\nlet n = 1;\n```\n\nAfter");
+    type_in(&mut v, b"v");
+    let footer = |v: &Viewer| lines(v).pop().unwrap();
+    assert!(footer(&v).contains("p text · m Markdown"));
+    assert!(!footer(&v).contains("c code"));
+    replace_reply(&v, "replacement");
+    type_in(&mut v, b"\x1b[A\x1b[A");
+    assert!(footer(&v).contains("c code"));
+    type_in(&mut v, b"c");
+    copied(&mut v, "let n = 1;\n");
+    type_in(&mut v, b"\x1b");
+    replace_reply(&v, "```rust\npartial");
+    type_in(&mut v, b"v");
+    let hints = footer(&v);
+    assert!(hints.contains("y copy"));
+    assert!(
+        !hints.contains("p text") && !hints.contains("m Markdown") && !hints.contains("c code")
+    );
+}
+
+#[tokio::test]
 async fn keyboard_copies_exact_code_and_graphemes_without_invoking_actions() {
     let mut v = conversation();
     replace_reply(&v, "Example\n\n```rust\n    fn f() {}\n\n    f();\n```");

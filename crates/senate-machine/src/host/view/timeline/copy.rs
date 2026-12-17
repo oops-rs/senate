@@ -51,21 +51,21 @@ impl CopyPage {
             .unwrap_or("")
     }
 
-    pub(in super::super) fn message(&self, index: usize) -> Option<String> {
+    pub(in super::super) fn message(&self, index: usize) -> Option<&str> {
         let body = self.complete(index)?.0;
-        body.plain.as_ref().or(body.source.as_ref()).cloned()
+        body.plain.as_deref().or(body.source.as_deref())
     }
 
-    pub(in super::super) fn markdown(&self, index: usize) -> Option<String> {
-        self.complete(index)?.0.source.clone()
+    pub(in super::super) fn markdown(&self, index: usize) -> Option<&str> {
+        self.complete(index)?.0.source.as_deref()
     }
 
-    pub(in super::super) fn code(&self, index: usize) -> Option<String> {
+    pub(in super::super) fn code(&self, index: usize) -> Option<&str> {
         let (body, row) = self.complete(index)?;
         body.code
             .iter()
             .find(|(range, _)| range.contains(&row))
-            .map(|(_, text)| text.clone())
+            .map(|(_, text)| text.as_str())
     }
 }
 

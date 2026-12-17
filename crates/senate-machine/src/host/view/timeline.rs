@@ -1369,9 +1369,9 @@ mod tests {
         assert_eq!(page.area.rows, 3);
         assert_eq!(page.start, page.lines.len() - 3);
         assert_eq!(page.markdown(0), None);
-        assert_eq!(page.markdown(1).as_deref(), Some(source));
+        assert_eq!(page.markdown(1), Some(source));
         assert_eq!(
-            page.message(1).as_deref(),
+            page.message(1),
             Some("alpha  bravo\n中文连续字符测试\n\n    abcdefghijkl\n\n\tend\n\nnext")
         );
         assert_eq!(page.joiner(1), "  ");
@@ -1385,9 +1385,9 @@ mod tests {
         assert_eq!(page.prefix(first), 4);
         assert_eq!(page.joiner(first), "");
         for i in first..first + 5 {
-            assert_eq!(page.code(i).as_deref(), Some("    abcdefghijkl\n\n\tend\n"));
+            assert_eq!(page.code(i), Some("    abcdefghijkl\n\n\tend\n"));
         }
-        assert_eq!(page.code(page.lines.len() - 1).as_deref(), Some("next\n"));
+        assert_eq!(page.code(page.lines.len() - 1), Some("next\n"));
         assert_eq!(page.code(usize::MAX), None);
         let reference = crate::format::markdown_for(Terminal::new(9, Color::Ansi256), source);
         let expected: Vec<_> = reference
@@ -1406,14 +1406,14 @@ mod tests {
         let old = snapshot(&mut state, 12);
         assert_eq!(old.prefix(1), 4);
         assert_eq!(old.joiner(1), " ");
-        assert_eq!(old.message(2).as_deref(), Some("hello world"));
+        assert_eq!(old.message(2), Some("hello world"));
         let repaint = snapshot(&mut state, 12);
         assert!(Arc::ptr_eq(&old.lines, &repaint.lines));
         let last = old.lines.len() - 1;
         update(&mut state, vec![text(2, false, "new")]);
         let streaming = snapshot(&mut state, 12);
         assert_eq!(streaming.markdown(last), None);
-        assert_eq!(old.markdown(last).as_deref(), Some("old"));
+        assert_eq!(old.markdown(last), Some("old"));
         state.apply_update(TimelineUpdate {
             items: vec![],
             working: false,
@@ -1421,7 +1421,7 @@ mod tests {
         });
         let done = snapshot(&mut state, 12);
         assert!(Arc::ptr_eq(&streaming.lines, &done.lines));
-        assert_eq!(done.markdown(last).as_deref(), Some("new"));
+        assert_eq!(done.markdown(last), Some("new"));
         assert_eq!(streaming.message(last), None);
     }
 

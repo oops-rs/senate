@@ -115,33 +115,33 @@ impl Viewer {
         let arrow_scroll = self.timeline_has_arrow_scroll(cols);
         match self.render_mode {
             RenderMode::Chat if arrow_scroll && messaging => l.pick(
-                "↑↓ 滚动 · e 工具 · i 发消息 · / 搜索 · t 终端 · ? 帮助",
-                "↑↓ scroll · e tools · i message · / find · t terminal · ? help",
+                "↑↓ 滚动 · e 工具 · i 发消息 · v 选取 · / 搜索 · t 终端 · ? 帮助",
+                "↑↓ scroll · e tools · i message · v select · / find · t terminal · ? help",
             ),
             RenderMode::Chat if arrow_scroll => l.pick(
-                "↑↓ 滚动 · e 工具 · / 搜索 · t 终端 · ? 帮助",
-                "↑↓ scroll · e tools · / find · t terminal · ? help",
+                "↑↓ 滚动 · e 工具 · v 选取 · / 搜索 · t 终端 · ? 帮助",
+                "↑↓ scroll · e tools · v select · / find · t terminal · ? help",
             ),
             RenderMode::Chat if messaging => l.pick(
-                "i 发消息 · / 搜索 · t 终端 · ? 帮助",
-                "i message · / find · t terminal · ? help",
+                "i 发消息 · v 选取 · / 搜索 · t 终端 · ? 帮助",
+                "i message · v select · / find · t terminal · ? help",
             ),
             RenderMode::Chat => l.pick(
-                "/ 搜索 · t 终端 · Ctrl+K 提问 · ? 帮助",
-                "/ find · t terminal · Ctrl+K ask · ? help",
+                "v 选取 · / 搜索 · t 终端 · Ctrl+K 提问 · ? 帮助",
+                "v select · / find · t terminal · Ctrl+K ask · ? help",
             ),
             RenderMode::Terminal
                 if session
                     .is_some_and(|s| self.remote.is_some() || !s.tty.as_os_str().is_empty()) =>
             {
                 l.pick(
-                    "o 连接 · Tab 切换焦点 · t 对话 · Ctrl+K 提问 · Alt+1–9 任务 · ? 帮助",
-                    "o attach · Tab focus · t chat · Ctrl+K ask · Alt+1–9 tasks · ? help",
+                    "o 连接 · Tab 切换焦点 · t 对话 · v 选取 · Ctrl+K 提问 · Alt+1–9 任务 · ? 帮助",
+                    "o attach · Tab focus · t chat · v select · Ctrl+K ask · Alt+1–9 tasks · ? help",
                 )
             }
             RenderMode::Terminal => l.pick(
-                "t 对话 · Tab 切换焦点 · Ctrl+K 提问 · ? 帮助",
-                "t chat · Tab focus · Ctrl+K ask · ? help",
+                "t 对话 · v 选取 · Tab 切换焦点 · Ctrl+K 提问 · ? 帮助",
+                "t chat · v select · Tab focus · Ctrl+K ask · ? help",
             ),
         }
     }
@@ -158,12 +158,8 @@ impl Viewer {
             out.push_str(&fit_with(notice, width, self.widths));
             return;
         }
-        if let Some(hints) = self
-            .selection
-            .as_ref()
-            .and_then(|s| s.hints(self.locale, self.render_mode))
-        {
-            out.push_str(&fit_with(hints, width, self.widths));
+        if let Some(hints) = self.selection.as_ref().and_then(|s| s.hints(self.locale)) {
+            out.push_str(fit_hints(&hints, width, self.widths));
             return;
         }
         if !self.secretary.expanded && self.finder.is_none() && !self.help {
