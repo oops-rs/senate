@@ -75,16 +75,16 @@ impl Fixture {
         limit: usize,
         staged: bool,
     ) -> Page {
-        let view = staged.then_some((self.home.path(), &self.session));
         if self.session.runtime == Runtime::Agy {
-            return agy::page_for(&self.path, direction, cursor, limit, Some("alex"), view)
-                .unwrap();
+            return agy::page_for(&self.path, direction, cursor, limit, Some("alex")).unwrap();
         }
         let mut transcript = Transcript::open(self.path.clone(), self.session.runtime).unwrap();
         #[cfg(feature = "timeline-content")]
-        if let Some((home, session)) = view {
-            assert!(transcript.enable_content(home, session, true));
+        if staged {
+            assert!(transcript.enable_content(self.home.path(), &self.session, true));
         }
+        #[cfg(not(feature = "timeline-content"))]
+        let _ = staged;
         transcript
             .page_for(direction, cursor, limit, Some("alex"))
             .unwrap()
@@ -260,8 +260,6 @@ fn measure_paths() {
             };
             if runtime == Runtime::Agy {
                 let mut watch = agy::Watch::open(f.path.clone(), 0).unwrap();
-                #[cfg(feature = "timeline-content")]
-                assert!(watch.enable_content(f.home.path(), &f.session));
                 follow(&mut || drain(&mut || watch.updates(&f.path).unwrap()));
             } else {
                 let mut watch = Transcript::open(f.path.clone(), runtime).unwrap();
@@ -341,12 +339,8 @@ fn measure_paths() {
     if initial.is_none() {
         mark("initial");
     }
-    #[cfg(feature = "transcript-content")]
-    let selected = super::content::SELECTED.get();
-    #[cfg(not(feature = "transcript-content"))]
-    let selected = 0;
     println!(
-        "runtime={runtime:?} path={path} reader={reader} turns={turns} items={count} micros={micros} append_micros={} idle_micros={} selected={selected} source={} digest={} visible={}",
+        "runtime={runtime:?} path={path} reader={reader} turns={turns} items={count} micros={micros} append_micros={} idle_micros={} source={} digest={} visible={}",
         appends.as_micros() / 10,
         idle.as_micros(),
         std::fs::metadata(&f.path).unwrap().len(),

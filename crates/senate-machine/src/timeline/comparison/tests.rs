@@ -1,5 +1,4 @@
 use super::*;
-use crate::timeline::content::SELECTED;
 use agentamer::transcript::{Error, Limits};
 use content::Shadow;
 use std::fs;
@@ -427,7 +426,6 @@ fn agy_changes_outside_the_step_window_require_rescan() {
             f.prompt(idx, "next");
         }
         let mut watch = agy::Watch::open(f.path.clone(), 0).unwrap();
-        assert!(watch.enable_content(f.home.path(), &f.session));
         let mut view = Shadow::open(&f).unwrap();
         view.agy_window = window as usize;
         let initial = watch.updates(&f.path).unwrap();
@@ -530,14 +528,15 @@ fn reasoning_placeholders_keep_search_positions() {
             _=>unreachable!()
         }
         let mut old = f.page(Tail, None, MAX_ITEMS);
-        SELECTED.set(0);
         let staged = f.read_page(Tail, None, MAX_ITEMS, true);
-        assert!(
-            matches!(&staged.items[0].kind, TimelineKind::Reasoning { text } if text == "hidden")
-        );
         if runtime == Runtime::Agy {
-            assert_eq!(SELECTED.get(), 1);
+            // Agentamer excludes planner thinking. The reply keeps slot one.
+            assert_eq!(old.items.len(), 1);
+            assert_eq!(old.items[0].seq, agy::SLOTS + 1);
         } else {
+            assert!(
+                matches!(&staged.items[0].kind, TimelineKind::Reasoning { text } if text == "hidden")
+            );
             // Only the authorized Timeline shows the summary. The hook's
             // path keeps the slot hidden.
             assert_eq!(old.items.len(), 1);
@@ -548,20 +547,17 @@ fn reasoning_placeholders_keep_search_positions() {
             "{runtime:?} hidden positions changed"
         );
         let view = Shadow::reverse(&f, ONE).unwrap();
-        assert_eq!(old.items.len(), 2);
-        // JSONL placeholders and agy's reserved slot keep the reply's seq.
-        // Agentamer has no agy placeholder, so its slot stays empty.
-        assert_eq!(
-            view.items.len(),
-            if runtime == Runtime::Agy { 1 } else { 2 }
-        );
+        // JSONL placeholders keep the reply's seq. Agentamer has no agy
+        // placeholder, so that slot stays empty.
+        assert_eq!(view.items.len(), old.items.len());
+        let shown = old.items.last().unwrap();
         let reply = view.items.values().last().unwrap();
-        assert!(reply.kind == old.items[1].kind);
+        assert!(reply.kind == shown.kind);
         let index = indexed(&f);
         let id = &f.session.session_id;
         assert!(hits(&index, id, "hidden").is_empty());
         let hit = hits(&index, id, "public");
-        assert_eq!(hit[0].seq, old.items[1].seq);
+        assert_eq!(hit[0].seq, shown.seq);
         assert_eq!(reply.seq, hit[0].seq);
     }
 }
@@ -728,12 +724,8 @@ fn settled_agy_revision_beyond_a_page_resets_watch_and_rebuilds_search() {
         f.prompt(i, "later");
     }
     let mut watch = agy::Watch::open(f.path.clone(), 0).unwrap();
-    assert!(watch.enable_content(f.home.path(), &f.session));
-    SELECTED.set(0);
     while !watch.updates(&f.path).unwrap().is_empty() {}
-    let live = SELECTED.replace(0);
     let index = indexed(&f);
-    assert_eq!((live, SELECTED.get()), (71, 71));
     let id = &f.session.session_id;
     assert_eq!(hits(&index, id, "obsolete").len(), 1);
     // No process-local edge survives. The private checkpoint must catch
@@ -748,10 +740,16 @@ fn settled_agy_revision_beyond_a_page_resets_watch_and_rebuilds_search() {
     assert_eq!(hits(&index, id, "appended").len(), 1);
     assert_eq!(index.refresh_one(&f.session).unwrap(), (false, false));
     assert!(matches!(watch.updates(&f.path), Err(agy::Error::Reset)));
-    // A legacy checkpoint has no follow. Join at high without replaying
-    // historical effects, then persist the new opaque continuation.
+    // The native reader's checkpoint has no follow. Join at high without
+    // replaying historical effects, then persist the new continuation.
     let mut old = agy::Watch::open(f.path.clone(), 0).unwrap();
     while old.index_batch(&f.path).unwrap().1 {}
+    let mut old = serde_json::to_value(&old).unwrap();
+    let fields = old.as_object_mut().unwrap();
+    fields.remove("follow");
+    fields.insert("trajectory".into(), json!("t"));
+    fields.insert("anchor".into(), json!({"idx": 71, "kind": 14, "ts": null}));
+    fields.insert("pending".into(), json!({}));
     index
         .0
         .execute(
@@ -800,61 +798,42 @@ fn agy_checks_revisions_before_draining_a_split_frame() {
             },
         );
     }
-    // The queued edit is outside the tracked steps.
     let mut watch = agy::Watch::open(f.path.clone(), 128 * agy::SLOTS).unwrap();
-    assert!(watch.enable_content(f.home.path(), &f.session));
     let first = watch.updates(&f.path).unwrap();
     assert!((1..19).contains(&first.len()));
+    // An edit to a queued row replaces it, before or after it is sent.
     f.prompt(146, "corrected");
-    assert!(matches!(watch.updates(&f.path), Err(agy::Error::Reset)));
-}
-
-#[test]
-fn agy_watch_falls_back_on_content_failure_without_replaying_or_stalling() {
-    for error in [Error::Io, Error::Unsupported, Error::Reset] {
-        let f = Fixture::new(Runtime::Agy);
-        f.prompt(0, "anchor");
-        f.prompt(1, "next");
-        let mut watch = agy::Watch::open(f.path.clone(), agy::SLOTS).unwrap();
-        assert!(watch.enable_content(f.home.path(), &f.session));
-        agy::POLL_ERROR.set(Some(Error::Busy));
-        assert!(watch.updates(&f.path).unwrap().is_empty());
-        assert!(watch.content.is_some());
-        agy::POLL_ERROR.set(Some(error));
-        let mut native = agy::Watch::open(f.path.clone(), agy::SLOTS).unwrap();
-        let first = native.updates(&f.path).unwrap();
-        assert_eq!(first.len(), 2);
-        assert_eq!(watch.updates(&f.path).unwrap(), first);
-        assert!(watch.content.is_none());
-        f.prompt(2, "more");
-        assert_eq!(
-            watch.updates(&f.path).unwrap(),
-            native.updates(&f.path).unwrap()
-        );
-        assert!(watch.updates(&f.path).unwrap().is_empty());
-        agy::POLL_ERROR.set(None);
+    let mut items = BTreeMap::new();
+    loop {
+        let frame = watch.updates(&f.path).unwrap();
+        if frame.is_empty() {
+            break;
+        }
+        items.extend(frame.into_iter().map(|item| (item.seq, item)));
     }
+    assert!(matches!(
+        &items[&(147 * agy::SLOTS)].kind,
+        TimelineKind::UserMessage { text } if text == "corrected"
+    ));
+    assert_eq!(items.keys().last(), Some(&(192 * agy::SLOTS)));
 }
 
 #[test]
-fn agy_fallback_while_draining_a_frame_keeps_new_rows_due() {
+fn agy_rows_appended_while_draining_a_frame_stay_due() {
     let f = Fixture::new(Runtime::Agy);
     let large = "z".repeat(62_000);
     for i in 0..21 {
         f.prompt(i, &large);
     }
     let mut watch = agy::Watch::open(f.path.clone(), 0).unwrap();
-    assert!(watch.enable_content(f.home.path(), &f.session));
     let (mut items, mut more) = watch.index_batch(&f.path).unwrap();
     assert!(more);
     f.prompt(21, "appended");
-    agy::POLL_ERROR.set(Some(Error::Io));
     while more {
         let (frame, continuing) = watch.index_batch(&f.path).unwrap();
         items.extend(frame);
         more = continuing;
     }
-    agy::POLL_ERROR.set(None);
     assert!(
         items
             .iter()
@@ -864,44 +843,7 @@ fn agy_fallback_while_draining_a_frame_keeps_new_rows_due() {
 }
 
 #[test]
-fn agy_search_falls_back_on_persistent_content_errors_and_reset_during_rebuild() {
-    for error in [Error::Unsupported, Error::Io, Error::Reset] {
-        let f = Fixture::new(Runtime::Agy);
-        f.prompt(0, "original");
-        let mut index = indexed(&f);
-        agy::POLL_ERROR.set(Some(error));
-        // Reset on a saved follow must still invalidate the old index.
-        // Reset again on the fresh scan must keep the native rebuild.
-        if error == Error::Reset {
-            f.prompt(0, "corrected");
-        }
-        for i in 1..=65 {
-            f.prompt(i, "appended");
-        }
-        while index.refresh_one(&f.session).unwrap().1 {}
-        let id = &f.session.session_id;
-        assert_eq!(hits(&index, id, "appended").len(), 65);
-        assert_eq!(
-            hits(&index, id, "original").len(),
-            usize::from(error != Error::Reset)
-        );
-        assert_eq!(
-            hits(&index, id, "corrected").len(),
-            usize::from(error == Error::Reset)
-        );
-        assert_eq!(index.refresh_one(&f.session).unwrap(), (false, false));
-        agy::POLL_ERROR.set(None);
-        f.prompt(66, "recovered");
-        SELECTED.set(0);
-        assert_eq!(index.refresh_one(&f.session).unwrap(), (true, false));
-        assert!(SELECTED.get() > 0);
-        assert_eq!(hits(&index, id, "recovered").len(), 1);
-    }
-}
-
-#[test]
-fn agy_follow_reuses_the_reader_and_replaces_revised_slots_once() {
-    use crate::timeline::content::OPENS;
+fn agy_follow_replaces_revised_slots_once() {
     let f = Fixture::new(Runtime::Agy);
     let db = f.db.as_ref().unwrap();
     for i in 0..500 {
@@ -912,11 +854,8 @@ fn agy_follow_reuses_the_reader_and_replaces_revised_slots_once() {
         }
     }
     let mut watch = agy::Watch::open(f.path.clone(), 0).unwrap();
-    assert!(watch.enable_content(f.home.path(), &f.session));
     while !watch.updates(&f.path).unwrap().is_empty() {}
     let mut index = indexed(&f);
-    OPENS.set(0);
-    SELECTED.set(0);
     // An old pending step settles while the tail grows.
     db::tool(
         db,
@@ -928,17 +867,12 @@ fn agy_follow_reuses_the_reader_and_replaces_revised_slots_once() {
     );
     for i in 500..502 {
         // The history worker opens the index afresh on each pass.
-        let reader = index.agy_reader().take();
         index = Index::open(f.home.path()).unwrap();
-        *index.agy_reader() = reader;
         f.prompt(i, "tick");
         let updates = watch.updates(&f.path).unwrap();
         assert_eq!(updates.len(), if i == 500 { 2 } else { 1 });
         assert!(index.refresh_one(&f.session).unwrap().0);
     }
-    // Two new rows plus the revised pending tool in both readers.
-    assert_eq!(SELECTED.get(), 6);
-    assert_eq!(OPENS.get(), 0);
     assert_eq!(hits(&index, &f.session.session_id, "done").len(), 1);
     // A recent equal-length revision must replace its slot immediately.
     f.prompt(500, "tock");
@@ -961,7 +895,6 @@ fn agy_follow_reuses_the_reader_and_replaces_revised_slots_once() {
     assert!(matches!(watch.updates(&f.path), Err(agy::Error::Reset)));
     assert!(index.refresh_one(&f.session).unwrap().0);
     assert_eq!(hits(&index, &f.session.session_id, "corrected").len(), 1);
-    assert_eq!(OPENS.get(), 0);
 }
 
 #[test]
@@ -969,7 +902,6 @@ fn agy_irrelevant_metadata_and_equivalent_status_do_not_reset() {
     let f = Fixture::new(Runtime::Agy);
     f.prompt(0, "stable");
     let mut watch = agy::Watch::open(f.path.clone(), 0).unwrap();
-    assert!(watch.enable_content(f.home.path(), &f.session));
     assert_eq!(watch.updates(&f.path).unwrap().len(), 1);
     let mut index = indexed(&f);
     let db = f.db.as_ref().unwrap();
@@ -1016,8 +948,8 @@ fn agy_irrelevant_metadata_and_equivalent_status_do_not_reset() {
     assert!(hits(&index, &f.session.session_id, "stable").is_empty());
 }
 
-// The same append feeds both warmed readers. Alternate which one observes
-// the write first, and exclude fixture generation and the write itself.
+// Single-step appends to a warmed Watch, excluding fixture generation
+// and the write itself.
 #[test]
 #[ignore = "synthetic release measurement"]
 fn measure_agy_append() {
@@ -1027,42 +959,28 @@ fn measure_agy_append() {
         for i in 0..n {
             f.prompt(i, &body);
         }
-        let mut watches = [false, true].map(|enabled| {
-            let mut watch = agy::Watch::open(f.path.clone(), 0).unwrap();
-            if enabled {
-                assert!(watch.enable_content(f.home.path(), &f.session));
-            }
-            while !watch.updates(&f.path).unwrap().is_empty() {}
-            watch
-        });
-        let mut elapsed = [std::time::Duration::ZERO; 2];
+        let mut watch = agy::Watch::open(f.path.clone(), 0).unwrap();
+        while !watch.updates(&f.path).unwrap().is_empty() {}
+        let mut elapsed = std::time::Duration::ZERO;
         for i in 0..10 {
             f.prompt(n + i, "tick");
-            for j in if i % 2 == 0 { [0, 1] } else { [1, 0] } {
-                let start = Instant::now();
-                let items = watches[j].updates(&f.path).unwrap();
-                elapsed[j] += start.elapsed();
-                assert_eq!(items.len(), 1);
-                assert_eq!(items[0].seq, (n + i + 1) as u64 * agy::SLOTS);
-            }
+            let start = Instant::now();
+            let items = watch.updates(&f.path).unwrap();
+            elapsed += start.elapsed();
+            assert_eq!(items.len(), 1);
+            assert_eq!(items[0].seq, (n + i + 1) as u64 * agy::SLOTS);
         }
-        println!(
-            "steps={n} mean native={:?} content={:?}",
-            elapsed[0] / 10,
-            elapsed[1] / 10
-        );
+        println!("steps={n} mean={:?}", elapsed / 10);
     }
 }
 
 #[test]
-fn agy_steps_the_reader_cannot_decode_keep_the_native_notice() {
+fn agy_steps_the_reader_cannot_decode_show_a_notice() {
     let f = Fixture::new(Runtime::Agy);
     db::user(f.db.as_ref().unwrap(), 0, 4, "prompt");
     db::step(f.db.as_ref().unwrap(), 1, 999, 3, 2, vec![], vec![]);
-    SELECTED.set(0);
     let view = Shadow::reverse(&f, ONE).unwrap();
     compare_page(&f, &view, Tail, None, MAX_ITEMS);
-    assert!(SELECTED.get() >= 1);
     assert!(matches!(
         &view.items.values().last().unwrap().kind,
         TimelineKind::Notice { text, .. } if text == "Unsupported Antigravity record"

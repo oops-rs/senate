@@ -119,15 +119,12 @@ impl Shared {
                 .as_ref()
                 .map(|(home, session)| (home.as_path(), session));
             if runtime == Runtime::Agy {
+                // agy has no Timeline without Timeline content.
+                if view.is_none() {
+                    return Ok((None, None));
+                }
                 return Ok(
-                    match timeline::agy::page_for(
-                        &path,
-                        direction,
-                        cursor,
-                        limit,
-                        Some(&person),
-                        view,
-                    ) {
+                    match timeline::agy::page_for(&path, direction, cursor, limit, Some(&person)) {
                         Ok(page) => (Some(page), None),
                         Err(error) => (None, error.reason()),
                     },
@@ -231,6 +228,21 @@ impl Source {
             .map_err(|_| IpcError::bad_request("the session has no readable timeline transcript"))
     }
 
+    /// Read only through Agentamer.
+    fn content_driven(&self) -> bool {
+        match self {
+            Self::Jsonl(reader) => reader.content_driven(),
+            Self::Agy(_) => true,
+        }
+    }
+
+    /// Release an idle agy follow's database connection and cache.
+    pub(super) fn release(&self) {
+        if let Self::Agy(watch) = self {
+            watch.release();
+        }
+    }
+
     /// What was added since the last call; `None` when the record was
     /// replaced or cannot be read, and must be opened again.
     pub(super) fn updates(
@@ -263,16 +275,16 @@ fn watch_source(
         Source::Jsonl(reader) => {
             reader.enable_content(_home, session, true) || reader.content_driven()
         }
-        Source::Agy(reader) => reader.enable_content(_home, session),
+        Source::Agy(_) => true,
     };
     #[cfg(not(feature = "timeline-content"))]
     let enabled = match &mut source {
-        Source::Jsonl(reader) if reader.content_driven() => {
+        Source::Jsonl(reader) if !reader.content_driven() => false,
+        _ => {
             return Err(IpcError::bad_request(
                 "the session has no readable timeline transcript",
             ));
         }
-        _ => false,
     };
     Ok((source, enabled.then_some(session.incarnation)))
 }
@@ -311,15 +323,9 @@ async fn stream(
         let mut reopen = None;
         if let Some(bound) = binding
             && let Some(session) = session.as_ref().filter(|s| s.incarnation != bound)
+            && transcript.content_driven()
         {
-            match &mut transcript {
-                Source::Jsonl(reader) if reader.content_driven() => {
-                    reopen = Some((shared.home.clone(), session.clone()));
-                }
-                #[cfg(feature = "timeline-content")]
-                Source::Agy(reader) => reader.disable_content(),
-                _ => {}
-            }
+            reopen = Some((shared.home.clone(), session.clone()));
         }
         let working = session
             .as_ref()
@@ -375,7 +381,12 @@ async fn stream(
             }
         }
         previous_working = Some(working);
-        tokio::time::sleep(poll_interval(working, last_change.elapsed())).await;
+        let interval = poll_interval(working, last_change.elapsed());
+        // Keep a live follow only while the Watch is active.
+        if interval == IDLE_POLL {
+            transcript.release();
+        }
+        tokio::time::sleep(interval).await;
     }
 }
 

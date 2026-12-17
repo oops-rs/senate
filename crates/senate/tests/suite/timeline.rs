@@ -348,16 +348,15 @@ async fn agy_pages_and_watches_root_steps_and_replaces_a_completed_tool() {
         matches!(&first.items[1].kind, TimelineKind::UserMessage { text } if text.starts_with("A human prompt"))
     );
     assert_eq!(first.items[1].ts.unwrap().timestamp(), 1_700_000_002);
+    // Planner thinking is not shown: the reply keeps its own slot.
     let answer = page(&h, agy::SESSION, TimelineDirection::After, first.last_seq).await;
     assert!(
-        matches!(&answer.items[0].kind, TimelineKind::Reasoning { text } if text == "A thought")
+        matches!(&answer.items[0].kind, TimelineKind::AssistantMessage { text } if text == "A reply")
     );
-    assert!(
-        matches!(&answer.items[1].kind, TimelineKind::AssistantMessage { text } if text == "A reply")
-    );
-    let inside_same_row = page(&h, agy::SESSION, TimelineDirection::Before, answer.last_seq).await;
-    assert_eq!(inside_same_row.items.last(), answer.items.first());
-    let tool = page(&h, agy::SESSION, TimelineDirection::After, answer.last_seq).await;
+    assert_eq!(answer.items[0].seq % 65_536, 1);
+    let previous = page(&h, agy::SESSION, TimelineDirection::Before, answer.last_seq).await;
+    assert_eq!(previous.items.last(), answer.items.first());
+    let tool = page(&h, agy::SESSION, TimelineDirection::After, answer.first_seq).await;
     assert!(matches!(&tool.items[0].kind, TimelineKind::ToolCall {
         status: TimelineToolStatus::Running, detail: TimelineToolDetail::Shell { command, .. }, ..
     } if command == "pwd"));
@@ -470,11 +469,16 @@ async fn agy_missing_locked_or_unknown_databases_are_unavailable() {
 
     let db = rusqlite::Connection::open(&path).unwrap();
     db.execute_batch("PRAGMA user_version=2").unwrap();
+    // A step in another format shows a notice; the rest of the Timeline stays.
+    db.execute_batch("PRAGMA user_version=1; INSERT INTO steps(idx,step_format) VALUES (0,1)")
+        .unwrap();
+    let reply = page(&h, agy::SESSION, TimelineDirection::Tail, None).await;
+    assert!(
+        matches!(&reply.items[..], [item] if matches!(&item.kind, TimelineKind::Notice { text, .. } if text.contains("Unsupported")))
+    );
     for query in [
         "PRAGMA user_version=2",
-        "PRAGMA user_version=1; INSERT INTO steps(idx,step_format) VALUES (0,1)",
-        "DELETE FROM steps; INSERT INTO trajectory_metadata_blob VALUES('main',x'2a0178')",
-        "DELETE FROM trajectory_metadata_blob; ALTER TABLE steps ADD COLUMN different TEXT",
+        "PRAGMA user_version=1; DELETE FROM steps; INSERT INTO trajectory_metadata_blob VALUES('main',x'2a0178')",
     ] {
         db.execute_batch(query).unwrap();
         let reply = page(&h, agy::SESSION, TimelineDirection::Tail, None).await;

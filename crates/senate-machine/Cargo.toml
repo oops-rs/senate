@@ -9,11 +9,9 @@ description = "The developer-machine side of Senate: sessions, delivery, hosted 
 
 [features]
 default = ["transcript-content"]
-# Person-only readers. Claude and Codex are read only through Agentamer: a
-# build without `timeline-content` has no Claude or Codex Timeline or search.
-# agy stays independently reversible until it moves too.
-transcript-content = ["timeline-content", "timeline-agy"]
-timeline-agy = ["timeline-content"]
+# Person-only readers. Transcripts are read only through Agentamer: a build
+# without `timeline-content` has no transcript Timeline or search.
+transcript-content = ["timeline-content"]
 timeline-content = ["agentamer/transcript-reasoning-summaries"]
 # Only for building Senate.app itself from source without Senate's Developer
 # ID certificate (a plain `cargo install senate senated` needs no feature and

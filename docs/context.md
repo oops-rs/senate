@@ -176,15 +176,12 @@ above and preserving local-day attribution, including linked agy steps.
 
 ### Timeline content readers
 
-Default builds use Agentamer 0.4.0 for Codex, Claude Code and agy
-history. Claude and Codex are read only through Agentamer, in every build:
-delivery checks, titles and usage need it. The `senate-machine` default
-feature `transcript-content` enables `timeline-content` and `timeline-agy`.
-Without `timeline-content` there is no Claude or Codex Timeline or search.
-To exercise the remaining native agy reader, build `senate-machine` with
-`--no-default-features --features timeline-content`. Cargo unifies
-features, so downstream builds must disable defaults on every dependency
-that would otherwise enable these readers.
+Codex, Claude Code and agy history is read only through Agentamer 0.4.0,
+in every build: delivery checks, titles and usage need it. The
+`senate-machine` default feature `transcript-content` enables
+`timeline-content`. Without `timeline-content` there is no transcript
+Timeline or search. Cargo unifies features, so downstream builds must
+disable defaults on every dependency that would otherwise enable them.
 
 Delivery checks and titles read the file the session's hook reported, as
 the native reader did, without a session pin: Agentamer adopts the first
@@ -197,24 +194,22 @@ file without a pin, because pinned Agentamer rejects a Claude file whose
 first content record has no session ID, such as a leading stored summary.
 A Claude file resets if a second session ID follows. Provider reasoning
 summaries (`reasoning_summaries()`) appear only in the authorized Timeline
-and Watch. Search, titles and delivery checks read placeholders. The agy
-content reader uses the registered session, authorized profile and file
-identity; agy sources outside that scope retain their native Timeline
-path. Context metadata, host evidence and recovery keep their own readers.
+and Watch. Search, titles and delivery checks read placeholders. Every agy reader
+pins the conversation its database file names, as the native reader
+required. Context metadata, host evidence and recovery keep their own readers.
 
 [Transcript contract](transcript-contract.md) covers retiring the native
 readers: the audit, the Agentamer contract, measurements and parity
 fixtures.
 The IPC format and the people allowed to read transcripts are unchanged.
 If a session re-registers the same file during a live Watch, a Claude or
-Codex stream reopens and continues after the last item it sent. agy drops
-its content cursor and continues under the native reset rules.
+Codex or agy stream reopens and continues after the last item it sent.
 
 | Harness | Default paths | Presentation policy |
 | --- | --- | --- |
 | Codex | Timeline, live Watch and search | Show the selected file even when its header marks a child. Suppress notification mirrors. |
 | Claude Code | Timeline, live Watch and search | Keep the physical non-sidechain view. A stored summary's `leafUuid` does not select the active branch. Show a notice for the injected compact summary and hide the stored summary. |
-| agy | Timeline, live Watch and search | Read content in pages of up to 64 steps, matching sparse indices and typed command directories against the verified SQLite snapshot. Keep native turn summaries, cursor checks and pending-step tracking. |
+| agy | Timeline, live Watch and search | A page reads every step, as a JSONL page reads every line. Watch and search follow the database 64 steps at a time with `AgyFollow`. Show typed command directories over requested ones. |
 
 Claude and Codex use Agentamer's cursor. A search checkpoint stores the
 reducer, the inherited Codex working directory and Agentamer's joint
@@ -237,11 +232,21 @@ Visible changes from the native readers:
 - A same-length rewrite of a line already read resets a Watch.
 - Claude usage is keyed by Agentamer's request ID and excludes synthetic
   and API-error records. Codex thread totals are keyed by line start.
+- agy planner thinking is no longer shown or counted as agent activity;
+  a turn starts at the reply. Agentamer cannot establish that the stored
+  field holds only summaries.
+- An agy step Agentamer cannot decode, including another step format,
+  shows a notice instead of making the whole Timeline unavailable. The
+  schema check is Agentamer's rather than an exact column fingerprint.
+- Deleting an agy step resets a Watch, and an in-place revision of one of
+  the last two steps reaches it.
+- An agy generation whose start time is text rather than a timestamp
+  takes its first step's time only when both arrive in one read.
 
-The agy planner uses fixed slots for reasoning and the visible reply. For
-agy steps the ordered items must agree with the native step; a mismatch
-keeps the native row. Only one sequence reaches the reducer or index
-writer. Claude still shows “Context compacted” for injected summaries. A
+An agy step keeps fixed slots: the visible reply at one, an interruption
+at two. Agentamer excludes planner thinking, so slot zero of a planner
+step stays empty and every agy position is unchanged. agy search keeps its
+checkpoints (parser revision 2). Claude still shows “Context compacted” for injected summaries. A
 stored summary's leaf ID alone cannot select an active branch. Executed
 agy command and directory evidence still takes precedence over the
 requested values.
@@ -249,18 +254,18 @@ requested values.
 #### Live agy and offline revisions
 
 An agy Watch or search scan uses `AgyFollow`. New scans start before the
-first step. A nonzero Watch and a legacy search checkpoint join at their
-native high-water index with `agy_follow`. This establishes a baseline from
+first step. A nonzero Watch joins after the step that holds its cursor,
+and a search checkpoint from the native reader joins at its high-water
+index with `agy_follow`. This establishes a baseline from
 row headers. Earlier edits already present at that first join cannot be
 distinguished from the baseline. Search saves the follow with the private
 checkpoint, so later refreshes can detect changes made while Senate was
 stopped. Its identities and digests never enter the metadata store or IPC.
-Search rechecks authorization, registration and file identity before
-reusing the last reader across slices, retries and background passes.
 
-Each native batch fixes an upper step index. Senate drains `poll_agy`
-through that index and groups records by step, including both halves of
-a tool call. The last two steps and tracked pending steps can be revised
+Senate drains `poll_agy` to the end of the table and groups records by
+step, including both halves of a tool call. While a batch too large for
+one IPC frame drains, polls stop at the follow's edge: revisions still
+arrive, new steps wait. The last two steps and tracked pending steps can be revised
 in place. A Watch keeps recent bodies in memory to suppress unchanged
 updates. The checkpoint retains only the recent slot positions and search
 categories for detecting retractions. Search upserts by session and slot.
@@ -268,12 +273,12 @@ A removed slot or a reset on an established follow invalidates Watch.
 Search clears that source's documents and statistics and starts rebuilding
 them in the same transaction. Later batches resume from the new checkpoint.
 
-Writer contention (`Busy`) defers the poll. If Agentamer returns `Reset`
-on a fresh scan or at join time, or reports another content error, Senate
-discards the unfinished projection and retries from the native checkpoint.
-It logs the error category once per fallback, without transcript data.
-Watch stays on the native reader for the rest of the subscription. Search
-finishes the current scan natively and can rejoin on the next source change.
+Writer contention (`Busy`) defers the poll. Any other error invalidates
+the Watch, and the app pages again; search rebuilds that source. There is
+no native fallback. A live follow keeps a read-only connection and page
+cache only while its Watch is active. Senate calls `release_cache()` when
+a Watch slows to its idle interval and after each delivery check. An
+unchanged database file and WAL skip the next read altogether.
 
 Outside the tracked set each poll scans row headers. A step insertion,
 deletion or change of type, status, format or payload length causes a
@@ -284,7 +289,7 @@ undetected outside the tracked set.** Such edits or changes preserving
 all observed file stamps may require a
 [manual rebuild](workflow.md#troubleshooting).
 
-The native per-step limit is 8 MiB. The 16 MiB content budget covers
+The per-step limit is 8 MiB. The 16 MiB content budget covers
 pending metadata and payloads outside the recent window. The private
 follow stores each tracked step's index and the first 16 bytes of its
 SHA-256 digest. The 256-step cap includes the latest two steps, leaving

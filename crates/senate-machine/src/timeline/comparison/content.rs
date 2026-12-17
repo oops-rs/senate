@@ -188,7 +188,7 @@ impl Shadow {
         for row in records.chunk_by(|a, b| a.event.position == b.event.position) {
             let first = &row[0];
             if runtime == Runtime::Agy {
-                for item in agy_step(row).expect("fixture step index") {
+                for item in agy_step(row) {
                     self.items.insert(item.seq, item);
                 }
                 continue;

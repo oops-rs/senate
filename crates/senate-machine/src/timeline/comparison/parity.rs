@@ -351,11 +351,8 @@ impl Live {
             Live::Jsonl(Box::new(Transcript::open(f.path.clone(), runtime).unwrap()))
         };
         // A source the content reader declines stays native, as in the daemon.
-        if combined {
-            match &mut live {
-                Live::Jsonl(t) => t.enable_content(f.home.path(), &f.session, true),
-                Live::Agy(w) => w.enable_content(f.home.path(), &f.session),
-            };
+        if combined && let Live::Jsonl(t) = &mut live {
+            t.enable_content(f.home.path(), &f.session, true);
         }
         live
     }

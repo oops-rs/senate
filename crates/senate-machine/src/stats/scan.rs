@@ -105,12 +105,15 @@ pub(crate) fn invalidate_source(db: &Connection, id: &str) -> anyhow::Result<()>
     Ok(())
 }
 
-#[derive(Debug, Default, Serialize, Deserialize)]
+#[derive(Default, Serialize, Deserialize)]
 pub(crate) struct Scan {
     pub last_seq: u64,
     pub turn_started: bool,
     pub totals: Option<Tokens>,
-    pub generation_high: Option<i64>,
+    /// agy generations read so far. A state from the native reader rereads
+    /// them once; their points are keyed by response.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agy_usage: Option<agentamer::transcript::Cursor>,
 }
 
 impl Scan {

@@ -9,8 +9,6 @@
 mod acp;
 pub(crate) mod agy;
 mod content;
-#[cfg(feature = "timeline-content")]
-pub(crate) use content::AgyReader;
 pub(crate) mod observe_tools;
 mod parse;
 mod titles;
@@ -369,62 +367,11 @@ impl Transcript {
         limit: usize,
         person: Option<&str>,
     ) -> io::Result<Page> {
-        let mut selected: VecDeque<TimelineItem> = VecDeque::new();
-        let mut turns = (direction == TimelineDirection::Tail).then(TurnAccumulator::default);
         let end = self.snapshot_len()?;
-        let keep_latest = direction != TimelineDirection::After;
-        let mut oldest = None;
-        let mut newest = None;
-        while let Some(Change {
-            item, replacement, ..
-        }) = self.next(end)?
-        {
-            let seq = item.seq;
-            if replacement {
-                if let Ok(index) = selected.binary_search_by_key(&seq, |item| item.seq) {
-                    selected[index] = item;
-                }
-                continue;
-            }
-            if let Some(acc) = turns.as_mut() {
-                acc.push(&item, person);
-            }
-            oldest.get_or_insert(seq);
-            newest = Some(seq);
-            let eligible = match direction {
-                TimelineDirection::Tail => true,
-                TimelineDirection::Before => cursor.is_none_or(|cursor| seq < cursor),
-                TimelineDirection::After => cursor.is_none_or(|cursor| seq > cursor),
-            };
-            if eligible && (selected.len() < limit || keep_latest) {
-                if selected.len() == limit {
-                    selected.pop_front();
-                }
-                selected.push_back(item);
-            }
-        }
-        // Preserve contiguity when the socket's frame limit is reached.
-        let mut bytes = 0;
-        let with_size = |item: &TimelineItem| {
-            bytes += wire_size(item);
-            bytes <= FRAME_BUDGET
-        };
-        let items: Vec<_> = if keep_latest {
-            let mut items: Vec<_> = selected.into_iter().rev().take_while(with_size).collect();
-            items.reverse();
-            items
-        } else {
-            selected.into_iter().take_while(with_size).collect()
-        };
-        Ok(Page {
-            has_older: oldest
-                .zip(items.first().map(|item| item.seq).or(cursor))
-                .is_some_and(|(oldest, first)| oldest < first),
-            has_newer: newest
-                .zip(items.last().map(|item| item.seq).or(cursor))
-                .is_some_and(|(newest, last)| newest > last),
-            items,
-            turns: turns.map_or_else(Vec::new, TurnAccumulator::finish),
+        select_page(direction, cursor, limit, person, || {
+            Ok(self
+                .next(end)?
+                .map(|change| (change.item, change.replacement)))
         })
     }
 
@@ -465,6 +412,70 @@ pub(crate) struct Page {
     pub has_older: bool,
     pub has_newer: bool,
     pub turns: Vec<crate::ipc::TimelineTurnSummary>,
+}
+
+/// One page from a transcript read in order: each item, and whether it
+/// replaces an earlier one with the same seq.
+fn select_page<E>(
+    direction: TimelineDirection,
+    cursor: Option<u64>,
+    limit: usize,
+    person: Option<&str>,
+    mut next: impl FnMut() -> Result<Option<(TimelineItem, bool)>, E>,
+) -> Result<Page, E> {
+    let mut selected: VecDeque<TimelineItem> = VecDeque::new();
+    let mut turns = (direction == TimelineDirection::Tail).then(TurnAccumulator::default);
+    let keep_latest = direction != TimelineDirection::After;
+    let mut oldest = None;
+    let mut newest = None;
+    while let Some((item, replacement)) = next()? {
+        let seq = item.seq;
+        if replacement {
+            if let Ok(index) = selected.binary_search_by_key(&seq, |item| item.seq) {
+                selected[index] = item;
+            }
+            continue;
+        }
+        if let Some(acc) = turns.as_mut() {
+            acc.push(&item, person);
+        }
+        oldest.get_or_insert(seq);
+        newest = Some(seq);
+        let eligible = match direction {
+            TimelineDirection::Tail => true,
+            TimelineDirection::Before => cursor.is_none_or(|cursor| seq < cursor),
+            TimelineDirection::After => cursor.is_none_or(|cursor| seq > cursor),
+        };
+        if eligible && (selected.len() < limit || keep_latest) {
+            if selected.len() == limit {
+                selected.pop_front();
+            }
+            selected.push_back(item);
+        }
+    }
+    // Preserve contiguity when the socket's frame limit is reached.
+    let mut bytes = 0;
+    let with_size = |item: &TimelineItem| {
+        bytes += wire_size(item);
+        bytes <= FRAME_BUDGET
+    };
+    let items: Vec<_> = if keep_latest {
+        let mut items: Vec<_> = selected.into_iter().rev().take_while(with_size).collect();
+        items.reverse();
+        items
+    } else {
+        selected.into_iter().take_while(with_size).collect()
+    };
+    Ok(Page {
+        has_older: oldest
+            .zip(items.first().map(|item| item.seq).or(cursor))
+            .is_some_and(|(oldest, first)| oldest < first),
+        has_newer: newest
+            .zip(items.last().map(|item| item.seq).or(cursor))
+            .is_some_and(|(newest, last)| newest > last),
+        items,
+        turns: turns.map_or_else(Vec::new, TurnAccumulator::finish),
+    })
 }
 
 const MAX_TURN_SUMMARIES: usize = 500;
@@ -712,7 +723,7 @@ pub(crate) fn legacy_stats_and_notices(
                 break;
             }
         }
-        let usages = agy::stats_usage(path, &mut scan.generation_high)
+        let usages = agy::usage(path, &mut scan.agy_usage)
             .map_err(|e| anyhow::anyhow!("{}", e.message()))?;
         for usage in usages {
             scan.usage(&conn, session_id, usage)?;

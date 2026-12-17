@@ -1,7 +1,5 @@
-//! Agentamer content reads. Claude and Codex are read only through
-//! Agentamer. agy still reads natively and selects a projected step only
-//! when it equals the native one. Select one event list before the reducer,
-//! never merge two sets of effects.
+//! Agentamer content reads. Claude, Codex and agy are read only through
+//! Agentamer, projected into Senate's Timeline items before the reducer.
 use super::*;
 #[cfg(feature = "timeline-content")]
 use crate::context::{self, ResolvedSessionSource};
@@ -10,14 +8,6 @@ use agentamer::transcript::{
     Error, Kind, Limits, Role, Status, Transcript as Native,
 };
 use serde_json::json;
-
-// Count actual selections in differential tests, so a native-only
-// implementation cannot pass simply by returning the same items.
-#[cfg(all(test, feature = "transcript-content"))]
-thread_local! {
-    pub(super) static OPENS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-    pub(super) static SELECTED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-}
 
 #[cfg(feature = "timeline-content")]
 pub(super) fn open(home: &Path, session: &Session, file: (u64, u64)) -> Option<Native> {
@@ -36,12 +26,7 @@ fn resolve(
     session: &Session,
     file: (u64, u64),
 ) -> Option<Box<context::AuthorizedTranscriptSource>> {
-    let enabled = match session.runtime {
-        Runtime::Codex | Runtime::Claude => true,
-        Runtime::Agy => cfg!(feature = "timeline-agy"),
-        Runtime::Acp => false,
-    };
-    if !enabled {
+    if !reads(session.runtime) {
         return None;
     }
     let ResolvedSessionSource::Transcript(source) =
@@ -215,165 +200,33 @@ pub(super) fn row_events(
         .collect()
 }
 
-#[cfg(feature = "timeline-content")]
-// A placeholder occupies exactly one slot. Only the matching native
-// slot can supply its text. Reject the entire row on an index mismatch.
-fn align<T: PartialEq>(
-    projected: Vec<Option<T>>,
-    native: Vec<T>,
-    hidden: impl Fn(&T) -> bool,
-) -> Vec<T> {
-    if projected.len() != native.len()
-        || !projected
-            .iter()
-            .zip(&native)
-            .all(|(candidate, item)| match candidate {
-                Some(value) => value == item,
-                None => hidden(item),
-            })
-    {
-        return native;
-    }
-    #[cfg(all(test, feature = "transcript-content"))]
-    SELECTED.set(SELECTED.get() + 1);
-    projected
-        .into_iter()
-        .zip(native)
-        .map(|(value, item)| value.unwrap_or(item))
-        .collect()
+/// An agy time: decimal Unix seconds with nine fractional digits.
+pub(super) fn agy_time(t: &str) -> Option<DateTime<Utc>> {
+    let (sec, ns) = t.split_once('.')?;
+    DateTime::from_timestamp(sec.parse().ok()?, ns.parse().ok()?)
 }
 
-// One in-memory reader per Watch or active search source. Re-resolve
-// authorization on each search slice, including retries after a reset.
-#[cfg(feature = "timeline-content")]
-pub(crate) struct AgyReader {
-    registration: context::SessionIdentityBinding,
-    file: context::TranscriptSourceIdentity,
-    pub(super) native: Native,
-}
-
-#[cfg(feature = "timeline-content")]
-impl AgyReader {
-    pub(super) fn authorized(
-        home: &Path,
-        session: &Session,
-        file: (u64, u64),
-        cached: Option<Self>,
-    ) -> Option<Self> {
-        let source = resolve(home, session, file)?;
-        if let Some(cached) = cached
-            && cached.registration == source.identity
-            && cached.file.same_file_inode(&source.source_identity)
-        {
-            return Some(cached);
-        }
-        #[cfg(all(test, feature = "transcript-content"))]
-        OPENS.set(OPENS.get() + 1);
-        Some(Self {
-            registration: source.identity,
-            file: source.source_identity,
-            native: Native::open(source.source).ok()?,
-        })
-    }
-}
-
-// Follow the SQL snapshot's step order with one bounded page in memory.
-// Content polls use another connection. Match by step index and compare
-// every visible item against that snapshot before accepting a projection.
-#[cfg(feature = "timeline-content")]
-pub(super) struct Agy<'a> {
-    reader: &'a Native,
-    reverse: bool,
-    cursor: Option<ContentCursor>,
-    records: Vec<ContentRecord>,
-    done: bool,
-}
-
-#[cfg(feature = "timeline-content")]
-impl<'a> Agy<'a> {
-    pub(super) fn new(reader: &'a Native, reverse: bool) -> Self {
-        Self {
-            reader,
-            reverse,
-            cursor: None,
-            records: Vec::new(),
-            done: false,
-        }
-    }
-
-    pub(super) fn project(&mut self, idx: i64, items: &mut Vec<TimelineItem>) {
-        let position = idx as u64 * 2;
-        let limits = Limits {
-            records: 64,
-            ..Default::default()
-        };
-        while !self.done
-            && if self.reverse {
-                self.records
-                    .first()
-                    .is_none_or(|r| r.event.position > position)
-            } else {
-                self.records
-                    .last()
-                    .is_none_or(|r| r.event.position < position)
-            }
-        {
-            let reader = self.reader.content();
-            let page = if self.reverse {
-                match &self.cursor {
-                    None => reader.latest(limits),
-                    Some(edge) => reader.before(edge, limits),
-                }
-            } else {
-                reader.poll(self.cursor.get_or_insert_default(), limits)
-            };
-            let Ok(page) = page else {
-                self.done = true;
-                return;
-            };
-            self.records = page.records;
-            self.cursor = if self.reverse {
-                page.earlier
-            } else {
-                page.more.then_some(page.next)
-            };
-            self.done = self.cursor.is_none() || self.records.is_empty();
-        }
-        let start = self
-            .records
-            .partition_point(|r| r.event.position < position);
-        let end = self
-            .records
-            .partition_point(|r| r.event.position <= position);
-        project_agy(&self.records[start..end], items);
-    }
-}
-
-#[cfg(feature = "timeline-content")]
-pub(super) fn project_agy(records: &[ContentRecord], items: &mut Vec<TimelineItem>) {
-    if let Some(projected) = agy_step(records) {
-        // agy reserves slot zero for planner reasoning independently of
-        // JSONL's optional placeholders. The visible reply starts at one.
-        let reasoning = |item: &TimelineItem| matches!(item.kind, TimelineKind::Reasoning { .. });
-        let slots = items.first().filter(|item| reasoning(item)).map(|_| None);
-        let projected = slots
-            .into_iter()
-            .chain(projected.into_iter().map(Some))
-            .collect();
-        *items = align(projected, std::mem::take(items), reasoning);
-    }
-}
-
-#[cfg(feature = "timeline-content")]
-pub(super) fn agy_step(row: &[ContentRecord]) -> Option<Vec<TimelineItem>> {
-    let mut items = Vec::new();
-    let first = &row.first()?.event;
-    let ts = first.timestamp.as_deref().and_then(|t| {
-        let (sec, ns) = t.split_once('.')?;
-        DateTime::from_timestamp(sec.parse().ok()?, ns.parse().ok()?)
-    });
+/// One step's records as Timeline items, at the step's reserved slots.
+pub(super) fn agy_step(row: &[ContentRecord]) -> Vec<TimelineItem> {
+    let Some(first) = row.first().map(|r| &r.event) else {
+        return Vec::new();
+    };
+    let ts = first.timestamp.as_deref().and_then(agy_time);
     let step = first.position / 2;
-    let base = (step + 1).checked_mul(agy::SLOTS)?;
+    let Some(base) = (step + 1).checked_mul(agy::SLOTS) else {
+        return Vec::new();
+    };
+    let item = |slot: u64, kind| {
+        let mut item = TimelineItem {
+            seq: base + slot,
+            ts,
+            truncated: false,
+            kind,
+        };
+        parse::cap(&mut item);
+        item
+    };
+    let mut items = Vec::new();
     for r in row {
         let slot = match r.event.kind {
             Kind::Message(Role::Assistant) => 1,
@@ -384,7 +237,7 @@ pub(super) fn agy_step(row: &[ContentRecord]) -> Option<Vec<TimelineItem>> {
         let projected = if r.event.kind == Kind::ToolCall {
             agy_tool(step, r, row.get(1)).into_iter().collect()
         } else if matches!(r.event.kind, Kind::Diagnostic(_)) && r.event.position % 2 == 0 {
-            // A step the reader cannot decode, as the native reader shows it.
+            // A step the reader cannot decode.
             vec![parse::notice("warning", "Unsupported Antigravity record")]
         } else {
             events(Runtime::Agy, r, None)
@@ -392,20 +245,17 @@ pub(super) fn agy_step(row: &[ContentRecord]) -> Option<Vec<TimelineItem>> {
         for (i, event) in projected.into_iter().enumerate() {
             if let Event::Item(kind) = event {
                 if slot + i as u64 >= agy::SLOTS {
-                    return None;
+                    let kind = TimelineKind::Notice {
+                        level: "warning".into(),
+                        text: "Unsupported Antigravity record".into(),
+                    };
+                    return vec![item(0, kind)];
                 }
-                let mut item = TimelineItem {
-                    seq: base + slot + i as u64,
-                    ts,
-                    truncated: false,
-                    kind,
-                };
-                parse::cap(&mut item);
-                items.push(item);
+                items.push(item(slot + i as u64, kind));
             }
         }
     }
-    Some(items)
+    items
 }
 
 pub(super) fn directory(r: &ContentRecord) -> Option<String> {
@@ -651,10 +501,10 @@ fn native_tool(r: &ContentRecord) -> Vec<Event> {
     }
 }
 
-#[cfg(feature = "timeline-content")]
 fn agy_tool(step: u64, call: &ContentRecord, result: Option<&ContentRecord>) -> Option<Event> {
     let name = call.event.tool_name.as_deref()?;
-    let args: Value = serde_json::from_str(arguments(call).unwrap_or_default()).unwrap_or_default();
+    let raw = arguments(call).unwrap_or_default();
+    let args: Value = serde_json::from_str(raw).unwrap_or_default();
     if let Some(todo) = parse::todo(name, &args) {
         return Some(todo);
     }
@@ -684,7 +534,18 @@ fn agy_tool(step: u64, call: &ContentRecord, result: Option<&ContentRecord>) -> 
         },
         "read_file" => TimelineToolDetail::Read { path: path() },
         "write_file" => TimelineToolDetail::Write { path: path() },
-        _ => return None,
+        "search_web" | "search_directory" | "grep_search" => TimelineToolDetail::Search {
+            query: parse::string(&args, &["query", "Query"]).unwrap_or_default(),
+        },
+        "read_url_content" | "fetch_url" => TimelineToolDetail::Fetch {
+            url: parse::string(&args, &["URL", "url"]).unwrap_or_default(),
+        },
+        "invoke_subagent" => TimelineToolDetail::SubAgent {
+            description: parse::string(&args, &["Prompt", "Role"]).unwrap_or_default(),
+        },
+        _ => TimelineToolDetail::Other {
+            summary: if raw.is_empty() { name } else { raw }.into(),
+        },
     };
     Some(Event::Item(TimelineKind::ToolCall {
         call_id: call

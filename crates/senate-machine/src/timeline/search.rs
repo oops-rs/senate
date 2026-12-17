@@ -39,7 +39,6 @@ pub(crate) struct Index(
 #[derive(Default)]
 struct Content {
     home: PathBuf,
-    reader: Option<super::content::AgyReader>,
 }
 
 use crate::stats;
@@ -102,14 +101,8 @@ impl Index {
             #[cfg(feature = "timeline-content")]
             Content {
                 home: _home.to_owned(),
-                ..Default::default()
             },
         )
-    }
-
-    #[cfg(feature = "timeline-content")]
-    pub(crate) fn agy_reader(&mut self) -> &mut Option<super::AgyReader> {
-        &mut self.1.reader
     }
 
     pub(crate) fn exists(home: &Path) -> bool {
@@ -553,6 +546,10 @@ fn index_source(
         .unwrap_or_default();
     let mut reset = false;
     let mut more = false;
+    // agy has no search without Timeline content.
+    if stamp.runtime == Runtime::Agy && !cfg!(feature = "timeline-content") {
+        return Ok((clear(tx, id)?, false));
+    }
     if stamp.runtime == Runtime::Agy {
         let mut watch = match prior
             .filter(|(old, _)| old.same_file(stamp))
@@ -570,19 +567,7 @@ fn index_source(
         };
         let mut retry_reset = true;
         loop {
-            #[cfg(feature = "timeline-content")]
-            {
-                watch.content = content.reader.take();
-                if !watch.enable_content(&content.home, session) {
-                    watch.disable_content();
-                }
-            }
-            let batch = watch.index_batch(&stamp.path);
-            #[cfg(feature = "timeline-content")]
-            {
-                content.reader = watch.content.take();
-            }
-            let (items, continuing) = match batch {
+            let (items, continuing) = match watch.index_batch(&stamp.path) {
                 Ok(batch) => batch,
                 Err(agy::Error::Reset) if retry_reset => {
                     retry_reset = false;
@@ -606,7 +591,7 @@ fn index_source(
         }
         let checkpoint = serde_json::to_vec(&watch)?;
         if reset || previous.as_ref().is_none_or(|(_, old)| *old != checkpoint) {
-            if let Ok(usage) = agy::stats_usage(&stamp.path, &mut scan.generation_high) {
+            if let Ok(usage) = agy::usage(&stamp.path, &mut scan.agy_usage) {
                 for usage in usage {
                     scan.usage(tx, id, usage)?;
                 }

@@ -192,6 +192,8 @@ impl Reader {
                 .source
                 .updates(&reader.path, reader.runtime, reader.after)?;
             if items.is_empty() {
+                // Checks come at intervals: keep no live connection between them.
+                reader.source.release();
                 return Some(reader);
             }
             for item in items {
