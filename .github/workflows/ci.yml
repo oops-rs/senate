@@ -36,6 +36,9 @@ jobs:
       - name: Check workspace version consistency
         run: scripts/deploy/bump-version.sh --check
 
+      - name: Check that only tests use the in-memory Keychain
+        run: scripts/check-fake-keychain.sh
+
   test:
     name: Build & Test (${{ matrix.name }})
     strategy:

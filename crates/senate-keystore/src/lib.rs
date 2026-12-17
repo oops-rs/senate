@@ -1,8 +1,14 @@
 //! Where a remote identity's private key lives: the macOS Keychain (service
 //! [`SERVICE`], the key id as the account) or `key-<id>.json` in the
 //! private remote state directory. Plain synchronous calls, no logging and
-//! no network. Tests build against an in-memory Keychain instead of the
-//! real one, so no test can read or write the person's login Keychain.
+//! no network. With the `fake-keychain` feature (tests only) an in-memory
+//! Keychain stands in for the real one, so no test can read or write the
+//! person's login Keychain.
+
+pub mod private;
+
+#[cfg(all(target_os = "macos", any(test, feature = "fake-keychain")))]
+use security_framework as _;
 
 use std::path::Path;
 
@@ -12,12 +18,12 @@ use serde::{Deserialize, Serialize};
 
 /// The Keychain service: part of the persisted credential lookup,
 /// independent of the GUI bundle identifier and the signed daemon's.
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", test, feature = "fake-keychain"))]
 const SERVICE: &str = "dev.senate.remote";
 
 /// Where one key is.
 #[derive(Clone, Copy, Debug)]
-pub(crate) enum Store<'a> {
+pub enum Store<'a> {
     /// The login Keychain (macOS only).
     Keychain,
     /// `key-<id>.json` in this private directory.
@@ -50,7 +56,7 @@ impl Kind {
         }
     }
 
-    pub(crate) fn store(self, dir: &Path) -> Store<'_> {
+    pub fn store(self, dir: &Path) -> Store<'_> {
         match self {
             Self::Keychain => Store::Keychain,
             Self::File => Store::File(dir),
@@ -73,17 +79,17 @@ fn valid(id: &str) -> anyhow::Result<()> {
 }
 
 /// Store a new key. Never replaces one: a key file is created exclusively.
-pub(crate) fn create(store: Store<'_>, id: &str, secret: &[u8]) -> anyhow::Result<()> {
+pub fn create(store: Store<'_>, id: &str, secret: &[u8]) -> anyhow::Result<()> {
     valid(id)?;
     match store {
         Store::Keychain => keychain::write(id, secret),
-        Store::File(dir) => super::save_new(&path(dir, id), &URL_SAFE_NO_PAD.encode(secret)),
+        Store::File(dir) => private::save_new(&path(dir, id), &URL_SAFE_NO_PAD.encode(secret)),
     }
 }
 
 /// Read a key without any user interaction: a Keychain item that would
 /// need a prompt is an error, as is a key file that is not private.
-pub(crate) fn read(store: Store<'_>, id: &str) -> anyhow::Result<Vec<u8>> {
+pub fn read(store: Store<'_>, id: &str) -> anyhow::Result<Vec<u8>> {
     valid(id)?;
     match store {
         Store::Keychain => keychain::read(id),
@@ -92,12 +98,12 @@ pub(crate) fn read(store: Store<'_>, id: &str) -> anyhow::Result<Vec<u8>> {
 }
 
 fn read_file(dir: &Path, id: &str) -> anyhow::Result<Vec<u8>> {
-    let encoded: String = super::read(&path(dir, id))?;
+    let encoded: String = private::read(&path(dir, id))?;
     Ok(URL_SAFE_NO_PAD.decode(encoded)?)
 }
 
 /// Remove a key; whether it was there.
-pub(crate) fn delete(store: Store<'_>, id: &str) -> anyhow::Result<bool> {
+pub fn delete(store: Store<'_>, id: &str) -> anyhow::Result<bool> {
     valid(id)?;
     match store {
         Store::Keychain => keychain::delete(id),
@@ -115,7 +121,7 @@ pub(crate) fn delete(store: Store<'_>, id: &str) -> anyhow::Result<bool> {
 /// Read a key to move it: the one read that may show the Keychain's
 /// password prompt. A locked Keychain (an SSH login) or a denied prompt is
 /// an error.
-pub(crate) fn read_to_move(store: Store<'_>, id: &str) -> anyhow::Result<Vec<u8>> {
+pub fn read_to_move(store: Store<'_>, id: &str) -> anyhow::Result<Vec<u8>> {
     valid(id)?;
     match store {
         Store::Keychain => keychain::read_allowing_prompt(id),
@@ -136,7 +142,7 @@ pub(crate) fn read_to_move(store: Store<'_>, id: &str) -> anyhow::Result<Vec<u8>
 /// different key already at `to` is an error and nothing changes. Returns
 /// whether 3 removed the old copy; an error there leaves the moved key in
 /// use and the old copy behind.
-pub(crate) fn migrate(
+pub fn migrate(
     from: Store<'_>,
     to: Store<'_>,
     id: &str,
@@ -180,7 +186,7 @@ fn sync_dir(dir: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
-#[cfg(all(target_os = "macos", not(test)))]
+#[cfg(all(target_os = "macos", not(any(test, feature = "fake-keychain"))))]
 mod keychain {
     use super::SERVICE;
     use anyhow::{Context, bail};
@@ -229,7 +235,7 @@ mod keychain {
     }
 }
 
-#[cfg(all(not(target_os = "macos"), not(test)))]
+#[cfg(all(not(target_os = "macos"), not(any(test, feature = "fake-keychain"))))]
 mod keychain {
     use anyhow::bail;
 
@@ -253,8 +259,8 @@ mod keychain {
 /// The Keychain tests see: an in-memory map that counts every call per
 /// account, and can refuse an account as a locked or denied Keychain
 /// would.
-#[cfg(test)]
-pub(crate) mod keychain {
+#[cfg(any(test, feature = "fake-keychain"))]
+pub mod keychain {
     use super::SERVICE;
     use anyhow::{bail, ensure};
     use std::collections::BTreeMap;
@@ -270,7 +276,7 @@ pub(crate) mod keychain {
     static ITEMS: Mutex<BTreeMap<String, Item>> = Mutex::new(BTreeMap::new());
 
     fn with<T>(account: &str, count: bool, f: impl FnOnce(&mut Item) -> T) -> T {
-        let mut items = crate::remote::locked(&ITEMS);
+        let mut items = ITEMS.lock().unwrap_or_else(|error| error.into_inner());
         let item = items.entry(account.to_owned()).or_default();
         if count {
             item.calls += 1;
@@ -313,21 +319,21 @@ pub(crate) mod keychain {
     }
 
     /// Put an item, as an earlier version would have, without counting.
-    pub(crate) fn put(account: &str, secret: &[u8]) {
+    pub fn put(account: &str, secret: &[u8]) {
         with(account, false, |item| item.secret = Some(secret.to_vec()));
     }
 
     /// Refuse every later call for `account`.
-    pub(crate) fn deny(account: &str) {
+    pub fn deny(account: &str) {
         with(account, false, |item| item.denied = true);
     }
 
-    pub(crate) fn holds(account: &str) -> bool {
+    pub fn holds(account: &str) -> bool {
         with(account, false, |item| item.secret.is_some())
     }
 
     /// How many calls reached the Keychain for `account`.
-    pub(crate) fn calls(account: &str) -> usize {
+    pub fn calls(account: &str) -> usize {
         with(account, false, |item| item.calls)
     }
 }
@@ -343,7 +349,7 @@ mod tests {
     fn private_dir() -> anyhow::Result<tempfile::TempDir> {
         let dir = tempfile::tempdir()?;
         #[cfg(windows)]
-        crate::win::OwnerOnly::current()?.apply(dir.path())?;
+        agentamer::win::OwnerOnly::current()?.apply(dir.path())?;
         Ok(dir)
     }
 

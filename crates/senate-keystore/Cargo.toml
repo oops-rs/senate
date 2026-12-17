@@ -1,0 +1,36 @@
+[package]
+name = "senate-keystore"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Where a Senate machine keeps its remote TLS private keys: the macOS login Keychain or private files, and moving a key between them without changing it."
+readme = "README.md"
+
+[features]
+# An in-memory Keychain in place of the real one, for tests: no build with
+# it reads or writes the person's login Keychain. Only dev-dependencies
+# turn it on; a release build must never include it (see the CI check).
+fake-keychain = []
+
+[dependencies]
+anyhow.workspace = true
+base64 = "0.22"
+serde.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
+uuid.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+agentamer.workspace = true
+windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+security-framework = { version = "3.7", default-features = false }
+
+[lints]
+workspace = true

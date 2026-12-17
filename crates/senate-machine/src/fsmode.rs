@@ -67,33 +67,8 @@ pub(crate) fn runnable(path: &Path, meta: &std::fs::Metadata) -> bool {
     }
 }
 
-/// Whether only the owner may read `meta`'s file. Windows answers no: a
-/// DACL is not checked here, so a check that needs this fails closed.
-/// `private` checks one.
-pub fn owner_only(meta: &std::fs::Metadata) -> bool {
-    #[cfg(unix)]
-    return std::os::unix::fs::PermissionsExt::mode(&meta.permissions()) & 0o077 == 0;
-    #[cfg(windows)]
-    {
-        let _ = meta;
-        false
-    }
-}
-
-/// Whether nobody but its owner may open `path`: no group or other bits
-/// on Unix; on Windows a DACL that admits this user's SID alone.
-pub(crate) fn private(path: &Path, meta: &std::fs::Metadata) -> bool {
-    #[cfg(unix)]
-    {
-        let _ = path;
-        owner_only(meta)
-    }
-    #[cfg(windows)]
-    {
-        let _ = meta;
-        crate::win::admits_only_me(path).unwrap_or(false)
-    }
-}
+pub use senate_keystore::private::owner_only;
+pub(crate) use senate_keystore::private::{no_follow, private};
 
 #[cfg(unix)]
 pub(crate) use std::os::unix::fs::{FileExt, MetadataExt};
@@ -148,22 +123,6 @@ impl MetadataExt for std::fs::Metadata {
     fn ino(&self) -> u64 {
         std::os::windows::fs::MetadataExt::creation_time(self)
     }
-}
-
-/// Open without following a link at the last component, and without
-/// waiting on a FIFO (Unix). On Windows a reparse point is opened as
-/// itself, and so is never a regular file to the caller's check.
-pub(crate) fn no_follow(options: &mut std::fs::OpenOptions) -> &mut std::fs::OpenOptions {
-    #[cfg(unix)]
-    return std::os::unix::fs::OpenOptionsExt::custom_flags(
-        options,
-        libc::O_NONBLOCK | libc::O_NOFOLLOW,
-    );
-    #[cfg(windows)]
-    return std::os::windows::fs::OpenOptionsExt::custom_flags(
-        options,
-        windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT,
-    );
 }
 
 #[cfg(test)]

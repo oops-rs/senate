@@ -5,6 +5,6 @@
 - Preserve local-first operation and zero telemetry. Make external service selection and data sharing explicit. Document new network behavior in [Privacy & Network Endpoints](docs/privacy.md).
 - Preserve the distinction between a person, a role and the session acting for them. Check authority at the point of action, including after a retry or wake.
 - Keep the committee log append-only. For changes to persisted events or wire types, test old data and replay as well as fresh writes.
-- Use isolated homes and loopback fixtures for agents and daemons. Never point tests at a live session, a personal profile or production credentials. Remote key tests use the in-memory Keychain that `cfg(test)` builds in `remote/keystore.rs`, never the login Keychain.
+- Use isolated homes and loopback fixtures for agents and daemons. Never point tests at a live session, a personal profile or production credentials. Remote key tests use senate-keystore's `fake-keychain` feature, an in-memory Keychain enabled only from dev-dependencies, never the login Keychain.
 - Follow [the contributor checks](CONTRIBUTING.md#verification). Compare against a baseline and vary one factor at a time. For races, capture the failing order and test it without adding sleeps or retries.
 - Report what you ran, what changed and what remains unverified. Keep release and deployment separate from development.

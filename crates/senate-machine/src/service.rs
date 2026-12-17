@@ -2006,21 +2006,7 @@ pub fn render_status(s: &Status, l: Locale) -> String {
     out
 }
 
-/// No numeric user ids on Windows. Nothing uses one there: the Task
-/// Scheduler task uses [`current_windows_user`] instead.
-#[cfg(windows)]
-pub fn current_uid() -> u32 {
-    u32::MAX
-}
-
-/// The current user's numeric id.
-#[cfg(unix)]
-#[allow(unsafe_code)]
-pub fn current_uid() -> u32 {
-    // SAFETY: getuid(2) takes no arguments, cannot fail and touches no
-    // memory of ours.
-    unsafe { libc::getuid() }
-}
+pub use senate_keystore::private::current_uid;
 
 /// The current Windows user identity (SID string, falling back to
 /// `DOMAIN\User`) for Task Scheduler `<UserId>`; `None` on Unix.

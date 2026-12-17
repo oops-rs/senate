@@ -24,7 +24,6 @@ mod bonjour;
 #[cfg(feature = "fake-proofs")]
 #[doc(hidden)]
 pub mod fake;
-pub mod keystore;
 mod limits;
 pub mod node;
 pub mod node_api;
@@ -35,7 +34,6 @@ mod terminal;
 mod tls;
 pub mod viewer;
 
-use crate::fsmode::DirBuilderExt;
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -53,6 +51,8 @@ use tokio::sync::{oneshot, watch};
 
 use crate::paths::Paths;
 use senate_core::Name;
+pub use senate_keystore as keystore;
+use senate_keystore::private::{create_private_dir, durable, owned_by_me, read, save_new};
 
 /// Version 13 permits the optional sleep phase on strict listing rows.
 const SLEEP_LIST: u8 = 13;
@@ -641,25 +641,6 @@ fn random() -> anyhow::Result<String> {
     Ok(URL_SAFE_NO_PAD.encode(bytes))
 }
 
-fn create_private_dir(path: &Path) -> anyhow::Result<()> {
-    match std::fs::DirBuilder::new().mode(0o700).create(path) {
-        Ok(()) => {
-            #[cfg(windows)]
-            crate::win::OwnerOnly::current()?.apply(path)?;
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
-        Err(error) => return Err(error.into()),
-    }
-    let metadata = std::fs::symlink_metadata(path)?;
-    ensure!(
-        metadata.is_dir()
-            && owned_by_me(path, &metadata)
-            && crate::fsmode::private(path, &metadata),
-        "remote state directory must be private"
-    );
-    Ok(())
-}
-
 fn test_root(paths: &Paths) -> anyhow::Result<Option<PathBuf>> {
     test_root_for(
         paths,
@@ -695,48 +676,8 @@ fn test_root_for(
     Ok(Some(root))
 }
 
-#[cfg(unix)]
-fn owned_by_me(_path: &Path, metadata: &std::fs::Metadata) -> bool {
-    std::os::unix::fs::MetadataExt::uid(metadata) == crate::service::current_uid()
-}
-
-#[cfg(windows)]
-fn owned_by_me(path: &Path, _metadata: &std::fs::Metadata) -> bool {
-    crate::win::file_owner(path)
-        .and_then(|owner| {
-            Ok(owner == crate::win::current_user()?
-                || owner == crate::win::current_default_owner()?)
-        })
-        .unwrap_or(false)
-}
-
 fn state_dir(paths: &Paths) -> PathBuf {
     paths.home().join("remote")
-}
-
-fn read<T: DeserializeOwned>(path: &Path) -> anyhow::Result<T> {
-    let file = crate::fsmode::no_follow(std::fs::OpenOptions::new().read(true)).open(path)?;
-    let meta = file.metadata()?;
-    ensure!(
-        meta.is_file() && owned_by_me(path, &meta) && crate::fsmode::private(path, &meta),
-        "remote state file must be private"
-    );
-    Ok(serde_json::from_reader(file)?)
-}
-
-fn durable<T: Serialize>(path: &Path, value: &T) -> anyhow::Result<tempfile::NamedTempFile> {
-    let dir = path
-        .parent()
-        .context("remote state file has no directory")?;
-    let mut file = tempfile::NamedTempFile::new_in(dir)?;
-    serde_json::to_writer(file.as_file_mut(), value)?;
-    file.as_file().sync_all()?;
-    Ok(file)
-}
-
-fn save_new<T: Serialize>(path: &Path, value: &T) -> anyhow::Result<()> {
-    durable(path, value)?.persist_noclobber(path)?;
-    Ok(())
 }
 
 fn locked<T>(state: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
