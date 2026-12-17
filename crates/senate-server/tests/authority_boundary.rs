@@ -23,6 +23,8 @@ struct Directory {
     pause: AtomicBool,
     call: AtomicUsize,
     pause_at: AtomicUsize,
+    /// The token whose lookups `pause` and `pause_at` count; Alice's if unset.
+    watched: std::sync::Mutex<Option<&'static str>>,
     observed: Notify,
     resume: Notify,
 }
@@ -32,19 +34,22 @@ impl Authenticate for Directory {
         if token == "robot" {
             return Some(name("robot"));
         }
-        if token == common::BOB {
-            return Some(name("bob"));
-        }
-        if token != ALICE || self.revoked.load(Ordering::SeqCst) {
-            return None;
-        }
-        if self.pause.swap(false, Ordering::SeqCst)
-            || self.call.fetch_add(1, Ordering::SeqCst) + 1 == self.pause_at.load(Ordering::SeqCst)
+        let person = match token {
+            common::BOB => name("bob"),
+            common::CAROL => name("carol"),
+            ALICE if !self.revoked.load(Ordering::SeqCst) => name("alice"),
+            _ => return None,
+        };
+        let watched = self.watched.lock().unwrap().unwrap_or(ALICE);
+        if token == watched
+            && (self.pause.swap(false, Ordering::SeqCst)
+                || self.call.fetch_add(1, Ordering::SeqCst) + 1
+                    == self.pause_at.load(Ordering::SeqCst))
         {
             self.observed.notify_one();
             self.resume.notified().await;
         }
-        Some(name("alice"))
+        Some(person)
     }
 }
 async fn start() -> (Arc<Directory>, TestServer) {
@@ -263,5 +268,137 @@ async fn privatizing_while_the_first_frame_is_pending_also_stops_replay() {
         .await
         .unwrap();
     assert!(bytes.is_empty());
+    s.running.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn replacing_a_delegate_while_the_first_frame_is_pending_stops_the_room_stream() {
+    use senate_core::conference::{
+        ConferenceRsvpAction, ConferenceSeatInput, ConferenceSummary, CreateConferenceRequest,
+        conference_rsvp_path, conference_stream_path, conferences_path,
+    };
+    use senate_core::{Address, CommitteeId, Locator};
+    let (auth, s) = start().await;
+    let senate = CommitteeId::new("senate").unwrap();
+    let commons = CommitteeId::new("commons").unwrap();
+    for (committee, token, person) in [
+        (&senate, common::BOB, "bob"),
+        (&commons, common::CAROL, "carol"),
+    ] {
+        s.post_event(
+            token,
+            &NewEvent::new(
+                committee.clone(),
+                Kind::Request,
+                person_addr(person),
+                "setup",
+            ),
+        )
+        .await
+        .error_for_status()
+        .unwrap();
+        s.request(Method::PUT, &senate_core::api::chair_path(committee), token)
+            .json(&senate_core::api::SetChair {
+                senator: common::path(person),
+            })
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap();
+    }
+    let room: ConferenceSummary = s
+        .request(Method::POST, conferences_path(), ALICE)
+        .json(&CreateConferenceRequest {
+            profile: None,
+            review: Default::default(),
+            topic: "release".into(),
+            seats: [&senate, &commons]
+                .into_iter()
+                .map(|c| ConferenceSeatInput {
+                    target: Locator::on(c.clone(), Address::Chair),
+                })
+                .collect(),
+            linked_threads: vec![],
+            from: None,
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let rsvp = |token: &'static str, action: ConferenceRsvpAction| {
+        s.request(Method::POST, &conference_rsvp_path(&room.id), token)
+            .json(&action)
+            .send()
+    };
+    rsvp(
+        common::BOB,
+        ConferenceRsvpAction::Attend {
+            target: Some(Locator::on(senate.clone(), Address::Chair)),
+            participant: None,
+        },
+    )
+    .await
+    .unwrap()
+    .error_for_status()
+    .unwrap();
+    rsvp(
+        common::CAROL,
+        ConferenceRsvpAction::Delegate {
+            target: Some(Locator::on(commons.clone(), Address::Chair)),
+            senator: Address::Senator(common::path("commons-delegate")),
+            delegated_by: None,
+            brief: None,
+            ephemeral: true,
+        },
+    )
+    .await
+    .unwrap()
+    .error_for_status()
+    .unwrap();
+
+    // Extractor, Watch admission, then the first (office) frame.
+    *auth.watched.lock().unwrap() = Some(common::CAROL);
+    auth.call.store(0, Ordering::SeqCst);
+    auth.pause_at.store(3, Ordering::SeqCst);
+    let reader = async {
+        s.request(
+            Method::GET,
+            &conference_stream_path(&room.id),
+            common::CAROL,
+        )
+        .query(&[("senator", "commons-delegate")])
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .bytes()
+        .await
+        .unwrap()
+    };
+    let replace = async {
+        auth.observed.notified().await;
+        rsvp(
+            common::CAROL,
+            ConferenceRsvpAction::Attend {
+                target: Some(Locator::on(commons.clone(), Address::Chair)),
+                participant: None,
+            },
+        )
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+        auth.resume.notify_one();
+    };
+    let (bytes, ()) = tokio::time::timeout(common::WAIT, async { tokio::join!(reader, replace) })
+        .await
+        .unwrap();
+    assert!(bytes.is_empty(), "{}", String::from_utf8_lossy(&bytes));
     s.running.shutdown().await.unwrap();
 }
