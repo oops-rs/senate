@@ -101,6 +101,7 @@ pub(crate) struct HubParts {
     pub seats: Arc<Seats>,
     pub locale: Locale,
     pub seat_duty_policy: senate_core::SeatDutyPolicy,
+    pub delegation_policy: crate::DelegationPolicy,
     pub seat_policy: crate::config::SeatPolicyConfig,
     pub owners: Vec<Name>,
     pub speaker: Option<SpeakerSeat>,
@@ -127,6 +128,7 @@ pub struct ServerHub {
     seats: Arc<Seats>,
     locale: Locale,
     seat_duty_policy: senate_core::SeatDutyPolicy,
+    pub(crate) delegation_policy: crate::DelegationPolicy,
     seat_policy: crate::config::SeatPolicyConfig,
     owners: Vec<Name>,
     /// Who worked the desk first when the server started (the older
@@ -341,6 +343,7 @@ impl ServerHub {
             seats,
             locale,
             seat_duty_policy,
+            delegation_policy,
             seat_policy,
             owners,
             speaker,
@@ -363,6 +366,7 @@ impl ServerHub {
             seats,
             locale,
             seat_duty_policy,
+            delegation_policy,
             seat_policy,
             owners,
             speaker,
@@ -1717,7 +1721,13 @@ impl ServerHub {
         }
         self.seats
             .replace_principals(principals)
-            .map_err(|e| HubError::Rejected(e.to_string()))
+            .map_err(|e| HubError::Rejected(e.to_string()))?;
+        for committee in self.committees().await? {
+            self.ask_writer(&committee, CommitteeMsg::RecheckOwners)
+                .await?
+                .map_err(log_error)?;
+        }
+        Ok(())
     }
 
     /// Register a live stream of the committee's commits. With an `agent`,
@@ -2275,6 +2285,19 @@ impl ServerHub {
                 .await?;
         }
         Ok(info)
+    }
+
+    pub(crate) async fn delegation(
+        &self,
+        committee: &CommitteeId,
+        seq: Seq,
+        owner: &Name,
+    ) -> Result<Option<senate_core::DelegationPermit>, HubError> {
+        self.ask_writer(committee, |reply| {
+            CommitteeMsg::Delegation(seq, owner.clone(), reply)
+        })
+        .await?
+        .map_err(log_error)
     }
 
     /// Internal producers deliberately deduplicate by event ID alone.
@@ -2863,12 +2886,17 @@ impl AppendReceipt {
             return Err(Self::conflict());
         }
         // A close writes its optional decision first. Authorization uses a
-        // single derived ID across issuers. Other derived deliveries are
+        // single stored decision across issuers. Other derived deliveries are
         // checked against their own stored event, never bound as new inputs.
         let decision = self.command && event.kind == Kind::Decision;
         let grant = self.command
             && (event.meta.contains_key(meta::EXECUTION_REFUSED)
-                || (event.thread.is_some() && event.meta.contains_key(meta::EXECUTION_AUTH)));
+                || event.meta.contains_key(meta::DELEGATION_REVOKED)
+                || (event.thread.is_some() && event.meta.contains_key(meta::EXECUTION_AUTH))
+                || matches!(
+                    senate_core::ExecutionAuthPayload::of_new(&event).map(|a| a.mode),
+                    Some(senate_core::ExecutionAuthMode::Delegated { .. })
+                ));
         if event.id == self.id || decision || grant {
             let redirected = event.committee != self.committee || event.id != self.id;
             if redirected

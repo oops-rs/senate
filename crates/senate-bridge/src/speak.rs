@@ -387,6 +387,39 @@ pub fn render_thread_with(
                 Locale::En => format!(" · to {to}"),
             });
         }
+        if let Some(link) = e
+            .meta
+            .get(senate_core::meta::DELEGATION)
+            .and_then(|v| serde_json::from_value::<senate_core::Delegation>(v.clone()).ok())
+        {
+            let slot = link.slot.map_or_else(|| "–".to_owned(), |n| n.to_string());
+            head.push_str(&locale.pick(
+                format!(
+                    " · 父请求 #{} · 额度序号 {slot} · 到期 {}",
+                    link.parent, link.expires_at
+                ),
+                format!(
+                    " · parent #{} · slot {slot} · expires {}",
+                    link.parent, link.expires_at
+                ),
+            ));
+        }
+        if let Some(budget) = e
+            .meta
+            .get(senate_core::meta::DELEGATION_BUDGET)
+            .and_then(|v| serde_json::from_value::<senate_core::DelegationBudget>(v.clone()).ok())
+        {
+            head.push_str(&locale.pick(
+                format!(
+                    " · 初始委派额度 {} · 到期 {}",
+                    budget.limit, budget.expires_at
+                ),
+                format!(
+                    " · initial delegation budget {} · expires {}",
+                    budget.limit, budget.expires_at
+                ),
+            ));
+        }
         out.push_str(&head);
         let body = e.body.trim_end();
         let text = if body.is_empty() {

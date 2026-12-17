@@ -281,6 +281,11 @@ impl Context {
                 )));
             }
             match &auth.mode {
+                senate_core::ExecutionAuthMode::Delegated { .. } => {
+                    return Err(ApiFailure::forbidden(
+                        "delegated execution authorizations are issued by the server",
+                    ));
+                }
                 senate_core::ExecutionAuthMode::Joint { .. } => {
                     return Err(ApiFailure::forbidden(
                         "joint execution authorizations are issued by the server",

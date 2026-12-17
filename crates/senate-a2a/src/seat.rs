@@ -1288,6 +1288,10 @@ impl Inner {
             }
             return true;
         }
+        if senate_core::delegation::grant_id(event).is_some() {
+            return matches!(self.api.delegation(&event.committee,event.seq).await,
+                Ok(Some(permit)) if permit.allows(event,self.senator(),&self.person,chrono::Utc::now()));
+        }
         if let Some(auth) = auth {
             // Agent-authored forwards may exercise only their own live proxy.
             if event.thread.is_none()
@@ -1877,6 +1881,7 @@ mod tests {
         events: Mutex<Vec<Event>>,
         cursors: Mutex<Vec<Seq>>,
         batch_ctx: Mutex<Option<senate_core::BatchContext>>,
+        delegation: Mutex<Option<senate_core::DelegationPermit>>,
         seat_grants: Mutex<senate_core::SeatGrantsPage>,
         stream_rx: Mutex<Option<mpsc::UnboundedReceiver<StreamItem>>>,
     }
@@ -1909,6 +1914,7 @@ mod tests {
                     events: Mutex::new(Vec::new()),
                     cursors: Mutex::new(Vec::new()),
                     batch_ctx: Mutex::new(None),
+                    delegation: Mutex::new(None),
                     seat_grants: Mutex::new(page),
                     stream_rx: Mutex::new(Some(rx)),
                 }),
@@ -2009,6 +2015,14 @@ mod tests {
             ctx.dispatch_thread
                 .extend(self.thread(committee, query.dispatch).await?);
             Ok(ctx)
+        }
+
+        async fn delegation(
+            &self,
+            _: &CommitteeId,
+            _: Seq,
+        ) -> anyhow::Result<Option<senate_core::DelegationPermit>> {
+            Ok(lock(&self.delegation).clone())
         }
 
         async fn seat_grants(
@@ -2686,9 +2700,15 @@ mod tests {
 
     #[derive(Clone, Copy)]
     enum Delivery {
+        Delegated,
         SeatGrant,
         ProxyRoot,
         ProxyFollowUp,
+    }
+
+    #[tokio::test]
+    async fn delegation_during_processing_status() {
+        check_status_race(Delivery::Delegated).await;
     }
 
     #[tokio::test]
@@ -2737,6 +2757,32 @@ mod tests {
         let [collab, triage, proxy, prior, note, marker] = delivery_events(&committee, &seat);
         let send = |event| tx.send(StreamItem::Event(Box::new(event))).unwrap();
         let event = match case {
+            Delivery::Delegated => {
+                let grant_id = senate_core::EventId::new();
+                let mut event = collab;
+                event.from = Address::senator(&"lead".parse().unwrap());
+                let auth = senate_core::ExecutionAuthPayload {
+                    authorized_by: "alice".parse().unwrap(),
+                    target_event_id: None,
+                    note: None,
+                    mode: senate_core::ExecutionAuthMode::Delegated {
+                        parent: Seq(1),
+                        grant_id: grant_id.clone(),
+                        command_id: senate_core::EventId::new(),
+                        slot: 0,
+                        worker: seat.clone(),
+                    },
+                };
+                event.meta.insert(meta::EXECUTION_AUTH.into(), auth.value());
+                *lock(&api.delegation) = Some(senate_core::DelegationPermit {
+                    event_id: event.id.clone(),
+                    grant_id,
+                    seat: seat.clone(),
+                    owner: auth.authorized_by,
+                    expires_at: chrono::Utc::now() + chrono::Duration::hours(1),
+                });
+                event
+            }
             Delivery::SeatGrant => collab,
             Delivery::ProxyRoot => proxy,
             Delivery::ProxyFollowUp => {
@@ -2752,7 +2798,9 @@ mod tests {
         }
         assert_eq!(entered.recv().await, Some(root));
         if revoke {
-            if matches!(case, Delivery::SeatGrant) {
+            if matches!(case, Delivery::Delegated) {
+                *lock(&api.delegation) = None;
+            } else if matches!(case, Delivery::SeatGrant) {
                 lock(&api.seat_grants).grants.clear();
             } else {
                 lock(&api.me)

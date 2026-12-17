@@ -904,6 +904,28 @@ impl Shared {
             }
             Address::senator(&session.agent)
         };
+        if let api::ThreadOperation::Delegate { worker, .. } = &operation {
+            // A hosted launch can publish locally before its first stream.
+            // Confirm that exact local binding through normal seat admission
+            // before submitting the child. Never claim an arbitrary address.
+            for local in self.store.sessions().map_err(internal)? {
+                if local.agent == *worker
+                    && local.is_live()
+                    && self.bound(&local).as_ref().ok() == Some(&committee)
+                    && self
+                        .store
+                        .session_host(&local.session_id)
+                        .map_err(internal)?
+                        .is_some()
+                {
+                    self.api
+                        .cursor(&committee, api::CURSOR_DELIVERED, Some(worker))
+                        .await
+                        .map_err(server_error)?;
+                    break;
+                }
+            }
+        }
         self.post(operation.append_command(committee, from, thread, id))
             .await
     }

@@ -116,6 +116,7 @@ pub(crate) fn required_scope(request: &Request) -> Option<AppScope> {
         | Request::Brief { .. }
         | Request::ChatThread { .. }
         | Request::Desk { set: None }
+        | Request::DelegationPreview { .. }
         | Request::SeatGrants { .. }
         | Request::CommitteeVisibility { .. }
         | Request::CommitteeSeatPolicy { .. }
@@ -453,6 +454,19 @@ mod tests {
             "op": "order_run_complete", "session": {"session_id": "s"}, "outcome": "clear"
         }));
         assert!(admit(&as_session, &all(), true).is_err());
+    }
+
+    #[test]
+    fn delegation_preview_only_needs_read_access() {
+        let preview =
+            request(serde_json::json!({"op":"delegation_preview","committee":"test","thread":1}));
+        assert_eq!(required_scope(&preview), Some(AppScope::Read));
+        let read = Scopes {
+            app_read: true,
+            ..Scopes::default()
+        };
+        assert_eq!(admit(&preview, &read, false), Ok(AppScope::Read));
+        assert!(admit(&preview, &Scopes::default(), true).is_err());
     }
 
     #[test]

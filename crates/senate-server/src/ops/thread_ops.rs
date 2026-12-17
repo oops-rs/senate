@@ -84,6 +84,13 @@ async fn apply(
             .ok_or_else(|| ApiFailure::bad_request("thread root does not exist"))?,
         None => root,
     };
+    if matches!(
+        operation,
+        ThreadOperation::Delegate { .. } | ThreadOperation::RevokeDelegation
+    ) && (caller.is_some_and(|c| c != &root.committee) || seq != root.seq)
+    {
+        return Err(ApiFailure::forbidden("delegation requires a local root"));
+    }
     let from = command.from;
     let result = match operation {
         ThreadOperation::Forward { to, note, .. } => {
@@ -104,9 +111,60 @@ async fn apply(
                 .await?;
             forward(state, &root, command.id, from, (there, to), auth, note).await?
         }
-        ThreadOperation::Authorize { refuse } => {
+        ThreadOperation::Authorize { .. } | ThreadOperation::ConfirmAuthorization { .. } => {
             let auth = auth.ok_or_else(|| ApiFailure::forbidden("execution authority required"))?;
-            decide_execution(state, &roster, &root, from, auth, refuse).await?
+            let local = caller.is_none_or(|c| c == &root.committee);
+            decide_execution(state, &roster, &root, from, auth, operation, human && local).await?
+        }
+        ThreadOperation::Delegate { worker, body } => {
+            if body.trim().is_empty() {
+                return Err(ApiFailure::bad_request("empty child request"));
+            }
+            let history = state.hub.thread(&root.committee, root.seq).await?;
+            let mandate = crate::delegation::Mandate::read(&history)
+                .ok_or_else(|| ApiFailure::forbidden(crate::delegation::LAPSED))?;
+            // Admit a request under the parent. Only the serialized
+            // writer can decide whether this worker may use a slot.
+            let authority = mandate.authority(None);
+            if from != Address::senator(mandate.chair)
+                || &worker == mandate.chair
+                || roster.owner_of(&worker) != Some(&mandate.owner)
+                || !authority.holds(&roster, &person.0)
+                || !mandate.active(&history, &roster)
+                || !is_current_chair(state, &root.committee, &from).await?
+            {
+                return Err(ApiFailure::forbidden(crate::delegation::LAPSED));
+            }
+            crate::auth::rely(authority);
+            state
+                .hub
+                .append(
+                    NewEvent::new(root.committee.clone(), Kind::Request, from, body)
+                        .with_id(command.id)
+                        .to(Address::senator(&worker))
+                        .with_meta(meta::DELEGATION_PENDING, serde_json::json!(root.seq)),
+                )
+                .await?
+        }
+        ThreadOperation::RevokeDelegation => {
+            let history = state.hub.thread(&root.committee, root.seq).await?;
+            let mandate = crate::delegation::Mandate::read(&history)
+                .filter(|m| human && m.owner == person.0)
+                .ok_or_else(|| ApiFailure::forbidden("only the grantor may revoke delegation"))?;
+            let id = command.id;
+            let event = NewEvent::new(
+                root.committee.clone(),
+                Kind::Note,
+                from,
+                "Delegation revoked.",
+            )
+            .in_thread(root.seq)
+            .with_id(id)
+            .with_meta(
+                meta::DELEGATION_REVOKED,
+                serde_json::json!(mandate.grant.id),
+            );
+            state.hub.append(event).await?
         }
         ThreadOperation::ReplyTo { to, body } => {
             if body.trim().is_empty() {
@@ -512,8 +570,21 @@ async fn decide_execution(
     root: &Event,
     from: Address,
     mut auth: ExecutionAuthPayload,
-    refuse: bool,
+    operation: ThreadOperation,
+    local_person: bool,
 ) -> Result<Appended, ApiFailure> {
+    let refuse = matches!(operation, ThreadOperation::Authorize { refuse: true });
+    let confirmation = if let ThreadOperation::ConfirmAuthorization { preview } = operation {
+        if !local_person || preview.root_id != root.id {
+            return Err(ApiFailure::forbidden(
+                "authorization preview no longer matches",
+            ));
+        }
+        Some(preview)
+    } else {
+        None
+    };
+
     let pending = root.kind == Kind::Request
         || (root.kind == Kind::Question && root.meta.contains_key(meta::THREAD_FORWARD));
     if !pending
@@ -530,13 +601,14 @@ async fn decide_execution(
             "the request already carries execution authorization",
         ));
     }
-    let id = ExecutionAuthPayload::grant_id(root);
+    let id = EventId::new();
     let history = state.hub.thread(&root.committee, root.seq).await?;
-    if let Some(prior) = history.iter().find(|event| {
+    let prior = history.iter().find(|event| {
         ExecutionAuthPayload::grant_of(event).is_some()
             || event.meta.contains_key(meta::EXECUTION_REFUSED)
-    }) {
-        if prior.id != id || !matches_decision(prior, root, refuse) {
+    });
+    if let Some(prior) = prior {
+        if !matches_decision(prior, root, refuse) {
             return Err(ApiFailure::conflict(
                 "the request already has a different execution decision",
             ));
@@ -563,7 +635,7 @@ async fn decide_execution(
             "Execution authorized for this request."
         },
     )
-    .with_id(id)
+    .with_id(prior.map_or(id, |p| p.id.clone()))
     .in_thread(root.seq)
     .with_to(root.to.clone());
     if refuse {
@@ -571,6 +643,48 @@ async fn decide_execution(
     } else {
         auth.target_event_id = Some(root.id.clone());
         event = event.with_meta(meta::EXECUTION_AUTH, auth.value());
+    }
+    if let Some(prior) = prior {
+        // Even a caller who cannot issue a new budget must replay the
+        // original stamp (or its absence). The writer checks the issuer.
+        if let Some(budget) = prior.meta.get(meta::DELEGATION_BUDGET) {
+            event = event.with_meta(meta::DELEGATION_BUDGET, budget.clone());
+        }
+    } else if !refuse && local_person && auth.mode == ExecutionAuthMode::Direct {
+        let offered =
+            crate::delegation::offered_budget(&state.hub, root, roster, &auth.authorized_by)
+                .await?;
+        let budget = if let Some(preview) = confirmation {
+            match (offered, preview.budget) {
+                (Some(max), Some(shown))
+                    if max.limit == shown.limit
+                        && shown.expires_at <= max.expires_at
+                        && shown.expires_at > chrono::Utc::now() =>
+                {
+                    Some(shown)
+                }
+                (None, None) => None,
+                _ => {
+                    return Err(ApiFailure::conflict(
+                        "delegation terms changed, confirm again",
+                    ));
+                }
+            }
+        } else {
+            offered
+        };
+        if let Some(budget) = budget {
+            let chair = root.to[0]
+                .as_senator()
+                .ok_or_else(|| ApiFailure::bad_request("name a chair"))?;
+            crate::auth::rely(crate::auth::Grant::Delegation {
+                chair: chair.clone(),
+                owner: auth.authorized_by.clone(),
+                worker: None,
+                expires_at: budget.expires_at,
+            });
+            event = event.with_meta(meta::DELEGATION_BUDGET, serde_json::json!(budget));
+        }
     }
     require_current_proxy(state, &auth)?;
     let result = state.hub.append(event).await?;

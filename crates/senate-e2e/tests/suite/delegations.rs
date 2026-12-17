@@ -396,3 +396,107 @@ async fn an_absent_agent_is_covered_from_its_own_checkpoint_while_its_sibling_wo
     bob.close().await;
     world.stop().await;
 }
+
+/// A real server, Speaker, chair daemon and worker inboxes. The second seat
+/// comes online only after approval, as it would for a new spawn.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn scoped_chair_delivers_to_existing_and_new_seats_with_one_person_decision() {
+    use senate_bridge::ipc::{Posted, Request};
+    use senate_core::{EventId, ExecutionAuthPayload, Seq, TriagePayload, TriageVerdict};
+    use serde_json::json;
+    for scoped in [false, true] {
+        let world = World::start(60).await;
+        world.bind().await;
+        let mut alice = world.laptop("alice");
+        alice.open().await;
+        let lead = alice.inbox("lead");
+        alice.session_start("lead", &lead).await;
+        world.wait_connected("claude", true).await;
+        world
+            .hub()
+            .set_chair(&committee(), path("claude"))
+            .await
+            .unwrap();
+        let existing = alice.inbox("existing");
+        alice
+            .session_start_as("existing", &existing, "existing")
+            .await;
+        world.wait_connected("existing", true).await;
+        let (mut bob, _inbox) = bob_at_work(&world).await;
+        let root = bob
+            .request("s-bob", senator("claude"), "split the work")
+            .await;
+        let preview: senate_core::delegation::AuthorizationPreview = alice
+            .ipc(Request::DelegationPreview {
+                committee: committee(),
+                thread: root.seq,
+            })
+            .await;
+        assert_eq!(
+            preview.root_id,
+            world.hub().thread(&committee(), root.seq).await.unwrap()[0].id
+        );
+        assert_eq!(preview.budget.unwrap().limit, 8);
+        let authorize = |seq: Seq| {
+            let op = json!({"action":"authorize","refuse":false});
+            NewEvent::new(committee(), Kind::Status, person("alice"), "")
+                .in_thread(seq)
+                .with_meta("thread_operation", op)
+        };
+        speak(&world.server_url(), "tok-alice", &authorize(root.seq))
+            .await
+            .unwrap();
+        lead.wait_for("Execution authorized for this request").await;
+        let fresh = alice.inbox("fresh");
+        alice.session_start_as("fresh", &fresh, "fresh").await;
+        world.wait_connected("fresh", true).await;
+        for (worker, body, inbox) in [
+            ("existing", "test SDK", &existing),
+            ("fresh", "test GUI", &fresh),
+        ] {
+            if scoped {
+                let posted: Posted = alice
+                    .ipc(Request::ThreadMutate {
+                        session: Laptop::session("lead"),
+                        committee: committee(),
+                        thread: root.seq,
+                        id: EventId::new(),
+                        operation: serde_json::from_value(
+                            json!({"action":"delegate","worker":worker,"body":body}),
+                        )
+                        .unwrap(),
+                    })
+                    .await;
+                assert_eq!(posted.to, [senator(worker)]);
+                inbox.wait_for(body).await;
+            } else {
+                let child = alice.request("lead", senator(worker), body).await;
+                let thread = world.hub().thread(&committee(), child.seq).await.unwrap();
+                assert!(
+                    thread
+                        .iter()
+                        .filter_map(TriagePayload::of)
+                        .any(|v| v.verdict == TriageVerdict::NeedsHuman)
+                );
+                speak(&world.server_url(), "tok-alice", &authorize(child.seq))
+                    .await
+                    .unwrap();
+                inbox
+                    .wait_for("Execution authorized for this request")
+                    .await;
+            }
+        }
+        assert_eq!(
+            world
+                .events()
+                .await
+                .iter()
+                .filter_map(ExecutionAuthPayload::grant_of)
+                .count(),
+            if scoped { 1 } else { 3 }
+        );
+        bob.close().await;
+        alice.close().await;
+        world.stop().await;
+    }
+}

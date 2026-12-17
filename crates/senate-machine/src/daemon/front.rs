@@ -1492,6 +1492,7 @@ macro_rules! request_selector {
             | Request::OrderRunNow { .. }
             | Request::OrderStatePut { .. }
             | Request::OrderMatterDelete { .. }
+            | Request::DelegationPreview { .. }
             | Request::OrderTokenManage { .. } => None,
         }
     };

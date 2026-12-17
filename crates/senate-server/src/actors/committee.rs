@@ -140,8 +140,14 @@ pub(crate) enum CommitteeMsg {
     RetiredSeats(RpcReplyPort<Vec<(SenatorName, Seq)>>),
     /// Whether the committee is archived: the seq it was archived at.
     IsArchived(RpcReplyPort<Option<Seq>>),
+    RecheckOwners(RpcReplyPort<Result<(), LogError>>),
     /// Read behind any pending append, even if its RPC caller was cancelled.
     ReadEffect(Seq, RpcReplyPort<Result<Option<Event>, LogError>>),
+    Delegation(
+        Seq,
+        Name,
+        RpcReplyPort<Result<Option<senate_core::DelegationPermit>, LogError>>,
+    ),
     /// Archive or unarchive the committee (the Speaker in person, checked
     /// by the caller). Refused while an agent is connected to it.
     SetArchive {
@@ -248,6 +254,7 @@ pub(crate) struct CommitteeState {
     /// Restored from durable heartbeats and explicit seats, independent of leases.
     joined: BTreeSet<SenatorName>,
     chair: ChairView,
+    delegations: crate::delegation::Index,
     /// Whether the committee is archived ([`CommitteeArchive`]).
     archive: ArchiveFold,
     /// Whether the committee is private and who may access it ([`CommitteeVisibility`]).
@@ -266,6 +273,255 @@ pub(crate) struct CommitteeState {
 pub(crate) struct CommitteeActor;
 
 impl CommitteeState {
+    /// Serialized with revocations and seat changes. Read the durable
+    /// thread even on duplicate admission and after a lost append reply.
+    async fn delegation_permit(
+        &self,
+        event: &Event,
+        parent: Seq,
+        issuing: bool,
+    ) -> Result<Option<senate_core::DelegationPermit>, LogError> {
+        let mut history = self.args.store.thread(&self.args.committee, parent).await?;
+        if issuing && !history.iter().any(|e| e.id == event.id) {
+            if history
+                .iter()
+                .any(|e| senate_core::ExecutionAuthPayload::grant_of(e).is_some())
+            {
+                return Ok(None);
+            }
+            history.push(event.clone());
+        }
+        let Some(mandate) = crate::delegation::Mandate::read(&history) else {
+            return Ok(None);
+        };
+        if (!issuing && self.delegations.get(&mandate.grant.id).is_none())
+            || self.chair.since() > mandate.grant.seq
+            || self.archive.archived().is_some()
+            || !self.visibility.allows_person(&mandate.owner)
+        {
+            return Ok(None);
+        }
+        Ok(mandate.permit(
+            event,
+            &history,
+            &self.args.seats.snapshot(),
+            self.chair.chair().map(|(seat, _)| seat),
+            |seat| self.joined.contains(seat),
+        ))
+    }
+
+    async fn delegation(
+        &self,
+        seq: Seq,
+        owner: &Name,
+    ) -> Result<Option<senate_core::DelegationPermit>, LogError> {
+        let Some(event) = self.args.store.get(&self.args.committee, seq).await? else {
+            return Ok(None);
+        };
+        let Some(auth) = senate_core::ExecutionAuthPayload::of(&event) else {
+            return Ok(None);
+        };
+        let Some(parent) = crate::delegation::parent(
+            &auth,
+            event.thread,
+            event
+                .meta
+                .contains_key(senate_core::meta::DELEGATION_BUDGET),
+        ) else {
+            return Ok(None);
+        };
+        if &auth.authorized_by != owner {
+            return Ok(None);
+        }
+        self.delegation_permit(&event, parent, false).await
+    }
+
+    async fn allocate_delegation(
+        &self,
+        event: &mut NewEvent,
+    ) -> Result<Option<(Seq, senate_core::DelegationUsage)>, LogError> {
+        let Some(parent) = event.meta.get(senate_core::meta::DELEGATION_PENDING) else {
+            return Ok(None);
+        };
+        let lapsed = || LogError::Invalid(crate::delegation::LAPSED.into());
+        let parent: Seq = serde_json::from_value(parent.clone()).map_err(|_| lapsed())?;
+        let history = self.args.store.thread(&self.args.committee, parent).await?;
+        let mandate = crate::delegation::Mandate::read(&history).ok_or_else(lapsed)?;
+        let assignments = self.delegations.get(&mandate.grant.id).ok_or_else(lapsed)?;
+        let worker = event
+            .to
+            .first()
+            .and_then(Address::as_senator)
+            .ok_or_else(lapsed)?;
+        let joined = self.joined.contains(worker);
+        if self.seats.is_unseated(worker) {
+            return Err(lapsed());
+        }
+        let held = self
+            .args
+            .store
+            .get_by_id(&event.committee, &event.id)
+            .await?
+            .is_some_and(|prior| {
+                prior
+                    .meta
+                    .contains_key(senate_core::meta::DELEGATION_PENDING)
+            });
+        let roster = self.args.seats.snapshot();
+        // Held children still require a valid parent and the same owner.
+        if worker == mandate.chair
+            || roster.owner_of(worker) != Some(&mandate.owner)
+            || self.chair.since() > mandate.grant.seq
+            || !self.visibility.allows_person(&mandate.owner)
+            || mandate
+                .permit(
+                    mandate.grant,
+                    &history,
+                    &roster,
+                    self.chair.chair().map(|(seat, _)| seat),
+                    |seat| self.joined.contains(seat),
+                )
+                .is_none()
+        {
+            return Err(lapsed());
+        }
+        let held = held || crate::delegation::privileged(&roster, &mandate.owner, worker);
+        let usage = mandate.allocate(assignments, joined, held, event)?;
+        Ok(Some((parent, usage)))
+    }
+
+    async fn record_usage(
+        &mut self,
+        parent: Seq,
+        mut usage: senate_core::DelegationUsage,
+        child: &Event,
+    ) -> Result<(), LogError> {
+        usage.child = child.seq;
+        let history = self.args.store.thread(&child.committee, parent).await?;
+        if history.iter().any(|e| {
+            e.meta
+                .get(senate_core::meta::DELEGATION_USAGE)
+                .is_some_and(|u| u.get("child") == Some(&serde_json::json!(child.seq)))
+        }) {
+            return Ok(());
+        }
+        let disposition = if usage.slot.is_some() {
+            "delegated"
+        } else {
+            "awaiting approval"
+        };
+        let body = format!(
+            "Child #{} for {} ({disposition}). Delegation budget at submission: {} used, {} remaining.",
+            child.seq, usage.worker, usage.used, usage.remaining
+        );
+        let note = NewEvent::new(
+            child.committee.clone(),
+            Kind::Note,
+            Address::Committee,
+            body,
+        )
+        .in_thread(parent)
+        .with_meta(
+            senate_core::meta::DELEGATION_USAGE,
+            serde_json::json!(usage),
+        );
+        self.commit(note).await.map(|_| ())
+    }
+
+    /// A change of roster is outside the committee log. Persist its effect
+    /// so re-adding the person cannot revive their old assignments.
+    async fn recheck_owners(&mut self) -> Result<(), LogError> {
+        let changes = self.delegations.changed_owners(&self.args.seats.snapshot());
+        for (parent, id) in changes {
+            let note = NewEvent::new(
+                self.args.committee.clone(),
+                Kind::Note,
+                Address::Committee,
+                "Delegation ended after an ownership change.",
+            )
+            .in_thread(parent)
+            .with_meta(senate_core::meta::DELEGATION_REVOKED, serde_json::json!(id));
+            self.commit(note).await?;
+        }
+        Ok(())
+    }
+
+    /// Select a single decision inside the writer. Fresh events have
+    /// random IDs. Retries adopt the stored ID and immutable stamp only
+    /// after matching the full effect, including the issuer.
+    async fn bind_decision(&self, event: &mut NewEvent) -> Result<(), LogError> {
+        use senate_core::{ExecutionAuthPayload, meta};
+        let Some(parent) = event.thread else {
+            return Ok(());
+        };
+        let revoking = event.meta.contains_key(meta::DELEGATION_REVOKED);
+        if !revoking
+            && !event.meta.contains_key(meta::EXECUTION_REFUSED)
+            && !event.meta.contains_key(meta::EXECUTION_AUTH)
+        {
+            return Ok(());
+        }
+        let history = self.args.store.thread(&event.committee, parent).await?;
+        let prior = history.iter().find(|e| {
+            if revoking {
+                e.meta.get(meta::DELEGATION_REVOKED) == event.meta.get(meta::DELEGATION_REVOKED)
+            } else {
+                e.meta.contains_key(meta::EXECUTION_REFUSED)
+                    || ExecutionAuthPayload::grant_of(e).is_some()
+            }
+        });
+        if let Some(stored) = prior {
+            event.id = stored.id.clone();
+            if revoking {
+                // The grantor can repeat a revocation already recorded by
+                // the committee on an ownership change. Keep its provenance.
+                event.from.clone_from(&stored.from);
+                event.body.clone_from(&stored.body);
+            } else if let Some(stamp) = stored.meta.get(meta::DELEGATION_BUDGET) {
+                event
+                    .meta
+                    .insert(meta::DELEGATION_BUDGET.into(), stamp.clone());
+            } else {
+                // A concurrent direct approval without a budget won.
+                // A locally computed offer must not change its terms.
+                event.meta.remove(meta::DELEGATION_BUDGET);
+            }
+            if !AppendReceipt::matches(event.clone(), stored) {
+                return Err(LogError::Invalid(APPEND_CONFLICT.into()));
+            }
+        }
+        Ok(())
+    }
+
+    async fn check_delegation(&self, event: &NewEvent) -> Result<(), LogError> {
+        let Some(auth) = senate_core::ExecutionAuthPayload::of_new(event) else {
+            return Ok(());
+        };
+        let issuing = event
+            .meta
+            .contains_key(senate_core::meta::DELEGATION_BUDGET);
+        let Some(parent) = crate::delegation::parent(&auth, event.thread, issuing) else {
+            return Ok(());
+        };
+        if issuing
+            && self
+                .args
+                .store
+                .get_by_id(&event.committee, &event.id)
+                .await?
+                .is_some()
+        {
+            return Ok(());
+        }
+        let candidate = event
+            .clone()
+            .into_event(self.fanned.next(), senate_log::now());
+        self.delegation_permit(&candidate, parent, issuing)
+            .await?
+            .ok_or_else(|| LogError::Invalid(crate::delegation::LAPSED.into()))?;
+        Ok(())
+    }
+
     async fn proxy(
         &mut self,
         myself: &ActorRef<CommitteeMsg>,
@@ -366,6 +622,7 @@ impl CommitteeState {
             if !appended.duplicate || seq > self.fanned {
                 self.observe_seat(&appended.event);
                 self.chair.observe(&appended.event);
+                self.delegations.observe(&appended.event);
                 self.archive.observe(&appended.event);
                 self.visibility.observe(&appended.event);
                 self.seat_policy.observe(&appended.event);
@@ -1120,6 +1377,7 @@ async fn restore_views(
         PresenceBoard,
         BTreeSet<SenatorName>,
         ChairView,
+        crate::delegation::Index,
         ArchiveFold,
         VisibilityFold,
         SeatPolicyFold,
@@ -1132,6 +1390,7 @@ async fn restore_views(
     let mut desk_actors = BTreeSet::new();
     let people = seats.snapshot().people();
     let mut chair = ChairView::new(people.clone());
+    let mut delegations = crate::delegation::Index::default();
     let mut archive = ArchiveFold::default();
     let mut visibility = VisibilityFold::default();
     let mut seat_policy = SeatPolicyFold::default();
@@ -1158,6 +1417,7 @@ async fn restore_views(
                 desk_actors.insert(actor);
             }
             chair.observe(event);
+            delegations.observe(event);
             archive.observe(event);
             visibility.observe(event);
             seat_policy.observe(event);
@@ -1175,6 +1435,7 @@ async fn restore_views(
         board,
         authors,
         chair,
+        delegations,
         archive,
         visibility,
         seat_policy,
@@ -1209,7 +1470,7 @@ impl Actor for CommitteeActor {
     ) -> Result<CommitteeState, ActorProcessingErr> {
         let head = args.store.head(&args.committee).await?;
         let mut leases = Leases::new(args.leases);
-        let (board, authors, chair, archive, visibility, seat_policy, bot_seats) =
+        let (board, authors, chair, delegations, archive, visibility, seat_policy, bot_seats) =
             restore_views(args.store.as_ref(), &args.committee, &args.seats).await?;
         let seats = board.seats().clone();
         let active = board.agents();
@@ -1263,6 +1524,7 @@ impl Actor for CommitteeActor {
             leases,
             seats,
             chair,
+            delegations,
             archive,
             visibility,
             seat_policy,
@@ -1280,6 +1542,7 @@ impl Actor for CommitteeActor {
         let tick = state.leases.timing().tick();
         state.ticker = Some(myself.send_interval(tick, || CommitteeMsg::PresenceTick));
         // What the downtime made due is written now, not a tick later.
+        state.recheck_owners().await?;
         state.check_leases().await;
         Ok(())
     }
@@ -1313,7 +1576,7 @@ impl Actor for CommitteeActor {
         };
         match message {
             CommitteeMsg::Guarded(..) => unreachable!("only ask_writer wraps a command"),
-            CommitteeMsg::Append(event, expected, proof, receipt, reply) => {
+            CommitteeMsg::Append(mut event, expected, proof, receipt, reply) => {
                 // Serialized with all committee appends. A lost store reply can
                 // leave the fan-out watermark behind the durable head.
                 if let Some((expected, lease_until, _)) = &expected {
@@ -1405,6 +1668,44 @@ impl Actor for CommitteeActor {
                     reply_or_log(reply, Err(error));
                     return Ok(());
                 }
+                if let Err(error) = state.bind_decision(&mut event).await {
+                    reply_or_log(reply, Err(error));
+                    return Ok(());
+                }
+                let usage = match state.allocate_delegation(&mut event).await {
+                    Ok(usage) => usage,
+                    Err(error) => {
+                        reply_or_log(reply, Err(error));
+                        return Ok(());
+                    }
+                };
+                // A delegated envelope must originate in this writer's
+                // allocation, never a copied or directly submitted root.
+                if usage.is_none()
+                    && matches!(
+                        senate_core::ExecutionAuthPayload::of_new(&event).map(|a| a.mode),
+                        Some(senate_core::ExecutionAuthMode::Delegated { .. })
+                    )
+                {
+                    reply_or_log(
+                        reply,
+                        Err(LogError::Invalid(crate::delegation::LAPSED.into())),
+                    );
+                    return Ok(());
+                }
+                // Already stored direct decisions remain valid independently
+                // of their lapsed budget. No duplicate issues a new grant.
+                let budget = event
+                    .meta
+                    .contains_key(senate_core::meta::DELEGATION_BUDGET);
+                if (budget
+                    || usage.is_some()
+                    || event.meta.contains_key(senate_core::meta::EXECUTION_AUTH))
+                    && let Err(error) = state.check_delegation(&event).await
+                {
+                    reply_or_log(reply, Err(error));
+                    return Ok(());
+                }
                 // Last admission point before handing off to storage. Once
                 // handed off, revocation or client cancellation cannot undo
                 // an append that may already have become durable.
@@ -1444,7 +1745,22 @@ impl Actor for CommitteeActor {
                         .people()
                         .as_agent(&event.from)
                         .is_some();
+                let indexed = budget
+                    || usage.is_some()
+                    || event
+                        .meta
+                        .contains_key(senate_core::meta::DELEGATION_REVOKED);
                 let result = state.commit_scoped(*event, receipt.as_deref()).await;
+                if indexed && result.is_err() {
+                    reply_change(reply, result)?;
+                    return Ok(());
+                }
+                if let (Some((parent, usage)), Ok(child)) = (usage, &result)
+                    && let Err(error) = state.record_usage(parent, usage, &child.event).await
+                {
+                    reply_or_log(reply, Err(error));
+                    return Ok(());
+                }
                 if by_agent && result.is_ok() {
                     state.seat_logged = true;
                 }
@@ -1521,6 +1837,12 @@ impl Actor for CommitteeActor {
                 seats.sort_by_key(|(_, seq)| std::cmp::Reverse(*seq));
                 seats.truncate(12);
                 reply_or_log(reply, seats);
+            }
+            CommitteeMsg::RecheckOwners(reply) => {
+                reply_change(reply, state.recheck_owners().await)?
+            }
+            CommitteeMsg::Delegation(seq, owner, reply) => {
+                reply_or_log(reply, state.delegation(seq, &owner).await);
             }
             CommitteeMsg::ReadEffect(seq, reply) => {
                 reply_or_log(

@@ -79,6 +79,11 @@ pub(crate) async fn append(
     // as its registered Speaker. Not as the committee, a guest, or
     // somebody else.
     if [
+        meta::DELEGATION,
+        meta::DELEGATION_PENDING,
+        meta::DELEGATION_BUDGET,
+        meta::DELEGATION_USAGE,
+        meta::DELEGATION_REVOKED,
         meta::EXECUTION_REFUSED,
         meta::THREAD_FORWARD,
         meta::THREAD_ASSIGNEE,

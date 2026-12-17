@@ -470,6 +470,7 @@ impl ServerBuilder {
             seats,
             locale: config.locale,
             seat_duty_policy: config.seat_duty_policy,
+            delegation_policy: config.delegation,
             seat_policy: config.seat_policy.clone(),
             owners: config.owners.clone(),
             speaker,

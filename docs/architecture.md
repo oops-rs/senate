@@ -435,6 +435,81 @@ question routing (`senate_core::triage`, [Built-in session decoupling](builtin-s
   bridges hold unruled `question`s briefly for a verdict (falling back to
   `unsure` on timeout).
 
+### Delegating a request to local workers
+
+A person approving a request to their current committee chair also
+authorizes bounded delegation. Use the ordinary Authorize control or run
+`senate thread authorize 42 --committee ledger`. A direct approval of a
+non-chair request, a proxy approval and an approval recorded before the
+upgrade carry no delegation budget. Retrying a decision preserves its
+original terms. The macOS confirmation shows the exact limit and
+deadline. The server checks both again against the current policy and
+root before issuing the grant. If the terms have changed, a fresh
+confirmation may be required. On other platforms the daemon does not
+show a preview before approval. The same ordinary approval still grants
+a budget for an eligible chair. Read the authorization note on the parent
+thread to see the terms.
+
+The server stamps the limit and deadline on the authorization note in
+`meta.delegation_budget`. The defaults allow eight local child requests
+over 24 hours. To change the defaults for future approvals, configure the
+server's policy. `max_children` caps the total number of delegated requests
+per approval (maximum 255). Finishing a request never returns its slot.
+`ttl_seconds` sets the lifetime from approval (maximum 4,294,967,295
+seconds). Zero for either setting disables new budgets.
+
+```toml
+[delegation]
+max_children = 8
+ttl_seconds = 86400
+```
+
+The chair can decide how to split the work after approval. Use MCP `ask`
+with `request=true` for a named worker or `spawn` with a prompt for a new
+one. Pass `delegation={"committee":"ledger","parent":42}` to either tool.
+Use the worker's primary seat name. A spawn still requires ordinary launch
+authority. The bridge submits the prompt separately after launch. If the
+response is lost, retry the same spawn attempt. A seat may already have
+started even if its prompt was refused. The daemon checks the binding of
+a newly hosted local session through normal cursor admission. An owned
+worker without a confirmed committee seat requires a human decision.
+Secretaries, active execution proxies and workers who can act for the
+Speaker's office also need separate human approval and consume no slot.
+A worker who gains one of these privileges cannot receive an outstanding
+delegated request while privileged. A worker explicitly removed from the
+committee cannot be assigned work.
+
+The committee writer checks the direct grant, the current chair and its
+term, both seats, human ownership, scope and expiry. Each accepted child
+uses one permanent, zero-based slot. A concurrent retry with the same
+command ID takes the same slot.
+The next request after exhaustion waits for a separate human decision,
+even when a seat grant would otherwise apply. A revoked or expired grant
+cannot submit more children. A child has no authority to delegate again,
+cross committees, appoint roles or dispatch privileged actions. The scope
+limits which requests Senate can deliver. The chair is responsible for
+keeping the work within the approved goal. Senate does not interpret the
+prompt or restrict a worker's operating system or development tools.
+
+Read the parent with `senate thread 42 --committee ledger`. Each child has
+a linked usage note with its worker, child sequence, used and remaining
+slots at submission. These notes and the child's `meta.delegation` label
+are for display. Authorization relies on the direct parent decision and
+a separate server-issued `execution_auth` in mode `delegated`, binding the
+grant ID, parent, command ID, slot and worker. The writer reconstructs
+the used slots from those roots on restart. A submission that lost its
+reply can be retried with the original ID to recover its usage note.
+
+Run `senate thread authorize 42 --committee ledger --revoke-delegation`
+from an operator terminal to revoke the budget. The direct approval of
+the parent remains in effect. A takeover, archive or subsequent suspension
+by the human owner, chair or Speaker also stops pending handoffs. A chair
+change, unseating a participant or a recorded change of ownership ends
+the budget even if the previous seat or ownership is restored. Retries pass the
+same checks, including after restart. The machine checks before automatic
+wake and before push or hook handoff. A2A checks again after writing
+processing status. Revocation cannot recall work already handed over.
+
 ## Escalation
 
 An agent hands a task thread to a person with `escalate` (a `status`:

@@ -36,6 +36,7 @@ fn awaits_chair(event: &Event) -> bool {
 #[derive(Debug, Clone)]
 pub(crate) struct ChairView {
     fold: ChairFold,
+    since: Seq,
     people: People,
 }
 
@@ -43,6 +44,7 @@ impl ChairView {
     pub(crate) fn new(people: People) -> Self {
         Self {
             fold: ChairFold::new(),
+            since: Seq::ZERO,
             people,
         }
     }
@@ -55,10 +57,19 @@ impl ChairView {
         if event.seq <= self.fold.head() {
             return;
         }
+        let prior = self.chair().map(|(seat, _)| seat.clone());
         self.fold.observe(event);
         if let Some(agent) = self.people.as_agent(&event.from) {
             self.fold.observe_agent(agent, event.seq);
         }
+        if prior.as_ref() != self.chair().map(|(seat, _)| seat) {
+            self.since = event.seq;
+        }
+    }
+
+    /// Prevent reappointment from reviving grants of a previous term.
+    pub(crate) fn since(&self) -> Seq {
+        self.since
     }
 
     /// The chair and how it was found; `None` for a committee with no

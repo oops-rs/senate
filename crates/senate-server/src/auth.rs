@@ -136,6 +136,12 @@ pub(crate) struct Proof {
 pub(crate) enum Grant {
     /// Acting for the Speaker's office as this senator.
     Office(senate_core::SenatorName),
+    Delegation {
+        owner: Name,
+        chair: senate_core::SenatorName,
+        worker: Option<senate_core::SenatorName>,
+        expires_at: chrono::DateTime<chrono::Utc>,
+    },
     /// A desk secretary's execution proxy, issued by this person.
     Proxy {
         secretary: senate_core::SenatorName,
@@ -144,8 +150,24 @@ pub(crate) enum Grant {
 }
 
 impl Grant {
-    fn holds(&self, roster: &senate_core::Roster, person: &Name) -> bool {
+    pub(crate) fn holds(&self, roster: &senate_core::Roster, person: &Name) -> bool {
         match self {
+            Self::Delegation {
+                owner,
+                chair,
+                worker,
+                expires_at,
+            } => {
+                person == owner
+                    && roster.principal(owner).is_some_and(|p| p.kind.is_person())
+                    && roster.owner_of(chair) == Some(owner)
+                    && worker.as_ref().is_none_or(|seat| {
+                        seat != chair
+                            && roster.owner_of(seat) == Some(owner)
+                            && !crate::delegation::privileged(roster, owner, seat)
+                    })
+                    && chrono::Utc::now() < *expires_at
+            }
             Self::Office(acted_by) => roster.may_act_for_office(person, acted_by),
             Self::Proxy {
                 secretary,
@@ -189,8 +211,7 @@ pub(crate) fn rely(grant: Grant) {
 }
 
 pub(crate) const REVOKED: &str = "bearer no longer identifies the admitted principal";
-pub(crate) const GRANT_LAPSED: &str =
-    "the office or execution proxy grant this write relied on is no longer current";
+pub(crate) const GRANT_LAPSED: &str = "the grant this write relied on is no longer current";
 
 tokio::task_local! {
     static REQUEST: OnceLock<Arc<Proof>>;
@@ -239,8 +260,8 @@ impl Proof {
     }
 
     /// The grants the HTTP layer checked against the roster before the
-    /// bearer was looked up again: acting for the Speaker's office, and a
-    /// secretary's execution proxy. Either can be withdrawn or expire while
+    /// bearer was looked up again. Office, delegation and secretary
+    /// authority can be withdrawn or expire while
     /// the verifier runs, so the writer asks again with the roster of now.
     pub(crate) fn grants_current(
         &self,
@@ -258,14 +279,31 @@ impl Proof {
         {
             return false;
         }
-        if let Some(auth) = ExecutionAuthPayload::of_new(event)
-            && let ExecutionAuthMode::SecretaryProxy { secretary } = &auth.mode
-        {
-            let owner = roster
-                .office()
-                .and_then(|office| office.desk_owner().cloned());
-            return roster.is_active_execution_proxy(secretary, chrono::Utc::now())
-                && owner.is_some_and(|owner| owner.name() == &auth.authorized_by);
+        // The writer decides whether to spend a slot or hold for human
+        // approval. Recheck that choice after the async verifier.
+        if event.meta.contains_key(meta::DELEGATION_PENDING) {
+            return event
+                .to
+                .first()
+                .and_then(Address::as_senator)
+                .and_then(|seat| roster.owner_of(seat))
+                == Some(&self.person);
+        }
+        if let Some(auth) = ExecutionAuthPayload::of_new(event) {
+            match &auth.mode {
+                ExecutionAuthMode::Delegated { worker, .. } => {
+                    return roster.owner_of(worker) == Some(&self.person)
+                        && !crate::delegation::privileged(roster, &self.person, worker);
+                }
+                ExecutionAuthMode::SecretaryProxy { secretary } => {
+                    let owner = roster
+                        .office()
+                        .and_then(|office| office.desk_owner().cloned());
+                    return roster.is_active_execution_proxy(secretary, chrono::Utc::now())
+                        && owner.is_some_and(|owner| owner.name() == &auth.authorized_by);
+                }
+                _ => {}
+            }
         }
         true
     }

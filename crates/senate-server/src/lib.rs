@@ -61,6 +61,7 @@ mod actors;
 mod auth;
 mod chairs;
 mod config;
+mod delegation;
 pub mod embedded;
 #[cfg(feature = "http")]
 mod http;
@@ -77,8 +78,8 @@ pub mod watchdog;
 
 pub use auth::{Authenticate, StaticTokens, bearer_token};
 pub use config::{
-    ConfigError, DEFAULT_PRESENCE_GRACE_SECS, SeatPolicyConfig, ServerConfig, TokenConfig,
-    WatchdogConfig, redact_url,
+    ConfigError, DEFAULT_PRESENCE_GRACE_SECS, DelegationPolicy, SeatPolicyConfig, ServerConfig,
+    TokenConfig, WatchdogConfig, redact_url,
 };
 pub use embedded::{Credentials, Embedded, EmbeddedClient, Subscription};
 pub use hub::{

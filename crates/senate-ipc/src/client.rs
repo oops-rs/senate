@@ -1235,6 +1235,38 @@ impl ApiClient {
         Ok(checked(resp).await?.json().await?)
     }
 
+    pub async fn delegation_preview(
+        &self,
+        committee: &CommitteeId,
+        seq: Seq,
+    ) -> Result<senate_core::delegation::AuthorizationPreview, ApiClientError> {
+        let _permit = self.short_request().await;
+        let resp = self
+            .authed(
+                self.http
+                    .get(self.url(&api::delegation_preview_path(committee, seq))),
+            )
+            .send()
+            .await?;
+        Ok(checked(resp).await?.json().await?)
+    }
+
+    pub async fn delegation(
+        &self,
+        committee: &CommitteeId,
+        seq: Seq,
+    ) -> Result<Option<senate_core::DelegationPermit>, ApiClientError> {
+        let _permit = self.short_request().await;
+        let resp = self
+            .authed(
+                self.http
+                    .get(self.url(&api::delegation_path(committee, seq))),
+            )
+            .send()
+            .await?;
+        Ok(checked(resp).await?.json().await?)
+    }
+
     /// `GET .../seat-grants`: folded seat grants on a committee
     /// ([`senate_core::SeatGrantsPage`]).
     pub async fn seat_grants(

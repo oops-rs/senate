@@ -44,11 +44,21 @@ pub(super) enum Recheck {
     Unchecked,
 }
 
-/// One bounded subscription per handover, only for batches using seat grants.
+/// Changes observed between a server lookup and the final local handoff.
+/// Parent and chair changes require a fresh lookup for affected children.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum GrantChange {
+    Revoked(EventId),
+    Parent(Seq),
+    Seats,
+}
+
+/// One bounded subscription per handover, only for grant-backed batches.
 /// A later item's network check can suspend after an earlier item passed.
 #[derive(Default)]
 pub(super) struct SeatChecks {
-    changes: Option<broadcast::Receiver<(CommitteeId, EventId)>>,
+    changes: Option<broadcast::Receiver<(CommitteeId, GrantChange)>>,
+    parents: BTreeMap<ItemKey, Seq>,
     grants: BTreeMap<ItemKey, (EventId, Option<chrono::DateTime<chrono::Utc>>)>,
 }
 
@@ -80,7 +90,14 @@ impl SeatChecks {
             self.grants.get(key).is_none_or(|(id, expiry)| {
                 !lagged
                     && expiry.is_none_or(|end| end > now)
-                    && (revoked.is_empty() || !revoked.contains(&(key.1.clone(), id.clone())))
+                    && (revoked.is_empty() || {
+                        let changed = |change| revoked.contains(&(key.1.clone(), change));
+                        !changed(GrantChange::Revoked(id.clone()))
+                            && self.parents.get(key).is_none_or(|parent| {
+                                !changed(GrantChange::Parent(*parent))
+                                    && !changed(GrantChange::Seats)
+                            })
+                    })
             })
         });
         if keys.len() != offered {
@@ -154,7 +171,9 @@ impl Shared {
             };
             if outcome == Recheck::Deliver {
                 kept.push(item);
-            } else if self.is_non_own_person_seat_request(&item.event) {
+            } else if self.is_non_own_person_seat_request(&item.event)
+                || senate_core::delegation::grant_id(&item.event).is_some()
+            {
                 held.insert(item.key());
             }
         }
@@ -185,6 +204,40 @@ impl Shared {
         checks: &mut SeatChecks,
     ) -> Result<Recheck, StoreError> {
         let event = &item.event;
+
+        if senate_core::delegation::grant_id(event).is_some() {
+            // Subscribe before asking. A streamed revocation between this
+            // lookup and the final push/hook claim invalidates that claim.
+            checks
+                .changes
+                .get_or_insert_with(|| lock(&self.seat_revocations).subscribe());
+            let permit = match self.api.delegation(&event.committee, event.seq).await {
+                Ok(permit) => permit,
+                Err(error) => {
+                    tracing::warn!(%error,seq=%event.seq,"delegation could not be checked, holding delivery");
+                    self.batch_recheck_due(Instant::now() + BATCH_RECHECK);
+                    return Ok(Recheck::Unchecked);
+                }
+            };
+            let Some(permit) = permit
+                .filter(|p| p.allows(event, &item.agent, &self.config.person, chrono::Utc::now()))
+            else {
+                return self.cancel_batch(
+                    item,
+                    "delegation_revoked",
+                    "parent delegation no longer valid",
+                );
+            };
+            let parent = match senate_core::ExecutionAuthPayload::of(event).map(|a| a.mode) {
+                Some(senate_core::ExecutionAuthMode::Delegated { parent, .. }) => parent,
+                _ => event.thread.unwrap_or(event.seq),
+            };
+            checks.parents.insert(item.key(), parent);
+            checks
+                .grants
+                .insert(item.key(), (permit.grant_id, Some(permit.expires_at)));
+            return Ok(Recheck::Deliver);
+        }
 
         // a) ActionDispatchPayload expiry.
         if let Some(dispatch) = senate_core::ActionDispatchPayload::of(event)
@@ -422,7 +475,7 @@ impl Shared {
             Some(&item.agent),
             &event.committee,
             event.seq,
-            reason == SEAT_GRANT_REFUSED,
+            matches!(reason, SEAT_GRANT_REFUSED | "delegation_revoked"),
             reason,
         )?;
         if reason == RECONCILE_NEEDED {

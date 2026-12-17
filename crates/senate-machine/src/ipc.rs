@@ -2485,6 +2485,12 @@ pub enum Request {
         committee: Option<CommitteeId>,
         message_ref: String,
     },
+    /// The ceiling a person would confirm for this request. Does not
+    /// authorize work, take a seat or mark any event as seen.
+    DelegationPreview {
+        committee: CommitteeId,
+        thread: Seq,
+    },
     /// The events of one thread, root first.
     Thread {
         session: SessionSelector,

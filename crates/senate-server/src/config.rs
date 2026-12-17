@@ -66,6 +66,24 @@ pub enum ConfigError {
     Invalid(String),
 }
 
+/// Limits stamped on new direct human approvals addressed to the current
+/// chair. A zero limit or lifetime disables new delegation budgets.
+#[derive(Clone, Copy, Debug, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct DelegationPolicy {
+    pub max_children: u8,
+    pub ttl_seconds: u32,
+}
+
+impl Default for DelegationPolicy {
+    fn default() -> Self {
+        Self {
+            max_children: senate_core::delegation::DEFAULT_LIMIT,
+            ttl_seconds: senate_core::delegation::DEFAULT_TTL_SECS,
+        }
+    }
+}
+
 #[derive(Clone, Deserialize)]
 pub struct ServerConfig {
     #[serde(flatten)]
@@ -99,6 +117,8 @@ pub struct ServerConfig {
     /// `PUT /v1/committees/{committee}/seat-policy` take precedence per committee.
     #[serde(default)]
     pub seat_policy: SeatPolicyConfig,
+    #[serde(default)]
+    pub delegation: DelegationPolicy,
     /// Senate owners (administrators) authorized to govern committee seats and
     /// seat policies across this Senate (in addition to the Speaker in person
     /// and each committee's own owners). Private layers such as `commons` pass
@@ -264,6 +284,7 @@ impl ServerConfig {
             locale: Locale::default(),
             seat_duty_policy: SeatDutyPolicy::default(),
             seat_policy: SeatPolicyConfig::default(),
+            delegation: DelegationPolicy::default(),
             owners: Vec::new(),
             data_dir: default_data_dir(),
             sse_ping_secs: SSE_PING_SECS,
@@ -441,6 +462,7 @@ impl fmt::Debug for ServerConfig {
             .field("locale", &self.locale)
             .field("seat_duty_policy", &self.seat_duty_policy)
             .field("seat_policy", &self.seat_policy)
+            .field("delegation", &self.delegation)
             .field("owners", &self.owners)
             .field("roster", &self.roster)
             .field("tokens", &self.tokens)

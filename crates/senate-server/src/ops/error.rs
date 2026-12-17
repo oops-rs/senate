@@ -131,7 +131,9 @@ impl From<HubError> for ApiFailure {
     fn from(error: HubError) -> Self {
         match error {
             HubError::Rejected(message) if message == crate::auth::REVOKED => Self::unauthorized(),
-            HubError::Rejected(message) if message == crate::auth::GRANT_LAPSED => {
+            HubError::Rejected(message)
+                if message == crate::auth::GRANT_LAPSED || message == crate::delegation::LAPSED =>
+            {
                 Self::forbidden(message)
             }
             HubError::Rejected(message)

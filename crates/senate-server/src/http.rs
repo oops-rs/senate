@@ -181,6 +181,11 @@ pub(crate) fn router(state: AppState) -> Router {
             get(batch_context),
         )
         .route("/v1/committees/{committee}/seat-grants", get(seat_grants))
+        .route("/v1/committees/{committee}/delegation", get(delegation))
+        .route(
+            "/v1/committees/{committee}/delegation/preview",
+            get(delegation_preview),
+        )
         .route(
             "/v1/committees/{committee}/checkpoints/latest",
             get(latest_checkpoint),
@@ -495,6 +500,71 @@ async fn batch_context(
         people: roster.human_people(),
         agents: roster.agents(),
     }))
+}
+
+#[derive(serde::Deserialize)]
+struct DelegationQuery {
+    seq: senate_core::Seq,
+}
+
+async fn delegation_preview(
+    State(state): State<AppState>,
+    person: Person,
+    caller: CallerCommittee,
+    path: Result<Path<String>, PathRejection>,
+    params: Result<Query<DelegationQuery>, QueryRejection>,
+) -> Result<Json<senate_core::delegation::AuthorizationPreview>, ApiFailure> {
+    let committee = committee_path(path)?;
+    state
+        .require_committee_access(&person, &committee, caller.0.as_ref())
+        .await?;
+    let event = state
+        .hub
+        .get(&committee, query(params)?.seq)
+        .await?
+        .ok_or_else(|| ApiFailure::bad_request("no such thread"))?;
+    let history = state
+        .hub
+        .thread(&committee, event.thread.unwrap_or(event.seq))
+        .await?;
+    let root = history
+        .first()
+        .ok_or_else(|| ApiFailure::bad_request("no root"))?;
+    let budget = if let Some(prior) = history
+        .iter()
+        .find(|e| senate_core::ExecutionAuthPayload::grant_of(e).is_some())
+    {
+        prior
+            .meta
+            .get(senate_core::meta::DELEGATION_BUDGET)
+            .and_then(|v| serde_json::from_value(v.clone()).ok())
+    } else {
+        crate::delegation::offered_budget(&state.hub, root, &state.hub.roster().await?, &person.0)
+            .await?
+    };
+    Ok(Json(senate_core::delegation::AuthorizationPreview {
+        root_id: root.id.clone(),
+        budget,
+    }))
+}
+
+async fn delegation(
+    State(state): State<AppState>,
+    person: Person,
+    caller: CallerCommittee,
+    path: Result<Path<String>, PathRejection>,
+    params: Result<Query<DelegationQuery>, QueryRejection>,
+) -> Result<Json<Option<senate_core::DelegationPermit>>, ApiFailure> {
+    let committee = committee_path(path)?;
+    state
+        .require_committee_access(&person, &committee, caller.0.as_ref())
+        .await?;
+    Ok(Json(
+        state
+            .hub
+            .delegation(&committee, query(params)?.seq, &person.0)
+            .await?,
+    ))
 }
 
 /// `GET .../seat-grants`: folded seat grants on a committee.

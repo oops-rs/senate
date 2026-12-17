@@ -577,13 +577,29 @@ pub(crate) fn request_reason(
                 format!("转发并授权 {committee} #{thread} 给 {to}"),
                 format!("Forward and authorize {committee} #{thread} for {to}"),
             ),
+            senate_core::api::ThreadOperation::ConfirmAuthorization{preview} => {
+                if let Some(budget)=preview.budget {
+                    let limit=budget.limit;
+                    let until=budget.expires_at.to_rfc3339();
+                    locale.pick(
+                        format!("授权执行 {committee} #{thread}，允许当前主席在 {until} 前向你在本委员会的成员委派最多 {limit} 项子任务"),
+                        format!("Authorize {committee} #{thread} and let its current chair delegate up to {limit} child tasks to your agents here until {until}"),
+                    )
+                } else {
+                    locale.pick(format!("仅授权执行 {committee} #{thread}"),format!("Authorize only {committee} #{thread}"))
+                }
+            }
+            senate_core::api::ThreadOperation::RevokeDelegation => locale.pick(
+                format!("撤销 {committee} #{thread} 的委派"),
+                format!("Revoke delegation for {committee} #{thread}"),
+            ),
             senate_core::api::ThreadOperation::Authorize { refuse: true } => locale.pick(
                 format!("拒绝授权 {committee} #{thread}"),
                 format!("Refuse execution authorization for {committee} #{thread}"),
             ),
             _ => locale.pick(
-                format!("授权执行 {committee} #{thread}"),
-                format!("Authorize execution of {committee} #{thread}"),
+                format!("授权执行 {committee} #{thread}。若收件人是你的主席，可能允许限额委派。"),
+                format!("Authorize execution of {committee} #{thread}. Your chair may delegate within server limits."),
             ),
         },
         Request::Authorize { committee, seq, .. } => locale.pick(
@@ -774,7 +790,19 @@ pub(crate) fn request_reason(
     };
     let action: String = action
         .chars()
-        .take(110)
+        .take(
+            if matches!(
+                request,
+                Request::ThreadMutate {
+                    operation: senate_core::api::ThreadOperation::ConfirmAuthorization { .. },
+                    ..
+                }
+            ) {
+                280
+            } else {
+                110
+            },
+        )
         .map(|ch| if ch.is_control() { ' ' } else { ch })
         .collect();
     locale.pick(
@@ -2869,6 +2897,36 @@ mod tests {
             assert!(
                 en.contains(&plan.to_string()) && en.contains("senate"),
                 "{en}"
+            );
+        }
+    }
+
+    #[test]
+    fn delegation_confirmation_shows_the_sealed_limit_and_deadline() {
+        let deadline = chrono::DateTime::parse_from_rfc3339("2026-12-30T18:00:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        let request = Request::ThreadMutate {
+            session: Default::default(),
+            committee: "test".parse().unwrap(),
+            thread: senate_core::Seq(21),
+            id: EventId::new(),
+            operation: senate_core::api::ThreadOperation::ConfirmAuthorization {
+                preview: senate_core::delegation::AuthorizationPreview {
+                    root_id: EventId::new(),
+                    budget: Some(senate_core::DelegationBudget {
+                        limit: 5,
+                        expires_at: deadline,
+                    }),
+                },
+            },
+        };
+        assert!(required(&request));
+        for (locale, quota) in [(Locale::En, "5 child tasks"), (Locale::Zh, "5 项子任务")] {
+            let reason = request_reason(&request, "operator", locale);
+            assert!(
+                reason.contains(quota) && reason.contains(&deadline.to_rfc3339()),
+                "{reason}"
             );
         }
     }
