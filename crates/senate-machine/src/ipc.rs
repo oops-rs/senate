@@ -721,6 +721,29 @@ pub struct ReplaceReply {
     /// what to name it by from now on.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub alias: Option<SenatorName>,
+    /// The new seat is a session that was already connected (`--with`),
+    /// not one this replacement started.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub adopted: bool,
+}
+
+/// Who takes the seat in [`Request::ReplaceTo`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ReplaceSuccessor {
+    /// A fresh hosted session on `runtime` (the old seat's own when none),
+    /// in the old seat's directory. On another runtime it takes only the
+    /// model and effort given here, never the old runtime's.
+    Spawn {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        runtime: Option<HostedRuntime>,
+        #[serde(default)]
+        model: HostedModel,
+    },
+    /// A hosted session the same person already runs, connected on the
+    /// same committee: it takes the seat and keeps its own work. Nothing
+    /// is started.
+    Adopt { with: AliasName },
 }
 
 /// A launch profile as a compute node reports it.
@@ -1828,6 +1851,16 @@ pub enum Request {
         /// What to change of the old seat's model and effort.
         #[serde(flatten)]
         model: HostedModel,
+    },
+    /// `senate session replace --runtime …` or `--with …`: as
+    /// [`Request::Replace`], with the successor named. A separate
+    /// operation so an older daemon refuses it instead of ignoring the
+    /// successor and starting a same-runtime session.
+    ReplaceTo {
+        senator: AliasName,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        prompt: Option<String>,
+        successor: ReplaceSuccessor,
     },
     Stop {
         #[serde(default)]

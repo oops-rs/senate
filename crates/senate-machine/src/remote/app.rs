@@ -180,6 +180,7 @@ pub(crate) fn required_scope(request: &Request) -> Option<AppScope> {
         | Request::SetCard { .. }
         | Request::SessionForget { .. }
         | Request::Replace { .. }
+        | Request::ReplaceTo { .. }
         | Request::OpenCommittee { .. }
         | Request::SetCommitteeVisibility {
             action:

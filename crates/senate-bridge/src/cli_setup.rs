@@ -1001,6 +1001,11 @@ fn cli_only_announces_authentication_for_speaker_level_commands() {
             prompt: None,
             model: ipc::HostedModel::default(),
         },
+        Request::ReplaceTo {
+            senator: bare.clone(),
+            prompt: None,
+            successor: ipc::ReplaceSuccessor::Adopt { with: bare.clone() },
+        },
         Request::Pause {
             senator: bare.clone(),
             force: false,

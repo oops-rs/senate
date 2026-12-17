@@ -499,21 +499,14 @@ pub(super) enum SessionCmd {
         #[command(flatten)]
         model: ModelArgs,
     },
-    /// Start a fresh hosted session in a senator's place and hand it the
-    /// seat.
-    ///
-    /// The new session has the same runtime, directory and committee. Once
-    /// it is seated and connected it takes the old seat's alias on the
-    /// committee, its duty, its place among the desk workers, the chair if
-    /// the old seat held it, and its open questions and requests (each
-    /// handed over in its own thread); then the old session is stopped and
-    /// unseated. Each step is reported. If one fails, the command says
-    /// where; run it again to resume from there. If starting the new session
-    /// fails, nothing is handed over.
-    #[command(after_help = "Examples:
-  senate session replace reviewer
-  senate session replace reviewer --prompt 'Pick up the gateway review'
-  senate session replace refund-v2::reviewer --model opus --effort high")]
+    #[command(
+        about = cli_help::locale().pick(
+            "把一个 senator 的席位交给新启动的托管会话，或交给已在线的会话。",
+            "Hand a senator's seat to a fresh hosted session, or to one already connected.",
+        ),
+        long_about = cli_help::locale().pick(REPLACE_LONG_ZH, REPLACE_LONG_EN),
+        after_help = cli_help::locale().pick(REPLACE_EXAMPLES_ZH, REPLACE_EXAMPLES_EN)
+    )]
     Replace {
         /// Name, alias or role (chair, committee::chair, secretary, speaker).
         #[arg(add = ArgValueCandidates::new(completion::sessions))]
@@ -525,10 +518,35 @@ pub(super) enum SessionCmd {
         /// Like --prompt, read from a file.
         #[arg(long, value_name = "PATH")]
         prompt_file: Option<PathBuf>,
-        /// Each given replaces the old session's for the new one.
-        /// Attach to the new terminal after it is ready. Requires a TTY.
+        /// Attach to the new seat's terminal after it is ready. Requires a
+        /// TTY.
         #[arg(short = 'a', long)]
         attach: bool,
+        #[arg(
+            long,
+            value_name = "RUNTIME",
+            value_parser = replace_runtime,
+            conflicts_with = "with",
+            help = cli_help::locale().pick(
+                "在这个 runtime 上启动新会话（claude、codex 或 agy），而不是旧席位的 runtime；只使用这里给出的 --model、--effort、--speed。",
+                "Start the new session on this runtime (claude, codex or agy) instead of the old \
+                 seat's; only the --model, --effort and --speed given here apply.",
+            )
+        )]
+        runtime: Option<HostedRuntime>,
+        #[arg(
+            long,
+            value_name = "SENATOR",
+            conflicts_with_all = ["runtime", "model", "effort", "speed"],
+            add = ArgValueCandidates::new(completion::sessions),
+            help = cli_help::locale().pick(
+                "不启动新会话：把席位交给你已在运行、在同一委员会在线的托管会话（名字、别名或角色）。它保留自己的工作，不会被停止。",
+                "Start nothing: hand the seat to a hosted session you already run, connected on \
+                 the same committee (name, alias or role). It keeps its own work and is never \
+                 stopped.",
+            )
+        )]
+        with: Option<String>,
         #[command(flatten)]
         model: ModelArgs,
     },
@@ -536,6 +554,88 @@ pub(super) enum SessionCmd {
     /// leftovers.
     Prune,
 }
+
+/// `--runtime` of `session replace`: a runtime a seat moves to by itself.
+/// An ACP agent needs its launch command, which replace does not take.
+fn replace_runtime(value: &str) -> Result<HostedRuntime, String> {
+    match value {
+        "claude" => Ok(HostedRuntime::Claude),
+        "codex" => Ok(HostedRuntime::Codex),
+        "agy" => Ok(HostedRuntime::Agy),
+        "acp" => Err(cli_help::locale()
+            .pick(
+                "ACP 智能体需要启动命令：先用 `senate spawn acp` 启动它，再用 --with 把席位交给它",
+                "an ACP agent needs its launch command: start it with `senate spawn acp`, then \
+                 hand it the seat with --with",
+            )
+            .to_owned()),
+        _ => Err(cli_help::locale()
+            .pick("可选：claude、codex、agy", "expected claude, codex or agy")
+            .to_owned()),
+    }
+}
+
+const REPLACE_LONG_EN: &str = "\
+Hand a senator's seat to a fresh hosted session, or to one already connected.
+
+By default the new session has the same runtime, directory and committee, and \
+the old session's model and effort unless --model, --effort or --speed change \
+them. With --runtime it starts on that runtime instead, in the same directory, \
+with only the --model, --effort and --speed given: the old runtime's do not \
+carry over.
+
+With --with nothing is started: a Senate-hosted session you already run, \
+connected on the same committee, takes the seat and keeps its own work and \
+threads. It is checked before anything moves. A session on another committee, \
+not running here, run by someone else, already a chair, a desk worker or the \
+Speaker, part of another replacement, or the old seat itself is refused. \
+--with does not combine with --runtime, --model, --effort or --speed.
+
+Once the successor is seated and connected it takes the old seat's alias on \
+the committee (in place of its own), its duty, its place among the desk \
+workers, the chair if the old seat held it, and its open questions and \
+requests, each handed over in its own thread. A request someone else made is \
+handed over as a note that keeps that sender's authority. Only then is the old \
+session stopped and unseated. Each step is reported. If one fails, the command \
+says where; run it again to resume from there. If the successor cannot be \
+started or verified, nothing is handed over, and an adopted session is never \
+stopped.";
+
+const REPLACE_LONG_ZH: &str = "\
+把一个 senator 的席位交给新启动的托管会话，或交给已在线的会话。
+
+默认情况下，新会话使用相同的 runtime、目录和委员会，并沿用旧会话的 model 和 \
+effort，除非用 --model、--effort 或 --speed 修改。加 --runtime 时，新会话在那个 \
+runtime 上、同一目录里启动，只使用这里给出的 --model、--effort、--speed：旧 \
+runtime 的设置不会带过去。
+
+加 --with 时不启动任何会话：由你已在运行、在同一委员会在线的 Senate 托管会话接过\
+席位，它保留自己的工作和讨论串。任何改动之前先核验它。属于别的委员会、不在本机运\
+行、由别人运行、已是主席、desk 上的秘书或 Speaker、属于另一个进行中的替换，或者就\
+是旧席位本身，都会被拒绝。--with 不能与 --runtime、--model、--effort、--speed 同时使用。
+
+接替者落座并连接之后，依次接过旧席位在委员会上的别名（替代它自己的别名）、职责、\
+在 desk 名单中的位置、主席（若旧席位是主席），以及发给旧席位的未结问题和请求（每个\
+都在它自己的讨论串里移交）。别人提出的请求以备注形式移交，保留原发送者的权限。之\
+后才停止并撤下旧会话。每一步都会报告。某一步失败时，命令会说明停在哪里；再运行同\
+一条命令即从那一步继续。如果接替者无法启动或核验，什么都不会移交，被接管的会话也\
+绝不会被停止。";
+
+const REPLACE_EXAMPLES_EN: &str = "Examples:
+  senate session replace reviewer
+  senate session replace reviewer --prompt 'Pick up the gateway review'
+  senate session replace refund-v2::reviewer --model opus --effort high
+  senate session replace senate::main --runtime claude \\
+      --model opus --effort high
+  senate session replace senate::main --with h41-opus";
+
+const REPLACE_EXAMPLES_ZH: &str = "示例：
+  senate session replace reviewer
+  senate session replace reviewer --prompt '继续评审 gateway'
+  senate session replace refund-v2::reviewer --model opus --effort high
+  senate session replace senate::main --runtime claude \\
+      --model opus --effort high
+  senate session replace senate::main --with h41-opus";
 
 /// Which sessions graceful `session stop` and `resume` are for.
 #[derive(Args)]
@@ -1554,6 +1654,37 @@ fn launch(request: &Request, output: Output, attach: bool) -> anyhow::Result<()>
     Ok(())
 }
 
+/// What `senate session replace` asks the daemon. Without --runtime or
+/// --with, the request every daemon knows; with either, the one that names
+/// the successor, which an older daemon refuses rather than ignores.
+fn replace_request(
+    senator: AliasName,
+    prompt: Option<String>,
+    model: crate::ipc::HostedModel,
+    runtime: Option<HostedRuntime>,
+    with: Option<AliasName>,
+) -> Request {
+    let successor = match (with, runtime) {
+        (Some(with), _) => crate::ipc::ReplaceSuccessor::Adopt { with },
+        (None, Some(runtime)) => crate::ipc::ReplaceSuccessor::Spawn {
+            runtime: Some(runtime),
+            model,
+        },
+        (None, None) => {
+            return Request::Replace {
+                senator,
+                prompt,
+                model,
+            };
+        }
+    };
+    Request::ReplaceTo {
+        senator,
+        prompt,
+        successor,
+    }
+}
+
 /// `senate session …`: this machine's hosted sessions.
 /// A replacement starts a session, waits for it to connect, and stops
 /// another: longer than one host request.
@@ -2120,6 +2251,8 @@ pub(super) fn run_session(command: SessionCmd, output: Output) -> anyhow::Result
             prompt_file,
             model,
             attach,
+            runtime: to_runtime,
+            with,
         } => {
             if attach {
                 require_attach_terminal()?;
@@ -2138,14 +2271,18 @@ pub(super) fn run_session(command: SessionCmd, output: Output) -> anyhow::Result
             let senator = session_senator(&paths, &senator)?;
             let named = senator.to_string();
             let locale = BridgeConfig::locale_at(&paths.config());
+            let request = replace_request(
+                senator,
+                prompt,
+                model.into(),
+                to_runtime,
+                with.map(|with| session_senator(&paths, &with))
+                    .transpose()?,
+            );
             let rt = runtime(false)?;
             let reply: crate::ipc::ReplaceReply = match rt.block_on(ipc::request(
                 &paths.socket(),
-                &Request::Replace {
-                    senator,
-                    prompt,
-                    model: model.into(),
-                },
+                &request,
                 Duration::from_secs(1),
                 REPLACE_TIMEOUT,
             )) {
@@ -2387,6 +2524,113 @@ fn hosted_launch_commands_parse_attach_in_both_spellings() {
             })
         ));
     }
+}
+
+#[test]
+#[allow(clippy::unwrap_used)]
+fn replace_takes_a_runtime_or_a_connected_session_but_not_both() {
+    let parse = |args: &[&str]| {
+        let mut argv = vec!["senate", "session", "replace", "senate::main"];
+        argv.extend_from_slice(args);
+        Cli::try_parse_from(argv)
+    };
+    let fields = |cli: Cli| match cli.command {
+        Some(Cmd::Session {
+            command:
+                SessionCmd::Replace {
+                    runtime,
+                    with,
+                    model,
+                    prompt,
+                    ..
+                },
+        }) => (runtime, with, crate::ipc::HostedModel::from(model), prompt),
+        _ => panic!("not a replace"),
+    };
+    let (runtime, with, model, _) =
+        fields(parse(&["--runtime", "claude", "--model", "opus", "--effort", "high"]).unwrap());
+    assert_eq!(runtime, Some(HostedRuntime::Claude));
+    assert_eq!(with, None);
+    assert_eq!(
+        (model.model.as_deref(), model.effort.as_deref()),
+        (Some("opus"), Some("high"))
+    );
+    let (runtime, with, _, prompt) =
+        fields(parse(&["--with", "h41-opus", "--prompt", "carry on"]).unwrap());
+    assert_eq!((runtime, with.as_deref()), (None, Some("h41-opus")));
+    assert_eq!(prompt.as_deref(), Some("carry on"));
+    // A connected session keeps its own runtime, model, effort and speed.
+    for clash in [
+        &["--with", "h41-opus", "--runtime", "claude"][..],
+        &["--with", "h41-opus", "--model", "opus"],
+        &["--with", "h41-opus", "--effort", "high"],
+        &["--with", "h41-opus", "--speed", "fast"],
+    ] {
+        let error = parse(clash)
+            .err()
+            .unwrap_or_else(|| panic!("{clash:?} parsed"));
+        assert_eq!(
+            error.kind(),
+            clap::error::ErrorKind::ArgumentConflict,
+            "{clash:?}"
+        );
+    }
+    assert!(parse(&["--runtime", "gemini"]).is_err());
+    let acp = parse(&["--runtime", "acp"]).err().unwrap().to_string();
+    assert!(
+        acp.contains("senate spawn acp") && acp.contains("--with"),
+        "{acp}"
+    );
+}
+
+#[test]
+#[allow(clippy::unwrap_used)]
+fn replace_asks_an_older_daemon_only_what_it_knows() {
+    let old: AliasName = "senate::main".parse().unwrap();
+    // No successor named: the request every daemon knows, as before.
+    assert!(matches!(
+        replace_request(old.clone(), None, Default::default(), None, None),
+        Request::Replace { .. }
+    ));
+    let to_claude = replace_request(
+        old.clone(),
+        None,
+        crate::ipc::HostedModel::new(Some("opus".into()), Some("high".into()), None),
+        Some(HostedRuntime::Claude),
+        None,
+    );
+    let Request::ReplaceTo {
+        successor: crate::ipc::ReplaceSuccessor::Spawn { runtime, model },
+        ..
+    } = &to_claude
+    else {
+        panic!("{to_claude:?}")
+    };
+    assert_eq!(*runtime, Some(HostedRuntime::Claude));
+    assert_eq!(model.model.as_deref(), Some("opus"));
+    let wire = serde_json::to_value(&to_claude).unwrap();
+    assert_eq!(wire["op"], "replace_to", "{wire}");
+    assert_eq!(wire["successor"]["kind"], "spawn", "{wire}");
+    let back: Request = serde_json::from_value(wire).unwrap();
+    assert_eq!(back, to_claude);
+
+    let adopt = replace_request(
+        old,
+        None,
+        Default::default(),
+        None,
+        Some("h41-opus".parse().unwrap()),
+    );
+    let wire = serde_json::to_value(&adopt).unwrap();
+    assert_eq!(
+        wire["successor"],
+        serde_json::json!({"kind": "adopt", "with": "h41-opus"})
+    );
+    // An older daemon has no such operation: it refuses the request
+    // instead of starting a same-runtime session.
+    let older = serde_json::json!({"op": "replace", "senator": "senate::main"});
+    let plain: Request = serde_json::from_value(older).unwrap();
+    assert!(matches!(plain, Request::Replace { .. }));
 }
 
 #[cfg(test)]

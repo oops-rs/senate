@@ -7290,6 +7290,532 @@ async fn replace_refuses_an_unknown_seat_and_hands_nothing_over_when_the_spawn_f
     assert!(h.store().replacements().unwrap().is_empty());
 }
 
+/// A hosted Claude fixture seated on the committee as `alias`.
+async fn spawn_seat(
+    h: &Harness,
+    project: &std::path::Path,
+    alias: &str,
+    model: HostedModel,
+) -> SpawnReply {
+    call(
+        h,
+        &Request::Spawn {
+            remote_caller: None,
+            attempt_id: None,
+            session: Default::default(),
+            runtime: Some(HostedRuntime::Claude),
+            profile: None,
+            committee: committee(),
+            alias: Some(path(alias)),
+            duty: None,
+            cwd: project.to_path_buf().into(),
+            chair: false,
+            secretary: false,
+            prompt: None,
+            model,
+            machine: None,
+        },
+    )
+    .await
+}
+
+/// Give `seat` a duty, and wait until the daemon has taken in everything
+/// up to it on `seat`'s stream (so the seat is connected, too).
+async fn seat_duty(h: &Harness, seat: &SpawnReply, duty: &str) -> senate_core::Event {
+    let (ok, out) = senate(h, &["senator", "duty", duty, "--session", &seat.session_id]).await;
+    assert!(ok, "{out}");
+    let note = h
+        .server
+        .events(committee().as_str())
+        .into_iter()
+        .rev()
+        .find(|e| senate_core::DutyPayload::of(e).is_some_and(|d| d.senator == seat.senator))
+        .unwrap();
+    eventually("the daemon to know the duty", TIMEOUT, || {
+        (h.store()
+            .delivered_cursor(&seat.senator, &committee())
+            .ok()?
+            >= note.seq)
+            .then_some(())
+    })
+    .await;
+    note
+}
+
+/// `senate session replace … --with`: a hosted session already connected on
+/// the committee takes the seat. Nothing is started and the adopted session
+/// is never stopped; it gets the alias (its own is released), the duty (in
+/// place of its own), the place on the desk, the chair, the open question
+/// and a request another person's agent made (handed over as a note that
+/// keeps that agent's authority), then the prompt; the old session is
+/// stopped and unseated. Interrupted at the desk step, the adopted session
+/// keeps running and the same command resumes there, though the alias it
+/// was named by has been released meanwhile.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn replace_with_hands_the_seat_to_a_connected_session_and_resumes_after_a_failure() {
+    use senate_core::{Address, Kind, NewEvent, meta};
+    let (h, project, _typed) = fixture_daemon(3).await;
+    let old = spawn_seat(&h, &project, "reviewer", Default::default()).await;
+    let target = spawn_seat(&h, &project, "h41-opus", Default::default()).await;
+    seat_duty(&h, &target, "drafts the changelog").await;
+    let duty = seat_duty(&h, &old, "reviews the gateway").await;
+    {
+        let mut inner = h.server.state.inner.lock().unwrap();
+        inner.chair = Some((old.senator.clone(), true));
+        inner
+            .secretaries
+            .insert(path("alice"), vec![path("codex"), old.senator.clone()]);
+        // The desk refuses once: the first run stops there.
+        inner.refuse_secretaries = 1;
+    }
+    let open = h.server.append(common::question(
+        common::person("bob"),
+        Address::senator(&old.senator),
+        "Which retry limit did you settle on?",
+    ));
+    eventually("the daemon to know the question", TIMEOUT, || {
+        (h.store()
+            .delivered_cursor(&old.senator, &committee())
+            .ok()?
+            >= open.seq.max(duty.seq))
+        .then_some(())
+    })
+    .await;
+    let asked = h.server.append(
+        NewEvent::new(
+            committee(),
+            Kind::Request,
+            common::codex("bob"),
+            "Ship the retry fix tonight",
+        )
+        .to(Address::senator(&old.senator)),
+    );
+
+    let command = [
+        "session",
+        "replace",
+        "reviewer",
+        "--with",
+        "h41-opus",
+        "--prompt",
+        "Carry on with the gateway review",
+    ];
+    let (ok, out) = senate(&h, &command).await;
+    assert!(!ok, "{out}");
+    assert!(out.contains("stopped at the desk step"), "{out}");
+    assert!(out.contains("Done: spawn, alias, duty"), "{out}");
+    // Interrupted: both sessions run, the adopted one was not stopped.
+    let rows: ipc::SessionsReply = call(&h, &Request::Sessions).await;
+    assert_eq!(rows.rows.len(), 2, "{rows:?}");
+    assert!(
+        rows.rows.iter().all(|r| r.state == ipc::HostState::Running),
+        "{rows:?}"
+    );
+    assert_eq!(h.store().replacements().unwrap().len(), 1);
+
+    // The same command again resumes at the desk.
+    let (ok, out) = senate(&h, &command).await;
+    assert!(ok, "{out}");
+    assert!(out.contains("(done earlier)"), "{out}");
+    assert!(
+        out.contains("took over") && out.contains("nothing was started"),
+        "{out}"
+    );
+    assert!(out.contains("its own alias h41-opus is released"), "{out}");
+    assert!(
+        out.contains("in place of its own: drafts the changelog"),
+        "{out}"
+    );
+    assert!(
+        out.contains("Open its terminal with `senate attach reviewer`."),
+        "{out}"
+    );
+    let rows: ipc::SessionsReply = call(&h, &Request::Sessions).await;
+    // No session was started: the same two.
+    assert_eq!(rows.rows.len(), 2, "{rows:?}");
+    let kept = rows
+        .rows
+        .iter()
+        .find(|r| r.primary == target.senator)
+        .unwrap();
+    assert_eq!(kept.state, ipc::HostState::Running, "{rows:?}");
+    let gone = rows.rows.iter().find(|r| r.primary == old.senator).unwrap();
+    assert_ne!(gone.state, ipc::HostState::Running, "{rows:?}");
+
+    let events = h.server.events(committee().as_str());
+    {
+        let inner = h.server.state.inner.lock().unwrap();
+        assert_eq!(
+            inner.aliases.alias_of(&committee(), &target.senator),
+            Some(&path("reviewer"))
+        );
+        assert_eq!(inner.aliases.alias_of(&committee(), &old.senator), None);
+        assert_eq!(inner.chair.as_ref().map(|c| &c.0), Some(&target.senator));
+        assert_eq!(
+            inner.secretaries.get(&path("alice")).unwrap(),
+            &[path("codex"), target.senator.clone()],
+            "the same place on the desk"
+        );
+        assert_eq!(inner.unseated.as_ref(), Some(&old.senator));
+    }
+    let duties: Vec<_> = events
+        .iter()
+        .filter_map(senate_core::DutyPayload::of)
+        .filter(|d| d.senator == target.senator)
+        .map(|d| d.duty)
+        .collect();
+    assert_eq!(
+        duties,
+        ["drafts the changelog", "reviews the gateway"],
+        "its own, then the seat's, once"
+    );
+    let handed = |root: senate_core::Seq| -> Vec<&senate_core::Event> {
+        events
+            .iter()
+            .filter(|e| e.thread == Some(root) && e.meta.contains_key(meta::HANDED_TO))
+            .collect()
+    };
+    let question = handed(open.seq);
+    assert_eq!(question.len(), 1, "{question:?}");
+    assert_eq!(question[0].kind, Kind::Question);
+    assert_eq!(question[0].to, [Address::senator(&target.senator)]);
+    let request = handed(asked.seq);
+    assert_eq!(request.len(), 1, "{request:?}");
+    // Not the person's own request: no authority the asker did not have.
+    assert_eq!(request[0].kind, Kind::Note, "{:?}", request[0]);
+    assert!(
+        request[0].body.contains("not by your user")
+            && request[0].body.contains("Ship the retry fix tonight"),
+        "{}",
+        request[0].body
+    );
+    let prompts: Vec<_> = events
+        .iter()
+        .filter(|e| e.kind == Kind::Request && e.body == "Carry on with the gateway review")
+        .collect();
+    assert_eq!(prompts.len(), 1);
+    assert_eq!(prompts[0].to, [Address::senator(&target.senator)]);
+    assert!(h.store().replacements().unwrap().is_empty());
+}
+
+/// Resumed with `--with`, the adopted session is checked again before the
+/// next step acts for it: one that stopped after an interruption is
+/// refused, the replacement stays recorded where it stopped, and the old
+/// session, not yet handed off, keeps running.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn replace_with_checks_the_adopted_session_again_when_resumed() {
+    let (h, project, _typed) = fixture_daemon(3).await;
+    let old = spawn_seat(&h, &project, "reviewer", Default::default()).await;
+    let target = spawn_seat(&h, &project, "helper", Default::default()).await;
+    seat_duty(&h, &old, "reviews the gateway").await;
+    seat_duty(&h, &target, "drafts the changelog").await;
+    {
+        let mut inner = h.server.state.inner.lock().unwrap();
+        inner
+            .secretaries
+            .insert(path("alice"), vec![old.senator.clone()]);
+        inner.refuse_secretaries = 1;
+    }
+    let command = ["session", "replace", "reviewer", "--with", "helper"];
+    let (ok, out) = senate(&h, &command).await;
+    assert!(!ok, "{out}");
+    assert!(out.contains("stopped at the desk step"), "{out}");
+
+    let _: serde_json::Value = call(
+        &h,
+        &Request::Stop {
+            session: Default::default(),
+            senator: target.senator.clone().into(),
+            cleanup_worktree: false,
+            force: true,
+        },
+    )
+    .await;
+    let (ok, out) = senate(&h, &command).await;
+    assert!(!ok, "{out}");
+    assert!(out.contains("stopped at the desk step"), "{out}");
+    assert!(
+        out.contains("not a running, Senate-hosted session")
+            || out.contains("no local session record"),
+        "{out}"
+    );
+    assert!(out.contains("Run the same command again"), "{out}");
+    assert_eq!(h.store().replacements().unwrap().len(), 1, "kept to resume");
+    let rows: ipc::SessionsReply = call(&h, &Request::Sessions).await;
+    let kept = rows.rows.iter().find(|r| r.primary == old.senator).unwrap();
+    assert_eq!(
+        kept.state,
+        ipc::HostState::Running,
+        "not stopped before the handoff"
+    );
+    let inner = h.server.state.inner.lock().unwrap();
+    assert_eq!(
+        inner.secretaries[&path("alice")],
+        std::slice::from_ref(&old.senator)
+    );
+    assert!(inner.unseated.is_none());
+}
+
+/// `--with` is refused for the old seat itself, an unknown name, a chair, a
+/// desk worker and a session that is not running, and together with a
+/// runtime or model of its own. Each refusal changes nothing: no alias,
+/// role or thread moves, no replacement is left under way, and no session
+/// is started or stopped.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn replace_with_refuses_an_unsafe_target_and_changes_nothing() {
+    let (h, project, _typed) = fixture_daemon(3).await;
+    let old = spawn_seat(&h, &project, "reviewer", Default::default()).await;
+    let target = spawn_seat(&h, &project, "helper", Default::default()).await;
+    seat_duty(&h, &old, "reviews the gateway").await;
+    seat_duty(&h, &target, "drafts the changelog").await;
+    h.server.state.inner.lock().unwrap().chair = Some((old.senator.clone(), true));
+    let unchanged = |h: &Harness, case: &str| {
+        let inner = h.server.state.inner.lock().unwrap();
+        assert_eq!(
+            inner.aliases.alias_of(&committee(), &old.senator),
+            Some(&path("reviewer")),
+            "{case}"
+        );
+        assert_eq!(
+            inner.aliases.alias_of(&committee(), &target.senator),
+            Some(&path("helper")),
+            "{case}"
+        );
+        assert!(inner.unseated.is_none(), "{case}");
+        drop(inner);
+        assert!(h.store().replacements().unwrap().is_empty(), "{case}");
+        assert!(
+            !h.server
+                .events(committee().as_str())
+                .iter()
+                .any(|e| e.meta.contains_key(senate_core::meta::HANDED_TO)),
+            "{case}"
+        );
+    };
+    let refused = |out: &str, said: &[&str]| {
+        for s in said {
+            assert!(out.contains(s), "{s:?} in {out}");
+        }
+    };
+
+    for (args, said) in [
+        (
+            &["--with", "reviewer"][..],
+            &["is [senator::", "itself"][..],
+        ),
+        (&["--with", "nobody-here"], &["unknown alias nobody-here"]),
+        (
+            &["--with", "helper", "--model", "opus"],
+            &["cannot be used with"],
+        ),
+        (
+            &["--with", "helper", "--runtime", "claude"],
+            &["cannot be used with"],
+        ),
+    ] {
+        let mut command = vec!["session", "replace", "reviewer"];
+        command.extend_from_slice(args);
+        let (ok, out) = senate(&h, &command).await;
+        assert!(!ok, "{args:?}: {out}");
+        refused(&out, said);
+        unchanged(&h, &format!("{args:?}"));
+    }
+
+    // A chair does not also take another seat.
+    h.server.state.inner.lock().unwrap().chair = Some((target.senator.clone(), true));
+    let (ok, out) = senate(&h, &["session", "replace", "reviewer", "--with", "helper"]).await;
+    assert!(!ok, "{out}");
+    refused(&out, &["already chairs", "`refund-v2`"]);
+    unchanged(&h, "chair");
+    assert_eq!(
+        h.server
+            .state
+            .inner
+            .lock()
+            .unwrap()
+            .chair
+            .as_ref()
+            .map(|c| &c.0),
+        Some(&target.senator)
+    );
+
+    // Nor does a desk worker.
+    {
+        let mut inner = h.server.state.inner.lock().unwrap();
+        inner.chair = Some((old.senator.clone(), true));
+        inner
+            .secretaries
+            .insert(path("alice"), vec![target.senator.clone()]);
+    }
+    let (ok, out) = senate(&h, &["session", "replace", "reviewer", "--with", "helper"]).await;
+    assert!(!ok, "{out}");
+    refused(&out, &["already works a desk"]);
+    unchanged(&h, "desk");
+    h.server.state.inner.lock().unwrap().secretaries.clear();
+
+    // Nor a session that no longer runs.
+    let _: serde_json::Value = call(
+        &h,
+        &Request::Stop {
+            session: Default::default(),
+            senator: path("helper").into(),
+            cleanup_worktree: false,
+            force: true,
+        },
+    )
+    .await;
+    let (ok, out) = senate(&h, &["session", "replace", "reviewer", "--with", "helper"]).await;
+    assert!(!ok, "{out}");
+    assert!(
+        out.contains("not a running, Senate-hosted session")
+            || out.contains("no local session record"),
+        "{out}"
+    );
+    unchanged(&h, "stopped");
+    let rows: ipc::SessionsReply = call(&h, &Request::Sessions).await;
+    assert_eq!(rows.rows.len(), 2, "{rows:?}");
+    let kept = rows.rows.iter().find(|r| r.primary == old.senator).unwrap();
+    assert_eq!(
+        kept.state,
+        ipc::HostState::Running,
+        "the old seat keeps running"
+    );
+}
+
+/// `--runtime`: the new session runs on another runtime, in the same
+/// directory, with only the model and effort the command gives (the old
+/// runtime's `opus`/`max` do not carry over). Moving to acp, or an effort
+/// that is no level, is refused before anything starts.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn replace_moves_the_seat_to_another_runtime_with_only_the_model_given() {
+    use senate_bridge::session::Runtime;
+    let (mut h, project, _typed) = fixture_home(2, std::path::Path::new("/tmp")).await;
+    // As installed: a hosted agy's hooks need no `[hooks]` opt-in.
+    h.config.hooks = Default::default();
+    let agy = common::agy_fixture(h.dir.path(), "5c1d7e2a-8b3f-4a6c-9d0e-2f1a3b4c5d6e");
+    let config = std::fs::read_to_string(h.paths.config()).unwrap();
+    std::fs::write(
+        h.paths.config(),
+        format!("{config}\n[agy]\nbin = {:?}\n", agy.to_str().unwrap()),
+    )
+    .unwrap();
+    start(&mut h).await;
+    let old = spawn_seat(
+        &h,
+        &project,
+        "reviewer",
+        HostedModel::new(Some("opus".into()), Some("max".into()), None),
+    )
+    .await;
+    seat_duty(&h, &old, "reviews the gateway").await;
+
+    // The CLI points acp at `--with`; the daemon refuses it on its own.
+    let refused = ipc::request::<ipc::ReplaceReply>(
+        &h.socket(),
+        &Request::ReplaceTo {
+            senator: path("reviewer").into(),
+            prompt: None,
+            successor: ipc::ReplaceSuccessor::Spawn {
+                runtime: Some(HostedRuntime::Acp),
+                model: HostedModel::default(),
+            },
+        },
+        TIMEOUT,
+        TIMEOUT,
+    )
+    .await
+    .unwrap_err()
+    .to_string();
+    assert!(refused.contains("cannot move a seat to acp"), "{refused}");
+    for (args, said) in [
+        (&["--runtime", "acp"][..], "senate spawn acp"),
+        (
+            &["--runtime", "agy", "--effort", "extreme"],
+            "unknown effort \"extreme\"",
+        ),
+    ] {
+        let mut command = vec!["session", "replace", "reviewer"];
+        command.extend_from_slice(args);
+        let (ok, out) = senate(&h, &command).await;
+        assert!(!ok, "{args:?}: {out}");
+        assert!(out.contains(said), "{said:?} in {out}");
+        let rows: ipc::SessionsReply = call(&h, &Request::Sessions).await;
+        assert_eq!(rows.rows.len(), 1, "nothing started: {rows:?}");
+        assert!(h.store().replacements().unwrap().is_empty());
+    }
+
+    let (ok, out) = senate(
+        &h,
+        &[
+            "session",
+            "replace",
+            "reviewer",
+            "--runtime",
+            "agy",
+            "--model",
+            "flash",
+            "--effort",
+            "high",
+        ],
+    )
+    .await;
+    assert!(ok, "{out}");
+    assert!(
+        out.contains(" replaced ") && out.contains("claude -> agy"),
+        "{out}"
+    );
+    let rows: ipc::SessionsReply = call(&h, &Request::Sessions).await;
+    assert_eq!(rows.rows.len(), 2, "{rows:?}");
+    let new = rows.rows.iter().find(|r| r.primary != old.senator).unwrap();
+    assert_eq!(new.runtime, Runtime::Agy, "{new:?}");
+    assert_ne!(new.model.model.as_deref(), Some("opus"), "{new:?}");
+    assert_ne!(new.model.effort.as_deref(), Some("max"), "{new:?}");
+    let session = h
+        .store()
+        .all_sessions()
+        .unwrap()
+        .into_iter()
+        .find(|s| s.agent == new.primary)
+        .unwrap();
+    assert_eq!(
+        std::fs::canonicalize(&session.cwd).unwrap(),
+        std::fs::canonicalize(&project).unwrap(),
+        "the same directory"
+    );
+    // agy was started with the model and effort given, as one model name.
+    let terminal: PathBuf = call(
+        &h,
+        &Request::Attach {
+            senator: path("reviewer").into(),
+        },
+    )
+    .await;
+    let args = hosted_fixture_argv(&terminal, &project, TIMEOUT).await;
+    assert!(
+        args.contains(&"--model=gemini-3.8-flash-high".to_owned()),
+        "{args:?}"
+    );
+    let old_row = rows.rows.iter().find(|r| r.primary == old.senator).unwrap();
+    assert_ne!(old_row.state, ipc::HostState::Running, "{rows:?}");
+    let duties: Vec<_> = h
+        .server
+        .events(committee().as_str())
+        .iter()
+        .filter_map(senate_core::DutyPayload::of)
+        .filter(|d| d.senator == new.primary)
+        .map(|d| d.duty)
+        .collect();
+    assert_eq!(duties, ["reviews the gateway"]);
+    let inner = h.server.state.inner.lock().unwrap();
+    assert_eq!(
+        inner.aliases.alias_of(&committee(), &new.primary),
+        Some(&path("reviewer"))
+    );
+    assert_eq!(inner.unseated.as_ref(), Some(&old.senator));
+    drop(inner);
+    assert!(h.store().replacements().unwrap().is_empty());
+}
+
 // ---- pause and resume -------------------------------------------------------
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

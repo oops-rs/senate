@@ -462,9 +462,17 @@ pub fn short(secs: u64) -> String {
 pub fn render_replace(reply: &crate::ipc::ReplaceReply, locale: Locale) -> String {
     let old = senate_core::Address::senator(&reply.old).in_text();
     let new = senate_core::Address::senator(&reply.new).in_text();
-    let mut out = match locale {
-        Locale::Zh => format!("{new} 在委员会 `{}` 替换了 {old}：\n", reply.committee),
-        Locale::En => format!("{new} replaced {old} on `{}`:\n", reply.committee),
+    let mut out = match (reply.adopted, locale) {
+        (false, Locale::Zh) => format!("{new} 在委员会 `{}` 替换了 {old}：\n", reply.committee),
+        (false, Locale::En) => format!("{new} replaced {old} on `{}`:\n", reply.committee),
+        (true, Locale::Zh) => format!(
+            "{new} 在委员会 `{}` 接过了 {old} 的席位（已在线的会话，没有启动新会话）：\n",
+            reply.committee
+        ),
+        (true, Locale::En) => format!(
+            "{new} took over {old}'s seat on `{}` (a connected session; nothing was started):\n",
+            reply.committee
+        ),
     };
     for report in &reply.steps {
         let earlier = if report.earlier {
@@ -948,6 +956,7 @@ fn replace_names_the_new_seat_by_the_alias_it_took_over() {
         session_id: "s".into(),
         steps: Vec::new(),
         alias: alias.map(|a| a.parse().unwrap()),
+        adopted: false,
     };
     let named = render_replace(&reply(Some("rev")), Locale::En);
     assert!(
@@ -962,4 +971,38 @@ fn replace_names_the_new_seat_by_the_alias_it_took_over() {
     // No alias to take over: by its senator name, as before.
     let bare = render_replace(&reply(None), Locale::En);
     assert!(bare.ends_with("`senate attach claude-9b630d87`."), "{bare}");
+    assert!(bare.contains(" replaced "), "{bare}");
+    // A connected session took the seat (`--with`): said so, in both.
+    let adopted = crate::ipc::ReplaceReply {
+        adopted: true,
+        ..reply(Some("rev"))
+    };
+    let en = render_replace(&adopted, Locale::En);
+    assert!(
+        en.contains("took over") && en.contains("nothing was started"),
+        "{en}"
+    );
+    assert!(en.ends_with("`senate attach rev`."), "{en}");
+    let zh = render_replace(&adopted, Locale::Zh);
+    assert!(
+        zh.contains("接过了") && zh.contains("没有启动新会话"),
+        "{zh}"
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn a_reply_from_an_older_daemon_reads_as_a_new_session() {
+    let wire = serde_json::json!({
+        "committee": "refund",
+        "old": "claude-5bde5f64",
+        "new": "claude-9b630d87",
+        "session_id": "s",
+        "steps": [],
+    });
+    let reply: crate::ipc::ReplaceReply = serde_json::from_value(wire).unwrap();
+    assert!(!reply.adopted);
+    // And a same-runtime reply writes no `adopted` for older readers.
+    let back = serde_json::to_value(&reply).unwrap();
+    assert!(back.get("adopted").is_none(), "{back}");
 }

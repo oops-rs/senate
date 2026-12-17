@@ -400,7 +400,12 @@ impl Shared {
                 senator,
                 prompt,
                 model,
-            } => self.sessions_changed(wrap(on_heap(|| self.on_replace(&senator, prompt, model)).await)),
+            } => self.sessions_changed(wrap(on_heap(|| self.on_replace(&senator, prompt, ipc::ReplaceSuccessor::Spawn { runtime: None, model })).await)),
+            Request::ReplaceTo {
+                senator,
+                prompt,
+                successor,
+            } => self.sessions_changed(wrap(on_heap(|| self.on_replace(&senator, prompt, successor)).await)),
             Request::AttachInfo { target } => wrap(on_heap(|| self.on_attach_info(target)).await),
             Request::AttachChoices => {
                 self.refresh_display_aliases().await;

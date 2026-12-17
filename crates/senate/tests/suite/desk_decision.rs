@@ -478,6 +478,11 @@ async fn hosted_session_caller_is_refused_for_speaker_and_prompt_free_requests()
             prompt: None,
             model: ipc::HostedModel::default(),
         },
+        Request::ReplaceTo {
+            senator: bare.clone(),
+            prompt: None,
+            successor: ipc::ReplaceSuccessor::Adopt { with: bare.clone() },
+        },
         Request::Pause {
             senator: bare.clone(),
             force: false,
