@@ -1748,6 +1748,8 @@ impl ServerHub {
         name: &str,
         seq: Seq,
     ) -> Result<(), HubError> {
+        // Contact is best effort and a person's cursor skips it entirely.
+        crate::auth::admit(self).await?;
         self.store
             .set_cursor(committee, &CursorOwner::from(owner), name, seq)
             .await
