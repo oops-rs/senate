@@ -1,0 +1,233 @@
+//! Independent servers have independent writers and broadcast channels. A
+//! database can back just one of them, even through a different store handle.
+#![allow(clippy::unwrap_used)]
+
+#[path = "support/common.rs"]
+mod common;
+
+use std::io::{BufRead, BufReader, Write};
+use std::process::{Command, Stdio};
+use std::sync::Arc;
+
+use common::{TestServer, WAIT, committee, note, roster, tokens};
+use senate_core::{Hub, Seq};
+use senate_log::{LogError, LogStore, SqliteStore};
+use senate_server::{Authenticate, Running, Server, ServerConfig, ServerError};
+use tokio::net::TcpListener;
+use tokio::sync::Notify;
+
+fn config() -> ServerConfig {
+    ServerConfig::new(roster(), tokens())
+}
+
+fn assert_busy(result: Result<Running, ServerError>) {
+    match result {
+        Ok(_) => panic!("started a second server on one SQLite log"),
+        Err(ServerError::Ownership(LogError::Io(error))) => {
+            assert_eq!(error.kind(), std::io::ErrorKind::WouldBlock)
+        }
+        Err(error) => panic!("expected an ownership conflict, got {error}"),
+    }
+}
+
+#[tokio::test]
+async fn one_engine_across_handles_and_listeners() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("log.db");
+    let first = Arc::new(SqliteStore::open(&db).await.unwrap());
+    let server = TestServer::start_with(first.clone(), None).await;
+    let seed = server.append("seed").await;
+    let retained = server.running.hub.clone();
+    let other = Arc::new(SqliteStore::open(&db).await.unwrap());
+    // If a contender gets as far as alias recovery it will remove this row.
+    let aliases = serde_json::json!({});
+    other
+        .put_registry("senator-aliases", Some(aliases.clone()))
+        .await
+        .unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    assert_busy(
+        Server::builder(config(), other.clone())
+            .start_with_listener(listener)
+            .await,
+    );
+    assert_busy(Server::start(config(), first.clone()).await);
+    assert_eq!(
+        other.registry_value("senator-aliases").await.unwrap(),
+        Some(aliases)
+    );
+    assert_eq!(other.head(&committee()).await.unwrap(), seed.seq);
+    let mut live = retained.subscribe();
+    let next = server.append("still serving").await;
+    assert_eq!(live.try_recv().unwrap().id, next.id);
+    server.running.shutdown().await.unwrap();
+
+    let replacement = Server::start(config(), other).await.unwrap();
+    assert_eq!(replacement.hub.head(&committee()).await.unwrap(), next.seq);
+    assert_eq!(first.registry_value("senator-aliases").await.unwrap(), None);
+    assert!(
+        retained
+            .put_registry("stale", Some(true.into()))
+            .await
+            .is_err()
+    );
+    assert_eq!(first.registry_value("stale").await.unwrap(), None);
+    replacement.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn private_databases_do_not_exclude_each_other() {
+    let shared = SqliteStore::open(":memory:").await.unwrap();
+    let first = Server::start(config(), Arc::new(shared.clone()))
+        .await
+        .unwrap();
+    assert_busy(Server::start(config(), Arc::new(shared)).await);
+    let independent = Arc::new(SqliteStore::open(":memory:").await.unwrap());
+    let second = Server::start(config(), independent).await.unwrap();
+    second.shutdown().await.unwrap();
+    first.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn shutdown_holds_ownership_until_http_drains() {
+    #[derive(Default)]
+    struct Gate {
+        entered: Notify,
+        resume: Notify,
+    }
+    #[async_trait::async_trait]
+    impl Authenticate for Gate {
+        async fn authenticate(&self, _: &str) -> Option<senate_core::Name> {
+            self.entered.notify_one();
+            self.resume.notified().await;
+            None
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("log");
+    let store = Arc::new(SqliteStore::open(&db).await.unwrap());
+    let other = Arc::new(SqliteStore::open(&db).await.unwrap());
+    let gate = Arc::new(Gate::default());
+    let server = Server::builder(config(), store)
+        .auth(gate.clone())
+        .start()
+        .await
+        .unwrap();
+    let pending = tokio::spawn(
+        reqwest::Client::new()
+            .get(format!("{}/v1/me", server.base_url()))
+            .bearer_auth("fixture")
+            .send(),
+    );
+    tokio::time::timeout(WAIT, gate.entered.notified())
+        .await
+        .unwrap();
+    let supervisor = server.supervisor.clone();
+    let shutdown = tokio::spawn(server.shutdown());
+    supervisor.wait(Some(WAIT)).await.unwrap();
+    assert_busy(Server::start(config(), other.clone()).await);
+    gate.resume.notify_one();
+    pending.await.unwrap().unwrap();
+    shutdown.await.unwrap().unwrap();
+    Server::start(config(), other)
+        .await
+        .unwrap()
+        .shutdown()
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn failed_start_and_drop_allow_a_new_owner() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("log");
+    let store = Arc::new(SqliteStore::open(&db).await.unwrap());
+    store.append(note("existing committee")).await.unwrap();
+    // A legacy alias migration fails after the committee writer has started.
+    store
+        .put_registry("senator-aliases", Some(true.into()))
+        .await
+        .unwrap();
+    assert!(matches!(
+        Server::start(config(), store.clone()).await,
+        Err(ServerError::Aliases(_))
+    ));
+    store.put_registry("senator-aliases", None).await.unwrap();
+    let occupied = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut conflict = config();
+    conflict.listen = occupied.local_addr().unwrap().to_string();
+    assert!(matches!(
+        Server::start(conflict, store.clone()).await,
+        Err(ServerError::Bind { .. })
+    ));
+    let owner = Server::start(config(), store.clone()).await.unwrap();
+    drop(owner);
+    Server::start(config(), store)
+        .await
+        .unwrap()
+        .shutdown()
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn one_engine_across_processes() {
+    const CHILD: &str = "SENATE_SQLITE_ENGINE_CHILD";
+    if std::env::var_os(CHILD).is_some() && std::env::args().any(|a| a == "--exact") {
+        // Create our own disposable log. Never open a path from the environment.
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("log.db");
+        let store = Arc::new(SqliteStore::open(&db).await.unwrap());
+        let owner = TestServer::start_with(store.clone(), None).await;
+        owner.append("seed").await;
+        println!("READY {}", db.display());
+        std::io::stdout().flush().unwrap();
+        let mut input = String::new();
+        std::io::stdin().read_line(&mut input).unwrap();
+        owner.running.shutdown().await.unwrap();
+        println!("STOPPED");
+        std::io::stdout().flush().unwrap();
+        // Keep the directory and raw store alive through the handoff.
+        std::io::stdin().read_line(&mut input).unwrap();
+        store.close().await.unwrap();
+        return;
+    }
+    let home = tempfile::tempdir().unwrap();
+    let mut child = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "one_engine_across_processes", "--nocapture"])
+        .env_clear()
+        .env("HOME", home.path())
+        .env("SENATE_HOME", home.path())
+        .env("TMPDIR", home.path())
+        .env("TEMP", home.path())
+        .env("TMP", home.path())
+        .env(CHILD, "1")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+    let db = lines
+        .by_ref()
+        .find_map(|line| {
+            line.unwrap()
+                .split_once("READY ")
+                .map(|(_, path)| path.to_owned())
+        })
+        .unwrap();
+    let store = Arc::new(SqliteStore::open(db).await.unwrap());
+    let seed = store.read(&committee(), Seq::ZERO, 1).await.unwrap();
+    assert_eq!(seed[0].body, "seed");
+    let contender = Server::start(config(), store.clone()).await;
+    writeln!(child.stdin.as_mut().unwrap(), "stop").unwrap();
+    assert_eq!(lines.next().unwrap().unwrap(), "STOPPED");
+    let replacement = TestServer::start_with(store.clone(), None).await;
+    let next = replacement.append("handoff").await;
+    assert_eq!(next.seq.0, seed[0].seq.0 + 1);
+    replacement.running.shutdown().await.unwrap();
+    store.close().await.unwrap();
+    drop(child.stdin.take());
+    assert!(child.wait().unwrap().success());
+    assert_busy(contender);
+}

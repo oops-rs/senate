@@ -8,7 +8,7 @@ use axum::http::HeaderValue;
 use ractor::{Actor, ActorCell};
 use senate_core::chat_sim::ChatSimulator;
 use senate_core::{Roster, SenatorName};
-use senate_log::LogStore;
+use senate_log::{EngineLease, LogStore};
 use tokio::net::TcpListener;
 use tokio::sync::{broadcast, oneshot};
 use tokio::task::JoinHandle;
@@ -28,6 +28,8 @@ const SHUTDOWN_GRACE: Duration = Duration::from_secs(10);
 
 #[derive(Debug, thiserror::Error)]
 pub enum ServerError {
+    #[error("claiming the log for this server: {0}")]
+    Ownership(#[source] senate_log::LogError),
     #[error(transparent)]
     Config(#[from] ConfigError),
     #[error("binding {addr}: {source}")]
@@ -50,6 +52,17 @@ pub enum ServerError {
 }
 
 pub struct Server;
+
+// Also stop the tree if the caller cancels startup at an await point.
+struct Starting(Option<ActorCell>);
+
+impl Drop for Starting {
+    fn drop(&mut self) {
+        if let Some(supervisor) = self.0.take() {
+            supervisor.stop(None);
+        }
+    }
+}
 
 impl Server {
     /// Start with everything from `config`: its tokens authenticate
@@ -196,6 +209,13 @@ impl ServerBuilder {
             managed_owners,
         } = self;
         config.validate_intervals()?;
+        // Claim the actual store (which may differ from config.database_url)
+        // before any registry reads, migrations or writer recovery.
+        let lease = store
+            .acquire_engine()
+            .await
+            .map_err(ServerError::Ownership)?;
+        let store = lease.as_ref().map_or(store, EngineLease::store);
         let auth: Arc<dyn Authenticate> = match auth {
             Some(auth) => auth,
             // Only what is not replaced is read from, and so checked in,
@@ -269,6 +289,7 @@ impl ServerBuilder {
         )
         .await
         .map_err(|e| ServerError::Spawn(e.to_string()))?;
+        let mut starting = Starting(Some(supervisor.get_cell()));
         tracing::info!(%epoch, "log epoch");
         let workers = local_person
             .as_ref()
@@ -294,42 +315,51 @@ impl ServerBuilder {
             parent: config.parent.clone(),
         }));
 
-        // Every committee's writer runs its presence leases, so start them all
-        // now: after a restart an agent that never comes back must still go
-        // `disconnected` and `absent`. Starting one also seats again the
-        // agents its log has seen, so this finishes before anything is
-        // served: the roster the hub hands the Speaker, and the agents
-        // `/v1/me` lists, are complete from the first request.
-        hub.clone().start_writers().await;
-        // Seats are known once the writers run: only now can the
-        // Senate-wide aliases of before move to their agents' committees.
-        hub.migrate_global_aliases()
-            .await
-            .map_err(|e| ServerError::Aliases(e.to_string()))?;
-        hub.catch_up_deterministic_triage().await;
-
         let embedded = listener.is_some();
-        let listener = match listener {
-            Some(listener) => Ok(listener),
-            None => TcpListener::bind(&config.listen).await,
-        }
-        .map_err(|source| {
-            supervisor.stop(None);
-            ServerError::Bind {
+        let ready = async {
+            // Every committee's writer runs its presence leases, so start them all
+            // now: after a restart an agent that never comes back must still go
+            // `disconnected` and `absent`. Starting one also seats again the
+            // agents its log has seen, so this finishes before anything is
+            // served: the roster the hub hands the Speaker, and the agents
+            // `/v1/me` lists, are complete from the first request.
+            hub.clone().start_writers().await;
+            // Seats are known once the writers run: only now can the
+            // Senate-wide aliases of before move to their agents' committees.
+            hub.migrate_global_aliases()
+                .await
+                .map_err(|e| ServerError::Aliases(e.to_string()))?;
+            hub.catch_up_deterministic_triage().await;
+
+            let listener = match listener {
+                Some(listener) => Ok(listener),
+                None => TcpListener::bind(&config.listen).await,
+            }
+            .map_err(|source| ServerError::Bind {
                 addr: config.listen.clone(),
                 source,
-            }
-        })?;
-        let local_addr = listener.local_addr().map_err(|source| ServerError::Bind {
-            addr: config.listen.clone(),
-            source,
-        })?;
+            })?;
+            let local_addr = listener.local_addr().map_err(|source| ServerError::Bind {
+                addr: config.listen.clone(),
+                source,
+            })?;
 
+            let triggers = Arc::new(crate::hub::triggers::Triggers::new(
+                &config.triggers,
+                hub.clone(),
+            )?);
+            Ok((listener, local_addr, triggers))
+        }
+        .await;
+        let (listener, local_addr, triggers) = match ready {
+            Ok(ready) => ready,
+            Err(error) => {
+                drop(starting);
+                wait_for_supervisor(supervisor_task).await?;
+                return Err(error);
+            }
+        };
         let observe = observe.filter(|registry| embedded && registry.address() == local_addr);
-        let triggers = Arc::new(
-            crate::hub::triggers::Triggers::new(&config.triggers, hub.clone())
-                .inspect_err(|_| supervisor.stop(None))?,
-        );
         let scheduler = triggers.start().await;
         let orders = Arc::new(crate::hub::orders::OrderEngine::new(hub.clone()));
         let order_scheduler = orders.start();
@@ -394,7 +424,9 @@ impl ServerBuilder {
         });
         tracing::info!(%local_addr, "senate server listening");
 
+        starting.0 = None;
         Ok(Running {
+            lease,
             managed,
             seat_transports,
             scheduler,
@@ -556,6 +588,7 @@ async fn serve_embedded_http(
 /// A started server. Dropping it stops the server without waiting; prefer
 /// [`Running::shutdown`].
 pub struct Running {
+    lease: Option<EngineLease>,
     pub managed: senate_core::managed::Health,
     pub seat_transports: std::collections::BTreeMap<senate_core::Name, LocalBridge>,
     scheduler: Option<JoinHandle<()>>,
@@ -621,6 +654,13 @@ impl LocalBridge {
     }
 }
 
+async fn wait_for_supervisor(task: JoinHandle<()>) -> Result<(), ServerError> {
+    tokio::time::timeout(SHUTDOWN_GRACE, task)
+        .await
+        .map_err(|_| ServerError::ShutdownTimeout("the supervision tree"))??;
+    Ok(())
+}
+
 impl Running {
     /// Evaluate every standing order's schedule as of `now`, at once. The
     /// server does this by itself every few seconds; tests call it to
@@ -657,15 +697,18 @@ impl Running {
         }
         self.supervisor.stop(Some("shutdown".into()));
         if let Some(task) = self.supervisor_task.take() {
-            tokio::time::timeout(SHUTDOWN_GRACE, task)
-                .await
-                .map_err(|_| ServerError::ShutdownTimeout("the supervision tree"))??;
+            wait_for_supervisor(task).await?;
         }
         if let Some(task) = self.http_task.take() {
             tokio::time::timeout(SHUTDOWN_GRACE, task)
                 .await
                 .map_err(|_| ServerError::ShutdownTimeout("in-flight HTTP requests"))??
                 .map_err(ServerError::Serve)?;
+        }
+        if let Some(lease) = self.lease.take() {
+            tokio::time::timeout(SHUTDOWN_GRACE, lease.release())
+                .await
+                .map_err(|_| ServerError::ShutdownTimeout("the log"))?;
         }
         tracing::info!("senate server stopped");
         Ok(())
