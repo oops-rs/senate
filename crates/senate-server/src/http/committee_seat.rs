@@ -118,8 +118,13 @@ pub(super) async fn put_seat(
             .new_seat_request(&committee, &change, &request)
             .await?
     {
-        super::seat_duty::check_seat(&state, &committee, &change.senator, request.duty.as_deref())
-            .await?;
+        crate::ops::seat_duty::check_seat(
+            &state,
+            &committee,
+            &change.senator,
+            request.duty.as_deref(),
+        )
+        .await?;
     }
     Ok(Json(
         state

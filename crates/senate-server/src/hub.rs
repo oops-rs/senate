@@ -1612,6 +1612,22 @@ impl ServerHub {
     /// Who runs the agent is kept in the store's registry, so a restarted
     /// server seats it again under the same principal.
     pub async fn act_as(&self, person: &Name, senator: &SenatorName) -> Result<bool, RosterError> {
+        Ok(self
+            .act_as_until(person, senator, None)
+            .await?
+            .unwrap_or(false))
+    }
+
+    /// [`ServerHub::act_as`], unless `stopped` is set by the time a first
+    /// contact would register its owner: then `Ok(None)`, and nothing is
+    /// written. Checked after the last wait of admission, just before the
+    /// registry write.
+    pub(crate) async fn act_as_until(
+        &self,
+        person: &Name,
+        senator: &SenatorName,
+        stopped: Option<&tokio::sync::watch::Receiver<bool>>,
+    ) -> Result<Option<bool>, RosterError> {
         let aliases = self.aliases.read().await;
         if aliases.is_alias(senator) {
             return Err(RosterError::NameTaken {
@@ -1620,7 +1636,7 @@ impl ServerHub {
             });
         }
         if !self.seats.needs_registration(person, senator)? {
-            return Ok(false);
+            return Ok(Some(false));
         }
         // First contact claims an owner before any committee writer runs.
         crate::auth::admit(self)
@@ -1630,6 +1646,11 @@ impl ServerHub {
                 senator: senator.clone(),
                 reason: crate::auth::REVOKED,
             })?;
+        // The bearer check awaited its verifier: the server may have
+        // stopped meanwhile.
+        if stopped.is_some_and(|stopped| *stopped.borrow()) {
+            return Ok(None);
+        }
         registry::put_seat(self.store.as_ref(), senator, person)
             .await
             .map_err(|e| {
@@ -1644,7 +1665,7 @@ impl ServerHub {
         if new {
             tracing::info!(%person, agent = %senator, "agent seated on first contact");
         }
-        Ok(new)
+        Ok(Some(new))
     }
 
     /// An agent took a seat on `committee` (first contact there: a cursor;

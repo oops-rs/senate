@@ -33,7 +33,7 @@ use senate_core::{
     check_duty_quality, duty_dedup_key, duty_template, normalize_duty, seat_duty_exempt,
 };
 
-use super::{ApiFailure, AppState};
+use super::{ApiFailure, Context};
 
 /// Whether the policy leaves `senator` alone: anyone but an agent's
 /// ordinary seat.
@@ -57,7 +57,7 @@ enum Seat {
 }
 
 async fn seat(
-    state: &AppState,
+    state: &Context,
     committee: &CommitteeId,
     agent: &SenatorName,
     page: &PresencePage,
@@ -76,7 +76,7 @@ fn required(locale: Locale) -> &'static str {
     )
 }
 
-async fn display_seat(state: &AppState, committee: &CommitteeId, senator: &SenatorName) -> String {
+async fn display_seat(state: &Context, committee: &CommitteeId, senator: &SenatorName) -> String {
     let aliases = state.hub.aliases().await;
     match aliases.alias_of(committee, senator) {
         Some(alias) => format!("{alias} ({senator})"),
@@ -84,7 +84,7 @@ async fn display_seat(state: &AppState, committee: &CommitteeId, senator: &Senat
     }
 }
 
-async fn unseat_target(state: &AppState, committee: &CommitteeId, senator: &SenatorName) -> String {
+async fn unseat_target(state: &Context, committee: &CommitteeId, senator: &SenatorName) -> String {
     let aliases = state.hub.aliases().await;
     match aliases.alias_of(committee, senator) {
         Some(alias) => alias.to_string(),
@@ -97,7 +97,7 @@ async fn unseat_target(state: &AppState, committee: &CommitteeId, senator: &Sena
 /// the same owner and returns the set of seats removed so callers can exclude
 /// them from seat-cap counts.
 async fn enforce_duplicate_duty(
-    state: &AppState,
+    state: &Context,
     roster: &Roster,
     committee: &CommitteeId,
     agent: &SenatorName,
@@ -211,8 +211,8 @@ async fn enforce_duplicate_duty(
 ///    sound duty first;
 /// 3. Duplicate-duty policy (`off` / `reject` / `replace_own`);
 /// 4. Per-owner seat cap (`max_seats_per_owner`).
-pub(super) async fn check_seat(
-    state: &AppState,
+pub(crate) async fn check_seat(
+    state: &Context,
     committee: &CommitteeId,
     agent: &SenatorName,
     offered: Option<&str>,
@@ -343,13 +343,13 @@ fn refused_quality(locale: Locale, error: &senate_core::DutyQualityError) -> Api
     ))
 }
 
-/// A duty note the sender may write ([`super::check_duty`]):
+/// A duty note the sender may write ([`super::append()`]):
 /// - Under `seat_duty_policy = "require"`, it neither clears the duty of an
 ///   agent seated on the committee nor sets one that says too little.
 /// - Under `DuplicateDutyPolicy` (`reject` / `replace_own`), a non-empty duty
 ///   cannot collide with another active agent's duty on the same committee.
-pub(super) async fn check_note(
-    state: &AppState,
+pub(crate) async fn check_note(
+    state: &Context,
     roster: &Roster,
     committee: &CommitteeId,
     payload: &DutyPayload,

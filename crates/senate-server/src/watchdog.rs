@@ -399,7 +399,8 @@ fn body(l: Locale, thread: &ThreadSummary, stall: &Stall) -> String {
     }
 }
 
-#[cfg(test)]
+// These start the HTTP server to reach its hub.
+#[cfg(all(test, feature = "http"))]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;

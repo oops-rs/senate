@@ -29,7 +29,17 @@
 //!   [`Roster`](senate_core::Roster); [`ServerHub::set_principals`] changes the
 //!   people later. Default: the configuration's `[roster]`.
 //!
+//! # Features
+//!
+//! - `http` (default): the HTTP/SSE API, its listener, the machine-private
+//!   router (`LocalBridge`) and the observer cards. Without it the crate
+//!   links no HTTP stack, and the server starts only embedded:
+//!   [`ServerBuilder::start_embedded`] starts the same supervision tree with
+//!   no listener, and [`EmbeddedClient`] calls the same authenticated
+//!   operations the HTTP handlers call ([`embedded`]).
+//!
 //! ```no_run
+//! # #[cfg(feature = "http")]
 //! # async fn run() -> Result<(), Box<dyn std::error::Error>> {
 //! use senate_server::{Server, ServerConfig};
 //!
@@ -42,13 +52,23 @@
 //! # }
 //! ```
 
+// What the hub, its writers and its registry offer only to HTTP routes
+// (conferences, standing-order intake, secretary work, webhooks, ...) stays
+// compiled without the transport, so there is one engine and not two. It
+// is dead in that build alone: the default build checks it as ever.
+#[cfg_attr(not(feature = "http"), allow(dead_code, unused_imports))]
 mod actors;
 mod auth;
 mod chairs;
 mod config;
+pub mod embedded;
+#[cfg(feature = "http")]
 mod http;
+#[cfg_attr(not(feature = "http"), allow(dead_code, unused_imports))]
 mod hub;
 mod office;
+mod ops;
+#[cfg_attr(not(feature = "http"), allow(dead_code, unused_imports))]
 mod registry;
 mod rules;
 mod seats;
@@ -60,11 +80,16 @@ pub use config::{
     ConfigError, DEFAULT_PRESENCE_GRACE_SECS, SeatPolicyConfig, ServerConfig, TokenConfig,
     WatchdogConfig, redact_url,
 };
+pub use embedded::{Credentials, Embedded, EmbeddedClient, Subscription};
 pub use hub::{
     ActionSweep, BROADCAST_CAPACITY, LiveStream, NewIntelligentTask, STREAM_BUFFER, ServerHub,
 };
 pub use office::{DEFAULT_BUILT_IN_NAME, default_built_in_name};
-pub use server::{LocalBridge, Running, Server, ServerBuilder, ServerError};
+pub use ops::{ApiFailure, Frame};
+#[cfg(feature = "http")]
+pub use server::{LocalBridge, Running};
+pub use server::{Server, ServerBuilder, ServerError};
 pub use watchdog::{Watchdog, WatchdogReport};
 
+#[cfg(feature = "http")]
 mod observe;
