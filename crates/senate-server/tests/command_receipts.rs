@@ -13,7 +13,7 @@ use senate_core::api::{
     self, AppendResponse, CommitteeArchiveInfo, CommitteeVisibilityInfo, ExecutionProxyGrant,
     ExternalBotSeatInfo, ThreadOperation,
 };
-use senate_core::{Address, EventId, ExternalBotSeatChange, Kind, NewEvent, Seq, meta};
+use senate_core::{Address, EventId, ExternalBotSeatChange, Hub, Kind, NewEvent, Seq, meta};
 use senate_log::MemoryStore;
 use serde_json::{Value, json};
 
@@ -402,5 +402,151 @@ async fn an_occupied_bot_id_is_checked_before_alias_admission_for_new_registrati
     let mut changed = register(&id);
     changed["change"]["bot_id"] = json!("different");
     conflict(put(&server, ALICE, &route, changed).await).await;
+    server.running.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn retrying_an_old_policy_returns_the_same_snapshot_as_replay() {
+    let store = Arc::new(MemoryStore::new());
+    let restart = || TestServer::start_configured(store.clone(), |c| c.owners.push(name("alice")));
+    let server = restart().await;
+    let route = api::committee_seat_policy_path(&committee());
+    let a = json!({"id":EventId::new(),"policy":{"owners":["bob","alice","bob"]}});
+    let b = json!({"id":EventId::new(),"policy":{"max_seats_per_owner":2}});
+    assert_eq!(
+        put(&server, ALICE, &route, a.clone()).await.status(),
+        StatusCode::OK
+    );
+    let current = put(&server, ALICE, &route, b)
+        .await
+        .json::<api::CommitteeSeatPolicyInfo>()
+        .await
+        .unwrap();
+    let retry = put(&server, ALICE, &route, a)
+        .await
+        .json::<api::CommitteeSeatPolicyInfo>()
+        .await
+        .unwrap();
+    let running = server
+        .running
+        .hub
+        .committee_seat_policy(&committee())
+        .await
+        .unwrap();
+    server.running.shutdown().await.unwrap();
+    let server = restart().await;
+    let replayed = server
+        .running
+        .hub
+        .committee_seat_policy(&committee())
+        .await
+        .unwrap();
+    assert_eq!(replayed, current);
+    assert_eq!(running, replayed);
+    assert_eq!(retry, current);
+    server.running.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn policy_ids_bind_the_author_and_normalized_override() {
+    let server = start().await;
+    let route = api::committee_seat_policy_path(&committee());
+    let id = EventId::new();
+    let policy = |actor, owners: &[&str]| {
+        put(
+            &server,
+            actor,
+            &route,
+            json!({"id":id,"policy":{"owners":owners}}),
+        )
+    };
+    assert_eq!(
+        policy(ALICE, &["bob", "alice"]).await.status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        policy(ALICE, &["alice", "bob", "bob"]).await.status(),
+        StatusCode::OK
+    );
+    conflict(policy(ALICE, &["alice"]).await).await;
+    conflict(policy(BOB, &["alice", "bob"]).await).await;
+    server.running.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn an_old_join_cannot_replace_the_next_seat_or_release_a_kept_alias() {
+    let server = TestServer::start_configured(Arc::new(MemoryStore::new()), |c| {
+        c.roster.agents = vec![seated("claude-old", "alice"), seated("claude-new", "alice")];
+        c.seat_duty_policy = senate_core::SeatDutyPolicy::Require;
+    })
+    .await;
+    let route = api::committee_seat_path(&committee());
+    let seat = |body| put(&server, ALICE, &route, body);
+    let join = |agent| json!({"id":EventId::new(),"action":"join","senator":agent,"duty":"commons / 飞书审批"});
+    let old = join("claude-old");
+    assert_eq!(seat(old.clone()).await.status(), StatusCode::OK);
+    let alias = put(
+        &server,
+        ALICE,
+        "/v1/aliases/claude-old",
+        json!({"committee":committee(),"alias":"approver"}),
+    )
+    .await;
+    assert_eq!(alias.status(), StatusCode::OK);
+    let leave =
+        json!({"id":EventId::new(),"action":"unseat","senator":"claude-old","keep_alias":true});
+    let removed = seat(leave.clone())
+        .await
+        .json::<api::CommitteeSeatInfo>()
+        .await
+        .unwrap();
+    assert_eq!(seat(join("claude-new")).await.status(), StatusCode::OK);
+    let hub = &server.running.hub;
+    let head = hub.head(&committee()).await.unwrap();
+    let replay = seat(old.clone())
+        .await
+        .json::<api::CommitteeSeatInfo>()
+        .await
+        .unwrap();
+    assert!(replay.duplicate);
+    assert_eq!(replay.seq, removed.seq);
+    assert_eq!(replay.action, removed.action);
+    assert_eq!(hub.head(&committee()).await.unwrap(), head);
+    let mut changed = old;
+    changed["duty"] = json!("review release notes");
+    conflict(seat(changed).await).await;
+    let mut changed = leave;
+    changed["keep_alias"] = json!(false);
+    conflict(seat(changed).await).await;
+    assert_eq!(
+        hub.aliases()
+            .await
+            .unwrap()
+            .alias_of(&committee(), &path("claude-old")),
+        Some(&path("approver"))
+    );
+    server.running.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_join_with_an_occupied_id_cannot_write_a_duty() {
+    let server = TestServer::start_configured(Arc::new(MemoryStore::new()), |c| {
+        c.roster.agents = vec![seated("claude", "alice")];
+        c.seat_duty_policy = senate_core::SeatDutyPolicy::Require;
+    })
+    .await;
+    let note = server.append("open").await;
+    let response = put(
+        &server,
+        ALICE,
+        &api::committee_seat_path(&committee()),
+        json!({"id":note.id,"action":"join","senator":"claude","duty":"commons / 飞书审批"}),
+    )
+    .await;
+    assert_eq!(
+        server.running.hub.head(&committee()).await.unwrap(),
+        note.seq
+    );
+    conflict(response).await;
     server.running.shutdown().await.unwrap();
 }

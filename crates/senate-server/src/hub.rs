@@ -2168,25 +2168,61 @@ impl ServerHub {
         id: EventId,
         keep_alias: bool,
     ) -> Result<CommitteeSeatInfo, HubError> {
+        let request = senate_core::api::SetCommitteeSeat {
+            senator: change.senator.clone(),
+            action: change.action,
+            id,
+            acted_by: None,
+            duty: None,
+            keep_alias,
+        };
+        self.set_seat_request(committee, change, request).await
+    }
+
+    /// Admission can write a duty or retire another seat. Skip it for a
+    /// replay and reject IDs bound to a different (possibly derived) effect.
+    pub(crate) async fn new_seat_request(
+        &self,
+        committee: &CommitteeId,
+        change: &CommitteeSeatChange,
+        request: &senate_core::api::SetCommitteeSeat,
+    ) -> Result<bool, HubError> {
+        let command = crate::actors::committee::seat_command(committee, change, request);
+        AppendReceipt::new(&change.by, &command)?
+            .check_binding(self.store.as_ref(), committee)
+            .await
+            .map_err(log_error)?;
+        Ok(self.get_by_id(committee, &request.id).await?.is_none())
+    }
+
+    pub(crate) async fn set_seat_request(
+        &self,
+        committee: &CommitteeId,
+        change: CommitteeSeatChange,
+        request: senate_core::api::SetCommitteeSeat,
+    ) -> Result<CommitteeSeatInfo, HubError> {
         let (mut info, fresh) = self
             .ask_writer(committee, |reply| CommitteeMsg::SetSeat {
                 change: change.clone(),
-                id: id.clone(),
+                request: request.clone(),
                 locale: self.locale,
                 reply,
             })
             .await?
             .map_err(log_error)?;
+        if info.duplicate {
+            return Ok(info);
+        }
         if info.action == senate_core::CommitteeSeatAction::Join {
             self.name_session(committee, &info.senator, None).await;
-            if fresh && !info.duplicate {
+            if fresh {
                 let _ = self.joins.send((committee.clone(), info.senator.clone()));
             }
         } else {
             if let Err(error) = self.close_gone_seat_questions(committee).await {
                 tracing::warn!(%committee, %error, "closing gone seat questions on unseat failed");
             }
-            if !keep_alias {
+            if !request.keep_alias {
                 info.removed_aliases = self
                     .remove_all_aliases_on_committee(committee, &info.senator)
                     .await?;

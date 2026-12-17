@@ -39,7 +39,7 @@ use std::time::Instant;
 use ractor::{Actor, ActorProcessingErr, ActorRef, MessagingErr, RpcReplyPort, SupervisionEvent};
 use senate_core::api::{
     CommitteeArchiveInfo, CommitteeSeatInfo, CommitteeVisibilityInfo, ExternalBotSeatInfo,
-    Heartbeat,
+    Heartbeat, SetCommitteeSeat,
 };
 use senate_core::hub::SCAN_PAGE;
 use senate_core::{
@@ -73,6 +73,18 @@ pub(crate) struct SeatPolicySnapshot {
 /// API answers it 409.
 pub(crate) const PROPOSAL_CONFLICT: &str = "proposal conflict: ";
 pub(crate) const APPEND_CONFLICT: &str = "event id already used for a different operation";
+
+/// Hash the request as well as the resolved seat. Options that affect
+/// admission or alias cleanup belong in the receipt, never in the log.
+pub(crate) fn seat_command(
+    committee: &CommitteeId,
+    change: &CommitteeSeatChange,
+    request: &SetCommitteeSeat,
+) -> NewEvent {
+    change
+        .event(committee.clone(), request.id.clone())
+        .with_meta("seat_request", serde_json::json!(request))
+}
 
 pub(crate) enum CommitteeMsg {
     /// Check a bearer before handling a queued mutation. The original RPC
@@ -170,7 +182,7 @@ pub(crate) enum CommitteeMsg {
     },
     SetSeat {
         change: CommitteeSeatChange,
-        id: EventId,
+        request: SetCommitteeSeat,
         locale: Locale,
         reply: RpcReplyPort<Result<(CommitteeSeatInfo, bool), LogError>>,
     },
@@ -339,12 +351,6 @@ impl CommitteeState {
         };
         if let Ok(appended) = &result {
             let seq = appended.event.seq;
-            self.observe_seat(&appended.event);
-            self.chair.observe(&appended.event);
-            self.archive.observe(&appended.event);
-            self.visibility.observe(&appended.event);
-            self.seat_policy.observe(&appended.event);
-            self.bot_seats.observe(&appended.event);
             if !appended.duplicate && seq != self.fanned.next() {
                 tracing::warn!(
                     committee = %self.args.committee,
@@ -357,6 +363,12 @@ impl CommitteeState {
             // Every new event, and a duplicate beyond the high-water
             // mark: the retry of a commit whose result was lost.
             if !appended.duplicate || seq > self.fanned {
+                self.observe_seat(&appended.event);
+                self.chair.observe(&appended.event);
+                self.archive.observe(&appended.event);
+                self.visibility.observe(&appended.event);
+                self.seat_policy.observe(&appended.event);
+                self.bot_seats.observe(&appended.event);
                 if appended.duplicate {
                     tracing::info!(
                         committee = %self.args.committee,
@@ -732,6 +744,20 @@ impl CommitteeState {
     ) -> Result<SeatPolicySnapshot, LogError> {
         let committee = self.args.committee.clone();
         change.policy = change.policy.map(|p| p.normalized());
+        let (receipt, prior) = self
+            .command_receipt(
+                &change.by,
+                change.event(committee.clone(), id.clone(), String::new()),
+            )
+            .await?;
+        if let Some(event) = prior {
+            if event.kind != Kind::Presence
+                || CommitteeSeatPolicyChange::of(&event).as_ref() != Some(&change)
+            {
+                return Err(LogError::Invalid(APPEND_CONFLICT.into()));
+            }
+            return Ok(self.seat_policy_snapshot());
+        }
         let by = &change.by;
         let body = match (&change.policy, locale) {
             (Some(_), Locale::Zh) => {
@@ -747,7 +773,10 @@ impl CommitteeState {
                 "{by} reset the runtime seat policy override of `{committee}` to server defaults."
             ),
         };
-        let _ = self.commit(change.event(committee, id, body)).await?;
+        receipt
+            .reserve(self.args.store.as_ref(), &committee)
+            .await?;
+        self.commit(change.event(committee, id, body)).await?;
         Ok(self.seat_policy_snapshot())
     }
 
@@ -915,27 +944,47 @@ impl CommitteeState {
         })
     }
 
-    fn seat_receipt(
-        &self,
+    async fn set_seat(
+        &mut self,
         change: CommitteeSeatChange,
-        appended: Appended,
-    ) -> Result<CommitteeSeatInfo, LogError> {
-        if CommitteeSeatChange::of(&appended.event).as_ref() != Some(&change) {
-            return Err(LogError::Invalid(
-                "event id belongs to a different operation".into(),
-            ));
-        }
+        request: SetCommitteeSeat,
+        locale: Locale,
+    ) -> Result<(CommitteeSeatInfo, bool), LogError> {
+        let committee = self.args.committee.clone();
+        let (receipt, prior) = self
+            .command_receipt(&change.by, seat_command(&committee, &change, &request))
+            .await?;
+        let join = change.action == CommitteeSeatAction::Join;
+        let fresh = join && !self.joined.contains(&change.senator);
+        let duplicate = if let Some(event) = prior {
+            if CommitteeSeatChange::of(&event).as_ref() != Some(&change) {
+                return Err(LogError::Invalid(APPEND_CONFLICT.into()));
+            }
+            true
+        } else {
+            if join && self.archive.archived().is_some() {
+                return Err(LogError::Invalid(self.archived_refusal()));
+            }
+            let event = self.seat_event(&change, request.id, locale);
+            receipt
+                .reserve(self.args.store.as_ref(), &committee)
+                .await?;
+            self.commit(event).await?.duplicate
+        };
         let Some((seq, action)) = self.seats.status(&change.senator) else {
             return Err(LogError::Invalid("missing committee seat state".into()));
         };
-        Ok(CommitteeSeatInfo {
-            committee: self.args.committee.clone(),
-            senator: change.senator,
-            action,
-            seq,
-            duplicate: appended.duplicate,
-            removed_aliases: Vec::new(),
-        })
+        Ok((
+            CommitteeSeatInfo {
+                committee,
+                senator: change.senator,
+                action,
+                seq,
+                duplicate,
+                removed_aliases: Vec::new(),
+            },
+            fresh,
+        ))
     }
 
     fn seat_event(&self, change: &CommitteeSeatChange, id: EventId, locale: Locale) -> NewEvent {
@@ -1510,7 +1559,7 @@ impl Actor for CommitteeActor {
                 reply,
             } => {
                 let result = state.set_seat_policy(change, id, locale).await;
-                reply_or_log(reply, result);
+                reply_change(reply, result)?;
             }
             CommitteeMsg::ExternalBotSeats(reply) => {
                 reply_or_log(reply, state.bot_seats.clone());
@@ -1526,32 +1575,12 @@ impl Actor for CommitteeActor {
             }
             CommitteeMsg::SetSeat {
                 change,
-                id,
+                request,
                 locale,
                 reply,
             } => {
-                if change.action == CommitteeSeatAction::Join && state.archive.archived().is_some()
-                {
-                    reply_or_log(reply, Err(LogError::Invalid(state.archived_refusal())));
-                    return Ok(());
-                }
-                let event = state.seat_event(&change, id, locale);
-                let fresh = change.action == CommitteeSeatAction::Join
-                    && !state.joined.contains(&change.senator);
-                match state.commit(event).await {
-                    Ok(appended) => reply_or_log(
-                        reply,
-                        state
-                            .seat_receipt(change, appended)
-                            .map(|info| (info, fresh)),
-                    ),
-                    Err(error) => {
-                        reply_or_log(reply, Err(error));
-                        // The store might have committed before losing its acknowledgement.
-                        // Rebuild the seat fence before processing more activity.
-                        return Err("committee seat commit did not return a result".into());
-                    }
-                }
+                let result = state.set_seat(change, request, locale).await;
+                reply_change(reply, result)?;
             }
             CommitteeMsg::Contact(agent, reply) => {
                 // An archived committee seats nobody.
