@@ -1,6 +1,10 @@
-//! The SSE stream: replay, then live, with no gap and no duplicate.
+//! A committee's (or a conference's) stream: replay, then live, with no
+//! gap and no duplicate, as typed [`Frame`]s. The HTTP layer renders each
+//! frame as one SSE event; the embedded API hands the frames over as they
+//! are. Which frames a reader is still allowed is decided here, once, for
+//! both.
 //!
-//! The handler registers the live stream *before* this stream reads the
+//! The operation registers the live stream *before* this stream reads the
 //! backlog, so every event is either in the backlog read or arrives live (or
 //! both). The stream tracks the highest seq it has sent and skips any live
 //! event at or below it. Should a live event ever arrive ahead of the next
@@ -8,25 +12,40 @@
 //! instead of skipping it.
 //!
 //! The Speaker's office is no committee's event, so the stream says it
-//! beside the log ([`SSE_OFFICE`]): once when it opens, before anything
+//! beside the log ([`Frame::Office`], SSE `office`): once when it opens, before anything
 //! else, and again whenever it changes. A client that was away has the
 //! office of now as soon as it is back.
 
 use std::collections::VecDeque;
-use std::convert::Infallible;
 use std::sync::Arc;
 use std::time::Duration;
 
-use axum::response::sse;
-use chrono::{SecondsFormat, Utc};
+use chrono::{DateTime, Utc};
 use futures::Stream;
-use senate_core::api::{MAX_PAGE, SSE_CONFERENCES, SSE_EVENT, SSE_OFFICE, SSE_PING};
+use senate_core::api::MAX_PAGE;
 use senate_core::conference::{ConferenceId, ConferenceSubscription};
 use senate_core::{CommitteeId, Event, Hub, Name, Office, SenatorName, Seq};
 use tokio::sync::watch;
 use tokio::time::{Instant, Interval, MissedTickBehavior};
 
 use crate::hub::{LiveStream, ServerHub};
+
+/// One thing a stream says, in order. Over HTTP each is one SSE event of
+/// the type `senate_core::api` names.
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
+pub enum Frame {
+    /// An event of the log (`event`, its seq as the SSE id).
+    Event(Arc<Event>),
+    /// The Speaker's office as it is now (`office`). Said first, and again
+    /// whenever it changes. It is not of the log, so it carries no id.
+    Office(Option<Office>),
+    /// The conferences the stream's agent is seated in, when they changed
+    /// (`conferences`). No id: the committee cursor is its log's alone.
+    Conferences(Vec<ConferenceSubscription>),
+    /// A keep-alive (`ping`), said when nothing else was, with its time.
+    Ping(DateTime<Utc>),
+}
 
 pub(crate) enum Access {
     Committee {
@@ -73,42 +92,9 @@ struct Feed {
 /// What the feed will say next, chosen before the reader is checked again.
 /// Anything that depends on the reader's rights is rendered only after.
 enum Pending {
-    Ready(sse::Event),
+    Ready(Frame),
     Event(Arc<Event>),
     Subscriptions,
-}
-
-fn event_frame(event: &Event) -> Option<sse::Event> {
-    match serde_json::to_string(event) {
-        Ok(json) => Some(
-            sse::Event::default()
-                .event(SSE_EVENT)
-                .id(event.seq.to_string())
-                .data(json),
-        ),
-        Err(error) => {
-            tracing::error!(%error, seq = %event.seq, "event does not serialize; closing stream");
-            None
-        }
-    }
-}
-
-/// The office carries no id: it is not of the log, and the client's
-/// `Last-Event-ID` stays the last event's.
-fn office_frame(office: Option<&Office>) -> Option<sse::Event> {
-    match serde_json::to_string(&office) {
-        Ok(json) => Some(sse::Event::default().event(SSE_OFFICE).data(json)),
-        Err(error) => {
-            tracing::error!(%error, "the office does not serialize; closing stream");
-            None
-        }
-    }
-}
-
-fn ping_frame() -> sse::Event {
-    sse::Event::default()
-        .event(SSE_PING)
-        .data(Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true))
 }
 
 impl Feed {
@@ -150,24 +136,24 @@ impl Feed {
         }
     }
 
-    async fn frame(&self, event: &Event) -> Option<sse::Event> {
+    async fn frame(&self, event: Arc<Event>) -> Option<Frame> {
         match &self.access {
-            Access::Committee { person, .. } if ServerHub::is_secretary_notice(event) => {
-                let mut event = event.clone();
+            Access::Committee { person, .. } if ServerHub::is_secretary_notice(&event) => {
+                let mut event = Event::clone(&event);
                 if let Err(error) = self.hub.read_secretary_notice(person, &mut event).await {
                     tracing::warn!(%error, seq = %event.seq, "loading secretary notice; closing stream");
                     return None;
                 }
-                event_frame(&event)
+                Some(Frame::Event(Arc::new(event)))
             }
             // `admitted` rechecked the room's seats just before this.
-            Access::Conference { .. } | Access::Committee { .. } => event_frame(event),
+            Access::Conference { .. } | Access::Committee { .. } => Some(Frame::Event(event)),
         }
     }
 
     /// The next frame, or `None` to end the response (the client reconnects
     /// with `Last-Event-ID`).
-    async fn next(&mut self) -> Option<sse::Event> {
+    async fn next(&mut self) -> Option<Frame> {
         loop {
             if self.retired {
                 return None;
@@ -178,7 +164,7 @@ impl Feed {
             }
             match pending {
                 Pending::Ready(frame) => return Some(frame),
-                Pending::Event(event) => return self.frame(&event).await,
+                Pending::Event(event) => return self.frame(event).await,
                 Pending::Subscriptions => {
                     if let Some(frame) = self.subscriptions_frame().await? {
                         return Some(frame);
@@ -232,7 +218,7 @@ impl Feed {
 
     /// The conferences this agent is seated in, if they changed since the
     /// client was told; `Some(None)` when they did not.
-    async fn subscriptions_frame(&mut self) -> Option<Option<sse::Event>> {
+    async fn subscriptions_frame(&mut self) -> Option<Option<Frame>> {
         let Access::Committee {
             person,
             senator: Some(senator),
@@ -249,12 +235,8 @@ impl Feed {
         if self.subscriptions.as_ref() == Some(&subscriptions) {
             return Some(None);
         }
-        let data = serde_json::to_string(&subscriptions).ok()?;
-        self.subscriptions = Some(subscriptions);
-        // No SSE id: the committee cursor belongs solely to its log.
-        Some(Some(
-            sse::Event::default().event(SSE_CONFERENCES).data(data),
-        ))
+        self.subscriptions = Some(subscriptions.clone());
+        Some(Some(Frame::Conferences(subscriptions)))
     }
 
     /// Choose what to say next without rendering anything that depends on
@@ -263,7 +245,7 @@ impl Feed {
         loop {
             if self.office.has_changed().unwrap_or(false) {
                 let office = self.office.borrow_and_update().clone();
-                return office_frame(office.as_ref()).map(Pending::Ready);
+                return Some(Pending::Ready(Frame::Office(office)));
             }
             if let Some(changes) = &mut self.conferences
                 && changes.has_changed().unwrap_or(false)
@@ -314,7 +296,7 @@ impl Feed {
                     changes.mark_changed();
                     Some(())
                 } => {}
-                _ = self.ping.tick() => return Some(Pending::Ready(ping_frame())),
+                _ = self.ping.tick() => return Some(Pending::Ready(Frame::Ping(Utc::now()))),
             }
         }
     }
@@ -329,7 +311,7 @@ pub(crate) fn feed(
     after: Seq,
     ping_every: Duration,
     access: Access,
-) -> impl Stream<Item = Result<sse::Event, Infallible>> + Send + 'static {
+) -> impl Stream<Item = Frame> + Send + 'static {
     let mut ping = tokio::time::interval_at(Instant::now() + ping_every, ping_every);
     ping.set_missed_tick_behavior(MissedTickBehavior::Delay);
     // The office as it is now is the first thing said.
@@ -365,6 +347,6 @@ pub(crate) fn feed(
     };
     futures::stream::unfold(feed, |mut feed| async move {
         let frame = feed.next().await?;
-        Some((Ok(frame), feed))
+        Some((frame, feed))
     })
 }

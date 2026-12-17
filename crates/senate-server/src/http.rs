@@ -10,7 +10,6 @@ mod joint;
 mod orders;
 mod roles;
 mod secretary_work;
-mod sse;
 mod triggers;
 pub(crate) mod worker;
 
@@ -21,14 +20,17 @@ use axum::extract::{FromRequestParts, Path, Query, State};
 use axum::http::request::Parts;
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::middleware::map_response_with_state;
-use axum::response::{IntoResponse, Response, Sse};
+use axum::response::{IntoResponse, Response, Sse, sse};
 use axum::routing::{delete, get, post, put};
 use axum::{Json, Router};
+use chrono::SecondsFormat;
+use futures::{Stream, StreamExt};
 use senate_core::alias::CommitteeAliases;
 use senate_core::api::{
     AppendResponse, CheckpointQuery, Cursor, CursorQuery, DEFAULT_SEARCH, EPOCH_HEADER, EventsPage,
     EventsQuery, Heartbeat, MAX_SEARCH, Me, MemoryQuery, MemoryResults, PresencePage, ResolveQuery,
-    Resolved, SearchQuery, SearchResults, StreamQuery, ThreadsPage, ThreadsQuery,
+    Resolved, SSE_CONFERENCES, SSE_EVENT, SSE_OFFICE, SSE_PING, SearchQuery, SearchResults,
+    StreamQuery, ThreadsPage, ThreadsQuery,
 };
 use senate_core::{
     Address, Brief, CheckpointRecord, CommitteeId, Hub, Name, NewEvent, SenatorName, Seq,
@@ -36,7 +38,7 @@ use senate_core::{
 
 use crate::auth::bearer_token;
 pub(crate) use crate::ops::{
-    ApiFailure, Context, Person, committee_id, reject_cursor_ahead, seat_duty,
+    ApiFailure, Context, Frame, Person, committee_id, reject_cursor_ahead, seat_duty,
 };
 
 /// The router's state: what every operation needs ([`Context`], which it
@@ -585,55 +587,70 @@ async fn stream(
     headers: HeaderMap,
 ) -> Result<Response, ApiFailure> {
     let committee = committee_path(path)?;
-    state
-        .require_committee_access(&person, &committee, caller.0.as_ref())
-        .await?;
-    let params = query(params)?;
-    // The agent this stream is the connection of: its presence follows. A
-    // stream naming a person, or nobody, only reads.
-    let agent = match params.senator {
-        Some(senator) => {
-            state.connect_as(&person, &senator).await?;
-            let roster = state.hub.roster_now();
-            Some(senator).filter(|s| !roster.is_person(s))
-        }
-        None => None,
-    };
-    if let Some(agent) = &agent {
-        seat_duty::check_seat(&state, &committee, agent, None).await?;
-    }
-    let after = last_event_id(&headers)?.unwrap_or(params.after);
-    // Before attaching, so a refused stream never counts toward presence.
-    reject_cursor_ahead(&state, &committee, after).await?;
-    let opened = state.hub.head(&committee).await?;
-    // Live first, so the backlog read cannot miss a commit.
-    let live = state
-        .hub
-        .open_stream(&committee, agent.as_ref(), Some(&person.0))
-        .await?;
     let watch_conferences = headers
         .get(senate_core::api::WATCH_CONFERENCES_HEADER)
         .is_some_and(|value| value == "1");
-    let feed = sse::feed(
-        state.hub.clone(),
+    let feed = crate::ops::subscribe(
+        &state,
+        &person,
+        caller.0.as_ref(),
         committee,
-        live,
-        after,
-        state.ping_every,
-        sse::Access::Committee {
-            person: person.0,
-            senator: agent.clone().filter(|_| watch_conferences),
-            caller: caller.0,
-            agent,
-            opened,
+        crate::ops::Subscribe {
+            params: query(params),
+            last_event_id: last_event_id(&headers),
+            watch_conferences,
         },
-    );
-    let mut response = Sse::new(feed).into_response();
+    )
+    .await?;
+    Ok(sse_response(feed))
+}
+
+/// A stream's frames as an SSE response, each as `senate_core::api` names
+/// it. A frame that does not serialize ends the response: the client
+/// reconnects with `Last-Event-ID`.
+pub(super) fn sse_response(feed: impl Stream<Item = Frame> + Send + 'static) -> Response {
+    let events = feed.scan((), |(), frame| std::future::ready(sse_event(frame)));
+    let mut response = Sse::new(events.map(Ok::<_, std::convert::Infallible>)).into_response();
     // Ask reverse proxies not to buffer the stream.
     response
         .headers_mut()
         .insert("x-accel-buffering", HeaderValue::from_static("no"));
-    Ok(response)
+    response
+}
+
+fn sse_event(frame: Frame) -> Option<sse::Event> {
+    match frame {
+        Frame::Event(event) => match serde_json::to_string(&*event) {
+            Ok(json) => Some(
+                sse::Event::default()
+                    .event(SSE_EVENT)
+                    .id(event.seq.to_string())
+                    .data(json),
+            ),
+            Err(error) => {
+                tracing::error!(%error, seq = %event.seq, "event does not serialize; closing stream");
+                None
+            }
+        },
+        // The office carries no id: it is not of the log, and the
+        // client's `Last-Event-ID` stays the last event's.
+        Frame::Office(office) => match serde_json::to_string(&office) {
+            Ok(json) => Some(sse::Event::default().event(SSE_OFFICE).data(json)),
+            Err(error) => {
+                tracing::error!(%error, "the office does not serialize; closing stream");
+                None
+            }
+        },
+        // No SSE id: the committee cursor belongs solely to its log.
+        Frame::Conferences(subscriptions) => serde_json::to_string(&subscriptions)
+            .ok()
+            .map(|data| sse::Event::default().event(SSE_CONFERENCES).data(data)),
+        Frame::Ping(at) => Some(
+            sse::Event::default()
+                .event(SSE_PING)
+                .data(at.to_rfc3339_opts(SecondsFormat::Millis, true)),
+        ),
+    }
 }
 
 async fn get_cursor(

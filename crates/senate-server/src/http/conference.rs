@@ -3,8 +3,8 @@
 use axum::Json;
 use axum::extract::rejection::{JsonRejection, PathRejection, QueryRejection};
 use axum::extract::{Path, Query, State};
-use axum::http::{HeaderMap, HeaderValue, StatusCode};
-use axum::response::{IntoResponse, Response, Sse};
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::Response;
 use senate_core::api::{DEFAULT_PAGE, EventsPage, MAX_PAGE, StreamQuery};
 use senate_core::conference::{
     AdjournConferenceRequest, ConferenceDetail, ConferenceId, ConferenceList, ConferenceRsvpAction,
@@ -15,9 +15,10 @@ use senate_core::{Hub, SenatorName, Seq};
 
 use super::{
     ApiFailure, AppState, CallerCommittee, Person, json_body, last_event_id, query,
-    reject_cursor_ahead, sse,
+    reject_cursor_ahead, sse_response,
 };
 use crate::hub::ConferenceError;
+use crate::ops::feed;
 
 impl From<ConferenceError> for ApiFailure {
     fn from(error: ConferenceError) -> Self {
@@ -196,23 +197,18 @@ pub(super) async fn stream(
         .hub
         .open_stream(&stream_id, None, Some(&person.0))
         .await?;
-    let feed = sse::feed(
+    Ok(sse_response(feed::feed(
         state.hub.clone(),
         stream_id,
         live,
         after,
         state.ping_every,
-        sse::Access::Conference {
+        feed::Access::Conference {
             person: person.0,
             id,
             senator: params.senator,
         },
-    );
-    let mut response = Sse::new(feed).into_response();
-    response
-        .headers_mut()
-        .insert("x-accel-buffering", HeaderValue::from_static("no"));
-    Ok(response)
+    )))
 }
 
 pub(super) async fn adjourn(

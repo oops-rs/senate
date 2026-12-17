@@ -14,6 +14,7 @@
 mod append;
 pub(crate) mod chair_discussion;
 mod error;
+pub(crate) mod feed;
 pub(crate) mod joint;
 mod routing;
 pub(crate) mod seat_duty;
@@ -22,13 +23,15 @@ mod thread_ops;
 use std::sync::Arc;
 use std::time::Duration;
 
-use senate_core::api::{DEFAULT_PAGE, EventsPage, EventsQuery, MAX_PAGE, Me};
+use futures::Stream;
+use senate_core::api::{DEFAULT_PAGE, EventsPage, EventsQuery, MAX_PAGE, Me, StreamQuery};
 use senate_core::{Address, CommitteeId, Hub, Kind, Name, NewEvent, SenatorName, Seq, meta};
 
 use crate::auth::Authenticate;
 use crate::hub::ServerHub;
 pub(crate) use append::{Sender, append};
 pub use error::ApiFailure;
+pub use feed::Frame;
 
 /// What every operation needs: the hub, how bearers are checked, and the
 /// facts about this server a response reports. No transport type lives
@@ -516,4 +519,68 @@ pub(crate) async fn reject_cursor_ahead(
         return Err(ApiFailure::cursor_ahead(after, head));
     }
     Ok(())
+}
+
+/// How a committee stream is asked for. Each part is checked where the
+/// HTTP route has always checked it, so a malformed one is refused only
+/// once the reader is known to have access.
+pub(crate) struct Subscribe {
+    pub(crate) params: Result<StreamQuery, ApiFailure>,
+    /// A reconnecting client's `Last-Event-ID`, over `params.after`.
+    pub(crate) last_event_id: Result<Option<Seq>, ApiFailure>,
+    /// Also say the conferences the stream's agent is seated in.
+    pub(crate) watch_conferences: bool,
+}
+
+/// `GET .../stream`: `committee`'s log after a cursor, then live, as
+/// [`Frame`]s. A stream naming an agent is that agent's connection, and
+/// its presence follows; one naming a person, or nobody, only reads. Every
+/// frame is released only while the bearer, the committee's visibility and
+/// the reader's seat still admit it ([`feed`]).
+pub(crate) async fn subscribe(
+    state: &Context,
+    person: &Person,
+    caller: Option<&CommitteeId>,
+    committee: CommitteeId,
+    request: Subscribe,
+) -> Result<impl Stream<Item = Frame> + Send + 'static, ApiFailure> {
+    require_committee(&committee)?;
+    state
+        .require_committee_access(person, &committee, caller)
+        .await?;
+    let params = request.params?;
+    let agent = match params.senator {
+        Some(senator) => {
+            state.connect_as(person, &senator).await?;
+            let roster = state.hub.roster_now();
+            Some(senator).filter(|s| !roster.is_person(s))
+        }
+        None => None,
+    };
+    if let Some(agent) = &agent {
+        seat_duty::check_seat(state, &committee, agent, None).await?;
+    }
+    let after = request.last_event_id?.unwrap_or(params.after);
+    // Before attaching, so a refused stream never counts toward presence.
+    reject_cursor_ahead(state, &committee, after).await?;
+    let opened = state.hub.head(&committee).await?;
+    // Live first, so the backlog read cannot miss a commit.
+    let live = state
+        .hub
+        .open_stream(&committee, agent.as_ref(), Some(&person.0))
+        .await?;
+    Ok(feed::feed(
+        state.hub.clone(),
+        committee,
+        live,
+        after,
+        state.ping_every,
+        feed::Access::Committee {
+            person: person.0.clone(),
+            senator: agent.clone().filter(|_| request.watch_conferences),
+            caller: caller.cloned(),
+            agent,
+            opened,
+        },
+    ))
 }
