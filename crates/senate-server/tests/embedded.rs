@@ -474,8 +474,8 @@ fn table() -> Vec<Step> {
 }
 
 /// What a call came to, with what differs between two fresh logs (when
-/// something was written, the log's epoch, and the time in an id the
-/// server derives from a write) left out.
+/// something was written, the log's epoch, and the id the server gives
+/// an execution decision) left out.
 #[derive(Debug, PartialEq)]
 enum Outcome {
     Admitted(serde_json::Value),
@@ -503,16 +503,21 @@ fn comparable(mut value: serde_json::Value) -> serde_json::Value {
     fn strip(value: &mut serde_json::Value) {
         match value {
             serde_json::Value::Object(map) => {
+                // The server picks an execution decision's id at random.
+                let decision = map.get("meta").is_some_and(|meta| {
+                    meta.get(meta::EXECUTION_AUTH).is_some()
+                        || meta.get(meta::EXECUTION_REFUSED).is_some()
+                });
                 map.retain(|key, _| {
-                    !(key == "ts" || key == "epoch" || key.ends_with("_ts") || key.ends_with("_at"))
+                    !(key == "ts"
+                        || key == "epoch"
+                        || key.ends_with("_ts")
+                        || key.ends_with("_at")
+                        || decision && key == "id")
                 });
                 map.values_mut().for_each(strip);
             }
             serde_json::Value::Array(items) => items.iter_mut().for_each(strip),
-            // An id's randomness, without its time.
-            serde_json::Value::String(text) if text.parse::<EventId>().is_ok() => {
-                text.replace_range(..10, "");
-            }
             _ => {}
         }
     }
