@@ -1603,6 +1603,14 @@ impl ServerHub {
         if !self.seats.needs_registration(person, senator)? {
             return Ok(false);
         }
+        // First contact claims an owner before any committee writer runs.
+        crate::auth::admit(self)
+            .await
+            .map_err(|_| RosterError::NotYours {
+                person: person.clone(),
+                senator: senator.clone(),
+                reason: crate::auth::REVOKED,
+            })?;
         registry::put_seat(self.store.as_ref(), senator, person)
             .await
             .map_err(|e| {
