@@ -29,6 +29,8 @@ fn parser_revision(runtime: Runtime) -> u32 {
 const TOOL_OUTPUT: usize = 512;
 const TOOL_BODY: usize = 4 * 1024;
 const SNIPPET: usize = 320;
+/// agy Watch batches indexed per pass.
+const AGY_BATCHES: usize = 16;
 
 pub(crate) struct Index(
     pub(crate) Connection,
@@ -566,6 +568,7 @@ fn index_source(
             }
         };
         let mut retry_reset = true;
+        let mut batches = 0;
         loop {
             let (items, continuing) = match watch.index_batch(&stamp.path) {
                 Ok(batch) => batch,
@@ -587,7 +590,12 @@ fn index_source(
                 put(item)?;
             }
             more = continuing;
-            break;
+            // Like the JSONL chunks, publish about a thousand rows a pass.
+            // The follow's step cache lasts only for the pass.
+            batches += 1;
+            if !more || batches == AGY_BATCHES {
+                break;
+            }
         }
         let checkpoint = serde_json::to_vec(&watch)?;
         if reset || previous.as_ref().is_none_or(|(_, old)| *old != checkpoint) {

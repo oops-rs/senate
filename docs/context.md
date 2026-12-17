@@ -209,7 +209,7 @@ Codex or agy stream reopens and continues after the last item it sent.
 | --- | --- | --- |
 | Codex | Timeline, live Watch and search | Show the selected file even when its header marks a child. Suppress notification mirrors. |
 | Claude Code | Timeline, live Watch and search | Keep the physical non-sidechain view. A stored summary's `leafUuid` does not select the active branch. Show a notice for the injected compact summary and hide the stored summary. |
-| agy | Timeline, live Watch and search | A page reads every step, as a JSONL page reads every line. Watch and search follow the database 64 steps at a time with `AgyFollow`. Show typed command directories over requested ones. |
+| agy | Timeline, live Watch and search | A page reads every step, as a JSONL page reads every line. Watch follows the database 64 steps at a time with `AgyFollow`; search indexes up to 16 such batches a pass. Show typed command directories over requested ones. |
 
 Claude and Codex use Agentamer's cursor. A search checkpoint stores the
 reducer, the inherited Codex working directory and Agentamer's joint

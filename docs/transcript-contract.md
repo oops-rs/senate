@@ -241,6 +241,24 @@ Correctness:
 - Native, combined and follow produce identical digests in every cell (the output is selected to equal native).
 - Agentamer-only digests are reconciled in §7.
 
+### After the move: Agentamer 0.4.0 only, 2000 turns
+
+Same method and machine, 5 rounds, every reader on Agentamer (c5c009d8 plus the agy search pass budget). Search includes the SQLite index write, so it compares with **native**.
+
+| harness | path | items | wall p50/p95 ms | CPU ms | read MB (calls) | allocs k (MB) | RSS MiB | append read | idle read |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| codex | page | 300 | 37.9/38.3 | 44.6 | 16.76 (744) | 326 (162) | 14.8 | | |
+| codex | watch | 8040 | 42.0/43.6 | 48.4 | 16.77 (778) | 345 (207) | 58.4 | 14.3 kB | 3 kB |
+| codex | search | 6000 | 1244/1260 | 1281 | 16.76 (751) | 381 (256) | 54.5 | | |
+| claude | page | 300 | 36.9/38.3 | 42.7 | 17.50 (720) | 312 (141) | 15.1 | | |
+| claude | watch | 6030 | 37.5/38.1 | 43.1 | 17.51 (747) | 325 (180) | 55.2 | 14.8 kB | 3 kB |
+| claude | search | 6000 | 915/963 | 933 | 17.50 (727) | 401 (237) | 54.5 | | |
+| agy | page | 300 | 33.7/34.4 | 38.7 | 16.71 (4316) | 154 (85) | 20.0 | | |
+| agy | watch | 6030 | 49.5/50.1 | 55.5 | 24.05 (6279) | 200 (151) | 62.1 | 3.39 MB | 0 |
+| agy | search | 6000 | 673/703 | 716 | 62.36 (15899) | 312 (284) | 60.9 | | |
+
+Against native at 410af9a1: JSONL pages and Watch are within 3 ms; Codex search is faster, Claude search within 4%. agy page is 6 ms slower but reads less. agy Watch idles at 0 B, but an append still reads 3.39 MB (native 41 kB): that is C11, a follow re-checking consumed step shapes. agy search resumes its follow from the checkpoint each pass, which rebuilds the step cache; at one 64-step batch a pass it read 431 MB, so search takes 16 batches a pass. Release binaries without `transcript-content` are 43 kB (senated, 51.5 MB) and 17 kB (senate, 32.0 MB) smaller.
+
 `bench.py table` prints the 240-turn table in the same shape. Combined costs ≈2.0× native read bytes and ≈2× allocations on JSONL. agy Watch and search cost 11 to 16× because of AgyFollow (C11).
 
 ## 6. Parity fixtures (shareable, synthetic)
