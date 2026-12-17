@@ -10,6 +10,9 @@ use tokio::time::Instant;
 const ACTIVE_POLL: Duration = Duration::from_millis(100);
 const IDLE_POLL: Duration = Duration::from_secs(1);
 const ACTIVITY_GRACE: Duration = Duration::from_secs(2);
+/// Quiet time after which a Watch releases an agy follow's live cache.
+/// The next change then rebuilds it from the history.
+const RELEASE_AFTER: Duration = Duration::from_secs(300);
 
 fn poll_interval(working: bool, since_activity: Duration) -> Duration {
     if working || since_activity < ACTIVITY_GRACE {
@@ -314,6 +317,7 @@ async fn stream(
     };
     let mut previous_working = None;
     let mut last_change = Instant::now();
+    let mut released = false;
     loop {
         let session = shared.timeline_session(id).ok();
         // Keep the native subscription's identity rules. A replacement
@@ -362,6 +366,7 @@ async fn stream(
         let sent = !items.is_empty() || previous_working != Some(working);
         if sent {
             last_change = Instant::now();
+            released = false;
             if !send_ipc_line(
                 write,
                 &TimelineUpdate {
@@ -382,9 +387,11 @@ async fn stream(
         }
         previous_working = Some(working);
         let interval = poll_interval(working, last_change.elapsed());
-        // Keep a live follow only while the Watch is active.
-        if interval == IDLE_POLL {
+        // Keep a live follow while the Watch is open, until it has been
+        // quiet a long time. Closing the stream drops it.
+        if !released && last_change.elapsed() >= RELEASE_AFTER {
             transcript.release();
+            released = true;
         }
         tokio::time::sleep(interval).await;
     }

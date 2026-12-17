@@ -189,7 +189,10 @@ fn mark(label: &str) {
 // --no-default-features reads natively. SENATE_BENCH_READER=agentamer
 // derives the same output from Agentamer 0.3.2 content alone (default
 // build). SENATE_BENCH_RUNTIME=codex|claude|agy,
-// SENATE_BENCH_PATH=page|watch|search, SENATE_BENCH_TURNS (default 240).
+// SENATE_BENCH_PATH=page|watch|search, SENATE_BENCH_TURNS (default 240),
+// SENATE_BENCH_APPENDS (single-turn appends a Watch times, default 10) and
+// SENATE_BENCH_AGY_AUTOCHECKPOINT (the agy writer's wal_autocheckpoint,
+// default SQLite's 1000 pages).
 // The digest must match across readers wherever the reader can produce it.
 // `visible` leaves out reasoning, whose text Agentamer 0.3.2 does not supply.
 #[test]
@@ -206,6 +209,13 @@ fn measure_paths() {
     let reader = std::env::var("SENATE_BENCH_READER").unwrap_or_else(|_| "build".into());
     let turns: i64 = std::env::var("SENATE_BENCH_TURNS").map_or(240, |n| n.parse().unwrap());
     let f = Fixture::new(runtime);
+    if let Ok(pages) = std::env::var("SENATE_BENCH_AGY_AUTOCHECKPOINT") {
+        f.db.as_ref()
+            .unwrap()
+            .pragma_update(None, "wal_autocheckpoint", pages.parse::<i64>().unwrap())
+            .unwrap();
+    }
+    let extra: i64 = std::env::var("SENATE_BENCH_APPENDS").map_or(10, |n| n.parse().unwrap());
     for i in 0..turns {
         f.turn(i);
     }
@@ -228,7 +238,7 @@ fn measure_paths() {
         poll();
         initial = Some(start.elapsed());
         mark("initial");
-        for i in turns..turns + 10 {
+        for i in turns..turns + extra {
             f.turn(i);
             mark("append-setup");
             let at = Instant::now();
@@ -261,6 +271,12 @@ fn measure_paths() {
             if runtime == Runtime::Agy {
                 let mut watch = agy::Watch::open(f.path.clone(), 0).unwrap();
                 follow(&mut || drain(&mut || watch.updates(&f.path).unwrap()));
+                // The first append after a quiet Watch released its cache.
+                watch.release();
+                f.turn(turns + extra);
+                mark("release-setup");
+                while !watch.updates(&f.path).unwrap().is_empty() {}
+                mark("released-append");
             } else {
                 let mut watch = Transcript::open(f.path.clone(), runtime).unwrap();
                 #[cfg(feature = "transcript-content")]

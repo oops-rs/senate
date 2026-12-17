@@ -12,9 +12,15 @@ All data is synthetic. Every test binary runs with its own `HOME` and
 | :--- | :--- |
 | `bench.py` | Runs the ignored test `timeline::comparison::measure_paths` per harness, path, size and reader. It also prints tables and summarizes parity exports. |
 | `readcount.c` | A macOS `DYLD_INSERT_LIBRARIES` interposer. For each phase marked by `BENCH-MARK <label>` on stderr, it counts `read`/`pread`/`readv`/`preadv` bytes and calls on transcript files, `malloc` calls, bytes and peak live heap, CPU, disk bytes and maxrss. `bench.py` compiles it with `cc`. |
-| `follow-only.patch` | A measurement-only variant. agy Watch and search use Agentamer's `AgyFollow` change detection without content projection, and JSONL and agy pages read natively. Never commit it applied. |
+| `follow-only.patch` | Historical, for 410af9a1. A measurement-only variant. agy Watch and search use Agentamer's `AgyFollow` change detection without content projection, and JSONL and agy pages read natively. Never commit it applied. |
 
 ## Readers
+
+The native, combined and follow readers, and `follow-only.patch`, apply to
+410af9a1 only: the native readers it patches are gone. Since then every
+build reads through Agentamer, and a `build` run measures that one reader;
+pass the same binary as `--native` and `--combined` and keep one of the
+two rows.
 
 | Reader | Binary | `SENATE_BENCH_READER` |
 | :--- | :--- | :--- |

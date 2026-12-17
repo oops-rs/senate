@@ -281,9 +281,11 @@ them in the same transaction. Later batches resume from the new checkpoint.
 Writer contention (`Busy`) defers the poll. Any other error invalidates
 the Watch, and the app pages again; search rebuilds that source. There is
 no native fallback. A live follow keeps a read-only connection and page
-cache only while its Watch is active. Senate calls `release_cache()` when
-a Watch slows to its idle interval and after each delivery check. An
-unchanged database file and WAL skip the next read altogether.
+cache while its Watch stream is open. Senate calls `release_cache()` once a
+Watch has had no change for five minutes, and after each delivery check;
+closing the stream drops the follow. The first change after a release
+rebuilds the cache from the whole table. An unchanged database file and
+WAL skip the next read altogether.
 
 Outside the tracked set each poll scans row headers. A step insertion,
 deletion or change of type, status, format or payload length causes a
