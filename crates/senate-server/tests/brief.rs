@@ -39,6 +39,23 @@ impl LogStore for Resettable {
     async fn append(&self, event: NewEvent) -> Result<Appended, LogError> {
         self.inner().append(event).await
     }
+
+    async fn registry(&self, prefix: &str) -> Result<Vec<(String, serde_json::Value)>, LogError> {
+        self.inner().registry(prefix).await
+    }
+    async fn registry_value(&self, key: &str) -> Result<Option<serde_json::Value>, LogError> {
+        self.inner().registry_value(key).await
+    }
+    async fn insert_registry(&self, key: &str, value: serde_json::Value) -> Result<bool, LogError> {
+        self.inner().insert_registry(key, value).await
+    }
+    async fn put_registry(
+        &self,
+        key: &str,
+        value: Option<serde_json::Value>,
+    ) -> Result<(), LogError> {
+        self.inner().put_registry(key, value).await
+    }
     async fn epoch(&self) -> Result<String, LogError> {
         self.inner().epoch().await
     }
