@@ -108,6 +108,10 @@ struct Walked {
     full_at: Instant,
     facts: Facts,
     sources: Arc<Sources>,
+    // Retain one reader between passes, never a SQLite handle or
+    // page of text. Index rechecks the binding before using this reader.
+    #[cfg(feature = "timeline-content")]
+    agy_reader: Option<timeline::AgyReader>,
 }
 
 struct Status {
@@ -322,6 +326,10 @@ fn refresh_index(shared: &Shared, shutdown: &watch::Receiver<bool>) -> anyhow::R
         retain_registered(shared, &mut index)?;
         index
     };
+    #[cfg(feature = "timeline-content")]
+    if let Some(last) = &mut lock(&shared.history_background.status).walked {
+        *index.agy_reader() = last.agy_reader.take();
+    }
     let mut capped = 0;
     let mut indexed = 0;
     for (position, old) in sessions.into_iter().enumerate() {
@@ -416,6 +424,8 @@ fn refresh_index(shared: &Shared, shutdown: &watch::Receiver<bool>) -> anyhow::R
                 .unwrap_or_else(Instant::now),
             facts: written,
             sources: snapshot.sources.clone(),
+            #[cfg(feature = "timeline-content")]
+            agy_reader: index.agy_reader().take(),
         });
     }
     // Publish the inputs observed before the walk. A request for an append

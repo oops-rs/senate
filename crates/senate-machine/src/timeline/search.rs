@@ -27,7 +27,17 @@ const TOOL_OUTPUT: usize = 512;
 const TOOL_BODY: usize = 4 * 1024;
 const SNIPPET: usize = 320;
 
-pub(crate) struct Index(pub(crate) Connection);
+pub(crate) struct Index(
+    pub(crate) Connection,
+    #[cfg(feature = "timeline-content")] Content,
+);
+
+#[cfg(feature = "timeline-content")]
+#[derive(Default)]
+struct Content {
+    home: PathBuf,
+    reader: Option<super::content::AgyReader>,
+}
 
 use crate::stats;
 
@@ -83,6 +93,22 @@ struct Cursor {
 }
 
 impl Index {
+    fn new(conn: Connection, _home: &Path) -> Self {
+        Self(
+            conn,
+            #[cfg(feature = "timeline-content")]
+            Content {
+                home: _home.to_owned(),
+                ..Default::default()
+            },
+        )
+    }
+
+    #[cfg(feature = "timeline-content")]
+    pub(crate) fn agy_reader(&mut self) -> &mut Option<super::AgyReader> {
+        &mut self.1.reader
+    }
+
     pub(crate) fn exists(home: &Path) -> bool {
         home.join("history").join(DB).is_file()
     }
@@ -178,7 +204,7 @@ impl Index {
                 [],
             )?;
         }
-        let mut index = Self(conn);
+        let mut index = Self::new(conn, home);
         index.compact_legacy()?;
         Ok(index)
     }
@@ -202,7 +228,7 @@ impl Index {
         )?;
         conn.busy_timeout(std::time::Duration::from_millis(750))?;
         conn.execute_batch("PRAGMA temp_store=MEMORY")?;
-        Ok(Self(conn))
+        Ok(Self::new(conn, home))
     }
 
     pub(crate) fn remove(&mut self, ids: &[String]) -> anyhow::Result<()> {
@@ -328,7 +354,13 @@ impl Index {
                 return Ok((false, false));
             }
         };
-        let (changed, more) = index_source(&tx, &session.session_id, &mut stamp)?;
+        let (changed, more) = index_source(
+            &tx,
+            session,
+            &mut stamp,
+            #[cfg(feature = "timeline-content")]
+            &mut self.1,
+        )?;
         if changed {
             bump(&tx)?;
         }
@@ -468,7 +500,13 @@ fn remember(
     Ok(())
 }
 
-fn index_source(tx: &Transaction<'_>, id: &str, stamp: &mut Stamp) -> anyhow::Result<(bool, bool)> {
+fn index_source(
+    tx: &Transaction<'_>,
+    session: &Session,
+    stamp: &mut Stamp,
+    #[cfg(feature = "timeline-content")] content: &mut Content,
+) -> anyhow::Result<(bool, bool)> {
+    let id = session.session_id.as_str();
     let previous: Option<(Vec<u8>, Vec<u8>)> = tx
         .query_row(
             "SELECT stamp, checkpoint FROM sources WHERE session_id=?1",
@@ -529,7 +567,19 @@ fn index_source(tx: &Transaction<'_>, id: &str, stamp: &mut Stamp) -> anyhow::Re
         };
         let mut retry_reset = true;
         loop {
-            let (items, continuing) = match watch.index_batch(&stamp.path) {
+            #[cfg(feature = "timeline-content")]
+            {
+                watch.content = content.reader.take();
+                if !watch.enable_content(&content.home, session) {
+                    watch.disable_content();
+                }
+            }
+            let batch = watch.index_batch(&stamp.path);
+            #[cfg(feature = "timeline-content")]
+            {
+                content.reader = watch.content.take();
+            }
+            let (items, continuing) = match batch {
                 Ok(batch) => batch,
                 Err(agy::Error::Reset) if retry_reset => {
                     retry_reset = false;
@@ -583,6 +633,10 @@ fn index_source(tx: &Transaction<'_>, id: &str, stamp: &mut Stamp) -> anyhow::Re
             reset = clear(tx, id)?;
             scan = stats::Scan::default();
         }
+        // The native checkpoint restores the reducer and validates the
+        // byte anchor. Bind a fresh content cursor to that line boundary.
+        #[cfg(feature = "timeline-content")]
+        transcript.enable_content(&content.home, session);
         transcript.usage = Some(Vec::new());
         // Publish a giant JSONL in chunks. If a physical record spans the
         // boundary, extend just far enough to make progress on that record.

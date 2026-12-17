@@ -1,7 +1,7 @@
-"""Replay published 0.2.0 and 0.3.0 metadata checkpoints on registry 0.3.1.
+"""Replay published 0.2.0, 0.3.0 and 0.3.1 metadata checkpoints on registry 0.3.2.
 
 Run with Python 3.12+ in a disposable home with an offline Cargo cache.
-The 0.3.1 archive includes the external Rust consumer and its agy schema.
+The 0.3.2 archive includes the external Rust consumer and its agy schema.
 Never load a local checkout or copy files from a user's native profile.
 """
 import hashlib
@@ -17,8 +17,9 @@ SUMS = {
     "0.2.0": "2953a10c6bd7dbe50018829ae2f9ba8b68ca58f313a18ad63e2703658cb702cd",
     "0.3.0": "d826a2befa08dba737e096ee9a3c841d410a9a9dd7b9957fd4bc7f1a8e77fe00",
     "0.3.1": "fe706784166a572fa73726bda9e358c8fd5fe0b4a4179e0494241960d665d020",
+    "0.3.2": "72fa7d02e611ac8aba48c066966a83226f4f202a743039484b1d541953aa6514",
 }
-NEW = "0.3.1"
+NEW = "0.3.2"
 
 
 def consumer(root):
@@ -65,7 +66,7 @@ serde_json = "1"
 
 
 def main():
-    for old in ["0.2.0", "0.3.0"]:
+    for old in ["0.2.0", "0.3.0", "0.3.1"]:
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             consumer(root)

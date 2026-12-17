@@ -11,6 +11,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
+#[cfg(feature = "timeline-content")]
+use agentamer::transcript::{AgyFollow, ContentRecord, Error as ContentError};
 use chrono::{DateTime, Utc};
 use rusqlite::{
     Connection, ErrorCode, OpenFlags, OptionalExtension, Row, config::DbConfig, params,
@@ -26,6 +28,11 @@ pub(super) const SLOTS: u64 = 65_536;
 const ROWS_PER_POLL: i64 = 64;
 const MAX_STEP_BYTES: i64 = 8 * 1024 * 1024;
 const BUSY_TIMEOUT: Duration = Duration::from_millis(25);
+
+#[cfg(all(test, feature = "transcript-content"))]
+thread_local! {
+    pub(super) static POLL_ERROR: std::cell::Cell<Option<ContentError>> = const { std::cell::Cell::new(None) };
+}
 
 // Fingerprint of the version-1 table and column layout observed on 1.5.15.
 const SCHEMA: &str = "battle_mode_infos/idx:INTEGER:1,data:BLOB:0\n\
@@ -60,6 +67,8 @@ pub(crate) enum Error {
     Unsupported,
     Unreadable,
     Reset,
+    #[cfg(feature = "timeline-content")]
+    Content(ContentError),
 }
 
 impl Error {
@@ -329,6 +338,7 @@ pub(crate) fn page_for(
     cursor: Option<u64>,
     limit: usize,
     person: Option<&str>,
+    _view: Option<(&Path, &Session)>,
 ) -> Result<Page> {
     let stamp = Stamp::read(path)?;
     let db = open(path, stamp)?;
@@ -347,7 +357,19 @@ pub(crate) fn page_for(
         Direction::Before => item.seq < pivot,
         Direction::After => item.seq > pivot,
     };
-    let (mut items, more) = collect(&tx, lo, hi, last_first, limit, keep)?;
+    #[cfg(feature = "timeline-content")]
+    let reader =
+        _view.and_then(|(home, session)| super::content::open(home, session, stamp.main.id));
+    #[cfg(feature = "timeline-content")]
+    let mut content = reader
+        .as_ref()
+        .map(|r| super::content::Agy::new(r, last_first));
+    let (mut items, more) = collect(&tx, lo, hi, last_first, limit, keep, |_step| {
+        #[cfg(feature = "timeline-content")]
+        if let Some(scan) = &mut content {
+            scan.project(_step.idx, &mut _step.items);
+        }
+    })?;
     if last_first {
         items.reverse();
     }
@@ -360,15 +382,21 @@ pub(crate) fn page_for(
         Direction::Tail => false,
         Direction::Before => {
             let last = items.last().map_or(pivot, |i| i.seq);
-            !collect(&tx, index(last).max(0), i64::MAX, false, 1, |i| {
-                i.seq > last
-            })?
+            !collect(
+                &tx,
+                index(last).max(0),
+                i64::MAX,
+                false,
+                1,
+                |i| i.seq > last,
+                |_| {},
+            )?
             .0
             .is_empty()
         }
         Direction::After => {
             let first = items.first().map_or(pivot, |i| i.seq);
-            !collect(&tx, 0, index(first), true, 1, |i| i.seq < first)?
+            !collect(&tx, 0, index(first), true, 1, |i| i.seq < first, |_| {})?
                 .0
                 .is_empty()
         }
@@ -404,6 +432,7 @@ fn collect(
     descending: bool,
     limit: usize,
     keep: impl Fn(&TimelineItem) -> bool,
+    mut project: impl FnMut(&mut Step),
 ) -> Result<(Vec<TimelineItem>, bool)> {
     let order = if descending { "DESC" } else { "ASC" };
     let mut query = db.prepare(&format!(
@@ -414,6 +443,7 @@ fn collect(
     let mut size = 0;
     while let Some(row) = rows.next()? {
         let mut step = Step::read(row)?;
+        project(&mut step);
         if descending {
             step.items.reverse();
         }
@@ -446,6 +476,20 @@ pub(crate) struct Watch {
     anchor: Option<Anchor>,
     pending: BTreeMap<i64, Vec<TimelineItem>>,
     queued: VecDeque<TimelineItem>,
+    #[cfg(feature = "timeline-content")]
+    #[serde(skip)]
+    pub(super) content: Option<super::content::AgyReader>,
+    #[cfg(feature = "timeline-content")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    follow: Option<AgyFollow>,
+    // Keep one failure episode across search slices, without storing
+    // the error, its source, or any transcript text.
+    #[cfg(feature = "timeline-content")]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    native_fallback: bool,
+    #[cfg(feature = "timeline-content")]
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    recent: BTreeMap<i64, Recent>,
 }
 
 impl Watch {
@@ -474,7 +518,42 @@ impl Watch {
             anchor: None,
             pending,
             queued: VecDeque::new(),
+            #[cfg(feature = "timeline-content")]
+            content: None,
+            #[cfg(feature = "timeline-content")]
+            follow: None,
+            #[cfg(feature = "timeline-content")]
+            native_fallback: false,
+            #[cfg(feature = "timeline-content")]
+            recent: BTreeMap::new(),
         })
+    }
+
+    // Only person-authorized views call this. Delivery uses open() alone.
+    #[cfg(feature = "timeline-content")]
+    pub(crate) fn enable_content(&mut self, home: &Path, session: &Session) -> bool {
+        // Finish a split batch natively. A later source change can rejoin
+        // from the committed high index without replaying the failed scan.
+        if self.native_fallback && (self.stamp.is_none() || !self.queued.is_empty()) {
+            return false;
+        }
+        self.content =
+            super::content::AgyReader::authorized(home, session, self.id, self.content.take());
+        if self.content.is_some()
+            && self.follow.is_none()
+            && self.high >= 0
+            && !self.native_fallback
+        {
+            self.stamp = None;
+        }
+        self.content.is_some()
+    }
+
+    #[cfg(feature = "timeline-content")]
+    pub(crate) fn disable_content(&mut self) {
+        self.content = None;
+        self.follow = None;
+        self.recent.clear();
     }
 
     pub(crate) fn updates(&mut self, path: &Path) -> Result<Vec<TimelineItem>> {
@@ -485,11 +564,34 @@ impl Watch {
         if stamp.main.id != self.id {
             return Err(Error::Reset);
         }
-        while self.queued.is_empty() && self.stamp != Some(stamp) {
+        #[cfg(feature = "timeline-content")]
+        let check_queue = self.content.is_some();
+        #[cfg(not(feature = "timeline-content"))]
+        let check_queue = false;
+        while (self.queued.is_empty() || check_queue) && self.stamp != Some(stamp) {
             match self.read_changes(stamp) {
+                Ok(()) if !self.queued.is_empty() => break,
                 Ok(()) => {}
                 // Do not reset a watch on transient writer contention.
                 Err(Error::Busy) => return Ok(Vec::new()),
+                #[cfg(feature = "timeline-content")]
+                Err(Error::Content(ContentError::Reset))
+                    if self.follow.as_ref().and_then(AgyFollow::step).is_some() =>
+                {
+                    // An established edge was invalidated. Watch must
+                    // reconnect and search must rebuild this source.
+                    return Err(Error::Reset);
+                }
+                #[cfg(feature = "timeline-content")]
+                Err(Error::Content(reason)) => {
+                    // The projection failed before any batch state was
+                    // committed. Discard partial work and retry natively.
+                    if !self.native_fallback {
+                        tracing::warn!(?reason, "agy content read failed, using the native reader");
+                    }
+                    self.native_fallback = true;
+                    self.disable_content();
+                }
                 Err(error) => return Err(error),
             }
         }
@@ -508,7 +610,11 @@ impl Watch {
     pub(super) fn index_batch(&mut self, path: &Path) -> Result<(Vec<TimelineItem>, bool)> {
         let prior = self.high;
         let items = self.updates(path)?;
-        let more = !self.queued.is_empty() || (self.stamp.is_none() && self.high > prior);
+        // A full SQL batch can span several IPC frames. Draining its last
+        // frame leaves high unchanged, but the next batch is still due.
+        // Busy with no progress must still yield to a later pass.
+        let more = (!self.queued.is_empty() || self.stamp.is_none())
+            && (self.high > prior || !items.is_empty());
         Ok((items, more))
     }
 
@@ -519,77 +625,223 @@ impl Watch {
             return Err(Error::Reset);
         }
         let mut point = tx.prepare(&format!("SELECT {STEP_FIELDS} FROM steps WHERE idx = ?1"))?;
-        let mut changed = BTreeMap::new();
-        let mut pending = self.pending.clone();
+        let mut read = |idx| {
+            let mut rows = point.query([idx])?;
+            Step::read(rows.next()?.ok_or(Error::Reset)?)
+        };
+        let mut batch = BTreeMap::new();
         let mut anchor = self.anchor.clone();
         if self.high >= 0 {
-            let mut rows = point.query([self.high])?;
-            let last = Step::read(rows.next()?.ok_or(Error::Reset)?)?;
-            if anchor
-                .as_ref()
-                .is_some_and(|anchor| *anchor != last.anchor())
-            {
+            let last = read(self.high)?;
+            if anchor.as_ref().is_some_and(|old| *old != last.anchor()) {
                 return Err(Error::Reset);
-            }
-            if anchor.is_none() {
-                // Re-send the cursor row in case it changed between the page
-                // and subscription. The consumer merges by seq.
-                changed.extend(last.items.iter().cloned().map(|item| (item.seq, item)));
-                if proto::running(last.status) {
-                    pending
-                        .entry(last.idx)
-                        .or_insert_with(|| last.items.clone());
-                }
             }
             anchor = Some(last.anchor());
+            if self.anchor.is_none() || self.pending.contains_key(&last.idx) {
+                batch.insert(last.idx, last);
+            }
         }
-        for (&idx, old) in &self.pending {
-            let mut rows = point.query([idx])?;
-            let step = Step::read(rows.next()?.ok_or(Error::Reset)?)?;
-            if old
-                .iter()
-                .any(|old| !step.items.iter().any(|item| old.seq == item.seq))
-            {
-                return Err(Error::Reset);
-            }
-            if step.items != *old {
-                changed.extend(step.items.iter().cloned().map(|item| (item.seq, item)));
-            }
-            if proto::running(step.status) {
-                pending.insert(idx, step.items);
-            } else {
-                pending.remove(&idx);
+        for &idx in self.pending.keys() {
+            if idx != self.high {
+                batch.insert(idx, read(idx)?);
             }
         }
 
-        let mut query = tx.prepare(&format!(
-            "SELECT {STEP_FIELDS} FROM steps WHERE idx > ?1 ORDER BY idx LIMIT ?2"
-        ))?;
-        let mut rows = query.query(params![self.high, ROWS_PER_POLL])?;
-        let mut scanned = 0;
+        // The native snapshot fixes the upper bound. A split frame can
+        // receive revisions but must not run ahead of its queued rows.
         let mut high = self.high;
-        while let Some(row) = rows.next()? {
-            let step = Step::read(row)?;
-            scanned += 1;
-            high = step.idx;
-            anchor = Some(step.anchor());
-            if proto::running(step.status) {
-                pending.insert(step.idx, step.items.clone());
+        let mut next_stamp = None;
+        if self.queued.is_empty() {
+            let mut query = tx.prepare(&format!(
+                "SELECT {STEP_FIELDS} FROM steps WHERE idx > ?1 ORDER BY idx LIMIT ?2"
+            ))?;
+            let mut rows = query.query(params![self.high, ROWS_PER_POLL])?;
+            let mut scanned = 0;
+            while let Some(row) = rows.next()? {
+                let step = Step::read(row)?;
+                scanned += 1;
+                high = step.idx;
+                anchor = Some(step.anchor());
+                batch.insert(high, step);
             }
-            changed.extend(
-                step.items
-                    .into_iter()
-                    .filter(|item| item.seq > self.after)
-                    .map(|item| (item.seq, item)),
-            );
+            next_stamp = (scanned < ROWS_PER_POLL).then_some(stamp);
         }
-        self.stamp = (scanned < ROWS_PER_POLL).then_some(stamp);
+
+        #[cfg(feature = "timeline-content")]
+        let follow = if let Some(reader) = &self.content {
+            let next = self.project_changes(reader, high, &mut batch, read)?;
+            // poll_agy uses another connection. Never checkpoint a newer
+            // follow alongside items from an older SQL snapshot.
+            if Stamp::read(&self.path)? != stamp {
+                return Err(Error::Busy);
+            }
+            Some(next)
+        } else {
+            None
+        };
+
+        let mut changed = BTreeMap::new();
+        let mut pending = BTreeMap::new();
+        for (idx, step) in &batch {
+            let mut emit = *idx > self.high || (*idx == self.high && self.anchor.is_none());
+            if let Some(old) = self.pending.get(idx) {
+                if old
+                    .iter()
+                    .any(|old| !step.items.iter().any(|item| old.seq == item.seq))
+                {
+                    return Err(Error::Reset);
+                }
+                emit = *old != step.items;
+            }
+            #[cfg(feature = "timeline-content")]
+            if let Some(old) = self.recent.get(idx) {
+                // A replacement can update a slot, but the Watch protocol
+                // cannot retract one. Rebuild on a layout change.
+                if old.slots != slots(step) {
+                    return Err(Error::Reset);
+                }
+                emit = old.items != step.items;
+            }
+            if emit {
+                changed.extend(
+                    step.items
+                        .iter()
+                        .filter(|item| *idx <= self.high || item.seq > self.after)
+                        .cloned()
+                        .map(|item| (item.seq, item)),
+                );
+            }
+            if proto::running(step.status) {
+                pending.insert(*idx, step.items.clone());
+            }
+        }
+        #[cfg(feature = "timeline-content")]
+        if let Some(follow) = follow {
+            // Mirror the default last-two window. In-flight rows already
+            // have their own replacement logic, irrespective of age.
+            self.recent.retain(|idx, _| !pending.contains_key(idx));
+            for (idx, step) in batch.into_iter().rev().take(2) {
+                if !pending.contains_key(&idx) {
+                    self.recent.insert(
+                        idx,
+                        Recent {
+                            slots: slots(&step),
+                            items: step.items,
+                        },
+                    );
+                }
+            }
+            while self.recent.len() > 2 {
+                self.recent.pop_first();
+            }
+            self.follow = Some(follow);
+            self.native_fallback = false;
+        }
+        self.stamp = next_stamp;
         self.high = high;
         self.anchor = anchor;
         self.pending = pending;
+        if !self.queued.is_empty() && !changed.is_empty() {
+            for item in self.queued.drain(..) {
+                changed.entry(item.seq).or_insert(item);
+            }
+        }
         self.queued.extend(changed.into_values());
         Ok(())
     }
+
+    #[cfg(feature = "timeline-content")]
+    fn project_changes(
+        &self,
+        reader: &super::content::AgyReader,
+        high: i64,
+        batch: &mut BTreeMap<i64, Step>,
+        mut read: impl FnMut(i64) -> Result<Step>,
+    ) -> Result<AgyFollow> {
+        use agentamer::transcript::Limits;
+        let Ok(through) = u64::try_from(high) else {
+            return Ok(AgyFollow::default());
+        };
+        // Allow at least one maximum-size pending step outside the window.
+        let limits = Limits {
+            records: ROWS_PER_POLL as usize,
+            record_bytes: MAX_STEP_BYTES as usize,
+            bytes: 2 * MAX_STEP_BYTES as usize,
+        };
+        let view = reader.native.content();
+        let mut follow = match (&self.follow, u64::try_from(self.high).ok()) {
+            (Some(saved), edge) if saved.step() == edge => saved.clone(),
+            (Some(_), _) => return Err(Error::Reset),
+            (None, Some(edge)) => view.agy_follow(Some(edge), limits)?,
+            (None, None) => AgyFollow::default(),
+        };
+        loop {
+            #[cfg(all(test, feature = "transcript-content"))]
+            if let Some(error) = POLL_ERROR.get() {
+                return Err(error.into());
+            }
+            let changes = view.poll_agy(&follow, Some(through), limits)?;
+            let (revised, new) = changes.records.split_at(changes.revised);
+            for records in revised.chunk_by(same_step).chain(new.chunk_by(same_step)) {
+                let idx = (records[0].event.position / 2) as i64;
+                let step = match batch.entry(idx) {
+                    std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+                    std::collections::btree_map::Entry::Vacant(entry) if idx <= self.high => {
+                        entry.insert(read(idx)?)
+                    }
+                    _ => return Err(Error::Reset),
+                };
+                super::content::project_agy(records, &mut step.items);
+            }
+            follow = changes.next;
+            if !changes.more {
+                return if follow.step() == Some(through) {
+                    Ok(follow)
+                } else {
+                    Err(Error::Reset)
+                };
+            }
+        }
+    }
+}
+
+#[cfg(feature = "timeline-content")]
+fn same_step(a: &ContentRecord, b: &ContentRecord) -> bool {
+    a.event.position / 2 == b.event.position / 2
+}
+
+#[cfg(feature = "timeline-content")]
+impl From<ContentError> for Error {
+    fn from(error: ContentError) -> Self {
+        match error {
+            ContentError::Busy => Self::Busy,
+            reason => Self::Content(reason),
+        }
+    }
+}
+
+// Keep recent bodies only in the live Watch. On search resume, the
+// database upsert deduplicates unchanged bodies. Save just slot positions
+// and search categories so a retraction also invalidates stale hits.
+#[cfg(feature = "timeline-content")]
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Recent {
+    slots: Vec<(u64, Option<u8>)>,
+    #[serde(skip)]
+    items: Vec<TimelineItem>,
+}
+
+#[cfg(feature = "timeline-content")]
+fn slots(step: &Step) -> Vec<(u64, Option<u8>)> {
+    step.items
+        .iter()
+        .map(|item| {
+            (
+                item.seq,
+                super::search::text(&item.kind).map(|(kind, _)| kind),
+            )
+        })
+        .collect()
 }
 
 #[derive(Default)]
@@ -859,7 +1111,7 @@ mod tests {
         .unwrap();
 
         // Initial page returns the in-flight partial reply at idx = 0.
-        let page = page_for(&db_path, Direction::Tail, None, 20, None).unwrap();
+        let page = page_for(&db_path, Direction::Tail, None, 20, None, None).unwrap();
         let after = page.items.last().unwrap().seq;
         let mut watch = Watch::open(db_path.clone(), after).unwrap();
         let _ = watch.updates(&db_path).unwrap();

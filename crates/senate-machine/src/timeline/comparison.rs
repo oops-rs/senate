@@ -63,15 +63,29 @@ impl Fixture {
     }
 
     fn page(&self, direction: TimelineDirection, cursor: Option<u64>, limit: usize) -> Page {
-        match self.session.runtime {
-            Runtime::Agy => {
-                agy::page_for(&self.path, direction, cursor, limit, Some("alex")).unwrap()
-            }
-            runtime => Transcript::open(self.path.clone(), runtime)
-                .unwrap()
-                .page_for(direction, cursor, limit, Some("alex"))
-                .unwrap(),
+        self.read_page(direction, cursor, limit, false)
+    }
+
+    fn read_page(
+        &self,
+        direction: TimelineDirection,
+        cursor: Option<u64>,
+        limit: usize,
+        staged: bool,
+    ) -> Page {
+        let view = staged.then_some((self.home.path(), &self.session));
+        if self.session.runtime == Runtime::Agy {
+            return agy::page_for(&self.path, direction, cursor, limit, Some("alex"), view)
+                .unwrap();
         }
+        let mut transcript = Transcript::open(self.path.clone(), self.session.runtime).unwrap();
+        #[cfg(feature = "timeline-content")]
+        if let Some((home, session)) = view {
+            assert!(transcript.enable_content(home, session));
+        }
+        transcript
+            .page_for(direction, cursor, limit, Some("alex"))
+            .unwrap()
     }
 }
 
@@ -80,7 +94,7 @@ impl Fixture {
 // page, including turn previews, and derive the same search bodies in memory.
 // Generation, warm file-cache effects and process setup are outside timing.
 // Run with --ignored --exact timeline::comparison::measure --nocapture and
-// SENATE_BENCH_RUNTIME=codex|claude|agy, SENATE_BENCH_READER=legacy|content.
+// SENATE_BENCH_RUNTIME=codex|claude|agy, SENATE_BENCH_READER=legacy|staged|content.
 #[test]
 #[ignore = "synthetic release measurement"]
 fn measure() {
@@ -99,6 +113,8 @@ fn measure() {
     let start = Instant::now();
     let page = match reader.as_str() {
         "legacy" => f.page(TimelineDirection::Tail, None, MAX_ITEMS),
+        #[cfg(feature = "transcript-content")]
+        "staged" => f.read_page(TimelineDirection::Tail, None, MAX_ITEMS, true),
         #[cfg(feature = "transcript-content")]
         "content" => {
             let mut view = content::Shadow::open(&f).unwrap();
@@ -121,4 +137,24 @@ fn measure() {
         assert!(*kind == 0 && *body == format!("{i:04}{}", "x".repeat(4092)));
     }
     println!("runtime={runtime:?} reader={reader} count={count} micros={micros}");
+}
+
+#[test]
+fn draining_a_split_agy_frame_does_not_exhaust_the_next_sql_page() {
+    let f = Fixture::new(Runtime::Agy);
+    let large = "z".repeat(62000);
+    for i in 0..64 {
+        f.prompt(i, if i < 21 { &large } else { "small" });
+    }
+    f.prompt(64, "beyond");
+    let mut watch = agy::Watch::open(f.path.clone(), 0).unwrap();
+    let mut items = Vec::new();
+    loop {
+        let (frame, more) = watch.index_batch(&f.path).unwrap();
+        items.extend(frame);
+        if !more {
+            break;
+        }
+    }
+    assert_eq!(items.len(), 65);
 }
