@@ -1050,14 +1050,19 @@ pub fn footer(event: &Event, me: &Reader, locale: Locale) -> Option<String> {
     };
     let escalate = format!("mcp__senate__escalate(thread={root}, to=…)");
     if let Some(auth) = verified_execution_grant(event, me) {
-        if let Some(plan) = event.meta.get(meta::DELEGATION_PLAN)
+        if let Some(budget) = event
+            .meta
+            .get(meta::DELEGATION_BUDGET)
+            .and_then(|v| serde_json::from_value::<senate_core::DelegationBudget>(v.clone()).ok())
             && matches!(auth.mode, senate_core::ExecutionAuthMode::Direct)
         {
             let committee = &event.committee;
-            let example = serde_json::json!({"committee":committee,"parent":root,"slot":0});
+            let example = serde_json::json!({"committee":committee,"parent":root});
+            let limit = budget.limit;
+            let until = budget.expires_at;
             return Some(locale.pick(
-                format!("↳ 本人已批准 #{root} 和下列子任务。仅按计划使用 ask(request=true) 或 spawn，传入 delegation={example}，slot 从 0 开始，body 或 prompt 必须与计划完全一致。启动会话仍需独立权限。完成后用 {answer} 回复。\n{plan}"),
-                format!("↳ Person approved #{root} and the listed child requests. Use ask(request=true) or spawn with delegation={example}, a zero-based slot and the exact approved body or prompt. Spawn still requires independent permission. Report with {answer}.\n{plan}"),
+                format!("↳ 本人已批准 #{root}。在 {until} 前，Chair 可在原任务范围内向同一人名下的本委员会成员委派最多 {limit} 项工作。用 ask(request=true) 或 spawn，传入 delegation={example}。启动会话仍需独立权限。完成后用 {answer} 回复。"),
+                format!("↳ A person approved #{root}. Until {until}, the chair can delegate up to {limit} requests within this task to local workers of the same owner. Use ask(request=true) or spawn with delegation={example}. Spawn still requires independent permission. Report with {answer}."),
             ));
         }
         let (via, note) = execution_auth_words(&auth, locale);

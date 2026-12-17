@@ -1,10 +1,10 @@
-//! Explicit one-level work plans. Only the authenticated server issues a
+//! Bounded one-level delegation. Only the authenticated server issues a
 //! delegated execution envelope. A displayed parent link is never a grant.
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    Address, Event, EventId, ExecutionAuthMode, ExecutionAuthPayload, Name, SenatorName, Seq, meta,
+    Address, Event, EventId, ExecutionAuthMode, ExecutionAuthPayload, Name, SenatorName, Seq,
 };
 
 /// Display-only link, also present on a child that still needs approval.
@@ -13,35 +13,45 @@ pub struct Delegation {
     pub parent: Seq,
     pub parent_id: EventId,
     pub scope: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slot: Option<u8>,
     pub expires_at: DateTime<Utc>,
 }
 
-/// The person approves exact work once per slot. An as-yet unnamed worker
-/// requires an explicit choice of any local seat belonging to that person.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case", deny_unknown_fields)]
-pub enum Worker {
-    Seat(SenatorName),
-    AnyOwned,
-}
+pub const DEFAULT_LIMIT: u8 = 8;
+pub const DEFAULT_TTL_SECS: u32 = 86_400;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Work {
-    pub scope: String,
-    pub body: String,
-    pub worker: Worker,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct DelegationPlan {
-    pub children: Vec<Work>,
+/// The server stamps this on a direct grant. Limits are immutable, even if
+/// the server policy changes before a retry or after a restart.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DelegationBudget {
+    pub limit: u8,
     pub expires_at: DateTime<Utc>,
+}
+
+/// What the person was shown. This is a ceiling on an authorization,
+/// never enough by itself to issue a grant.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuthorizationPreview {
+    pub root_id: EventId,
+    pub budget: Option<DelegationBudget>,
+}
+
+/// A historical receipt in the parent thread. The child root, not this
+/// display record, occupies the slot.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DelegationUsage {
+    pub grant_id: EventId,
+    pub child: Seq,
+    pub worker: SenatorName,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slot: Option<u8>,
+    pub used: u8,
+    pub remaining: u8,
 }
 
 /// The current result of a server-side delivery check. Never persisted by
-/// receivers. The parent decision itself also needs checking before handoff.
+/// receivers. Revoking delegation leaves the direct parent approval intact.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DelegationPermit {
     pub event_id: EventId,
@@ -54,12 +64,6 @@ pub struct DelegationPermit {
 pub fn grant_id(event: &Event) -> Option<EventId> {
     match ExecutionAuthPayload::of(event)?.mode {
         ExecutionAuthMode::Delegated { grant_id, .. } => Some(grant_id),
-        ExecutionAuthMode::Direct
-            if event.meta.contains_key(meta::DELEGATION_PLAN)
-                && ExecutionAuthPayload::grant_of(event).is_some() =>
-        {
-            Some(event.id.clone())
-        }
         _ => None,
     }
 }

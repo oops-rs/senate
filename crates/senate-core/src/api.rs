@@ -248,6 +248,10 @@ pub fn batch_context_path(committee: &CommitteeId) -> String {
     format!("/v1/committees/{committee}/batch-context")
 }
 
+pub fn delegation_preview_path(committee: &CommitteeId, seq: Seq) -> String {
+    format!("/v1/committees/{committee}/delegation/preview?seq={seq}")
+}
+
 /// Validate a queued delegation against the committee writer at handover.
 pub fn delegation_path(committee: &CommitteeId, seq: Seq) -> String {
     format!("/v1/committees/{committee}/delegation?seq={seq}")
@@ -1285,13 +1289,13 @@ pub enum ThreadOperation {
         #[serde(default)]
         refuse: bool,
     },
-    AuthorizeDelegation {
-        plan: crate::DelegationPlan,
+    /// A normal approval capped by the terms shown at confirmation.
+    ConfirmAuthorization {
+        preview: crate::delegation::AuthorizationPreview,
     },
     RevokeDelegation,
     Delegate {
         worker: crate::SenatorName,
-        slot: u8,
         body: String,
     },
     Assign {
@@ -1321,7 +1325,7 @@ impl ThreadOperation {
                 authorize: true,
                 ..
             } | Self::Authorize { .. }
-                | Self::AuthorizeDelegation { .. }
+                | Self::ConfirmAuthorization { .. }
                 | Self::RevokeDelegation
         )
     }

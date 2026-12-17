@@ -1,4 +1,4 @@
-//! The same two local assignments with an ordinary and a scoped approval.
+//! A direct approval of a chair request can cover bounded local assignments.
 #![allow(clippy::unwrap_used)]
 #[path = "support/common.rs"]
 mod common;
@@ -10,7 +10,7 @@ use senate_core::{
     Address, Event, EventId, ExecutionAuthPayload, Hub, Kind, NewEvent, Seq, TriagePayload,
     TriageVerdict, api::AppendResponse, meta,
 };
-use senate_log::MemoryStore;
+use senate_log::{LogStore, MemoryStore};
 use serde_json::{Value, json};
 use std::sync::Arc;
 
@@ -47,21 +47,11 @@ fn approval(seq: Seq) -> NewEvent {
         json!({"action":"authorize","refuse":false}),
     )
 }
-fn plan(seq: Seq) -> NewEvent {
-    command(
-        seq,
-        person_addr("alice"),
-        json!({"action":"authorize_delegation","plan":{
-            "expires_at":Utc::now()+Duration::hours(1),
-            "children":[{"scope":"SDK","body":"test SDK","worker":{"seat":"existing"}},{"scope":"GUI","body":"test GUI","worker":"any_owned"}]
-        }}),
-    )
-}
-fn assign(seq: Seq, slot: u8, worker: &str, body: &str) -> NewEvent {
+fn assign(seq: Seq, worker: &str, body: &str) -> NewEvent {
     command(
         seq,
         agent_addr("lead"),
-        json!({"action":"delegate","worker":worker,"slot":slot,"body":body}),
+        json!({"action":"delegate","worker":worker,"body":body}),
     )
 }
 async fn parent(s: &TestServer) -> Event {
@@ -101,18 +91,14 @@ async fn two_workers_need_three_ordinary_approvals_or_one_bounded_approval() {
     for scoped in [false, true] {
         let s = start(Arc::new(MemoryStore::new())).await;
         let root = parent(&s).await;
-        let decision = if scoped {
-            plan(root.seq)
-        } else {
-            approval(root.seq)
-        };
+        let decision = approval(root.seq);
         post(&s, &decision).await;
         assert!(post(&s, &decision).await.duplicate);
         assert!(s.heartbeat(ALICE, "fresh").await.status().is_success());
         let mut roots = vec![root.seq];
         for (slot, worker, body) in [(0, "existing", "test SDK"), (1, "fresh", "test GUI")] {
             let req = if scoped {
-                assign(root.seq, slot, worker, body)
+                assign(root.seq, worker, body)
             } else {
                 NewEvent::new(committee(), Kind::Request, agent_addr("lead"), body)
                     .to(agent_addr(worker))
@@ -122,6 +108,7 @@ async fn two_workers_need_three_ordinary_approvals_or_one_bounded_approval() {
             if scoped {
                 assert_eq!(child.meta["delegation"]["parent"], json!(root.seq));
                 assert_eq!(child.meta["delegation"]["parent_id"], json!(root.id));
+                assert_eq!(child.meta["delegation"]["slot"], slot);
                 assert_eq!(
                     child.meta[meta::EXECUTION_AUTH]["mode"]["kind"],
                     "delegated"
@@ -151,13 +138,39 @@ async fn two_workers_need_three_ordinary_approvals_or_one_bounded_approval() {
 
 #[tokio::test]
 async fn never_accept_client_delegation_keys_or_upgrade_old_grants() {
-    let s = start(Arc::new(MemoryStore::new())).await;
+    let store = Arc::new(MemoryStore::new());
+    let s = start(store.clone()).await;
     let root = parent(&s).await;
-    post(&s, &approval(root.seq)).await;
+    // Replay the shape of a direct grant from before budgets existed.
+    let old = NewEvent::new(
+        committee(),
+        Kind::Note,
+        person_addr("alice"),
+        "Execution authorized for this request.",
+    )
+    .in_thread(root.seq)
+    .with_id(ExecutionAuthPayload::grant_id(&root))
+    .with_to(root.to.clone())
+    .with_meta(
+        meta::EXECUTION_AUTH,
+        ExecutionAuthPayload {
+            authorized_by: "alice".parse().unwrap(),
+            mode: senate_core::ExecutionAuthMode::Direct,
+            note: None,
+            target_event_id: Some(root.id.clone()),
+        }
+        .value(),
+    );
+    s.running.shutdown().await.unwrap();
+    store.append(old).await.unwrap();
+    let s = start(store).await;
+    let replay = post(&s, &approval(root.seq)).await;
+    assert!(replay.duplicate && !replay.event.meta.contains_key("delegation_budget"));
     for key in [
         "delegation",
         "delegation_pending",
-        "delegation_plan",
+        "delegation_budget",
+        "delegation_usage",
         "delegation_revoked",
     ] {
         let forged = NewEvent::new(committee(), Kind::Request, agent_addr("lead"), "test SDK")
@@ -170,13 +183,7 @@ async fn never_accept_client_delegation_keys_or_upgrade_old_grants() {
         );
     }
     assert!(
-        !s.post_event(ALICE, &plan(root.seq))
-            .await
-            .status()
-            .is_success()
-    );
-    assert!(
-        !s.post_event(ALICE, &assign(root.seq, 0, "existing", "test SDK"))
+        !s.post_event(ALICE, &assign(root.seq, "existing", "test SDK"))
             .await
             .status()
             .is_success()
@@ -184,27 +191,18 @@ async fn never_accept_client_delegation_keys_or_upgrade_old_grants() {
 }
 
 #[tokio::test]
-async fn unverified_scope_parks_and_no_delegation_to_grandchildren() {
+async fn no_delegation_to_grandchildren_or_by_other_seats() {
     let s = start(Arc::new(MemoryStore::new())).await;
     let root = parent(&s).await;
-    post(&s, &plan(root.seq)).await;
-    for req in [
-        assign(root.seq, 0, "existing", "publish"),
-        assign(root.seq, 7, "existing", "test SDK"),
-    ] {
-        let child = post(&s, &req).await.event;
-        parked(&s, &child).await;
-        assert_eq!(child.meta["delegation"]["parent"], json!(root.seq));
-        post(&s, &approval(child.seq)).await;
-    }
-    let child = post(&s, &assign(root.seq, 0, "existing", "test SDK"))
+    post(&s, &approval(root.seq)).await;
+    let child = post(&s, &assign(root.seq, "existing", "test SDK"))
         .await
         .event;
-    let mut grandchild = assign(child.seq, 0, "lead", "test SDK");
+    let mut grandchild = assign(child.seq, "lead", "test SDK");
     grandchild.from = agent_addr("existing");
-    let mut impostor = assign(root.seq, 0, "existing", "test SDK");
+    let mut impostor = assign(root.seq, "existing", "test SDK");
     impostor.from = agent_addr("fresh");
-    for bad in [grandchild, impostor, plan(child.seq), approval(child.seq)] {
+    for bad in [grandchild, impostor, approval(child.seq)] {
         assert!(!s.post_event(ALICE, &bad).await.status().is_success());
     }
 }
@@ -214,10 +212,10 @@ async fn one_slot_one_root_even_concurrently_and_revoke_survives_restart() {
     let store = Arc::new(MemoryStore::new());
     let s = start(store.clone()).await;
     let root = parent(&s).await;
-    let decision = plan(root.seq);
+    let decision = approval(root.seq);
     let grant = post(&s, &decision).await.event;
-    let req = assign(root.seq, 0, "existing", "test SDK");
-    let other = req.clone().with_id(EventId::new());
+    let req = assign(root.seq, "existing", "test SDK");
+    let other = req.clone();
     let (a, b) = tokio::join!(post(&s, &req), post(&s, &other));
     assert_ne!(a.duplicate, b.duplicate);
     assert_eq!(a.event, b.event);
@@ -242,16 +240,16 @@ async fn one_slot_one_root_even_concurrently_and_revoke_survives_restart() {
     // the operation's fresh checks. Even a duplicate must be refused.
     let pending: NewEvent = serde_json::from_value(json!(a.event)).unwrap();
     assert!(s.running.hub.append(pending).await.is_err());
-    for retry in [req, decision, assign(root.seq, 1, "existing", "test GUI")] {
+    for retry in [req, assign(root.seq, "existing", "test GUI")] {
         assert!(!s.post_event(ALICE, &retry).await.status().is_success());
     }
 }
 
 #[tokio::test]
-async fn scope_mismatch_requires_a_person_even_with_an_independent_seat_grant() {
+async fn ninth_requires_a_person_even_with_an_independent_seat_grant() {
     let s = start(Arc::new(MemoryStore::new())).await;
     let root = parent(&s).await;
-    post(&s, &plan(root.seq)).await;
+    post(&s, &approval(root.seq)).await;
     let grant=NewEvent::new(committee(),Kind::Note,person_addr("alice"),"grant").with_meta(meta::SEAT_GRANT,json!({
         "committee":committee(),"target_seat":"existing","granted_by":"alice","grantee":"alice","include_their_agents":true
     }));
@@ -269,10 +267,40 @@ async fn scope_mismatch_requires_a_person_even_with_an_independent_seat_grant() 
             .filter_map(TriagePayload::of)
             .any(|t| t.verdict == TriageVerdict::Agent)
     );
-    let mismatch = post(&s, &assign(root.seq, 0, "existing", "different work"))
+    let first = assign(root.seq, "existing", "initial idea");
+    let start = post(&s, &first).await.event;
+    for slot in 1..8 {
+        let child = post(
+            &s,
+            &assign(root.seq, "existing", &format!("dynamic {slot}")),
+        )
         .await
         .event;
+        assert_eq!(child.meta["delegation"]["slot"], slot);
+        assert!(active(&s, &child).await);
+    }
+    assert_eq!(post(&s, &first).await.event, start);
+    let ninth = assign(root.seq, "existing", "different work");
+    let mismatch = post(&s, &ninth).await.event;
     parked(&s, &mismatch).await;
+    assert!(post(&s, &ninth).await.duplicate);
+    let history = s.running.hub.thread(&committee(), root.seq).await.unwrap();
+    let usage: Vec<_> = history
+        .iter()
+        .filter_map(|e| e.meta.get("delegation_usage"))
+        .collect();
+    assert_eq!(usage.len(), 9);
+    for (i, u) in usage.iter().take(8).enumerate() {
+        assert_eq!(u["used"], i + 1);
+        assert_eq!(u["remaining"], 7 - i);
+        assert_eq!(u["slot"], i);
+    }
+    assert_eq!(usage[0]["child"], json!(start.seq));
+    assert_eq!(usage[8]["child"], json!(mismatch.seq));
+    assert_eq!(usage[8]["remaining"], 0);
+    assert!(usage[8].get("slot").is_none());
+    let direct = post(&s, &approval(mismatch.seq)).await.event;
+    assert!(!direct.meta.contains_key("delegation_budget"));
 }
 
 #[tokio::test]
@@ -292,22 +320,40 @@ async fn forwarded_parent_cannot_expand_to_other_owners_committees_or_roles() {
     .with_meta(meta::ACTED_BY, json!("alice"))
     .with_meta(meta::ORIGIN, origin.value());
     let root = post(&s, &request).await.event;
-    let mut foreign = plan(root.seq);
+    let mut foreign = approval(root.seq);
     foreign.from = person_addr("bob");
-    assert!(!s.post_event(BOB, &foreign).await.status().is_success());
-    let grant = post(&s, &plan(root.seq)).await.event;
+    // A different person's ordinary approval still has its old meaning.
+    // It cannot grant a budget for Alice's chair.
+    let foreign = s
+        .post_event(BOB, &foreign)
+        .await
+        .json::<AppendResponse>()
+        .await
+        .unwrap()
+        .event;
+    assert!(!foreign.meta.contains_key("delegation_budget"));
+    assert!(
+        !s.post_event(ALICE, &assign(root.seq, "existing", "test"))
+            .await
+            .status()
+            .is_success()
+    );
+    let root = post(&s, &request.clone().with_id(EventId::new()))
+        .await
+        .event;
+    let grant = post(&s, &approval(root.seq)).await.event;
     assert!(active(&s, &grant).await);
     assert!(s.heartbeat(BOB, "elsewhere").await.status().is_success());
-    for seat in ["lead", "elsewhere", "fresh", "alice"] {
+    for seat in ["lead", "elsewhere", "alice"] {
         assert!(
-            !s.post_event(ALICE, &assign(root.seq, 1, seat, "test GUI"))
+            !s.post_event(ALICE, &assign(root.seq, seat, "test GUI"))
                 .await
                 .status()
                 .is_success(),
             "{seat}"
         );
     }
-    let req = assign(root.seq, 0, "existing", "test SDK");
+    let req = assign(root.seq, "existing", "test SDK");
     let cross = s
         .request(
             Method::POST,
@@ -351,33 +397,316 @@ async fn forwarded_parent_cannot_expand_to_other_owners_committees_or_roles() {
     assert!(!active(&s, &grant).await);
     assert!(!active(&s, &child).await);
     assert!(!s.post_event(ALICE, &req).await.status().is_success());
+    s.running
+        .hub
+        .set_chair(&committee(), path("lead"))
+        .await
+        .unwrap();
+    assert!(
+        !active(&s, &child).await,
+        "reappointment cannot revive the old grant"
+    );
+    assert!(!s.post_event(ALICE, &req).await.status().is_success());
 }
 
 #[tokio::test]
-async fn reject_empty_oversized_and_expired_plans_before_the_decision() {
+async fn direct_chair_only_and_server_limits_are_durable() {
+    let store = Arc::new(MemoryStore::new());
+    let s = TestServer::start_configured(store.clone(), |c| {
+        c.roster.speaker = Some("senator::alice".parse().unwrap());
+        c.roster.agents = ["lead", "existing"].map(|a| seated(a, "alice")).into();
+        c.delegation.max_children = 1;
+        c.delegation.ttl_seconds = 300;
+    })
+    .await;
+    for seat in ["lead", "existing"] {
+        assert!(s.heartbeat(ALICE, seat).await.status().is_success());
+    }
+    let ordinary = NewEvent::new(committee(), Kind::Request, agent_addr("lead"), "one thing")
+        .to(agent_addr("existing"));
+    let task = post(&s, &ordinary).await.event;
+    let decision = post(&s, &approval(task.seq)).await.event;
+    assert!(!decision.meta.contains_key("delegation_budget"));
+    let root = parent(&s).await;
+    let now = Utc::now();
+    let decision = post(&s, &approval(root.seq)).await.event;
+    let budget = &decision.meta["delegation_budget"];
+    assert_eq!(budget["limit"], 1);
+    let deadline: chrono::DateTime<Utc> =
+        serde_json::from_value(budget["expires_at"].clone()).unwrap();
+    assert!(
+        deadline >= now + Duration::seconds(299) && deadline <= Utc::now() + Duration::seconds(300)
+    );
+    s.running.shutdown().await.unwrap();
+    let s = start(store).await;
+    assert_eq!(post(&s, &approval(root.seq)).await.event, decision);
+    let a = assign(root.seq, "existing", "work A");
+    let b = assign(root.seq, "existing", "work B");
+    let (a, b) = tokio::join!(post(&s, &a), post(&s, &b));
+    assert_ne!(active(&s, &a.event).await, active(&s, &b.event).await);
+    let held = if active(&s, &a.event).await { b } else { a };
+    parked(&s, &held.event).await;
+}
+
+#[tokio::test]
+async fn archive_and_takeover_stop_pending_children_and_all_retries() {
+    use senate_core::{StatusPayload, StatusState};
+    for takeover in [false, true] {
+        let s = start(Arc::new(MemoryStore::new())).await;
+        let root = parent(&s).await;
+        let approval = approval(root.seq);
+        let grant = post(&s, &approval).await.event;
+        let request = assign(root.seq, "existing", "pending");
+        let child = post(&s, &request).await.event;
+        assert!(active(&s, &child).await);
+        let mut status = StatusPayload::new(StatusState::Archived);
+        if takeover {
+            status = StatusPayload::new(StatusState::Suspended);
+            status.takeover = Some("alice".parse().unwrap());
+        }
+        let change = NewEvent::new(committee(), Kind::Status, person_addr("alice"), "")
+            .in_thread(root.seq)
+            .with_meta(meta::STATUS, status.value());
+        post(&s, &change).await;
+        assert!(!active(&s, &grant).await);
+        assert!(!active(&s, &child).await);
+        for retry in [request, assign(root.seq, "existing", "new")] {
+            assert!(!s.post_event(ALICE, &retry).await.status().is_success());
+        }
+    }
+}
+
+#[tokio::test]
+async fn unrelated_notes_cannot_block_approval_child_or_revocation() {
+    for collision in ["grant", "child", "revoke"] {
+        let s = start(Arc::new(MemoryStore::new())).await;
+        let root = parent(&s).await;
+        let unrelated = NewEvent::new(
+            committee(),
+            Kind::Note,
+            agent_addr("requester"),
+            "unrelated",
+        );
+        if collision == "grant" {
+            let note = unrelated
+                .clone()
+                .with_id(ExecutionAuthPayload::grant_id(&root));
+            assert!(s.post_event(BOB, &note).await.status().is_success());
+        }
+        let grant = post(&s, &approval(root.seq)).await.event;
+        if collision == "child" {
+            let note = unrelated.clone().with_id(EventId::derived(
+                grant.id.timestamp_ms(),
+                &format!("delegation:{}:0", grant.id),
+            ));
+            assert!(s.post_event(BOB, &note).await.status().is_success());
+        }
+        let req = assign(root.seq, "existing", "review");
+        let child = post(&s, &req).await.event;
+        assert!(active(&s, &child).await);
+        let changed = assign(root.seq, "existing", "different").with_id(req.id.clone());
+        assert_eq!(
+            s.post_event(ALICE, &changed).await.status(),
+            StatusCode::CONFLICT
+        );
+        if collision == "revoke" {
+            let note = unrelated.with_id(EventId::derived(
+                root.ts.timestamp_millis().cast_unsigned(),
+                &format!("revoke-delegation:{}:{}", root.id, grant.id),
+            ));
+            assert!(s.post_event(BOB, &note).await.status().is_success());
+        }
+        let revoke = command(
+            root.seq,
+            person_addr("alice"),
+            json!({"action":"revoke_delegation"}),
+        );
+        post(&s, &revoke).await;
+        assert!(!active(&s, &child).await);
+        assert!(post(&s, &revoke).await.duplicate);
+        assert!(post(&s, &approval(root.seq)).await.duplicate);
+        assert!(senate_core::delegation::grant_id(&grant).is_none());
+    }
+}
+
+#[tokio::test]
+async fn unrelated_participant_status_does_not_revoke_the_grant() {
     let s = start(Arc::new(MemoryStore::new())).await;
     let root = parent(&s).await;
-    let op = "thread_operation";
-    let mut decision = plan(root.seq);
-    let child = decision.meta[op]["plan"]["children"][0].clone();
-    for count in [0, 9] {
-        decision.meta[op]["plan"]["children"] = json!(vec![child.clone(); count]);
-        assert_eq!(
-            s.post_event(ALICE, &decision).await.status(),
-            StatusCode::BAD_REQUEST
-        );
-    }
-    decision.meta[op]["plan"]["children"] = json!([child]);
-    for at in [
-        Utc::now() - Duration::hours(1),
-        Utc::now() + Duration::hours(25),
+    post(&s, &approval(root.seq)).await;
+    let req = assign(root.seq, "existing", "review");
+    let child = post(&s, &req).await.event;
+    let status = senate_core::StatusPayload::new(senate_core::StatusState::Archived);
+    let note = NewEvent::new(committee(), Kind::Status, agent_addr("requester"), "")
+        .in_thread(root.seq)
+        .with_meta(meta::STATUS, status.value());
+    assert!(s.post_event(BOB, &note).await.status().is_success());
+    assert!(active(&s, &child).await);
+    assert!(post(&s, &req).await.duplicate);
+}
+
+#[tokio::test]
+async fn an_unjoined_local_worker_needs_a_person() {
+    let s = start(Arc::new(MemoryStore::new())).await;
+    let root = parent(&s).await;
+    post(&s, &approval(root.seq)).await;
+    let req = assign(root.seq, "fresh", "before join");
+    let child = post(&s, &req).await.event;
+    parked(&s, &child).await;
+    assert!(s.heartbeat(ALICE, "fresh").await.status().is_success());
+    assert_eq!(post(&s, &req).await.event, child);
+    let next = post(&s, &assign(root.seq, "fresh", "after join"))
+        .await
+        .event;
+    assert_eq!(next.meta["delegation"]["slot"], 0);
+}
+
+#[tokio::test]
+async fn confirmation_binds_the_displayed_budget_deadline_and_root() {
+    let s = start(Arc::new(MemoryStore::new())).await;
+    let root = parent(&s).await;
+    let read = s
+        .request(
+            Method::GET,
+            &format!(
+                "/v1/committees/{}/delegation/preview?seq={}",
+                committee(),
+                root.seq
+            ),
+            ALICE,
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(read.status(), StatusCode::OK);
+    let preview = read.json::<Value>().await.unwrap();
+    assert_eq!(preview["root_id"], json!(root.id));
+    assert_eq!(preview["budget"]["limit"], 8);
+    let approve = |p: &Value| {
+        command(
+            root.seq,
+            person_addr("alice"),
+            json!({"action":"confirm_authorization","preview":p}),
+        )
+    };
+    for (key, value) in [
+        ("limit", json!(9)),
+        ("expires_at", json!(Utc::now() + Duration::hours(48))),
+        ("expires_at", json!(Utc::now() - Duration::hours(1))),
     ] {
-        decision.meta[op]["plan"]["expires_at"] = json!(at);
-        assert_eq!(
-            s.post_event(ALICE, &decision).await.status(),
-            StatusCode::BAD_REQUEST
+        let mut bad = preview.clone();
+        bad["budget"][key] = value;
+        assert!(
+            !s.post_event(ALICE, &approve(&bad))
+                .await
+                .status()
+                .is_success()
         );
     }
-    decision.meta[op]["plan"]["expires_at"] = json!(Utc::now() + Duration::hours(1));
-    post(&s, &decision).await;
+    let mut bad = preview.clone();
+    bad["root_id"] = json!(EventId::new());
+    assert!(
+        !s.post_event(ALICE, &approve(&bad))
+            .await
+            .status()
+            .is_success()
+    );
+    let grant = post(&s, &approve(&preview)).await.event;
+    assert_eq!(grant.meta["delegation_budget"], preview["budget"]);
+    assert!(post(&s, &approval(root.seq)).await.duplicate);
+}
+
+#[tokio::test]
+async fn unseating_and_rejoining_cannot_revive_a_budget() {
+    use senate_core::{
+        CommitteeSeatAction,
+        api::{SetCommitteeSeat, committee_seat_path},
+    };
+    let store = Arc::new(MemoryStore::new());
+    let s = start(store.clone()).await;
+    let root = parent(&s).await;
+    post(&s, &approval(root.seq)).await;
+    let req = assign(root.seq, "existing", "review");
+    let child = post(&s, &req).await.event;
+    for action in [CommitteeSeatAction::Unseat, CommitteeSeatAction::Join] {
+        let response = s
+            .request(Method::PUT, &committee_seat_path(&committee()), ALICE)
+            .json(&SetCommitteeSeat {
+                senator: path("existing"),
+                action,
+                id: EventId::new(),
+                acted_by: None,
+                duty: None,
+                keep_alias: false,
+            })
+            .send()
+            .await
+            .unwrap();
+        assert!(
+            response.status().is_success(),
+            "{}",
+            response.text().await.unwrap()
+        );
+    }
+    s.running.shutdown().await.unwrap();
+    let s = start(store).await;
+    assert!(!active(&s, &child).await);
+    assert!(!s.post_event(ALICE, &req).await.status().is_success());
+}
+
+#[tokio::test]
+async fn owner_change_survives_return_to_original_owner() {
+    let store = Arc::new(MemoryStore::new());
+    let s = start(store.clone()).await;
+    let root = parent(&s).await;
+    let grant = post(&s, &approval(root.seq)).await.event;
+    let req = assign(root.seq, "existing", "review");
+    let child = post(&s, &req).await.event;
+    assert!(active(&s, &child).await);
+    s.running.shutdown().await.unwrap();
+    let changed = TestServer::start_configured(store.clone(), |c| {
+        c.roster.speaker = Some("senator::alice".parse().unwrap());
+        c.roster.agents = vec![seated("lead", "alice"), seated("existing", "bob")];
+    })
+    .await;
+    assert!(!active(&changed, &child).await);
+    changed.running.shutdown().await.unwrap();
+    let s = start(store).await;
+    assert!(!active(&s, &child).await);
+    assert!(!s.post_event(ALICE, &req).await.status().is_success());
+    let history = s.running.hub.thread(&committee(), root.seq).await.unwrap();
+    assert!(
+        history
+            .iter()
+            .any(|e| e.meta.get(meta::DELEGATION_REVOKED) == Some(&json!(grant.id)))
+    );
+}
+
+#[tokio::test]
+async fn assignment_expiry_is_exclusive_at_handoff() {
+    let s = start(Arc::new(MemoryStore::new())).await;
+    let root = parent(&s).await;
+    post(&s, &approval(root.seq)).await;
+    let child = post(&s, &assign(root.seq, "existing", "pending"))
+        .await
+        .event;
+    let permit = s
+        .request(
+            Method::GET,
+            &senate_core::api::delegation_path(&committee(), child.seq),
+            ALICE,
+        )
+        .send()
+        .await
+        .unwrap()
+        .json::<senate_core::DelegationPermit>()
+        .await
+        .unwrap();
+    assert!(permit.allows(
+        &child,
+        &path("existing"),
+        &permit.owner,
+        permit.expires_at - Duration::milliseconds(1)
+    ));
+    assert!(!permit.allows(&child, &path("existing"), &permit.owner, permit.expires_at));
 }

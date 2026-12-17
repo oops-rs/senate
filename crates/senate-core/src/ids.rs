@@ -206,6 +206,12 @@ impl EventId {
         Self(ulid::Ulid::new())
     }
 
+    /// A UUIDv7 and a ULID share the same leading millisecond timestamp.
+    /// Preserve all 128 bits when an operation already has a random ID.
+    pub fn from_bytes(bytes: [u8; 16]) -> Self {
+        Self(ulid::Ulid::from_bytes(bytes))
+    }
+
     /// A deterministic id: the ULID whose time part is `ts_ms` and whose
     /// random part is a stable hash of `key`. Two writers that derive an id
     /// from the same facts get the same id, so the log stores the event once.

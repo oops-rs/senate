@@ -426,38 +426,33 @@ async fn scoped_chair_delivers_to_existing_and_new_seats_with_one_person_decisio
         let root = bob
             .request("s-bob", senator("claude"), "split the work")
             .await;
-        let authorize = |seq: Seq, with_plan: bool| {
-            let op = if with_plan {
-                json!({
-                    "action":"authorize_delegation","plan":{
-                        "expires_at":chrono::Utc::now()+chrono::Duration::hours(1),
-                        "children":[
-                            {"scope":"SDK","body":"test SDK","worker":{"seat":"existing"}},
-                            {"scope":"GUI","body":"test GUI","worker":"any_owned"}
-                        ]
-                    }
-                })
-            } else {
-                json!({"action":"authorize","refuse":false})
-            };
+        let preview: senate_core::delegation::AuthorizationPreview = alice
+            .ipc(Request::DelegationPreview {
+                committee: committee(),
+                thread: root.seq,
+            })
+            .await;
+        assert_eq!(
+            preview.root_id,
+            world.hub().thread(&committee(), root.seq).await.unwrap()[0].id
+        );
+        assert_eq!(preview.budget.unwrap().limit, 8);
+        let authorize = |seq: Seq| {
+            let op = json!({"action":"authorize","refuse":false});
             NewEvent::new(committee(), Kind::Status, person("alice"), "")
                 .in_thread(seq)
                 .with_meta("thread_operation", op)
         };
-        speak(
-            &world.server_url(),
-            "tok-alice",
-            &authorize(root.seq, scoped),
-        )
-        .await
-        .unwrap();
+        speak(&world.server_url(), "tok-alice", &authorize(root.seq))
+            .await
+            .unwrap();
         lead.wait_for("Execution authorized for this request").await;
         let fresh = alice.inbox("fresh");
         alice.session_start_as("fresh", &fresh, "fresh").await;
         world.wait_connected("fresh", true).await;
-        for (slot, worker, body, inbox) in [
-            (0, "existing", "test SDK", &existing),
-            (1, "fresh", "test GUI", &fresh),
+        for (worker, body, inbox) in [
+            ("existing", "test SDK", &existing),
+            ("fresh", "test GUI", &fresh),
         ] {
             if scoped {
                 let posted: Posted = alice
@@ -467,7 +462,7 @@ async fn scoped_chair_delivers_to_existing_and_new_seats_with_one_person_decisio
                         thread: root.seq,
                         id: EventId::new(),
                         operation: serde_json::from_value(
-                            json!({"action":"delegate","slot":slot,"worker":worker,"body":body}),
+                            json!({"action":"delegate","worker":worker,"body":body}),
                         )
                         .unwrap(),
                     })
@@ -483,13 +478,9 @@ async fn scoped_chair_delivers_to_existing_and_new_seats_with_one_person_decisio
                         .filter_map(TriagePayload::of)
                         .any(|v| v.verdict == TriageVerdict::NeedsHuman)
                 );
-                speak(
-                    &world.server_url(),
-                    "tok-alice",
-                    &authorize(child.seq, false),
-                )
-                .await
-                .unwrap();
+                speak(&world.server_url(), "tok-alice", &authorize(child.seq))
+                    .await
+                    .unwrap();
                 inbox
                     .wait_for("Execution authorized for this request")
                     .await;

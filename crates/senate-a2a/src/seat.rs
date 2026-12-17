@@ -2768,6 +2768,7 @@ mod tests {
                     mode: senate_core::ExecutionAuthMode::Delegated {
                         parent: Seq(1),
                         grant_id: grant_id.clone(),
+                        command_id: senate_core::EventId::new(),
                         slot: 0,
                         worker: seat.clone(),
                     },

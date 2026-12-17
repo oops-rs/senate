@@ -166,6 +166,11 @@ pub(crate) fn request_effect(request: &Request) -> RequestEffect {
         } => {
             if session != &SessionSelector::default() {
                 SessionOrRead
+            } else if matches!(
+                operation,
+                senate_core::api::ThreadOperation::RevokeDelegation
+            ) {
+                Operator
             } else if operation.requires_execution_authority() {
                 Presence
             } else {
@@ -391,6 +396,7 @@ pub(crate) fn request_effect(request: &Request) -> RequestEffect {
                 SessionOrRead
             }
         },
+        Request::DelegationPreview { .. } => SessionOrRead,
         Request::Thread { mark_seen, .. } => {
             if *mark_seen {
                 Operator
@@ -583,6 +589,10 @@ pub(crate) fn refused_behind_ssh(request: &Request) -> bool {
         | Request::ObserveAdmin { .. }
         | Request::Schedule { .. }
         | Request::DeskWorker { .. }
+        | Request::ThreadMutate {
+            operation: senate_core::api::ThreadOperation::RevokeDelegation,
+            ..
+        }
         | Request::BatchRevoke { .. }
         | Request::SeatGrantRevoke { .. }
         | Request::Secretaries { .. }
@@ -620,6 +630,10 @@ fn routine_operator_action(request: &Request) -> bool {
             | Request::RemoveAlias { .. }
             | Request::SetCommitteeSeat { .. }
             | Request::SetCommitteeSeatPolicy { .. }
+            | Request::ThreadMutate {
+                operation: senate_core::api::ThreadOperation::RevokeDelegation,
+                ..
+            }
             | Request::BatchRevoke { .. }
             | Request::SeatGrantRevoke { .. }
             | Request::SetReviewMode { .. }
@@ -918,7 +932,11 @@ pub(crate) fn person_confirmed_for_agent(request: &Request) -> bool {
 #[cfg(any(target_os = "macos", test))]
 pub(crate) fn always_requires_touch(request: &Request) -> bool {
     if let Request::ThreadMutate { operation, .. } = request {
-        return operation.requires_execution_authority();
+        return operation.requires_execution_authority()
+            && !matches!(
+                operation,
+                senate_core::api::ThreadOperation::RevokeDelegation
+            );
     }
     matches!(
         request,
@@ -1233,6 +1251,33 @@ impl Front {
             },
         );
         let locale = self.primary().locale;
+        // Seal the terms to the request the app actually authenticates.
+        // Never silently add a budget after showing a single-task approval.
+        let mut request = request;
+        if let Request::ThreadMutate {
+            session,
+            committee,
+            thread,
+            operation,
+            ..
+        } = &mut request
+            && *session == SessionSelector::default()
+            && matches!(
+                operation,
+                senate_core::api::ThreadOperation::Authorize { refuse: false }
+            )
+        {
+            let preview = match self
+                .primary()
+                .api
+                .delegation_preview(committee, *thread)
+                .await
+            {
+                Ok(preview) => preview,
+                Err(error) => return Reply::err(server_error(error)),
+            };
+            *operation = senate_core::api::ThreadOperation::ConfirmAuthorization { preview };
+        }
         let mut reason = crate::app_confirmation::request_reason(&request, &requester, locale);
         let relay_prompt = if let Request::Approve { id, decision } = &request {
             let Some(approval) = self
@@ -3340,6 +3385,16 @@ mod tests {
             },
         };
 
+        let revoke = Request::ThreadMutate {
+            session: SessionSelector::default(),
+            committee: CommitteeId::new("office").unwrap(),
+            thread: Seq(1),
+            id: EventId::new(),
+            operation: ThreadOperation::RevokeDelegation,
+        };
+        assert_eq!(request_effect(&revoke), RequestEffect::Operator);
+        assert!(!always_requires_touch(&revoke));
+        assert!(!crate::app_confirmation::required(&revoke));
         let discussion = forward(SessionSelector::default(), false);
         assert_eq!(request_effect(&discussion), RequestEffect::PersonWrite);
         assert!(!always_requires_touch(&discussion));

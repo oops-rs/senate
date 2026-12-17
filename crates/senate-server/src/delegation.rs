@@ -1,30 +1,18 @@
-//! A direct grant with a bounded list of one-use child requests. The parent
+//! A direct grant with a bounded number of one-use child slots. The parent
 //! thread is the source of truth, including after a restart. No inference
 //! from the displayed link, prompt, current role alone, or ordinary grants.
-use chrono::{DateTime, Duration, Utc};
 use senate_core::{
-    Address, Delegation, DelegationPermit, DelegationPlan, Event, EventId, ExecutionAuthMode,
-    ExecutionAuthPayload, Kind, Name, NewEvent, Roster, SenatorName, Seq, StatusPayload,
-    StatusState, delegation::Worker, meta,
+    Address, Delegation, DelegationBudget, DelegationPermit, DelegationUsage, Event, EventId,
+    ExecutionAuthMode, ExecutionAuthPayload, Kind, Name, NewEvent, Roster, SenatorName, Seq,
+    StatusPayload, StatusState, meta,
 };
+use senate_log::LogError;
 use serde_json::json;
+use std::collections::BTreeMap;
 
 use crate::auth::Grant;
 
 pub(crate) const LAPSED: &str = "delegation missing, expired, revoked or out of scope";
-
-pub(crate) fn valid_plan(plan: &DelegationPlan, now: DateTime<Utc>) -> bool {
-    (1..=8).contains(&plan.children.len())
-        && now < plan.expires_at
-        && plan.expires_at <= now + Duration::hours(24)
-        && plan.children.iter().all(|work| {
-            !work.scope.trim().is_empty()
-                && work.scope.len() <= 120
-                && !work.scope.chars().any(char::is_control)
-                && !work.body.trim().is_empty()
-                && work.body.len() <= 16_384
-        })
-}
 
 pub(crate) fn eligible(root: &Event, roster: &Roster) -> bool {
     root.thread.is_none()
@@ -34,6 +22,7 @@ pub(crate) fn eligible(root: &Event, roster: &Roster) -> bool {
         && !root.is_hosted_approval(&roster.people())
         && ![
             meta::EXECUTION_AUTH,
+            meta::DELEGATION_PENDING,
             meta::BATCH_DISPATCH,
             meta::ACTION_DISPATCH,
             meta::ORDER_RUN,
@@ -42,12 +31,42 @@ pub(crate) fn eligible(root: &Event, roster: &Roster) -> bool {
         .any(|key| root.meta.contains_key(*key))
 }
 
+/// Shared by confirmation and final admission. The writer independently
+/// checks the chair and roster when committing an issued budget.
+pub(crate) async fn offered_budget(
+    hub: &crate::ServerHub,
+    root: &Event,
+    roster: &Roster,
+    person: &Name,
+) -> Result<Option<DelegationBudget>, senate_core::HubError> {
+    let policy = hub.delegation_policy;
+    if policy.max_children == 0
+        || policy.ttl_seconds == 0
+        || !eligible(root, roster)
+        || !roster.principal(person).is_some_and(|p| p.kind.is_person())
+    {
+        return Ok(None);
+    }
+    let Some(chair) = root.to[0].as_senator() else {
+        return Ok(None);
+    };
+    if roster.owner_of(chair) != Some(person)
+        || hub.chair(&root.committee).await?.chair.as_ref() != Some(chair)
+    {
+        return Ok(None);
+    }
+    Ok(Some(DelegationBudget {
+        limit: policy.max_children,
+        expires_at: chrono::Utc::now() + chrono::Duration::seconds(policy.ttl_seconds.into()),
+    }))
+}
+
 pub(crate) struct Mandate<'a> {
     pub root: &'a Event,
     pub grant: &'a Event,
     pub owner: Name,
     pub chair: &'a SenatorName,
-    pub plan: DelegationPlan,
+    pub budget: DelegationBudget,
 }
 
 impl<'a> Mandate<'a> {
@@ -56,8 +75,9 @@ impl<'a> Mandate<'a> {
     pub fn read(history: &'a [Event]) -> Option<Self> {
         let root = history.first()?;
         let chair = root.to.first()?.as_senator()?;
-        let id = ExecutionAuthPayload::grant_id(root);
-        let grant = history.iter().find(|e| e.id == id)?;
+        let grant = history
+            .iter()
+            .find(|e| ExecutionAuthPayload::grant_of(e).is_some())?;
         let auth = ExecutionAuthPayload::grant_of(grant)?;
         if auth.mode != ExecutionAuthMode::Direct
             || grant.from != Address::senior(&auth.authorized_by)
@@ -68,27 +88,32 @@ impl<'a> Mandate<'a> {
         {
             return None;
         }
-        let plan = serde_json::from_value(grant.meta.get(meta::DELEGATION_PLAN)?.clone()).ok()?;
+        let budget =
+            serde_json::from_value(grant.meta.get(meta::DELEGATION_BUDGET)?.clone()).ok()?;
         Some(Self {
             root,
             grant,
             owner: auth.authorized_by,
             chair,
-            plan,
+            budget,
         })
     }
 
     pub fn active(&self, history: &[Event], roster: &Roster) -> bool {
         eligible(self.root, roster)
-            && valid_plan(&self.plan, self.grant.ts)
+            && self.budget.limit > 0
+            && self.grant.ts < self.budget.expires_at
             && !history.iter().any(|e| {
                 e.meta.get(meta::DELEGATION_REVOKED) == Some(&json!(self.grant.id))
                     || e.meta.contains_key(meta::EXECUTION_REFUSED)
-                    || StatusPayload::of(e).is_some_and(|s| {
-                        s.state == StatusState::Archived
-                            || s.takeover.is_some()
-                            || (e.seq > self.grant.seq && s.state == StatusState::Suspended)
-                    })
+                    || (matches!(e.from, Address::Speaker)
+                        || e.from == Address::senior(&self.owner)
+                        || e.from == Address::senator(self.chair))
+                        && StatusPayload::of(e).is_some_and(|s| {
+                            s.state == StatusState::Archived
+                                || s.takeover.is_some()
+                                || (e.seq > self.grant.seq && s.state == StatusState::Suspended)
+                        })
             })
     }
 
@@ -97,75 +122,78 @@ impl<'a> Mandate<'a> {
             owner: self.owner.clone(),
             chair: self.chair.clone(),
             worker,
-            expires_at: self.plan.expires_at,
+            expires_at: self.budget.expires_at,
         }
     }
 
-    fn child_id(&self, slot: u8) -> EventId {
-        EventId::derived(
-            self.grant.id.timestamp_ms(),
-            &format!("delegation:{}:{slot}", self.grant.id),
-        )
-    }
-
-    fn covers(&self, slot: u8, worker: &SenatorName, body: &str) -> bool {
-        self.plan
-            .children
-            .get(usize::from(slot))
-            .is_some_and(|work| {
-                work.body == body
-                    && match &work.worker {
-                        Worker::Seat(seat) => seat == worker,
-                        Worker::AnyOwned => true,
-                    }
-            })
-    }
-
-    /// A scope mismatch is a normal, unprivileged request. Never copy
-    /// arbitrary metadata from the command to the new root.
-    pub fn request(&self, id: EventId, slot: u8, worker: SenatorName, body: String) -> NewEvent {
-        let covered = self.covers(slot, &worker, &body);
+    /// Only the serialized writer allocates slots. A command that arrives
+    /// twice reuses the original root and its slot. A held request can
+    /// never become authorized merely by replaying it.
+    pub fn allocate(
+        &self,
+        state: &Assignments,
+        joined: bool,
+        held: bool,
+        event: &mut NewEvent,
+    ) -> Result<DelegationUsage, LogError> {
+        let Some(worker) = event.to.first().and_then(Address::as_senator).cloned() else {
+            return Err(LogError::Invalid(LAPSED.into()));
+        };
+        if event.from != Address::senator(self.chair)
+            || event.kind != Kind::Request
+            || event.thread.is_some()
+            || event.to.len() != 1
+            || event.body.trim().is_empty()
+            || event.meta.len() != 1
+        {
+            return Err(LogError::Invalid(LAPSED.into()));
+        }
+        let command_id = event.id.clone();
+        let assigned = state.children.iter().find(|c| c.command == command_id);
+        let used =
+            u8::try_from(state.children.len()).map_err(|_| LogError::Invalid(LAPSED.into()))?;
+        let slot = assigned
+            .map(|c| c.slot)
+            .or_else(|| (joined && !held && used < self.budget.limit).then_some(used));
+        if let Some(index) = slot {
+            let id = assigned.map(|c| c.id.clone()).unwrap_or_default();
+            let auth = ExecutionAuthPayload {
+                authorized_by: self.owner.clone(),
+                note: None,
+                target_event_id: None,
+                mode: ExecutionAuthMode::Delegated {
+                    parent: self.root.seq,
+                    grant_id: self.grant.id.clone(),
+                    command_id,
+                    slot: index,
+                    worker: worker.clone(),
+                },
+            };
+            event.id = id;
+            event.meta.remove(meta::DELEGATION_PENDING);
+            event.meta.insert(meta::EXECUTION_AUTH.into(), auth.value());
+        }
+        let used = slot.map_or(used, |i| i + 1);
         let link = Delegation {
             parent: self.root.seq,
             parent_id: self.root.id.clone(),
-            scope: self
-                .plan
-                .children
-                .get(usize::from(slot))
-                .filter(|_| covered)
-                .map_or_else(
-                    || "Outside approved scope".into(),
-                    |work| work.scope.clone(),
-                ),
-            expires_at: self.plan.expires_at,
-        };
-        let event = NewEvent::new(
-            self.root.committee.clone(),
-            Kind::Request,
-            Address::senator(self.chair),
-            body,
-        )
-        .to(Address::senator(&worker))
-        .with_meta(meta::DELEGATION, json!(link));
-        if !covered {
-            return event
-                .with_id(id)
-                .with_meta(meta::DELEGATION_PENDING, json!(self.root.seq));
-        }
-        let auth = ExecutionAuthPayload {
-            authorized_by: self.owner.clone(),
-            note: None,
-            target_event_id: None,
-            mode: ExecutionAuthMode::Delegated {
-                parent: self.root.seq,
-                grant_id: self.grant.id.clone(),
-                slot,
-                worker,
+            scope: if slot.is_some() {
+                format!("Local request for {worker}")
+            } else {
+                "Separate approval required".into()
             },
+            slot,
+            expires_at: self.budget.expires_at,
         };
-        event
-            .with_id(self.child_id(slot))
-            .with_meta(meta::EXECUTION_AUTH, auth.value())
+        event.meta.insert(meta::DELEGATION.into(), json!(link));
+        Ok(DelegationUsage {
+            grant_id: self.grant.id.clone(),
+            child: Seq::ZERO,
+            worker,
+            slot,
+            used,
+            remaining: self.budget.limit - used,
+        })
     }
 
     /// Recheck the stored (or about-to-be-written) binding. The seat and
@@ -193,6 +221,7 @@ impl<'a> Mandate<'a> {
                 grant_id,
                 slot,
                 worker,
+                ..
             } = auth.mode
             else {
                 return None;
@@ -206,9 +235,9 @@ impl<'a> Mandate<'a> {
                 || grant_id != self.grant.id
                 || auth.authorized_by != self.owner
                 || auth.target_event_id.is_some()
-                || event.id != self.child_id(slot)
                 || !joined(&worker)
-                || !self.covers(slot, &worker, &event.body)
+                || slot >= self.budget.limit
+                || event.body.trim().is_empty()
             {
                 return None;
             }
@@ -221,15 +250,125 @@ impl<'a> Mandate<'a> {
                 grant_id: self.grant.id.clone(),
                 owner: self.owner.clone(),
                 seat: worker.unwrap_or_else(|| self.chair.clone()),
-                expires_at: self.plan.expires_at,
+                expires_at: self.budget.expires_at,
             })
     }
 }
 
-pub(crate) fn parent(auth: &ExecutionAuthPayload, thread: Option<Seq>, plan: bool) -> Option<Seq> {
+pub(crate) fn parent(
+    auth: &ExecutionAuthPayload,
+    thread: Option<Seq>,
+    budget: bool,
+) -> Option<Seq> {
     match auth.mode {
         ExecutionAuthMode::Delegated { parent, .. } => Some(parent),
-        ExecutionAuthMode::Direct if plan => thread,
+        ExecutionAuthMode::Direct if budget => thread,
         _ => None,
+    }
+}
+
+/// Rebuilt in order from the same log that selects the chair. Neither
+/// caller-picked IDs nor usage notes reserve slots.
+#[derive(Default)]
+pub(crate) struct Index(BTreeMap<EventId, Assignments>);
+
+pub(crate) struct Assignments {
+    pub parent: Seq,
+    owner: Name,
+    chair: SenatorName,
+    expires_at: chrono::DateTime<chrono::Utc>,
+    children: Vec<Child>,
+}
+
+struct Child {
+    command: EventId,
+    id: EventId,
+    slot: u8,
+    worker: SenatorName,
+}
+
+impl Index {
+    pub fn get(&self, id: &EventId) -> Option<&Assignments> {
+        self.0.get(id)
+    }
+
+    pub fn changed_owners(&self, roster: &Roster) -> Vec<(Seq, EventId)> {
+        self.0
+            .iter()
+            .filter(|(_, a)| {
+                !roster
+                    .principal(&a.owner)
+                    .is_some_and(|p| p.kind.is_person())
+                    || roster.owner_of(&a.chair) != Some(&a.owner)
+                    || a.children
+                        .iter()
+                        .any(|c| roster.owner_of(&c.worker) != Some(&a.owner))
+            })
+            .map(|(id, a)| (a.parent, id.clone()))
+            .collect()
+    }
+
+    pub fn observe(&mut self, event: &Event) {
+        if let Some(id) = event
+            .meta
+            .get(meta::DELEGATION_REVOKED)
+            .and_then(|v| serde_json::from_value::<EventId>(v.clone()).ok())
+        {
+            self.0.remove(&id);
+        }
+        if let Some(change) = senate_core::CommitteeSeatChange::of(event)
+            && change.action == senate_core::CommitteeSeatAction::Unseat
+        {
+            self.0.retain(|_, a| {
+                a.chair != change.senator && !a.children.iter().any(|c| c.worker == change.senator)
+            });
+        }
+        if !event.meta.contains_key(meta::EXECUTION_AUTH) {
+            return;
+        }
+        if let (Some(parent), Some(auth), Some(budget), Some(chair)) = (
+            event.thread,
+            ExecutionAuthPayload::grant_of(event),
+            event
+                .meta
+                .get(meta::DELEGATION_BUDGET)
+                .and_then(|v| serde_json::from_value::<DelegationBudget>(v.clone()).ok()),
+            event.to.first().and_then(Address::as_senator),
+        ) && auth.mode == ExecutionAuthMode::Direct
+        {
+            self.0.retain(|_, a| a.expires_at > event.ts);
+            if budget.expires_at > chrono::Utc::now() {
+                self.0.insert(
+                    event.id.clone(),
+                    Assignments {
+                        parent,
+                        owner: auth.authorized_by,
+                        chair: chair.clone(),
+                        expires_at: budget.expires_at,
+                        children: Vec::new(),
+                    },
+                );
+            }
+        } else if let Some(ExecutionAuthPayload {
+            mode:
+                ExecutionAuthMode::Delegated {
+                    parent,
+                    grant_id,
+                    slot,
+                    worker,
+                    command_id,
+                },
+            ..
+        }) = ExecutionAuthPayload::of(event)
+            && let Some(a) = self.0.get_mut(&grant_id)
+            && a.parent == parent
+        {
+            a.children.push(Child {
+                command: command_id,
+                id: event.id.clone(),
+                slot,
+                worker,
+            });
+        }
     }
 }

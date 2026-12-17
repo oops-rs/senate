@@ -745,7 +745,7 @@ pub(crate) struct Shared {
     batch_recheck: Mutex<Option<Instant>>,
     /// Revocations observed during outstanding grant checks. Serialize
     /// publication with the final synchronous queue claim, never an await.
-    seat_revocations: Mutex<broadcast::Sender<(CommitteeId, EventId)>>,
+    seat_revocations: Mutex<broadcast::Sender<(CommitteeId, batch::GrantChange)>>,
     hosted_approvals: hosted_approvals::Monitor,
     terminal_use: terminal_use::Monitor,
     hook_drops: Mutex<HookDrops>,

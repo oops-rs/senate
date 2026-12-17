@@ -231,8 +231,8 @@ pub fn deterministic_root_triage(
         );
     }
     if event.kind == Kind::Request {
-        // The chair explicitly submitted this as scoped work. If it
-        // missed that scope, do not silently switch to another grant.
+        // An exhausted delegation budget requires a person. Do not
+        // silently switch to a different grant.
         if !event.meta.contains_key(meta::DELEGATION_PENDING)
             && let Some(matched) =
                 authorize_seat_grant_event(event, seat_grants, roster, committee_agents, now)

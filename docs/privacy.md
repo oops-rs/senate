@@ -21,10 +21,15 @@ released or cancel an admitted storage operation. A client that loses the
 reply should retry the same operation with its original ID and current
 credentials. Local bridges use their own process identity checks.
 
-An optional [delegation plan](architecture.md#delegating-a-request-to-local-workers)
-records the exact child prompts, eligible seats, summaries and expiry on the
-parent committee log. They are visible to readers of that committee, even
-for unused entries. Before waking a worker or handing off a request, the
+A direct approval for the owner's current chair can include a
+[delegation budget](architecture.md#delegating-a-request-to-local-workers).
+Committee readers can see the limit, expiry, linked child requests, seats
+and usage on the parent thread. Each child prompt is logged in its own
+request in that committee. A local or paired app with read access can ask
+its daemon for a preview. The daemon uses the configured Senate server's
+authenticated `GET /v1/committees/{committee}/delegation/preview?seq={seq}`
+to read the root ID and proposed limit and expiry. This read issues no grant.
+Before waking a worker or handing off a request, the
 bridge or A2A seat checks `GET /v1/committees/{committee}/delegation?seq={seq}`
 on the configured Senate server. The check sends the committee and event
 number with normal authentication. It returns only the current owner's

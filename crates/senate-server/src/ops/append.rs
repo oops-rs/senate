@@ -81,7 +81,8 @@ pub(crate) async fn append(
     if [
         meta::DELEGATION,
         meta::DELEGATION_PENDING,
-        meta::DELEGATION_PLAN,
+        meta::DELEGATION_BUDGET,
+        meta::DELEGATION_USAGE,
         meta::DELEGATION_REVOKED,
         meta::EXECUTION_REFUSED,
         meta::THREAD_FORWARD,

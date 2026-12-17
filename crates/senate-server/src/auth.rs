@@ -258,8 +258,8 @@ impl Proof {
     }
 
     /// The grants the HTTP layer checked against the roster before the
-    /// bearer was looked up again: acting for the Speaker's office, and a
-    /// secretary's execution proxy. Either can be withdrawn or expire while
+    /// bearer was looked up again. Office, delegation and secretary
+    /// authority can be withdrawn or expire while
     /// the verifier runs, so the writer asks again with the roster of now.
     pub(crate) fn grants_current(
         &self,

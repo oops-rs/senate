@@ -83,16 +83,13 @@ pub(super) enum ThreadCmd {
         #[arg(long, add = ArgValueCandidates::new(completion::recipients))]
         to: Option<String>,
     },
-    /// Approve or refuse execution of a pending request in this thread.
+    /// Approve or refuse execution. Approving your chair may allow bounded local delegation.
     Authorize {
         #[command(flatten)]
         at: ThreadAt,
         /// Record a refusal.
         #[arg(long)]
         refuse: bool,
-        /// Also approve the exact child requests in a JSON delegation plan.
-        #[arg(long, conflicts_with_all = ["refuse", "revoke_delegation"])]
-        delegate: Option<std::path::PathBuf>,
         /// Withdraw this parent's authorization for pending delegated work.
         #[arg(long, conflicts_with = "refuse")]
         revoke_delegation: bool,
@@ -227,13 +224,9 @@ pub(super) fn run_thread(command: ThreadCmd, output: Output) -> anyhow::Result<(
         ThreadCmd::Authorize {
             at,
             refuse,
-            delegate,
             revoke_delegation,
         } => {
-            let operation = if let Some(path) = delegate {
-                let plan = serde_json::from_slice(&std::fs::read(path)?)?;
-                ThreadOperation::AuthorizeDelegation { plan }
-            } else if revoke_delegation {
+            let operation = if revoke_delegation {
                 ThreadOperation::RevokeDelegation
             } else {
                 ThreadOperation::Authorize { refuse }
@@ -315,16 +308,13 @@ fn mutate(at: ThreadAt, operation: ThreadOperation, output: Output) -> anyhow::R
     let verb = match &operation {
         ThreadOperation::Forward { .. } => locale.pick("已转发至", "Forwarded to"),
         ThreadOperation::Delegate { .. } => locale.pick("已提交子任务", "Submitted child request"),
-        ThreadOperation::AuthorizeDelegation { .. } => locale.pick(
-            "已授权执行和委派",
-            "Authorized execution and delegation for",
-        ),
         ThreadOperation::RevokeDelegation => locale.pick("已撤销委派", "Revoked delegation for"),
         ThreadOperation::Assign { .. } => locale.pick("已分派", "Assigned"),
         ThreadOperation::Authorize { refuse: true } => {
             locale.pick("已拒绝授权", "Refused execution of")
         }
-        ThreadOperation::Authorize { refuse: false } => {
+        ThreadOperation::Authorize { refuse: false }
+        | ThreadOperation::ConfirmAuthorization { .. } => {
             locale.pick("已授权", "Authorized execution of")
         }
         ThreadOperation::Close { hold: true, .. } => locale.pick("已暂挂", "Held"),

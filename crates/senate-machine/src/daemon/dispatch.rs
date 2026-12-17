@@ -980,6 +980,8 @@ impl Shared {
             } => wrap(
                 on_heap(|| self.on_chat_thread(&session, committee, &message_ref)).await,
             ),
+            Request::DelegationPreview{committee,thread} =>
+                wrap(on_heap(||self.api.delegation_preview(&committee,thread)).await.map_err(server_error)),
             Request::Thread {
                 session,
                 committee,

@@ -158,7 +158,7 @@ pub use continuity::{
     Checkpoints, PresenceBoard, PresencePayload, PresenceState, manual_pull, presence_event,
     presence_label,
 };
-pub use delegation::{Delegation, DelegationPermit, DelegationPlan};
+pub use delegation::{Delegation, DelegationBudget, DelegationPermit, DelegationUsage};
 pub use derived_ids::{
     OPERATION_ID_MAX, card_hash, content_operation_id, derived_event_id, operation_id,
     presence_card_operation_id, unbound_operation_id,

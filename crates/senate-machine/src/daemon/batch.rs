@@ -44,11 +44,21 @@ pub(super) enum Recheck {
     Unchecked,
 }
 
-/// One bounded subscription per handover, only for batches using seat grants.
+/// Changes observed between a server lookup and the final local handoff.
+/// Parent and chair changes require a fresh lookup for affected children.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum GrantChange {
+    Revoked(EventId),
+    Parent(Seq),
+    Seats,
+}
+
+/// One bounded subscription per handover, only for grant-backed batches.
 /// A later item's network check can suspend after an earlier item passed.
 #[derive(Default)]
 pub(super) struct SeatChecks {
-    changes: Option<broadcast::Receiver<(CommitteeId, EventId)>>,
+    changes: Option<broadcast::Receiver<(CommitteeId, GrantChange)>>,
+    parents: BTreeMap<ItemKey, Seq>,
     grants: BTreeMap<ItemKey, (EventId, Option<chrono::DateTime<chrono::Utc>>)>,
 }
 
@@ -80,7 +90,14 @@ impl SeatChecks {
             self.grants.get(key).is_none_or(|(id, expiry)| {
                 !lagged
                     && expiry.is_none_or(|end| end > now)
-                    && (revoked.is_empty() || !revoked.contains(&(key.1.clone(), id.clone())))
+                    && (revoked.is_empty() || {
+                        let changed = |change| revoked.contains(&(key.1.clone(), change));
+                        !changed(GrantChange::Revoked(id.clone()))
+                            && self.parents.get(key).is_none_or(|parent| {
+                                !changed(GrantChange::Parent(*parent))
+                                    && !changed(GrantChange::Seats)
+                            })
+                    })
             })
         });
         if keys.len() != offered {
@@ -211,6 +228,11 @@ impl Shared {
                     "parent delegation no longer valid",
                 );
             };
+            let parent = match senate_core::ExecutionAuthPayload::of(event).map(|a| a.mode) {
+                Some(senate_core::ExecutionAuthMode::Delegated { parent, .. }) => parent,
+                _ => event.thread.unwrap_or(event.seq),
+            };
+            checks.parents.insert(item.key(), parent);
             checks
                 .grants
                 .insert(item.key(), (permit.grant_id, Some(permit.expires_at)));

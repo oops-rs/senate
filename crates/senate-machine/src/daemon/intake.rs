@@ -891,19 +891,35 @@ impl Shared {
             }
             changed = true;
         }
-        if let Some(id) = event
-            .meta
-            .get(meta::DELEGATION_REVOKED)
-            .and_then(|value| serde_json::from_value::<EventId>(value.clone()).ok())
+        let change = if senate_core::ChairPayload::of(event).is_some()
+            || senate_core::CommitteeSeatChange::of(event).is_some()
+            || senate_core::CommitteeArchive::of(event).is_some()
         {
-            let _ = lock(&self.seat_revocations).send((event.committee.clone(), id));
-            self.batch_recheck_due(Instant::now());
-            changed = true;
+            Some(batch::GrantChange::Seats)
+        } else if let (Some(parent), Some(status)) = (event.thread, StatusPayload::of(event))
+            && (status.takeover.is_some()
+                || matches!(status.state, StatusState::Suspended | StatusState::Archived))
+        {
+            Some(batch::GrantChange::Parent(parent))
+        } else {
+            event
+                .meta
+                .get(meta::DELEGATION_REVOKED)
+                .and_then(|value| serde_json::from_value::<EventId>(value.clone()).ok())
+                .map(batch::GrantChange::Revoked)
+        };
+        if let Some(change) = change {
+            // An outstanding claim schedules its own recheck if invalidated.
+            // The next fresh lookup sees the change directly.
+            let _ = lock(&self.seat_revocations).send((event.committee.clone(), change));
         }
         // A shared verdict can name several seats' grants. Only the
         // authoritative per-seat delivery check can refuse this copy.
         if let Some(revoke) = senate_core::SeatGrantRevocation::verified(event, &self.people()) {
-            let _ = lock(&self.seat_revocations).send((event.committee.clone(), revoke.grant_id));
+            let _ = lock(&self.seat_revocations).send((
+                event.committee.clone(),
+                batch::GrantChange::Revoked(revoke.grant_id),
+            ));
             if self.store.waiting_for(agent)?.iter().any(|item| {
                 item.event.committee == event.committee
                     && self.is_non_own_person_seat_request(&item.event)
@@ -2835,6 +2851,7 @@ mod tests {
             mode: senate_core::ExecutionAuthMode::Delegated {
                 parent: Seq(1),
                 grant_id: grant_id.clone(),
+                command_id: senate_core::EventId::new(),
                 slot: 0,
                 worker: worker.clone(),
             },
@@ -2852,6 +2869,32 @@ mod tests {
         let item = shared.store.item(&worker, &project, event.seq)?.unwrap();
         *lock(&mock.delegation) = serde_json::json!({"event_id":event.id,"grant_id":grant_id,"seat":worker,
             "owner":"alice","expires_at":now+chrono::Duration::hours(1)});
+        // The stream can advance after a successful lookup, before the
+        // synchronous handoff. A lookup alone cannot close this window.
+        for change in [
+            NewEvent::new(
+                project.clone(),
+                Kind::Status,
+                Address::senator(&"alice".parse()?),
+                "",
+            )
+            .in_thread(Seq(1))
+            .with_meta(
+                meta::STATUS,
+                StatusPayload::new(StatusState::Archived).value(),
+            ),
+            NewEvent::new(project.clone(), Kind::Note, Address::Committee, "")
+                .with_meta(meta::CHAIR, serde_json::json!({"senator":"other"})),
+        ] {
+            let (ready, checks) = shared.recheck_batches(vec![item.clone()]).await?;
+            assert_eq!(ready.len(), 1);
+            shared.observe_task(&worker, &change.into_event(Seq(4), now))?;
+            assert!(
+                checks
+                    .claim(&shared, vec![item.key()], |keys| Ok(keys.to_vec()))?
+                    .is_empty()
+            );
+        }
         let (ready, checks) = shared.recheck_batches(vec![item.clone()]).await?;
         assert_eq!(ready.len(), 1);
         let revoke = NewEvent::new(
@@ -3058,7 +3101,7 @@ mod tests {
             if overflow {
                 for _ in 0..SEAT_REVOCATION_CAPACITY {
                     lock(&shared.seat_revocations)
-                        .send((project.clone(), EventId::new()))
+                        .send((project.clone(), batch::GrantChange::Revoked(EventId::new())))
                         .unwrap();
                 }
             }

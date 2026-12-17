@@ -481,6 +481,7 @@ pub enum ExecutionAuthMode {
     Delegated {
         parent: Seq,
         grant_id: EventId,
+        command_id: EventId,
         slot: u8,
         worker: crate::SenatorName,
     },
@@ -880,9 +881,10 @@ pub mod meta {
     pub const JOINT_AUTHORIZER: &str = "joint_authorizer";
     pub const EXECUTION_AUTH: &str = "execution_auth";
     pub const DELEGATION: &str = "delegation";
-    /// Parent seq for a scope mismatch. Forces the human review path.
+    /// Parent seq for a request beyond the limit. Forces the human review path.
     pub const DELEGATION_PENDING: &str = "delegation_pending";
-    pub const DELEGATION_PLAN: &str = "delegation_plan";
+    pub const DELEGATION_BUDGET: &str = "delegation_budget";
+    pub const DELEGATION_USAGE: &str = "delegation_usage";
     pub const DELEGATION_REVOKED: &str = "delegation_revoked";
     /// On a person's `note` in an evaluation's thread: a
     /// [`BatchPlan`](crate::batch_plan::BatchPlan), the person's typed,
