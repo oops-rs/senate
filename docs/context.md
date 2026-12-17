@@ -176,7 +176,25 @@ above and preserving local-day attribution, including linked agy steps.
 
 Timeline and search still decode native bodies, commands, diffs and results.
 Delivery checks and host evidence need envelopes, sender identity and
-completion evidence. Claude recovery needs native failure details. A future
-opt-in content reader could share native decoding if it exposes those
-records, stable locations and historical compatibility. Fingerprints cannot
-reconstruct them.
+completion evidence. Claude recovery needs native failure details. Agentamer 0.3.0 provides
+physical content pages, which may include mirrors and alternate branches.
+Senate keeps its existing readers authoritative. Enabling the optional
+`senate-machine/transcript-content` feature makes the comparison tests
+available. It does not change production observation, delivery, search
+or retention. The tests use independent content cursors and disposable
+fixtures. Never use those cursors to update usage or confirm delivery.
+
+### Checking the reader upgrade
+
+With Python 3.12 or newer and a disposable `CARGO_HOME` containing the
+cached crates.io archives for both versions and their dependencies, run
+`python3 -I scripts/check-agentamer-upgrade.py`. The published Rust fixture
+creates synthetic Codex, Claude and agy sources. It saves 0.2.0 checkpoints
+and checks their bytes, incremental summaries and fresh scans on 0.3.0
+with the content feature off and on. The fixture compares metadata only.
+
+The macOS loopback test in `senate-machine/tests/context_real.rs` also
+checks synthetic prompts in the installed tools' native transcripts when
+run with `--features transcript-content`. It uses a bounded forward scan,
+checks the native ID and verifies that polling again yields no records.
+Follow the isolated harness setup in [release checks](release.md).
