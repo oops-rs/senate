@@ -1,7 +1,7 @@
-"""Replay published 0.2 metadata checkpoints on the registry 0.3 readers.
+"""Replay published 0.2.0 and 0.3.0 metadata checkpoints on registry 0.3.1.
 
 Run with Python 3.12+ in a disposable home with an offline Cargo cache.
-The 0.3.0 archive includes the external Rust consumer and its agy schema.
+The 0.3.1 archive includes the external Rust consumer and its agy schema.
 Never load a local checkout or copy files from a user's native profile.
 """
 import hashlib
@@ -13,20 +13,24 @@ import tempfile
 import tomllib
 
 
-OLD = "2953a10c6bd7dbe50018829ae2f9ba8b68ca58f313a18ad63e2703658cb702cd"
-NEW = "d826a2befa08dba737e096ee9a3c841d410a9a9dd7b9957fd4bc7f1a8e77fe00"
+SUMS = {
+    "0.2.0": "2953a10c6bd7dbe50018829ae2f9ba8b68ca58f313a18ad63e2703658cb702cd",
+    "0.3.0": "d826a2befa08dba737e096ee9a3c841d410a9a9dd7b9957fd4bc7f1a8e77fe00",
+    "0.3.1": "fe706784166a572fa73726bda9e358c8fd5fe0b4a4179e0494241960d665d020",
+}
+NEW = "0.3.1"
 
 
 def consumer(root):
     cache = Path(os.environ["CARGO_HOME"]) / "registry/cache"
-    archive = next(path for path in cache.glob("index.crates.io-*/agentamer-0.3.0.crate")
-                   if hashlib.sha256(path.read_bytes()).hexdigest() == NEW)
+    archive = next(path for path in cache.glob(f"index.crates.io-*/agentamer-{NEW}.crate")
+                   if hashlib.sha256(path.read_bytes()).hexdigest() == SUMS[NEW])
     src = root / "src"
     src.mkdir()
     with tarfile.open(archive) as files:
         for source, dest in [("scripts/check-030-compat.rs", "main.rs"),
                              ("tests/agy_schema.sql", "agy_schema.sql")]:
-            with files.extractfile(f"agentamer-0.3.0/{source}") as data:
+            with files.extractfile(f"agentamer-{NEW}/{source}") as data:
                 (src / dest).write_bytes(data.read())
 
 
@@ -53,23 +57,23 @@ serde_json = "1"
     packages = tomllib.loads((root / "Cargo.lock").read_text())["package"]
     agent, = [p for p in packages if p["name"] == "agentamer"]
     sqlite, = [p for p in packages if p["name"] == "libsqlite3-sys"]
-    expected = OLD if version == "0.2.0" else NEW
-    if agent["checksum"] != expected or sqlite["version"] != "0.37.0":
+    if agent["checksum"] != SUMS[version] or sqlite["version"] != "0.37.0":
         raise SystemExit("Unexpected registry dependency")
-    mode = "baseline" if expected == OLD else "upgrade"
+    mode = "upgrade" if version == NEW else "baseline"
     return subprocess.check_output(
         ["cargo", "run", "--offline", "--locked", "--quiet", "--", mode], cwd=root)
 
 
 def main():
-    with tempfile.TemporaryDirectory() as temp:
-        root = Path(temp)
-        consumer(root)
-        baseline = run(root, "0.2.0", False)
-        for enabled in [False, True]:
-            if run(root, "0.3.0", enabled) != baseline:
-                raise SystemExit("Metadata consumer output changed")
-            print(f"0.2.0 -> 0.3.0 metadata replay passed (content={enabled})")
+    for old in ["0.2.0", "0.3.0"]:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            consumer(root)
+            baseline = run(root, old, False)
+            for enabled in [False, True]:
+                if run(root, NEW, enabled) != baseline:
+                    raise SystemExit(f"Metadata consumer output changed after {old}")
+                print(f"{old} -> {NEW} metadata replay passed (content={enabled})")
 
 
 if __name__ == "__main__":

@@ -176,7 +176,7 @@ above and preserving local-day attribution, including linked agy steps.
 
 Timeline and search still decode native bodies, commands, diffs and results.
 Delivery checks and host evidence need envelopes, sender identity and
-completion evidence. Claude recovery needs native failure details. Agentamer 0.3.0 provides
+completion evidence. Claude recovery needs native failure details. Agentamer 0.3 provides
 physical content pages, which may include mirrors and alternate branches.
 Senate keeps its existing readers authoritative. Enabling the optional
 `senate-machine/transcript-content` feature makes the comparison tests
@@ -186,7 +186,7 @@ fixtures. Never use those cursors to update usage or confirm delivery.
 
 ### Checking the reader upgrade
 
-Although Agentamer 0.3.0 can decode 0.2.0 metadata cursors, an older
+Although Agentamer 0.3 can decode 0.2.0 metadata cursors, an older
 aggregate can include Codex child usage after a sparse resume header or
 out-of-order agy generations. Senate rebuilds native projections from
 the authorized source on the next enabled observation (projection version
@@ -196,11 +196,12 @@ The first completed rebuild records a discontinuity. This change leaves
 ACP occupancy and search documents alone.
 
 With Python 3.12 or newer and a disposable `CARGO_HOME` containing the
-cached crates.io archives for both versions and their dependencies, run
-`python3 -I scripts/check-agentamer-upgrade.py`. The published Rust fixture
-creates synthetic Codex, Claude and agy sources. It saves 0.2.0 checkpoints
-and checks their bytes, incremental summaries and fresh scans on 0.3.0
-with the content feature off and on. The fixture compares metadata only.
+cached crates.io archives for 0.2.0, 0.3.0 and 0.3.1 and their dependencies,
+run `python3 -I scripts/check-agentamer-upgrade.py`. The published Rust
+fixture creates synthetic Codex, Claude and agy sources. It saves 0.2.0 and
+0.3.0 checkpoints and checks their bytes, incremental summaries and fresh
+scans on 0.3.1 with the content feature off and on. The fixture compares
+metadata only.
 
 The macOS loopback test in `senate-machine/tests/context_real.rs` also
 checks synthetic prompts in the installed tools' native transcripts when

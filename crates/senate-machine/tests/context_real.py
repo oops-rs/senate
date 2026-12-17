@@ -1,4 +1,4 @@
-"""Drive Agentamer 0.3.0's published sandboxed providers with Senate as verifier."""
+"""Drive Agentamer 0.3.1's published sandboxed providers with Senate as verifier."""
 import http.server
 import json
 import os
@@ -17,7 +17,7 @@ def main(binary):
     if sys.platform != "darwin":
         raise SystemExit("requires macOS sandbox-exec")
     registry = Path(os.getenv("CARGO_HOME", Path.home() / ".cargo")) / "registry/src"
-    scripts, = registry.glob("index.crates.io-*/agentamer-0.3.0/scripts")
+    scripts, = registry.glob("index.crates.io-*/agentamer-0.3.1/scripts")
     compact = runpy.run_path(str(scripts / "compaction.py"))
     acp = runpy.run_path(str(scripts / "real-acp.py"))
     with tempfile.TemporaryDirectory() as folder:
@@ -70,7 +70,7 @@ version="0.0.0"
 edition="2024"
 [workspace]
 [dependencies]
-agentamer={version="=0.3.0",default-features=false,features=["acp","transcript-agy"]}
+agentamer={version="=0.3.1",default-features=false,features=["acp","transcript-agy"]}
 serde_json="1"
 anyhow="1"
 tokio={version="1",features=["process","rt","macros"]}

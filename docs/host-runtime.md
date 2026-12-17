@@ -9,7 +9,7 @@ the process. These distinctions determine the library boundary.
 ## External dependency
 
 Senate uses the published [Agentamer](https://github.com/oops-rs/agentamer)
-0.3.0 crate with default features disabled. Machine enables `runtime`, `acp` and
+0.3.1 crate with default features disabled. Machine enables `runtime`, `acp` and
 the three [native transcript readers](context.md). Bridge requests only
 `acp` directly for CLI types. Cargo unifies these features in builds that
 include Machine. Tests can enable `test-support`
