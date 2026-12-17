@@ -33,8 +33,11 @@ use std::pin::Pin;
 use std::task::{Context as TaskContext, Poll};
 
 use futures::{Stream, StreamExt};
-use senate_core::api::{AppendResponse, EventsPage, EventsQuery, Me, StreamQuery};
-use senate_core::{CommitteeId, Name, NewEvent};
+use senate_core::api::{
+    AppendResponse, EventsPage, EventsQuery, Me, MemoryQuery, MemoryResults,
+    ResolveProposalRequest, ResolveProposalResponse, StreamQuery, ThreadsPage, ThreadsQuery,
+};
+use senate_core::{CommitteeId, Name, NewEvent, Seq};
 use tokio::sync::watch;
 
 use crate::ops::{self, ApiFailure, Context, Frame, Person};
@@ -151,6 +154,10 @@ impl EmbeddedClient {
     /// Run `operation` for the person `who` names, inside one request
     /// scope, as an HTTP request is: the bearer bound here is the one the
     /// writer and the stream check again.
+    ///
+    /// The operation is boxed, as the HTTP server boxes each request's
+    /// handler: an append's state is tens of kilobytes, which a host's
+    /// own future would otherwise carry inline for every call it awaits.
     async fn call<'a, T, F, Fut>(
         &'a self,
         who: &'a Credentials,
@@ -161,10 +168,10 @@ impl EmbeddedClient {
         Fut: Future<Output = Result<T, ApiFailure>>,
     {
         self.ops.running()?;
-        crate::auth::request(async move {
+        Box::pin(crate::auth::request(async move {
             let person = ops::identify(&self.ops, who.token()).await?;
             operation(&self.ops, person, who.caller.as_ref()).await
-        })
+        }))
         .await
     }
 
@@ -204,6 +211,50 @@ impl EmbeddedClient {
         self.call(who, |ops, person, caller| async move {
             let committee = event.committee.clone();
             ops::append(ops, &person, caller, false, committee, event).await
+        })
+        .await
+    }
+
+    /// `GET /v1/committees/{committee}/threads`: the committee's task
+    /// threads and their states, as the task board folds them.
+    pub async fn threads(
+        &self,
+        who: &Credentials,
+        committee: &CommitteeId,
+        query: ThreadsQuery,
+    ) -> Result<ThreadsPage, ApiFailure> {
+        self.call(who, |ops, person, caller| async move {
+            ops::threads(ops, &person, caller, committee.clone(), Ok(query)).await
+        })
+        .await
+    }
+
+    /// `GET /v1/committees/{committee}/memory`: the committee's memory
+    /// points matching `query.q`.
+    pub async fn memory(
+        &self,
+        who: &Credentials,
+        committee: &CommitteeId,
+        query: MemoryQuery,
+    ) -> Result<MemoryResults, ApiFailure> {
+        self.call(who, |ops, person, caller| async move {
+            ops::memory(ops, &person, caller, committee.clone(), Ok(query)).await
+        })
+        .await
+    }
+
+    /// `POST /v1/committees/{committee}/proposals/{root}/resolve`: approve
+    /// or reject the proposal at `root`, at `request.expected_revision`, as
+    /// the person the bearer names (a person only).
+    pub async fn resolve_proposal(
+        &self,
+        who: &Credentials,
+        committee: &CommitteeId,
+        root: Seq,
+        request: ResolveProposalRequest,
+    ) -> Result<ResolveProposalResponse, ApiFailure> {
+        self.call(who, |ops, person, caller| async move {
+            ops::resolve_proposal(ops, &person, caller, committee.clone(), root, request).await
         })
         .await
     }

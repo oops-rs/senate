@@ -992,14 +992,21 @@ Shutdown then stops the schedules, then the supervision tree, and then
 releases the engine lease, as the HTTP server's shutdown does.
 
 A Rust host calls an embedded server through `EmbeddedClient`. The client
-offers `identify`, `me`, `events`, `append` and `subscribe`. Each call
-carries a bearer token and runs in its own request scope, so the bearer is
-checked on the call and again at writer admission and before each stream
-frame. The client calls the same operations in `senate-server`'s `ops`
-module as the HTTP handlers do. A refusal is the same `ApiFailure`, with the
-same status, code and message. The client exposes no hub. Every other route
+offers `identify`, `me`, `events`, `append`, `subscribe`, `threads` (the
+task board), `memory` (memory search) and `resolve_proposal`. Through
+`append` it also takes thread operations such as `ThreadOperation::Authorize`,
+so a person approves or refuses a request as over HTTP. Each call carries a
+bearer token and runs in its own request scope, so the bearer is checked on
+the call and again at writer admission and before each stream frame. Each
+call's operation is boxed, as an HTTP request's handler is, so a host
+awaiting many calls in one task does not carry their state on its stack.
+The client calls the same operations in `senate-server`'s `ops` module as
+the HTTP handlers do. A refusal is the same `ApiFailure`, with the same
+status, code and message. The client exposes no hub. Every other route
 remains HTTP-only. With the feature enabled, `ServerBuilder::start` behaves
-exactly as before.
+exactly as before. The [kernel consumer](../examples/kernel-consumer/README.md)
+is an independent host built on this API alone. Its README lists what the
+API still lacks and what the kernel costs.
 
 ```text
    developer machine: senated --machine          senated --config

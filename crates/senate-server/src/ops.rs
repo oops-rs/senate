@@ -15,9 +15,9 @@ mod append;
 pub(crate) mod chair_discussion;
 mod error;
 pub(crate) mod feed;
-#[cfg_attr(not(feature = "http"), allow(dead_code))]
 mod governance;
 pub(crate) mod joint;
+mod reads;
 mod routing;
 pub(crate) mod seat_duty;
 mod thread_ops;
@@ -35,7 +35,9 @@ pub(crate) use append::{Sender, append};
 pub use error::ApiFailure;
 pub use feed::Frame;
 #[cfg_attr(not(feature = "http"), allow(unused_imports))]
-pub(crate) use governance::{require_person, resolve_proposal};
+pub(crate) use governance::require_person;
+pub(crate) use governance::resolve_proposal;
+pub(crate) use reads::{memory, threads};
 
 /// What every operation needs: the hub, how bearers are checked, and the
 /// facts about this server a response reports. No transport type lives

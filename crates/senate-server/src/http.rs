@@ -835,16 +835,9 @@ async fn memory(
     params: Result<Query<MemoryQuery>, QueryRejection>,
 ) -> Result<Json<MemoryResults>, ApiFailure> {
     let committee = committee_path(path)?;
-    state
-        .require_committee_access(&person, &committee, caller.0.as_ref())
-        .await?;
-    let params = query(params)?;
-    let limit = params.limit.unwrap_or(DEFAULT_SEARCH).clamp(1, MAX_SEARCH);
-    let points = state
-        .hub
-        .memory_search(&committee, &params.q, limit, params.all)
-        .await?;
-    Ok(Json(MemoryResults { points }))
+    crate::ops::memory(&state, &person, caller.0.as_ref(), committee, query(params))
+        .await
+        .map(Json)
 }
 
 async fn brief(
@@ -909,48 +902,9 @@ async fn threads(
     params: Result<Query<ThreadsQuery>, QueryRejection>,
 ) -> Result<Json<ThreadsPage>, ApiFailure> {
     let committee = committee_path(path)?;
-    state
-        .require_committee_access(&person, &committee, caller.0.as_ref())
-        .await?;
-    let mut readable = std::collections::BTreeSet::new();
-    for c in state.hub.committees().await? {
-        if state
-            .hub
-            .can_access_committee(&person.0, &c, caller.0.as_ref())
-            .await?
-        {
-            readable.insert(c);
-        }
-    }
-    let params = query(params)?;
-    if params.include_discussions && params.agent.is_none() {
-        return Ok(Json(
-            state
-                .hub
-                .committee_threads(&committee, &params, |dst| readable.contains(dst))
-                .await?,
-        ));
-    }
-    let board = state.hub.tasks(&committee).await?;
-    let mut threads: Vec<senate_core::ThreadSummary> = match &params.agent {
-        Some(agent) => board
-            .threads_for(
-                &state.hub.primary_name(agent, Some(&committee)).await?,
-                params.state,
-            )
-            .into_iter()
-            .cloned()
-            .collect(),
-        None => board.threads(params.state).into_iter().cloned().collect(),
-    };
-    state
-        .hub
-        .project_linked_downstream(&board, &mut threads, |dst| readable.contains(dst))
-        .await;
-    Ok(Json(ThreadsPage {
-        threads,
-        head: board.head(),
-    }))
+    crate::ops::threads(&state, &person, caller.0.as_ref(), committee, query(params))
+        .await
+        .map(Json)
 }
 
 /// `GET /v1/resolve`: whether a qualified name is in this Senate, answered
