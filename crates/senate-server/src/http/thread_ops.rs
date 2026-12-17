@@ -294,6 +294,12 @@ fn require_current_proxy(state: &AppState, auth: &ExecutionAuthPayload) -> Resul
         .is_some_and(|owner| owner.name() == &auth.authorized_by)
         && roster.is_active_execution_proxy(secretary, chrono::Utc::now())
     {
+        // Approving or refusing, the write stands on this proxy: the writer
+        // checks it again after the bearer.
+        crate::auth::rely(crate::auth::Grant::Proxy {
+            secretary: secretary.clone(),
+            authorized_by: auth.authorized_by.clone(),
+        });
         return Ok(());
     }
     Err(ApiFailure::forbidden(

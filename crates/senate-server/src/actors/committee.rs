@@ -79,7 +79,7 @@ pub(crate) enum CommitteeMsg {
     /// ports have different reply types, some without an error variant.
     Guarded(
         Arc<crate::auth::Proof>,
-        tokio::sync::oneshot::Sender<()>,
+        tokio::sync::oneshot::Sender<&'static str>,
         Box<Self>,
     ),
     Append(
@@ -191,7 +191,7 @@ pub(crate) enum CommitteeMsg {
 }
 
 impl CommitteeMsg {
-    pub(crate) fn guard(self, denied: tokio::sync::oneshot::Sender<()>) -> Self {
+    pub(crate) fn guard(self, denied: tokio::sync::oneshot::Sender<&'static str>) -> Self {
         match self {
             // Append checks closer to storage, after proposal validation.
             Self::Append(..)
@@ -1143,9 +1143,9 @@ impl Actor for CommitteeActor {
         state: &mut CommitteeState,
     ) -> Result<(), ActorProcessingErr> {
         let message = if let CommitteeMsg::Guarded(proof, denied, inner) = message {
-            if !proof.valid(|| state.args.seats.snapshot()).await {
+            if let Err(reason) = proof.check(|| state.args.seats.snapshot()).await {
                 // Signal before dropping the inner reply port.
-                let _ = denied.send(());
+                let _ = denied.send(reason);
                 return Ok(());
             }
             *inner
@@ -1250,8 +1250,8 @@ impl Actor for CommitteeActor {
                 // handed off, revocation or client cancellation cannot undo
                 // an append that may already have become durable.
                 if let Some(proof) = &proof {
-                    if !proof.valid(|| state.args.seats.snapshot()).await {
-                        reply_or_log(reply, Err(LogError::Invalid(crate::auth::REVOKED.into())));
+                    if let Err(reason) = proof.check(|| state.args.seats.snapshot()).await {
+                        reply_or_log(reply, Err(LogError::Invalid(reason.into())));
                         return Ok(());
                     }
                     // After the verifier: the roster it could have waited on.

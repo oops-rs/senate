@@ -80,9 +80,12 @@ pub(super) async fn put_seat(
         )));
     }
     let owns = roster.owner_of(&senator) == Some(&person.0);
-    let office = acted_by.as_ref().is_some_and(|agent| {
-        state.hub.built_in() != Some(agent) && roster.may_act_for_office(&person.0, agent)
-    });
+    // The office's grant counts, and is rechecked at the writer, only when
+    // the person does not own the agent.
+    let office = !owns
+        && acted_by.as_ref().is_some_and(|agent| {
+            state.hub.built_in() != Some(agent) && crate::auth::office(&roster, &person.0, agent)
+        });
     let may_unseat_as_admin = action == senate_core::CommitteeSeatAction::Unseat
         && caller.0.is_none()
         && state

@@ -461,7 +461,7 @@ impl AppState {
             }
         };
         if office.built_in.as_ref() == Some(&acted_by)
-            || !roster.may_act_for_office(&person.0, &acted_by)
+            || !crate::auth::office(&roster, &person.0, &acted_by)
         {
             return Err(ApiFailure::forbidden(format!(
                 "{} may not act for the office of the Speaker {speaker} as {}: only the Speaker, or a secretary of the Speaker that {} runs",
@@ -554,6 +554,10 @@ impl AppState {
                             "secretary_proxy authorized_by must match the Speaker's human principal",
                         ));
                     }
+                    crate::auth::rely(crate::auth::Grant::Proxy {
+                        secretary: secretary.clone(),
+                        authorized_by: auth.authorized_by.clone(),
+                    });
                 }
             }
         }
@@ -567,7 +571,8 @@ impl AppState {
                 .as_str()
                 .and_then(|s| s.parse::<SenatorName>().ok())
                 .filter(|secretary| {
-                    office.works_desk(secretary) && roster.may_act_for_office(&person.0, secretary)
+                    office.works_desk(secretary)
+                        && crate::auth::office(&roster, &person.0, secretary)
                 });
             if !in_person || initiated.is_none() {
                 return Err(ApiFailure::forbidden(format!(
@@ -730,11 +735,14 @@ async fn set_alias(
     }
     let roster = state.hub.roster_now();
     let runs_it = roster.may_act_as(&person.0, &primary);
-    let office = request.acted_by.as_ref().is_some_and(|agent| {
-        state.hub.built_in() != Some(agent) && roster.may_act_for_office(&person.0, agent)
-    });
+    // Only when the person does not run it does the office's grant count.
+    let office = || {
+        request.acted_by.as_ref().is_some_and(|agent| {
+            state.hub.built_in() != Some(agent) && crate::auth::office(&roster, &person.0, agent)
+        })
+    };
     if let Err(error) = &runs_it
-        && !office
+        && !office()
     {
         return Err(ApiFailure::forbidden(error.to_string()));
     }

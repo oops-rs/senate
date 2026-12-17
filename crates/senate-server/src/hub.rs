@@ -915,7 +915,7 @@ impl ServerHub {
         acted_by: Option<&SenatorName>,
     ) -> bool {
         let roster = self.seats.snapshot();
-        let office = |by: &SenatorName| roster.may_act_for_office(person, by);
+        let office = |by: &SenatorName| crate::auth::office(&roster, person, by);
         roster.may_act_as(person, primary).is_ok()
             || acted_by.is_some_and(office)
             || SenatorName::try_from(person.clone()).is_ok_and(|me| office(&me))
@@ -1538,8 +1538,8 @@ impl ServerHub {
                 .call(|reply| build(reply).guard(denied), Some(CALL_TIMEOUT))
                 .await
             {
-                Ok(CallResult::SenderError) if refusal.try_recv().is_ok() => {
-                    return Err(HubError::Rejected(crate::auth::REVOKED.into()));
+                Ok(CallResult::SenderError) if let Ok(reason) = refusal.try_recv() => {
+                    return Err(HubError::Rejected(reason.into()));
                 }
                 Ok(CallResult::Success(value)) => return Ok(value),
                 Ok(CallResult::Timeout) => {

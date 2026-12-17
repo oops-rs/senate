@@ -125,6 +125,67 @@ pub(crate) struct Proof {
     person: Name,
     kind: Option<senate_core::roster::PrincipalKind>,
     committees: Option<std::collections::BTreeSet<senate_core::CommitteeId>>,
+    /// Grants beyond the principal that this request was admitted on.
+    relied: std::sync::Mutex<Vec<Grant>>,
+}
+
+/// A grant an authenticated operation was admitted on, besides the
+/// principal itself. Recorded where the HTTP layer checks it, rechecked
+/// wherever the bearer is: the writer, a guarded command, a direct write.
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) enum Grant {
+    /// Acting for the Speaker's office as this senator.
+    Office(senate_core::SenatorName),
+    /// A desk secretary's execution proxy, issued by this person.
+    Proxy {
+        secretary: senate_core::SenatorName,
+        authorized_by: Name,
+    },
+}
+
+impl Grant {
+    fn holds(&self, roster: &senate_core::Roster, person: &Name) -> bool {
+        match self {
+            Self::Office(acted_by) => roster.may_act_for_office(person, acted_by),
+            Self::Proxy {
+                secretary,
+                authorized_by,
+            } => {
+                roster.is_active_execution_proxy(secretary, chrono::Utc::now())
+                    && roster
+                        .office()
+                        .and_then(|office| office.desk_owner().cloned())
+                        .is_some_and(|owner| owner.name() == authorized_by)
+            }
+        }
+    }
+}
+
+/// Whether `person` may act for the Speaker's office as `acted_by`; when it
+/// may, the current request is admitted on that grant from now on.
+pub(crate) fn office(
+    roster: &senate_core::Roster,
+    person: &Name,
+    acted_by: &senate_core::SenatorName,
+) -> bool {
+    let grant = Grant::Office(acted_by.clone());
+    grant.holds(roster, person) && {
+        rely(grant);
+        true
+    }
+}
+
+/// Record that the current request relies on `grant` (no bearer: nothing).
+pub(crate) fn rely(grant: Grant) {
+    if let Some(proof) = Proof::current() {
+        let mut relied = proof
+            .relied
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !relied.contains(&grant) {
+            relied.push(grant);
+        }
+    }
 }
 
 pub(crate) const REVOKED: &str = "bearer no longer identifies the admitted principal";
@@ -161,6 +222,7 @@ impl Proof {
                         person: person.clone(),
                         kind: principal.map(|p| p.kind),
                         committees: principal.and_then(|p| p.committees.clone()),
+                        relied: std::sync::Mutex::default(),
                     })
                 });
                 (Arc::ptr_eq(&proof.verifier, verifier)
@@ -209,23 +271,55 @@ impl Proof {
     }
 
     pub(crate) async fn valid(&self, roster: impl FnOnce() -> senate_core::Roster) -> bool {
+        self.check(roster).await.is_ok()
+    }
+
+    /// The bearer still names the admitted principal, unchanged, and every
+    /// grant the request relied on still holds. Errs with [`REVOKED`] or
+    /// [`GRANT_LAPSED`].
+    pub(crate) async fn check(
+        &self,
+        roster: impl FnOnce() -> senate_core::Roster,
+    ) -> Result<(), &'static str> {
         // A remote verifier must not hold the serialized writer indefinitely.
         let check = self.verifier.authenticate(&self.token);
-        matches!(
+        if !matches!(
             tokio::time::timeout(crate::hub::CALL_TIMEOUT, check).await,
             Ok(Some(person)) if person == self.person
-        ) && roster()
+        ) {
+            return Err(REVOKED);
+        }
+        // After the verifier: the roster it could have waited on.
+        let roster = roster();
+        if !roster
             .principal(&self.person)
             .is_some_and(|now| Some(now.kind) == self.kind && now.committees == self.committees)
+        {
+            return Err(REVOKED);
+        }
+        let relied = self
+            .relied
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        if relied
+            .iter()
+            .all(|grant| grant.holds(&roster, &self.person))
+        {
+            Ok(())
+        } else {
+            Err(GRANT_LAPSED)
+        }
     }
 }
 
 /// Last check for authenticated operations that write outside the actor.
 pub(crate) async fn admit(hub: &crate::ServerHub) -> Result<(), senate_core::HubError> {
-    if let Some(proof) = Proof::current()
-        && !proof.valid(|| hub.roster_now()).await
-    {
-        return Err(senate_core::HubError::Rejected(REVOKED.into()));
+    if let Some(proof) = Proof::current() {
+        proof
+            .check(|| hub.roster_now())
+            .await
+            .map_err(|reason| senate_core::HubError::Rejected(reason.into()))?;
     }
     Ok(())
 }

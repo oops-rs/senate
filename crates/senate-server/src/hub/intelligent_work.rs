@@ -390,7 +390,7 @@ impl ServerHub {
         }
         let roster = self.roster_now();
         if as_person {
-            return Ok(roster.may_act_for_office(person, actor));
+            return Ok(crate::auth::office(&roster, person, actor));
         }
         if let Some(grant) = self.load_intelligent_grant(actor).await? {
             let grant_matches = match kind {
@@ -419,12 +419,12 @@ impl ServerHub {
                 )
                 .await?);
         }
-        if roster.may_act_for_office(person, actor) {
+        if crate::auth::office(&roster, person, actor) {
             return Ok(true);
         }
         let principal_senator = senate_core::SenatorName::new(person.clone())
             .map_err(|e| HubError::Rejected(e.to_string()))?;
-        if !roster.may_act_for_office(person, &principal_senator) {
+        if !crate::auth::office(&roster, person, &principal_senator) {
             return Ok(false);
         }
         let speaker_team_member = registry::team_members(self.store.as_ref(), &principal_senator)

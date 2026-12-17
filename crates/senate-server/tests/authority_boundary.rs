@@ -604,3 +604,154 @@ async fn a_proxy_withdrawn_while_the_writer_checks_the_bearer_refuses_the_forwar
 
 /// The extractor's lookup, then admission at the committee's writer.
 const FORWARD_ADMISSION: usize = 2;
+
+fn office_of_alice() -> senate_core::RosterConfig {
+    let mut roster = common::roster();
+    roster.speaker = Some("senator::alice".parse().unwrap());
+    roster.agents = vec![
+        common::seated("claude", "alice"),
+        common::seated("aider", "alice"),
+        common::seated("codex", "bob"),
+    ];
+    roster.secretaries = [(common::path("alice"), vec![common::path("claude")])]
+        .into_iter()
+        .collect();
+    roster
+}
+
+async fn set_desk(s: &TestServer, secretaries: &[&str], proxy_until: Option<String>) {
+    let proxies: Vec<_> = proxy_until
+        .into_iter()
+        .map(|until| serde_json::json!({ "secretary": "claude", "expires_at": until }))
+        .collect();
+    s.request(
+        Method::PUT,
+        &senate_core::api::secretaries_of_path(&common::path("alice")),
+        ALICE,
+    )
+    .json(&serde_json::json!({
+        "secretaries": secretaries,
+        "execution_proxies": proxies,
+    }))
+    .send()
+    .await
+    .unwrap()
+    .error_for_status()
+    .unwrap();
+}
+
+fn in_an_hour() -> Option<String> {
+    Some((chrono::Utc::now() + chrono::Duration::hours(1)).to_rfc3339())
+}
+
+#[tokio::test]
+async fn a_proxy_withdrawn_during_admission_also_refuses_a_proxy_refusal() {
+    let (auth, s) = start_with_roster(office_of_alice()).await;
+    let root = s
+        .post_event(
+            ALICE,
+            &NewEvent::new(committee(), Kind::Request, person_addr("alice"), "review")
+                .to(common::agent_addr("aider")),
+        )
+        .await
+        .error_for_status()
+        .unwrap()
+        .json::<AppendResponse>()
+        .await
+        .unwrap()
+        .event;
+    set_desk(&s, &["claude"], in_an_hour()).await;
+    let decide = |refuse| {
+        ThreadOperation::Authorize { refuse }.append_command(
+            committee(),
+            person_addr("claude"),
+            root.seq,
+            EventId::new(),
+        )
+    };
+    let head = s.running.hub.head(&committee()).await.unwrap();
+
+    auth.call.store(0, Ordering::SeqCst);
+    auth.pause_at.store(FORWARD_ADMISSION, Ordering::SeqCst);
+    let refusal = decide(true);
+    let write = s.post_event(ALICE, &refusal);
+    let withdraw = async {
+        auth.observed.notified().await;
+        set_desk(&s, &["claude"], Some("2020-01-01T00:00:00Z".into())).await;
+        auth.resume.notify_one();
+    };
+    let (response, ()) =
+        tokio::time::timeout(common::WAIT, async { tokio::join!(write, withdraw) })
+            .await
+            .unwrap();
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    assert_eq!(s.running.hub.head(&committee()).await.unwrap(), head);
+
+    // No final refusal stands in the way of a later, valid approval.
+    auth.pause_at.store(0, Ordering::SeqCst);
+    set_desk(&s, &["claude"], in_an_hour()).await;
+    s.post_event(ALICE, &decide(false))
+        .await
+        .error_for_status()
+        .unwrap();
+    s.running.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn an_office_withdrawn_during_admission_refuses_a_seat_change_for_another_owner() {
+    use senate_core::api::{SetCommitteeSeat, committee_seat_path};
+    let (auth, s) = start_with_roster(office_of_alice()).await;
+    s.post_event(
+        ALICE,
+        &NewEvent::new(committee(), Kind::Note, person_addr("alice"), "opens"),
+    )
+    .await
+    .error_for_status()
+    .unwrap();
+    let seat = |id| SetCommitteeSeat {
+        senator: common::path("codex"),
+        action: senate_core::CommitteeSeatAction::Join,
+        id,
+        acted_by: Some(common::path("claude")),
+        duty: None,
+        keep_alias: false,
+    };
+    let head = s.running.hub.head(&committee()).await.unwrap();
+
+    auth.call.store(0, Ordering::SeqCst);
+    auth.pause_at.store(SEAT_ADMISSION, Ordering::SeqCst);
+    let write = s
+        .request(Method::PUT, &committee_seat_path(&committee()), ALICE)
+        .json(&seat(EventId::new()))
+        .send();
+    let withdraw = async {
+        auth.observed.notified().await;
+        set_desk(&s, &[], None).await;
+        auth.resume.notify_one();
+    };
+    let (response, ()) =
+        tokio::time::timeout(common::WAIT, async { tokio::join!(write, withdraw) })
+            .await
+            .unwrap();
+    let response = response.unwrap();
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    assert!(
+        response.text().await.unwrap().contains("no longer current"),
+        "refused for the lapsed grant, not the bearer"
+    );
+    assert_eq!(s.running.hub.head(&committee()).await.unwrap(), head);
+
+    auth.pause_at.store(0, Ordering::SeqCst);
+    set_desk(&s, &["claude"], None).await;
+    s.request(Method::PUT, &committee_seat_path(&committee()), ALICE)
+        .json(&seat(EventId::new()))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    s.running.shutdown().await.unwrap();
+}
+
+/// The extractor's lookup, then the guarded seat command at the writer.
+const SEAT_ADMISSION: usize = 2;
