@@ -14,11 +14,14 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use futures::StreamExt;
-use senate_core::api::{EventsQuery, StreamQuery};
+use senate_core::api::{
+    EventsQuery, MemoryQuery, ProposalAction, ResolveProposalRequest, StreamQuery, ThreadOperation,
+    ThreadsQuery,
+};
 use senate_core::roster::PrincipalKind;
 use senate_core::{
     Address, CommitteeId, CommitteeVisibility, Event, EventId, Kind, Name, NewEvent, Principal,
-    RosterConfig, SeatedAgent, SenatorName, Seq,
+    ProposalEffect, ProposalPayload, RosterConfig, SeatedAgent, SenatorName, Seq, meta,
 };
 use senate_log::{LogStore, MemoryStore, SqliteStore};
 use senate_server::{
@@ -48,6 +51,16 @@ fn open() -> CommitteeId {
 /// Alice's private committee.
 fn stealth() -> CommitteeId {
     CommitteeId::new("stealth").unwrap()
+}
+
+/// Where Alice hands Bob's agent work: its first event is her request.
+fn tasks() -> CommitteeId {
+    CommitteeId::new("tasks").unwrap()
+}
+
+/// Where Bob's agent proposes: its first event is the proposal.
+fn governed() -> CommitteeId {
+    CommitteeId::new("governed").unwrap()
 }
 
 /// Bearer tokens that can be revoked while the server runs. It counts the
@@ -198,6 +211,10 @@ enum Op {
     Me,
     Events(CommitteeId),
     Append(Box<NewEvent>),
+    Threads(CommitteeId),
+    Memory(CommitteeId),
+    /// Approve the proposal at the root of a committee at a revision.
+    Approve(CommitteeId, Seq, EventId),
 }
 
 impl Op {
@@ -237,13 +254,41 @@ fn call(
 /// logs hold the same events.
 fn table() -> Vec<Step> {
     let request = NewEvent::new(open(), Kind::Request, senator("ci"), "deploy it");
+    let hello = note(open(), "alice", "hello");
+    let work = NewEvent::new(tasks(), Kind::Request, senator("alice"), "rotate the keys")
+        .to(senator("codex"));
+    let decide = |by: &str, refuse: bool| {
+        Op::append(ThreadOperation::Authorize { refuse }.append_command(
+            tasks(),
+            senator(by),
+            Seq(1),
+            EventId::new(),
+        ))
+    };
+    let authorize = decide("bob", false);
+    let proposal = NewEvent::new(governed(), Kind::Note, senator("codex"), "why").with_meta(
+        meta::PROPOSAL,
+        ProposalPayload {
+            v: 1,
+            title: "Rotate monthly".into(),
+            resolution: "Keys rotate every 30 days.".into(),
+            effect: ProposalEffect::Decision,
+            origin_order: None,
+            origin_order_rev: None,
+            matters: Vec::new(),
+            supersedes: None,
+        }
+        .value(),
+    );
+    let approve = Op::Approve(governed(), Seq(1), proposal.id.clone());
     vec![
         call(
             "a person writes as themselves",
             ALICE,
-            Op::append(note(open(), "alice", "hello")),
+            Op::append(hello.clone()),
             None,
         ),
+        call("the same append, retried", ALICE, Op::append(hello), None),
         call(
             "a person writes as another person's agent",
             ALICE,
@@ -313,6 +358,76 @@ fn table() -> Vec<Step> {
         ),
         call("who am I", BOB, Op::Me, None),
         call(
+            "a person hands an agent work",
+            ALICE,
+            Op::append(work),
+            None,
+        ),
+        call(
+            "an agent authorizes work",
+            BOB,
+            decide("codex", false),
+            Some((403, "forbidden")),
+        ),
+        call(
+            "a service authorizes work",
+            SERVICE,
+            decide("ci", false),
+            Some((403, "forbidden")),
+        ),
+        call("a person authorizes work", BOB, authorize.clone(), None),
+        call("the same authorization, retried", BOB, authorize, None),
+        call(
+            "the opposite decision",
+            ALICE,
+            decide("alice", true),
+            Some((409, "conflict")),
+        ),
+        call(
+            "a person reads the task board",
+            ALICE,
+            Op::Threads(tasks()),
+            None,
+        ),
+        call(
+            "a non-member reads a private committee's board",
+            BOB,
+            Op::Threads(stealth()),
+            Some((404, "not_found")),
+        ),
+        call(
+            "the owner reads her private committee's memory",
+            ALICE,
+            Op::Memory(stealth()),
+            None,
+        ),
+        call(
+            "a non-member reads a private committee's memory",
+            BOB,
+            Op::Memory(stealth()),
+            Some((404, "not_found")),
+        ),
+        call("an agent proposes", BOB, Op::append(proposal), None),
+        call(
+            "a service resolves a proposal",
+            SERVICE,
+            approve.clone(),
+            Some((403, "forbidden")),
+        ),
+        call(
+            "a person resolves a stale revision",
+            ALICE,
+            Op::Approve(governed(), Seq(1), EventId::new()),
+            Some((409, "conflict")),
+        ),
+        call("a person approves a proposal", ALICE, approve.clone(), None),
+        call(
+            "a proposal approved again",
+            ALICE,
+            approve,
+            Some((409, "conflict")),
+        ),
+        call(
             "an unknown bearer",
             "nobody-token",
             Op::Me,
@@ -343,11 +458,24 @@ fn table() -> Vec<Step> {
             Op::Me,
             Some((401, "unauthorized")),
         ),
+        call(
+            "a revoked bearer reads the task board",
+            DAVE,
+            Op::Threads(tasks()),
+            Some((401, "unauthorized")),
+        ),
+        call(
+            "a revoked bearer resolves",
+            DAVE,
+            Op::Approve(governed(), Seq(1), EventId::new()),
+            Some((401, "unauthorized")),
+        ),
     ]
 }
 
-/// What a call came to, with what differs between two fresh logs (the
-/// time an event was written, the log's epoch) left out.
+/// What a call came to, with what differs between two fresh logs (when
+/// something was written, the log's epoch, and the id the server gives
+/// an execution decision) left out.
 #[derive(Debug, PartialEq)]
 enum Outcome {
     Admitted(serde_json::Value),
@@ -375,8 +503,18 @@ fn comparable(mut value: serde_json::Value) -> serde_json::Value {
     fn strip(value: &mut serde_json::Value) {
         match value {
             serde_json::Value::Object(map) => {
-                map.remove("ts");
-                map.remove("epoch");
+                // The server picks an execution decision's id at random.
+                let decision = map.get("meta").is_some_and(|meta| {
+                    meta.get(meta::EXECUTION_AUTH).is_some()
+                        || meta.get(meta::EXECUTION_REFUSED).is_some()
+                });
+                map.retain(|key, _| {
+                    !(key == "ts"
+                        || key == "epoch"
+                        || key.ends_with("_ts")
+                        || key.ends_with("_at")
+                        || decision && key == "id")
+                });
                 map.values_mut().for_each(strip);
             }
             serde_json::Value::Array(items) => items.iter_mut().for_each(strip),
@@ -406,7 +544,29 @@ impl Transport for Embedded {
                     .await,
             ),
             Op::Append(event) => Outcome::of(client.append(&who, *event).await),
+            Op::Threads(committee) => Outcome::of(
+                client
+                    .threads(&who, &committee, ThreadsQuery::default())
+                    .await,
+            ),
+            Op::Memory(committee) => Outcome::of(
+                client
+                    .memory(&who, &committee, MemoryQuery::default())
+                    .await,
+            ),
+            Op::Approve(committee, root, revision) => Outcome::of(
+                client
+                    .resolve_proposal(&who, &committee, root, approval(revision))
+                    .await,
+            ),
         }
+    }
+}
+
+fn approval(revision: EventId) -> ResolveProposalRequest {
+    ResolveProposalRequest {
+        action: ProposalAction::Approve,
+        expected_revision: revision,
     }
 }
 
@@ -429,6 +589,23 @@ impl Transport for common::TestServer {
                     token,
                 )
                 .json(event),
+            Op::Threads(committee) => self.request(
+                Method::GET,
+                &senate_core::api::threads_path(committee),
+                token,
+            ),
+            Op::Memory(committee) => self.request(
+                Method::GET,
+                &senate_core::api::memory_path(committee),
+                token,
+            ),
+            Op::Approve(committee, root, revision) => self
+                .request(
+                    Method::POST,
+                    &format!("/v1/committees/{committee}/proposals/{root}/resolve"),
+                    token,
+                )
+                .json(&approval(revision.clone())),
         };
         let request = match caller {
             Some(caller) => {
@@ -503,12 +680,21 @@ async fn http_table(store: Arc<dyn LogStore>, steps: &[Step]) -> Vec<(&'static s
     outcomes
 }
 
+/// The two transports' outcomes, row by row, so a difference names its row.
+#[cfg(feature = "http")]
+fn alike(embedded: &[(&'static str, Outcome)], http: &[(&'static str, Outcome)]) {
+    assert_eq!(embedded.len(), http.len());
+    for (embedded, http) in embedded.iter().zip(http) {
+        assert_eq!(embedded, http);
+    }
+}
+
 #[tokio::test]
 async fn embedded_and_http_admit_and_refuse_alike_in_memory() {
     let steps = table();
     let embedded = embedded_table(memory().await, &steps).await;
     #[cfg(feature = "http")]
-    assert_eq!(embedded, http_table(memory().await, &steps).await);
+    alike(&embedded, &http_table(memory().await, &steps).await);
     #[cfg(not(feature = "http"))]
     let _ = embedded;
 }
@@ -519,16 +705,16 @@ async fn embedded_and_http_admit_and_refuse_alike_over_sqlite() {
     let steps = table();
     let embedded = embedded_table(sqlite(&dir, "embedded.db").await, &steps).await;
     #[cfg(feature = "http")]
-    assert_eq!(
-        embedded,
-        http_table(sqlite(&dir, "http.db").await, &steps).await
+    alike(
+        &embedded,
+        &http_table(sqlite(&dir, "http.db").await, &steps).await,
     );
     #[cfg(not(feature = "http"))]
     let _ = embedded;
 }
 
 /// One SQLite log, written embedded, read back through either transport
-/// after a restart: the same page, byte for byte. Each start also shows the
+/// after a restart: the same page and task board, byte for byte. Each start also shows the
 /// previous shutdown released the log's engine lease.
 #[tokio::test]
 async fn a_sqlite_log_reads_the_same_after_an_embedded_shutdown() {
@@ -545,6 +731,13 @@ async fn a_sqlite_log_reads_the_same_after_an_embedded_shutdown() {
         .unwrap();
     let bodies: Vec<&str> = written.events.iter().map(|e| e.body.as_str()).collect();
     assert_eq!(bodies, ["hello", "mine", "build green", "still here"]);
+
+    let board = first
+        .client()
+        .threads(&alice, &tasks(), ThreadsQuery::default())
+        .await
+        .unwrap();
+    assert_eq!(board.threads.len(), 1);
     first.shutdown().await.unwrap();
 
     let reopened: Arc<dyn LogStore> = Arc::new(SqliteStore::open(&db).await.unwrap());
@@ -555,6 +748,12 @@ async fn a_sqlite_log_reads_the_same_after_an_embedded_shutdown() {
         .await
         .unwrap();
     assert_eq!(read, written);
+    let replayed = again
+        .client()
+        .threads(&alice, &tasks(), ThreadsQuery::default())
+        .await
+        .unwrap();
+    assert_eq!(replayed, board);
     again.shutdown().await.unwrap();
 
     #[cfg(feature = "http")]
@@ -573,6 +772,17 @@ async fn a_sqlite_log_reads_the_same_after_an_embedded_shutdown() {
         assert_eq!(response.status(), reqwest::StatusCode::OK);
         let page: senate_core::api::EventsPage = response.json().await.unwrap();
         assert_eq!(page, written);
+        let response = server
+            .request(
+                reqwest::Method::GET,
+                &senate_core::api::threads_path(&tasks()),
+                ALICE,
+            )
+            .send()
+            .await
+            .unwrap();
+        let page: senate_core::api::ThreadsPage = response.json().await.unwrap();
+        assert_eq!(page, board);
         server.running.shutdown().await.unwrap();
     }
 }
@@ -917,6 +1127,24 @@ async fn refused_after_the_stop(client: &EmbeddedClient, auth: &Directory) {
             .unwrap_err(),
     );
     stopped(client.append(&bob, first_contact()).await.unwrap_err());
+    stopped(
+        client
+            .threads(&bob, &quiet(), ThreadsQuery::default())
+            .await
+            .unwrap_err(),
+    );
+    stopped(
+        client
+            .memory(&bob, &quiet(), MemoryQuery::default())
+            .await
+            .unwrap_err(),
+    );
+    stopped(
+        client
+            .resolve_proposal(&bob, &quiet(), Seq(1), approval(EventId::new()))
+            .await
+            .unwrap_err(),
+    );
     let query = StreamQuery {
         after: Seq(0),
         senator: None,
@@ -1009,4 +1237,22 @@ async fn a_call_held_in_its_bearer_check_across_shutdown_seats_nothing() {
 #[tokio::test]
 async fn a_first_contact_held_in_its_admission_across_shutdown_seats_nothing() {
     held_across_shutdown(2).await;
+}
+
+/// A client call's future stays small: the operation is boxed, as an HTTP
+/// request's is, so a host awaiting many calls in one task does not carry
+/// each one's state (an append's is tens of kilobytes) on its stack.
+#[tokio::test]
+async fn a_client_call_is_boxed() {
+    let senate = start_embedded(memory().await, Directory::new()).await;
+    let client = senate.client();
+    let bob = Credentials::bearer(BOB);
+    let append = client.append(&bob, note(open(), "bob", "small"));
+    assert!(
+        std::mem::size_of_val(&append) <= 2048,
+        "{} bytes",
+        std::mem::size_of_val(&append)
+    );
+    append.await.unwrap();
+    senate.shutdown().await.unwrap();
 }
