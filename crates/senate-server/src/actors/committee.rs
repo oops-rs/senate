@@ -1061,16 +1061,13 @@ impl Actor for CommitteeActor {
                 leases.restore_unlogged(&beat.agent, beat.heartbeat.cursor, beat.at, now, wall);
             }
         }
-        // Seats are not stored, so the agents the log has seen sit again:
-        // every agent with a presence, a recent heartbeat, or an event of
-        // its own. Each was seated once (nothing is written as an agent that
-        // is not), and `senator::*` must resolve after a restart as it did
-        // before.
-        let seen = board
-            .agents()
-            .into_iter()
-            .map(|p| p.agent)
-            .chain(leases.agents().cloned().collect::<Vec<_>>())
+        // An expired lease or an unseat ends committee activity. The
+        // Senate-wide name is still taken, even if its owner was lost.
+        let seen = active
+            .iter()
+            .map(|p| p.agent.clone())
+            .chain(seats.unseated().cloned())
+            .chain(beats.keys().cloned())
             .chain(authors);
         for agent in seen {
             if let Err(e) = args.seats.seat_again(agent.clone()) {

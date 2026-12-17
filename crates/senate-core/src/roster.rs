@@ -262,9 +262,8 @@ impl Principal {
 /// An agent seated in a Senate, and the person who answers for it.
 ///
 /// On the wire and in configuration: `{ "name": "claude", "owner": "alice" }`.
-/// `owner` is absent only for an agent seated again from the log of a
-/// Senate with several people, before anyone has acted as it: the first
-/// person to act as it then answers for it.
+/// An absent `owner` reserves an established name whose ownership could
+/// not be recovered. A trusted roster must supply the missing owner.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct SeatedAgent {
     pub name: SenatorName,
@@ -914,17 +913,8 @@ impl Roster {
         secretary: &SenatorName,
         now: chrono::DateTime<chrono::Utc>,
     ) -> bool {
-        let Some(office) = self.office() else {
-            return false;
-        };
-        let Some(owner) = office.desk_owner() else {
-            return false;
-        };
-        self.secretaries_of(owner).contains(secretary)
-            && self
-                .execution_proxies_of(owner)
-                .iter()
-                .any(|grant| &grant.secretary == secretary && grant.is_active(now))
+        self.office()
+            .is_some_and(|office| office.has_active_execution_proxy(secretary, now))
     }
 
     /// The Speaker's office: who the Speaker is and who works its desk.
@@ -955,7 +945,10 @@ impl Roster {
         }
         let mut execution_proxies = Vec::new();
         for grant in self.execution_proxies_of(&name) {
-            if desk.contains(&grant.secretary)
+            if kind.is_human_person()
+                && self.owner_of(&grant.secretary).is_some()
+                && self.built_in() != Some(&grant.secretary)
+                && desk.contains(&grant.secretary)
                 && !execution_proxies
                     .iter()
                     .any(|g: &ExecutionProxyGrant| g.secretary == grant.secretary)
@@ -1057,15 +1050,10 @@ impl Roster {
         Ok(true)
     }
 
-    /// Seat an agent the log has already seen, with no person
-    /// authenticating: seats are not stored, so a restarted server seats
-    /// again the agents it finds. With one person listed, the agent is
-    /// theirs; otherwise the first person to act as it answers for it.
+    /// Reserve an established name without inferring ownership. Even a
+    /// single remaining principal may have joined after the original owner.
+    /// A trusted roster can later supply the owner through [`Self::seat`].
     pub fn seat_again(&mut self, agent: SenatorName) -> Result<bool, RosterError> {
-        if let [only] = self.principals.as_slice() {
-            let owner = only.handle.clone();
-            return self.seat(agent, &owner);
-        }
         if self.is_person(&agent) {
             return Err(RosterError::NotAnAgent(agent));
         }
@@ -1090,8 +1078,8 @@ impl Roster {
     /// May the authenticated `person` act as `senator` in this Senate?
     ///
     /// - a listed person may act as themselves;
-    /// - a listed person may act as an agent they answer for, or one no
-    ///   person answers for yet (seated now, under them, on first contact).
+    /// - a listed person may act as an agent they answer for, or register
+    ///   a new name on first contact. Replayed names require a known owner.
     ///
     /// Nobody acts as another person, or as another person's agent.
     pub fn may_act_as(&self, person: &Name, senator: &SenatorName) -> Result<(), RosterError> {
@@ -1112,6 +1100,9 @@ impl Roster {
             return refuse("it is another person");
         }
         match self.owner_of(senator) {
+            None if self.is_agent(senator) => {
+                refuse("the agent's owner must be restored in the roster")
+            }
             Some(owner) if owner != person => refuse("another person answers for it"),
             _ => Ok(()),
         }
@@ -1624,21 +1615,29 @@ mod tests {
     }
 
     #[test]
-    fn an_agent_seated_again_from_the_log_is_claimed_by_its_first_person() {
-        // One person: theirs at once.
+    fn a_replayed_agent_needs_an_owner_even_with_one_principal() {
         let mut one = Roster::of_person(name("wendell"));
         assert_eq!(one.seat_again(senator("claude")), Ok(true));
-        assert_eq!(one.owner_of(&senator("claude")), Some(&name("wendell")));
-        // Several: nobody's until someone acts as it.
+        assert_eq!(one.owner_of(&senator("claude")), None);
+        assert!(
+            one.may_act_as(&name("wendell"), &senator("claude"))
+                .is_err()
+        );
         let mut several = Roster::new(principals(&["wendell", "alice"]), vec![]).unwrap();
         assert_eq!(several.seat_again(senator("claude")), Ok(true));
         assert_eq!(several.owner_of(&senator("claude")), None);
-        assert_eq!(
-            several.may_act_as(&name("alice"), &senator("claude")),
-            Ok(())
+        assert!(
+            several
+                .may_act_as(&name("alice"), &senator("claude"))
+                .is_err()
         );
         assert_eq!(several.seat(senator("claude"), &name("alice")), Ok(false));
         assert_eq!(several.owner_of(&senator("claude")), Some(&name("alice")));
+        assert!(
+            several
+                .may_act_as(&name("alice"), &senator("claude"))
+                .is_ok()
+        );
         assert!(
             several
                 .may_act_as(&name("wendell"), &senator("claude"))

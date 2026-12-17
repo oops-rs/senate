@@ -6,6 +6,7 @@
 //! | --- | --- |
 //! | `seat:<agent>` | `{"owner": "<principal>"}`: who runs the agent |
 //! | `secretaries:<senator>` | `["<secretary>", ...]`, in order |
+//! | `execution-proxies:<person>` | Grants paired with that person's registered secretaries |
 //! | `secretary-team:<person>` | `["<coding-session>", ...]`, in order |
 //! | `child:<name>` | a [`ChildSenate`] |
 //! | `note:<key>` | `true`: a start note already said once |
@@ -30,6 +31,26 @@ pub(crate) const EXECUTION_PROXIES: &str = "execution-proxies:";
 const SECRETARY_TEAM: &str = "secretary-team:";
 pub(crate) const CHILD: &str = "child:";
 pub(crate) const NOTE: &str = "note:";
+pub(crate) const APPEND_RECEIPT: &str = "append-receipt:";
+const INTELLIGENT_GRANT: &str = "intelligent-grant:";
+
+/// These records are written through the server's checked operations. A
+/// component's generic Hub storage must not grant or revoke authority.
+pub(crate) fn is_privileged(key: &str) -> bool {
+    matches!(key, COMMITTEE_ALIASES | GLOBAL_ALIASES)
+        || [
+            SEAT,
+            SECRETARIES,
+            EXECUTION_PROXIES,
+            SECRETARY_TEAM,
+            CHILD,
+            APPEND_RECEIPT,
+            INTELLIGENT_GRANT,
+            "order-intake-grant:",
+        ]
+        .iter()
+        .any(|prefix| key.starts_with(prefix))
+}
 
 /// `seat:<agent>`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -37,9 +58,9 @@ pub(crate) struct SeatRecord {
     pub owner: Name,
 }
 
-/// Entries under `prefix`, each decoded; one that does not decode is
-/// logged and skipped.
-async fn entries<K, V>(store: &dyn LogStore, prefix: &str) -> Result<Vec<(K, V)>, LogError>
+/// Keep a valid key even when its value is damaged. Dropping the key
+/// could free a taken name or reinstate a configured grant.
+async fn entries<K, V>(store: &dyn LogStore, prefix: &str) -> Result<Vec<(K, Option<V>)>, LogError>
 where
     K: std::str::FromStr,
     V: serde::de::DeserializeOwned,
@@ -53,22 +74,26 @@ where
             tracing::warn!(%key, "registry key does not name what it should; skipped");
             continue;
         };
-        match serde_json::from_value::<V>(value) {
-            Ok(v) => out.push((k, v)),
-            Err(e) => tracing::warn!(%key, "registry entry does not decode; skipped: {e}"),
-        }
+        let decoded = serde_json::from_value::<V>(value).inspect_err(|e| {
+            tracing::warn!(%key, "registry entry does not decode: {e}");
+        });
+        out.push((k, decoded.ok()));
     }
     Ok(out)
 }
 
-pub(crate) async fn seats(store: &dyn LogStore) -> Result<Vec<(SenatorName, Name)>, LogError> {
+pub(crate) async fn seats(
+    store: &dyn LogStore,
+) -> Result<Vec<(SenatorName, Option<Name>)>, LogError> {
     Ok(entries::<SenatorName, SeatRecord>(store, SEAT)
         .await?
         .into_iter()
-        .map(|(agent, record)| (agent, record.owner))
+        .map(|(agent, record)| (agent, record.map(|r| r.owner)))
         .collect())
 }
 
+/// Only the first registration can establish ownership. A cancelled
+/// request may already have persisted it before publishing to the roster.
 pub(crate) async fn put_seat(
     store: &dyn LogStore,
     agent: &SenatorName,
@@ -77,18 +102,28 @@ pub(crate) async fn put_seat(
     let record = SeatRecord {
         owner: owner.clone(),
     };
-    store
-        .put_registry(
-            &format!("{SEAT}{agent}"),
-            Some(serde_json::to_value(record).unwrap_or(Value::Null)),
-        )
-        .await
+    let key = format!("{SEAT}{agent}");
+    let value = serde_json::to_value(&record).map_err(|e| LogError::Invalid(e.to_string()))?;
+    if store.insert_registry(&key, value).await?
+        || store
+            .registry_value(&key)
+            .await?
+            .and_then(|v| serde_json::from_value(v).ok())
+            == Some(record)
+    {
+        return Ok(());
+    }
+    Err(LogError::Invalid(format!("seat {agent} already reserved")))
 }
 
 pub(crate) async fn secretaries(
     store: &dyn LogStore,
 ) -> Result<Vec<(SenatorName, Vec<SenatorName>)>, LogError> {
-    entries(store, SECRETARIES).await
+    Ok(entries(store, SECRETARIES)
+        .await?
+        .into_iter()
+        .map(|(principal, list)| (principal, list.unwrap_or_default()))
+        .collect())
 }
 
 pub(crate) async fn put_secretaries(
@@ -105,8 +140,12 @@ pub(crate) async fn put_secretaries(
 
 pub(crate) async fn execution_proxies(
     store: &dyn LogStore,
-) -> Result<Vec<(SenatorName, Vec<ExecutionProxyGrant>)>, LogError> {
-    entries(store, EXECUTION_PROXIES).await
+) -> Result<BTreeMap<SenatorName, Vec<ExecutionProxyGrant>>, LogError> {
+    Ok(entries(store, EXECUTION_PROXIES)
+        .await?
+        .into_iter()
+        .map(|(principal, grants)| (principal, grants.unwrap_or_default()))
+        .collect())
 }
 
 pub(crate) async fn put_execution_proxies(
@@ -123,7 +162,21 @@ pub(crate) async fn put_execution_proxies(
 pub(crate) async fn secretary_teams(
     store: &dyn LogStore,
 ) -> Result<Vec<(SenatorName, Vec<SenatorName>)>, LogError> {
-    entries(store, SECRETARY_TEAM).await
+    Ok(entries(store, SECRETARY_TEAM)
+        .await?
+        .into_iter()
+        .filter_map(|(principal, members)| members.map(|members| (principal, members)))
+        .collect())
+}
+
+/// A worker grant can outlive the worker's seat record. Preserve the name
+/// without decoding the task module's private grant data.
+pub(crate) async fn granted_workers(store: &dyn LogStore) -> Result<Vec<SenatorName>, LogError> {
+    Ok(entries::<SenatorName, Value>(store, INTELLIGENT_GRANT)
+        .await?
+        .into_iter()
+        .map(|(worker, _)| worker)
+        .collect())
 }
 
 pub(crate) async fn team_members(
@@ -162,6 +215,7 @@ pub(crate) async fn children(
     Ok(entries::<Name, ChildSenate>(store, CHILD)
         .await?
         .into_iter()
+        .filter_map(|(name, child)| child.map(|child| (name, child)))
         .collect())
 }
 

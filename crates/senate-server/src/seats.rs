@@ -3,9 +3,8 @@
 //! [`Seats`] holds the one [`Roster`] of the Senate this server serves, behind
 //! a lock. People come from the roster the server was built with (by default
 //! the configuration's); agents are seated into it as they connect
-//! ([`Seats::act_as`]). Every request that acts as a senator goes through
-//! [`Seats::act_as`], which is [`Roster::may_act_as`] followed by
-//! [`Roster::seat`], so the check and the seating happen together.
+//! ([`Seats::act_as`]). A new claim goes to the registry before it is
+//! published, with a second check under the write lock.
 //!
 //! The daemon's built-in session is a senator of the roster too, but nobody
 //! acts as it over HTTP: it writes in process.
@@ -20,16 +19,6 @@ use std::sync::{PoisonError, RwLock};
 
 use senate_core::{Name, Office, Principal, Roster, RosterConfig, RosterError, SenatorName};
 use tokio::sync::watch;
-
-/// What [`Seats::act_as`] changed.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub(crate) struct Seated {
-    /// The agent was seated by this call.
-    pub new: bool,
-    /// The agent's principal was recorded by this call (a new seat, or an
-    /// agent seated again from the log that nobody had acted as yet).
-    pub owner_set: bool,
-}
 
 pub(crate) struct Seats {
     roster: RwLock<Roster>,
@@ -86,14 +75,13 @@ impl Seats {
         out
     }
 
-    /// Whether `person`, authenticated, may act as `senator`; if it is an
-    /// agent, seat it under them. Nobody acts as the built-in session.
-    pub(crate) fn act_as(
+    /// Check before reserving a name in the store. Existing names need no write.
+    pub(crate) fn needs_registration(
         &self,
         person: &Name,
         senator: &SenatorName,
-    ) -> Result<Seated, RosterError> {
-        let mut roster = self.roster.write().unwrap_or_else(PoisonError::into_inner);
+    ) -> Result<bool, RosterError> {
+        let roster = self.roster.read().unwrap_or_else(PoisonError::into_inner);
         if roster.built_in() == Some(senator) {
             return Err(RosterError::NotYours {
                 person: person.clone(),
@@ -102,18 +90,18 @@ impl Seats {
             });
         }
         roster.may_act_as(person, senator)?;
-        if senator == person {
-            return Ok(Seated::default());
-        }
-        let had_owner = roster.owner_of(senator).is_some();
+        Ok(senator != person && !roster.is_agent(senator))
+    }
+
+    /// Publish an agent after the durable claim.
+    pub(crate) fn act_as(&self, person: &Name, senator: &SenatorName) -> Result<bool, RosterError> {
+        let mut roster = self.roster.write().unwrap_or_else(PoisonError::into_inner);
+        roster.may_act_as(person, senator)?;
         let new = roster.seat(senator.clone(), person)?;
         if new {
             self.changed(&roster);
         }
-        Ok(Seated {
-            new,
-            owner_set: !had_owner,
-        })
+        Ok(new)
     }
 
     /// Seat an agent the log has already seen, with no person authenticating:
@@ -129,16 +117,28 @@ impl Seats {
     }
 
     /// Replace the people, keeping the Speaker, the built-in session, the
-    /// secretaries and the seated agents whose person is still listed (or
-    /// who have none yet). Refused (and nothing changes) when the new
-    /// people break the roster's rules.
+    /// secretaries and established names. Removing a principal cannot free
+    /// their agents for another principal to register.
     pub(crate) fn replace_principals(&self, principals: Vec<Principal>) -> Result<(), RosterError> {
         let mut roster = self.roster.write().unwrap_or_else(PoisonError::into_inner);
+        // The one-principal default for a newly configured Speaker must
+        // never transfer an existing Speaker to the last principal left.
+        if let Some(speaker) = roster.named_speaker()
+            && roster.built_in() != Some(speaker)
+        {
+            let owner = roster.owner_of(speaker).unwrap_or_else(|| speaker.name());
+            if !principals.iter().any(|p| &p.handle == owner) {
+                return Err(RosterError::UnknownSenior(owner.clone()));
+            }
+        }
         let mut config: RosterConfig = roster.to_config();
-        config.agents.retain(|a| match &a.owner {
-            Some(owner) => principals.iter().any(|s| &s.handle == owner),
-            None => true,
-        });
+        for agent in &mut config.agents {
+            if let Some(owner) = &agent.owner
+                && !principals.iter().any(|p| &p.handle == owner)
+            {
+                agent.owner = None;
+            }
+        }
         config.principals = principals;
         *roster = rebuild(config, roster.built_in().cloned())?;
         self.changed(&roster);

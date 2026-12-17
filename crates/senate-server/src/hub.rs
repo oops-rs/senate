@@ -661,9 +661,17 @@ impl ServerHub {
         secretaries: Vec<SenatorName>,
         execution_proxies: Option<Vec<ExecutionProxyGrant>>,
     ) -> Result<Secretaries, HubError> {
+        // Keep principal refresh from changing the grantor or delegate
+        // between validation, persistence and publication.
+        let _principals = self.aliases.read().await;
         let mut check = self.seats.snapshot();
+        if execution_proxies.is_some() && !check.is_human_person(&principal) {
+            return Err(HubError::Rejected(
+                "only a human principal may change execution proxy grants".into(),
+            ));
+        }
         for secretary in &secretaries {
-            if !check.is_agent(secretary) && !check.is_person(secretary) {
+            if check.owner_of(secretary).is_none() && check.built_in() != Some(secretary) {
                 return Err(HubError::Rejected(format!(
                     "{} is no agent seated in this Senate: a secretary is an agent of the Senate or the built-in session",
                     Address::senator(secretary)
@@ -682,12 +690,19 @@ impl ServerHub {
             }
             None => check.execution_proxies_of(&principal).to_vec(),
         };
+        // A crash between the two legacy registry keys must never pair a
+        // new desk with an old, possibly orphaned, execution grant.
+        registry::put_execution_proxies(self.store.as_ref(), &principal, &[])
+            .await
+            .map_err(log_error)?;
         registry::put_secretaries(self.store.as_ref(), &principal, &secretaries)
             .await
             .map_err(log_error)?;
-        registry::put_execution_proxies(self.store.as_ref(), &principal, &final_proxies)
-            .await
-            .map_err(log_error)?;
+        if !final_proxies.is_empty() {
+            registry::put_execution_proxies(self.store.as_ref(), &principal, &final_proxies)
+                .await
+                .map_err(log_error)?;
+        }
         self.seats
             .update(|roster| -> Result<(), senate_core::RosterError> {
                 roster.set_secretaries(principal.clone(), secretaries)?;
@@ -1477,19 +1492,12 @@ impl ServerHub {
     /// Start the writer of every committee in the log (see [`Server::start`]).
     ///
     /// [`Server::start`]: crate::Server::start
-    pub(crate) async fn start_writers(self: Arc<Self>) {
-        let committees = match self.committees().await {
-            Ok(committees) => committees,
-            Err(e) => {
-                tracing::warn!("listing committees to start their writers: {e}");
-                return;
-            }
-        };
-        for committee in committees {
-            if let Err(e) = self.writer(&committee).await {
-                tracing::warn!(%committee, "starting the committee's writer: {e}");
-            }
+    pub(crate) async fn start_writers(self: Arc<Self>) -> Result<(), HubError> {
+        // An incomplete replay could leave an established name available.
+        for committee in self.committees().await? {
+            self.writer(&committee).await?;
         }
+        Ok(())
     }
 
     /// The committee's live writer, from the registry or the supervisor.
@@ -1592,16 +1600,24 @@ impl ServerHub {
                 taken: "an alias",
             });
         }
-        let seated = self.seats.act_as(person, senator)?;
-        if seated.new {
+        if !self.seats.needs_registration(person, senator)? {
+            return Ok(false);
+        }
+        registry::put_seat(self.store.as_ref(), senator, person)
+            .await
+            .map_err(|e| {
+                tracing::warn!(%person, agent = %senator, "seat registration failed: {e}");
+                RosterError::NotYours {
+                    person: person.clone(),
+                    senator: senator.clone(),
+                    reason: "seat ownership could not be established",
+                }
+            })?;
+        let new = self.seats.act_as(person, senator)?;
+        if new {
             tracing::info!(%person, agent = %senator, "agent seated on first contact");
         }
-        if seated.owner_set
-            && let Err(e) = registry::put_seat(self.store.as_ref(), senator, person).await
-        {
-            tracing::warn!(%person, agent = %senator, "who runs the agent is not kept: {e}");
-        }
-        Ok(seated.new)
+        Ok(new)
     }
 
     /// An agent took a seat on `committee` (first contact there: a cursor;
@@ -2752,7 +2768,11 @@ impl Hub for ServerHub {
     }
 
     async fn registry(&self, prefix: &str) -> Result<Vec<(String, serde_json::Value)>, HubError> {
-        self.store.registry(prefix).await.map_err(log_error)
+        let mut entries = self.store.registry(prefix).await.map_err(log_error)?;
+        // A broad query (including an empty prefix) must not reveal
+        // private command fingerprints.
+        entries.retain(|(key, _)| !key.starts_with(registry::APPEND_RECEIPT));
+        Ok(entries)
     }
 
     async fn put_registry(
@@ -2760,6 +2780,11 @@ impl Hub for ServerHub {
         key: &str,
         value: Option<serde_json::Value>,
     ) -> Result<(), HubError> {
+        if registry::is_privileged(key) {
+            return Err(HubError::Rejected(
+                "use the authorized registration operation for this key".into(),
+            ));
+        }
         self.store.put_registry(key, value).await.map_err(log_error)
     }
 

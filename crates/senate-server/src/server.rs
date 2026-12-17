@@ -41,6 +41,8 @@ pub enum ServerError {
     Spawn(String),
     #[error("loading senator aliases: {0}")]
     Aliases(String),
+    #[error("loading roster registry: {0}")]
+    Registry(#[from] senate_log::LogError),
     #[error("reading the log's epoch: {0}")]
     Epoch(String),
     #[error("HTTP server: {0}")]
@@ -234,7 +236,7 @@ impl ServerBuilder {
         )?;
         // What was registered at runtime, over the configuration's: who
         // runs each agent, the secretaries, the child Senates.
-        let loaded = load_registry(store.as_ref(), &mut roster).await;
+        let loaded = load_registry(store.as_ref(), &mut roster).await?;
         let speaker = roster
             .speaker_seat(built_in.is_some())
             .map_err(|e| ConfigError::Invalid(format!("the Speaker: {e}")))?;
@@ -256,6 +258,10 @@ impl ServerBuilder {
         let aliases = registry::aliases(store.as_ref())
             .await
             .map_err(|e| ServerError::Aliases(e.to_string()))?;
+        for q in aliases.iter() {
+            // An alias can predate the agent's first committee event.
+            reserve_name(&mut roster, &q.primary);
+        }
         for q in aliases.iter() {
             if roster.knows(&q.alias) || !roster.is_agent(&q.primary) {
                 return Err(ServerError::Aliases(format!(
@@ -323,7 +329,10 @@ impl ServerBuilder {
             // agents its log has seen, so this finishes before anything is
             // served: the roster the hub hands the Speaker, and the agents
             // `/v1/me` lists, are complete from the first request.
-            hub.clone().start_writers().await;
+            hub.clone()
+                .start_writers()
+                .await
+                .map_err(|error| ServerError::Spawn(error.to_string()))?;
             // Seats are known once the writers run: only now can the
             // Senate-wide aliases of before move to their agents' committees.
             hub.migrate_global_aliases()
@@ -444,54 +453,73 @@ impl ServerBuilder {
     }
 }
 
-/// Load the store's registry over `roster` (who runs each agent, the
-/// secretaries) and return the registered child Senates. An entry the
-/// roster refuses now is logged and left out; a store that cannot be read
-/// starts the server with the configuration alone.
+fn reserve_name(roster: &mut Roster, agent: &SenatorName) {
+    if !roster.knows(agent)
+        && let Ok(true) = roster.seat_again(agent.clone())
+    {
+        tracing::warn!(%agent, "agent reserved until its owner is restored in the roster");
+    }
+}
+
+/// Recover ownership before delegation. An unreadable registry cannot
+/// establish which names are new or which configured grants were revoked.
 async fn load_registry(
     store: &dyn LogStore,
     roster: &mut Roster,
-) -> std::collections::BTreeMap<senate_core::Name, senate_core::api::ChildSenate> {
-    match registry::seats(store).await {
-        Ok(seats) => {
-            for (agent, owner) in seats {
-                if roster.built_in() == Some(&agent) {
-                    continue;
-                }
-                if let Err(e) = roster.seat(agent.clone(), &owner) {
-                    tracing::warn!(%agent, %owner, "a kept seat is not seated again: {e}");
-                }
-            }
+) -> Result<
+    std::collections::BTreeMap<senate_core::Name, senate_core::api::ChildSenate>,
+    senate_log::LogError,
+> {
+    for (agent, owner) in registry::seats(store).await? {
+        if roster.built_in() == Some(&agent) {
+            continue;
         }
-        Err(e) => tracing::warn!("reading the kept seats: {e}"),
-    }
-    match registry::secretaries(store).await {
-        Ok(relations) => {
-            for (principal, secretaries) in relations {
-                if let Err(e) = roster.set_secretaries(principal.clone(), secretaries) {
-                    tracing::warn!(%principal, "kept secretaries are not registered again: {e}");
-                }
-            }
+        if let Some(owner) = owner
+            && let Err(e) = roster.seat(agent.clone(), &owner)
+        {
+            tracing::warn!(%agent, %owner, "a kept seat is not seated again: {e}");
         }
-        Err(e) => tracing::warn!("reading the kept secretaries: {e}"),
+        reserve_name(roster, &agent);
     }
-    match registry::execution_proxies(store).await {
-        Ok(grants) => {
-            for (principal, proxies) in grants {
-                if let Err(e) = roster.set_execution_proxies(principal.clone(), proxies) {
-                    tracing::warn!(%principal, "kept execution proxies are not registered again: {e}");
-                }
-            }
+    for (_, members) in registry::secretary_teams(store).await? {
+        for member in members {
+            reserve_name(roster, &member);
         }
-        Err(e) => tracing::warn!("reading the kept execution proxies: {e}"),
     }
-    match registry::children(store).await {
+    for worker in registry::granted_workers(store).await? {
+        reserve_name(roster, &worker);
+    }
+    // The checked writer always records the secretary list, even for an
+    // older client omitting execution_proxies. Never apply a standalone
+    // proxy record to a configured or otherwise unrelated desk.
+    let mut grants = registry::execution_proxies(store).await?;
+    for (principal, mut secretaries) in registry::secretaries(store).await? {
+        reserve_name(roster, &principal);
+        for secretary in &secretaries {
+            reserve_name(roster, secretary);
+        }
+        secretaries.retain(|s| roster.owner_of(s).is_some() || roster.built_in() == Some(s));
+        roster
+            .set_secretaries(principal.clone(), Vec::new())
+            .map_err(|e| senate_log::LogError::Invalid(e.to_string()))?;
+        if let Err(e) = roster.set_secretaries(principal.clone(), secretaries) {
+            tracing::warn!(%principal, "kept secretaries are not registered again: {e}");
+            continue;
+        }
+        if let Some(proxies) = grants.remove(&principal)
+            && roster.is_human_person(&principal)
+            && let Err(e) = roster.set_execution_proxies(principal.clone(), proxies)
+        {
+            tracing::warn!(%principal, "kept execution proxies are not registered again: {e}");
+        }
+    }
+    Ok(match registry::children(store).await {
         Ok(children) => children,
         Err(e) => {
             tracing::warn!("reading the registered child Senates: {e}");
             Default::default()
         }
-    }
+    })
 }
 
 // The bridge holds an open SSE stream per seat. Hyper's default limit of
