@@ -755,3 +755,77 @@ async fn an_office_withdrawn_during_admission_refuses_a_seat_change_for_another_
 
 /// The extractor's lookup, then the guarded seat command at the writer.
 const SEAT_ADMISSION: usize = 2;
+
+#[tokio::test]
+async fn a_named_stream_unseated_while_its_first_frame_is_pending_replays_nothing_after() {
+    use senate_core::api::{SetCommitteeSeat, committee_seat_path};
+    let mut roster = common::roster();
+    roster.agents = vec![common::seated("claude", "alice")];
+    let (auth, s) = start_with_roster(roster).await;
+    s.post_event(
+        ALICE,
+        &NewEvent::new(
+            committee(),
+            Kind::Note,
+            common::agent_addr("claude"),
+            "seated",
+        ),
+    )
+    .await
+    .error_for_status()
+    .unwrap();
+
+    auth.call.store(0, Ordering::SeqCst);
+    auth.pause_at.store(NAMED_FIRST_FRAME, Ordering::SeqCst);
+    let reader = async {
+        s.request(Method::GET, &api_stream(), ALICE)
+            .query(&[("senator", "claude")])
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap()
+    };
+    let unseat = async {
+        auth.observed.notified().await;
+        s.request(Method::PUT, &committee_seat_path(&committee()), ALICE)
+            .json(&SetCommitteeSeat {
+                senator: common::path("claude"),
+                action: senate_core::CommitteeSeatAction::Unseat,
+                id: EventId::new(),
+                acted_by: None,
+                duty: None,
+                keep_alias: false,
+            })
+            .send()
+            .await
+            .unwrap();
+        s.running
+            .hub
+            .append(NewEvent::new(
+                committee(),
+                Kind::Note,
+                person_addr("bob"),
+                "after the unseating",
+            ))
+            .await
+            .unwrap();
+        auth.resume.notify_one();
+    };
+    let (bytes, ()) = tokio::time::timeout(common::WAIT, async { tokio::join!(reader, unseat) })
+        .await
+        .unwrap();
+    let text = String::from_utf8_lossy(&bytes);
+    assert!(!text.contains("after the unseating"), "{text}");
+    s.running.shutdown().await.unwrap();
+}
+
+fn api_stream() -> String {
+    senate_core::api::stream_path(&committee())
+}
+
+/// Extractor, Watch admission, then the release of the first (office) frame.
+const NAMED_FIRST_FRAME: usize = 3;

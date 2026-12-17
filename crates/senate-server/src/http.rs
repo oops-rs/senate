@@ -2385,8 +2385,9 @@ async fn stream(
         state.ping_every,
         sse::Access::Committee {
             person: person.0,
-            senator: agent.filter(|_| watch_conferences),
+            senator: agent.clone().filter(|_| watch_conferences),
             caller: caller.0,
+            agent,
         },
     );
     let mut response = Sse::new(feed).into_response();

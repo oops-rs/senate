@@ -34,6 +34,9 @@ pub(crate) enum Access {
         senator: Option<SenatorName>,
         /// The committee the caller acts from, as admitted at open.
         caller: Option<CommitteeId>,
+        /// The agent this stream is the connection of. Its seat bounds
+        /// the stream: nothing after its own unseating is released.
+        agent: Option<SenatorName>,
     },
     Conference {
         person: Name,
@@ -60,6 +63,8 @@ struct Feed {
     /// The bearer this stream was opened with, if any. Response bodies are
     /// polled outside the request scope, so the feed keeps it itself.
     proof: Option<Arc<crate::auth::Proof>>,
+    /// The connection's agent was unseated and told so: end next time.
+    retired: bool,
 }
 
 /// What the feed will say next, chosen before the reader is checked again.
@@ -116,11 +121,18 @@ impl Feed {
             return false;
         }
         match &self.access {
-            Access::Committee { person, caller, .. } => self
-                .hub
-                .can_access_committee(person, &self.committee, caller.as_ref())
-                .await
-                .unwrap_or(false),
+            Access::Committee { person, caller, .. } => {
+                self.hub
+                    .can_access_committee(person, &self.committee, caller.as_ref())
+                    .await
+                    .unwrap_or(false)
+                    // That check read the roster before awaiting the
+                    // committee's visibility: read it again for release.
+                    && self
+                        .hub
+                        .roster_now()
+                        .can_read_committee(person, &self.committee)
+            }
             Access::Conference {
                 person,
                 id,
@@ -154,8 +166,11 @@ impl Feed {
     /// with `Last-Event-ID`).
     async fn next(&mut self) -> Option<sse::Event> {
         loop {
+            if self.retired {
+                return None;
+            }
             let pending = self.pick().await?;
-            if !self.admitted().await {
+            if !self.admitted().await || !self.seated(&pending).await {
                 return None;
             }
             match pending {
@@ -167,6 +182,38 @@ impl Feed {
                     }
                 }
             }
+        }
+    }
+
+    /// Whether a named connection may still be told `pending`. Once its
+    /// agent is unseated, its own unseating is the last thing it is told;
+    /// anything else, the backlog included, ends the stream instead. An
+    /// agent seated again reads its earlier unseatings as history.
+    async fn seated(&mut self, pending: &Pending) -> bool {
+        let Access::Committee {
+            agent: Some(agent), ..
+        } = &self.access
+        else {
+            return true;
+        };
+        // The writer's fence, ordered with seat changes and rebuilt after an
+        // uncertain commit; presence bookkeeping is not.
+        match self
+            .hub
+            .is_explicitly_unseated(&self.committee, agent)
+            .await
+        {
+            Ok(false) => true,
+            Ok(true) => {
+                let farewell = matches!(pending, Pending::Event(event)
+                if senate_core::CommitteeSeatChange::of(event).is_some_and(|change| {
+                    &change.senator == agent
+                        && change.action == senate_core::CommitteeSeatAction::Unseat
+                }));
+                self.retired = farewell;
+                farewell
+            }
+            Err(_) => false,
         }
     }
 
@@ -301,6 +348,7 @@ pub(crate) fn feed(
         office,
         // Keep the original identity through backlog, live events and pings.
         proof: crate::auth::Proof::current(),
+        retired: false,
     };
     futures::stream::unfold(feed, |mut feed| async move {
         let frame = feed.next().await?;
