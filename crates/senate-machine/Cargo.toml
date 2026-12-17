@@ -8,7 +8,8 @@ repository.workspace = true
 description = "The developer-machine side of Senate: sessions, delivery, hosted terminals, MCP tools and hooks for a person's coding agents, across every Senate the machine serves. `senated --machine` runs it; the `senate` command (senate-bridge) and the native apps are its clients."
 
 [features]
-# Staged person-only readers. Leave each harness independently reversible.
+default = ["transcript-content"]
+# Person-only readers. Leave each harness independently reversible.
 transcript-content = ["timeline-codex", "timeline-claude", "timeline-agy"]
 timeline-codex = ["timeline-content"]
 timeline-claude = ["timeline-content"]

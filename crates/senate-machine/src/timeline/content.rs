@@ -9,7 +9,14 @@ use agentamer::transcript::{
 };
 use serde_json::json;
 
-fn open(home: &Path, session: &Session, file: (u64, u64)) -> Option<Native> {
+// Count actual selections in differential tests, so a native-only
+// implementation cannot pass simply by returning the same items.
+#[cfg(all(test, feature = "transcript-content"))]
+thread_local! {
+    pub(super) static SELECTED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+pub(super) fn open(home: &Path, session: &Session, file: (u64, u64)) -> Option<Native> {
     let enabled = match session.runtime {
         Runtime::Codex => cfg!(feature = "timeline-codex"),
         Runtime::Claude => cfg!(feature = "timeline-claude"),
@@ -98,12 +105,17 @@ fn select_row(
     codex: &mut codex::Context,
     row: &[ContentRecord],
 ) -> Vec<Event> {
-    let Some(first) = row.first().filter(|r| !r.event.sidechain) else {
-        // Includes a selected Codex child. Senate displays that file and
-        // excludes foreign thread IDs using the native session header.
+    let Some(first) = row
+        .first()
+        .filter(|r| runtime == Runtime::Codex || !r.event.sidechain)
+    else {
+        // Claude excludes sidechains. Codex shows the selected child file:
+        // explicit foreign thread IDs still go through native scope checks.
         return native_events(runtime, raw, codex);
     };
     if row.len() == 1 && plain_message(runtime, raw, first) {
+        #[cfg(all(test, feature = "transcript-content"))]
+        SELECTED.set(SELECTED.get() + 1);
         return events(runtime, first, None);
     }
     // Complex rows can hide reasoning, mirror another event, or omit
@@ -120,11 +132,37 @@ fn select_row(
         .iter()
         .flat_map(|r| events(runtime, r, cwd))
         .collect::<Vec<_>>();
-    if projected == fallback {
-        projected
-    } else {
-        fallback
+    align(projected, fallback, |event| {
+        matches!(event, Event::Item(TimelineKind::Reasoning { .. }))
+    })
+}
+
+// Content omits reasoning. Preserve its exact native positions, including
+// between blocks in the same row. A missing visible item invalidates the
+// entire row before any pending tool or Timeline ordinal can change.
+fn align<T: PartialEq>(projected: Vec<T>, native: Vec<T>, hidden: impl Fn(&T) -> bool) -> Vec<T> {
+    if !projected
+        .iter()
+        .eq(native.iter().filter(|item| !hidden(item)))
+    {
+        return native;
     }
+    #[cfg(all(test, feature = "transcript-content"))]
+    SELECTED.set(SELECTED.get() + 1);
+    if projected.len() == native.len() {
+        return projected;
+    }
+    let mut visible = projected.into_iter();
+    native
+        .into_iter()
+        .map(|item| {
+            if hidden(&item) {
+                item
+            } else {
+                visible.next().unwrap_or(item)
+            }
+        })
+        .collect()
 }
 
 // Direct cutover for ordinary single-text messages. Match the physical
@@ -173,24 +211,78 @@ fn plain_message(runtime: Runtime, raw: &Value, r: &ContentRecord) -> bool {
     }
 }
 
-pub(super) fn agy_records(
-    home: &Path,
-    session: &Session,
-    file: (u64, u64),
-    tail: bool,
-) -> Option<Vec<ContentRecord>> {
-    let reader = open(home, session, file)?;
-    let limits = Limits {
-        records: 64,
-        ..Default::default()
-    };
-    let page = if tail {
-        reader.content().latest(limits)
-    } else {
-        reader.content().poll(&ContentCursor::default(), limits)
+// Follow the SQL snapshot's step order with one bounded page in memory.
+// Content polls use another connection. Match by step index and compare
+// every visible item against that snapshot before accepting a projection.
+pub(super) struct Agy<'a> {
+    reader: &'a Native,
+    reverse: bool,
+    cursor: Option<ContentCursor>,
+    records: Vec<ContentRecord>,
+    done: bool,
+}
+
+impl<'a> Agy<'a> {
+    pub(super) fn new(reader: &'a Native, reverse: bool) -> Self {
+        Self {
+            reader,
+            reverse,
+            cursor: None,
+            records: Vec::new(),
+            done: false,
+        }
     }
-    .ok()?;
-    Some(page.records)
+
+    pub(super) fn project(&mut self, idx: i64, items: &mut Vec<TimelineItem>) {
+        let position = idx as u64 * 2;
+        let limits = Limits {
+            records: 64,
+            ..Default::default()
+        };
+        while !self.done
+            && if self.reverse {
+                self.records
+                    .first()
+                    .is_none_or(|r| r.event.position > position)
+            } else {
+                self.records
+                    .last()
+                    .is_none_or(|r| r.event.position < position)
+            }
+        {
+            let reader = self.reader.content();
+            let page = if self.reverse {
+                match &self.cursor {
+                    None => reader.latest(limits),
+                    Some(edge) => reader.before(edge, limits),
+                }
+            } else {
+                reader.poll(self.cursor.get_or_insert_default(), limits)
+            };
+            let Ok(page) = page else {
+                self.done = true;
+                return;
+            };
+            self.records = page.records;
+            self.cursor = if self.reverse {
+                page.earlier
+            } else {
+                page.more.then_some(page.next)
+            };
+            self.done = self.cursor.is_none() || self.records.is_empty();
+        }
+        let start = self
+            .records
+            .partition_point(|r| r.event.position < position);
+        let end = self
+            .records
+            .partition_point(|r| r.event.position <= position);
+        if let Some(projected) = agy_step(&self.records[start..end]) {
+            *items = align(projected, std::mem::take(items), |item| {
+                matches!(item.kind, TimelineKind::Reasoning { .. })
+            });
+        }
+    }
 }
 
 pub(super) fn agy_step(row: &[ContentRecord]) -> Option<Vec<TimelineItem>> {

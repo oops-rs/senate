@@ -174,39 +174,52 @@ attribution, active intervals, turns and streaks. Shadow results never enter
 the production totals. A switch would require reconciling the differences
 above and preserving local-day attribution, including linked agy steps.
 
-### Staged Timeline readers
+### Timeline content readers
 
-Default builds keep the native readers. The optional `senate-machine`
-features `timeline-codex`, `timeline-claude` and `timeline-agy` select the
-Agentamer 0.3.1 content reader separately. `transcript-content` selects
-all three and enables differential tests. To roll back one reader, replace
-the umbrella feature with just the other two. No cursor migration or index rebuild is required.
+Default builds use Agentamer 0.3.1 for authorized Codex, Claude Code and
+agy history. The `senate-machine` default feature `transcript-content`
+enables `timeline-codex`, `timeline-claude` and `timeline-agy`. To exercise
+the native readers, build `senate-machine` with `--no-default-features`.
+Add just the desired harness features to select a subset. Cargo unifies
+features, so downstream builds must disable defaults on every dependency
+that would otherwise enable these readers.
 
-The candidate uses the registered session, authorized profile and file
-identity. A source outside that scope stays on its existing Timeline path.
-Content cursors live in memory only. Context metadata, usage, titles,
+The content reader uses the registered session, authorized profile and
+file identity. Sources outside that scope retain their existing Timeline
+path. Content cursors live in memory only. Context metadata, usage, titles,
 delivery checks, host evidence and recovery keep their own readers.
 The IPC format and the people allowed to read transcripts are unchanged.
 
-| Harness | Candidate path | Compatibility checks and fallback |
+| Harness | Default paths | Presentation policy |
 | --- | --- | --- |
-| Codex | Timeline, live Watch and the initial search scan | Match physical line offsets. Show the selected child file using native scope rules. Ignore foreign threads and mirrored messages. |
-| Claude Code | Same JSONL paths | Preserve the physical non-sidechain view. A stored summary's `leafUuid` identifies a leaf but does not select the active branch. Show only a notice for the injected compact summary and hide the stored summary. |
-| agy | Timeline reads up to 64 steps from the corresponding end of the database | Compare each projected step, including its typed command directory, against the verified SQLite snapshot. Keep native items for steps outside that page or with any difference. Watch and search retain their pending-step tracking. |
+| Codex | Timeline, live Watch and fresh search scans | Show the selected file even when its header marks a child. Check explicit thread IDs against native scope and suppress notification mirrors. |
+| Claude Code | Timeline, live Watch and fresh search scans | Keep the physical non-sidechain view. A stored summary's `leafUuid` does not select the active branch. Show a notice for the injected compact summary and hide the stored summary. |
+| agy | Timeline, live Watch and search | Read content in pages of up to 64 steps, matching sparse indices and typed command directories against the verified SQLite snapshot. Keep native turn summaries, cursor checks and pending-step tracking. |
 
-For JSONL the existing scan owns newline completion, snapshots, resets and
-usage. A single plain message with matching role and text can use the
-content projection directly. For complex lines the two decoders must agree
-on the full ordered list of events, including hidden reasoning and tool
-results. Only one list reaches the reducer, so a correction cannot complete
-a call twice. A content read error disables that projection for the scan.
-Watch rechecks the registration and native file anchor. Search resumes from
-the existing byte checkpoint with its pending calls and Codex context.
+JSONL uses physical line offsets for alignment. The existing scan owns
+newline completion, snapshot boundaries, resets and usage. A single plain
+message with matching role and text can use the projection directly.
+For complex lines and agy steps the ordered visible events must agree.
+Senate fills omitted reasoning slots from the native row, including between
+Claude blocks. Reasoning stays out of search. A missing row, unsupported
+tool field, concurrent revision or other visible difference keeps that
+whole native row. Only one sequence reaches the reducer or index writer.
+A content read error ends projection for that scan. Resumed JSONL searches
+use native byte checkpoints because an opaque Agentamer cursor cannot be
+constructed from a byte offset. This preserves pending calls, Codex context
+and the per-slice scan limit.
 
-An agy step can change after completion. Even `verify_agy_steps` checks only
-the saved window. A wider window requires fresh content cursors and cannot
-guarantee detection of older edits. A fresh page rereads the database.
-For stale indexed history use the [rebuild procedure](workflow.md#troubleshooting).
+An agy step can change after completion. `verify_agy_steps` covers only
+the saved window. When the database or WAL stamp changes, Watch and search
+also recheck the complete consumed prefix in the verified SQLite snapshot.
+The private search checkpoint stores one SHA-256 digest over settled step
+indices, kinds, statuses, formats, lengths and supported-size blobs.
+Pending steps are rechecked individually. A settled mismatch sends the
+existing Watch reset, including before a queued frame drains. Search
+clears that source's documents and statistics and rescans from the start.
+An older populated agy checkpoint without the digest rebuilds once.
+No content cursor enters the metadata store. Changes that preserve every
+observed file stamp can require a [manual rebuild](workflow.md#troubleshooting).
 
 Run the synthetic comparisons in an isolated home with the locked dependencies.
 
@@ -217,8 +230,10 @@ cargo test --locked --offline -p senate --features senate-machine/transcript-con
 
 #### Synthetic release measurement
 
-Each run opens a fresh reader, requests a tail page with turn previews and
-derives search bodies for 240 prompts of 4,096 bytes each. Elapsed time
+This measurement covers the initial staged reader at `538df594`, before
+multi-page agy reads and settled-step verification. Each run opens a
+fresh reader, requests a tail page with turn previews and derives search
+bodies for 240 prompts of 4,096 bytes each. Elapsed time
 excludes setup. Peak RSS covers the whole process, including fixture
 generation. The table shows medians on macOS arm64 from 12 alternating
 pairs per harness. Only the reader changed within a pair. These numbers
@@ -231,7 +246,7 @@ cover warm files and exclude SQLite FTS writes and live Watch latency.
 | agy | 4.310 | 5.163 | 16.46 | 17.70 |
 
 The extra reads and compatibility checks cost time and memory on all
-three harnesses. Keep this rollout opt-in. To reproduce, build once and
+three harnesses. To repeat the workload, build once and
 set `BIN` to the printed test executable. Compare `micros` and maximum
 resident set size (bytes on macOS) for each reader.
 

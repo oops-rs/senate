@@ -474,6 +474,10 @@ fn index_source(
     stamp: &mut Stamp,
 ) -> anyhow::Result<(bool, bool)> {
     let id = session.session_id.as_str();
+    #[cfg(feature = "timeline-content")]
+    let home = tx
+        .path()
+        .and_then(|path| Path::new(path).parent()?.parent());
     let previous: Option<(Vec<u8>, Vec<u8>)> = tx
         .query_row(
             "SELECT stamp, checkpoint FROM sources WHERE session_id=?1",
@@ -534,6 +538,10 @@ fn index_source(
         };
         let mut retry_reset = true;
         loop {
+            #[cfg(feature = "timeline-content")]
+            if let Some(home) = home {
+                watch.enable_content(home, session);
+            }
             let (items, continuing) = match watch.index_batch(&stamp.path) {
                 Ok(batch) => batch,
                 Err(agy::Error::Reset) if retry_reset => {
@@ -589,10 +597,7 @@ fn index_source(
             scan = stats::Scan::default();
             // A resumed scan has a native byte anchor, not a content cursor.
             #[cfg(feature = "timeline-content")]
-            if let Some(home) = tx
-                .path()
-                .and_then(|path| Path::new(path).parent()?.parent())
-            {
+            if let Some(home) = home {
                 transcript.enable_content(home, session);
             }
         }

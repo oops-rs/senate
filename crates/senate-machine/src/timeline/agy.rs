@@ -348,25 +348,17 @@ pub(crate) fn page_for(
         Direction::Before => item.seq < pivot,
         Direction::After => item.seq > pivot,
     };
-    // Load one bounded content page. A separate connection cannot share
-    // this WAL snapshot, so only use steps that agree in full. In particular,
-    // never erase a planner's reasoning slot or replace a revised step.
     #[cfg(feature = "timeline-content")]
-    let records = _view.and_then(|(home, session)| {
-        super::content::agy_records(home, session, stamp.main.id, last_first)
-    });
+    let reader =
+        _view.and_then(|(home, session)| super::content::open(home, session, stamp.main.id));
+    #[cfg(feature = "timeline-content")]
+    let mut content = reader
+        .as_ref()
+        .map(|r| super::content::Agy::new(r, last_first));
     let (mut items, more) = collect(&tx, lo, hi, last_first, limit, keep, |_step| {
         #[cfg(feature = "timeline-content")]
-        if let Some(records) = &records {
-            let position = _step.idx as u64 * 2;
-            let start = records.partition_point(|r| r.event.position < position);
-            let end = records.partition_point(|r| r.event.position <= position);
-            if start < end
-                && let Some(items) = super::content::agy_step(&records[start..end])
-                && items == _step.items
-            {
-                _step.items = items;
-            }
+        if let Some(scan) = &mut content {
+            scan.project(_step.idx, &mut _step.items);
         }
     })?;
     if last_first {
@@ -475,6 +467,12 @@ pub(crate) struct Watch {
     anchor: Option<Anchor>,
     pending: BTreeMap<i64, Vec<TimelineItem>>,
     queued: VecDeque<TimelineItem>,
+    #[cfg(feature = "timeline-content")]
+    #[serde(skip)]
+    content: Option<agentamer::transcript::Transcript>,
+    #[cfg(feature = "timeline-content")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    settled: Option<[u8; 32]>,
 }
 
 impl Watch {
@@ -503,7 +501,18 @@ impl Watch {
             anchor: None,
             pending,
             queued: VecDeque::new(),
+            #[cfg(feature = "timeline-content")]
+            content: None,
+            #[cfg(feature = "timeline-content")]
+            settled: None,
         })
+    }
+
+    // Only person-authorized views call this. Delivery uses open() alone.
+    #[cfg(feature = "timeline-content")]
+    pub(crate) fn enable_content(&mut self, home: &Path, session: &Session) -> bool {
+        self.content = super::content::open(home, session, self.id);
+        self.content.is_some()
     }
 
     pub(crate) fn updates(&mut self, path: &Path) -> Result<Vec<TimelineItem>> {
@@ -514,8 +523,18 @@ impl Watch {
         if stamp.main.id != self.id {
             return Err(Error::Reset);
         }
-        while self.queued.is_empty() && self.stamp != Some(stamp) {
+        #[cfg(feature = "timeline-content")]
+        if self.content.is_some() && self.anchor.is_some() && self.settled.is_none() {
+            // Old search checkpoints lack a proof for the settled prefix.
+            return Err(Error::Reset);
+        }
+        #[cfg(feature = "timeline-content")]
+        let check_queue = self.content.is_some();
+        #[cfg(not(feature = "timeline-content"))]
+        let check_queue = false;
+        while (self.queued.is_empty() || check_queue) && self.stamp != Some(stamp) {
             match self.read_changes(stamp) {
+                Ok(()) if !self.queued.is_empty() => break,
                 Ok(()) => {}
                 // Do not reset a watch on transient writer contention.
                 Err(Error::Busy) => return Ok(Vec::new()),
@@ -537,7 +556,11 @@ impl Watch {
     pub(super) fn index_batch(&mut self, path: &Path) -> Result<(Vec<TimelineItem>, bool)> {
         let prior = self.high;
         let items = self.updates(path)?;
-        let more = !self.queued.is_empty() || (self.stamp.is_none() && self.high > prior);
+        // A full SQL batch can span several IPC frames. Draining its last
+        // frame leaves high unchanged, but the next batch is still due.
+        // Busy with no progress must still yield to a later pass.
+        let more = (!self.queued.is_empty() || self.stamp.is_none())
+            && (self.high > prior || !items.is_empty());
         Ok((items, more))
     }
 
@@ -547,34 +570,41 @@ impl Watch {
         if verify(&tx, &self.path, false)? != self.trajectory {
             return Err(Error::Reset);
         }
+        #[cfg(feature = "timeline-content")]
+        if self.content.is_some()
+            && let Some(expected) = self.settled
+            && settled_digest(&tx, self.high, &self.pending)? != expected
+        {
+            // Watch sends reset. Search clears documents and stats, then
+            // retries once from the start in its enclosing transaction.
+            return Err(Error::Reset);
+        }
+        // A split frame can outlive its snapshot. Validate before draining
+        // it, but never read ahead or enqueue the same steps again.
+        if !self.queued.is_empty() {
+            return Ok(());
+        }
+        #[cfg(feature = "timeline-content")]
+        let mut content = self
+            .content
+            .as_ref()
+            .map(|r| super::content::Agy::new(r, false));
+        #[cfg(feature = "timeline-content")]
+        let mut project = |step: &mut Step| {
+            if let Some(scan) = &mut content {
+                scan.project(step.idx, &mut step.items);
+            }
+        };
+        #[cfg(not(feature = "timeline-content"))]
+        let project = |_: &mut Step| {};
         let mut point = tx.prepare(&format!("SELECT {STEP_FIELDS} FROM steps WHERE idx = ?1"))?;
         let mut changed = BTreeMap::new();
         let mut pending = self.pending.clone();
         let mut anchor = self.anchor.clone();
-        if self.high >= 0 {
-            let mut rows = point.query([self.high])?;
-            let last = Step::read(rows.next()?.ok_or(Error::Reset)?)?;
-            if anchor
-                .as_ref()
-                .is_some_and(|anchor| *anchor != last.anchor())
-            {
-                return Err(Error::Reset);
-            }
-            if anchor.is_none() {
-                // Re-send the cursor row in case it changed between the page
-                // and subscription. The consumer merges by seq.
-                changed.extend(last.items.iter().cloned().map(|item| (item.seq, item)));
-                if proto::running(last.status) {
-                    pending
-                        .entry(last.idx)
-                        .or_insert_with(|| last.items.clone());
-                }
-            }
-            anchor = Some(last.anchor());
-        }
         for (&idx, old) in &self.pending {
             let mut rows = point.query([idx])?;
-            let step = Step::read(rows.next()?.ok_or(Error::Reset)?)?;
+            let mut step = Step::read(rows.next()?.ok_or(Error::Reset)?)?;
+            project(&mut step);
             if old
                 .iter()
                 .any(|old| !step.items.iter().any(|item| old.seq == item.seq))
@@ -591,6 +621,28 @@ impl Watch {
             }
         }
 
+        if self.high >= 0 {
+            let mut rows = point.query([self.high])?;
+            let mut last = Step::read(rows.next()?.ok_or(Error::Reset)?)?;
+            if anchor
+                .as_ref()
+                .is_some_and(|anchor| *anchor != last.anchor())
+            {
+                return Err(Error::Reset);
+            }
+            if anchor.is_none() && !self.pending.contains_key(&last.idx) {
+                project(&mut last);
+                // Re-send the cursor row in case it changed between the page
+                // and subscription. The consumer merges by seq.
+                changed.extend(last.items.iter().cloned().map(|item| (item.seq, item)));
+                if proto::running(last.status) {
+                    pending
+                        .entry(last.idx)
+                        .or_insert_with(|| last.items.clone());
+                }
+            }
+            anchor = Some(last.anchor());
+        }
         let mut query = tx.prepare(&format!(
             "SELECT {STEP_FIELDS} FROM steps WHERE idx > ?1 ORDER BY idx LIMIT ?2"
         ))?;
@@ -598,7 +650,8 @@ impl Watch {
         let mut scanned = 0;
         let mut high = self.high;
         while let Some(row) = rows.next()? {
-            let step = Step::read(row)?;
+            let mut step = Step::read(row)?;
+            project(&mut step);
             scanned += 1;
             high = step.idx;
             anchor = Some(step.anchor());
@@ -612,6 +665,10 @@ impl Watch {
                     .map(|item| (item.seq, item)),
             );
         }
+        #[cfg(feature = "timeline-content")]
+        if self.content.is_some() {
+            self.settled = Some(settled_digest(&tx, high, &pending)?);
+        }
         self.stamp = (scanned < ROWS_PER_POLL).then_some(stamp);
         self.high = high;
         self.anchor = anchor;
@@ -619,6 +676,44 @@ impl Watch {
         self.queued.extend(changed.into_values());
         Ok(())
     }
+}
+
+// A fixed cursor window cannot prove that an earlier, completed step
+// stayed unchanged. Bind the entire consumed prefix in the same SQLite
+// snapshot. Outstanding steps have their own point checks and may change.
+// Store only one aggregate in the private index, never per-step payloads.
+#[cfg(feature = "timeline-content")]
+fn settled_digest(
+    db: &Connection,
+    high: i64,
+    pending: &BTreeMap<i64, Vec<TimelineItem>>,
+) -> Result<[u8; 32]> {
+    use sha2::{Digest, Sha256};
+    let mut hash = Sha256::new();
+    let mut query = db.prepare(&format!(
+        "SELECT {STEP_FIELDS} FROM steps WHERE idx <= ?1 ORDER BY idx"
+    ))?;
+    let mut rows = query.query([high])?;
+    while let Some(row) = rows.next()? {
+        let idx: i64 = row.get(0)?;
+        if pending.contains_key(&idx) {
+            continue;
+        }
+        for column in 0..4 {
+            hash.update(row.get::<_, i64>(column)?.to_le_bytes());
+        }
+        let mut length = 0_i64;
+        for column in 4..6 {
+            let n = row.get::<_, Option<i64>>(column)?.unwrap_or_default();
+            hash.update(n.to_le_bytes());
+            length = length.saturating_add(n);
+        }
+        if length <= MAX_STEP_BYTES {
+            hash.update(bytes(row, 6)?);
+            hash.update(bytes(row, 7)?);
+        }
+    }
+    Ok(hash.finalize().into())
 }
 
 #[derive(Default)]

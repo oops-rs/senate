@@ -263,13 +263,17 @@ async fn stream(
         tokio::task::spawn_blocking(move || {
             let source = Source::open(path, runtime, after)?;
             #[cfg(feature = "timeline-content")]
-            if let Source::Jsonl(mut transcript) = source {
-                let binding = transcript
-                    .enable_content(&home, &session)
-                    .then_some(session.incarnation);
-                return Ok((Source::Jsonl(transcript), binding));
-            }
-            Ok((source, None))
+            let (source, binding) = {
+                let mut source = source;
+                let enabled = match &mut source {
+                    Source::Jsonl(reader) => reader.enable_content(&home, &session),
+                    Source::Agy(reader) => reader.enable_content(&home, &session),
+                };
+                (source, enabled.then_some(session.incarnation))
+            };
+            #[cfg(not(feature = "timeline-content"))]
+            let binding = None;
+            Ok((source, binding))
         })
         .await
         .map_err(IpcError::internal)?

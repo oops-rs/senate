@@ -1,4 +1,5 @@
 use super::*;
+use crate::timeline::content::SELECTED;
 use agentamer::transcript::{Error, Limits};
 use content::Shadow;
 use std::fs;
@@ -426,6 +427,7 @@ fn agy_changes_outside_the_step_window_require_rescan() {
             f.prompt(idx, "next");
         }
         let mut watch = agy::Watch::open(f.path.clone(), 0).unwrap();
+        assert!(watch.enable_content(f.home.path(), &f.session));
         let mut view = Shadow::open(&f).unwrap();
         view.agy_window = window as usize;
         let initial = watch.updates(&f.path).unwrap();
@@ -523,7 +525,12 @@ fn redacted_reasoning_shifts_jsonl_search_positions_but_not_agy_slots() {
             _=>unreachable!()
         }
         let old = f.page(Tail, None, MAX_ITEMS);
+        SELECTED.set(0);
         let staged = f.read_page(Tail, None, MAX_ITEMS, true);
+        assert_eq!(
+            SELECTED.get(),
+            if runtime == Runtime::Codex { 3 } else { 1 }
+        );
         assert!(
             old.items == staged.items,
             "{runtime:?} hidden positions changed"
@@ -575,7 +582,9 @@ fn native_source_gaps_are_detectable_before_cutover() {
     f.append(&[json!({"type":"session_meta","payload":{"id":ID,"parent_thread_id":"parent"}})]);
     f.prompt(0, "child");
     assert_eq!(f.page(Tail, None, 1).items.len(), 1);
+    SELECTED.set(0);
     assert!(f.page(Tail, None, 1).items == f.read_page(Tail, None, 1, true).items);
+    assert!(SELECTED.get() >= 1);
     assert_eq!(hits(&indexed(&f), &f.session.session_id, "child").len(), 1);
     assert!(Shadow::reverse(&f, ONE).unwrap().items.is_empty());
 
@@ -699,4 +708,72 @@ fn staged_watch_and_index_keep_native_positions_across_content_pages_and_reset()
         assert!(staged.refreshed_len(&f.path, runtime).unwrap().is_none());
         assert!(control.refreshed_len(&f.path, runtime).unwrap().is_none());
     }
+}
+
+#[test]
+fn settled_agy_revision_beyond_a_page_resets_watch_and_rebuilds_search() {
+    let f = Fixture::new(Runtime::Agy);
+    f.prompt(0, "obsolete");
+    for i in 1..=70 {
+        f.prompt(i, "later");
+    }
+    let mut watch = agy::Watch::open(f.path.clone(), 0).unwrap();
+    assert!(watch.enable_content(f.home.path(), &f.session));
+    SELECTED.set(0);
+    while !watch.updates(&f.path).unwrap().is_empty() {}
+    let live = SELECTED.replace(0);
+    let mut index = indexed(&f);
+    assert_eq!((live, SELECTED.get()), (71, 71));
+    let id = &f.session.session_id;
+    assert_eq!(hits(&index, id, "obsolete").len(), 1);
+    f.prompt(0, "revised");
+    f.prompt(71, "appended");
+    while index.refresh_one(&f.session).unwrap().1 {}
+    assert!(hits(&index, id, "obsolete").is_empty());
+    assert_eq!(hits(&index, id, "revised")[0].seq, agy::SLOTS);
+    assert_eq!(hits(&index, id, "appended").len(), 1);
+    assert_eq!(index.refresh_one(&f.session).unwrap(), (false, false));
+    assert!(matches!(watch.updates(&f.path), Err(agy::Error::Reset)));
+    // An old checkpoint from a native-only scan has no settled digest.
+    // It must rebuild once, then stay quiet on an unchanged source.
+    let mut old = agy::Watch::open(f.path.clone(), 0).unwrap();
+    while old.index_batch(&f.path).unwrap().1 {}
+    index
+        .0
+        .execute(
+            "UPDATE sources SET checkpoint=?1 WHERE session_id=?2",
+            rusqlite::params![serde_json::to_vec(&old).unwrap(), id],
+        )
+        .unwrap();
+    assert!(index.refresh_one(&f.session).unwrap().0);
+    while index.refresh_one(&f.session).unwrap().1 {}
+    assert_eq!(index.refresh_one(&f.session).unwrap(), (false, false));
+    let count: i64 = index
+        .0
+        .query_row(
+            "SELECT count(*) FROM stat_points WHERE session=?1 AND kind='prompt'",
+            [id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(count, 72);
+}
+
+#[test]
+fn agy_checks_revisions_before_draining_a_split_frame() {
+    let f = Fixture::new(Runtime::Agy);
+    let large = "z".repeat(62000);
+    for i in 0..64 {
+        f.prompt(i, if i < 21 { &large } else { "small" });
+    }
+    f.prompt(64, "beyond");
+    // Draining the split frame does not exhaust the next database page.
+    let index = indexed(&f);
+    assert_eq!(hits(&index, &f.session.session_id, "beyond").len(), 1);
+    let mut watch = agy::Watch::open(f.path.clone(), 0).unwrap();
+    assert!(watch.enable_content(f.home.path(), &f.session));
+    let first = watch.updates(&f.path).unwrap();
+    assert!((1..19).contains(&first.len()));
+    f.prompt(18, "corrected");
+    assert!(matches!(watch.updates(&f.path), Err(agy::Error::Reset)));
 }
