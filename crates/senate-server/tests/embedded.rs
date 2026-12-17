@@ -9,6 +9,7 @@
 mod common;
 
 use std::collections::BTreeSet;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -21,8 +22,10 @@ use senate_core::{
 };
 use senate_log::{LogStore, MemoryStore, SqliteStore};
 use senate_server::{
-    ApiFailure, Authenticate, Credentials, Embedded, Frame, Server, ServerConfig, Subscription,
+    ApiFailure, Authenticate, Credentials, Embedded, EmbeddedClient, Frame, Server, ServerConfig,
+    Subscription,
 };
+use tokio::sync::Notify;
 
 const ALICE: &str = "embedded-alice-token";
 const BOB: &str = "embedded-bob-token";
@@ -47,15 +50,27 @@ fn stealth() -> CommitteeId {
     CommitteeId::new("stealth").unwrap()
 }
 
-/// Bearer tokens that can be revoked while the server runs.
+/// Bearer tokens that can be revoked while the server runs. It counts the
+/// checks, and holds the next one at `hold` when set.
 struct Directory {
     revoked: Mutex<BTreeSet<&'static str>>,
+    checks: AtomicUsize,
+    hold: Mutex<Option<Arc<Hold>>>,
+}
+
+/// A check held: `entered` once it waits, until `resume`.
+#[derive(Default)]
+struct Hold {
+    entered: Notify,
+    resume: Notify,
 }
 
 impl Directory {
     fn new() -> Arc<Self> {
         Arc::new(Self {
             revoked: Mutex::new(BTreeSet::new()),
+            checks: AtomicUsize::new(0),
+            hold: Mutex::new(None),
         })
     }
 
@@ -67,6 +82,12 @@ impl Directory {
 #[async_trait::async_trait]
 impl Authenticate for Directory {
     async fn authenticate(&self, token: &str) -> Option<Name> {
+        self.checks.fetch_add(1, Ordering::SeqCst);
+        let hold = self.hold.lock().unwrap().take();
+        if let Some(hold) = hold {
+            hold.entered.notify_one();
+            hold.resume.notified().await;
+        }
         if self.revoked.lock().unwrap().contains(token) {
             return None;
         }
@@ -840,4 +861,125 @@ async fn an_embedded_start_binds_no_listener() {
             .await,
         Err(senate_server::ServerError::Bind { .. })
     ));
+}
+
+/// A committee nobody has written to.
+fn quiet() -> CommitteeId {
+    CommitteeId::new("quiet").unwrap()
+}
+
+/// Everything the log keeps: each committee's events, and the registry.
+async fn kept(store: &dyn LogStore) -> (Vec<Event>, Vec<(String, serde_json::Value)>) {
+    let mut events = Vec::new();
+    for committee in store.committees().await.unwrap() {
+        events.extend(store.read(&committee, Seq(0), usize::MAX).await.unwrap());
+    }
+    (events, store.registry("").await.unwrap())
+}
+
+/// `scout` is nobody's yet: Bob writing as it would seat it for him.
+fn first_contact() -> NewEvent {
+    note(quiet(), "scout", "first contact")
+}
+
+/// Every call of a client kept past the server's stop is refused before its
+/// bearer is checked.
+async fn refused_after_the_stop(client: &EmbeddedClient, auth: &Directory) {
+    let bob = Credentials::bearer(BOB);
+    let checks = auth.checks.load(Ordering::SeqCst);
+    let stopped = |failure: ApiFailure| {
+        assert_eq!((failure.status(), failure.code()), (503, "internal"));
+    };
+    stopped(client.identify(&bob).await.unwrap_err());
+    stopped(client.me(&bob).await.unwrap_err());
+    stopped(
+        client
+            .events(&bob, &quiet(), EventsQuery::default())
+            .await
+            .unwrap_err(),
+    );
+    stopped(client.append(&bob, first_contact()).await.unwrap_err());
+    let query = StreamQuery {
+        after: Seq(0),
+        senator: None,
+    };
+    stopped(
+        client
+            .subscribe(&bob, &quiet(), query, false)
+            .await
+            .err()
+            .unwrap(),
+    );
+    assert_eq!(auth.checks.load(Ordering::SeqCst), checks);
+}
+
+/// A client and an unread subscription kept past `stop`: the calls are
+/// refused, the subscription ends without a frame, and the log keeps
+/// nothing new.
+async fn kept_past_the_stop(store: Arc<dyn LogStore>, drop_it: bool) {
+    let before = kept(store.as_ref()).await;
+    let auth = Directory::new();
+    let senate = start_embedded(store.clone(), auth.clone()).await;
+    let client = senate.client();
+    let query = StreamQuery {
+        after: Seq(0),
+        senator: None,
+    };
+    let mut unread = client
+        .subscribe(&Credentials::bearer(BOB), &quiet(), query, false)
+        .await
+        .unwrap();
+    if drop_it {
+        drop(senate);
+    } else {
+        senate.shutdown().await.unwrap();
+    }
+    assert!(
+        tokio::time::timeout(WAIT, unread.next())
+            .await
+            .unwrap()
+            .is_none()
+    );
+    refused_after_the_stop(&client, &auth).await;
+    assert_eq!(kept(store.as_ref()).await, before);
+}
+
+#[tokio::test]
+async fn a_client_kept_past_shutdown_or_drop_is_refused_and_writes_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    for drop_it in [false, true] {
+        kept_past_the_stop(memory().await, drop_it).await;
+        kept_past_the_stop(sqlite(&dir, &format!("kept-{drop_it}.db")).await, drop_it).await;
+    }
+}
+
+/// A call held in the bearer check while the server shuts down finishes
+/// that check, then is refused before the first contact would seat `scout`:
+/// the log keeps nothing new.
+#[tokio::test]
+async fn a_call_held_in_its_bearer_check_across_shutdown_seats_nothing() {
+    let store = memory().await;
+    let before = kept(store.as_ref()).await;
+    let auth = Directory::new();
+    let senate = start_embedded(store.clone(), auth.clone()).await;
+    let client = senate.client();
+    let hold = Arc::new(Hold::default());
+    *auth.hold.lock().unwrap() = Some(hold.clone());
+    let call = tokio::spawn(async move {
+        client
+            .append(&Credentials::bearer(BOB), first_contact())
+            .await
+    });
+    tokio::time::timeout(WAIT, hold.entered.notified())
+        .await
+        .unwrap();
+    senate.shutdown().await.unwrap();
+    hold.resume.notify_one();
+    let failure = tokio::time::timeout(WAIT, call)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap_err();
+    assert_eq!((failure.status(), failure.code()), (503, "internal"));
+    assert_eq!(kept(store.as_ref()).await, before);
 }

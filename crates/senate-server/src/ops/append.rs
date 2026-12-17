@@ -173,6 +173,7 @@ pub(crate) async fn append(
     check_companion(&roster, &event)?;
     check_status(state, &roster, &event).await?;
     check_proposal(state, person, &event).await?;
+    state.running()?;
     let appended = crate::hub::AppendReceipt::new(&person.0, &event)?
         .scope(routing::append_routed(state, &roster, sender, event))
         .await?;

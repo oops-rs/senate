@@ -47,6 +47,9 @@ pub(crate) struct Context {
     pub(crate) ping_every: Duration,
     /// Whether a Speaker judges task roots here.
     pub(crate) triaged: bool,
+    /// The embedded server's stop, once set: no operation starts another
+    /// effect. HTTP stops at its listener instead and leaves it `None`.
+    pub(crate) stopped: Option<tokio::sync::watch::Receiver<bool>>,
 }
 
 /// The authenticated person. A token never names an agent; what the person
@@ -164,11 +167,22 @@ impl Context {
         Ok(())
     }
 
+    /// Refused once the embedded server is stopping: checked before an
+    /// operation starts, and again before each effect it would start.
+    pub(crate) fn running(&self) -> Result<(), ApiFailure> {
+        match &self.stopped {
+            Some(stopped) if *stopped.borrow() => Err(ApiFailure::stopped()),
+            _ => Ok(()),
+        }
+    }
+
     pub(crate) async fn act_as(
         &self,
         person: &Person,
         senator: &SenatorName,
     ) -> Result<(), ApiFailure> {
+        // First contact registers the agent's owner.
+        self.running()?;
         self.hub
             .act_as(&person.0, senator)
             .await
@@ -568,6 +582,7 @@ pub(crate) async fn subscribe(
     // Before attaching, so a refused stream never counts toward presence.
     reject_cursor_ahead(state, &committee, after).await?;
     let opened = state.hub.head(&committee).await?;
+    state.running()?;
     // Live first, so the backlog read cannot miss a commit.
     let live = state
         .hub

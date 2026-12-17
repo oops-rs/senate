@@ -32,44 +32,66 @@
 use std::pin::Pin;
 use std::task::{Context as TaskContext, Poll};
 
-use futures::Stream;
+use futures::{Stream, StreamExt};
 use senate_core::api::{AppendResponse, EventsPage, EventsQuery, Me, StreamQuery};
 use senate_core::{CommitteeId, Name, NewEvent};
+use tokio::sync::watch;
 
 use crate::ops::{self, ApiFailure, Context, Frame, Person};
 use crate::server::{Core, ServerError};
 
 /// A server started with no listener. Dropping it stops the server without
 /// waiting; prefer [`Embedded::shutdown`].
+///
+/// Either way, every [`EmbeddedClient`] and [`Subscription`] is told first:
+/// from then on a call is refused (`503`, code `internal`) before it checks
+/// its bearer, and a subscription ends before its next frame. A call
+/// already under way finishes or fails, but starts no further effect: no
+/// first-contact registration, append or stream presence.
 pub struct Embedded {
+    // Dropped first: the clients are told before the server stops.
+    stop: Stop,
     core: Core,
     client: EmbeddedClient,
 }
 
+/// Tells the clients the server is stopping, at the latest when dropped.
+struct Stop(watch::Sender<bool>);
+
+impl Stop {
+    fn set(&self) {
+        self.0.send_replace(true);
+    }
+}
+
+impl Drop for Stop {
+    fn drop(&mut self) {
+        self.set();
+    }
+}
+
 impl Embedded {
-    pub(crate) fn new(core: Core, ops: Context) -> Self {
+    pub(crate) fn new(core: Core, mut ops: Context) -> Self {
+        let (stop, stopped) = watch::channel(false);
+        ops.stopped = Some(stopped);
         Self {
+            stop: Stop(stop),
             core,
             client: EmbeddedClient { ops },
         }
     }
 
-    /// A handle for calling the server. Clones share the server.
+    /// A handle for calling the server. Clones share the server, and stop
+    /// working when it stops.
     pub fn client(&self) -> EmbeddedClient {
         self.client.clone()
     }
 
-    /// Evaluate every standing order's schedule as of `now`, at once, as
-    /// [`Running::tick_standing_orders`](crate::Running) does.
-    #[doc(hidden)]
-    pub async fn tick_standing_orders(&self, now: chrono::DateTime<chrono::Utc>) {
-        self.core.tick_standing_orders(now).await;
-    }
-
-    /// Stop the schedules, then the supervision tree (which ends every open
-    /// [`Subscription`]), then release the log's engine lease: the HTTP
-    /// server's shutdown with no listener in front.
+    /// Refuse every client call and end every subscription, then stop the
+    /// schedules, the supervision tree and release the log's engine lease:
+    /// the HTTP server's shutdown with no listener in front.
     pub async fn shutdown(self) -> Result<(), ServerError> {
+        self.stop.set();
         self.core.shutdown().await?;
         tracing::info!("embedded senate server stopped");
         Ok(())
@@ -138,6 +160,7 @@ impl EmbeddedClient {
         F: FnOnce(&'a Context, Person, Option<&'a CommitteeId>) -> Fut,
         Fut: Future<Output = Result<T, ApiFailure>>,
     {
+        self.ops.running()?;
         crate::auth::request(async move {
             let person = ops::identify(&self.ops, who.token()).await?;
             operation(&self.ops, person, who.caller.as_ref()).await
@@ -199,6 +222,7 @@ impl EmbeddedClient {
         query: StreamQuery,
         watch_conferences: bool,
     ) -> Result<Subscription, ApiFailure> {
+        let stopped = self.ops.stopped.clone();
         self.call(who, |ops, person, caller| async move {
             let feed = ops::subscribe(
                 ops,
@@ -212,20 +236,49 @@ impl EmbeddedClient {
                 },
             )
             .await?;
-            Ok(Subscription(Box::pin(feed)))
+            Ok(Subscription::new(feed, stopped))
         })
         .await
     }
 }
 
 /// A committee stream's [`Frame`]s, as [`EmbeddedClient::subscribe`] opened
-/// it.
-pub struct Subscription(Pin<Box<dyn Stream<Item = Frame> + Send>>);
+/// it. It ends once the server stops, whatever its feed holds.
+pub struct Subscription {
+    feed: Pin<Box<dyn Stream<Item = Frame> + Send>>,
+    stopped: Option<watch::Receiver<bool>>,
+}
+
+impl Subscription {
+    fn new(
+        feed: impl Stream<Item = Frame> + Send + 'static,
+        stopped: Option<watch::Receiver<bool>>,
+    ) -> Self {
+        // Woken by the stop while the feed waits.
+        let stop = stopped.clone().map(|mut stopped| async move {
+            // Err: the server is gone.
+            let _ = stopped.wait_for(|stopped| *stopped).await;
+        });
+        let feed: Pin<Box<dyn Stream<Item = Frame> + Send>> = match stop {
+            Some(stop) => Box::pin(feed.take_until(stop)),
+            None => Box::pin(feed),
+        };
+        Self { feed, stopped }
+    }
+}
 
 impl Stream for Subscription {
     type Item = Frame;
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<Option<Frame>> {
-        self.0.as_mut().poll_next(cx)
+        // Before the feed: it may hold a frame ready to release.
+        if self
+            .stopped
+            .as_ref()
+            .is_some_and(|stopped| *stopped.borrow())
+        {
+            return Poll::Ready(None);
+        }
+        self.feed.as_mut().poll_next(cx)
     }
 }

@@ -537,6 +537,7 @@ impl ServerBuilder {
                 lease,
                 scheduler,
                 order_scheduler: Some(order_scheduler),
+                #[cfg(feature = "http")]
                 orders,
                 watchdog,
                 supervisor: supervisor.get_cell(),
@@ -549,6 +550,7 @@ impl ServerBuilder {
                 machine,
                 ping_every: config.sse_ping_interval(),
                 triaged,
+                stopped: None,
             },
             store,
             triggers,
@@ -583,6 +585,8 @@ pub(crate) struct Core {
     scheduler: Option<JoinHandle<()>>,
     /// The standing-order engine's scheduler ([`crate::hub::orders`]).
     order_scheduler: Option<JoinHandle<()>>,
+    /// For [`Running`]'s orders intake and its test clock.
+    #[cfg(feature = "http")]
     orders: Arc<crate::hub::orders::OrderEngine>,
     /// The obligation watchdog ([`crate::watchdog`]), when enabled.
     watchdog: Option<JoinHandle<()>>,
@@ -593,6 +597,7 @@ pub(crate) struct Core {
 
 impl Core {
     /// Evaluate every standing order's schedule as of `now`.
+    #[cfg(feature = "http")]
     pub(crate) async fn tick_standing_orders(&self, now: chrono::DateTime<chrono::Utc>) {
         self.orders.tick(now).await;
     }

@@ -16,6 +16,7 @@ pub(crate) async fn execute(
     caller: Option<&CommitteeId>,
     mut command: NewEvent,
 ) -> Result<AppendResponse, ApiFailure> {
+    state.running()?;
     let operation: ThreadOperation =
         serde_json::from_value(command.meta[ThreadOperation::META_KEY].clone())
             .map_err(|e| ApiFailure::bad_request(format!("invalid thread operation: {e}")))?;

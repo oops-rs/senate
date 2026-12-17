@@ -107,6 +107,16 @@ impl ApiFailure {
         )
     }
 
+    /// The embedded server has stopped, or is stopping: 503, as for a log
+    /// that is unavailable.
+    pub(crate) fn stopped() -> Self {
+        Self::new(
+            status::SERVICE_UNAVAILABLE,
+            code::INTERNAL,
+            "the embedded senate server has stopped",
+        )
+    }
+
     #[cfg(feature = "http")]
     pub(crate) fn method_not_allowed() -> Self {
         Self::new(
