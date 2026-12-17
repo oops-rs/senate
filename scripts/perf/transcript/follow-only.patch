@@ -1,0 +1,70 @@
+--- a/crates/senate-machine/src/timeline.rs
++++ b/crates/senate-machine/src/timeline.rs
+@@ -142,8 +142,9 @@
+         if !self.record.is_empty() || self.runtime != session.runtime {
+             return false;
+         }
+-        self.content = content::Jsonl::open(home, session, self.identity, self.offset);
+-        self.content.is_some()
++        // Measurement variant: JSONL reads natively only.
++        let _ = (home, session);
++        false
+     }
+ 
+     #[cfg(feature = "timeline-content")]
+--- a/crates/senate-machine/src/timeline/agy.rs
++++ b/crates/senate-machine/src/timeline/agy.rs
+@@ -358,8 +358,8 @@
+         Direction::After => item.seq > pivot,
+     };
+     #[cfg(feature = "timeline-content")]
+-    let reader =
+-        _view.and_then(|(home, session)| super::content::open(home, session, stamp.main.id));
++    // Measurement variant: pages read natively only.
++    let reader: Option<agentamer::transcript::Transcript> = None;
+     #[cfg(feature = "timeline-content")]
+     let mut content = reader
+         .as_ref()
+@@ -784,14 +784,14 @@
+             let (revised, new) = changes.records.split_at(changes.revised);
+             for records in revised.chunk_by(same_step).chain(new.chunk_by(same_step)) {
+                 let idx = (records[0].event.position / 2) as i64;
+-                let step = match batch.entry(idx) {
++                // Measurement variant: the follow only names steps to reread.
++                let _step = match batch.entry(idx) {
+                     std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+                     std::collections::btree_map::Entry::Vacant(entry) if idx <= self.high => {
+                         entry.insert(read(idx)?)
+                     }
+                     _ => return Err(Error::Reset),
+                 };
+-                super::content::project_agy(records, &mut step.items);
+             }
+             follow = changes.next;
+             if !changes.more {
+--- a/crates/senate-machine/src/timeline/comparison.rs
++++ b/crates/senate-machine/src/timeline/comparison.rs
+@@ -83,7 +83,7 @@
+         let mut transcript = Transcript::open(self.path.clone(), self.session.runtime).unwrap();
+         #[cfg(feature = "timeline-content")]
+         if let Some((home, session)) = view {
+-            assert!(transcript.enable_content(home, session));
++            assert!(!transcript.enable_content(home, session));
+         }
+         transcript
+             .page_for(direction, cursor, limit, Some("alex"))
+@@ -251,12 +251,12 @@
+             if runtime == Runtime::Agy {
+                 let mut watch = agy::Watch::open(f.path.clone(), 0).unwrap();
+                 #[cfg(feature = "timeline-content")]
+-                assert!(watch.enable_content(f.home.path(), &f.session));
++                assert!(!watch.enable_content(f.home.path(), &f.session));
+                 follow(&mut || drain(&mut || watch.updates(&f.path).unwrap()));
+             } else {
+                 let mut watch = Transcript::open(f.path.clone(), runtime).unwrap();
+                 #[cfg(feature = "timeline-content")]
+-                assert!(watch.enable_content(f.home.path(), &f.session));
++                assert!(!watch.enable_content(f.home.path(), &f.session));
+                 follow(&mut || {
+                     drain(&mut || {
+                         let end = watch.snapshot_len().unwrap();

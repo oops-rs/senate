@@ -98,3 +98,9 @@ cargo test --workspace --no-run --timings        # then: du -sh target/debug
 ```
 
 `target/cargo-timings/` has each unit's time.
+
+## Transcript readers
+
+[transcript/](transcript/README.md) compares the native and Agentamer
+transcript readers for Codex, Claude and agy. It measures bytes, allocations,
+CPU, RSS and wall time, and exports parity fixtures.

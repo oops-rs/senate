@@ -188,6 +188,10 @@ The content reader uses the registered session, authorized profile and
 file identity. Sources outside that scope retain their existing Timeline
 path. Context metadata, usage, titles, delivery checks, host evidence and
 recovery keep their own readers.
+
+[Transcript contract](transcript-contract.md) covers retiring the native
+readers: the audit, the Agentamer contract, measurements and parity
+fixtures.
 The IPC format and the people allowed to read transcripts are unchanged.
 If a session re-registers the same file during a live Watch, the stream
 drops its content cursor and continues under the native reset rules.
