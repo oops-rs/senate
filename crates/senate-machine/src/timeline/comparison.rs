@@ -4,13 +4,10 @@
 #![allow(clippy::unwrap_used)]
 
 use super::*;
-use serde_json::json;
-use std::{fs, io::Write, time::Instant};
-
-#[allow(dead_code)]
-#[path = "../../../senate/tests/support/agy_timeline.rs"]
-mod db;
+use crate::context::{agy_fixture as db, transcript_fixture};
 use db::ID;
+use serde_json::json;
+use std::{io::Write, time::Instant};
 
 #[cfg(feature = "transcript-content")]
 mod content;
@@ -18,45 +15,15 @@ mod content;
 mod tests;
 
 struct Fixture {
+    db: Option<rusqlite::Connection>,
     home: tempfile::TempDir,
     session: Session,
     path: PathBuf,
-    db: Option<rusqlite::Connection>,
 }
 
 impl Fixture {
     fn new(runtime: Runtime) -> Self {
-        let home = tempfile::tempdir().unwrap();
-        let (dir, ext) = match runtime {
-            Runtime::Codex => ("sessions", "jsonl"),
-            Runtime::Claude => ("projects", "jsonl"),
-            Runtime::Agy => (".gemini/antigravity-cli/conversations", "db"),
-            Runtime::Acp => unreachable!(),
-        };
-        let dir = home.path().join(dir);
-        fs::create_dir_all(&dir).unwrap();
-        let path = dir.join(format!("{ID}.{ext}"));
-        let session = Session {
-            session_id: runtime.session_key(ID),
-            runtime,
-            incarnation: 1,
-            cwd: home.path().to_owned(),
-            agent: "test".parse().unwrap(),
-            agent_source: crate::agent::AgentSource::Session,
-            git_root: None,
-            branch: None,
-            inferred_committee: None,
-            committee_source: None,
-            joined_committee: None,
-            socket: None,
-            token: None,
-            claude_pid: None,
-            transcript_path: Some(path.to_str().unwrap().to_owned()),
-            state: crate::session::SessionState::Ended,
-            started_at: Utc::now(),
-            last_seen: Utc::now(),
-            socket_ok: None,
-        };
+        let (home, session, path) = transcript_fixture(runtime);
         let db = (runtime == Runtime::Agy).then(|| db::create(&path));
         let f = Self {
             home,

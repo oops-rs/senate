@@ -16,10 +16,10 @@ use std::{
 };
 #[allow(dead_code)]
 #[path = "../../../senate/tests/support/agy_timeline.rs"]
-mod agy;
+pub(crate) mod agy;
 use agy::{ID, field, number};
 
-fn fixture(runtime: Runtime) -> (tempfile::TempDir, Session, PathBuf) {
+pub(crate) fn fixture(runtime: Runtime) -> (tempfile::TempDir, Session, PathBuf) {
     let home = tempfile::tempdir().unwrap();
     let dir = home.path().join(match runtime {
         Runtime::Codex => "sessions",

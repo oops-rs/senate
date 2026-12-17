@@ -39,3 +39,5 @@ pub use summary::{format_bytes, format_context_report, format_number};
 mod shadow;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+pub(crate) use tests::{agy as agy_fixture, fixture as transcript_fixture};
