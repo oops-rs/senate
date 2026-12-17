@@ -1903,6 +1903,31 @@ impl ServerHub {
     ) -> Result<senate_core::api::CommitteeVisibilityInfo, HubError> {
         self.ask_writer(committee, |reply| CommitteeMsg::SetVisibility {
             change: change.clone(),
+            public_only: false,
+            id: id.clone(),
+            locale: self.locale,
+            reply,
+        })
+        .await?
+        .map_err(log_error)
+    }
+
+    /// A reader may confirm an already public state, never make a
+    /// committee public if it became private while the request waited.
+    pub(crate) async fn check_public_visibility(
+        &self,
+        committee: &CommitteeId,
+        by: Name,
+        id: EventId,
+    ) -> Result<senate_core::api::CommitteeVisibilityInfo, HubError> {
+        self.ask_writer(committee, |reply| CommitteeMsg::SetVisibility {
+            change: senate_core::CommitteeVisibility {
+                private: false,
+                members: Vec::new(),
+                owner: None,
+                by: by.clone(),
+            },
+            public_only: true,
             id: id.clone(),
             locale: self.locale,
             reply,
@@ -2075,7 +2100,11 @@ impl ServerHub {
                 "only a Senate owner (or Speaker in person) or a committee owner may change the external bot seats of `{committee}`; {by} is not"
             )));
         }
-        if let senate_core::ExternalBotSeatChange::Register(seat) = &change {
+        // The writer verifies existing IDs against the original operation.
+        // Alias availability and quota apply only to a new registration.
+        if let senate_core::ExternalBotSeatChange::Register(seat) = &change
+            && self.get_by_id(committee, &id).await?.is_none()
+        {
             let seat = seat
                 .clone()
                 .normalized()
@@ -2662,7 +2691,7 @@ impl AppendReceipt {
         serde_json::json!({"v1": self.digest, "target": target})
     }
 
-    async fn check_binding(
+    pub(crate) async fn check_binding(
         &self,
         store: &dyn LogStore,
         target: &CommitteeId,
@@ -2685,7 +2714,11 @@ impl AppendReceipt {
             .chain((target != &self.committee).then(|| self.key(target)))
     }
 
-    async fn reserve(&self, store: &dyn LogStore, target: &CommitteeId) -> Result<(), LogError> {
+    pub(crate) async fn reserve(
+        &self,
+        store: &dyn LogStore,
+        target: &CommitteeId,
+    ) -> Result<(), LogError> {
         let value = self.value(target);
         let mut claimed = None;
         for key in self.keys(target) {

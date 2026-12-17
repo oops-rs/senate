@@ -563,3 +563,57 @@ async fn cancellation_after_writer_admission_needs_an_authorized_retry() {
     assert_eq!(store.head(&committee()).await.unwrap(), Seq(1));
     server.running.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn a_lost_visibility_ack_cannot_reopen_the_log_to_nonmembers() {
+    use senate_core::api::{CommitteeVisibilityInfo, committee_visibility_path};
+    let store = Arc::new(Faulty::default());
+    let server = TestServer::start_configured(store.clone(), |config| {
+        config.roster.speaker = Some("senator::alice".parse().unwrap());
+    })
+    .await;
+    let root = server.append("public").await;
+    let route = committee_visibility_path(&committee());
+    let request = serde_json::json!({"private":true,"id":senate_core::EventId::new()});
+    let change = || {
+        server
+            .request(Method::PUT, &route, ALICE)
+            .json(&request)
+            .send()
+    };
+    store.arm(LOSE_ACK_AFTER_COMMIT);
+    api_error(
+        change().await.unwrap(),
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "internal",
+    )
+    .await;
+    let seq = root.seq.next();
+    let event = store.get(&committee(), seq).await.unwrap().unwrap();
+    assert!(
+        senate_core::CommitteeVisibility::of(&event)
+            .unwrap()
+            .private
+    );
+    let visibility = server
+        .running
+        .hub
+        .committee_visibility(&committee())
+        .await
+        .unwrap();
+    assert!(visibility.private);
+    assert_eq!(visibility.seq, Some(seq));
+    assert_eq!(
+        server.try_stream(BOB, None, None, None).await.status(),
+        StatusCode::NOT_FOUND
+    );
+    let retry = change()
+        .await
+        .unwrap()
+        .json::<CommitteeVisibilityInfo>()
+        .await
+        .unwrap();
+    assert!(retry.private);
+    assert_eq!(store.head(&committee()).await.unwrap(), seq);
+    server.running.shutdown().await.unwrap();
+}

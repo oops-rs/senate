@@ -419,10 +419,12 @@ pub(super) async fn put_visibility(
     } else if !current.private {
         if !private {
             state.require_read_committee(&person, &committee)?;
-            return Ok(Json(CommitteeVisibilityInfo {
-                seq: None,
-                ..current
-            }));
+            return Ok(Json(
+                state
+                    .hub
+                    .check_public_visibility(&committee, person.0, id)
+                    .await?,
+            ));
         }
         if !speaker_in_person {
             return Err(ApiFailure::forbidden(format!(

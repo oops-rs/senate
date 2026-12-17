@@ -534,13 +534,14 @@ async fn decide_execution(
         ExecutionAuthPayload::grant_of(event).is_some()
             || event.meta.contains_key(meta::EXECUTION_REFUSED)
     }) {
-        if prior.id != id || prior.from != from || !matches_decision(prior, root, refuse) {
+        if prior.id != id || !matches_decision(prior, root, refuse) {
             return Err(ApiFailure::conflict(
                 "the request already has a different execution decision",
             ));
         }
-        // Retry through the writer to check the authenticated command as
-        // well as the original issuer and grant, even after a lost reply.
+        // A summoned secretary signs as Speaker with ACTED_BY. The writer
+        // compares the issuer and full command after that transformation
+        // and the current grant checks, including on retries.
     } else if history
         .iter()
         .filter(|event| senate_core::task::mailbox_assignee(event).is_none())
