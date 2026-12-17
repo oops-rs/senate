@@ -525,15 +525,54 @@ async fn wait_for_service(paths: &Paths, limit: Duration) -> bool {
     .is_ok()
 }
 
+/// Installing the service and getting a local Pong are separate milestones.
+/// Keep the same probe alive across the progress notice.
+async fn confirm_service_start(
+    paths: &Paths,
+    completed: &str,
+    locale: Locale,
+    notice: impl FnOnce(&str),
+) -> anyhow::Result<()> {
+    let probe = wait_for_service(paths, Duration::from_secs(30));
+    tokio::pin!(probe);
+    let ready = match tokio::time::timeout(Duration::from_secs(5), &mut probe).await {
+        Ok(ready) => ready,
+        Err(_) => {
+            notice(&format!(
+                "{completed} {}",
+                locale.pick(
+                    "正在等待 senated 响应，无需重复执行命令。",
+                    "Waiting for senated to respond. No need to run the command again.",
+                )
+            ));
+            probe.await
+        }
+    };
+    if !ready {
+        let log = paths.home().join(service::LOG_FILE);
+        anyhow::bail!(
+            "{completed} {} {}",
+            locale.pick(
+                "30 秒内未能确认 senated 已就绪。请运行 `senate setup service status`，并查看日志",
+                "Could not confirm senated was ready within 30 seconds. Run `senate setup service status` and check the log at",
+            ),
+            log.display()
+        );
+    }
+    Ok(())
+}
+
 #[cfg(test)]
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn service_readiness_requires_a_pong_before_the_deadline() {
     use crate::local::Listener as UnixListener;
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     let home = crate::testenv::short_tempdir().expect("test home");
     let paths = Paths::new(home.path());
+    let (notify, notified) = tokio::sync::oneshot::channel();
     let server = async {
-        tokio::time::sleep(Duration::from_millis(25)).await;
+        notified.await.expect("slow startup notice");
+        tokio::time::resume();
         let listener = UnixListener::bind(paths.socket()).expect("bind socket");
         let (socket, _) = tokio::time::timeout(Duration::from_secs(3), listener.accept())
             .await
@@ -554,11 +593,36 @@ async fn service_readiness_requires_a_pong_before_the_deadline() {
             .expect("send pong");
         listener
     };
-    let (ready, listener) = tokio::join!(wait_for_service(&paths, Duration::from_secs(3)), server);
-    assert!(ready);
+    let ready = confirm_service_start(&paths, "Service installed.", Locale::En, |line| {
+        assert!(line.starts_with("Service installed. Waiting for senated"));
+        notify.send(()).expect("start test server");
+    });
+    let (ready, listener) = tokio::join!(ready, server);
+    ready.expect("the late pong completes installation");
     // A listening socket without a responding daemon still times out.
     assert!(!wait_for_service(&paths, Duration::from_millis(100)).await);
     drop(listener);
+}
+
+#[cfg(test)]
+#[tokio::test(start_paused = true)]
+async fn service_readiness_timeout_reports_completed_action_and_next_steps() {
+    let home = crate::testenv::short_tempdir().expect("test home");
+    let paths = Paths::new(home.path());
+    let mut notices = Vec::new();
+    let start = tokio::time::Instant::now();
+    let error = confirm_service_start(&paths, "已发出重启请求。", Locale::Zh, |line| {
+        notices.push(start.elapsed());
+        assert!(line.contains("正在等待"));
+    })
+    .await
+    .expect_err("no daemon")
+    .to_string();
+    assert_eq!(notices, [Duration::from_secs(5)]);
+    assert_eq!(start.elapsed(), Duration::from_secs(30));
+    assert!(error.starts_with("已发出重启请求。"));
+    assert!(error.contains("senate setup service status"));
+    assert!(error.contains(&paths.home().join(service::LOG_FILE).display().to_string()));
 }
 
 pub(super) fn require_host_operator() -> anyhow::Result<()> {
@@ -659,16 +723,12 @@ pub(super) fn run_service(command: ServiceCmd, output: Output) -> anyhow::Result
                     service::apply_install(&plan, &senated, &service::SystemManager)?;
                 }
                 let paths = Paths::new(&spec.senate_home);
-                if !runtime(false)?.block_on(wait_for_service(&paths, Duration::from_secs(5))) {
-                    anyhow::bail!(
-                        "{} {}",
-                        locale.pick(
-                            "服务已安装，但守护进程未在 5 秒内响应。套接字：",
-                            "Service installed, but the daemon did not answer within 5 seconds on"
-                        ),
-                        paths.socket().display()
-                    );
-                }
+                runtime(false)?.block_on(confirm_service_start(
+                    &paths,
+                    locale.pick("服务已安装。", "Service installed."),
+                    locale,
+                    |line| eprintln!("{line}"),
+                ))?;
             }
             print!(
                 "{}",
@@ -764,16 +824,12 @@ pub(super) fn run_service(command: ServiceCmd, output: Output) -> anyhow::Result
         ServiceCmd::Restart => {
             service::restart(&spec, &service::SystemManager)?;
             let paths = Paths::new(&spec.senate_home);
-            if !runtime(false)?.block_on(wait_for_service(&paths, Duration::from_secs(5))) {
-                anyhow::bail!(
-                    "{} {}",
-                    locale.pick(
-                        "服务已重启，但守护进程未在 5 秒内响应。套接字：",
-                        "Service restarted, but the daemon did not answer within 5 seconds on"
-                    ),
-                    paths.socket().display()
-                );
-            }
+            runtime(false)?.block_on(confirm_service_start(
+                &paths,
+                locale.pick("已发出重启请求。", "Restart requested."),
+                locale,
+                |line| eprintln!("{line}"),
+            ))?;
             println!("{}", locale.pick("服务已重启。", "Service restarted."));
         }
         ServiceCmd::Status => {

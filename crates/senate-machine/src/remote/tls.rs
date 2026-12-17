@@ -62,6 +62,65 @@ pub(super) fn client(dir: &Path, machine: &Machine) -> anyhow::Result<Arc<Client
     )
 }
 
+#[derive(Clone)]
+pub(super) enum ClientTls {
+    Ready(Arc<ClientConfig>),
+    #[cfg(any(target_os = "macos", test))]
+    Node(
+        futures::future::Shared<futures::future::BoxFuture<'static, Result<Arc<ClientConfig>, ()>>>,
+    ),
+}
+
+impl ClientTls {
+    pub(super) fn open(dir: &Path, machine: &Machine, node: bool) -> anyhow::Result<Self> {
+        // The node preflight only validates the profile. A delayed Keychain
+        // lookup must not abort startup and make launchd repeat the prompt.
+        #[cfg(target_os = "macos")]
+        if node && machine.identity.keychain {
+            uuid::Uuid::parse_str(&machine.identity.key).context("invalid key reference")?;
+            fingerprint(&URL_SAFE_NO_PAD.decode(&machine.host)?.into())?;
+            fingerprint(&URL_SAFE_NO_PAD.decode(&machine.identity.cert)?.into())?;
+            let machine = machine.clone();
+            let dir = dir.to_owned();
+            return Ok(Self::deferred(async move {
+                super::read_host_key(move || {
+                    let secret = machine.identity.secret(&dir)?;
+                    client_with(&machine.host, &machine.identity.cert, secret)
+                })
+                .await
+            }));
+        }
+        #[cfg(not(target_os = "macos"))]
+        let _ = node;
+        client(dir, machine).map(Self::Ready)
+    }
+
+    #[cfg(any(target_os = "macos", test))]
+    fn deferred(
+        load: impl Future<Output = anyhow::Result<Arc<ClientConfig>>> + Send + 'static,
+    ) -> Self {
+        use futures::FutureExt;
+        Self::Node(async move {
+            load.await.map_err(|error| {
+                tracing::warn!(%error, "node client key unavailable; restore access and restart the service");
+            })
+        }.boxed().shared())
+    }
+
+    pub(super) async fn get(&self) -> anyhow::Result<Arc<ClientConfig>> {
+        match self {
+            Self::Ready(config) => Ok(config.clone()),
+            // Only the connection attempt expires. Keep the lookup alive
+            // and latch a refusal so reconnects cannot cause repeated UI.
+            #[cfg(any(target_os = "macos", test))]
+            Self::Node(pending) => tokio::time::timeout(KEY_WAIT, pending.clone())
+                .await
+                .context("node client key still pending")?
+                .map_err(|()| anyhow::anyhow!("node client key unavailable")),
+        }
+    }
+}
+
 /// A client for the pinned `host` certificate with this device's `cert`
 /// and PKCS#8 `secret` (base64url DER certificates).
 pub(super) fn client_with(
@@ -249,6 +308,40 @@ pub(super) fn enrollment_name(name: Option<&str>) -> anyhow::Result<bool> {
 mod tests {
     use super::*;
     use crate::remote::{State, audit, authority, locked, now};
+
+    #[tokio::test(start_paused = true)]
+    async fn node_reuses_a_late_client_key_across_dial_timeouts() -> anyhow::Result<()> {
+        let (release, blocked) = tokio::sync::oneshot::channel();
+        let config = ClientTls::deferred(async move { Ok(blocked.await?) });
+        let peer = config.clone();
+        let (one, two) = tokio::join!(config.get(), peer.get());
+        assert!(one.is_err() && two.is_err());
+        let ready = Arc::new(
+            ClientConfig::builder_with_provider(Arc::new(ring_provider()))
+                .with_protocol_versions(&[&rustls::version::TLS13])?
+                .with_root_certificates(RootCertStore::empty())
+                .with_no_client_auth(),
+        );
+        release.send(ready.clone()).expect("lookup still alive");
+        assert!(Arc::ptr_eq(&ready, &peer.get().await?));
+        assert!(Arc::ptr_eq(&ready, &config.get().await?));
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn node_does_not_repeat_a_denied_keychain_request() {
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = calls.clone();
+        let config = ClientTls::deferred(async move {
+            counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            anyhow::bail!("access denied")
+        });
+        assert_eq!(calls.load(std::sync::atomic::Ordering::Relaxed), 0);
+        assert!(config.get().await.is_err());
+        tokio::time::advance(RETRY_DELAY * 4).await;
+        assert!(config.clone().get().await.is_err());
+        assert_eq!(calls.load(std::sync::atomic::Ordering::Relaxed), 1);
+    }
 
     #[tokio::test(start_paused = true)]
     async fn late_host_key_survives_handshake_timeout_and_reconnect() -> anyhow::Result<()> {

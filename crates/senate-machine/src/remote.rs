@@ -1650,7 +1650,7 @@ pub async fn enroll(
 pub struct Client {
     at: SocketAddr,
     host: String,
-    config: Arc<rustls::ClientConfig>,
+    config: tls::ClientTls,
     /// Until when this machine is taken for one from before protocol v6
     /// (it closed a v6 call unanswered): shared by the client's clones.
     legacy: Arc<Mutex<Option<tokio::time::Instant>>>,
@@ -1712,10 +1712,18 @@ enum DialKind {
 
 impl Client {
     pub fn open(paths: &Paths, name: &Name) -> anyhow::Result<Self> {
+        Self::open_profile(paths, name, false)
+    }
+
+    pub(crate) fn open_node(paths: &Paths, name: &Name) -> anyhow::Result<Self> {
+        Self::open_profile(paths, name, true)
+    }
+
+    fn open_profile(paths: &Paths, name: &Name, node: bool) -> anyhow::Result<Self> {
         let dir = state_dir(paths);
         let machine: Machine = read(&dir.join("machines").join(format!("{name}.json")))
             .with_context(|| format!("paired machine {name}"))?;
-        let config = tls::client(&dir, &machine)?;
+        let config = tls::ClientTls::open(&dir, &machine, node)?;
         let hint = reached_hint(&dir, name);
         let reached = read_reached_hint(&hint);
         Ok(Self {
@@ -1745,7 +1753,7 @@ impl Client {
         Ok(Self {
             at: credentials.at,
             host: credentials.host.clone(),
-            config,
+            config: tls::ClientTls::Ready(config),
             legacy: Arc::default(),
             before_sleep: Arc::default(),
             before_node: Arc::default(),
@@ -1830,8 +1838,9 @@ impl Client {
             rustls::pki_types::ServerName::try_from(if pairing { tls::PAIR } else { tls::HOST })?
                 .to_owned();
         let expected = URL_SAFE_NO_PAD.decode(&self.host)?;
+        let config = self.config.get().await?;
         let attempt = |at: SocketAddr| {
-            let connector = tokio_rustls::TlsConnector::from(self.config.clone());
+            let connector = tokio_rustls::TlsConnector::from(config.clone());
             let (server, expected) = (server.clone(), expected.clone());
             async move {
                 let begun = tokio::time::Instant::now();
@@ -2678,7 +2687,7 @@ impl Client {
             let client = Client {
                 at: machine.at,
                 host: machine.host.clone(),
-                config: tls::client(&dir, &machine)?,
+                config: tls::ClientTls::Ready(tls::client(&dir, &machine)?),
                 legacy: Arc::default(),
                 before_sleep: Arc::default(),
                 before_node: Arc::default(),

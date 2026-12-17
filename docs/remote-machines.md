@@ -31,6 +31,13 @@ Until the key is available, remote TLS fails closed and local IPC keeps
 running. A paired client or compute node that initiates an outbound
 connection needs its own device key separately.
 
+On a macOS compute node, the first outbound connection starts a single
+Keychain lookup for the paired device. A slow lookup can finish after a
+connection timeout. The node keeps its local service running and reuses the
+result on reconnect. If macOS denies access, remote calls stay offline for
+the lifetime of that client. Restore access and restart the service to try
+again. The pairing is preserved.
+
 ## Installing the Root Helper
 
 Use matching builds on both machines. On the target, inspect the helper artifact from the trusted release or build:

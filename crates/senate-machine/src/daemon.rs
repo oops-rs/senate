@@ -1154,13 +1154,8 @@ impl NodeOptions {
     /// The control plane `[node]` in senate.toml names: its paired profile,
     /// tried at `[node] addresses` too.
     pub fn open(paths: &Paths, node: &crate::config::NodeConfig) -> anyhow::Result<Self> {
-        let client = crate::remote::Client::open(paths, &node.hub)
-            .with_context(|| {
-                format!(
-                    "[node] hub = \"{}\" is not paired here; join it with `senate setup node join`",
-                    node.hub
-                )
-            })?
+        let client = crate::remote::Client::open_node(paths, &node.hub)
+            .with_context(|| format!("opening paired [node] hub \"{}\"", node.hub))?
             .with_fallbacks(node.addresses.clone());
         Ok(Self {
             hub: node.hub.clone(),
