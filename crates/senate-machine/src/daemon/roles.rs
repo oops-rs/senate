@@ -159,7 +159,7 @@ impl Shared {
     }
 
     pub(super) async fn verified_me(&self) -> Result<api::Me, IpcError> {
-        let me = tokio::time::timeout(ROLE_TIMEOUT, self.api.me())
+        let (me, confirmed) = tokio::time::timeout(ROLE_TIMEOUT, self.api.me_stated())
             .await
             .map_err(|_| {
                 IpcError::new(
@@ -172,7 +172,7 @@ impl Shared {
             })?
             .map_err(server_error)?;
         self.note_triaged(me.triaged);
-        self.note_senate(&me);
+        self.note_senate(&me, confirmed);
         self.note_office(&me);
         self.note_speaker(me.speaker.clone());
         Ok(me)

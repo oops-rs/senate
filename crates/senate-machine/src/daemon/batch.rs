@@ -321,10 +321,10 @@ impl Shared {
         if let Some(auth) = proxy_auth
             && let senate_core::ExecutionAuthMode::SecretaryProxy { ref secretary } = auth.mode
         {
-            let me = match self.api.me().await {
-                Ok(me) => {
+            let me = match self.api.me_stated().await {
+                Ok((me, confirmed)) => {
                     self.note_triaged(me.triaged);
-                    self.note_senate(&me);
+                    self.note_senate(&me, confirmed);
                     self.note_office(&me);
                     self.note_speaker(me.speaker.clone());
                     me

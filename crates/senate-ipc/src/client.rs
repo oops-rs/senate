@@ -536,6 +536,15 @@ impl ApiClient {
     }
 
     pub async fn me(&self) -> Result<Me, ApiClientError> {
+        Ok(self.me_stated().await?.0)
+    }
+
+    /// `/v1/me`, with the principal kind the Senate names
+    /// ([`api::PERSON_KIND_HEADER`]): `None` from a Senate that names
+    /// none, whose omitted kind [`Me::person_kind`] reads as a person.
+    pub async fn me_stated(
+        &self,
+    ) -> Result<(Me, Option<senate_core::PrincipalKind>), ApiClientError> {
         let _permit = self.short_request().await;
         let resp = self
             .authed(self.http.get(self.url(api::ME_PATH)))
@@ -543,13 +552,18 @@ impl ApiClient {
             .await?;
         let resp = checked(resp).await?;
         let header = epoch_of(resp.headers());
+        let stated = resp
+            .headers()
+            .get(api::PERSON_KIND_HEADER)
+            .and_then(|v| v.to_str().ok())
+            .and_then(api::stated_person_kind);
         let mut me: Me = resp.json().await?;
         if me.epoch.is_empty()
             && let Some(epoch) = header
         {
             me.epoch = epoch;
         }
-        Ok(me)
+        Ok((me, stated))
     }
 
     pub async fn append(&self, event: &NewEvent) -> Result<AppendResponse, ApiClientError> {
@@ -1836,6 +1850,40 @@ mod tests {
         assert!(!other.is_cursor_ahead());
     }
 
+    /// A Senate up to v0.38.0 names no kind, for a team or a service as
+    /// much as for a person: `me_stated` then confirms none, though `Me`
+    /// still reads a person for routing.
+    #[tokio::test]
+    async fn me_confirms_only_a_kind_the_senate_names() {
+        use senate_core::PrincipalKind::{Person, Service};
+        for (body, header, routed, confirmed) in [
+            (json!({"person": "ci"}), None, Person, None),
+            (
+                json!({"person": "alice"}),
+                Some("person"),
+                Person,
+                Some(Person),
+            ),
+            (
+                json!({"person": "ci", "person_kind": "service"}),
+                Some("service"),
+                Service,
+                Some(Service),
+            ),
+        ] {
+            let line = header
+                .map(|kind| format!("{}: {kind}\r\n", api::PERSON_KIND_HEADER))
+                .unwrap_or_default();
+            let (url, _) = gzip::serve_with(200, body.to_string().into_bytes(), line).await;
+            let (me, stated) = ApiClient::new(&url, "t")
+                .unwrap()
+                .me_stated()
+                .await
+                .unwrap();
+            assert_eq!((me.person_kind, stated), (routed, confirmed), "{header:?}");
+        }
+    }
+
     #[test]
     fn an_ambiguous_recipient_carries_its_candidates() {
         let candidates: Vec<SenatorName> =
@@ -1876,6 +1924,18 @@ mod tests {
             body: Vec<u8>,
             encoding: Option<&'static str>,
         ) -> (String, Heads) {
+            let encoding = encoding
+                .map(|e| format!("content-encoding: {e}\r\n"))
+                .unwrap_or_default();
+            serve_with(status, body, encoding).await
+        }
+
+        /// [`serve`], with `headers` (whole `name: value\r\n` lines) added.
+        pub(super) async fn serve_with(
+            status: u16,
+            body: Vec<u8>,
+            headers: String,
+        ) -> (String, Heads) {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let url = format!("http://{}", listener.local_addr().unwrap());
             let heads = Heads::default();
@@ -1887,6 +1947,7 @@ mod tests {
                     };
                     let body = body.clone();
                     let seen = seen.clone();
+                    let headers = headers.clone();
                     tokio::spawn(async move {
                         let mut head = Vec::new();
                         let mut byte = [0u8; 1];
@@ -1904,12 +1965,9 @@ mod tests {
                         let mut request_body = vec![0u8; length];
                         socket.read_exact(&mut request_body).await.unwrap();
                         seen.lock().unwrap().push(head);
-                        let encoding = encoding
-                            .map(|e| format!("content-encoding: {e}\r\n"))
-                            .unwrap_or_default();
                         let reply = format!(
                             "HTTP/1.1 {status} X\r\ncontent-type: application/json\r\n\
-                             content-length: {}\r\n{encoding}x-senate-epoch: e1\r\n\
+                             content-length: {}\r\n{headers}x-senate-epoch: e1\r\n\
                              connection: close\r\n\r\n",
                             body.len()
                         );

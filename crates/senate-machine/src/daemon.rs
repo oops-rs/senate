@@ -808,7 +808,11 @@ pub(crate) struct Shared {
     /// Agents owned by this person across all machines, as `/v1/me` last said.
     server_own_agents: Mutex<BTreeSet<SenatorName>>,
     /// Kind of this machine's authenticated principal (`Person` vs `Team`/`Service`).
+    /// A Senate that omits it is read as naming a person, for routing.
     person_kind: Mutex<senate_core::PrincipalKind>,
+    /// The kind `/v1/me` confirmed, if it did ([`senate_core::api::stated_person_kind`]).
+    /// Only a confirmed person's messages are "your user"'s instructions.
+    confirmed_kind: Mutex<Option<senate_core::PrincipalKind>>,
     /// Agents whose work on a committee is reassigned to one of mine
     /// ([`routing::Covering`]).
     covering: Mutex<routing::Covering>,
@@ -1732,6 +1736,7 @@ impl Shared {
             triage_notes: Mutex::new(BTreeMap::new()),
             server_own_agents: Mutex::new(BTreeSet::new()),
             person_kind: Mutex::new(senate_core::PrincipalKind::Person),
+            confirmed_kind: Mutex::new(None),
             covering: Mutex::new(routing::Covering::new()),
             duties: Mutex::new(BTreeMap::new()),
             index,
@@ -1757,16 +1762,16 @@ impl Shared {
 /// checked, and the Senate it serves recorded, before any stream opens.
 async fn verify_person(shared: &Shared) -> anyhow::Result<()> {
     let config = &shared.config;
-    match tokio::time::timeout(Duration::from_secs(5), shared.api.me()).await {
-        Ok(Ok(me)) if me.person != config.person => bail!(
+    match tokio::time::timeout(Duration::from_secs(5), shared.api.me_stated()).await {
+        Ok(Ok((me, _))) if me.person != config.person => bail!(
             "senate.toml says person {:?}, but the server says the token belongs to {:?}",
             config.person.as_str(),
             me.person.as_str()
         ),
-        Ok(Ok(me)) => {
+        Ok(Ok((me, confirmed))) => {
             shared.note_epoch(Some(&me.epoch)).await;
             shared.note_triaged(me.triaged);
-            shared.note_senate(&me);
+            shared.note_senate(&me, confirmed);
             shared.note_office(&me);
             shared.note_speaker(me.speaker);
             Ok(())
@@ -2148,11 +2153,9 @@ impl Shared {
             .with_person_names(self.person_names())
             .with_office(self.office())
             .with_unsafe_ignore_execution_auth(self.unsafe_ignore_execution_auth());
-        // person_kind defaults to Person for legacy routing. Do not label
-        // messages as human instructions before the first /v1/me response.
-        let known = lock(&self.senate).is_some();
-        reader =
-            reader.with_principal(&self.config.person, known.then(|| *lock(&self.person_kind)));
+        // Routing reads an omitted person_kind as a person; provenance
+        // needs /v1/me to have confirmed one.
+        reader = reader.with_principal(&self.config.person, *lock(&self.confirmed_kind));
         for (committee, chair) in self.known_chairs() {
             reader = reader.with_chair(committee, chair);
         }
@@ -2221,12 +2224,18 @@ impl Shared {
         }
     }
 
-    /// Record the Senate `/v1/me` named: its path and its people.
-    pub(crate) fn note_senate(&self, me: &senate_core::api::Me) {
+    /// Record the Senate `/v1/me` named: its path and its people, and
+    /// the principal kind it `confirmed` ([`ApiClient::me_stated`]).
+    pub(crate) fn note_senate(
+        &self,
+        me: &senate_core::api::Me,
+        confirmed: Option<senate_core::PrincipalKind>,
+    ) {
         self.note_seat_duty_policy(me.seat_duty_policy);
         lock(&self.server_managed).clone_from(&me.managed_senators);
         *lock(&self.server_own_agents) = me.agents.iter().cloned().collect();
         *lock(&self.person_kind) = me.person_kind;
+        *lock(&self.confirmed_kind) = confirmed;
         let private_changed = {
             let mut cur = lock(&self.private_committees);
             if *cur != me.private {
