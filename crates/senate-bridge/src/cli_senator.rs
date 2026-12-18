@@ -33,14 +33,16 @@ pub(super) enum SenatorCmd {
     List {
         #[command(flatten)]
         filter: commons::Filter,
-        /// 输出离线席位的 JSON。
-        #[arg(long, requires = "offline")]
+        #[arg(long, requires = "offline", help = cli_help::locale().pick("输出离线席位的 JSON。", "Print the offline seats as JSON."))]
         json: bool,
         /// Include inactive senators.
         #[arg(long)]
         all: bool,
     },
-    /// 预览离线编码会话；加 --apply 在终端确认后清理。
+    #[command(about = cli_help::locale().pick(
+        "预览离线编码会话；加 --apply 在终端确认后清理。",
+        "Preview offline coding sessions; with --apply, remove them after you confirm on a terminal."
+    ))]
     Cleanup(commons::Cleanup),
     /// Give one coding session an alias on its committee.
     ///

@@ -10,7 +10,10 @@ use super::*;
 pub(super) enum CommitteeCmd {
     /// 定向协作次数、首响平均值、P50 和 P95，含 Agent 与 Bot。
     ResponseStats(commons::Stats),
-    /// 查看委员会 Bot 的名称、ID 和职责。
+    #[command(about = cli_help::locale().pick(
+        "查看委员会 Bot 的名称、ID 和职责。",
+        "Show the committee's bots: name, ID and duty."
+    ))]
     Bots(commons::Bots),
     #[command(about = cli_help::locale().pick("管理联席委员会授权。","Manage joint committee mandates."))]
     Joint {
