@@ -20939,6 +20939,176 @@
           }
         }
       }
+    },
+    "inbox.section.authorization.title": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Needs Your Authorization"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "待你授权或决定"
+          }
+        }
+      }
+    },
+    "inbox.section.authorization.action": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Authorize, refuse or decide; nothing is granted until you act. Desk item: Forward & Authorize. Proposal: Approve. Escalation: open the thread to answer. A request the Speaker held: senate thread authorize <thread> in Terminal."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "授权、拒绝或作出决定；你操作之前不会授予任何权限。Speaker 案头事项：点“转发并授权执行”。议案：点“批准”。上报：打开线程回答。被 Speaker 暂扣的请求：在终端运行 senate thread authorize <线程>。"
+          }
+        }
+      }
+    },
+    "inbox.section.hosted_prompt.title": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Hosted Sessions at a Prompt"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "托管会话在等提示"
+          }
+        }
+      }
+    },
+    "inbox.section.hosted_prompt.action": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Answer the prompt: Allow once, Allow or Deny on the card, or Open Terminal for a dialog only the terminal shows."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "回答提示：在卡片上点“允许一次”“允许”或“拒绝”；只在终端里显示的对话框请点“打开终端”。"
+          }
+        }
+      }
+    },
+    "inbox.section.acceptance.title": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Delivered, Awaiting Your Acceptance"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "待你验收"
+          }
+        }
+      }
+    },
+    "inbox.section.acceptance.action": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Check the work, then Accept & Close, or reply to follow up."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "检查交付的工作，然后点“验收并关闭”，或回复追问。"
+          }
+        }
+      }
+    },
+    "inbox.section.unread.title": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Unread Updates"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "未读更新"
+          }
+        }
+      }
+    },
+    "inbox.section.unread.action": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Read it; no decision needed. Done marks it read."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "阅读即可，无需决定；点“完成”标为已读。"
+          }
+        }
+      }
+    },
+    "inbox.section.other.title": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "In Progress"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "进行中"
+          }
+        }
+      }
+    },
+    "inbox.section.other.action": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Nothing waits on you here now; open one to follow it."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "这里暂时没有等你处理的事；打开即可查看进展。"
+          }
+        }
+      }
     }
   },
   "version": "1.0"

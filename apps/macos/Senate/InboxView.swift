@@ -163,14 +163,25 @@ private struct InboxList: View {
     var body: some View {
         let busy = store.busy
         // Native NSTableView-backed List: true cell virtualization & recycling
-        // even when hundreds of approvals/threads arrive live.
-        List(items, id: \.id) { item in
-            row(item.payload, busy: busy)
-                .frame(maxWidth: 840, alignment: .leading)
-                .frame(maxWidth: .infinity, alignment: .center)
-                .listRowInsets(EdgeInsets(top: 3, leading: 16, bottom: 3, trailing: 16))
-                .listRowSeparator(.hidden)
-                .listRowBackground(Color.clear)
+        // even when hundreds of approvals/threads arrive live. One section
+        // per kind of item, each headed by the action it needs.
+        List {
+            ForEach(InboxSectionGroup.groups(items)) { group in
+                Section {
+                    ForEach(group.items, id: \.id) { item in
+                        row(item.payload, busy: busy)
+                            .frame(maxWidth: 840, alignment: .leading)
+                            .frame(maxWidth: .infinity, alignment: .center)
+                            .listRowInsets(EdgeInsets(top: 3, leading: 16, bottom: 3, trailing: 16))
+                            .listRowSeparator(.hidden)
+                            .listRowBackground(Color.clear)
+                    }
+                } header: {
+                    InboxSectionHeader(group: group)
+                        .frame(maxWidth: 840, alignment: .leading)
+                        .frame(maxWidth: .infinity, alignment: .center)
+                }
+            }
         }
         .listStyle(.plain)
         .scrollContentBackground(.hidden)
@@ -197,6 +208,78 @@ private struct InboxList: View {
             let isBusy = thread.rootSeq.map { busy.contains("\(thread.committee):\($0)") } ?? false
             UnifiedThreadRow(store: store, item: thread, isBusy: isBusy, isOnline: isOnline)
         }
+    }
+}
+
+/// The Inbox's items in their sections, in the order every Inbox shows
+/// them (`senate inbox`, `senate watch`): what needs the person's
+/// authorization, hosted sessions at a prompt, delivered work awaiting
+/// their acceptance, unread updates; then what needs nothing of them now.
+/// The core decides each item's section (`InboxItem.section`).
+struct InboxSectionGroup: Identifiable, Equatable {
+    /// `nil`: needs nothing of the person now.
+    let section: InboxSection?
+    let items: [InboxItem]
+
+    var id: String { section.map { "\($0)" } ?? "other" }
+
+    static let order: [InboxSection?] = [.authorization, .hostedPrompt, .acceptance, .unread, nil]
+
+    /// `items` grouped by section, in `order`, keeping their order within
+    /// each; empty sections are left out.
+    static func groups(_ items: [InboxItem]) -> [InboxSectionGroup] {
+        let bySection = Dictionary(grouping: items, by: \.section)
+        return order.compactMap { section in
+            guard let items = bySection[section], !items.isEmpty else { return nil }
+            return InboxSectionGroup(section: section, items: items)
+        }
+    }
+
+    var titleKey: String { "inbox.section.\(key).title" }
+    /// The action the section needs, naming the button that does it.
+    var actionKey: String { "inbox.section.\(key).action" }
+
+    private var key: String {
+        switch section {
+        case .authorization: "authorization"
+        case .hostedPrompt: "hosted_prompt"
+        case .acceptance: "acceptance"
+        case .unread: "unread"
+        case nil: "other"
+        }
+    }
+}
+
+/// A section's heading: its name and count, then the action it needs.
+struct InboxSectionHeader: View {
+    let group: InboxSectionGroup
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            HStack(spacing: 6) {
+                Text(verbatim: L(group.titleKey))
+                    .font(Theme.Fonts.row.weight(.semibold))
+                    .foregroundStyle(urgent ? Theme.attention : Theme.onSurface)
+                Text(verbatim: "\(group.items.count)")
+                    .font(Theme.Fonts.row)
+                    .foregroundStyle(Theme.onSurfaceVariant)
+            }
+            Text(verbatim: L(group.actionKey))
+                .font(Theme.Fonts.meta)
+                .foregroundStyle(Theme.onSurfaceVariant)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(.top, Theme.Space.m)
+        .padding(.leading, Theme.Space.xs)
+        .accessibilityElement(children: .combine)
+        .accessibilityAddTraits(.isHeader)
+        .accessibilityIdentifier("inbox-section-\(group.id)")
+    }
+
+    /// What holds an agent or waits on the person's say gets the attention
+    /// colour; the rest stays quiet (dark cockpit).
+    private var urgent: Bool {
+        group.section == .authorization || group.section == .hostedPrompt
     }
 }
 

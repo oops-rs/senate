@@ -151,7 +151,11 @@ something to you that you have not read: an accent dot at its corner),
 (faint). The core decides it.
 
 - **Inbox** shows each thread once, even when it appears on the Speaker's
-  desk and in your sent work. Use **All** for the full list, **Needs Me**
+  desk and in your sent work, in sections the core decides (as `senate
+  inbox` and `senate watch` do): *Needs Your Authorization*, *Hosted
+  Sessions at a Prompt*, *Delivered, Awaiting Your Acceptance*, *Unread
+  Updates*, then *In Progress*. Each section's header says the action it
+  needs and the button that does it. Use **All** for the full list, **Needs Me**
   for items that need your attention, **Sent** for requests you started
   or sponsored, and **Gates** for session permission prompts and tool
   approvals. The Approvals shortcut (⌘2) opens Needs Me.
