@@ -1721,6 +1721,134 @@ fn bare_setup_only_previews_without_confirmation() {
     }
 }
 
+/// A loopback port nothing serves: a connection waits in its backlog.
+fn untouched_server() -> (std::net::TcpListener, String) {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    (listener, base)
+}
+
+fn assert_never_connected(listener: &std::net::TcpListener) {
+    listener.set_nonblocking(true).unwrap();
+    assert_eq!(
+        listener.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+}
+
+#[test]
+fn setup_preview_names_its_server_and_what_join_would_post() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("senate");
+    let (listener, base) = untouched_server();
+    let setup = |args: &[&str]| {
+        let out = bridge(dir.path(), &home)
+            .arg("setup")
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{args:?}: {out:?}");
+        let text = |b: Vec<u8>| String::from_utf8(b).unwrap();
+        (text(out.stdout), text(out.stderr))
+    };
+    let deprecated = "deprecated: run senate setup --server <url>";
+    let notice = format!(
+        "reads the directory name, languages and modules locally, infers a seat duty and posts it to {base}. To turn this off, set [agent] workspace_analysis = false in senate.toml or pass senate join --no-duty."
+    );
+
+    let (out, err) = setup(&["--server", &base, "--team", "QA", "--preview"]);
+    assert!(out.contains("Team: QA"), "{out}");
+    assert!(out.contains(&notice), "{out}");
+    assert!(!err.contains(deprecated), "{err}");
+    // Without a server the built-in host stays, with a warning, in preview too.
+    for args in [
+        &["--team", "QA", "--preview"][..],
+        &["--commons", "--preview"],
+    ] {
+        let (out, err) = setup(args);
+        assert!(err.contains(deprecated), "{err}");
+        assert!(!out.contains(&base), "{out}");
+    }
+    assert!(!home.exists());
+
+    // An explicit `workspace_analysis = false` is kept and says nothing.
+    std::fs::create_dir_all(&home).unwrap();
+    let profile = format!(
+        "person='alice'\ntoken='t'\nserver_url='{base}'\n[agent]\nworkspace_analysis=false\n"
+    );
+    std::fs::write(home.join("senate.toml"), &profile).unwrap();
+    let (out, err) = setup(&["--team", "QA", "--preview"]);
+    assert!(out.contains(&format!("{base}\n")), "{out}");
+    assert!(!out.contains("workspace_analysis"), "{out}");
+    assert!(!err.contains(deprecated), "{err}");
+    assert_eq!(
+        std::fs::read_to_string(home.join("senate.toml")).unwrap(),
+        profile
+    );
+    assert_never_connected(&listener);
+}
+
+/// What Commons enrollment wrote before setup stopped setting
+/// `workspace_analysis`.
+const COMMONS_PROFILE: &str = "# Commons\nperson = 'alice'\ntoken = \"tok-alice\"\nserver_url = 'https://commons.wenext.technology'\nlocale = 'zh'\n\n[agent]\nteam = 'QA'   # team\nduty = \"所属团队：QA。测试\"\nworkspace_analysis = true\n";
+
+#[test]
+fn plain_setup_routes_only_an_enrolled_profile_to_enrollment() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("senate");
+    std::fs::create_dir_all(&home).unwrap();
+    let setup = |profile: &str| {
+        std::fs::write(home.join("senate.toml"), profile).unwrap();
+        let out = bridge(dir.path(), &home)
+            .args(["setup", "--preview"])
+            .env("PATH", dir.path())
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        assert_eq!(
+            std::fs::read_to_string(home.join("senate.toml")).unwrap(),
+            profile
+        );
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let out = setup(COMMONS_PROFILE);
+    assert!(out.contains("所属团队：QA"), "{out}");
+    assert!(
+        out.contains("验证身份并配置客户端及服务：https://commons.wenext.technology"),
+        "{out}"
+    );
+    for standalone in [
+        "person='alice'\n[local]\n",
+        "person='alice'\n[local]\n[agent]\nteam='QA'\nworkspace_analysis=true\n",
+    ] {
+        let out = setup(standalone);
+        assert!(out.contains("Preview complete"), "{out}");
+        assert!(!out.contains("Team"), "{out}");
+    }
+}
+
+#[test]
+fn config_only_changes_the_team_offline_and_keeps_every_other_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("senate");
+    std::fs::create_dir_all(&home).unwrap();
+    let (listener, base) = untouched_server();
+    let profile = COMMONS_PROFILE.replace("https://commons.wenext.technology", &base);
+    std::fs::write(home.join("senate.toml"), &profile).unwrap();
+    let out = bridge(dir.path(), &home)
+        .args(["setup", "--config-only", "--team", "QA2", "--yes"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(
+        std::fs::read_to_string(home.join("senate.toml")).unwrap(),
+        profile
+            .replace("team = 'QA'", "team = \"QA2\"")
+            .replace("所属团队：QA。", "所属团队：QA2。")
+    );
+    assert_never_connected(&listener);
+}
+
 #[test]
 fn the_default_output_is_brief_and_verbose_says_everything() {
     let dir = tempfile::tempdir().unwrap();
