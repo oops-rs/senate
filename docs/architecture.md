@@ -1052,6 +1052,10 @@ the public client and can opt into the HTTP adapter.
 | Assembly | `senated::Assembly` | The builder that takes all of the above and starts a daemon: at most one chat surface, any number of components. |
 | Machine | `senated::Machine` | A developer machine's daemon: its hosted Senates and its side of every Senate it serves. A layer embeds it to run that side within its own process. |
 
+The [assembly consumer](../examples/assembly-consumer/README.md) uses
+these seams from outside the workspace, and CI tests it. [Embedding
+Senate](embedding.md) lists what changed for embedders since v0.38.0.
+
 ### Bind = join in the chat gateway
 
 The log decides which groups the bot should be in: bound groups are joined
