@@ -6,7 +6,7 @@ use anyhow::{bail, ensure};
 use reqwest::{Client, RequestBuilder, Response, StatusCode};
 use serde::Deserialize;
 use std::{fs, io, path::Path, time::Instant};
-use toml_edit::{DocumentMut, Item, Table, value};
+use toml_edit::{DocumentMut, Item, Table, TableLike, value};
 
 #[derive(Args, Default)]
 #[group(id = "Enrollment")]
@@ -109,13 +109,27 @@ fn update(doc: &mut DocumentMut, team: &str, duty: Option<&str>, l: Locale) -> a
             )
         );
         if old.as_deref() != Some(&rendered) {
-            agent.insert("duty", value(rendered));
+            set(agent, "duty", rendered);
         }
     }
     if previous != team {
-        agent.insert("team", value(team));
+        set(agent, "team", team);
     }
     Ok(())
+}
+
+/// Replace one string value, keeping the comment and spacing around it.
+fn set(table: &mut dyn TableLike, key: &str, text: impl Into<String>) {
+    match table.get_mut(key).and_then(Item::as_value_mut) {
+        Some(slot) => {
+            let decor = slot.decor().clone();
+            *slot = text.into().into();
+            *slot.decor_mut() = decor;
+        }
+        None => {
+            table.insert(key, value(text.into()));
+        }
+    }
 }
 
 fn save(path: &Path, original: Option<&str>, content: &str, l: Locale) -> anyhow::Result<()> {
@@ -693,6 +707,13 @@ mod tests {
         assert_eq!(
             BridgeConfig::load_unchecked(&path)?.agent.team.as_deref(),
             Some("Team2")
+        );
+        let mut doc = "[agent]\nteam = 'QA'   # team\nduty = \"所属团队：QA。测试\"  # duty\n"
+            .parse::<DocumentMut>()?;
+        update(&mut doc, "QA2", None, EN)?;
+        assert_eq!(
+            doc.to_string(),
+            "[agent]\nteam = \"QA2\"   # team\nduty = \"所属团队：QA2。测试\"  # duty\n"
         );
         Ok(())
     }
