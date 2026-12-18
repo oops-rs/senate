@@ -82,9 +82,9 @@ use async_trait::async_trait;
 use senate_core::chat_sim::SIM_REF_PREFIX;
 use senate_core::{
     Address, AdoptedGroup, AnnouncementSection, BindingAction, BindingPayload, Card, ChatSurface,
-    CommitteeId, CreatedGroup, DirectReply, Event, EventId, Guest, Hub, HubError, Kind, Mirror,
-    Name, NewEvent, NewGroup, PostTarget, Posted, Roster, Seq, Source, SurfaceError,
-    UnboundMention, is_provisional, meta, thread_participants,
+    CommitteeId, CreatedGroup, DirectReply, Event, EventId, Guest, HubError, Kind, Mirror, Name,
+    NewEvent, NewGroup, PostTarget, Posted, Roster, Seq, Source, SurfaceError, UnboundMention,
+    is_provisional, meta, thread_participants,
 };
 use serde_json::{Value, json};
 use tokio::sync::{broadcast, mpsc, watch};
@@ -255,7 +255,7 @@ pub type JoinMessage = fn(&str, Option<&str>) -> String;
 struct Inner {
     surface: Arc<dyn ChatSurface>,
     platform: String,
-    hub: watch::Sender<Option<Arc<dyn Hub>>>,
+    hub: watch::Sender<Option<Arc<senate_core::Admin>>>,
     unbound_tx: mpsc::Sender<UnboundMention>,
     unbound_rx: Mutex<Option<mpsc::Receiver<UnboundMention>>>,
     direct_tx: mpsc::Sender<DirectReply>,
@@ -381,7 +381,7 @@ impl ChatGateway {
 
     async fn announce_join(
         &self,
-        hub: &dyn Hub,
+        hub: &senate_core::Admin,
         committee: CommitteeId,
         agent: senate_core::SenatorName,
         groups: Vec<String>,
@@ -578,14 +578,14 @@ impl Component for ChatGateway {
     /// in line with it, until shutdown.
     async fn run(&self, ctx: ComponentContext) -> anyhow::Result<()> {
         // Subscribe before reading, so no binding falls between the two.
-        let mut log = ctx.hub.subscribe();
-        let mut joins = self.join_message.and_then(|_| ctx.hub.subscribe_joins());
+        let mut log = ctx.admin.subscribe();
+        let mut joins = self.join_message.and_then(|_| ctx.admin.subscribe_joins());
         let mut notices = tokio::task::JoinSet::new();
-        *lock(&self.inner.fresh) = Some(ctx.hub.subscribe());
+        *lock(&self.inner.fresh) = Some(ctx.admin.subscribe());
         *lock(&self.inner.stop) = ctx.shutdown.clone();
-        let table = BindingTable::rebuild(ctx.hub.as_ref(), &self.inner.platform).await?;
+        let table = BindingTable::rebuild(ctx.admin.as_ref(), &self.inner.platform).await?;
         self.inner.replace_table(table);
-        self.inner.hub.send_replace(Some(ctx.hub.clone()));
+        self.inner.hub.send_replace(Some(ctx.admin.clone()));
         loop {
             let received = tokio::select! {
                 () = ctx.shutdown.cancelled() => return Ok(()),
@@ -606,7 +606,7 @@ impl Component for ChatGateway {
                                 .filter(|(_, c)| **c == committee).map(|(id, _)| id.clone()).collect();
                             if !groups.is_empty() && let Some(render) = self.join_message {
                                 let gateway = self.clone();
-                                let hub = ctx.hub.clone();
+                                let hub = ctx.admin.clone();
                                 notices.spawn(async move {
                                     if let Err(error) = gateway.announce_join(hub.as_ref(), committee, agent, groups, render).await {
                                         tracing::warn!(%error, "could not prepare agent join");
@@ -631,7 +631,7 @@ impl Component for ChatGateway {
                 Err(broadcast::error::RecvError::Lagged(skipped)) => {
                     tracing::warn!(skipped, "log subscription lagged; rebuilding bindings");
                     let table =
-                        BindingTable::rebuild(ctx.hub.as_ref(), &self.inner.platform).await?;
+                        BindingTable::rebuild(ctx.admin.as_ref(), &self.inner.platform).await?;
                     self.inner.replace_table(table);
                 }
                 Err(broadcast::error::RecvError::Closed) => {
@@ -693,7 +693,7 @@ impl Inner {
         }
     }
 
-    async fn hub(&self) -> Result<Arc<dyn Hub>, GatewayError> {
+    async fn hub(&self) -> Result<Arc<senate_core::Admin>, GatewayError> {
         let mut hub = self.hub.subscribe();
         let ready = hub
             .wait_for(Option::is_some)
@@ -837,7 +837,7 @@ impl Inner {
 
     async fn record(
         &self,
-        hub: &dyn Hub,
+        hub: &senate_core::Admin,
         roster: &Roster,
         committee: &CommitteeId,
         inbound: &Inbound,
@@ -877,7 +877,7 @@ impl Inner {
 
     async fn chat_event(
         &self,
-        hub: &dyn Hub,
+        hub: &senate_core::Admin,
         roster: &Roster,
         committee: &CommitteeId,
         inbound: &Inbound,
@@ -949,7 +949,7 @@ impl Inner {
     /// to.
     async fn mirrored_thread(
         &self,
-        hub: &dyn Hub,
+        hub: &senate_core::Admin,
         committee: &CommitteeId,
         inbound: &Inbound,
     ) -> Result<Option<MirroredThread>, HubError> {
@@ -1033,7 +1033,7 @@ struct BindingTable {
 }
 
 impl BindingTable {
-    async fn rebuild(hub: &dyn Hub, platform: &str) -> Result<Self, HubError> {
+    async fn rebuild(hub: &senate_core::Admin, platform: &str) -> Result<Self, HubError> {
         let mut bindings = Vec::new();
         let mut applied: HashMap<CommitteeId, Seq> = HashMap::new();
         for event in hub.bindings().await? {
@@ -1578,7 +1578,7 @@ mod tests {
             .component(gateway.clone())
             .start()
             .await?;
-        let hub = daemon.hub();
+        let hub = daemon.admin();
         let committee = CommitteeId::new("refund")?;
         hub.append(
             NewEvent::new(committee.clone(), Kind::Binding, Address::Speaker, "bound")
@@ -1630,7 +1630,7 @@ accounts = [{platform = "none", id = "ou_bot"}]
             .component(gateway.clone())
             .start()
             .await?;
-        let hub = daemon.hub();
+        let hub = daemon.admin();
         let roster = hub.roster().await?;
         assert!(roster.by_account("none", "ou_bot").is_some());
         let legacy = json!({

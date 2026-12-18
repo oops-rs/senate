@@ -54,6 +54,7 @@ impl Fixture {
         let mut roster = common::roster();
         roster.agents.push(common::seated("agent", "alice"));
         let running = Server::builder(ServerConfig::new(roster, common::tokens()), store.clone())
+            .with_administration(sins::Administration::ServicesAndGovernance)
             .auth(auth.clone())
             .start()
             .await
@@ -121,7 +122,8 @@ async fn stale_cursor_put_cannot_advance_a_person_or_agent_cursor() {
         let cursor = || async {
             f.server
                 .running
-                .hub
+                .admin()
+                .expect("test host administration")
                 .owned_cursor(&committee(), &path(owner), "read")
                 .await
                 .unwrap()
@@ -300,7 +302,8 @@ async fn an_admitted_invite_completes_the_seat_refresh_once() {
     let stream = f
         .server
         .running
-        .hub
+        .admin()
+        .expect("test host administration")
         .open_stream(&committee(), Some(&path("agent")), Some(&name("alice")))
         .await
         .unwrap();
@@ -338,7 +341,14 @@ async fn stale_first_contact_cannot_register_an_agent() {
         )
         .query(&[("senator", "new-agent")]);
     let denied = f.send(&read, 1).await;
-    assert!(!f.server.running.hub.roster_now().knows(&path("new-agent")));
+    assert!(
+        !f.server
+            .running
+            .admin()
+            .expect("test host administration")
+            .roster_now()
+            .knows(&path("new-agent"))
+    );
     assert_eq!(
         f.store.registry_value("seat:new-agent").await.unwrap(),
         None
@@ -350,7 +360,8 @@ async fn stale_first_contact_cannot_register_an_agent() {
     assert_eq!(
         f.server
             .running
-            .hub
+            .admin()
+            .expect("test host administration")
             .roster_now()
             .owner_of(&path("new-agent")),
         Some(&name("alice"))

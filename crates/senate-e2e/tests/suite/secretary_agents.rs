@@ -19,7 +19,7 @@ use common::*;
 use senate_bridge::ipc::{
     ChairDocketReply, ClientError, DocketReply, Posted, Request, SecretaryOp,
 };
-use senate_core::{Awaiting, Hub, Kind, Locale, NewEvent, meta};
+use senate_core::{Awaiting, Kind, Locale, NewEvent, meta};
 
 const CONFIG: &str = "[local]\nsecretaries = [\"reviewer\"]\n";
 
@@ -192,7 +192,7 @@ async fn an_agent_secretary_covers_an_away_agents_questions_from_its_notes() {
         .await;
     let answer = top
         .daemon
-        .hub
+        .admin
         .get(&committee(), answered.seq)
         .await
         .unwrap()
@@ -391,7 +391,7 @@ async fn the_secretarys_item_is_withdrawn_when_the_agent_returns_first() {
     .unwrap();
     // The server says codex covers it.
     eventually_async("the server names codex as the cover", || async {
-        let page = top.daemon.hub.docket(&committee()).await.unwrap();
+        let page = top.daemon.admin.docket(&committee()).await.unwrap();
         (page.covered.get(&asked.seq) == Some(&path("codex"))).then_some(())
     })
     .await;
@@ -438,7 +438,7 @@ async fn the_secretarys_item_is_withdrawn_when_the_agent_returns_first() {
     )
     .await;
     eventually_async("the question is no longer the cover's", || async {
-        let page = top.daemon.hub.docket(&committee()).await.unwrap();
+        let page = top.daemon.admin.docket(&committee()).await.unwrap();
         page.covered.is_empty().then_some(())
     })
     .await;

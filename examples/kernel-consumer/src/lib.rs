@@ -1,19 +1,24 @@
 //! A host embedding the Senate kernel: `senate-server` started in process
 //! with no listener, over a SQLite log, called through
-//! [`EmbeddedClient`](senate_server::EmbeddedClient) and nothing else.
+//! [`EmbeddedClient`](runtime::EmbeddedClient) and nothing else.
 //!
 //! The organization is fixed here. Alice and Bob are people, `ci` is a
 //! service; Bob runs the agent `codex`, and Alice runs `desk`, which holds
 //! the Speaker's seat (so memory points can be written with no model).
 //! Bearer tokens come from a [`Directory`] the host can revoke from.
 
+#[cfg(feature = "http")]
+use senate_server as runtime;
+#[cfg(not(feature = "http"))]
+use sins::engine as runtime;
+
 use std::collections::BTreeSet;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
-use senate_core::roster::PrincipalKind;
-use senate_core::{Name, Principal, RosterConfig, SeatedAgent};
-use senate_server::{Authenticate, Embedded, Server, ServerConfig, ServerError};
+use runtime::{Authenticate, Embedded, Server, ServerConfig, ServerError};
+use sins::roster::PrincipalKind;
+use sins::{Name, Principal, RosterConfig, SeatedAgent};
 
 pub const ALICE: &str = "consumer-alice-token";
 pub const BOB: &str = "consumer-bob-token";
@@ -59,7 +64,7 @@ fn name(handle: &str) -> Name {
     Name::new(handle).unwrap_or_else(|e| panic!("{handle}: {e}"))
 }
 
-fn senator(handle: &str) -> senate_core::SenatorName {
+fn senator(handle: &str) -> sins::SenatorName {
     handle.parse().unwrap_or_else(|e| panic!("{handle}: {e}"))
 }
 
@@ -84,7 +89,6 @@ pub fn config(dir: &Path) -> ServerConfig {
         ],
     };
     let mut config = ServerConfig::new(roster, Vec::new());
-    config.data_dir = dir.join("data");
     config.database_url = format!("sqlite:{}", dir.join("senate.db").display());
     config
 }
@@ -95,7 +99,7 @@ pub async fn start(
     auth: Arc<Directory>,
 ) -> Result<Embedded, Box<dyn std::error::Error>> {
     let config = config(dir);
-    let store = senate_log::connect(&config.database_url).await?;
+    let store = sins::storage::connect(&config.database_url).await?;
     let senate = Server::builder(config, store)
         .auth(auth)
         .start_embedded()

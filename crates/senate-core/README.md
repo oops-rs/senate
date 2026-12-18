@@ -2,7 +2,7 @@
 
 [![crates.io](https://img.shields.io/crates/v/senate-core.svg)](https://crates.io/crates/senate-core) [![docs.rs](https://img.shields.io/docsrs/senate-core)](https://docs.rs/senate-core)
 
-Senate's contracts: everything that crosses a crate or process boundary, defined once.
+Senate re-exports shared contracts from SINS. This crate adds product policy, rendering, chat surfaces and URL generation.
 
 ## What's in it
 
@@ -11,7 +11,7 @@ Senate's contracts: everything that crosses a crate or process boundary, defined
 - **The roster**: who sits in a Senate, who may act as whom, and what "whichever agent" resolves to. The active roster combines live presence with running hosted sessions.
 - **The event envelope**: the single record of a committee's log, its payloads and shared `meta` keys.
 - **The wire**: the HTTP/SSE API types (`api`) used by the server and every client.
-- **Seams**: the `Hub` trait that components read and write the log through, and the chat-surface seam a platform plugs into.
+- **Seams**: the chat-surface seam a platform plugs into. Use SINS Client for authenticated requests.
 - **Derived views**: briefs, continuity and presence, tasks, dockets and duties.
 
 ## Who needs it

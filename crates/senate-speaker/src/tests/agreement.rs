@@ -1,10 +1,12 @@
 //! Decisions proposed from discussion, with a scripted Brain: who must
 //! agree, how often the Speaker asks, and that a person's yes decides.
 
+use senate_core::hub::FixtureBackend as _;
+
 use std::time::Duration;
 
 use senate_core::{
-    Address, CommitteeId, Event, Hub, Kind, Mirror, NewEvent, PostTarget, Seq, Source, meta,
+    Address, CommitteeId, Event, Kind, Mirror, NewEvent, PostTarget, Seq, Source, meta,
 };
 use serde_json::json;
 

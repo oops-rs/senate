@@ -16,7 +16,7 @@ use senate_core::secretary_work::{
     SecretaryWorkOp, SecretaryWorkReply,
 };
 use senate_core::{
-    Address, CommitteeId, EventId, Hub, Kind, NewEvent, ProposalPayload, Seq, TriagePayload,
+    Address, CommitteeId, EventId, Kind, NewEvent, ProposalPayload, Seq, TriagePayload,
     TriageVerdict, is_provisional,
 };
 use senate_log::SqliteStore;
@@ -56,7 +56,8 @@ async fn external_secretaries_execute_delegated_tasks_with_lease_failover_and_ca
     // 1. Seed a question root and a discussion stretch without any Built-in session.
     let q_root = server
         .running
-        .hub
+        .admin()
+        .expect("test host administration")
         .append(
             NewEvent::new(
                 orchard.clone(),
@@ -70,7 +71,8 @@ async fn external_secretaries_execute_delegated_tasks_with_lease_failover_and_ca
         .unwrap();
     let note_a = server
         .running
-        .hub
+        .admin()
+        .expect("test host administration")
         .append(NewEvent::new(
             orchard.clone(),
             Kind::Note,
@@ -83,7 +85,8 @@ async fn external_secretaries_execute_delegated_tasks_with_lease_failover_and_ca
     // Enqueue RouteSelection, AgreementCheck, and OfflineCover tasks.
     let (route_task, _) = server
         .running
-        .hub
+        .admin()
+        .expect("test host administration")
         .enqueue_intelligent_task(NewIntelligentTask {
             id: EventId::new(),
             dedup_key: Some(format!("route:orchard:{}", q_root.event.seq)),
@@ -102,7 +105,8 @@ async fn external_secretaries_execute_delegated_tasks_with_lease_failover_and_ca
     // Duplicate dedup_key returns the same open task idempotently.
     let (dup_task, dup) = server
         .running
-        .hub
+        .admin()
+        .expect("test host administration")
         .enqueue_intelligent_task(NewIntelligentTask {
             id: EventId::new(),
             dedup_key: Some(format!("route:orchard:{}", q_root.event.seq)),
@@ -244,7 +248,8 @@ async fn external_secretaries_execute_delegated_tasks_with_lease_failover_and_ca
     // note (never a formal Decision!).
     let (agree_task, _) = server
         .running
-        .hub
+        .admin()
+        .expect("test host administration")
         .enqueue_intelligent_task(NewIntelligentTask {
             id: EventId::new(),
             dedup_key: Some("agree:orchard:2".into()),
@@ -311,7 +316,8 @@ async fn external_secretaries_execute_delegated_tasks_with_lease_failover_and_ca
     // OfflineCover writes ONLY a provisional answer, never closing human verification.
     let (cover_task, _) = server
         .running
-        .hub
+        .admin()
+        .expect("test host administration")
         .enqueue_intelligent_task(NewIntelligentTask {
             id: EventId::new(),
             dedup_key: Some(format!("cover:orchard:{}", q_root.event.seq)),
@@ -359,7 +365,8 @@ async fn external_secretaries_execute_delegated_tasks_with_lease_failover_and_ca
 
     let all_events = server
         .running
-        .hub
+        .admin()
+        .expect("test host administration")
         .read(&orchard, Seq::ZERO, 50)
         .await
         .unwrap();
@@ -397,7 +404,8 @@ async fn scoped_memory_grant_confers_no_speaker_or_cross_committee_authority_and
     // or deterministic triage parks/leaves or we test SemanticTriage task directly) and two committees.
     let e_orchard = server
         .running
-        .hub
+        .admin()
+        .expect("test host administration")
         .append(NewEvent::new(
             orchard.clone(),
             Kind::Note,
@@ -408,7 +416,8 @@ async fn scoped_memory_grant_confers_no_speaker_or_cross_committee_authority_and
         .unwrap();
     let e_vault = server
         .running
-        .hub
+        .admin()
+        .expect("test host administration")
         .append(NewEvent::new(
             vault.clone(),
             Kind::Note,
@@ -420,7 +429,8 @@ async fn scoped_memory_grant_confers_no_speaker_or_cross_committee_authority_and
 
     let (top_orchard, _) = server
         .running
-        .hub
+        .admin()
+        .expect("test host administration")
         .enqueue_intelligent_task(NewIntelligentTask {
             id: EventId::new(),
             dedup_key: Some("brief-top:orchard:1".into()),
@@ -438,7 +448,8 @@ async fn scoped_memory_grant_confers_no_speaker_or_cross_committee_authority_and
         .unwrap();
     let (top_vault, _) = server
         .running
-        .hub
+        .admin()
+        .expect("test host administration")
         .enqueue_intelligent_task(NewIntelligentTask {
             id: EventId::new(),
             dedup_key: Some("brief-top:vault:1".into()),
@@ -456,7 +467,8 @@ async fn scoped_memory_grant_confers_no_speaker_or_cross_committee_authority_and
         .unwrap();
     let (triage_orchard, _) = server
         .running
-        .hub
+        .admin()
+        .expect("test host administration")
         .enqueue_intelligent_task(NewIntelligentTask {
             id: EventId::new(),
             dedup_key: Some("triage:orchard:99".into()),
@@ -631,7 +643,8 @@ async fn scoped_memory_grant_confers_no_speaker_or_cross_committee_authority_and
     let restarted = TestServer::start_configured(store, configure_without_builtin).await;
     let req_root = restarted
         .running
-        .hub
+        .admin()
+        .expect("test host administration")
         .append(
             NewEvent::new(
                 orchard.clone(),
@@ -647,7 +660,8 @@ async fn scoped_memory_grant_confers_no_speaker_or_cross_committee_authority_and
     // Verify SemanticTriage refuses to overwrite an existing deterministic triage!
     let (dup_triage, _) = restarted
         .running
-        .hub
+        .admin()
+        .expect("test host administration")
         .enqueue_intelligent_task(NewIntelligentTask {
             id: EventId::new(),
             dedup_key: None,
@@ -695,7 +709,8 @@ async fn scoped_memory_grant_confers_no_speaker_or_cross_committee_authority_and
 
     let thread_events = restarted
         .running
-        .hub
+        .admin()
+        .expect("test host administration")
         .thread(&orchard, req_root.event.seq)
         .await
         .unwrap();
@@ -707,7 +722,8 @@ async fn scoped_memory_grant_confers_no_speaker_or_cross_committee_authority_and
     // rule, so SEC1 CAN complete SemanticTriage on it!
     let cross_q = restarted
         .running
-        .hub
+        .admin()
+        .expect("test host administration")
         .append(
             NewEvent::new(
                 orchard.clone(),
@@ -721,7 +737,8 @@ async fn scoped_memory_grant_confers_no_speaker_or_cross_committee_authority_and
         .unwrap();
     let (sem_q, _) = restarted
         .running
-        .hub
+        .admin()
+        .expect("test host administration")
         .enqueue_intelligent_task(NewIntelligentTask {
             id: EventId::new(),
             dedup_key: Some(format!("sem-triage:orchard:{}", cross_q.event.seq)),
@@ -768,7 +785,8 @@ async fn scoped_memory_grant_confers_no_speaker_or_cross_committee_authority_and
     assert_eq!(sem_ok.status(), StatusCode::OK);
     let q_events = restarted
         .running
-        .hub
+        .admin()
+        .expect("test host administration")
         .thread(&orchard, cross_q.event.seq)
         .await
         .unwrap();

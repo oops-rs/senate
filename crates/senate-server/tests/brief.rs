@@ -1,4 +1,4 @@
-//! [`Hub::brief`]'s per-committee cache across a log reset.
+//! `Admin::brief`'s per-committee cache across a log reset.
 
 #![allow(clippy::unwrap_used)]
 
@@ -13,7 +13,7 @@ use common::*;
 use senate_core::api::{Heartbeat, brief_path};
 use senate_core::{
     Appended, Brief, CheckpointFiles, CheckpointPayload, CheckpointTrigger, CommitteeId, Event,
-    Hub, Kind, MirrorRef, NewEvent, SenatorName, Seq, meta,
+    Kind, MirrorRef, NewEvent, SenatorName, Seq, meta,
 };
 use senate_log::{CursorOwner, HeartbeatRecord, LogError, LogStore, MemoryStore};
 
@@ -153,7 +153,11 @@ fn decision(body: &str) -> NewEvent {
 async fn a_new_epoch_drops_the_cached_brief() {
     let store = Arc::new(Resettable::default());
     let server = TestServer::start_with(store.clone(), None).await;
-    let hub = server.running.hub.clone();
+    let hub = server
+        .running
+        .admin()
+        .expect("test host administration")
+        .clone();
     let f = committee();
     for body in ["old one", "old two", "old three"] {
         hub.append(decision(body)).await.unwrap();
@@ -184,7 +188,11 @@ async fn a_new_epoch_drops_the_cached_brief() {
 #[tokio::test]
 async fn concurrent_briefs_agree_with_a_full_scan() {
     let server = TestServer::start().await;
-    let hub = server.running.hub.clone();
+    let hub = server
+        .running
+        .admin()
+        .expect("test host administration")
+        .clone();
     let f = committee();
     let mut tasks = Vec::new();
     for n in 0..20 {
@@ -212,7 +220,7 @@ async fn concurrent_briefs_agree_with_a_full_scan() {
 #[tokio::test]
 async fn cached_brief_serves_copied_chair_decisions_once() {
     let server = TestServer::start().await;
-    let hub = &server.running.hub;
+    let hub = server.running.admin().expect("test host administration");
     let committee = committee();
     let get_brief = || async {
         server

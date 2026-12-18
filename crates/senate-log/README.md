@@ -2,7 +2,7 @@
 
 [![crates.io](https://img.shields.io/crates/v/senate-log.svg)](https://crates.io/crates/senate-log) [![docs.rs](https://img.shields.io/docsrs/senate-log)](https://docs.rs/senate-log)
 
-The committee log: one append-only log per committee, with cursors, mirror refs and heartbeats.
+Compatibility exports of `sins::storage`. Each committee has one append-only log, with cursors, mirror references and heartbeats.
 
 ## Stores
 

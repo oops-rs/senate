@@ -1,6 +1,7 @@
 //! `senate status`, `senate app`, `senate desk worker`, `senate debug`, hooks, and MCP.
 
 use super::*;
+use senate_core::BriefMarkdown as _;
 
 #[derive(Subcommand)]
 pub(super) enum AppCmd {

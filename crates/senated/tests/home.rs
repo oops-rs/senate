@@ -9,7 +9,7 @@
 use std::path::Path;
 
 use rusqlite::{Connection, params};
-use senate_core::{CommitteeId, Hub, Seq};
+use senate_core::{CommitteeId, Seq};
 use senate_machine::config::Hosted;
 use senate_machine::daemon::Timing;
 use senate_machine::{BridgeConfig, Paths};
@@ -165,12 +165,12 @@ async fn an_old_home_starts_with_its_log_read_marks_and_queue_intact() {
     // `[local] speaker = "claude"`, as the old home says: the person is the
     // Speaker and claude works her desk as her secretary; never refused,
     // and said once.
-    let office = senate.daemon.hub.office().expect("an office");
+    let office = senate.daemon.admin.office().expect("an office");
     assert_eq!(office.speaker.to_string(), "senator::wendell");
     assert_eq!(office.kind, senate_core::SenatorKind::Person);
     let claude: senate_core::SenatorName = "claude".parse().unwrap();
     assert_eq!(office.desk, std::slice::from_ref(&claude));
-    let roster = senate.daemon.hub.roster().await.unwrap();
+    let roster = senate.daemon.admin.roster().await.unwrap();
     let wendell: senate_core::SenatorName = "wendell".parse().unwrap();
     assert_eq!(roster.secretaries_of(&wendell), [claude]);
     let note = std::fs::read_to_string(paths.hosted("top").join("OFFICE-NOTE")).unwrap();
@@ -179,7 +179,7 @@ async fn an_old_home_starts_with_its_log_read_marks_and_queue_intact() {
 
     // The log: converted, the thread reads back with flat names.
     let refund = CommitteeId::new("refund").unwrap();
-    let thread = senate.daemon.hub.thread(&refund, Seq(1)).await.unwrap();
+    let thread = senate.daemon.admin.thread(&refund, Seq(1)).await.unwrap();
     assert_eq!(thread.len(), 2);
     assert_eq!(thread[0].to[0].to_string(), "senator::claude");
     assert_eq!(thread[1].from.to_string(), "senator::claude");

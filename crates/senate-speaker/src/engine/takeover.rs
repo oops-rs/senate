@@ -48,7 +48,7 @@
 //! than `takeover_stale_hours`: escalate. Otherwise the Brain answers from
 //! its files, the brief and the recent log ([`Takeover`]); an answer it
 //! marks not covered (or no answer at all) is escalated too. A covered
-//! answer first has [`Hub::mark_taken_over`](senate_core::Hub::mark_taken_over)
+//! answer first has `Admin::mark_taken_over`
 //! record `taken_over` (a no-op after the first), then is appended as the
 //! Speaker's answer on the agent's behalf with
 //! [`TAKEOVER_META`](super::TAKEOVER_META), which is what shows it as a

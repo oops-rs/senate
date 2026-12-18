@@ -268,7 +268,13 @@ async fn privatizing_public_committee_evicts_non_member_streams_and_preserves_ch
             .status(),
         StatusCode::OK
     );
-    let chair_before = server.running.hub.chair(&public_comm()).await.unwrap();
+    let chair_before = server
+        .running
+        .admin()
+        .expect("test host administration")
+        .chair(&public_comm())
+        .await
+        .unwrap();
     assert_eq!(chair_before.chair, Some(agent.clone()));
 
     // Bob opens a live watcher SSE stream on `public-comm`.
@@ -339,6 +345,12 @@ async fn privatizing_public_committee_evicts_non_member_streams_and_preserves_ch
     );
 
     // Chair is completely preserved after privatization!
-    let chair_after = server.running.hub.chair(&public_comm()).await.unwrap();
+    let chair_after = server
+        .running
+        .admin()
+        .expect("test host administration")
+        .chair(&public_comm())
+        .await
+        .unwrap();
     assert_eq!(chair_after.chair, Some(agent));
 }

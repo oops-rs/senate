@@ -12,7 +12,7 @@ use crate::common;
 use common::*;
 use senate_bridge::agent::AgentSource;
 use senate_bridge::ipc::{Request, StatusReply};
-use senate_core::{Hub, Locale, SpeakerSeat};
+use senate_core::{Locale, SpeakerSeat};
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_session_pinned_to_a_path_is_seated_under_its_harness_name() {
@@ -107,7 +107,7 @@ async fn an_old_home_with_preside_starts_its_one_senate_without_the_nested_one()
         .unwrap();
     assert!(!context(&start).contains("reviewer"), "{}", context(&start));
     desk.wait_connected("claude", true).await;
-    let roster = top.daemon.hub.roster().await.unwrap();
+    let roster = top.daemon.admin.roster().await.unwrap();
     assert_eq!(roster.agents(), [path("claude")]);
 
     // The nested Senate's log is left as it was.

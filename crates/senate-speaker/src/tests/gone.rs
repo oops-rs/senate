@@ -3,10 +3,12 @@
 //! listing them, and the Brain is told those relays are not duplicates.
 #![allow(clippy::unwrap_used)]
 
+use senate_core::hub::FixtureBackend as _;
+
 use std::sync::Arc;
 
 use senate_core::{
-    Address, BriefBuilder, CommitteeSeatAction, CommitteeSeatChange, Event, EventId, Hub, Kind,
+    Address, BriefBuilder, CommitteeSeatAction, CommitteeSeatChange, Event, EventId, Kind,
     NewEvent, PresenceState, meta,
 };
 use serde_json::json;

@@ -1,10 +1,12 @@
 //! The Agent group: created, adopted, invited into, archived; task cards
 //! updated in place per output level; the two pinned cards; restarts.
 
+use senate_core::hub::FixtureBackend as _;
+
 use std::time::Duration;
 
 use senate_core::{
-    Address, BindingAction, GroupRole, Hub, Kind, Locale, NewEvent, OutputLevel, PostTarget, Seq,
+    Address, BindingAction, GroupRole, Kind, Locale, NewEvent, OutputLevel, PostTarget, Seq,
     StatusPayload, StatusState, Step, UnboundMention, meta,
 };
 use serde_json::json;

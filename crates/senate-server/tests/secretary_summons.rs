@@ -9,7 +9,7 @@ use common::*;
 use eventsource_stream::Eventsource;
 use reqwest::{Method, StatusCode};
 use senate_core::api::{self, AppendResponse, EventsPage, Heartbeat};
-use senate_core::{Address, CommitteeId, Event, Hub, Kind, NewEvent, Origin, Principal, Seq, meta};
+use senate_core::{Address, CommitteeId, Event, Kind, NewEvent, Origin, Principal, Seq, meta};
 use senate_log::MemoryStore;
 use serde_json::json;
 
@@ -89,7 +89,7 @@ async fn office_events(server: &TestServer, token: &str) -> Vec<Event> {
 #[tokio::test]
 async fn a_human_summon_delivers_live_and_on_replay_and_the_reply_does_not_take_a_seat() {
     let server = setup().await;
-    let hub = &server.running.hub;
+    let hub = server.running.admin().expect("test host administration");
     let head = hub.head(&office()).await.unwrap();
     let response = server
         .request(Method::GET, &api::stream_path(&office()), ALICE)
@@ -197,7 +197,7 @@ async fn a_human_summon_delivers_live_and_on_replay_and_the_reply_does_not_take_
 async fn a_local_alias_wins_and_a_qualified_desk_summon_keeps_the_same_thread() {
     let server = setup().await;
     take_alias(&server, LOCAL, committee()).await;
-    let hub = &server.running.hub;
+    let hub = server.running.admin().expect("test host administration");
     let old_head = hub.head(&office()).await.unwrap();
     let note = NewEvent::new(
         committee(),
@@ -242,7 +242,7 @@ async fn a_local_alias_wins_and_a_qualified_desk_summon_keeps_the_same_thread() 
 #[tokio::test]
 async fn platform_chat_routes_and_clients_cannot_supply_summon_provenance() {
     let server = setup().await;
-    let hub = &server.running.hub;
+    let hub = server.running.admin().expect("test host administration");
     let chat = NewEvent::new(
         committee(),
         Kind::Chat,
@@ -301,7 +301,8 @@ async fn a_peer_summon_without_a_recorded_seat_does_not_create_the_office() {
     assert!(
         !server
             .running
-            .hub
+            .admin()
+            .expect("test host administration")
             .committees()
             .await
             .unwrap()

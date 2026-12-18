@@ -11,7 +11,7 @@ use reqwest::{Method, StatusCode};
 use senate_core::api::{
     self, ChildSeat, ChildSenate, DirectoryPresence, DirectoryReply, DirectoryRole,
 };
-use senate_core::{CommitteeArchive, DutyPayload, EventId, Hub, PresenceState};
+use senate_core::{CommitteeArchive, DutyPayload, EventId, PresenceState};
 use senate_log::MemoryStore;
 use senate_observe::{CardKey, Registry};
 use senate_server::{Server, ServerConfig};
@@ -31,6 +31,7 @@ async fn directory_filters_local_and_declared_seats_by_capability_and_visibility
         ServerConfig::new(roster, tokens()),
         Arc::new(MemoryStore::new()),
     )
+    .with_administration(sins::Administration::ServicesAndGovernance)
     .observe(cards.clone())
     .start_with_listener(listener)
     .await
@@ -39,7 +40,7 @@ async fn directory_filters_local_and_declared_seats_by_capability_and_visibility
         running,
         client: reqwest::Client::new(),
     };
-    let hub = &server.running.hub;
+    let hub = server.running.admin().expect("test host administration");
     let c = committee();
     let stream = server.stream_as(ALICE, Some("lead"), Some(0), None).await;
     hub.set_chair(&c, path("lead")).await.unwrap();

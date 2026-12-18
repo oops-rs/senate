@@ -19,7 +19,7 @@
 //!
 //! # The binding
 //!
-//! Each direct post is bound, durably ([`Hub::registry`](senate_core::Hub::registry)), by its
+//! Each direct post is bound, durably (`Admin::registry`), by its
 //! `(platform, message_ref)` to what it asks: the committee and thread,
 //! the kind of action and its exact identity (the escalation in force, or
 //! the restatement), the one person whose reply counts, and when it
@@ -219,7 +219,7 @@ impl Engine {
         if let Some(known) = self.registry {
             return known;
         }
-        let known = match self.hub.registry(REGISTRY_PREFIX).await {
+        let known = match self.hub.checkpoints(REGISTRY_PREFIX).await {
             Ok(_) => true,
             Err(error) => {
                 debug!(%error, "the hub keeps no registry; no direct approvals are offered");
@@ -393,7 +393,7 @@ impl Engine {
     // ----- the registry -----------------------------------------------------------
 
     async fn load_binding(&self, key: &str) -> Result<Option<DirectApprovalBinding>, Stall> {
-        let entries = self.hub.registry(key).await?;
+        let entries = self.hub.checkpoints(key).await?;
         let Some((_, value)) = entries.into_iter().find(|(k, _)| k == key) else {
             return Ok(None);
         };
@@ -412,7 +412,7 @@ impl Engine {
                 "binding not serializable: {error}"
             )))
         })?;
-        self.hub.put_registry(key, Some(value)).await?;
+        self.hub.save_checkpoint(key, Some(value)).await?;
         Ok(())
     }
 
@@ -860,7 +860,7 @@ impl Engine {
             return;
         }
         self.sync_roster().await;
-        let entries = match self.hub.registry(REGISTRY_PREFIX).await {
+        let entries = match self.hub.checkpoints(REGISTRY_PREFIX).await {
             Ok(entries) => entries,
             Err(error) => {
                 warn!(%error, "cannot read direct approvals to finish them");
@@ -894,7 +894,7 @@ impl Engine {
     }
 
     async fn forget(&self, key: &str) -> Result<(), Stall> {
-        self.hub.put_registry(key, None).await?;
+        self.hub.save_checkpoint(key, None).await?;
         Ok(())
     }
 }

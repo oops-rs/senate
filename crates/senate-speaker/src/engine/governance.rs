@@ -1,5 +1,5 @@
 //! Governance in chat: proposals (议案), agendas (议程) and standing orders
-//! (常设令), through [`senate_core::Hub`]'s governance seam only, so they
+//! (常设令), through `Admin`'s governance seam only, so they
 //! work alike on every chat platform.
 //!
 //! - **Proposal cards.** A `note` carrying a v1

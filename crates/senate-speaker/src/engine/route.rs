@@ -11,7 +11,7 @@
 //! - a person with none: the person;
 //! - a person with several: the one the Speaker settles on;
 //! - whichever agent (`[senator::*]`): the same three ways, among the
-//!   agents on the committee ([`Hub::committee_agents`](senate_core::Hub::committee_agents)),
+//!   agents on the committee (`Admin::committee_agents`),
 //!   the Senate's only person when there is none.
 //!
 //! Settling ([`Engine::settle`]) asks the [`Brain`](crate::Brain) to pick
@@ -36,7 +36,7 @@
 //! A relay ("ask alice's agent …", 「问 alice 的 agent …」) to a person who
 //! runs no agent in this Senate reaches that person's child Senates
 //! ([`Engine::settle_reach`]): the Senates registered here whose Speaker
-//! she is ([`Hub::children`](senate_core::Hub::children)). One: the relay
+//! she is (`Admin::children`). One: the relay
 //! goes to that Senate's Speaker's desk for the same committee,
 //! `<child>::<committee>::speaker`. Several: the same pick as among a
 //! person's agents (the Brain, else a question in the thread naming the
@@ -521,7 +521,7 @@ impl Engine {
 
     /// What to say instead of delivering a message to `to` on `committee`,
     /// when it names an agent with no seat there now
-    /// ([`Hub::committee_agents`](senate_core::Hub::committee_agents)): one
+    /// (`Admin::committee_agents`): one
     /// unseated since it was named, or one the roster knows that never sat
     /// there. Nothing reaches such a seat, so nothing is written for it and
     /// nobody is left waiting; the reply names the agents that do sit there.

@@ -11,7 +11,6 @@ use std::sync::Arc;
 
 use common::*;
 use reqwest::{Method, StatusCode};
-use senate_core::Hub as _;
 use senate_core::api::{AppendResponse, SetChair, ThreadOperation};
 use senate_core::{
     Address, ArtifactRef, CommitteeId, Event, EventId, Kind, NewEvent, Seq, StatusPayload,
@@ -62,7 +61,14 @@ async fn set_chair(server: &TestServer, committee: &CommitteeId, senator: &str) 
         .unwrap();
     assert_eq!(response.status(), StatusCode::OK);
     assert_eq!(
-        server.running.hub.chair(committee).await.unwrap().chair,
+        server
+            .running
+            .admin()
+            .expect("test host administration")
+            .chair(committee)
+            .await
+            .unwrap()
+            .chair,
         Some(path(senator))
     );
 }
@@ -97,7 +103,7 @@ fn close(committee: CommitteeId, from: &str, thread: Seq, hold: bool) -> NewEven
 
 /// The thread's state on `committee`'s board, discussions included.
 async fn board_state(server: &TestServer, committee: &CommitteeId, root: Seq) -> StatusState {
-    let hub = &server.running.hub;
+    let hub = server.running.admin().expect("test host administration");
     let mut board = TaskBoard::with_discussions(hub.roster().await.unwrap().people());
     for event in hub.read(committee, Seq::ZERO, 10_000).await.unwrap() {
         board.observe(&event);
@@ -150,7 +156,8 @@ async fn chair_discussion(server: &TestServer, kind: Kind) -> (Event, Event) {
     assert!(outbound.is_chair_discussion(), "{outbound:?}");
     let copies = server
         .running
-        .hub
+        .admin()
+        .expect("test host administration")
         .read(&ledger(), opened.seq, 10)
         .await
         .unwrap();
@@ -330,6 +337,7 @@ async fn the_bridge_may_stamp_a_bare_archive_by_the_asker_or_chair() {
     seats(&mut config);
     let server = TestServer {
         running: Server::builder(config, Arc::new(MemoryStore::new()))
+            .with_administration(sins::Administration::ServicesAndGovernance)
             .local_person(name("alice"))
             .start()
             .await
@@ -384,7 +392,13 @@ async fn the_bridge_may_stamp_a_bare_archive_by_the_asker_or_chair() {
             assert_eq!(local(&extra).await.unwrap().status(), StatusCode::FORBIDDEN);
         }
         assert_eq!(
-            server.running.hub.head(&committee()).await.unwrap(),
+            server
+                .running
+                .admin()
+                .expect("test host administration")
+                .head(&committee())
+                .await
+                .unwrap(),
             root.seq
         );
 

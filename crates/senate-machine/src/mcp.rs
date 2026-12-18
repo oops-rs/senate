@@ -44,6 +44,7 @@
 //! once more, same id, so a slow first attempt that did land is not posted
 //! twice: the server keeps one event per id.
 
+use senate_core::BriefMarkdown as _;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -66,7 +67,7 @@ use senate_core::api::{
 use senate_core::standing_order::{OrderScope, StandingOrderSpec};
 use senate_core::{
     Address, Brief, CommitteeId, Event, EventId, Kind, Link, Locale, Locator, Mention, Name, Refs,
-    Seq, StatusPayload, StatusState, Step, brief,
+    Seq, StatusPayload, StatusState, Step, brief_render,
 };
 use senate_core::{OrderRunOutcome, ProposalEffect, ProposalPayload};
 use serde::Deserialize;
@@ -4413,7 +4414,7 @@ impl SenateMcp {
             })
             .await
             .map_err(|e| describe(e, self.locale))?;
-        Ok(brief.to_markdown(self.locale, brief::DEFAULT_MARKDOWN_CHARS))
+        Ok(brief.to_markdown(self.locale, brief_render::DEFAULT_MARKDOWN_CHARS))
     }
 }
 

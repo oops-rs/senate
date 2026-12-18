@@ -17,7 +17,7 @@ use senate_core::api::{
     heartbeat_path, search_path, stream_path, threads_path,
 };
 use senate_core::{
-    Address, Brief, Hub, Kind, Locator, MirrorRef, NewEvent, PROPOSAL_DECISION, People, Seq,
+    Address, Brief, Kind, Locator, MirrorRef, NewEvent, PROPOSAL_DECISION, People, Seq,
     StatusPayload, StatusState, meta,
 };
 use senate_log::MemoryStore;
@@ -204,7 +204,13 @@ async fn a_person_acts_as_themselves_and_their_own_agents_only() {
     )
     .await;
     // A person who is not on the roster at all is nobody.
-    let stored = server.running.hub.read(&f, Seq::ZERO, 100).await.unwrap();
+    let stored = server
+        .running
+        .admin()
+        .expect("test host administration")
+        .read(&f, Seq::ZERO, 100)
+        .await
+        .unwrap();
     // Seq 1 is claude's seat (its cursor was the first contact on the
     // committee); the four appends that followed are 2 to 5.
     assert_eq!(
@@ -214,7 +220,13 @@ async fn a_person_acts_as_themselves_and_their_own_agents_only() {
     );
 
     // The agents alice acted as were seated under her; bob's stays his.
-    let roster = server.running.hub.roster().await.unwrap();
+    let roster = server
+        .running
+        .admin()
+        .expect("test host administration")
+        .roster()
+        .await
+        .unwrap();
     let seated: Vec<_> = roster.agents().iter().map(ToString::to_string).collect();
     assert_eq!(seated, ["claude", "copilot", "codex"]);
     assert_eq!(
@@ -230,7 +242,11 @@ async fn an_agent_is_seated_on_first_contact_by_any_request_that_acts_as_it() {
     let server = TestServer::start().await;
     let f = committee();
     let seated = |server: &TestServer| {
-        let hub = server.running.hub.clone();
+        let hub = server
+            .running
+            .admin()
+            .expect("test host administration")
+            .clone();
         async move {
             hub.roster()
                 .await
@@ -328,7 +344,8 @@ async fn senators_may_not_author_chat() {
     assert!(
         server
             .running
-            .hub
+            .admin()
+            .expect("test host administration")
             .read(&f, ZERO, 10)
             .await
             .unwrap()
@@ -338,7 +355,13 @@ async fn senators_may_not_author_chat() {
     // The server's own components (a gateway) append it in-process.
     let mut chat = note("from a platform");
     chat.kind = Kind::Chat;
-    let appended = server.running.hub.append(chat).await.unwrap();
+    let appended = server
+        .running
+        .admin()
+        .expect("test host administration")
+        .append(chat)
+        .await
+        .unwrap();
     assert_eq!(appended.event.kind, Kind::Chat);
     server.running.shutdown().await.unwrap();
 }
@@ -380,7 +403,13 @@ async fn senators_cannot_state_server_provenance() {
         )
         .await;
     }
-    let stored = server.running.hub.read(&f, Seq::ZERO, 100).await.unwrap();
+    let stored = server
+        .running
+        .admin()
+        .expect("test host administration")
+        .read(&f, Seq::ZERO, 100)
+        .await
+        .unwrap();
     assert!(stored.is_empty(), "rejected appends store nothing");
     server.running.shutdown().await.unwrap();
 }
@@ -413,7 +442,8 @@ async fn only_the_speaker_writes_the_brief_top_and_only_people_decide() {
     assert!(
         server
             .running
-            .hub
+            .admin()
+            .expect("test host administration")
             .read(&f, ZERO, 10)
             .await
             .unwrap()
@@ -433,7 +463,8 @@ async fn only_the_speaker_writes_the_brief_top_and_only_people_decide() {
     // The server's own components are not refused.
     server
         .running
-        .hub
+        .admin()
+        .expect("test host administration")
         .append(
             NewEvent::new(f.clone(), Kind::Note, Address::Speaker, "1. 上限 30 天")
                 .with_meta(meta::BRIEF_TOP, json!(true)),
@@ -490,7 +521,16 @@ async fn malformed_appends_are_bad_requests() {
             .unwrap();
         api_error(bad_address, StatusCode::BAD_REQUEST, "bad_request").await;
     }
-    assert!(server.running.hub.committees().await.unwrap().is_empty());
+    assert!(
+        server
+            .running
+            .admin()
+            .expect("test host administration")
+            .committees()
+            .await
+            .unwrap()
+            .is_empty()
+    );
     server.running.shutdown().await.unwrap();
 }
 
@@ -553,7 +593,8 @@ async fn limit_is_clamped_to_max_page() {
     for n in 0..=MAX_PAGE {
         server
             .running
-            .hub
+            .admin()
+            .expect("test host administration")
             .append(note(&format!("bulk {n}")))
             .await
             .unwrap();
@@ -638,7 +679,11 @@ async fn stream_has_no_gap_or_duplicate_while_appends_race_the_replay() {
     for n in 0..50 {
         server.append(&format!("before {n}")).await;
     }
-    let hub = server.running.hub.clone();
+    let hub = server
+        .running
+        .admin()
+        .expect("test host administration")
+        .clone();
     let writer = tokio::spawn(async move {
         for n in 0..250 {
             hub.append(note(&format!("racing {n}"))).await.unwrap();
@@ -675,7 +720,11 @@ async fn stream_sends_pings() {
 #[tokio::test]
 async fn an_open_stream_marks_the_agent_connected() {
     let server = TestServer::start().await;
-    let hub = server.running.hub.clone();
+    let hub = server
+        .running
+        .admin()
+        .expect("test host administration")
+        .clone();
     let f = committee();
     let alice = path("copilot");
     assert!(!hub.is_agent_connected(&f, &alice).await);
@@ -772,7 +821,13 @@ async fn cursors_are_scoped_to_the_senator() {
     }
     assert_eq!(get(ALICE, Some("copilot"), "delivered").await, Seq(7));
     assert_eq!(
-        server.running.hub.cursor(&f, "delivered").await.unwrap(),
+        server
+            .running
+            .admin()
+            .expect("test host administration")
+            .cursor(&f, "delivered")
+            .await
+            .unwrap(),
         Seq::ZERO,
         "hub cursors are a separate namespace"
     );
@@ -823,7 +878,11 @@ async fn heartbeat_is_recorded_per_agent() {
         .unwrap();
     assert_eq!(response.status(), StatusCode::NO_CONTENT);
     let last = |agent: &str| {
-        let hub = server.running.hub.clone();
+        let hub = server
+            .running
+            .admin()
+            .expect("test host administration")
+            .clone();
         let (f, agent) = (f.clone(), path(agent));
         async move { hub.last_heartbeat(&f, &agent).await.unwrap() }
     };
@@ -883,7 +942,11 @@ async fn heartbeat_is_recorded_per_agent() {
 #[tokio::test]
 async fn hub_subscribers_see_http_appends_in_commit_order() {
     let server = TestServer::start().await;
-    let mut events = server.running.hub.subscribe();
+    let mut events = server
+        .running
+        .admin()
+        .expect("test host administration")
+        .subscribe();
     for n in 1..=3 {
         server.append(&format!("m{n}")).await;
     }
@@ -901,7 +964,13 @@ async fn hub_subscribers_see_http_appends_in_commit_order() {
 async fn every_response_carries_the_epoch() {
     let server = TestServer::start().await;
     let f = committee();
-    let epoch = server.running.hub.epoch().await.unwrap();
+    let epoch = server
+        .running
+        .admin()
+        .expect("test host administration")
+        .epoch()
+        .await
+        .unwrap();
     assert!(!epoch.is_empty());
 
     let response = server
@@ -1022,7 +1091,8 @@ async fn a_cursor_beyond_the_head_is_cursor_ahead() {
     assert!(
         !server
             .running
-            .hub
+            .admin()
+            .expect("test host administration")
             .is_agent_connected(&f, &path("claude"))
             .await,
         "a refused stream never attached"
@@ -1107,7 +1177,11 @@ async fn a_stream_without_heartbeats_stops_counting_after_the_grace() {
         config.presence_grace_secs = 1;
     })
     .await;
-    let hub = server.running.hub.clone();
+    let hub = server
+        .running
+        .admin()
+        .expect("test host administration")
+        .clone();
     let f = committee();
     let alice = path("copilot");
     let beat = || async {
@@ -1158,7 +1232,11 @@ async fn a_stream_without_heartbeats_stops_counting_after_the_grace() {
 #[tokio::test]
 async fn hub_queries_and_mirrors_come_from_the_store() {
     let server = TestServer::start().await;
-    let hub = server.running.hub.clone();
+    let hub = server
+        .running
+        .admin()
+        .expect("test host administration")
+        .clone();
     let f = committee();
     let root = server.append("Refund question").await;
     server.append("unrelated").await;
@@ -1265,7 +1343,8 @@ async fn search_limit_defaults_and_is_clamped() {
     for n in 0..MAX_SEARCH + 5 {
         server
             .running
-            .hub
+            .admin()
+            .expect("test host administration")
             .append(note(&format!("match {n}")))
             .await
             .unwrap();
@@ -1302,7 +1381,13 @@ async fn brief_folds_the_log_as_it_grows() {
         response.json::<Brief>().await.unwrap()
     };
     let whole = || async {
-        let log = server.running.hub.read(&f, ZERO, 1_000).await.unwrap();
+        let log = server
+            .running
+            .admin()
+            .expect("test host administration")
+            .read(&f, ZERO, 1_000)
+            .await
+            .unwrap();
         Brief::from_events(f.clone(), &log)
     };
 
@@ -1332,7 +1417,8 @@ async fn brief_folds_the_log_as_it_grows() {
     server.post_event(ALICE, &second).await;
     server
         .running
-        .hub
+        .admin()
+        .expect("test host administration")
         .append(
             NewEvent::new(f.clone(), Kind::Note, Address::Speaker, "1. 上限 30 天")
                 .with_meta(meta::BRIEF_TOP, json!(true)),
@@ -1345,7 +1431,16 @@ async fn brief_folds_the_log_as_it_grows() {
     assert_eq!(brief.decisions.len(), 1);
     assert_eq!(brief.decisions[0].body, "退款上限 30 天");
     assert_eq!(brief.top.map(|t| t.body), Some("1. 上限 30 天".to_string()));
-    assert_eq!(server.running.hub.brief(&f).await.unwrap(), whole().await);
+    assert_eq!(
+        server
+            .running
+            .admin()
+            .expect("test host administration")
+            .brief(&f)
+            .await
+            .unwrap(),
+        whole().await
+    );
     server.running.shutdown().await.unwrap();
 }
 
@@ -1548,9 +1643,24 @@ async fn a_path_inside_a_name_is_refused_wherever_a_senator_is_named() {
         .await;
     }
 
-    let roster = server.running.hub.roster().await.unwrap();
+    let roster = server
+        .running
+        .admin()
+        .expect("test host administration")
+        .roster()
+        .await
+        .unwrap();
     assert!(roster.agents().is_empty(), "{:?}", roster.agents());
-    assert!(server.running.hub.committees().await.unwrap().is_empty());
+    assert!(
+        server
+            .running
+            .admin()
+            .expect("test host administration")
+            .committees()
+            .await
+            .unwrap()
+            .is_empty()
+    );
     server.running.shutdown().await.unwrap();
 }
 
@@ -1925,14 +2035,16 @@ async fn the_asker_archives_its_own_thread_and_nothing_more() {
     let guest = Address::Guest("chat/u_1".parse().unwrap());
     let asked = server
         .running
-        .hub
+        .admin()
+        .expect("test host administration")
         .append(NewEvent::new(f.clone(), Kind::Question, guest.clone(), "在吗？").to(agent.clone()))
         .await
         .unwrap();
     assert!(
         server
             .running
-            .hub
+            .admin()
+            .expect("test host administration")
             .append(status(&f, guest, asked.event.seq, &archived))
             .await
             .is_err(),
@@ -1993,7 +2105,8 @@ async fn pending_acceptance_and_linked_downstream_mirror_lifecycle() {
     // 1. Downstream thread with awaiting_acceptance: true stays unsettled in PendingAcceptance.
     let dst_root = server
         .running
-        .hub
+        .admin()
+        .expect("test host administration")
         .append(
             NewEvent::new(
                 dst_c.clone(),
@@ -2009,7 +2122,8 @@ async fn pending_acceptance_and_linked_downstream_mirror_lifecycle() {
         .seq;
     let ans = server
         .running
-        .hub
+        .admin()
+        .expect("test host administration")
         .append(
             NewEvent::new(
                 dst_c.clone(),
@@ -2027,7 +2141,8 @@ async fn pending_acceptance_and_linked_downstream_mirror_lifecycle() {
     // Normal control thread settles immediately.
     let ctrl_root = server
         .running
-        .hub
+        .admin()
+        .expect("test host administration")
         .append(
             NewEvent::new(
                 dst_c.clone(),
@@ -2043,7 +2158,8 @@ async fn pending_acceptance_and_linked_downstream_mirror_lifecycle() {
         .seq;
     server
         .running
-        .hub
+        .admin()
+        .expect("test host administration")
         .append(
             NewEvent::new(dst_c.clone(), Kind::Answer, agent_addr("copilot"), "pong")
                 .in_thread(ctrl_root),
@@ -2068,7 +2184,13 @@ async fn pending_acceptance_and_linked_downstream_mirror_lifecycle() {
                 "awaiting_acceptance": true
             }),
         );
-    server.running.hub.append(status_event).await.unwrap();
+    server
+        .running
+        .admin()
+        .expect("test host administration")
+        .append(status_event)
+        .await
+        .unwrap();
 
     let dst_page: ThreadsPage = server
         .request(Method::GET, &threads_path(&dst_c), ALICE)
@@ -2101,7 +2223,8 @@ async fn pending_acceptance_and_linked_downstream_mirror_lifecycle() {
     // 2. Origin thread with DESK_OUTCOME=Delivered projects linked_downstream.
     let orig_root = server
         .running
-        .hub
+        .admin()
+        .expect("test host administration")
         .append(
             NewEvent::new(
                 origin_c.clone(),
@@ -2117,7 +2240,8 @@ async fn pending_acceptance_and_linked_downstream_mirror_lifecycle() {
         .seq;
     server
         .running
-        .hub
+        .admin()
+        .expect("test host administration")
         .append(
             NewEvent::new(origin_c.clone(), Kind::Note, Address::Speaker, "Forwarded")
                 .in_thread(orig_root)

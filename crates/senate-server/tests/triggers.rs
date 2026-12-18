@@ -5,7 +5,7 @@ mod common;
 use common::*;
 use reqwest::{Method, StatusCode};
 use senate_core::{
-    Address, Hub, Kind, NewEvent, Seq,
+    Address, Kind, NewEvent, Seq,
     trigger::{self, Admin},
 };
 use senate_log::{LogStore, MemoryStore, SqliteStore};
@@ -195,7 +195,8 @@ events = ["workflow_run"]
     );
     let events = server
         .running
-        .hub
+        .admin()
+        .expect("test host administration")
         .read(&committee(), Seq::ZERO, 20)
         .await
         .unwrap();
@@ -243,7 +244,8 @@ async fn a_persisted_due_minute_survives_append_before_checkpoint() {
     assert_eq!(row.outcome.as_deref(), Some("posted"));
     let first = server
         .running
-        .hub
+        .admin()
+        .expect("test host administration")
         .read(&committee(), Seq::ZERO, 10)
         .await
         .unwrap()
@@ -264,7 +266,8 @@ async fn a_persisted_due_minute_survives_append_before_checkpoint() {
     );
     let events = server
         .running
-        .hub
+        .admin()
+        .expect("test host administration")
         .read(&committee(), Seq::ZERO, 10)
         .await
         .unwrap();

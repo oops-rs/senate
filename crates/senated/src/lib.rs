@@ -32,7 +32,7 @@
 //!   [`ChatGateway`], which turns what the platform delivers into the log's
 //!   `chat` events;
 //! - **any number of [`Component`]s**: anything else that runs on the
-//!   [`Hub`](senate_core::Hub), such as an agent-to-agent entry point.
+//!   `Admin`, such as an agent-to-agent entry point.
 //!
 //! The Speaker and the components are supervised together: one that fails
 //! is started again (each rebuilds from the log), and a set that keeps

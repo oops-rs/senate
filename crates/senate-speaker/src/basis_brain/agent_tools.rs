@@ -2,7 +2,7 @@
 //! `committee_brief`, `committee_status`, `presence`, `tasks`, `checkpoint`,
 //! `committee_seats` and `committee_governance`.
 //!
-//! Like `log_read` / `log_search` they are native tools over the [`Hub`],
+//! Like `log_read` / `log_search` they are native tools over the `Admin`,
 //! bound to one committee by construction, and none has a side effect: each is
 //! one or two hub reads rendered as text the model can cite. They are
 //! registered on every workspace but offered only to `converse` runs (the
@@ -16,6 +16,7 @@
 //! `[senator::alice]` for a person, `[senator::claude]` for an agent.
 //! Their text is read by the model only, and is English.
 
+use senate_core::BriefMarkdown as _;
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
 use std::sync::Arc;
@@ -25,7 +26,7 @@ use basis::tools::{
     ParallelToolContext, RuntimeToolDescriptor, ToolDefinition, ToolExecutor, ToolResult,
 };
 use senate_core::{
-    Address, AgentOf, CommitteeId, Hub, Locale, PresenceState, Principal, Roster, SenatorName,
+    Address, AgentOf, CommitteeId, Locale, PresenceState, Principal, Roster, SenatorName,
     StatusState,
 };
 use serde_json::{Value, json};
@@ -116,7 +117,7 @@ fn parse_state(raw: &str) -> Option<StatusState> {
 
 /// The fields every agent tool holds: the hub and the one committee it reads.
 struct Scope {
-    hub: Arc<dyn Hub>,
+    hub: Arc<senate_core::Admin>,
     committee: Option<CommitteeId>,
 }
 
@@ -131,7 +132,10 @@ macro_rules! agent_tool {
         pub(crate) struct $name(Scope);
 
         impl $name {
-            pub(crate) fn new(hub: Arc<dyn Hub>, committee: Option<CommitteeId>) -> Self {
+            pub(crate) fn new(
+                hub: Arc<senate_core::Admin>,
+                committee: Option<CommitteeId>,
+            ) -> Self {
                 Self(Scope { hub, committee })
             }
         }

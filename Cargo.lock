@@ -2774,15 +2774,13 @@ version = "0.38.0"
 dependencies = [
  "async-trait",
  "chrono",
- "chrono-tz",
  "hex",
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "sins",
  "thiserror",
  "tokio",
- "ulid",
- "unicode-general-category",
 ]
 
 [[package]]
@@ -2804,6 +2802,7 @@ dependencies = [
  "senated",
  "serde",
  "serde_json",
+ "sins",
  "tempfile",
  "tokio",
  "toml 0.8.23",
@@ -2854,17 +2853,13 @@ dependencies = [
 name = "senate-log"
 version = "0.38.0"
 dependencies = [
- "async-trait",
  "chrono",
- "libc",
  "rusqlite",
  "senate-core",
- "serde",
  "serde_json",
+ "sins",
  "tempfile",
- "thiserror",
  "tokio",
- "tracing",
 ]
 
 [[package]]
@@ -3031,17 +3026,14 @@ dependencies = [
 name = "senate-server"
 version = "0.38.0"
 dependencies = [
- "anyhow",
  "async-trait",
  "axum",
  "chrono",
  "eventsource-stream",
  "flate2",
  "futures",
- "getrandom 0.4.3",
  "hex",
  "hyper-util",
- "ractor",
  "reqwest",
  "ring",
  "rusqlite",
@@ -3051,8 +3043,7 @@ dependencies = [
  "senate-observe-protocol",
  "serde",
  "serde_json",
- "sha2 0.10.9",
- "subtle",
+ "sins",
  "tempfile",
  "thiserror",
  "tokio",
@@ -3076,6 +3067,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "sins",
  "tempfile",
  "thiserror",
  "tokio",
@@ -3129,6 +3121,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "sins",
  "subtle",
  "tempfile",
  "thiserror",
@@ -3293,6 +3286,34 @@ name = "similar"
 version = "2.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "bbbb5d9659141646ae647b42fe094daf6c6192d1620870b449d9557f748b2daa"
+
+[[package]]
+name = "sins"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4575bb819f1d3f85b36728c8a505f5764f2d2c684d4a0819fce10d78961aa0db"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "chrono",
+ "chrono-tz",
+ "futures",
+ "getrandom 0.4.3",
+ "hex",
+ "libc",
+ "ractor",
+ "ring",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "subtle",
+ "thiserror",
+ "tokio",
+ "tracing",
+ "ulid",
+ "unicode-general-category",
+]
 
 [[package]]
 name = "siphasher"

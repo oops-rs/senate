@@ -9,8 +9,8 @@ use crate::common;
 use std::time::Duration;
 
 use common::*;
+use senate_core::Kind;
 use senate_core::api::Me;
-use senate_core::{Hub, Kind};
 use senate_speaker::{Intent, RelayKind};
 use senated::testing::Message;
 

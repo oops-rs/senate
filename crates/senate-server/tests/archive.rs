@@ -12,7 +12,7 @@ use std::sync::Arc;
 use common::*;
 use reqwest::{Method, Response, StatusCode};
 use senate_core::api::{self, CommitteeArchiveInfo, Heartbeat, Me, SetCommitteeArchive};
-use senate_core::{CommitteeArchive, EventId, Hub, Kind, NewEvent, Seq, meta};
+use senate_core::{CommitteeArchive, EventId, Kind, NewEvent, Seq, meta};
 use senate_log::MemoryStore;
 
 const AGENT: &str = "codex-archive-test";
@@ -101,7 +101,8 @@ async fn only_the_speaker_in_person_archives_and_an_archived_committee_takes_no_
     let seq = info.seq.expect("an event");
     let event = server
         .running
-        .hub
+        .admin()
+        .expect("test host administration")
         .get(&committee(), seq)
         .await
         .unwrap()
@@ -175,7 +176,8 @@ async fn only_the_speaker_in_person_archives_and_an_archived_committee_takes_no_
     assert!(
         server
             .running
-            .hub
+            .admin()
+            .expect("test host administration")
             .get(&committee(), open.seq)
             .await
             .unwrap()

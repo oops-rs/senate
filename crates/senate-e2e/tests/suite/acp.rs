@@ -18,7 +18,7 @@ use senate_bridge::ipc::{
 };
 use senate_bridge::{BridgeConfig, testenv};
 use senate_core::alias::AliasName;
-use senate_core::{Address, Hub, Kind, Locale, NewEvent};
+use senate_core::{Address, Kind, Locale, NewEvent};
 use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
 
 const CLI: &str = env!("CARGO_BIN_EXE_senate-e2e-cli");

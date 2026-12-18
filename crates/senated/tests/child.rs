@@ -9,7 +9,7 @@
 use std::time::Duration;
 
 use senate_core::{
-    Address, CommitteeId, Event, Hub, Kind, Locale, NewEvent, Seq, StatusPayload, StatusState,
+    Address, CommitteeId, Event, Kind, Locale, NewEvent, Seq, StatusPayload, StatusState,
     TaskBoard, ThreadSummary, meta,
 };
 use senate_machine::client::ApiClient;
@@ -17,7 +17,7 @@ use senate_machine::config::Hosted;
 use senate_machine::daemon::Timing;
 use senate_machine::ipc::{Registration, UplinkStatus};
 use senate_machine::{BridgeConfig, Paths};
-use senate_server::ServerHub;
+use senate_server::Admin;
 use senated::{Assembly, HostedSenate, Machine, Senated, SenatedConfig};
 
 /// The Senate above: `acme`, alice and bob its people, no built-in session.
@@ -76,7 +76,7 @@ async fn registration(paths: &Paths) -> UplinkStatus {
 }
 
 async fn wait_for_event(
-    hub: &dyn senate_core::Hub,
+    hub: &senate_core::Admin,
     committee: &senate_core::CommitteeId,
     body: &str,
 ) -> senate_core::Event {
@@ -117,7 +117,7 @@ where
 }
 
 /// The whole log of `committee`.
-async fn all(hub: &dyn Hub, committee: &CommitteeId) -> Vec<Event> {
+async fn all(hub: &senate_core::Admin, committee: &CommitteeId) -> Vec<Event> {
     let mut events = Vec::new();
     let mut after = Seq::ZERO;
     loop {
@@ -131,7 +131,7 @@ async fn all(hub: &dyn Hub, committee: &CommitteeId) -> Vec<Event> {
 }
 
 /// The event that says `body`, once it is there.
-async fn arrives(hub: &dyn Hub, committee: &CommitteeId, body: &str) -> Event {
+async fn arrives(hub: &senate_core::Admin, committee: &CommitteeId, body: &str) -> Event {
     eventually(body, || async {
         all(hub, committee)
             .await
@@ -143,7 +143,7 @@ async fn arrives(hub: &dyn Hub, committee: &CommitteeId, body: &str) -> Event {
 
 /// The statuses a child Senate's desk wrote in the thread `root`.
 async fn child_statuses(
-    hub: &dyn Hub,
+    hub: &senate_core::Admin,
     committee: &CommitteeId,
     root: Seq,
 ) -> Vec<(Event, StatusPayload)> {
@@ -160,7 +160,7 @@ async fn child_statuses(
 }
 
 /// The thread `root` as the task fold of its Senate sees it.
-async fn folded(hub: &ServerHub, committee: &CommitteeId, root: Seq) -> ThreadSummary {
+async fn folded(hub: &Admin, committee: &CommitteeId, root: Seq) -> ThreadSummary {
     let mut board = TaskBoard::new(hub.roster_now().people());
     for event in hub.thread(committee, root).await.unwrap() {
         board.observe(&event);
@@ -217,8 +217,8 @@ impl Desk<'_> {
         person("claude")
     }
 
-    fn here(&self) -> &ServerHub {
-        &self.top.daemon.hub
+    fn here(&self) -> &Admin {
+        self.top.daemon.admin.as_ref()
     }
 
     /// `event` above, as the person `token` is for wrote it over HTTP.
@@ -283,7 +283,7 @@ impl Desk<'_> {
     /// The status above that parks the thread `root` there for `reason`.
     async fn passed_up(&self, root: Seq, reason: &str) -> (Event, StatusPayload) {
         eventually(reason, || async {
-            child_statuses(self.above.hub.as_ref(), &self.committee, root)
+            child_statuses(self.above.admin.as_ref(), &self.committee, root)
                 .await
                 .into_iter()
                 .find(|(_, status)| {
@@ -298,7 +298,7 @@ impl Desk<'_> {
     /// above, once there are `count` of them.
     async fn taken_back(&self, root: Seq, count: usize) -> Vec<(Event, StatusPayload)> {
         eventually("the escalation is taken back above", || async {
-            let back: Vec<_> = child_statuses(self.above.hub.as_ref(), &self.committee, root)
+            let back: Vec<_> = child_statuses(self.above.admin.as_ref(), &self.committee, root)
                 .await
                 .into_iter()
                 .filter(|(_, status)| status.withdraw)
@@ -318,7 +318,7 @@ impl Desk<'_> {
     }
 
     async fn above_thread(&self, root: Seq) -> ThreadSummary {
-        folded(&self.above.hub, &self.committee, root).await
+        folded(self.above.admin.as_ref(), &self.committee, root).await
     }
 }
 
@@ -339,8 +339,15 @@ async fn a_machine_under_a_parent_hosts_its_senate_and_registers_it_there() {
 
     // Its own Senate, under acme.
     let top = machine.senate().unwrap();
-    assert_eq!(top.daemon.hub.senate_path().to_string(), "/acme/alice-desk");
-    let office = top.daemon.hub.office().unwrap();
+    assert_eq!(
+        top.daemon
+            .admin
+            .senate_path()
+            .expect("hosted Senate path")
+            .to_string(),
+        "/acme/alice-desk"
+    );
+    let office = top.daemon.admin.office().unwrap();
     assert_eq!(office.speaker.to_string(), "/acme::senator::alice");
     assert_eq!(
         office.desk,
@@ -367,10 +374,10 @@ async fn a_machine_under_a_parent_hosts_its_senate_and_registers_it_there() {
     assert_eq!(children[0].speaker.as_str(), "alice");
     // The hosted prompt for a child task travels as a note under the original request.
     {
-        use senate_core::{Address, CommitteeId, Hub, Kind, NewEvent, Origin, Seq, meta};
+        use senate_core::{Address, CommitteeId, Kind, NewEvent, Origin, Seq, meta};
         let committee = CommitteeId::new("demo").unwrap();
         let asked = above
-            .hub
+            .admin
             .append(NewEvent::new(
                 committee.clone(),
                 Kind::Request,
@@ -387,7 +394,7 @@ async fn a_machine_under_a_parent_hosts_its_senate_and_registers_it_there() {
         };
         let local = top
             .daemon
-            .hub
+            .admin
             .append(
                 NewEvent::new(
                     committee.clone(),
@@ -414,7 +421,7 @@ async fn a_machine_under_a_parent_hosts_its_senate_and_registers_it_there() {
             .event;
         let unrelated_chat = top
             .daemon
-            .hub
+            .admin
             .append(
                 NewEvent::new(
                     committee.clone(),
@@ -544,13 +551,13 @@ async fn a_machine_under_a_parent_hosts_its_senate_and_registers_it_there() {
             }
             client.append(&archive).await.unwrap();
             let ended = wait_for_event(
-                above.hub.as_ref(),
+                above.admin.as_ref(),
                 &committee,
                 &format!("{expected}{label}{actor}"),
             )
             .await;
             let notes: Vec<_> = above
-                .hub
+                .admin
                 .read(&committee, Seq::ZERO, 100)
                 .await
                 .unwrap()
@@ -572,7 +579,7 @@ async fn a_machine_under_a_parent_hosts_its_senate_and_registers_it_there() {
         }
         // The valid waits above passed through the same ordered uplink,
         // so the two earlier notices have already been handled.
-        let above_events = above.hub.read(&committee, Seq::ZERO, 100).await.unwrap();
+        let above_events = above.admin.read(&committee, Seq::ZERO, 100).await.unwrap();
         assert!(above_events.iter().all(|event| {
             !event.body.contains("unrelated-chat-wait") && !event.body.contains("local-only-wait")
         }));
@@ -580,7 +587,7 @@ async fn a_machine_under_a_parent_hosts_its_senate_and_registers_it_there() {
     // Exercise the two logs and their persisted thread mapping, including
     // the local desk routing the request before its recipient escalates.
     {
-        use senate_core::{Address, Hub, Kind, NewEvent, Source, StatusPayload, StatusState, meta};
+        use senate_core::{Address, Kind, NewEvent, Source, StatusPayload, StatusState, meta};
         let committee = senate_core::CommitteeId::new("relay").unwrap();
         let child: Address = "alice-desk::relay::speaker".parse().unwrap();
         let alice: Address = "senator::alice".parse().unwrap();
@@ -595,7 +602,7 @@ async fn a_machine_under_a_parent_hosts_its_senate_and_registers_it_there() {
             simulated_by: None,
         };
         let parent_root = above
-            .hub
+            .admin
             .append(
                 NewEvent::new(committee.clone(), Kind::Request, Address::Speaker, "review")
                     .on_behalf_of(alice.clone())
@@ -605,7 +612,7 @@ async fn a_machine_under_a_parent_hosts_its_senate_and_registers_it_there() {
             .await
             .unwrap()
             .event;
-        let incoming = wait_for_event(top.daemon.hub.as_ref(), &committee, "review").await;
+        let incoming = wait_for_event(top.daemon.admin.as_ref(), &committee, "review").await;
         assert_eq!(incoming.uplink_chat_sender(), Some(&alice));
         let local = top.local_api().unwrap();
         let forwarded = local
@@ -623,7 +630,7 @@ async fn a_machine_under_a_parent_hosts_its_senate_and_registers_it_there() {
         status.escalated_to = Some("alice".parse().unwrap());
         status.reason = Some("which branch?".into());
         top.daemon
-            .hub
+            .admin
             .append(
                 NewEvent::new(committee.clone(), Kind::Status, claude.clone(), "")
                     .in_thread(forwarded.seq)
@@ -633,7 +640,7 @@ async fn a_machine_under_a_parent_hosts_its_senate_and_registers_it_there() {
             .unwrap();
         // The seat parking the thread on alice goes up as the status it
         // is, in the thread above, from this Senate's desk there.
-        let asked = wait_for_event(above.hub.as_ref(), &committee, "which branch?").await;
+        let asked = wait_for_event(above.admin.as_ref(), &committee, "which branch?").await;
         assert_eq!(asked.kind, Kind::Status);
         assert_eq!(asked.thread, Some(parent_root.seq));
         assert_eq!(asked.from, child);
@@ -647,7 +654,7 @@ async fn a_machine_under_a_parent_hosts_its_senate_and_registers_it_there() {
         assert_eq!(parked.escalated_to, Some("alice".parse().unwrap()));
         assert_eq!(parked.reason.as_deref(), Some("which branch?"));
         above
-            .hub
+            .admin
             .append(
                 NewEvent::new(
                     committee.clone(),
@@ -662,7 +669,7 @@ async fn a_machine_under_a_parent_hosts_its_senate_and_registers_it_there() {
             )
             .await
             .unwrap();
-        let answer = wait_for_event(top.daemon.hub.as_ref(), &committee, "use main").await;
+        let answer = wait_for_event(top.daemon.admin.as_ref(), &committee, "use main").await;
         assert_eq!(answer.thread, Some(forwarded.seq));
         assert_eq!(answer.to, std::slice::from_ref(&claude));
         assert_eq!(answer.uplink_chat_sender(), Some(&alice));
@@ -670,7 +677,7 @@ async fn a_machine_under_a_parent_hosts_its_senate_and_registers_it_there() {
         // parked, so the desk takes its escalation back there once the
         // reply has reached the seat.
         let taken_back = eventually("the escalation is taken back above", || async {
-            child_statuses(above.hub.as_ref(), &committee, parent_root.seq)
+            child_statuses(above.admin.as_ref(), &committee, parent_root.seq)
                 .await
                 .into_iter()
                 .find(|(_, status)| status.withdraw)
@@ -678,13 +685,13 @@ async fn a_machine_under_a_parent_hosts_its_senate_and_registers_it_there() {
         .await;
         assert_eq!(taken_back.1.state, StatusState::Processing);
         assert_eq!(
-            folded(&above.hub, &committee, parent_root.seq)
+            folded(above.admin.as_ref(), &committee, parent_root.seq)
                 .await
                 .escalation,
             None
         );
         assert_eq!(
-            folded(&top.daemon.hub, &committee, forwarded.seq)
+            folded(top.daemon.admin.as_ref(), &committee, forwarded.seq)
                 .await
                 .escalation,
             None
@@ -707,7 +714,7 @@ async fn a_machine_under_a_parent_hosts_its_senate_and_registers_it_there() {
             .unwrap()
             .event;
         top.daemon
-            .hub
+            .admin
             .append(
                 NewEvent::new(work.clone(), Kind::Question, claude.clone(), "Which file?")
                     .in_thread(other.seq)
@@ -716,7 +723,7 @@ async fn a_machine_under_a_parent_hosts_its_senate_and_registers_it_there() {
             .await
             .unwrap();
         let question = wait_for_event(
-            above.hub.as_ref(),
+            above.admin.as_ref(),
             &committee,
             "[senator::alice]: Which file?",
         )
@@ -728,7 +735,7 @@ async fn a_machine_under_a_parent_hosts_its_senate_and_registers_it_there() {
             ..source
         };
         above
-            .hub
+            .admin
             .append(
                 NewEvent::new(
                     committee.clone(),
@@ -743,7 +750,7 @@ async fn a_machine_under_a_parent_hosts_its_senate_and_registers_it_there() {
             )
             .await
             .unwrap();
-        let note = wait_for_event(top.daemon.hub.as_ref(), &work, "simulated reply").await;
+        let note = wait_for_event(top.daemon.admin.as_ref(), &work, "simulated reply").await;
         assert_eq!(note.thread, Some(other.seq));
         assert!(note.is_simulated());
         assert_eq!(note.on_behalf_of, None);
@@ -783,8 +790,15 @@ async fn a_parent_that_does_not_answer_leaves_the_senate_with_no_parent() {
         .await
         .expect("it starts all the same");
     let top = machine.senate().unwrap();
-    assert_eq!(top.daemon.hub.parent(), None);
-    assert_eq!(top.daemon.hub.senate_path().to_string(), "/alice-desk");
+    assert_eq!(top.daemon.admin.parent(), None);
+    assert_eq!(
+        top.daemon
+            .admin
+            .senate_path()
+            .expect("hosted Senate path")
+            .to_string(),
+        "/alice-desk"
+    );
     let status = registration(&paths).await;
     assert!(
         matches!(status.registration, Registration::Unreachable { .. }),
@@ -843,7 +857,7 @@ async fn a_parent_that_comes_up_after_the_child_is_learned_and_registered_with()
         .await
         .expect("it starts all the same");
     let top = machine.senate().unwrap();
-    assert_eq!(top.daemon.hub.parent(), None);
+    assert_eq!(top.daemon.admin.parent(), None);
     assert!(matches!(
         registration(&paths).await.registration,
         Registration::Unreachable { .. }
@@ -898,8 +912,15 @@ token = "tok-bob"
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     assert!(registered, "the uplink never registered");
-    assert_eq!(top.daemon.hub.parent().unwrap().to_string(), "/acme");
-    assert_eq!(top.daemon.hub.senate_path().to_string(), "/acme/alice-desk");
+    assert_eq!(top.daemon.admin.parent().unwrap().to_string(), "/acme");
+    assert_eq!(
+        top.daemon
+            .admin
+            .senate_path()
+            .expect("hosted Senate path")
+            .to_string(),
+        "/acme/alice-desk"
+    );
     let learned = me(&here).await;
     assert_eq!(learned.parent.clone().unwrap().to_string(), "/acme");
     assert_eq!(learned.senate_path().to_string(), "/acme/alice-desk");
@@ -1025,7 +1046,7 @@ async fn a_seat_waiting_on_a_person_waits_on_them_above_until_their_word_comes_d
     // Nor is what a senator presiding as Speaker says for alice her word:
     // it goes to the desk, as it always did, and not to the seat.
     above
-        .hub
+        .admin
         .append(
             in_thread(
                 Kind::Answer,
@@ -1099,7 +1120,7 @@ async fn a_seat_waiting_on_a_person_waits_on_them_above_until_their_word_comes_d
     assert_eq!(status.escalated_to, Some(name("bob")));
     // Nobody asked it in their own name: this Senate's owner above.
     let swept = above
-        .hub
+        .admin
         .append(
             NewEvent::new(
                 committee.clone(),
@@ -1151,7 +1172,7 @@ async fn a_seat_waiting_on_a_person_waits_on_them_above_until_their_word_comes_d
         simulated_by: None,
     };
     let noted = above
-        .hub
+        .admin
         .append(
             NewEvent::new(
                 committee.clone(),
@@ -1169,7 +1190,7 @@ async fn a_seat_waiting_on_a_person_waits_on_them_above_until_their_word_comes_d
     let (_, deploy) = desk.handed(&noted).await;
     desk.parks(deploy.seq, "alice", "which color?").await;
     let legacy = arrives(
-        above.hub.as_ref(),
+        above.admin.as_ref(),
         &committee,
         "[senator::alice]: which color?",
     )
@@ -1179,7 +1200,7 @@ async fn a_seat_waiting_on_a_person_waits_on_them_above_until_their_word_comes_d
     assert_eq!(legacy.from, desk.address());
     assert_eq!(legacy.meta[meta::RELAY_ASKED_PERSON], "alice");
     above
-        .hub
+        .admin
         .append(
             in_thread(Kind::Answer, &Address::Speaker, "blue", noted.seq)
                 .on_behalf_of(alice.clone())
@@ -1211,7 +1232,7 @@ async fn a_seat_waiting_on_a_person_waits_on_them_above_until_their_word_comes_d
         .await
         .unwrap();
     let prompt = arrives(
-        above.hub.as_ref(),
+        above.admin.as_ref(),
         &committee,
         "Waiting for approval: cargo test --all",
     )
@@ -1305,24 +1326,24 @@ async fn a_seat_waiting_on_a_person_waits_on_them_above_until_their_word_comes_d
             )
             .await
             .unwrap();
-        let answer = arrives(desk.above.hub.as_ref(), &desk.committee, &done).await;
+        let answer = arrives(desk.above.admin.as_ref(), &desk.committee, &done).await;
         assert_eq!(answer.thread, Some(root.seq));
     }
     round_trip(&desk, "sentinel one").await;
-    let went_up = crossed(all(above.hub.as_ref(), &committee).await, true);
+    let went_up = crossed(all(above.admin.as_ref(), &committee).await, true);
     let came_down = crossed(all(desk.here(), &committee).await, false);
     // The uplink reads its cursors at every pass: without them it reads
     // both logs from the start. (Its pass ends by keeping the cursor above
     // it began with, so the forgetting is repeated to land between passes.)
     for _ in 0..12 {
         for key in ["uplink:cursor:desk", "uplink:child-cursor:desk"] {
-            desk.here().put_registry(key, None).await.unwrap();
+            desk.here().save_checkpoint(key, None).await.unwrap();
         }
         tokio::time::sleep(Duration::from_millis(70)).await;
     }
     round_trip(&desk, "sentinel two").await;
     assert_eq!(
-        crossed(all(above.hub.as_ref(), &committee).await, true),
+        crossed(all(above.admin.as_ref(), &committee).await, true),
         went_up
     );
     assert_eq!(
@@ -1337,12 +1358,12 @@ async fn a_seat_waiting_on_a_person_waits_on_them_above_until_their_word_comes_d
         StatusState::Archived
     );
     assert!(
-        child_statuses(above.hub.as_ref(), &committee, noted.seq)
+        child_statuses(above.admin.as_ref(), &committee, noted.seq)
             .await
             .is_empty()
     );
     assert!(
-        child_statuses(above.hub.as_ref(), &committee, suite.seq)
+        child_statuses(above.admin.as_ref(), &committee, suite.seq)
             .await
             .is_empty()
     );
@@ -1524,7 +1545,7 @@ token = "tok-bob"
     // agent of hers there is handed anything.
     let approval = eventually("alice's go-ahead above", || async {
         above
-            .hub
+            .admin
             .thread(&committee, root.seq)
             .await
             .unwrap()
@@ -1590,7 +1611,7 @@ token = "tok-bob"
     // Closed from above: the desk below has nothing to take back there.
     tokio::time::sleep(Duration::from_millis(600)).await;
     assert!(
-        child_statuses(above.hub.as_ref(), &committee, root.seq)
+        child_statuses(above.admin.as_ref(), &committee, root.seq)
             .await
             .iter()
             .all(|(_, status)| !status.withdraw)

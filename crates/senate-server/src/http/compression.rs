@@ -22,7 +22,7 @@ use axum::response::{IntoResponse, Response};
 use flate2::Compression;
 use flate2::read::MultiGzDecoder;
 use flate2::write::GzEncoder;
-use senate_core::api::code;
+use sins::api::code;
 
 use super::ApiFailure;
 

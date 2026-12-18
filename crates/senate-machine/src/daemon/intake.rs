@@ -1489,6 +1489,47 @@ mod tests {
         assert_eq!(workspace_hints(&root).await, (Some("MyRepo".into()), None));
     }
 
+    /// A Senate older than `person_kind` answers `/v1/me` without it. The
+    /// bridge then reads the configured person as a person and marks her
+    /// messages "your user", but only once that answer is in; a service
+    /// principal's handle is nobody's user.
+    #[tokio::test]
+    async fn your_user_waits_for_me_and_reads_a_legacy_answer_as_a_person() {
+        let home = tempfile::tempdir().unwrap();
+        let shared = conference_fixture(home.path());
+        let agent: SenatorName = "worker".parse().unwrap();
+        let hers = NewEvent::new(
+            "project".parse::<CommitteeId>().unwrap(),
+            Kind::Request,
+            shared.person(),
+            "ship it",
+        )
+        .to(Address::Senator(agent.clone()))
+        .into_event(Seq(1), chrono::Utc::now());
+        let marked = || format::from_user(&hers, &shared.reader(&agent));
+        assert!(!marked());
+
+        // The fields v0.1.0 through v0.38.0 sent.
+        let legacy: senate_core::api::Me = serde_json::from_value(serde_json::json!({
+            "person": "alice",
+            "senate": "senate",
+            "people": ["alice"],
+            "agents": ["worker"],
+            "committees": ["project"],
+            "epoch": "legacy",
+            "triaged": true,
+        }))
+        .unwrap();
+        assert!(legacy.person_kind.is_person());
+        shared.note_senate(&legacy);
+        assert!(marked());
+
+        let mut service = legacy.clone();
+        service.person_kind = senate_core::PrincipalKind::Service;
+        shared.note_senate(&service);
+        assert!(!marked());
+    }
+
     fn conference_fixture(home: &Path) -> Arc<Shared> {
         let codex = CodexAppServerAdapter {
             transport: CodexConfig::default().transport().unwrap(),
@@ -1994,6 +2035,11 @@ mod tests {
         assert!(shared.checked_live_sessions()?.is_empty());
         assert_eq!(shared.store.paused(&agent)?.unwrap().phase, Some(Waking));
         assert!(!shared.store.transition_sleep(&p, Some(Waking))?);
+        // A concurrent fork can hold the same file description until exec.
+        // Model the last owner's release explicitly, as in step 3.
+        #[cfg(unix)]
+        let _inherited = lock.try_clone()?;
+        lock.unlock()?;
         drop(lock);
         shared.recover_hibernation()?;
         let retry = shared.store.paused(&agent)?.unwrap();

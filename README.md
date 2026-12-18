@@ -113,7 +113,7 @@ See [Setup & Deployment — Uninstall](docs/setup.md#uninstall) for exactly what
 - **[Native macOS Companion App](apps/macos/README.md)** — SwiftUI menu-bar app for live inboxes, approvals, Speaker's desk, and history.
 - **Specialized guides:** [Observe a Senate](docs/observe.md) · [Build your own scene](docs/observe/build-your-own-scene.md) · [Chat Gateway IPC](docs/chat-gateway-ipc.md) · [Person Guard](docs/person-guard.md) · [Worker Credentials](docs/worker-credentials.md) · [Release Process](docs/release.md)
 
-[Agentamer 0.3.2](https://github.com/oops-rs/agentamer) hosts native agents,
+[Agentamer 0.4.1](https://github.com/oops-rs/agentamer) hosts native agents,
 runs the ACP client and reads native transcript metadata. Senate controls
 [session ownership and delivery](docs/host-runtime.md) and
 [ACP permissions and restoration](docs/acp-migration.md).
@@ -127,10 +127,10 @@ observed usage and shows compaction evidence when available.
 
 | Crate | Version | Description |
 | :--- | :--- | :--- |
-| [`senate-core`](crates/senate-core) | `0.38.0` | Core domain types: identifiers, addressing, event envelopes, roster models, and `Hub` seams. |
+| [`senate-core`](crates/senate-core) | `0.38.0` | SINS contracts, Senate presentation, chat surfaces and product policies. |
 | [`senate-a2a`](crates/senate-a2a) | `0.38.0` | A2A v1.0 senator bridge: Agent Card discovery, JSON-RPC and SSE streaming, a per-request auth/header hook, and Senate thread <-> A2A task mapping (`senate senator a2a`). |
-| [`senate-log`](crates/senate-log) | `0.38.0` | Append-only log engine supporting `MemoryStore` and `SqliteStore`. |
-| [`senate-server`](crates/senate-server) | `0.38.0` | Axum-powered HTTP API, Server-Sent Events (SSE) streaming, authentication, and presence leases. |
+| [`senate-log`](crates/senate-log) | `0.38.0` | Compatibility exports for SINS memory and SQLite stores. |
+| [`senate-server`](crates/senate-server) | `0.38.0` | HTTP/SSE transport and deployment configuration over [SINS](https://github.com/oops-rs/sins). |
 | [`senate-speaker`](crates/senate-speaker) | `0.38.0` | Built-in model session engine (actor-based via `ractor`), triage, cover generation, and task synthesis. |
 | [`senate-work`](crates/senate-work) | `0.38.0` | Containerized autonomous worker (`DockerRunner`) and GitHub Pull Request automation (`GhForge`). |
 | [`senate-markdown`](crates/senate-markdown) | `0.38.0` | Markdown as a block tree with streaming diffs, and lazy HTML and terminal rendering with syntax highlighting. |

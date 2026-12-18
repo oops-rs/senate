@@ -31,7 +31,7 @@ token = "example-only"
     let snapshot = component_fn("snapshot", move |ctx| {
         let tx = tx.clone();
         async move {
-            let count = ctx.hub.committees().await?.len();
+            let count = ctx.admin.committees().await?.len();
             tx.send(count).await?;
             ctx.shutdown.cancelled().await;
             Ok(())

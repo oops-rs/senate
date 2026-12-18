@@ -12,6 +12,7 @@ repository = "https://github.com/oops-rs/senate"
 # Every version is chosen once, here. A member names what it uses with
 # `workspace = true`.
 [workspace.dependencies]
+sins = { version = "=0.1.0", default-features = false }
 # Members, bottom of the stack first.
 senate-observe = { path = "crates/senate-observe", version = "0.38.0" }
 senate-observe-client = { path = "crates/senate-observe-client", version = "0.38.0" }
@@ -44,7 +45,6 @@ schemars = { version = "1.2.3", features = ["chrono04"] }
 chrono = { version = "0.4", default-features = false, features = ["clock", "serde", "std"] }
 # A committee's timezone, by its IANA name (the Speaker's daily digest).
 chrono-tz = { version = "0.10", default-features = false, features = ["std"] }
-ulid = { version = "1", features = ["serde"] }
 thiserror = "2"
 async-trait = "0.1"
 # Features are chosen by each member: the contracts need only `sync`.

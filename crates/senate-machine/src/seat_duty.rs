@@ -36,7 +36,10 @@ pub fn gate(
         None => Some(missing(locale)),
         Some(duty) => check_duty_quality(duty, locale)
             .err()
-            .map(|e| e.to_string()),
+            .map(|e| match locale {
+                Locale::Zh => format!("{e}{}", duty_template(locale)),
+                Locale::En => format!("{e} {}", duty_template(locale)),
+            }),
     };
     match (policy, problem) {
         (_, None) => Ok(None),

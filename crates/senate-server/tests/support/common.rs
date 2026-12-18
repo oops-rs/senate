@@ -98,7 +98,11 @@ impl TestServer {
     ) -> Self {
         let mut config = ServerConfig::new(roster(), tokens());
         configure(&mut config);
-        let running = Server::start(config, store).await.unwrap();
+        let running = Server::builder(config, store)
+            .with_administration(sins::Administration::ServicesAndGovernance)
+            .start()
+            .await
+            .unwrap();
         Self {
             running,
             client: reqwest::Client::new(),

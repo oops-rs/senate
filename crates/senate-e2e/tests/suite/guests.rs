@@ -7,7 +7,7 @@
 use crate::common;
 
 use common::*;
-use senate_core::{Address, Guest, Hub, Kind};
+use senate_core::{Address, Guest, Kind};
 use senate_speaker::{Intent, RelayKind};
 use senated::testing::Message;
 

@@ -98,13 +98,13 @@
 //! - **Appends** carry an [`EventId`](senate_core::EventId) derived from the
 //!   event that caused them (`ids::derived_event_id`), so the log stores a
 //!   re-decided relay, binding, or answer once.
-//! - **Posts** are skipped when [`Hub::mirrors_of_seq`] already holds the
+//! - **Posts** are skipped when `Admin::mirrors_of_seq` already holds the
 //!   event's copy for that target (the group posted into), and otherwise
 //!   carry an `operation_id` naming the log's epoch, the committee, the seq
 //!   and the target (`ids::operation_id`). A post that landed but was not
 //!   yet recorded comes back from the gateway as a duplicate, and a reset
 //!   log (seq starting over under a new epoch) never reuses an old key.
-//!   [`Hub::put_mirror`] is recorded right after.
+//!   `Admin::put_mirror` is recorded right after.
 //! - **State** (bindings and their roles, open questions, the latest
 //!   decision and brief top, the task board, the brief) is rebuilt by
 //!   observing the log up to the cursor; fallback timers are re-armed from
@@ -216,10 +216,10 @@ use ractor::concurrency::JoinHandle;
 use senate_core::api::{MAX_BACKOFF, UPLINK_POLL};
 use senate_core::{
     Address, BindingAction, BindingPayload, BriefBuilder, Card, ChatSurface, CommitteeId, Event,
-    GroupRole, Hub, HubError, Kind, Locale, MirrorRef, Name, NewEvent, OutputLevel,
-    PROPOSAL_DECISION, People, PostTarget, Posted, PresencePayload, PresenceState, Roster,
-    SenatorName, Seq, Source, StatusPayload, SurfaceError, TaskBoard, TriagePayload, TriageVerdict,
-    UnboundMention, WorkRun, meta,
+    GroupRole, HubError, Kind, Locale, MirrorRef, Name, NewEvent, OutputLevel, PROPOSAL_DECISION,
+    People, PostTarget, Posted, PresencePayload, PresenceState, Roster, SenatorName, Seq, Source,
+    StatusPayload, SurfaceError, TaskBoard, TriagePayload, TriageVerdict, UnboundMention, WorkRun,
+    meta,
 };
 use senate_work::{Forge, NoForge, Runner};
 use serde_json::{Value, json};
@@ -1222,10 +1222,10 @@ impl<T> Drop for Delivery<T> {
 
 pub(crate) struct Engine {
     bot_cooldowns: external_bots::Cooldowns,
-    hub: Arc<dyn Hub>,
+    hub: Arc<senate_core::Admin>,
     surface: Arc<dyn ChatSurface>,
     brain: Arc<dyn Brain>,
-    /// Who sits in this Senate, as [`Hub::roster`] said last. Read again
+    /// Who sits in this Senate, as `Admin::roster` said last. Read again
     /// before each event is acted on; when the hub cannot say, the last
     /// snapshot stands.
     roster: Roster,
@@ -1315,7 +1315,7 @@ impl Engine {
         myself: ActorRef<SpeakerMsg>,
     ) -> Self {
         let SpeakerArgs {
-            hub,
+            admin: hub,
             surface,
             brain,
             config,

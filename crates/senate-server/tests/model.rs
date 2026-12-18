@@ -16,7 +16,7 @@ use reqwest::{Method, StatusCode};
 use senate_core::PresencePayload;
 use senate_core::api::{AppendResponse, Me, PresencePage, presence_path};
 use senate_core::{
-    Address, CommitteeId, Hub, HubError, Kind, Locale, Name, NewEvent, PresenceState, Principal,
+    Address, CommitteeId, HubError, Kind, Locale, Name, NewEvent, PresenceState, Principal,
     ResolveError, Roster, Seq, SpeakerSeat, meta,
 };
 use senate_log::MemoryStore;
@@ -74,7 +74,8 @@ async fn a_wildcard_to_one_agent_goes_to_that_agent() {
     // the first agent on the committee.)
     let stored: Vec<_> = server
         .running
-        .hub
+        .admin()
+        .expect("test host administration")
         .read(&committee(), Seq::ZERO, 10)
         .await
         .unwrap()
@@ -96,7 +97,8 @@ async fn a_wildcard_to_several_agents_is_a_409_with_the_candidates() {
     assert!(
         server
             .running
-            .hub
+            .admin()
+            .expect("test host administration")
             .read(&committee(), Seq::ZERO, 10)
             .await
             .unwrap()
@@ -154,7 +156,8 @@ async fn a_wildcard_reaches_only_the_agents_on_the_committee() {
     assert_eq!(
         server
             .running
-            .hub
+            .admin()
+            .expect("test host administration")
             .committee_agents(&committee())
             .await
             .unwrap(),
@@ -211,7 +214,11 @@ async fn a_wildcard_with_no_agent_on_the_committee_goes_to_the_only_person() {
 #[tokio::test]
 async fn in_process_callers_resolve_the_same_way() {
     let server = TestServer::start().await;
-    let hub = server.running.hub.clone();
+    let hub = server
+        .running
+        .admin()
+        .expect("test host administration")
+        .clone();
     let wildcard = || question_to("senator::*");
 
     // None, with several people: refused. One: the agent.
@@ -252,7 +259,11 @@ async fn in_process_callers_resolve_the_same_way() {
 #[tokio::test]
 async fn a_guest_may_ask_but_not_change_state() {
     let server = TestServer::start().await;
-    let hub = server.running.hub.clone();
+    let hub = server
+        .running
+        .admin()
+        .expect("test host administration")
+        .clone();
     let guest: Address = "guest::chat/u_8f3a".parse().unwrap();
     let f = committee();
 
@@ -336,6 +347,7 @@ async fn the_auth_seam_can_be_swapped_for_a_fake() {
     // The configured tokens are not consulted at all.
     let config = ServerConfig::new(roster(), tokens());
     let running = Server::builder(config, Arc::new(MemoryStore::new()))
+        .with_administration(sins::Administration::ServicesAndGovernance)
         .auth(Arc::new(Fake {
             token: "sso-ticket-42",
             person: name("carol"),
@@ -384,6 +396,7 @@ async fn the_auth_seam_can_be_swapped_for_a_fake() {
 async fn a_person_the_roster_does_not_know_may_act_as_nobody() {
     let config = ServerConfig::new(roster(), tokens());
     let running = Server::builder(config, Arc::new(MemoryStore::new()))
+        .with_administration(sins::Administration::ServicesAndGovernance)
         .auth(Arc::new(Fake {
             token: "t",
             person: name("mallory"),
@@ -418,6 +431,7 @@ async fn the_roster_seam_takes_a_roster() {
     .unwrap();
     let config = ServerConfig::new(roster(), tokens());
     let running = Server::builder(config, Arc::new(MemoryStore::new()))
+        .with_administration(sins::Administration::ServicesAndGovernance)
         .roster(given)
         .start()
         .await
@@ -503,7 +517,13 @@ async fn two_people_cannot_run_agents_under_one_name() {
 
     // His own agent goes by another name.
     assert_eq!(server.act_as(BOB, "codex").await, StatusCode::OK);
-    let roster = server.running.hub.roster().await.unwrap();
+    let roster = server
+        .running
+        .admin()
+        .expect("test host administration")
+        .roster()
+        .await
+        .unwrap();
     assert_eq!(roster.owner_of(&path("claude")), Some(&name("alice")));
     assert_eq!(roster.owner_of(&path("codex")), Some(&name("bob")));
     for (token, agents) in [(ALICE, [path("claude")]), (BOB, [path("codex")])] {
@@ -546,30 +566,70 @@ async fn the_senate_name_the_speaker_and_the_locale_come_from_configuration() {
     )
     .unwrap();
     config.listen = "127.0.0.1:0".into();
-    let running = Server::start(config, Arc::new(MemoryStore::new()))
+    let running = Server::builder(config, Arc::new(MemoryStore::new()))
+        .with_administration(sins::Administration::ServicesAndGovernance)
+        .start()
         .await
         .unwrap();
-    assert_eq!(running.hub.locale(), Locale::En);
-    assert_eq!(running.hub.senate_name(), &name("north-desk"));
     assert_eq!(
-        running.hub.speaker_seat(),
+        running.admin().expect("test host administration").locale(),
+        Locale::En
+    );
+    assert_eq!(
+        running
+            .admin()
+            .expect("test host administration")
+            .senate_name(),
+        &name("north-desk")
+    );
+    assert_eq!(
+        running
+            .admin()
+            .expect("test host administration")
+            .speaker_seat(),
         Some(&SpeakerSeat::Senator(path("copilot")))
     );
-    let seated = running.hub.roster().await.unwrap();
+    let seated = running
+        .admin()
+        .expect("test host administration")
+        .roster()
+        .await
+        .unwrap();
     assert_eq!(seated.named_speaker(), Some(&path("copilot")));
     assert_eq!(seated.owner_of(&path("copilot")), Some(&name("alice")));
     running.shutdown().await.unwrap();
 
-    let top = Server::start(
+    let top = Server::builder(
         ServerConfig::new(roster(), tokens()),
         Arc::new(MemoryStore::new()),
     )
+    .with_administration(sins::Administration::ServicesAndGovernance)
+    .start()
     .await
     .unwrap();
-    assert_eq!(top.hub.locale(), Locale::default());
-    assert_eq!(top.hub.senate_name(), &name("senate"));
-    assert_eq!(top.hub.speaker_seat(), None);
-    assert_eq!(top.hub.roster().await.unwrap().named_speaker(), None);
+    assert_eq!(
+        top.admin().expect("test host administration").locale(),
+        Locale::default()
+    );
+    assert_eq!(
+        top.admin().expect("test host administration").senate_name(),
+        &name("senate")
+    );
+    assert_eq!(
+        top.admin()
+            .expect("test host administration")
+            .speaker_seat(),
+        None
+    );
+    assert_eq!(
+        top.admin()
+            .expect("test host administration")
+            .roster()
+            .await
+            .unwrap()
+            .named_speaker(),
+        None
+    );
     top.shutdown().await.unwrap();
 }
 
@@ -577,7 +637,11 @@ async fn the_senate_name_the_speaker_and_the_locale_come_from_configuration() {
 async fn people_can_be_replaced_while_agents_stay_seated() {
     let server = TestServer::start().await;
     seat(&server, &["copilot"]).await;
-    let hub = server.running.hub.clone();
+    let hub = server
+        .running
+        .admin()
+        .expect("test host administration")
+        .clone();
     hub.set_principals(vec![
         Principal::new(name("alice")),
         Principal::new(name("dave")),
@@ -607,7 +671,11 @@ async fn two_agents_of_one_person_have_separate_presence() {
         config.lease_secs = 60;
     })
     .await;
-    let hub = server.running.hub.clone();
+    let hub = server
+        .running
+        .admin()
+        .expect("test host administration")
+        .clone();
     let f = committee();
     server.append("hello").await;
 
@@ -697,7 +765,13 @@ async fn a_restart_seats_the_agents_again_under_the_principals_that_run_them() {
     // from the first request, and the roster in-process components read at
     // their start is the whole one.
     let second = TestServer::start_configured(store, |_| {}).await;
-    let roster = second.running.hub.roster().await.unwrap();
+    let roster = second
+        .running
+        .admin()
+        .expect("test host administration")
+        .roster()
+        .await
+        .unwrap();
     let mut seated: Vec<String> = roster.agents().iter().map(ToString::to_string).collect();
     seated.sort();
     assert_eq!(seated, ["claude", "codex", "copilot"]);
@@ -725,7 +799,8 @@ async fn a_restart_seats_the_agents_again_under_the_principals_that_run_them() {
 
     let mut on = second
         .running
-        .hub
+        .admin()
+        .expect("test host administration")
         .committee_agents(&committee())
         .await
         .unwrap();
@@ -747,7 +822,11 @@ async fn a_restart_seats_the_agents_again_under_the_principals_that_run_them() {
 #[tokio::test]
 async fn a_stream_without_a_senator_reads_everything_and_counts_for_nobody() {
     let server = TestServer::start().await;
-    let hub = server.running.hub.clone();
+    let hub = server
+        .running
+        .admin()
+        .expect("test host administration")
+        .clone();
     let mut reading = server.stream(ALICE, None, None).await;
     server.append("one").await;
     assert_eq!(reading.event().await.unwrap().body, "one");
@@ -793,6 +872,7 @@ async fn me_says_whether_roots_are_judged_here() {
     // Whoever attaches the Speaker says so.
     let config = ServerConfig::new(roster(), tokens());
     let running = Server::builder(config, Arc::new(MemoryStore::new()))
+        .with_administration(sins::Administration::ServicesAndGovernance)
         .triaged(true)
         .start()
         .await

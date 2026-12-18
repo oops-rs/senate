@@ -12,7 +12,7 @@ use senate_core::secretary_work::{
     IntelligentTaskSubmission as ResultDraft, SecretaryWorkOp as Op, SecretaryWorkReply as Reply,
 };
 use senate_core::{
-    Address, EventId, Hub, Kind, NewEvent, ProposalPayload, Source, TriagePayload, TriageVerdict,
+    Address, EventId, Kind, NewEvent, ProposalPayload, Source, TriagePayload, TriageVerdict,
     is_provisional, meta,
 };
 use senate_log::SqliteStore;
@@ -114,7 +114,7 @@ async fn desk_discovers_four_kinds_and_replays_effects_after_restart() {
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("desk.db");
     let server = start(&db).await;
-    let hub = &server.running.hub;
+    let hub = server.running.admin().expect("test host administration");
     server
         .heartbeat(ALICE, "away")
         .await
@@ -221,7 +221,7 @@ async fn desk_discovers_four_kinds_and_replays_effects_after_restart() {
     let head = hub.head(&committee()).await.unwrap();
     server.running.shutdown().await.unwrap();
     let server = start(&db).await;
-    let hub = &server.running.hub;
+    let hub = server.running.admin().expect("test host administration");
     for (op, kind, seq) in receipts {
         let Reply::IntelligentTaskSaved { duplicate, .. } = ok(&server, "desk", op).await else {
             panic!()
@@ -260,7 +260,7 @@ async fn desk_discovers_four_kinds_and_replays_effects_after_restart() {
 async fn scope_revoke_settlement_and_return_fence_poll_and_submit() {
     let dir = tempfile::tempdir().unwrap();
     let server = start(&dir.path().join("scope.db")).await;
-    let hub = &server.running.hub;
+    let hub = server.running.admin().expect("test host administration");
     let root = hub
         .append(question("bob", agent_addr("away")))
         .await
@@ -377,7 +377,7 @@ fn cover() -> ResultDraft {
 async fn provisional_cover_and_semantic_triage_can_finish_in_either_order() {
     let dir = tempfile::tempdir().unwrap();
     let server = start(&dir.path().join("orders.db")).await;
-    let hub = &server.running.hub;
+    let hub = server.running.admin().expect("test host administration");
     let triage = || ResultDraft::SemanticTriage {
         verdict: TriageVerdict::Agent,
         reason: "Information only".into(),
@@ -424,7 +424,7 @@ async fn child_cover_settles_docket_and_reaches_reconnecting_desk() {
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("child.db");
     let server = start(&db).await;
-    let hub = &server.running.hub;
+    let hub = server.running.admin().expect("test host administration");
     let mut child = ChildSenate::new(name("south"), path("bob"));
     child.last_seen = Some(chrono::Utc::now() - chrono::Duration::minutes(10));
     hub.register_child(child).await.unwrap();
@@ -443,7 +443,7 @@ async fn child_cover_settles_docket_and_reaches_reconnecting_desk() {
     server.running.shutdown().await.unwrap();
 
     let server = start(&db).await;
-    let hub = &server.running.hub;
+    let hub = server.running.admin().expect("test host administration");
     assert!(hub.docket(&committee()).await.unwrap().items.is_empty());
     // A second claim loses authority when the child returns before submission.
     let pending = hub
@@ -506,7 +506,7 @@ async fn recover_effect_before_poll_can_cancel_a_claim_after_failed_receipt() {
         .await
         .error_for_status()
         .unwrap();
-    let hub = &server.running.hub;
+    let hub = server.running.admin().expect("test host administration");
     hub.append(question("bob", agent_addr("away")))
         .await
         .unwrap();
@@ -592,7 +592,13 @@ async fn recover_effect_before_poll_can_cancel_a_claim_after_failed_receipt() {
     assert_eq!(recovered.id, task.id);
     assert_eq!(recovered.result_seq, Some(before.next()));
     assert_eq!(
-        server.running.hub.head(&committee()).await.unwrap(),
+        server
+            .running
+            .admin()
+            .expect("test host administration")
+            .head(&committee())
+            .await
+            .unwrap(),
         before.next()
     );
     server.running.shutdown().await.unwrap();
@@ -602,7 +608,7 @@ async fn recover_effect_before_poll_can_cancel_a_claim_after_failed_receipt() {
 async fn aging_out_an_old_chat_does_not_reoffer_the_same_agreement() {
     let dir = tempfile::tempdir().unwrap();
     let server = start(&dir.path().join("desk.db")).await;
-    let hub = &server.running.hub;
+    let hub = server.running.admin().expect("test host administration");
     for who in ["alice", "bob", "alice"] {
         hub.append(chat(who, "room")).await.unwrap();
     }
@@ -644,7 +650,8 @@ async fn add_activity(server: &TestServer, count: usize) {
         let from = if i % 2 == 0 { "alice" } else { "bob" };
         server
             .running
-            .hub
+            .admin()
+            .expect("test host administration")
             .append(NewEvent::new(
                 committee(),
                 Kind::Answer,
@@ -758,7 +765,13 @@ async fn committed_digest_recovers_short_tail_after_queue_failure_and_restart() 
     let conn = rusqlite::Connection::open(&db).unwrap();
     let kind = Some(Task::MemoryDigest);
     add_activity(&server, senate_core::memory::DIGEST_WINDOW + 1).await;
-    let last = server.running.hub.head(&committee()).await.unwrap();
+    let last = server
+        .running
+        .admin()
+        .expect("test host administration")
+        .head(&committee())
+        .await
+        .unwrap();
     let task = list(&server, "desk", kind).await.remove(0);
     claim(&server, "desk", &task).await;
     block_new_tasks(&conn);
@@ -797,7 +810,13 @@ async fn committed_digest_recovers_short_tail_after_queue_failure_and_restart() 
     assert!(duplicate);
     assert_eq!(saved, replay);
     assert_eq!(
-        server.running.hub.head(&committee()).await.unwrap(),
+        server
+            .running
+            .admin()
+            .expect("test host administration")
+            .head(&committee())
+            .await
+            .unwrap(),
         last.next()
     );
     claim(&server, "desk", &tail[0]).await;

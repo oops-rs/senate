@@ -5,13 +5,18 @@
 //! `kernel-consumer <dir> <secs> [embedded|listen]`. `listen` (the HTTP
 //! server on loopback) needs the `http` feature.
 
+#[cfg(feature = "http")]
+use senate_server as runtime;
+#[cfg(not(feature = "http"))]
+use sins::engine as runtime;
+
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 #[cfg(feature = "http")]
 use kernel_consumer::config;
 use kernel_consumer::{ALICE, Directory, start};
-use senate_server::Credentials;
+use runtime::Credentials;
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -39,8 +44,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         #[cfg(feature = "http")]
         "listen" => {
             let config = config(&dir);
-            let store = senate_log::connect(&config.database_url).await?;
-            let running = senate_server::Server::builder(config, store)
+            let store = sins::storage::connect(&config.database_url).await?;
+            let running = runtime::Server::builder(config, store)
                 .auth(auth)
                 .start()
                 .await?;

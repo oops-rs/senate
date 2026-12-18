@@ -2,11 +2,13 @@
 //! refusals, restart mid-run) and reassignment. Both start from, and move
 //! work between, concrete agents: a person with several is asked which.
 
+use senate_core::hub::FixtureBackend as _;
+
 use std::sync::Arc;
 use std::time::Duration;
 
 use senate_core::{
-    Address, BranchNaming, CheckpointFiles, CheckpointPayload, CheckpointTrigger, Event, Hub, Kind,
+    Address, BranchNaming, CheckpointFiles, CheckpointPayload, CheckpointTrigger, Event, Kind,
     Locale, NewEvent, PresencePayload, PresenceState, Principal, Roster, SenatorName, Seq,
     StatusPayload, StatusState, WorkRun, WorkState, meta,
 };
@@ -118,7 +120,13 @@ async fn start_with(
     let surface = FakeSurface::with(Caps::ADOPTED);
     let brain = ScriptedBrain::new();
     let (unbound, rx) = mpsc::channel(16);
-    let mut args = SpeakerArgs::new(hub.clone(), surface.clone(), brain.clone(), config, rx);
+    let mut args = SpeakerArgs::new(
+        sins::Admin::fixture(hub.clone()),
+        surface.clone(),
+        brain.clone(),
+        config,
+        rx,
+    );
     if let Some(runner) = runner {
         args = args.with_work(
             Arc::new(runner.clone()),
@@ -1103,7 +1111,7 @@ async fn a_work_order_is_confirmed_privately_by_the_person_who_asked_and_runs_on
     let (unbound, rx) = mpsc::channel(16);
     let (direct, direct_rx) = mpsc::channel(16);
     let args = SpeakerArgs::new(
-        hub.clone(),
+        sins::Admin::fixture(hub.clone()),
         surface.clone(),
         brain.clone(),
         work_config(),

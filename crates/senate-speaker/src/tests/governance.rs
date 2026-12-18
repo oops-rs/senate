@@ -4,6 +4,8 @@
 //! Brain is told of, and standing-order runs that stay silent while green.
 #![allow(clippy::unwrap_used)]
 
+use senate_core::hub::FixtureBackend as _;
+
 use std::sync::Arc;
 
 use senate_core::api::{
@@ -11,7 +13,7 @@ use senate_core::api::{
 };
 use senate_core::standing_order::order_sender;
 use senate_core::{
-    Address, AgendaState, Event, Hub, Kind, Locale, NewEvent, OrderIntake, OrderRunCompletion,
+    Address, AgendaState, Event, Kind, Locale, NewEvent, OrderIntake, OrderRunCompletion,
     OrderRunDispatch, OrderRunOutcome, OrderRunPayload, OrderSchedule, OrderScope, OrderState,
     ProposalEffect, ProposalPayload, ProposalState, ProposalVote, RunTrigger, Seq, Source,
     StandingOrderSpec, StatusPayload, StatusState, meta,

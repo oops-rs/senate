@@ -5,23 +5,20 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Senate contracts: ids, senator paths, addresses, mentions, the roster, locales, the event envelope, wire types, the Hub and chat-surface seams, briefs, continuity, tasks and work runs."
+description = "Senate contracts: ids, senator paths, addresses, mentions, the roster, locales, the event envelope, wire types, the chat-surface seam, Brief Markdown, route helpers, branch naming and duty guidance, over the SINS kernel types."
 
 [dependencies]
-serde = { workspace = true }
-serde_json = { workspace = true }
-chrono = { workspace = true }
-chrono-tz = { workspace = true, features = ["serde"] }
-ulid = { workspace = true }
-thiserror = { workspace = true }
-async-trait = { workspace = true }
-tokio = { workspace = true, features = ["sync"] }
-sha2 = { workspace = true }
-hex = { workspace = true }
-unicode-general-category = "1.1"
+sins.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+async-trait.workspace = true
+chrono.workspace = true
+thiserror.workspace = true
+sha2.workspace = true
+hex.workspace = true
 
 [dev-dependencies]
-tokio = { workspace = true, features = ["macros", "rt"] }
+tokio = {workspace = true, features = ["macros", "rt"]}
 
 [lints]
 workspace = true

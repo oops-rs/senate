@@ -7,7 +7,7 @@ use chrono::{Duration, Utc};
 use common::*;
 use reqwest::{Method, StatusCode};
 use senate_core::{
-    Address, Event, EventId, ExecutionAuthPayload, Hub, Kind, NewEvent, Seq, TriagePayload,
+    Address, Event, EventId, ExecutionAuthPayload, Kind, NewEvent, Seq, TriagePayload,
     TriageVerdict, api::AppendResponse, meta,
 };
 use senate_log::{LogStore, MemoryStore};
@@ -69,7 +69,13 @@ async fn parent(s: &TestServer) -> Event {
 }
 async fn parked(s: &TestServer, root: &Event) {
     assert!(ExecutionAuthPayload::of(root).is_none());
-    let thread = s.running.hub.thread(&committee(), root.seq).await.unwrap();
+    let thread = s
+        .running
+        .admin()
+        .expect("test host administration")
+        .thread(&committee(), root.seq)
+        .await
+        .unwrap();
     assert!(thread.iter().filter_map(TriagePayload::of).any(|t| t.verdict==TriageVerdict::NeedsHuman && t.rule.as_deref()==Some("request")));
 }
 async fn active(s: &TestServer, e: &Event) -> bool {
@@ -124,7 +130,8 @@ async fn two_workers_need_three_ordinary_approvals_or_one_bounded_approval() {
         for seq in roots {
             approvals += s
                 .running
-                .hub
+                .admin()
+                .expect("test host administration")
                 .thread(&committee(), seq)
                 .await
                 .unwrap()
@@ -226,7 +233,13 @@ async fn a_budgetless_decision_winning_the_writer_race_stays_budgetless() {
                 "limit": 8, "expires_at": Utc::now() + Duration::hours(24)
             }),
         );
-    let replay = s.running.hub.append(late).await.unwrap();
+    let replay = s
+        .running
+        .admin()
+        .expect("test host administration")
+        .append(late)
+        .await
+        .unwrap();
     assert!(replay.duplicate);
     assert_eq!(replay.event, first);
 }
@@ -280,7 +293,14 @@ async fn one_slot_one_root_even_concurrently_and_revoke_survives_restart() {
     // its arrival at the serialized writer after the revocation, bypassing
     // the operation's fresh checks. Even a duplicate must be refused.
     let pending: NewEvent = serde_json::from_value(json!(a.event)).unwrap();
-    assert!(s.running.hub.append(pending).await.is_err());
+    assert!(
+        s.running
+            .admin()
+            .expect("test host administration")
+            .append(pending)
+            .await
+            .is_err()
+    );
     for retry in [req, assign(root.seq, "existing", "test GUI")] {
         assert!(!s.post_event(ALICE, &retry).await.status().is_success());
     }
@@ -300,7 +320,8 @@ async fn ninth_requires_a_person_even_with_an_independent_seat_grant() {
     let accepted = post(&s, &ordinary).await.event;
     assert!(
         s.running
-            .hub
+            .admin()
+            .expect("test host administration")
             .thread(&committee(), accepted.seq)
             .await
             .unwrap()
@@ -325,7 +346,13 @@ async fn ninth_requires_a_person_even_with_an_independent_seat_grant() {
     let mismatch = post(&s, &ninth).await.event;
     parked(&s, &mismatch).await;
     assert!(post(&s, &ninth).await.duplicate);
-    let history = s.running.hub.thread(&committee(), root.seq).await.unwrap();
+    let history = s
+        .running
+        .admin()
+        .expect("test host administration")
+        .thread(&committee(), root.seq)
+        .await
+        .unwrap();
     let usage: Vec<_> = history
         .iter()
         .filter_map(|e| e.meta.get("delegation_usage"))
@@ -446,7 +473,8 @@ async fn forwarded_parent_cannot_expand_to_other_owners_committees_or_roles() {
         StatusCode::FORBIDDEN
     );
     s.running
-        .hub
+        .admin()
+        .expect("test host administration")
         .set_chair(&committee(), path("existing"))
         .await
         .unwrap();
@@ -454,7 +482,8 @@ async fn forwarded_parent_cannot_expand_to_other_owners_committees_or_roles() {
     assert!(!active(&s, &child).await);
     assert!(!s.post_event(ALICE, &req).await.status().is_success());
     s.running
-        .hub
+        .admin()
+        .expect("test host administration")
         .set_chair(&committee(), path("lead"))
         .await
         .unwrap();
@@ -807,7 +836,13 @@ async fn owner_change_survives_return_to_original_owner() {
     let s = start(store).await;
     assert!(!active(&s, &child).await);
     assert!(!s.post_event(ALICE, &req).await.status().is_success());
-    let history = s.running.hub.thread(&committee(), root.seq).await.unwrap();
+    let history = s
+        .running
+        .admin()
+        .expect("test host administration")
+        .thread(&committee(), root.seq)
+        .await
+        .unwrap();
     let revoked = history
         .iter()
         .find(|e| e.meta.get(meta::DELEGATION_REVOKED) == Some(&json!(grant.id)))
@@ -823,7 +858,12 @@ async fn owner_change_survives_return_to_original_owner() {
         assert_eq!(&replay.event, revoked);
     }
     assert_eq!(
-        s.running.hub.thread(&committee(), root.seq).await.unwrap(),
+        s.running
+            .admin()
+            .expect("test host administration")
+            .thread(&committee(), root.seq)
+            .await
+            .unwrap(),
         history
     );
 }
@@ -905,7 +945,13 @@ async fn a_chairs_own_mandate_parks_until_its_person_approves_then_delegates() {
     post(&s, &grant).await;
     let root = post(&s, &mandate()).await.event;
     parked(&s, &root).await;
-    let thread = s.running.hub.thread(&committee(), root.seq).await.unwrap();
+    let thread = s
+        .running
+        .admin()
+        .expect("test host administration")
+        .thread(&committee(), root.seq)
+        .await
+        .unwrap();
     assert!(
         !thread
             .iter()
@@ -926,7 +972,13 @@ async fn a_chairs_own_mandate_parks_until_its_person_approves_then_delegates() {
             "delegated"
         );
         assert!(active(&s, &child).await);
-        let child_thread = s.running.hub.thread(&committee(), child.seq).await.unwrap();
+        let child_thread = s
+            .running
+            .admin()
+            .expect("test host administration")
+            .thread(&committee(), child.seq)
+            .await
+            .unwrap();
         assert!(
             !child_thread
                 .iter()
@@ -966,7 +1018,8 @@ async fn a_replaced_chairs_mandate_lapses() {
         .event;
     assert!(active(&s, &child).await);
     s.running
-        .hub
+        .admin()
+        .expect("test host administration")
         .set_chair(&committee(), path("existing"))
         .await
         .unwrap();
@@ -1073,7 +1126,13 @@ async fn no_proxy_or_other_committee_decides_a_chairs_mandate() {
         .await
         .unwrap();
     assert_eq!(elsewhere.status(), StatusCode::FORBIDDEN);
-    let thread = s.running.hub.thread(&committee(), root.seq).await.unwrap();
+    let thread = s
+        .running
+        .admin()
+        .expect("test host administration")
+        .thread(&committee(), root.seq)
+        .await
+        .unwrap();
     assert!(
         !thread
             .iter()

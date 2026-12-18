@@ -9,7 +9,7 @@ use axum::{
     response::IntoResponse,
     routing::{get, post},
 };
-use senate_core::{Address, Event, Hub, Kind, NewEvent, Seq, managed::State};
+use senate_core::{Address, Event, Kind, NewEvent, Seq, managed::State};
 use senated::{Assembly, SenatedConfig};
 use serde_json::{Value, json};
 
@@ -144,7 +144,7 @@ reconnect_backoff_secs = 1
             .any(|s| s.state == State::Online)
     })
     .await;
-    let mut events = server.hub.subscribe();
+    let mut events = server.admin.subscribe();
     assert_eq!(
         api.presence(&"ops".parse().unwrap()).await.unwrap().duties[&"echo".parse().unwrap()],
         "Answer questions"
@@ -207,7 +207,7 @@ reconnect_backoff_secs = 1
             .any(|s| s.state == State::Online)
     })
     .await;
-    let mut events = server.hub.subscribe();
+    let mut events = server.admin.subscribe();
     let root = api
         .append(&question("echo", "direct endpoint"))
         .await
@@ -277,7 +277,7 @@ enabled = false
         .await
         .unwrap();
     let senate = machine.senate().unwrap();
-    let mut events = senate.daemon.hub.subscribe();
+    let mut events = senate.daemon.admin.subscribe();
     let api = senate.local_api().unwrap();
     until(async || {
         status::collect(&paths).await.is_ok_and(|view| {

@@ -392,7 +392,7 @@ impl Engine {
                 .map(|board| board.memory.clone())
                 .unwrap_or_default());
         }
-        let entries = self.hub.registry(key).await?;
+        let entries = self.hub.checkpoints(key).await?;
         let Some((_, value)) = entries.into_iter().find(|(k, _)| k == key) else {
             return Ok(Stored::default());
         };
@@ -418,7 +418,7 @@ impl Engine {
         // Nothing to keep (a surface without cards): no entry at all.
         let value = (*stored != Stored::default())
             .then(|| serde_json::to_value(stored).unwrap_or_default());
-        self.hub.put_registry(key, value).await?;
+        self.hub.save_checkpoint(key, value).await?;
         Ok(())
     }
 

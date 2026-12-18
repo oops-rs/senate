@@ -27,9 +27,9 @@ use std::sync::Arc;
 
 #[cfg(feature = "builtin-speaker")]
 use senate_core::{ChatSurface, Locale, RosterConfig};
-use senate_core::{Hub, Roster, SenatorName};
+use senate_core::{Roster, SenatorName};
 use senate_log::LogStore;
-use senate_server::{Authenticate, Running, Server, ServerError, ServerHub, redact_url};
+use senate_server::{Admin, Authenticate, Running, Server, ServerError, redact_url};
 #[cfg(feature = "builtin-speaker")]
 use senate_speaker::{
     BasisBrain, Brain, ExternalToolProvider, ModelCheck, SecretaryConfigs, SpeakerArgs,
@@ -424,7 +424,6 @@ impl Assembly {
             }
             Some(crate::gateway_ipc::Adapter {
                 remote,
-                store: store.clone(),
                 surface,
                 locale,
                 speaker_active: has_speaker_office,
@@ -441,8 +440,9 @@ impl Assembly {
         // The built-in session is a senator of the roster: the Speaker, or
         // a secretary of whoever lists it; only it judges roots, where it
         // works the desk.
-        let mut server =
-            Server::builder(config.server.clone(), store).built_in_session(session.clone());
+        let mut server = Server::builder(config.server.clone(), store)
+            .with_administration(senate_server::Administration::ServicesAndGovernance)
+            .built_in_session(session.clone());
         let mut seats = Vec::new();
         for entry in config.managed.enabled() {
             let seat = entry.seat();
@@ -481,7 +481,10 @@ impl Assembly {
         {
             let _ = ready.set(bridge.clone());
         }
-        let hub: Arc<dyn Hub> = running.hub.clone();
+        let hub: Arc<senate_core::Admin> = running
+            .admin()
+            .expect("administration explicitly requested")
+            .clone();
 
         let slot = SpeakerSlot::default();
         let mut all: Vec<Arc<dyn Component>> = Vec::new();
@@ -575,10 +578,17 @@ impl Assembly {
         }
         all.extend(components);
         let names: Vec<String> = all.iter().map(|c| c.name().to_owned()).collect();
-        let supervisor = Supervisor::start(hub, all);
+        // Only the built-in desk received the governance grant above.
+        let services = hub
+            .restrict(senate_server::Administration::Services)
+            .map_err(|error| AssemblyError::Managed(error.to_string()))?;
+        let supervisor = Supervisor::start(services, all);
         tracing::info!(addr = %running.local_addr, components = ?names, "senated running");
         Ok(Senated {
-            hub: running.hub.clone(),
+            admin: running
+                .admin()
+                .expect("administration explicitly requested")
+                .clone(),
             local_addr: running.local_addr,
             gave_up: supervisor.gave_up(),
             server: Some(running),
@@ -768,8 +778,8 @@ mod text {
 
 /// A running daemon.
 pub struct Senated {
-    /// The hub the server, the Speaker and every component share.
-    pub hub: Arc<ServerHub>,
+    /// Authority explicitly requested by the trusted daemon assembly.
+    pub admin: Arc<Admin>,
     pub local_addr: SocketAddr,
     gave_up: watch::Receiver<Option<GaveUp>>,
     server: Option<Running>,
@@ -802,9 +812,9 @@ impl Senated {
         format!("http://{}", self.local_addr)
     }
 
-    /// The hub, as components see it.
-    pub fn hub(&self) -> Arc<dyn Hub> {
-        self.hub.clone()
+    /// Clone the daemon owner’s handle.
+    pub fn admin(&self) -> Arc<senate_core::Admin> {
+        self.admin.clone()
     }
 
     /// The running Speaker's mailbox, when the built-in session is part of

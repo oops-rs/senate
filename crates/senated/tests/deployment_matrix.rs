@@ -15,10 +15,10 @@ use senate_core::secretary_work::{
 };
 use senate_core::{
     Account, Address, ChatSurface, CommitteeId, DigestPoint, DigestTrigger, DispatchDecision,
-    DispatchUrgency, EventId, Hub, Kind, Name, NewEvent, PostTarget, Posted, Principal,
-    RULE_OWN_AGENT, RULE_REQUEST, RosterConfig, SeatedAgent, SecretaryAvailability,
-    SecretaryCandidate, SecretaryCapability, SenatorName, Seq, SurfaceError, TriagePayload,
-    TriageVerdict, select_secretary_candidate,
+    DispatchUrgency, EventId, Kind, Name, NewEvent, PostTarget, Posted, Principal, RULE_OWN_AGENT,
+    RULE_REQUEST, RosterConfig, SeatedAgent, SecretaryAvailability, SecretaryCandidate,
+    SecretaryCapability, SenatorName, Seq, SurfaceError, TriagePayload, TriageVerdict,
+    select_secretary_candidate,
 };
 use senated::{Addressing, Assembly, ChatGateway, Inbound, SenatedConfig};
 
@@ -295,12 +295,12 @@ async fn groups_a_c_f_h_run_full_governance_gateway_and_memory_without_builtin()
         while surface.count() < 2 && Instant::now() < deadline {
             tokio::time::sleep(Duration::from_millis(15)).await;
         }
-        let brief = daemon.hub.brief(&orchard).await.unwrap();
+        let brief = daemon.admin.brief(&orchard).await.unwrap();
         assert_eq!(brief.decisions.len(), 1);
 
         // No-worker mode: scanning due memory tasks leaves tasks Pending without retry storms!
         let due = daemon
-            .hub
+            .admin
             .scan_due_memory_tasks(Some(&orchard), DigestTrigger::Daily)
             .await
             .unwrap();
@@ -363,7 +363,7 @@ async fn groups_a_c_f_h_run_full_governance_gateway_and_memory_without_builtin()
 
         // External Codex Secretary lists, claims, and submits MemoryDigest & BriefTop over HTTP!
         let tasks = daemon
-            .hub
+            .admin
             .scan_due_memory_tasks(Some(&orchard), DigestTrigger::Quiet)
             .await
             .unwrap();
@@ -422,7 +422,7 @@ async fn groups_a_c_f_h_run_full_governance_gateway_and_memory_without_builtin()
                 .error_for_status()
                 .unwrap();
         }
-        let brief = daemon.hub.brief(&orchard).await.unwrap();
+        let brief = daemon.admin.brief(&orchard).await.unwrap();
         assert_eq!(brief.memory.len(), 1);
         assert!(brief.top.is_some());
         drop(c_client);
@@ -435,12 +435,12 @@ async fn groups_a_c_f_h_run_full_governance_gateway_and_memory_without_builtin()
             .await
             .unwrap();
         let after_restart = reopened
-            .hub
+            .admin
             .scan_due_memory_tasks(Some(&orchard), DigestTrigger::Daily)
             .await
             .unwrap();
         assert!(after_restart.is_empty());
-        let replay = reopened.hub.brief(&orchard).await.unwrap();
+        let replay = reopened.admin.brief(&orchard).await.unwrap();
         assert_eq!(replay.memory, brief.memory);
         assert_eq!(replay.top, brief.top);
         reopened.shutdown().await.unwrap();
@@ -480,7 +480,7 @@ async fn groups_a_c_f_h_run_full_governance_gateway_and_memory_without_builtin()
         .await
         .unwrap();
         assert!(daemon.built_in_session().is_none());
-        let office = daemon.hub.office().unwrap();
+        let office = daemon.admin.office().unwrap();
         assert_eq!(
             office.desk,
             vec![presider.clone(), backup_agent.clone()],
@@ -602,7 +602,7 @@ async fn groups_b_d_e_g_and_builtin_second_order_and_triage_duty_off() {
         )
         .unwrap();
         daemon
-            .hub
+            .admin
             .append(NewEvent::new(
                 orchard.clone(),
                 Kind::Note,
@@ -648,7 +648,7 @@ async fn groups_b_d_e_g_and_builtin_second_order_and_triage_duty_off() {
                 supersedes: vec![],
             }],
         }));
-        let mut events = daemon.hub.subscribe();
+        let mut events = daemon.admin.subscribe();
         let answer = post_event_http(
             &client,
             &daemon.base_url(),
@@ -673,7 +673,7 @@ async fn groups_b_d_e_g_and_builtin_second_order_and_triage_duty_off() {
         .await
         .expect("built-in digest did not commit memory");
         daemon.settle_speaker().await;
-        assert!(daemon.hub.is_triaged(None));
+        assert!(daemon.admin.is_triaged(None));
         let inputs = brain.digest_inputs();
         assert_eq!(inputs.len(), 1);
         assert_eq!(inputs[0].trigger, DigestTrigger::Quiet);
@@ -694,7 +694,7 @@ async fn groups_b_d_e_g_and_builtin_second_order_and_triage_duty_off() {
         .await
         .unwrap();
         let log = reopened
-            .hub
+            .admin
             .read(&orchard, decision.event.seq, 100)
             .await
             .unwrap();
@@ -706,7 +706,7 @@ async fn groups_b_d_e_g_and_builtin_second_order_and_triage_duty_off() {
         assert_eq!(digests[0].through, answer.event.seq);
         assert_eq!(digests[0].points.len(), 1);
         assert_eq!(digests[0].points[0].refs, [decision.event.seq]);
-        let brief = reopened.hub.brief(&orchard).await.unwrap();
+        let brief = reopened.admin.brief(&orchard).await.unwrap();
         assert_eq!(brief.memory.len(), 1);
         let fact = &brief.memory[0];
         assert_eq!(fact.seq, point.seq);
@@ -755,7 +755,7 @@ async fn groups_b_d_e_g_and_builtin_second_order_and_triage_duty_off() {
         .await
         .unwrap();
         assert_eq!(daemon.built_in_session(), Some(&clerk));
-        let office = daemon.hub.office().unwrap();
+        let office = daemon.admin.office().unwrap();
         assert_eq!(office.desk, vec![ext_sec.clone(), clerk.clone()]);
         assert!(
             !office.desk.contains(&bob_sec),
@@ -832,7 +832,7 @@ fn contention_roster(paused: usize) -> (RosterConfig, Vec<SenatorName>) {
 
 async fn memory_tasks(daemon: &senated::Senated) -> Vec<IntelligentTaskItem> {
     let mut tasks = daemon
-        .hub
+        .admin
         .scan_due_memory_tasks(None, DigestTrigger::Quiet)
         .await
         .unwrap();
@@ -858,7 +858,7 @@ async fn concurrent_claim_has_one_winner_and_survives_restart() {
     };
     let daemon = start().await.unwrap();
     daemon
-        .hub
+        .admin
         .append(NewEvent::new(
             CommitteeId::new("claims").unwrap(),
             Kind::Decision,
@@ -954,7 +954,7 @@ async fn performance_and_scale_across_1_10_50_committees_large_log() {
         for idx in 0..committee_count {
             let cid = CommitteeId::new(format!("c-{idx}")).unwrap();
             daemon
-                .hub
+                .admin
                 .append(NewEvent::new(
                     cid.clone(),
                     Kind::Decision,
@@ -967,7 +967,7 @@ async fn performance_and_scale_across_1_10_50_committees_large_log() {
                 // Record 38 hibernated/paused heartbeats on c-0
                 for h in 0..38 {
                     daemon
-                        .hub
+                        .admin
                         .record_heartbeat(
                             &cid,
                             Heartbeat {
@@ -988,7 +988,7 @@ async fn performance_and_scale_across_1_10_50_committees_large_log() {
                 for n in 0..2_500 {
                     let who = if n % 2 == 0 { &secs[0] } else { &secs[1] };
                     daemon
-                        .hub
+                        .admin
                         .append(NewEvent::new(
                             cid.clone(),
                             Kind::Answer,
@@ -1030,7 +1030,7 @@ async fn performance_and_scale_across_1_10_50_committees_large_log() {
         // Measure bounded memory task discovery across all `committee_count` committees
         let t_scan = Instant::now();
         let mut due_tasks = daemon
-            .hub
+            .admin
             .scan_due_memory_tasks(None, DigestTrigger::Quiet)
             .await
             .unwrap();

@@ -713,7 +713,7 @@ impl Shared {
             tokio::task::spawn_blocking(move || crate::joint::omitted_dependents(&dirs, &members))
                 .await
                 .unwrap_or_default();
-        let command = mandate.command();
+        let command = crate::joint::command(&mandate);
         let goal = mandate.goal.as_deref().map_or_else(String::new, |goal| {
             self.locale
                 .pick(format!("目标：{goal}\n"), format!("Goal: {goal}\n"))

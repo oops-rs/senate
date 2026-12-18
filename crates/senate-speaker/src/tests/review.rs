@@ -2,11 +2,13 @@
 //! names): operation ids across log resets, who may ask for what, stalls,
 //! catch-up, and the Brain's concurrency.
 
+use senate_core::hub::FixtureBackend as _;
+
 use std::sync::Arc;
 use std::time::Duration;
 
 use senate_core::{
-    Address, BindingAction, CommitteeId, Event, Hub, Kind, Locale, NewEvent, PostTarget, Seq,
+    Address, BindingAction, CommitteeId, Event, Kind, Locale, NewEvent, PostTarget, Seq,
     UnboundMention,
 };
 use tokio::sync::mpsc;
@@ -367,7 +369,13 @@ async fn m10_a_panicked_speaker_leaves_no_pump_behind() {
     let surface = FakeSurface::new();
     let brain = ScriptedBrain::new();
     let (tx, rx) = mpsc::channel(16);
-    let args = SpeakerArgs::new(hub.clone(), surface.clone(), brain.clone(), config(), rx);
+    let args = SpeakerArgs::new(
+        sins::Admin::fixture(hub.clone()),
+        surface.clone(),
+        brain.clone(),
+        config(),
+        rx,
+    );
     let rig = Rig::spawn(
         hub.clone(),
         surface.clone(),

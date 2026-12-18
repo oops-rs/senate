@@ -3,10 +3,12 @@
 //! (`acted_by`), deciding crossings (forward, leave, refuse), and covering
 //! a question, never a request, for the agents whose secretary it is.
 
+use senate_core::hub::FixtureBackend as _;
+
 use std::sync::Arc;
 
 use senate_core::{
-    Address, CheckpointFiles, CheckpointPayload, CheckpointTrigger, CommitteeId, Event, Hub, Kind,
+    Address, CheckpointFiles, CheckpointPayload, CheckpointTrigger, CommitteeId, Event, Kind,
     Locator, NewEvent, Origin, PresencePayload, PresenceState, Roster, SenatorId, SenatorName, Seq,
     SpeakerName, meta, presence_event,
 };
@@ -226,8 +228,14 @@ async fn a_duty_the_configuration_leaves_out_stays_on_the_desk() {
     let (unbound, rx) = tokio::sync::mpsc::channel(4);
     let surface = super::surface::FakeSurface::new();
     let brain = crate::ScriptedBrain::new();
-    let args = crate::SpeakerArgs::new(hub.clone(), surface.clone(), brain.clone(), config, rx)
-        .with_secretary(secretary);
+    let args = crate::SpeakerArgs::new(
+        sins::Admin::fixture(hub.clone()),
+        surface.clone(),
+        brain.clone(),
+        config,
+        rx,
+    )
+    .with_secretary(secretary);
     let rig = Rig::spawn(hub, surface, brain, args, unbound).await;
     rig.append(crossing(
         Kind::Question,
@@ -471,8 +479,14 @@ async fn the_speaker_is_told_once_per_change_of_the_configuration_errors() {
     let (unbound, rx) = tokio::sync::mpsc::channel(4);
     let surface = super::surface::FakeSurface::new();
     let brain = crate::ScriptedBrain::new();
-    let args = crate::SpeakerArgs::new(hub.clone(), surface.clone(), brain.clone(), config, rx)
-        .with_secretary(secretary);
+    let args = crate::SpeakerArgs::new(
+        sins::Admin::fixture(hub.clone()),
+        surface.clone(),
+        brain.clone(),
+        config,
+        rx,
+    )
+    .with_secretary(secretary);
     let rig = Rig::spawn(hub, surface, brain, args, unbound).await;
     let say = |body: &'static str| NewEvent::new(refund(), Kind::Note, agent("alice"), body);
 
@@ -633,8 +647,14 @@ async fn without_the_cover_duty_a_question_for_an_offline_child_senate_is_held_u
     let surface = super::surface::FakeSurface::new();
     let brain = crate::ScriptedBrain::new();
     brain.decides_offline(Ok(crate::Offline::Answer("不该用到".into())));
-    let args = crate::SpeakerArgs::new(hub.clone(), surface.clone(), brain.clone(), config, rx)
-        .with_secretary(secretary);
+    let args = crate::SpeakerArgs::new(
+        sins::Admin::fixture(hub.clone()),
+        surface.clone(),
+        brain.clone(),
+        config,
+        rx,
+    )
+    .with_secretary(secretary);
     let rig = Rig::spawn(hub, surface, brain, args, unbound).await;
     rig.append(
         NewEvent::new(refund(), Kind::Question, agent("alice"), "退款上限是多少？").to(desk),
@@ -728,8 +748,14 @@ async fn use_config_syncs_built_in_triage_at_startup_and_on_reload() {
     let (unbound, rx) = tokio::sync::mpsc::channel(4);
     let surface = super::surface::FakeSurface::new();
     let brain = crate::ScriptedBrain::new();
-    let args = crate::SpeakerArgs::new(hub.clone(), surface.clone(), brain.clone(), config, rx)
-        .with_secretary(secretary);
+    let args = crate::SpeakerArgs::new(
+        sins::Admin::fixture(hub.clone()),
+        surface.clone(),
+        brain.clone(),
+        config,
+        rx,
+    )
+    .with_secretary(secretary);
     let rig = Rig::spawn(hub, surface, brain, args, unbound).await;
     assert!(
         !rig.hub.built_in_triage(),

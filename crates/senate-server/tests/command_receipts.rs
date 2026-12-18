@@ -13,7 +13,7 @@ use senate_core::api::{
     self, AppendResponse, CommitteeArchiveInfo, CommitteeVisibilityInfo, ExecutionProxyGrant,
     ExternalBotSeatInfo, ThreadOperation,
 };
-use senate_core::{Address, EventId, ExternalBotSeatChange, Hub, Kind, NewEvent, Seq, meta};
+use senate_core::{Address, EventId, ExternalBotSeatChange, Kind, NewEvent, Seq, meta};
 use senate_log::MemoryStore;
 use serde_json::{Value, json};
 
@@ -42,7 +42,7 @@ async fn conflict(response: Response) {
 async fn an_active_summoned_proxy_can_replay_its_office_signed_grant_until_revoked() {
     const DESK: &str = "claude-desk-summon";
     let server = start().await;
-    let hub = &server.running.hub;
+    let hub = server.running.admin().expect("test host administration");
     let office = "office".parse().unwrap();
     let response = server
         .request(Method::POST, &api::heartbeat_path(&office), ALICE)
@@ -137,7 +137,14 @@ async fn archive_refuses_a_note_id_and_the_opposite_action() {
         None
     );
     assert_eq!(
-        server.running.hub.committees_by_archive().await.unwrap().1,
+        server
+            .running
+            .admin()
+            .expect("test host administration")
+            .committees_by_archive()
+            .await
+            .unwrap()
+            .1,
         [committee()]
     );
     server.running.shutdown().await.unwrap();
@@ -180,7 +187,13 @@ async fn already_public_still_checks_the_id_without_appending() {
         None
     );
     assert_eq!(
-        server.running.hub.head(&committee()).await.unwrap(),
+        server
+            .running
+            .admin()
+            .expect("test host administration")
+            .head(&committee())
+            .await
+            .unwrap(),
         root.seq
     );
     server.running.shutdown().await.unwrap();
@@ -216,7 +229,8 @@ async fn visibility_checks_actor_and_normalized_members_even_for_noops() {
     assert_eq!(
         server
             .running
-            .hub
+            .admin()
+            .expect("test host administration")
             .committee_visibility(&committee())
             .await
             .unwrap(),
@@ -245,7 +259,13 @@ async fn bot_registration_refuses_a_note_id_as_a_conflict() {
     )
     .await;
     assert_eq!(
-        server.running.hub.head(&committee()).await.unwrap(),
+        server
+            .running
+            .admin()
+            .expect("test host administration")
+            .head(&committee())
+            .await
+            .unwrap(),
         root.seq
     );
     server.running.shutdown().await.unwrap();
@@ -300,7 +320,8 @@ async fn bot_retries_check_actor_action_and_payload_without_reapplying_a_generat
     assert_eq!(
         server
             .running
-            .hub
+            .admin()
+            .expect("test host administration")
             .external_bot_seats(&committee())
             .await
             .unwrap()
@@ -354,7 +375,13 @@ async fn an_authorization_command_id_is_occupied_even_when_its_grant_has_a_deriv
     )
     .await;
     assert_eq!(
-        server.running.hub.head(&committee()).await.unwrap(),
+        server
+            .running
+            .admin()
+            .expect("test host administration")
+            .head(&committee())
+            .await
+            .unwrap(),
         grant.seq
     );
     server.running.shutdown().await.unwrap();
@@ -380,12 +407,22 @@ async fn retrying_an_old_public_transition_cannot_reopen_a_private_committee() {
     assert!(
         server
             .running
-            .hub
+            .admin()
+            .expect("test host administration")
             .is_committee_private(&committee())
             .await
             .unwrap()
     );
-    assert_eq!(server.running.hub.head(&committee()).await.unwrap(), Seq(3));
+    assert_eq!(
+        server
+            .running
+            .admin()
+            .expect("test host administration")
+            .head(&committee())
+            .await
+            .unwrap(),
+        Seq(3)
+    );
     server.running.shutdown().await.unwrap();
 }
 
@@ -429,7 +466,8 @@ async fn retrying_an_old_policy_returns_the_same_snapshot_as_replay() {
         .unwrap();
     let running = server
         .running
-        .hub
+        .admin()
+        .expect("test host administration")
         .committee_seat_policy(&committee())
         .await
         .unwrap();
@@ -437,7 +475,8 @@ async fn retrying_an_old_policy_returns_the_same_snapshot_as_replay() {
     let server = restart().await;
     let replayed = server
         .running
-        .hub
+        .admin()
+        .expect("test host administration")
         .committee_seat_policy(&committee())
         .await
         .unwrap();
@@ -501,7 +540,7 @@ async fn an_old_join_cannot_replace_the_next_seat_or_release_a_kept_alias() {
         .await
         .unwrap();
     assert_eq!(seat(join("claude-new")).await.status(), StatusCode::OK);
-    let hub = &server.running.hub;
+    let hub = server.running.admin().expect("test host administration");
     let head = hub.head(&committee()).await.unwrap();
     let replay = seat(old.clone())
         .await
@@ -544,7 +583,13 @@ async fn a_join_with_an_occupied_id_cannot_write_a_duty() {
     )
     .await;
     assert_eq!(
-        server.running.hub.head(&committee()).await.unwrap(),
+        server
+            .running
+            .admin()
+            .expect("test host administration")
+            .head(&committee())
+            .await
+            .unwrap(),
         note.seq
     );
     conflict(response).await;

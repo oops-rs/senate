@@ -2,13 +2,15 @@
 //! over an away agent's questions, escalation, hand-back, and the companion
 //! byline. Everything is per agent: a person's other agents never stand in.
 
+use senate_core::hub::FixtureBackend as _;
+
 use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::Utc;
 use senate_core::{
-    Address, CheckpointFiles, CheckpointPayload, CheckpointTrigger, Event, Hub, Kind, Locale,
-    NewEvent, PresencePayload, PresenceState, Principal, Roster, SeatedAgent, SenatorName, Seq,
+    Address, CheckpointFiles, CheckpointPayload, CheckpointTrigger, Event, Kind, Locale, NewEvent,
+    PresencePayload, PresenceState, Principal, Roster, SeatedAgent, SenatorName, Seq,
     StatusPayload, StatusState, meta, presence_event,
 };
 use serde_json::json;

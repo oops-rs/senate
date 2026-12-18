@@ -10,7 +10,7 @@ use std::sync::Arc;
 use common::*;
 use reqwest::StatusCode;
 use senate_core::api::{AppendResponse, ThreadOperation};
-use senate_core::{CommitteeId, EventId, Hub, Kind, NewEvent, Refs, Seq};
+use senate_core::{CommitteeId, EventId, Kind, NewEvent, Refs, Seq};
 use senate_log::{LogStore, SqliteStore};
 use serde_json::json;
 
@@ -40,7 +40,11 @@ async fn only_the_same_actor_operation_and_payload_can_replay_an_id() {
     let server = TestServer::start().await;
     let event = note("original content");
     let first = post(&server, ALICE, &event).await;
-    let mut live = server.running.hub.subscribe();
+    let mut live = server
+        .running
+        .admin()
+        .expect("test host administration")
+        .subscribe();
     let other = |actor: &str| {
         NewEvent::new(committee(), Kind::Note, person_addr(actor), &event.body)
             .with_id(event.id.clone())
@@ -68,12 +72,24 @@ async fn only_the_same_actor_operation_and_payload_can_replay_an_id() {
     assert_eq!(retry.event, first.event);
     assert!(live.try_recv().is_err());
     assert_eq!(
-        server.running.hub.head(&committee()).await.unwrap(),
+        server
+            .running
+            .admin()
+            .expect("test host administration")
+            .head(&committee())
+            .await
+            .unwrap(),
         first.event.seq
     );
 
     // Internal producers retain the log's ID-only deduplication.
-    let internal = server.running.hub.append(other("bob")).await.unwrap();
+    let internal = server
+        .running
+        .admin()
+        .expect("test host administration")
+        .append(other("bob"))
+        .await
+        .unwrap();
     assert!(internal.duplicate);
     assert_eq!(internal.event, first.event);
     let elsewhere = NewEvent {
@@ -145,7 +161,13 @@ async fn a_conflicting_close_must_not_record_a_decision() {
     assert!(retry.duplicate);
     assert_eq!(retry.event, first.event);
     assert_eq!(
-        server.running.hub.head(&committee()).await.unwrap(),
+        server
+            .running
+            .admin()
+            .expect("test host administration")
+            .head(&committee())
+            .await
+            .unwrap(),
         first.event.seq
     );
     server.running.shutdown().await.unwrap();
@@ -178,7 +200,13 @@ async fn execution_decisions_are_scoped_to_the_actor_and_command() {
     assert!(retry.duplicate);
     assert_eq!(retry.event, first.event);
     assert_eq!(
-        server.running.hub.head(&committee()).await.unwrap(),
+        server
+            .running
+            .admin()
+            .expect("test host administration")
+            .head(&committee())
+            .await
+            .unwrap(),
         first.event.seq
     );
     server.running.shutdown().await.unwrap();
@@ -191,12 +219,22 @@ async fn cancelled_close_resumes_only_its_original_status_after_restart() {
     let path = dir.path().join("cancelled.sqlite");
     let store = Arc::new(SqliteStore::open(&path).await.unwrap());
     let running = Server::builder(ServerConfig::new(roster(), tokens()), store.clone())
+        .with_administration(sins::Administration::ServicesAndGovernance)
         .local_person(name("alice"))
         .start()
         .await
         .unwrap();
-    let root = running.hub.append(note("root")).await.unwrap().event;
-    let mut feed = running.hub.subscribe();
+    let root = running
+        .admin()
+        .expect("test host administration")
+        .append(note("root"))
+        .await
+        .unwrap()
+        .event;
+    let mut feed = running
+        .admin()
+        .expect("test host administration")
+        .subscribe();
     let id = EventId::new();
     let close = |hold| {
         ThreadOperation::Close {
@@ -279,7 +317,13 @@ async fn simultaneous_submissions_cannot_both_claim_the_same_operation() {
     assert!(retry.duplicate);
     assert_eq!(retry.event, original.event);
     assert_eq!(
-        server.running.hub.head(&committee()).await.unwrap(),
+        server
+            .running
+            .admin()
+            .expect("test host administration")
+            .head(&committee())
+            .await
+            .unwrap(),
         root.seq.next()
     );
     server.running.shutdown().await.unwrap();
@@ -348,9 +392,24 @@ async fn a_forward_id_cannot_deliver_a_second_root_in_another_committee() {
     let result = post(&server, ALICE, &retry).await;
     assert!(result.duplicate);
     assert_eq!(result.event, first.event);
-    assert_eq!(server.running.hub.head(&targets[1]).await.unwrap(), Seq(1));
     assert_eq!(
-        server.running.hub.head(&committee()).await.unwrap(),
+        server
+            .running
+            .admin()
+            .expect("test host administration")
+            .head(&targets[1])
+            .await
+            .unwrap(),
+        Seq(1)
+    );
+    assert_eq!(
+        server
+            .running
+            .admin()
+            .expect("test host administration")
+            .head(&committee())
+            .await
+            .unwrap(),
         root.seq.next()
     );
     server.running.shutdown().await.unwrap();
@@ -391,7 +450,13 @@ async fn a_service_assignment_can_replay_but_never_authorizes_execution() {
         StatusCode::FORBIDDEN
     );
     assert_eq!(
-        server.running.hub.head(&committee()).await.unwrap(),
+        server
+            .running
+            .admin()
+            .expect("test host administration")
+            .head(&committee())
+            .await
+            .unwrap(),
         first.event.seq
     );
     server.running.shutdown().await.unwrap();

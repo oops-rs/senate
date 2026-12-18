@@ -15,9 +15,7 @@ use crate::common;
 
 use common::*;
 use senate_bridge::ipc::{Forwarded, Request, SayKind, SendReply};
-use senate_core::{
-    Address, CommitteeId, Hub, Kind, Locale, NewEvent, Principal, PrincipalKind, meta,
-};
+use senate_core::{Address, CommitteeId, Kind, Locale, NewEvent, Principal, PrincipalKind, meta};
 
 fn ledger() -> CommitteeId {
     CommitteeId::new("ledger").unwrap()
@@ -55,7 +53,7 @@ async fn hosted_approval_stays_on_the_docket_until_its_senator_archives_it() {
     desk.wait_connected("claude", true).await;
     let live = desk.senate();
     let api = ApiClient::new(&live.url, &live.token).unwrap();
-    let hub = &live.daemon.hub;
+    let hub = &live.daemon.admin;
     let waiting = senator("waiting-tui");
     let root = api
         .append(
@@ -257,7 +255,7 @@ async fn the_asker_archives_its_own_task_through_the_local_bridge() {
     assert_eq!(task.to, [senator("codex")]);
     let archive = StatusPayload::new(StatusState::Archived);
     let posted = desk.status("asker", task.seq, archive.clone()).await;
-    let hub = &desk.senate().daemon.hub;
+    let hub = &desk.senate().daemon.admin;
     let event = hub.get(&committee(), posted.seq).await.unwrap().unwrap();
     assert_eq!(event.from, senator("claude"));
     assert_eq!(event.thread, Some(task.seq));
@@ -288,7 +286,7 @@ async fn the_request_author_can_follow_up_with_the_assignee_and_other_writers() 
         }
         // Sharing an owner does not make an agent a human requester. Seat
         // the intended recipient before granting Alice's agents this task.
-        let hub = &desk.senate().daemon.hub;
+        let hub = &desk.senate().daemon.admin;
         let mut joins = hub.subscribe_joins().unwrap();
         tokio::time::timeout(std::time::Duration::from_secs(5), async {
             while !hub
@@ -358,7 +356,7 @@ async fn the_request_author_can_follow_up_with_the_assignee_and_other_writers() 
             .wait_for("The fixture already tests the first retry.")
             .await;
 
-        let hub = &desk.senate().daemon.hub;
+        let hub = &desk.senate().daemon.admin;
         hub.append(
             NewEvent::new(
                 committee(),
@@ -463,7 +461,7 @@ async fn alices_machine(dir: &std::path::Path) -> (Desk, FakeInbox, FakeInbox, F
     // connecting), so alice opens ledger first.
     desk.senate()
         .daemon
-        .hub
+        .admin
         .append(NewEvent::new(
             ledger(),
             Kind::Note,
@@ -481,7 +479,7 @@ async fn alices_machine(dir: &std::path::Path) -> (Desk, FakeInbox, FakeInbox, F
     eventually_async("codex on ledger", || async {
         desk.senate()
             .daemon
-            .hub
+            .admin
             .is_agent_connected(&ledger(), &path("codex"))
             .await
             .then_some(())
@@ -495,7 +493,7 @@ async fn alices_machine(dir: &std::path::Path) -> (Desk, FakeInbox, FakeInbox, F
 async fn across_committees_a_person_goes_directly_and_an_agent_by_way_of_the_desk() {
     let dir = tempfile::tempdir().unwrap();
     let (mut desk, claude, copilot, codex) = alices_machine(dir.path()).await;
-    let hub = desk.senate().daemon.hub.clone();
+    let hub = desk.senate().daemon.admin.clone();
     let office = hub.office().unwrap();
     assert_eq!(office.speaker.to_string(), "senator::alice");
     assert_eq!(office.desk, [path("claude")]);
@@ -644,7 +642,7 @@ async fn a_persons_reply_to_a_forwarded_request_reaches_the_assignee_that_escala
     use senate_bridge::ipc::{Posted, SessionSelector, ThreadReply};
     let dir = tempfile::tempdir().unwrap();
     let (mut desk, _claude, copilot, codex) = alices_machine(dir.path()).await;
-    let hub = desk.senate().daemon.hub.clone();
+    let hub = desk.senate().daemon.admin.clone();
 
     // codex, on ledger, asks copilot on refund-v2 to do something: the desk
     // forwards it, a new root from the office.
@@ -756,7 +754,7 @@ async fn a_persons_reply_to_a_forwarded_request_with_no_escalation_goes_to_the_a
     use senate_bridge::ipc::{Posted, SessionSelector};
     let dir = tempfile::tempdir().unwrap();
     let (mut desk, _claude, copilot, codex) = alices_machine(dir.path()).await;
-    let hub = desk.senate().daemon.hub.clone();
+    let hub = desk.senate().daemon.admin.clone();
     let asked = send(&desk, "s-codex", "refund-v2::copilot", "Is 0.14.3 out?").await;
     on_the_desk(&desk, asked.posted.seq).await;
     let _: Forwarded = desk
@@ -809,7 +807,7 @@ async fn an_agent_speaker_of_a_root_still_presides_with_and_without_a_secretary(
             &format!("[local]\nspeaker = \"senator::claude\"\n{secretaries}"),
         );
         desk.start().await;
-        let office = desk.senate().daemon.hub.office().unwrap();
+        let office = desk.senate().daemon.admin.office().unwrap();
         assert_eq!(office.speaker.to_string(), "senator::claude");
         assert_eq!(office.kind, senate_core::SenatorKind::Agent);
         let expected: Vec<_> = if secretaries.is_empty() {
@@ -869,7 +867,7 @@ async fn a_person_speaker_with_no_secretary_finds_the_desk_waiting_for_her() {
     let ledger = CommitteeId::new("ledger").unwrap();
     desk.senate()
         .daemon
-        .hub
+        .admin
         .append(NewEvent::new(
             ledger,
             Kind::Note,
@@ -929,7 +927,7 @@ async fn persons_docket_has(desk: &Desk, seq: senate_core::Seq) -> String {
 async fn a_chair_set_for_the_committee_picks_for_senator_any() {
     let dir = tempfile::tempdir().unwrap();
     let (mut desk, claude, copilot, _codex) = alices_machine(dir.path()).await;
-    let hub = desk.senate().daemon.hub.clone();
+    let hub = desk.senate().daemon.admin.clone();
     // Alice makes copilot the chair of refund-v2.
     desk.post("s-claude", "refund-v2 is open").await;
     let _: serde_json::Value = desk
@@ -1046,7 +1044,7 @@ async fn chair_handover_notifies_both_sessions_and_keeps_the_catalog_stable() {
         outgoing.wait_for(notice).await;
         incoming.wait_for(notice).await;
 
-        let hub = &desk.senate().daemon.hub;
+        let hub = &desk.senate().daemon.admin;
         assert_eq!(hub.chair(&committee()).await.unwrap(), info);
         let log = hub.read(&committee(), Seq::ZERO, 100).await.unwrap();
         let change = log
@@ -1147,7 +1145,7 @@ async fn spawning_checks_scope_and_capacity_on_the_daemon() {
         .unwrap();
     desk.senate()
         .daemon
-        .hub
+        .admin
         .append(NewEvent::new(
             ledger(),
             Kind::Note,
@@ -1561,7 +1559,7 @@ async fn another_committees_chair_receives_discussion_but_requests_wait_on_the_d
     join("maintainer", "senate", &chair).await;
     let target = CommitteeId::new("senate").unwrap();
     let source = CommitteeId::new("client").unwrap();
-    let hub = desk.senate().daemon.hub.clone();
+    let hub = desk.senate().daemon.admin.clone();
     assert_eq!(
         hub.chair(&target).await.unwrap().chair,
         Some(path("claude-maintainer"))
@@ -1836,7 +1834,7 @@ async fn an_ask_for_a_committee_that_is_nowhere_is_refused_not_put_on_the_desk()
             .all(|e| e.body != "Is the modal ready?"),
         "nothing posted"
     );
-    let docket = desk.senate().daemon.hub.docket(&source).await.unwrap();
+    let docket = desk.senate().daemon.admin.docket(&source).await.unwrap();
     assert!(docket.items.is_empty(), "{docket:?}");
 
     // The committee it meant: a question to its chair goes there directly.
@@ -1856,7 +1854,7 @@ async fn cross_committee_execution_auth_and_unsafe_mode_end_to_end() {
 
     let dir = tempfile::tempdir().unwrap();
     let (mut desk, _claude, copilot, _codex) = alices_machine(dir.path()).await;
-    let hub = desk.senate().daemon.hub.clone();
+    let hub = desk.senate().daemon.admin.clone();
     let send_req = |body: &str| {
         let req = Request::Send {
             session: Laptop::session("s-codex"),
@@ -2069,7 +2067,7 @@ async fn sponsored_cross_committee_task_notifies_only_blocked_and_deduplicated_c
 
     let dir = tempfile::tempdir().unwrap();
     let (mut desk, _claude, copilot, _codex) = alices_machine(dir.path()).await;
-    let hub = desk.senate().daemon.hub.clone();
+    let hub = desk.senate().daemon.admin.clone();
 
     let mut watch = IpcClient::connect(&desk.paths.socket(), Duration::from_secs(2))
         .await
@@ -2260,7 +2258,7 @@ async fn pending_acceptance_and_downstream_mirror_e2e() {
     let live = desk.senate();
     let url = live.url.clone();
     let token = live.token.clone();
-    let hub = live.daemon.hub.clone();
+    let hub = live.daemon.admin.clone();
 
     let origin_req: SendReply = desk
         .ipc(Request::Send {
@@ -2425,7 +2423,7 @@ async fn pending_acceptance_and_downstream_mirror_e2e() {
 async fn delivered(desk: &Desk, body: &str) -> Vec<senate_core::Event> {
     desk.senate()
         .daemon
-        .hub
+        .admin
         .read(&committee(), senate_core::Seq::ZERO, 10_000)
         .await
         .unwrap()
@@ -2506,7 +2504,7 @@ async fn a_secretary_without_a_proxy_forwards_with_the_persons_one_shot_confirma
 
     let dir = tempfile::tempdir().unwrap();
     let (mut desk, _claude, copilot, _codex) = alices_machine(dir.path()).await;
-    let hub = desk.senate().daemon.hub.clone();
+    let hub = desk.senate().daemon.admin.clone();
     let app = desk
         .machine()
         .app_confirmations()
@@ -2701,7 +2699,7 @@ async fn an_already_forwarded_request_pushes_a_grant_in_its_existing_thread() {
 
     let dir = tempfile::tempdir().unwrap();
     let (mut desk, _claude, copilot, _codex) = alices_machine(dir.path()).await;
-    let hub = desk.senate().daemon.hub.clone();
+    let hub = desk.senate().daemon.admin.clone();
     let app = desk
         .machine()
         .app_confirmations()
@@ -2868,7 +2866,7 @@ async fn an_already_forwarded_request_is_authorized_by_proxy_or_by_the_person() 
 
     let dir = tempfile::tempdir().unwrap();
     let (mut desk, _claude, copilot, _codex) = alices_machine(dir.path()).await;
-    let hub = desk.senate().daemon.hub.clone();
+    let hub = desk.senate().daemon.admin.clone();
     let forward_only = |body: &'static str| {
         let (desk, copilot) = (&desk, &copilot);
         async move {

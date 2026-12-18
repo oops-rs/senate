@@ -11,7 +11,7 @@ use senate_bridge::ipc::{self, ClientError, Request, SessionSelector};
 use senate_core::secretary_work::{
     SecretaryWorkItem, SecretaryWorkOp, SecretaryWorkReply, SecretaryWorkUpdate, WorkThread,
 };
-use senate_core::{CommitteeId, EventId, Hub, Kind, Locale, NewEvent, Seq, StatusState, Step};
+use senate_core::{CommitteeId, EventId, Kind, Locale, NewEvent, Seq, StatusState, Step};
 
 async fn register(
     desk: &Desk,
@@ -127,7 +127,7 @@ async fn appointed_native_sessions_share_explicit_work_across_committees() {
         let opened = desk
             .senate()
             .daemon
-            .hub
+            .admin
             .append(NewEvent::new(
                 committee,
                 Kind::Note,
@@ -148,7 +148,7 @@ async fn appointed_native_sessions_share_explicit_work_across_committees() {
     ] {
         let agent = path(name);
         let committee = CommitteeId::new(id).unwrap();
-        let hub = desk.senate().daemon.hub.clone();
+        let hub = desk.senate().daemon.admin.clone();
         eventually_async(name, || async {
             hub.is_agent_connected(&committee, &agent)
                 .await
@@ -474,7 +474,7 @@ async fn an_offline_hook_only_secretary_gets_its_own_handoff_on_resume() {
         eventually_async(member, || async {
             desk.senate()
                 .daemon
-                .hub
+                .admin
                 .roster_now()
                 .owner_of(&agent)
                 .is_some()
@@ -597,7 +597,7 @@ async fn a_refusing_inbox_cannot_hide_a_different_sessions_handoff() {
         eventually_async(member, || async {
             desk.senate()
                 .daemon
-                .hub
+                .admin
                 .roster_now()
                 .owner_of(&agent)
                 .is_some()

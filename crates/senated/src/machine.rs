@@ -521,7 +521,7 @@ impl Machine {
                     .push(slot);
             }
             tracing::info!(
-                senate = %daemon.hub.senate_path(),
+                senate = %daemon.admin.senate_path().expect("hosted Senate path"),
                 dir = %p.key,
                 url = %daemon.base_url(),
                 speaker = %p.speaker,
@@ -539,10 +539,16 @@ impl Machine {
         let alone = senates
             .is_empty()
             .then(|| Supervisor::start(crate::empty_hub::empty(), vec![side]));
-        let uplink = match (uplink_plan, senates.first(), stores.first()) {
-            (Some(plan), Some(top), Some(store)) => Some(
-                uplink::Uplink::spawn(top.daemon.hub.clone(), store.clone(), plan)
-                    .map_err(|e| MachineError::Invalid(e.to_string()))?,
+        let uplink = match (uplink_plan, senates.first()) {
+            (Some(plan), Some(top)) => Some(
+                uplink::Uplink::spawn(
+                    top.daemon
+                        .admin
+                        .restrict(senate_server::Administration::Services)
+                        .expect("live service grant"),
+                    plan,
+                )
+                .map_err(|e| MachineError::Invalid(e.to_string()))?,
             ),
             _ => None,
         };
@@ -1241,7 +1247,7 @@ impl Component for NodeMachine {
 #[cfg(test)]
 mod tests {
 
-    use senate_core::{Hub, Name, SenatorName, SpeakerSeat};
+    use senate_core::{Name, SenatorName, SpeakerSeat};
 
     use super::*;
 
@@ -1271,6 +1277,10 @@ mod tests {
                     continue;
                 };
                 let event: EventFrame = serde_json::from_str(data)?;
+                // A metadata grant never carries a body, so the canaries
+                // alone cannot show a leak: no frame may name a committee
+                // outside the grant.
+                assert_ne!(event.committee_id.as_deref(), Some("hidden"), "{frame}");
                 if matches!(&event.event, Event::MessagePosted(message) if message.seq.0.get() == seq.0)
                 {
                     return Ok(event);
@@ -1301,7 +1311,7 @@ mod tests {
         let alice = Address::senior(&Name::new("alice")?);
         for committee in [&allowed, &denied] {
             top.daemon
-                .hub
+                .admin
                 .append(NewEvent::new(
                     committee.clone(),
                     Kind::Note,
@@ -1381,7 +1391,7 @@ mod tests {
         assert_eq!(receipt.caller.as_deref(), Some("Example Caller"));
         let event = top
             .daemon
-            .hub
+            .admin
             .read(&allowed, senate_core::Seq(receipt.seq.0 - 1), 1)
             .await?
             .remove(0);
@@ -1396,7 +1406,7 @@ mod tests {
             && item.event.from == event.from
             && item.event.body == event.body));
         top.daemon
-            .hub
+            .admin
             .append(
                 NewEvent::new(allowed.clone(), Kind::Answer, Address::Speaker, "reply")
                     .in_thread(receipt.seq),
@@ -1440,7 +1450,7 @@ mod tests {
         assert_eq!(send(&question).send().await?.status(), 409);
         for seq in open.into_iter().take(3) {
             top.daemon
-                .hub
+                .admin
                 .append(
                     NewEvent::new(allowed.clone(), Kind::Answer, Address::Speaker, "resolved")
                         .in_thread(seq),
@@ -1512,7 +1522,7 @@ mod tests {
         };
         for committee in [&visible, &hidden] {
             top.daemon
-                .hub
+                .admin
                 .append(append(committee.clone(), "bootstrap-canary"))
                 .await?;
         }
@@ -1639,8 +1649,8 @@ mod tests {
             )
             .await?;
         top.daemon
-            .hub
-            .append(append(hidden, "hidden-canary"))
+            .admin
+            .append(append(hidden.clone(), "hidden-canary"))
             .await?;
         let mut stream = resume(&issued.token).send().await?.error_for_status()?;
         let candidate: Preview = ipc
@@ -1662,6 +1672,19 @@ mod tests {
         };
         assert_eq!(message.line, None);
         assert_eq!(pong.committee_id.as_deref(), Some("visible"));
+        // Live, too: a change outside the grant reaches the stream as
+        // nothing; the next change inside it is the next frame.
+        top.daemon
+            .admin
+            .append(append(hidden.clone(), "hidden-canary"))
+            .await?;
+        let later = top
+            .daemon
+            .admin
+            .append(append(visible.clone(), "later"))
+            .await?;
+        let next = first_observed_event(&mut stream, later.event.seq, false).await?;
+        assert_eq!(next.committee_id.as_deref(), Some("visible"));
         let threaded: Snapshot = http
             .get(&state)
             .bearer_auth(&issued.token)
@@ -1674,6 +1697,8 @@ mod tests {
             !threaded.threads.is_empty(),
             "the bridge question contributes a thread row"
         );
+        let ids: Vec<_> = threaded.committees.iter().map(|c| c.id.as_str()).collect();
+        assert_eq!(ids, ["visible"]);
         assert_eq!(
             http.get(&state)
                 .bearer_auth("legacy-fixture-token")
@@ -1829,10 +1854,10 @@ mod tests {
         let claude: SenatorName = "claude".parse().unwrap();
         let alice = Name::new("alice").unwrap();
         assert_eq!(
-            top.daemon.hub.speaker_seat(),
+            top.daemon.admin.speaker_seat(),
             Some(&SpeakerSeat::Senator(claude.clone()))
         );
-        let roster = top.daemon.hub.roster().await.unwrap();
+        let roster = top.daemon.admin.roster().await.unwrap();
         assert_eq!(roster.owner_of(&claude), Some(&alice));
         assert!(roster.is_agent(&claude));
         let office = me.office.clone().expect("an office");
@@ -2004,7 +2029,7 @@ mod tests {
         assert_eq!(top.name.as_str(), "alice-desk");
         let me = top.local_api().unwrap().me().await.unwrap();
         assert_eq!(me.senate.as_str(), "alice-desk");
-        assert_eq!(top.daemon.hub.speaker_seat(), None);
+        assert_eq!(top.daemon.admin.speaker_seat(), None);
         // The person presides, and no one works the desk: it waits on her.
         let office = me.office.expect("an office");
         assert_eq!(office.speaker.to_string(), "senator::alice");
@@ -2033,7 +2058,7 @@ mod tests {
         assert_eq!(office.desk, std::slice::from_ref(&claude));
         // claude works the desk first, as the older single seat says.
         assert_eq!(
-            top.daemon.hub.speaker_seat(),
+            top.daemon.admin.speaker_seat(),
             Some(&SpeakerSeat::Senator(claude.clone()))
         );
         let marker = paths.hosted("top").join("OFFICE-NOTE");
@@ -2068,7 +2093,7 @@ mod tests {
             .await
             .unwrap();
         let top = machine.senate().unwrap();
-        let office = top.daemon.hub.office().expect("an office");
+        let office = top.daemon.admin.office().expect("an office");
         assert_eq!(office.speaker.to_string(), "senator::alice");
         let names: Vec<_> = office.desk.iter().map(ToString::to_string).collect();
         assert_eq!(names, ["codex", "claude"]);

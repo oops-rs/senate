@@ -84,6 +84,7 @@ name = "machine_secretary"
 required-features = ["builtin-speaker"]
 
 [dev-dependencies]
+sins = { workspace = true, features = ["fixture"] }
 axum.workspace = true
 senate-observe-protocol.workspace = true
 reqwest = { workspace = true }

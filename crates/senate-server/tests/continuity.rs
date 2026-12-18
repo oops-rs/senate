@@ -13,8 +13,8 @@ use reqwest::{Method, StatusCode};
 use senate_core::Locale;
 use senate_core::api::{Heartbeat, PresencePage, heartbeat_path, latest_checkpoint_path};
 use senate_core::{
-    Address, CheckpointFiles, CheckpointPayload, CheckpointRecord, CheckpointTrigger, Event, Hub,
-    Kind, NewEvent, PresencePayload, PresenceState, Seq, meta,
+    Address, CheckpointFiles, CheckpointPayload, CheckpointRecord, CheckpointTrigger, Event, Kind,
+    NewEvent, PresencePayload, PresenceState, Seq, meta,
 };
 use senate_log::{LogStore, MemoryStore};
 use serde_json::json;
@@ -111,7 +111,11 @@ async fn checkpoints_are_an_agents_own_and_the_latest_is_served() {
     assert_eq!(record.checkpoint.files.progress.as_deref(), Some("second"));
     let record: CheckpointRecord = latest("codex").await.unwrap().json().await.unwrap();
     assert_eq!(record.checkpoint.files.progress.as_deref(), Some("codex's"));
-    let hub = server.running.hub.clone();
+    let hub = server
+        .running
+        .admin()
+        .expect("test host administration")
+        .clone();
     assert_eq!(
         hub.latest_checkpoint(&committee(), &claude)
             .await
@@ -164,7 +168,7 @@ async fn beat(server: &TestServer, token: &str, agent: &str, cursor: u64) {
     assert_eq!(response.status(), StatusCode::NO_CONTENT);
 }
 
-async fn presence_events(hub: &dyn Hub) -> Vec<(PresencePayload, Event)> {
+async fn presence_events(hub: &senate_core::Admin) -> Vec<(PresencePayload, Event)> {
     hub.read(&committee(), Seq::ZERO, 500)
         .await
         .unwrap()
@@ -182,7 +186,7 @@ async fn first_agent_writes(server: &TestServer, agent: &str) {
     assert_eq!(response.status(), StatusCode::OK);
 }
 
-async fn states(hub: &dyn Hub) -> Vec<PresenceState> {
+async fn states(hub: &senate_core::Admin) -> Vec<PresenceState> {
     presence_events(hub)
         .await
         .into_iter()
@@ -197,7 +201,11 @@ async fn presence_goes_disconnected_absent_taken_over_and_back_online() {
         config.lease_secs = 2;
     })
     .await;
-    let hub = server.running.hub.clone();
+    let hub = server
+        .running
+        .admin()
+        .expect("test host administration")
+        .clone();
     let f = committee();
     let alice = path("claude");
     // The first agent to sit chairs the committee, and its seat is the one
@@ -302,7 +310,11 @@ async fn a_restart_restores_leases_without_writing_transitions() {
     let stream = first.stream_as(ALICE, Some("claude"), None, None).await;
     beat(&first, ALICE, "claude", 1).await;
     drop(stream);
-    let hub = first.running.hub.clone();
+    let hub = first
+        .running
+        .admin()
+        .expect("test host administration")
+        .clone();
     eventually("alice disconnected", || async {
         states(hub.as_ref()).await == [PresenceState::Disconnected]
     })
@@ -312,7 +324,11 @@ async fn a_restart_restores_leases_without_writing_transitions() {
     first.running.shutdown().await.unwrap();
 
     let second = TestServer::start_configured(store, configure).await;
-    let hub = second.running.hub.clone();
+    let hub = second
+        .running
+        .admin()
+        .expect("test host administration")
+        .clone();
     // Nobody touches the committee: its writer starts with the server, and
     // the restart itself writes nothing.
     tokio::time::sleep(Duration::from_millis(600)).await;
@@ -376,7 +392,7 @@ async fn store_with_old_beat(age_secs: i64) -> (Arc<dyn LogStore>, chrono::DateT
     (store, at)
 }
 
-async fn alice_now(hub: &dyn Hub) -> PresenceState {
+async fn alice_now(hub: &senate_core::Admin) -> PresenceState {
     hub.presence(&committee())
         .await
         .unwrap()
@@ -391,7 +407,11 @@ async fn alice_now(hub: &dyn Hub) -> PresenceState {
 async fn a_restart_within_the_grace_leaves_the_agent_online_and_writes_nothing() {
     let (store, _) = store_with_old_beat(30).await;
     let server = TestServer::start_configured(store, restart_config).await;
-    let hub = server.running.hub.clone();
+    let hub = server
+        .running
+        .admin()
+        .expect("test host administration")
+        .clone();
     assert_eq!(alice_now(hub.as_ref()).await, PresenceState::Online);
     assert!(presence_events(hub.as_ref()).await.is_empty());
     server.running.shutdown().await.unwrap();
@@ -401,7 +421,11 @@ async fn a_restart_within_the_grace_leaves_the_agent_online_and_writes_nothing()
 async fn a_restart_between_the_grace_and_the_lease_finds_the_agent_disconnected() {
     let (store, beat) = store_with_old_beat(300).await;
     let server = TestServer::start_configured(store, restart_config).await;
-    let hub = server.running.hub.clone();
+    let hub = server
+        .running
+        .admin()
+        .expect("test host administration")
+        .clone();
     // At once: the downtime counts, nothing waits for a tick or a window.
     assert_eq!(alice_now(hub.as_ref()).await, PresenceState::Disconnected);
     let events = presence_events(hub.as_ref()).await;
@@ -418,7 +442,11 @@ async fn a_restart_between_the_grace_and_the_lease_finds_the_agent_disconnected(
 async fn a_restart_beyond_the_lease_finds_the_agent_absent() {
     let (store, beat) = store_with_old_beat(14 * 60 + 600).await;
     let server = TestServer::start_configured(store, restart_config).await;
-    let hub = server.running.hub.clone();
+    let hub = server
+        .running
+        .admin()
+        .expect("test host administration")
+        .clone();
     assert_eq!(alice_now(hub.as_ref()).await, PresenceState::Absent);
     let events = presence_events(hub.as_ref()).await;
     assert_eq!(states(hub.as_ref()).await, [PresenceState::Absent]);
@@ -450,7 +478,11 @@ async fn a_logged_disconnect_becomes_absent_once_the_downtime_passes_the_lease()
         .await
         .unwrap();
     let server = TestServer::start_configured(store, restart_config).await;
-    let hub = server.running.hub.clone();
+    let hub = server
+        .running
+        .admin()
+        .expect("test host administration")
+        .clone();
     assert_eq!(
         states(hub.as_ref()).await,
         [PresenceState::Disconnected, PresenceState::Absent]
@@ -466,7 +498,11 @@ async fn restarting_again_writes_no_transition_twice() {
         let mut ids = Vec::new();
         for _ in 0..3 {
             let server = TestServer::start_configured(store.clone(), restart_config).await;
-            let hub = server.running.hub.clone();
+            let hub = server
+                .running
+                .admin()
+                .expect("test host administration")
+                .clone();
             tokio::time::sleep(Duration::from_millis(300)).await;
             ids = presence_events(hub.as_ref())
                 .await
@@ -510,7 +546,11 @@ async fn a_sqlite_store_restarts_into_what_the_clock_says() {
         let store: Arc<dyn LogStore> =
             Arc::new(senate_log::SqliteStore::open(&file).await.unwrap());
         let server = TestServer::start_configured(store, restart_config).await;
-        let hub = server.running.hub.clone();
+        let hub = server
+            .running
+            .admin()
+            .expect("test host administration")
+            .clone();
         assert_eq!(alice_now(hub.as_ref()).await, PresenceState::Disconnected);
         assert_eq!(states(hub.as_ref()).await, [PresenceState::Disconnected]);
         server.running.shutdown().await.unwrap();
@@ -535,7 +575,11 @@ async fn a_heartbeat_alone_does_not_identify_the_principal_on_reconnect() {
 async fn an_agent_that_reconnects_after_a_restart_is_online_again() {
     let (store, _) = store_with_old_beat(1000).await;
     let server = TestServer::start_configured(store, restart_config).await;
-    let hub = server.running.hub.clone();
+    let hub = server
+        .running
+        .admin()
+        .expect("test host administration")
+        .clone();
     assert_eq!(alice_now(hub.as_ref()).await, PresenceState::Absent);
     let _stream = server.stream_as(ALICE, Some("claude"), None, None).await;
     beat(&server, ALICE, "claude", 0).await;
@@ -556,7 +600,11 @@ async fn a_reassignment_is_the_servers_and_stands_until_handed_back() {
         config.lease_secs = 60;
     };
     let server = TestServer::start_configured(store.clone(), configure).await;
-    let hub = server.running.hub.clone();
+    let hub = server
+        .running
+        .admin()
+        .expect("test host administration")
+        .clone();
     let f = committee();
     let alice = path("claude");
     let bob = path("copilot");
@@ -599,7 +647,11 @@ async fn a_reassignment_is_the_servers_and_stands_until_handed_back() {
 
     // A restart too.
     let second = TestServer::start_configured(store, configure).await;
-    let hub = second.running.hub.clone();
+    let hub = second
+        .running
+        .admin()
+        .expect("test host administration")
+        .clone();
     beat(&second, ALICE, "claude", 2).await;
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert_eq!(states(hub.as_ref()).await, [PresenceState::Reassigned]);
@@ -669,7 +721,11 @@ async fn leave(server: &TestServer, token: &str, agent: &str, cursor: u64) {
 #[tokio::test]
 async fn a_paused_leave_is_absent_and_paused_at_once() {
     let server = TestServer::start_configured(Arc::new(MemoryStore::new()), restart_config).await;
-    let hub = server.running.hub.clone();
+    let hub = server
+        .running
+        .admin()
+        .expect("test host administration")
+        .clone();
     first_agent_writes(&server, "codex").await;
     beat(&server, ALICE, "claude", 0).await;
     let response = server
@@ -741,7 +797,11 @@ async fn a_paused_leave_is_absent_and_paused_at_once() {
 #[tokio::test]
 async fn an_agent_whose_bridge_says_it_left_is_disconnected_at_once() {
     let server = TestServer::start_configured(Arc::new(MemoryStore::new()), restart_config).await;
-    let hub = server.running.hub.clone();
+    let hub = server
+        .running
+        .admin()
+        .expect("test host administration")
+        .clone();
     first_agent_writes(&server, "codex").await;
     beat(&server, ALICE, "claude", 0).await;
     assert_eq!(alice_now(hub.as_ref()).await, PresenceState::Online);

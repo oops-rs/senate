@@ -1,11 +1,6 @@
 # Kernel consumer
 
-An independent host of the Senate kernel. It runs `senate-server` without
-the `http` feature over a SQLite log, starts it with
-`ServerBuilder::start_embedded` and calls it only through `EmbeddedClient`.
-It binds no listener and links no HTTP stack, no Machine and no model. It
-is its own Cargo workspace, outside the Senate workspace, and depends on
-`senate-server`, `senate-core` and `senate-log` by path.
+An independent consumer of SINS with SQLite. The default build uses only the embedded engine, without a network listener. The optional `http` feature exercises the paired Senate adapter over loopback. This is a separate Cargo workspace.
 
 [`tests/scenarios.rs`](tests/scenarios.rs) is what a host does:
 
@@ -32,46 +27,19 @@ is its own Cargo workspace, outside the Senate workspace, and depends on
 cargo test --locked --offline
 ```
 
-## Gaps found
+## Current boundary
 
-The consumer was first written against the API as it stood at `2d9f33c4`.
-It did not compile. `EmbeddedClient` had no `threads`, `memory` or
-`resolve_proposal`, so a host could not track delegated work, read memory or
-approve a proposal. These three are now shared typed operations in
-`senate-server`'s `ops`. The HTTP routes and the client call the same
-function, inside the same identification, request scope and writer
-admission. `tests/embedded.rs` runs them through both transports in one
-table.
+The SDK supports typed seat, task, memory, proposal and delegation operations.
+Use `Client::invoke` for a procedure and keep the owning Senate alive.
+The application controls credential verification. The writer rechecks
+authority when committing a change. HTTP handlers can add product guidance
+to a structured error. The parity suite is in
+[senate-server](../../crates/senate-server/tests/sins_parity.rs).
 
-With those in place, the scenario overflowed the test thread's stack. An
-`append` call's future was 45,792 bytes, and a host awaiting many calls in
-one task carries them inline. HTTP never showed this, because the server
-boxes each request. `EmbeddedClient` now boxes each operation, which brings
-an `append` future to 1,152 bytes.
+## Historical cost
 
-These remain, and the scenarios did not need them:
-
-- **Roster changes at run time.** People and agents come from the roster
-  the host starts with. Changing them later is `ServerHub::set_principals`,
-  which the client does not expose. A host restarts with the new roster.
-- **Joining and heartbeats.** An agent joins its committee only through a
-  heartbeat, which the client does not expose. A person's direct approval
-  still issues the chair's delegation budget. Delegated child tasks,
-  however, need both the chair and the worker to have joined, so an
-  embedded host cannot use them yet.
-- **Committee administration.** Visibility (private committees), explicit
-  seats, archive, seat policy and chair are HTTP routes only. An embedded
-  host cannot make a committee private, except by seeding the log before it
-  starts.
-- **Other reads and governance.** Search, brief, presence, cursors, listing
-  proposals, agendas, standing orders, conferences and joints are HTTP
-  routes only.
-- **Memory without a model.** Only the Speaker writes memory points. With
-  no built-in model, a host seats an agent Speaker that a person runs, as
-  `desk` is here. A Service Speaker is roadmap 04.1e, and Service dispatch
-  stays restricted.
-
-## Cost
+These measurements predate extraction into SINS. Run the comparison
+again on the desired version before drawing performance conclusions.
 
 Measured on local macOS (Darwin 27.2, Apple silicon) at the commit that
 adds this consumer, with the Senate workspace's release profile (`lto =

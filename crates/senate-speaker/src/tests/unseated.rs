@@ -7,11 +7,13 @@
 //! before.
 #![allow(clippy::unwrap_used)]
 
+use senate_core::hub::FixtureBackend as _;
+
 use std::sync::Arc;
 
 use senate_core::{
-    Account, Address, CommitteeId, CommitteeSeatAction, CommitteeSeatChange, Event, EventId, Hub,
-    Kind, Locale, Principal, Roster,
+    Account, Address, CommitteeId, CommitteeSeatAction, CommitteeSeatChange, Event, EventId, Kind,
+    Locale, Principal, Roster,
 };
 
 use super::hub::MemoryHub;

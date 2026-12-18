@@ -12,8 +12,7 @@ use common::*;
 use reqwest::{Method, StatusCode};
 use senate_core::api::MemoryResults;
 use senate_core::{
-    Address, DigestPayload, DigestPoint, DigestTrigger, Hub, Kind, MemoryPayload, NewEvent, Seq,
-    meta,
+    Address, DigestPayload, DigestPoint, DigestTrigger, Kind, MemoryPayload, NewEvent, Seq, meta,
 };
 use senate_log::{LogStore, MemoryStore};
 
@@ -83,7 +82,8 @@ async fn only_the_speaker_writes_points_and_only_people_correct_them() {
     assert_eq!(server.act_as(ALICE, "copilot").await, StatusCode::OK);
     let first = server
         .running
-        .hub
+        .admin()
+        .expect("test host administration")
         .append(point("Deploys happen at noon", &[1], &[]));
     let first = first.await.unwrap().event.seq.0;
 
@@ -148,7 +148,7 @@ async fn only_the_speaker_writes_points_and_only_people_correct_them() {
 async fn a_fresh_server_rebuilds_memory_from_the_log() {
     let store: Arc<dyn LogStore> = Arc::new(MemoryStore::new());
     let server = TestServer::start_with(store.clone(), None).await;
-    let hub = &server.running.hub;
+    let hub = server.running.admin().expect("test host administration");
     let noon = hub
         .append(point("Deploys happen at noon", &[1], &[]))
         .await
@@ -177,7 +177,14 @@ async fn a_fresh_server_rebuilds_memory_from_the_log() {
     assert_eq!(before, after);
     assert_eq!(after.0.len(), 1, "the superseded point is not in force");
     assert_eq!(
-        server.running.hub.brief(&committee()).await.unwrap().memory,
+        server
+            .running
+            .admin()
+            .expect("test host administration")
+            .brief(&committee())
+            .await
+            .unwrap()
+            .memory,
         brief_before
     );
     server.running.shutdown().await.unwrap();
@@ -192,7 +199,7 @@ async fn federation_search_limits_ranked_visible_points_and_preserves_local_sour
         config.roster.principals[1].committees = Some([committee()].into_iter().collect());
     })
     .await;
-    let hub = &server.running.hub;
+    let hub = server.running.admin().expect("test host administration");
     for (id, text) in [
         ("commons", "storage layout"),
         ("refund-v2", "storage"),

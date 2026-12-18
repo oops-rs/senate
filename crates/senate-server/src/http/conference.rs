@@ -5,32 +5,16 @@ use axum::extract::rejection::{JsonRejection, PathRejection, QueryRejection};
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::Response;
-use senate_core::api::{DEFAULT_PAGE, EventsPage, MAX_PAGE, StreamQuery};
-use senate_core::conference::{
+use sins::api::{EventsPage, StreamQuery};
+use sins::conference::{
     AdjournConferenceRequest, ConferenceDetail, ConferenceId, ConferenceList, ConferenceRsvpAction,
     ConferenceSummary, CreateConferenceRequest, PostConferenceEventRequest,
     PostConferenceEventResponse,
 };
-use senate_core::{Hub, SenatorName, Seq};
 
 use super::{
-    ApiFailure, AppState, CallerCommittee, Person, json_body, last_event_id, query,
-    reject_cursor_ahead, sse_response,
+    ApiFailure, AppState, CallerCommittee, Person, json_body, last_event_id, query, sse_response,
 };
-use crate::hub::ConferenceError;
-use crate::ops::feed;
-
-impl From<ConferenceError> for ApiFailure {
-    fn from(error: ConferenceError) -> Self {
-        match error {
-            ConferenceError::BadRequest(msg) => Self::bad_request(msg),
-            ConferenceError::Forbidden(msg) => Self::forbidden(msg),
-            ConferenceError::NotFound(msg) => Self::not_found(msg),
-            ConferenceError::Conflict(msg) => Self::conflict(msg),
-            ConferenceError::Hub(err) => err.into(),
-        }
-    }
-}
 
 fn conference_id(path: Result<Path<String>, PathRejection>) -> Result<ConferenceId, ApiFailure> {
     let Path(raw) = path.map_err(|e| ApiFailure::bad_request(e.body_text()))?;
@@ -43,26 +27,22 @@ pub(super) async fn create(
     caller: CallerCommittee,
     body: Result<Json<CreateConferenceRequest>, JsonRejection>,
 ) -> Result<(StatusCode, Json<ConferenceSummary>), ApiFailure> {
-    if let Some(src) = &caller.0
-        && state.hub.is_committee_private(src).await?
-    {
-        return Err(ApiFailure::forbidden(state.hub.locale().pick(
-            "私密委员会不能发起跨委员会会议。",
-            "Private committees cannot convene conferences.",
-        )));
-    }
-    let summary = state
-        .hub
-        .convene_conference(&person.0, json_body(body)?)
-        .await?;
-    Ok((StatusCode::CREATED, Json(summary)))
+    let value = crate::ops::conference::create(
+        state.ops,
+        person,
+        caller.0,
+        json_body(body).map_err(Into::into),
+    )
+    .await?;
+    Ok((StatusCode::CREATED, Json(value)))
 }
 
 pub(super) async fn list(
     State(state): State<AppState>,
     person: Person,
 ) -> Result<Json<ConferenceList>, ApiFailure> {
-    Ok(Json(state.hub.list_conferences(&person.0).await?))
+    let value = crate::ops::conference::list(state.ops, person).await?;
+    Ok(Json(value))
 }
 
 pub(super) async fn get(
@@ -70,36 +50,40 @@ pub(super) async fn get(
     person: Person,
     path: Result<Path<String>, PathRejection>,
 ) -> Result<Json<ConferenceDetail>, ApiFailure> {
-    let id = conference_id(path)?;
-    Ok(Json(state.hub.get_conference(&person.0, &id).await?))
+    let value = crate::ops::conference::get(state.ops, person, super::decode_path(path)).await?;
+    Ok(Json(value))
 }
 
 pub(super) async fn signoff(
     State(state): State<AppState>,
     person: Person,
     path: Result<Path<String>, PathRejection>,
-    body: Result<Json<senate_core::conference::SignoffRequest>, JsonRejection>,
+    body: Result<Json<sins::conference::SignoffRequest>, JsonRejection>,
 ) -> Result<Json<ConferenceSummary>, ApiFailure> {
-    Ok(Json(
-        state
-            .hub
-            .signoff_conference(&person.0, &conference_id(path)?, json_body(body)?)
-            .await?,
-    ))
+    let value = crate::ops::conference::signoff(
+        state.ops,
+        person,
+        super::decode_path(path),
+        json_body(body).map_err(Into::into),
+    )
+    .await?;
+    Ok(Json(value))
 }
 
 pub(super) async fn escalate(
     State(state): State<AppState>,
     person: Person,
     path: Result<Path<String>, PathRejection>,
-    body: Result<Json<senate_core::conference::EscalateOverdueRequest>, JsonRejection>,
+    body: Result<Json<sins::conference::EscalateOverdueRequest>, JsonRejection>,
 ) -> Result<Json<ConferenceSummary>, ApiFailure> {
-    Ok(Json(
-        state
-            .hub
-            .escalate_conference(&person.0, &conference_id(path)?, json_body(body)?.from)
-            .await?,
-    ))
+    let value = crate::ops::conference::escalate(
+        state.ops,
+        person,
+        super::decode_path(path),
+        json_body(body).map_err(Into::into),
+    )
+    .await?;
+    Ok(Json(value))
 }
 
 pub(super) async fn rsvp(
@@ -108,13 +92,14 @@ pub(super) async fn rsvp(
     path: Result<Path<String>, PathRejection>,
     body: Result<Json<ConferenceRsvpAction>, JsonRejection>,
 ) -> Result<Json<ConferenceSummary>, ApiFailure> {
-    let id = conference_id(path)?;
-    Ok(Json(
-        state
-            .hub
-            .rsvp_conference(&person.0, &id, json_body(body)?)
-            .await?,
-    ))
+    let value = crate::ops::conference::rsvp(
+        state.ops,
+        person,
+        super::decode_path(path),
+        json_body(body).map_err(Into::into),
+    )
+    .await?;
+    Ok(Json(value))
 }
 
 pub(super) async fn start(
@@ -122,8 +107,8 @@ pub(super) async fn start(
     person: Person,
     path: Result<Path<String>, PathRejection>,
 ) -> Result<Json<ConferenceSummary>, ApiFailure> {
-    let id = conference_id(path)?;
-    Ok(Json(state.hub.start_conference(&person.0, &id).await?))
+    let value = crate::ops::conference::start(state.ops, person, super::decode_path(path)).await?;
+    Ok(Json(value))
 }
 
 pub(super) async fn post_event(
@@ -132,22 +117,17 @@ pub(super) async fn post_event(
     path: Result<Path<String>, PathRejection>,
     body: Result<Json<PostConferenceEventRequest>, JsonRejection>,
 ) -> Result<Json<PostConferenceEventResponse>, ApiFailure> {
-    let id = conference_id(path)?;
-    Ok(Json(
-        state
-            .hub
-            .post_conference_event(&person.0, &id, json_body(body)?)
-            .await?,
-    ))
+    let value = crate::ops::conference::post_event(
+        state.ops,
+        person,
+        super::decode_path(path),
+        json_body(body).map_err(Into::into),
+    )
+    .await?;
+    Ok(Json(value))
 }
 
-#[derive(serde::Deserialize)]
-pub(super) struct RoomEventsQuery {
-    #[serde(default)]
-    after: Seq,
-    limit: Option<usize>,
-    senator: SenatorName,
-}
+use crate::ops::conference::RoomEventsQuery;
 
 pub(super) async fn events(
     State(state): State<AppState>,
@@ -155,25 +135,14 @@ pub(super) async fn events(
     path: Result<Path<String>, PathRejection>,
     params: Result<Query<RoomEventsQuery>, QueryRejection>,
 ) -> Result<Json<EventsPage>, ApiFailure> {
-    let id = conference_id(path)?;
-    let params = query(params)?;
-    state
-        .hub
-        .authorize_conference_stream(&person.0, &id, Some(&params.senator))
-        .await?;
-    let committee = id.as_committee_id();
-    let limit = params.limit.unwrap_or(DEFAULT_PAGE).clamp(1, MAX_PAGE);
-    let mut events = state.hub.read(&committee, params.after, limit + 1).await?;
-    state
-        .hub
-        .authorize_conference_stream(&person.0, &id, Some(&params.senator))
-        .await?;
-    if events.is_empty() {
-        reject_cursor_ahead(&state, &committee, params.after).await?;
-    }
-    let has_more = events.len() > limit;
-    events.truncate(limit);
-    Ok(Json(EventsPage { events, has_more }))
+    let value = crate::ops::conference::events(
+        state.ops,
+        person,
+        super::decode_path(path),
+        query(params).map_err(Into::into),
+    )
+    .await?;
+    Ok(Json(value))
 }
 
 pub(super) async fn stream(
@@ -183,32 +152,15 @@ pub(super) async fn stream(
     params: Result<Query<StreamQuery>, QueryRejection>,
     headers: HeaderMap,
 ) -> Result<Response, ApiFailure> {
-    let id = conference_id(path)?;
-    let params = query(params)?;
-    state
-        .hub
-        .authorize_conference_stream(&person.0, &id, params.senator.as_ref())
-        .await?;
-    let stream_id = id.as_committee_id();
-    let after = last_event_id(&headers)?.unwrap_or(params.after);
-    reject_cursor_ahead(&state, &stream_id, after).await?;
-    // Conference seats are independent of committee presence.
-    let live = state
-        .hub
-        .open_stream(&stream_id, None, Some(&person.0))
-        .await?;
-    Ok(sse_response(feed::feed(
-        state.hub.clone(),
-        stream_id,
-        live,
-        after,
-        state.ping_every,
-        feed::Access::Conference {
-            person: person.0,
-            id,
-            senator: params.senator,
-        },
-    )))
+    let feed = crate::ops::conference::stream(
+        state.ops,
+        conference_id(path)?,
+        person,
+        query(params)?,
+        last_event_id(&headers).map_err(Into::into),
+    )
+    .await?;
+    Ok(sse_response(feed))
 }
 
 pub(super) async fn adjourn(
@@ -217,11 +169,12 @@ pub(super) async fn adjourn(
     path: Result<Path<String>, PathRejection>,
     body: Result<Json<AdjournConferenceRequest>, JsonRejection>,
 ) -> Result<Json<ConferenceSummary>, ApiFailure> {
-    let id = conference_id(path)?;
-    Ok(Json(
-        state
-            .hub
-            .adjourn_conference(&person.0, &id, json_body(body)?)
-            .await?,
-    ))
+    let value = crate::ops::conference::adjourn(
+        state.ops,
+        person,
+        super::decode_path(path),
+        json_body(body).map_err(Into::into),
+    )
+    .await?;
+    Ok(Json(value))
 }

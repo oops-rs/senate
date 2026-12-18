@@ -2,7 +2,7 @@
 //! on basis.
 //!
 //! The Speaker is the only voice on the chat platform. It reads the log
-//! through [`senate_core::Hub`] in `seq` order per committee (named cursor
+//! through `Admin` in `seq` order per committee (named cursor
 //! [`CURSOR`], `speaker`) and:
 //!
 //! - **interprets** a platform `chat` addressed to it with its [`Brain`], or
@@ -58,7 +58,7 @@
 //!   <instruction>`, restated and confirmed, runs a [`senate_work::Runner`]
 //!   from that agent's checkpoint on a Speaker branch, and opens the PR with
 //!   a [`senate_work::Forge`]; `/reassign <from> <to>` hands one agent's work
-//!   to another through [`Hub::reassign`](senate_core::Hub::reassign).
+//!   to another through `Admin::reassign`.
 //!
 //! Guests (a chat participant not on the roster, a caller from outside) may
 //! ask and be answered, but nothing they say changes state.
@@ -67,7 +67,7 @@
 //! [`Locale`](senate_core::Locale) ([`SpeakerConfig::locale_of`]); commands
 //! and confirmation words are understood in Chinese and English always.
 //!
-//! The roster comes from [`Hub::roster`](senate_core::Hub::roster): who is a
+//! The roster comes from `Admin::roster`: who is a
 //! person and who an agent, and the person each agent's seat records as
 //! running it. Names are flat (`alice`, `claude`); nothing here reads an
 //! owner out of a name.
@@ -79,7 +79,7 @@
 //!
 //! ```no_run
 //! # async fn wire(
-//! #     hub: std::sync::Arc<dyn senate_core::Hub>,
+//! #     hub: std::sync::Arc<senate_core::Admin>,
 //! #     surface: std::sync::Arc<dyn senate_core::ChatSurface>,
 //! #     unbound_rx: tokio::sync::mpsc::Receiver<senate_core::UnboundMention>,
 //! #     config: senate_speaker::SpeakerConfig,

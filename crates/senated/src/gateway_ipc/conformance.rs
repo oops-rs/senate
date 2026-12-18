@@ -159,8 +159,7 @@ async fn serve(capabilities: &'static [&'static str]) -> Served {
     let surface = gateway.mount().unwrap().surface;
     let handler = Arc::new(InboundHandler::new(
         gateway,
-        daemon.hub(),
-        store,
+        daemon.admin(),
         "chat".into(),
         surface.clone(),
         Locale::En,

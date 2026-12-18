@@ -119,6 +119,7 @@
 //! the next push says how many. Ended and stale sessions, and delivered
 //! items, are forgotten after 7 days.
 
+use senate_core::BriefMarkdown as _;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -2147,9 +2148,11 @@ impl Shared {
             .with_person_names(self.person_names())
             .with_office(self.office())
             .with_unsafe_ignore_execution_auth(self.unsafe_ignore_execution_auth());
-        if let Ok(user) = SenatorName::new(self.config.person.clone()) {
-            reader = reader.with_user(user);
-        }
+        // person_kind defaults to Person for legacy routing. Do not label
+        // messages as human instructions before the first /v1/me response.
+        let known = lock(&self.senate).is_some();
+        reader =
+            reader.with_principal(&self.config.person, known.then(|| *lock(&self.person_kind)));
         for (committee, chair) in self.known_chairs() {
             reader = reader.with_chair(committee, chair);
         }

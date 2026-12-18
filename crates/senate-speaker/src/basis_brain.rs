@@ -17,7 +17,7 @@
 //!   (`FileToolProfile::None`), no delegation, and
 //!   `ToolRoster::only(["log_read", "log_search"])`: the model can read the
 //!   committee's log and nothing else.
-//! - Two native tools over the [`Hub`], bound to that one committee.
+//! - Two native tools over the `Admin`, bound to that one committee.
 //!
 //! - Seven more read-only native tools for agent mode (`committee_brief`,
 //!   `committee_status`, `presence`, `tasks`, `checkpoint`,
@@ -124,7 +124,7 @@ use basis::{
     RunReport, RunSpec, Runtime, RuntimeBuilder, ShellAccess, SystemPrompt, ToolRoster,
     TurnOptions, Workspace,
 };
-use senate_core::{Brief, CommitteeId, Hub, Locale, TriagePayload};
+use senate_core::{Brief, CommitteeId, Locale, TriagePayload};
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -211,7 +211,7 @@ pub type ModelRecipe = Arc<dyn Fn(&ModelSettings) -> Result<RuntimeBuilder, Stri
 type Opened = HashMap<String, Arc<Workspace>>;
 
 pub struct BasisBrain {
-    hub: Arc<dyn Hub>,
+    hub: Arc<senate_core::Admin>,
     /// The configuration per committee, re-read by the engine.
     secretary: Arc<SecretaryConfigs>,
     config: Config,
@@ -228,7 +228,7 @@ impl BasisBrain {
     /// credential from `config`'s model keys, else basis's usual
     /// environment and global config (`ANTHROPIC_API_KEY`, `BASIS_BASE_URL`,
     /// …), durable history under `<data_dir>/speaker/history`.
-    pub fn new(config: &SpeakerConfig, hub: Arc<dyn Hub>) -> Self {
+    pub fn new(config: &SpeakerConfig, hub: Arc<senate_core::Admin>) -> Self {
         Self::on_secretary(Arc::new(SecretaryConfigs::fixed(config.clone())), hub)
     }
 
@@ -236,7 +236,7 @@ impl BasisBrain {
     /// committee: each committee's model is built from its `[model]`
     /// ([`basis_runtime`]), with durable history under
     /// `<data_dir>/speaker/history`.
-    pub fn on_secretary(secretary: Arc<SecretaryConfigs>, hub: Arc<dyn Hub>) -> Self {
+    pub fn on_secretary(secretary: Arc<SecretaryConfigs>, hub: Arc<senate_core::Admin>) -> Self {
         Self::on_secretary_with(secretary, hub, None)
     }
 
@@ -244,13 +244,13 @@ impl BasisBrain {
     /// no provider retries, so a check fails with the provider's own reason
     /// (a refused connection, a rejected request) rather than a deadline
     /// spent retrying it.
-    pub fn for_probe(secretary: Arc<SecretaryConfigs>, hub: Arc<dyn Hub>) -> Self {
+    pub fn for_probe(secretary: Arc<SecretaryConfigs>, hub: Arc<senate_core::Admin>) -> Self {
         Self::on_secretary_with(secretary, hub, Some(0))
     }
 
     fn on_secretary_with(
         secretary: Arc<SecretaryConfigs>,
-        hub: Arc<dyn Hub>,
+        hub: Arc<senate_core::Admin>,
         retries: Option<usize>,
     ) -> Self {
         let speaker_dir = secretary.effective(None).speaker.speaker_dir();
@@ -277,7 +277,11 @@ impl BasisBrain {
     /// A Brain on runtimes `recipe` makes (tests, or a host with its own
     /// provider), on one fixed configuration. Opens nothing until the first
     /// call.
-    pub fn with_runtime(config: &SpeakerConfig, hub: Arc<dyn Hub>, recipe: RuntimeRecipe) -> Self {
+    pub fn with_runtime(
+        config: &SpeakerConfig,
+        hub: Arc<senate_core::Admin>,
+        recipe: RuntimeRecipe,
+    ) -> Self {
         Self::with_models(
             Arc::new(SecretaryConfigs::fixed(config.clone())),
             hub,
@@ -289,7 +293,7 @@ impl BasisBrain {
     /// `recipe` makes from each committee's model.
     pub fn with_models(
         secretary: Arc<SecretaryConfigs>,
-        hub: Arc<dyn Hub>,
+        hub: Arc<senate_core::Admin>,
         recipe: ModelRecipe,
     ) -> Self {
         Self {

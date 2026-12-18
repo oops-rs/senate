@@ -5,6 +5,7 @@ mod common;
 #[path = "support/work_call.rs"]
 mod work_call;
 
+use senate_core::BriefMarkdown as _;
 use std::sync::Arc;
 
 use common::*;
@@ -16,7 +17,7 @@ use senate_core::secretary_work::{
 };
 use senate_core::{
     Address, CommitteeId, CommitteeVisibility, DigestPayload, DigestPoint, DigestTrigger, EventId,
-    Hub, Kind, Locale, MemoryPayload, NewEvent, Seq, meta,
+    Kind, Locale, MemoryPayload, NewEvent, Seq, meta,
 };
 use senate_log::SqliteStore;
 use senate_server::ServerConfig;
@@ -94,10 +95,17 @@ async fn builtin_disabled_memory_digest_and_brief_top_vertical_slice_with_human_
         EventId::new(),
         "Make secret-vault private".into(),
     );
-    server.running.hub.append(make_private).await.unwrap();
     server
         .running
-        .hub
+        .admin()
+        .expect("test host administration")
+        .append(make_private)
+        .await
+        .unwrap();
+    server
+        .running
+        .admin()
+        .expect("test host administration")
         .append(NewEvent::new(
             secret.clone(),
             Kind::Decision,
@@ -111,7 +119,8 @@ async fn builtin_disabled_memory_digest_and_brief_top_vertical_slice_with_human_
     // on `orchard` with Built-in completely disabled.
     let q = server
         .running
-        .hub
+        .admin()
+        .expect("test host administration")
         .append(
             NewEvent::new(
                 orchard.clone(),
@@ -125,7 +134,8 @@ async fn builtin_disabled_memory_digest_and_brief_top_vertical_slice_with_human_
         .unwrap();
     let ans = server
         .running
-        .hub
+        .admin()
+        .expect("test host administration")
         .append(
             NewEvent::new(
                 orchard.clone(),
@@ -140,7 +150,8 @@ async fn builtin_disabled_memory_digest_and_brief_top_vertical_slice_with_human_
         .unwrap();
     let dec = server
         .running
-        .hub
+        .admin()
+        .expect("test host administration")
         .append(NewEvent::new(
             orchard.clone(),
             Kind::Decision,
@@ -151,7 +162,13 @@ async fn builtin_disabled_memory_digest_and_brief_top_vertical_slice_with_human_
         .unwrap();
 
     // Base Brief works immediately with ZERO model calls and no BriefTop yet!
-    let base_brief = server.running.hub.brief(&orchard).await.unwrap();
+    let base_brief = server
+        .running
+        .admin()
+        .expect("test host administration")
+        .brief(&orchard)
+        .await
+        .unwrap();
     assert!(base_brief.top.is_none());
     assert_eq!(base_brief.decisions.len(), 1);
     let base_md = base_brief.to_markdown(Locale::En, 8_000);
@@ -160,7 +177,8 @@ async fn builtin_disabled_memory_digest_and_brief_top_vertical_slice_with_human_
     // 2. Senate discovers due MemoryDigest + BriefTop tasks independently (zero Built-in!).
     let discovered = server
         .running
-        .hub
+        .admin()
+        .expect("test host administration")
         .scan_due_memory_tasks(None, DigestTrigger::Quiet)
         .await
         .unwrap();
@@ -330,7 +348,8 @@ async fn builtin_disabled_memory_digest_and_brief_top_vertical_slice_with_human_
     // 4. Verify memory_search and Brief read the persisted Digest, MemoryPoints, and BriefTop!
     let hits = server
         .running
-        .hub
+        .admin()
+        .expect("test host administration")
         .memory_search(&orchard, "WAL crash", 10, false)
         .await
         .unwrap();
@@ -344,7 +363,13 @@ async fn builtin_disabled_memory_digest_and_brief_top_vertical_slice_with_human_
         hits[0].point.text,
         "SQLite WAL recovery passed 8 crash states"
     );
-    let brief_after = server.running.hub.brief(&orchard).await.unwrap();
+    let brief_after = server
+        .running
+        .admin()
+        .expect("test host administration")
+        .brief(&orchard)
+        .await
+        .unwrap();
     assert_eq!(brief_after.memory.len(), 2);
     let top = brief_after.top.as_ref().unwrap();
     assert_eq!(top.through, Some(dec.event.seq));
@@ -359,7 +384,8 @@ async fn builtin_disabled_memory_digest_and_brief_top_vertical_slice_with_human_
     // blocks late model results and prevents resurrecting deleted facts!
     let pg_hit = server
         .running
-        .hub
+        .admin()
+        .expect("test host administration")
         .memory_search(&orchard, "Postgres", 10, false)
         .await
         .unwrap();
@@ -368,7 +394,8 @@ async fn builtin_disabled_memory_digest_and_brief_top_vertical_slice_with_human_
 
     let dec2 = server
         .running
-        .hub
+        .admin()
+        .expect("test host administration")
         .append(NewEvent::new(
             orchard.clone(),
             Kind::Decision,
@@ -377,7 +404,13 @@ async fn builtin_disabled_memory_digest_and_brief_top_vertical_slice_with_human_
         ))
         .await
         .unwrap();
-    let stale_brief = server.running.hub.brief(&orchard).await.unwrap();
+    let stale_brief = server
+        .running
+        .admin()
+        .expect("test host administration")
+        .brief(&orchard)
+        .await
+        .unwrap();
     assert!(stale_brief.top.as_ref().unwrap().stale);
     assert!(
         stale_brief
@@ -388,7 +421,8 @@ async fn builtin_disabled_memory_digest_and_brief_top_vertical_slice_with_human_
     // Discover the next window (covering dec2) and have SEC1 claim it BEFORE human edits memory.
     let next_tasks = server
         .running
-        .hub
+        .admin()
+        .expect("test host administration")
         .scan_due_memory_tasks(Some(&orchard), DigestTrigger::Quiet)
         .await
         .unwrap();
@@ -414,7 +448,8 @@ async fn builtin_disabled_memory_digest_and_brief_top_vertical_slice_with_human_
     // Human corrects `wal_seq` and deletes `pg_seq`!
     server
         .running
-        .hub
+        .admin()
+        .expect("test host administration")
         .append(
             NewEvent::new(
                 orchard.clone(),
@@ -435,7 +470,8 @@ async fn builtin_disabled_memory_digest_and_brief_top_vertical_slice_with_human_
         .unwrap();
     server
         .running
-        .hub
+        .admin()
+        .expect("test host administration")
         .append(
             NewEvent::new(
                 orchard.clone(),
@@ -483,7 +519,8 @@ async fn builtin_disabled_memory_digest_and_brief_top_vertical_slice_with_human_
     // (advancing watermark cleanly without duplicating or overriding human edits).
     let refreshed = server
         .running
-        .hub
+        .admin()
+        .expect("test host administration")
         .scan_due_memory_tasks(Some(&orchard), DigestTrigger::Quiet)
         .await
         .unwrap();
@@ -497,7 +534,8 @@ async fn builtin_disabled_memory_digest_and_brief_top_vertical_slice_with_human_
     // 6. Restart server on the same SQLite DB: zero duplicate tasks or digest writes!
     let events_before_restart = server
         .running
-        .hub
+        .admin()
+        .expect("test host administration")
         .read(&orchard, Seq::ZERO, 100)
         .await
         .unwrap();
@@ -515,7 +553,8 @@ async fn builtin_disabled_memory_digest_and_brief_top_vertical_slice_with_human_
     .await;
     let post_restart_scan = restarted
         .running
-        .hub
+        .admin()
+        .expect("test host administration")
         .scan_due_memory_tasks(Some(&orchard), DigestTrigger::Daily)
         .await
         .unwrap();
@@ -527,7 +566,8 @@ async fn builtin_disabled_memory_digest_and_brief_top_vertical_slice_with_human_
     );
     let events_after_restart = restarted
         .running
-        .hub
+        .admin()
+        .expect("test host administration")
         .read(&orchard, Seq::ZERO, 100)
         .await
         .unwrap();
@@ -540,7 +580,8 @@ async fn builtin_disabled_memory_digest_and_brief_top_vertical_slice_with_human_
     assert!(
         restarted
             .running
-            .hub
+            .admin()
+            .expect("test host administration")
             .memory_search(&orchard, "Postgres", 10, false)
             .await
             .unwrap()
@@ -549,7 +590,8 @@ async fn builtin_disabled_memory_digest_and_brief_top_vertical_slice_with_human_
     );
     let final_wal = restarted
         .running
-        .hub
+        .admin()
+        .expect("test host administration")
         .memory_search(&orchard, "Darwin", 10, false)
         .await
         .unwrap();
@@ -610,7 +652,8 @@ async fn backlog_exceeding_digest_window_batches_oldest_first_without_skipping_e
         };
         let ev = server
             .running
-            .hub
+            .admin()
+            .expect("test host administration")
             .append(NewEvent::new(
                 orchard.clone(),
                 Kind::Answer,
@@ -627,7 +670,8 @@ async fn backlog_exceeding_digest_window_batches_oldest_first_without_skipping_e
     let offered = poll_digest(&server, &orchard).await;
     let batch1_tasks = server
         .running
-        .hub
+        .admin()
+        .expect("test host administration")
         .scan_due_memory_tasks(Some(&orchard), DigestTrigger::Daily)
         .await
         .unwrap();
@@ -645,7 +689,8 @@ async fn backlog_exceeding_digest_window_batches_oldest_first_without_skipping_e
     let key1 = batch1.through_seq.to_string();
     let pre_digest = server
         .running
-        .hub
+        .admin()
+        .expect("test host administration")
         .append(
             NewEvent::new(
                 orchard.clone(),
@@ -676,7 +721,8 @@ async fn backlog_exceeding_digest_window_batches_oldest_first_without_skipping_e
         .unwrap();
     server
         .running
-        .hub
+        .admin()
+        .expect("test host administration")
         .append(
             NewEvent::new(
                 orchard.clone(),
@@ -759,7 +805,8 @@ async fn backlog_exceeding_digest_window_batches_oldest_first_without_skipping_e
     assert!(
         server
             .running
-            .hub
+            .admin()
+            .expect("test host administration")
             .scan_due_memory_tasks(Some(&orchard), DigestTrigger::Daily)
             .await
             .unwrap()
@@ -767,7 +814,13 @@ async fn backlog_exceeding_digest_window_batches_oldest_first_without_skipping_e
     );
 
     // Verify partial recovery wrote point #1 without duplicating the digest or point #0!
-    let brief = server.running.hub.brief(&orchard).await.unwrap();
+    let brief = server
+        .running
+        .admin()
+        .expect("test host administration")
+        .brief(&orchard)
+        .await
+        .unwrap();
     assert_eq!(brief.memory.len(), 2);
     assert!(
         brief

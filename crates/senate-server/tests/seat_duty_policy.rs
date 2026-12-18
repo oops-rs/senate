@@ -13,10 +13,9 @@ use std::sync::Arc;
 
 use common::*;
 use reqwest::{Method, StatusCode};
+use senate_core::EventId;
 use senate_core::api::{self, CommitteeSeatInfo, Me, SetCommitteeSeat};
-use senate_core::{
-    Address, CommitteeSeatAction, DutyPayload, EventId, Hub as _, Kind, NewEvent, SeatDutyPolicy,
-};
+use senate_core::{Address, CommitteeSeatAction, DutyPayload, Kind, NewEvent, SeatDutyPolicy};
 use senate_log::{LogStore, MemoryStore};
 use senate_server::ServerConfig;
 
@@ -65,7 +64,8 @@ fn duty(from: Address, senator: &str, text: &str) -> NewEvent {
 async fn duty_of(server: &TestServer, senator: &str) -> Option<String> {
     server
         .running
-        .hub
+        .admin()
+        .expect("test host administration")
         .duties(&committee())
         .await
         .unwrap()
@@ -227,7 +227,13 @@ async fn require_refuses_a_new_agent_seat_without_a_duty() {
     refused(server.try_stream(BOB, Some("claude"), Some(0), None).await).await;
     refused(join(&server, BOB, "claude", None).await).await;
     // Nothing of it reached the committee.
-    let page = server.running.hub.presence(&committee()).await.unwrap();
+    let page = server
+        .running
+        .admin()
+        .expect("test host administration")
+        .presence(&committee())
+        .await
+        .unwrap();
     assert!(page.agents.is_empty(), "{:?}", page.agents);
 
     // A peek takes no seat, and neither does leaving.
@@ -353,7 +359,7 @@ async fn require_lets_a_seat_already_there_reconnect_without_a_duty() {
                 StatusCode::NO_CONTENT
             );
         }
-        let hub = &server.running.hub;
+        let hub = server.running.admin().expect("test host administration");
         eventually("the seats are in the log", || async {
             hub.presence(&committee()).await.unwrap().agents.len() == 3
         })
@@ -445,6 +451,7 @@ async fn require_refuses_in_the_servers_language() {
     server.append("hello").await;
     let message = refused(server.heartbeat(BOB, "claude").await).await;
     assert!(message.contains("还没有职责"), "{message}");
+    assert!(message.contains("senate join"), "{message}");
     assert!(message.contains("<仓库/模块> + <具体工作>"), "{message}");
     assert!(
         message.contains("commons / 飞书审批私信与重启对账"),
