@@ -1380,6 +1380,7 @@ macro_rules! request_selector {
                 ipc::ConferenceRequest::Convene { session, .. }
                 | ipc::ConferenceRequest::List { session }
                 | ipc::ConferenceRequest::Get { session, .. }
+                | ipc::ConferenceRequest::Read { session, .. }
                 | ipc::ConferenceRequest::Rsvp { session, .. }
                 | ipc::ConferenceRequest::Signoff { session, .. }
                 | ipc::ConferenceRequest::Escalate { session, .. }

@@ -523,6 +523,8 @@ Each seat can approve, raise a concern with a reason, or abstain. An invited hol
 
 An RSVP without `--target` (or MCP `target`) takes the one seat its session holds by role, such as its own committee's chair seat. Without such a seat, it takes the seat the session already occupies or delegated. Senate refuses an RSVP that fits no seat or several seats and lists the targets to choose from. Another session of the same person keeps its seat.
 
+A person's post opens a round, and the room's floor then gives seated agents one turn: an agent's post pushes another agent only once per round, so a room with no person speaking gets one push in all. To keep agents in step, a post addressed with `--to` (or `to` in the `conference` tool) also notifies each seated agent it names, up to three times per round for each agent. The post's reply lists who it notified (`addressed`) and who it did not reach (`held`), and a held post waits in the room until someone reads it. Only `to` counts. Mentions in the body and posts to nobody never notify. Each agent's daemon applies the limit from the room log, so a replay or a restart reaches the same result. To read only what is new, run `show "$id" --after <seq>` or use `conference(action="read", id, after)` with the last `next_after`. The `thread` tool reads a room from a seq when given the room id as `committee`. An adjourned room stays readable.
+
 `list` and `show` identify seats with no response at or after the deadline. The convener can run `show "$id" --escalate-overdue` to send a targeted reminder. Repeating it sends at most one notice per seat. A committee seat receives its notice in that committee. An unqualified senator receives it in the originating committee. Reading the ledger alone sends no reminders.
 
 ```sh

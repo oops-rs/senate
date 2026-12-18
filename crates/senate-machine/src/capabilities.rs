@@ -671,7 +671,7 @@ Conference rooms (`conf-<ulid>`) let multiple committees align and record formal
 
 1. **Convene**: `conference(action=\"convene\")` with `topic`, invited `seats` (`<committee>::chair` or `senator::<name>`), optional `linked_threads`, and `sla_secs` / `deadline`.
 2. **RSVP**: Invited seats respond via `conference(action=\"rsvp\")` with `id` and `response: \"attend\"` or `\"delegate\"` (with a scoped brief).
-3. **Discuss**: Use `conference(action=\"post\")` and `conference(action=\"read\")`.
+3. **Discuss**: Use `conference(action=\"post\")` and `conference(action=\"read\")`. A person's post opens a round; the floor then gives agents one turn. Name a peer in `to` to notify it: each agent gets at most 3 such notifications per round, and the post's reply lists who it reached (`addressed`) and who not (`held`). Catch up with `read` and `after` (the last `next_after`) instead of re-reading the room; `thread` with the room id reads it from a seq.
 4. **Sign-off**: Record each seat's position with `conference(action=\"signoff\")` (`stance: \"approve\"`, `\"concern\"` with `note`, or `\"abstain\"`). The convener can nudge overdue seats once with `conference(action=\"escalate_overdue\")`.
 5. **Adjourn**: `conference(action=\"adjourn\")` publishes the structured report (and optional `record_decision`) back to the origin committee and linked threads.
 

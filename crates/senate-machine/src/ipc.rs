@@ -3120,6 +3120,15 @@ pub enum ConferenceRequest {
         session: SessionSelector,
         id: senate_core::ConferenceId,
     },
+    /// The room's summary and only its events after `after`
+    /// ([`ConferenceCatchUp`]).
+    Read {
+        #[serde(default)]
+        session: SessionSelector,
+        id: senate_core::ConferenceId,
+        #[serde(default)]
+        after: Seq,
+    },
     Rsvp {
         #[serde(default)]
         session: SessionSelector,
@@ -3638,6 +3647,45 @@ impl SecretaryProblems {
             .and_then(|text| serde_json::from_str(&text).ok())
             .unwrap_or_default()
     }
+}
+
+/// A conference room caught up from `after` ([`ConferenceRequest::Read`]):
+/// its summary (seats, floor, sign-offs) and only the events after `after`,
+/// oldest first. A superset of [`senate_core::ConferenceDetail`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ConferenceCatchUp {
+    #[serde(flatten)]
+    pub summary: senate_core::ConferenceSummary,
+    #[serde(default)]
+    pub events: Vec<Event>,
+    /// The seq read after.
+    #[serde(default)]
+    pub after: Seq,
+    /// Pass as `after` next time: the last seq returned, else `after`.
+    #[serde(default)]
+    pub next_after: Seq,
+    /// More events follow `next_after`.
+    #[serde(default)]
+    pub has_more: bool,
+}
+
+/// A conference post's result ([`ConferenceRequest::Post`]): the server's
+/// answer, and which agents its `to` reaches as addressed notifications
+/// under Senate's bound ([`crate::conference_floor`]). A superset of
+/// [`senate_core::PostConferenceEventResponse`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ConferencePosted {
+    #[serde(flatten)]
+    pub response: senate_core::PostConferenceEventResponse,
+    /// Seated agents named in `to` that the post notifies, beyond the
+    /// floor's `push_targets`.
+    #[serde(default)]
+    pub addressed: Vec<Address>,
+    /// Seated agents named in `to` that the post does not reach: their
+    /// round's notifications are spent until a person posts. It stays in
+    /// the room for them to read.
+    #[serde(default)]
+    pub held: Vec<Address>,
 }
 
 /// One thread's events, root first.

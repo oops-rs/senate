@@ -716,6 +716,9 @@ pub(crate) struct Shared {
     /// Open streams no bound session wants, kept a moment ([`Departures`]).
     departures: Mutex<Departures>,
     conference_subscriptions: Mutex<BTreeMap<Seat, Vec<ConferenceSubscription>>>,
+    /// Each agent's fold of its rooms' addressed notifications
+    /// ([`crate::conference_floor`]), rebuilt from the room log when missing.
+    conference_floors: Mutex<BTreeMap<Seat, crate::conference_floor::AddressedFloor>>,
     activity: activity::ActivityHub,
     /// Wakes the batcher.
     pub(crate) work: Notify,
@@ -1682,6 +1685,7 @@ impl Shared {
             streams: Mutex::new(BTreeMap::new()),
             departures: Mutex::default(),
             conference_subscriptions: Mutex::new(BTreeMap::new()),
+            conference_floors: Mutex::new(BTreeMap::new()),
             activity: activity::ActivityHub::default(),
             work: Notify::new(),
             committees_changed: Notify::new(),

@@ -392,9 +392,9 @@ pub(crate) fn request_effect(request: &Request) -> RequestEffect {
                     SessionOrRead
                 }
             }
-            ipc::ConferenceRequest::List { .. } | ipc::ConferenceRequest::Get { .. } => {
-                SessionOrRead
-            }
+            ipc::ConferenceRequest::List { .. }
+            | ipc::ConferenceRequest::Get { .. }
+            | ipc::ConferenceRequest::Read { .. } => SessionOrRead,
         },
         Request::DelegationPreview { .. } => SessionOrRead,
         Request::Thread { mark_seen, .. } => {
