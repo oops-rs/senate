@@ -2,11 +2,13 @@
 //! hand-off to one of the person's agents), a person stepping in,
 //! `escalate`, and the signature on answers.
 
+use senate_core::hub::FixtureBackend as _;
+
 use std::sync::Arc;
 use std::time::Duration;
 
 use senate_core::{
-    Address, Event, Hub, Kind, Locale, NewEvent, PostTarget, Seq, StatusPayload, StatusState,
+    Address, Event, Kind, Locale, NewEvent, PostTarget, Seq, StatusPayload, StatusState,
     TriagePayload, TriageVerdict, meta,
 };
 use serde_json::json;

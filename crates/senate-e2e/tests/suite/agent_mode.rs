@@ -6,9 +6,7 @@
 use crate::common;
 
 use common::*;
-use senate_core::{
-    Address, BindingAction, CommitteeId, GroupRole, Hub, Kind, PresenceState, Seq, meta,
-};
+use senate_core::{Address, BindingAction, CommitteeId, GroupRole, Kind, PresenceState, Seq, meta};
 use senate_speaker::{AgentTurn, BrainError, CURSOR, Intent, RelayKind, SpeakerMode};
 use senated::testing::{Message, Post};
 

@@ -1,5 +1,7 @@
-//! An in-memory [`Hub`] for the Speaker's tests. Appends never yield, which
+//! An in-memory `Admin` for the Speaker's tests. Appends never yield, which
 //! is what lets the lag test overrun a small broadcast buffer on purpose.
+
+use senate_core::hub::FixtureBackend as _;
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -7,7 +9,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use senate_core::{
-    Appended, CommitteeId, Event, EventId, Hub, HubError, MirrorRef, Name, NewEvent, Roster,
+    Appended, CommitteeId, Event, EventId, HubError, MirrorRef, Name, NewEvent, Roster,
     SenatorName, Seq,
 };
 use tokio::sync::broadcast;
@@ -388,7 +390,7 @@ impl MemoryHub {
 }
 
 #[async_trait]
-impl Hub for MemoryHub {
+impl senate_core::hub::FixtureBackend for MemoryHub {
     async fn append(&self, event: NewEvent) -> Result<Appended, HubError> {
         let stored = {
             let mut state = self.lock();

@@ -1,10 +1,10 @@
 //! `log_read` and `log_search`: the only tools the Speaker's model holds.
 //!
-//! Native tools (`WorkspaceBuilder::with_tool`) over the [`Hub`], scoped to
+//! Native tools (`WorkspaceBuilder::with_tool`) over the `Admin`, scoped to
 //! one committee by construction: each workspace is opened with tools bound to
 //! its own committee, so a model cannot read another committee's log by asking.
 //! Neither reads the whole log: `log_read` reads one page, `log_search` is
-//! [`Hub::search`] (an index, once the store has one).
+//! `Admin::search` (an index, once the store has one).
 
 use std::sync::Arc;
 
@@ -13,7 +13,7 @@ use basis::tools::{
     ParallelToolContext, RuntimeToolDescriptor, ToolApprovalCategory, ToolDefinition,
     ToolDurability, ToolExecutionCategory, ToolExecutor, ToolResult, ToolSideEffectLevel,
 };
-use senate_core::{CommitteeId, Event, Hub, HubError, Seq};
+use senate_core::{CommitteeId, Event, HubError, Seq};
 use serde_json::{Value, json};
 
 use super::prompt::render_event;
@@ -68,7 +68,11 @@ fn render(events: &[Event], empty: &str) -> String {
 /// The committee's last seq, found with point reads: seqs are dense from 1,
 /// so gallop up from `hint` to a seq that does not exist, then bisect.
 /// About `2·log2(distance)` reads, never a scan.
-async fn head(hub: &dyn Hub, committee: &CommitteeId, hint: Seq) -> Result<Seq, HubError> {
+async fn head(
+    hub: &senate_core::Admin,
+    committee: &CommitteeId,
+    hint: Seq,
+) -> Result<Seq, HubError> {
     // `low` exists (or is 0); `high` does not.
     let mut low = 0u64;
     let mut probe = hint.0.max(1);
@@ -94,7 +98,7 @@ async fn head(hub: &dyn Hub, committee: &CommitteeId, hint: Seq) -> Result<Seq, 
 
 /// The last `limit` events of the committee, oldest first.
 async fn tail(
-    hub: &dyn Hub,
+    hub: &senate_core::Admin,
     committee: &CommitteeId,
     limit: usize,
 ) -> Result<Vec<Event>, HubError> {
@@ -107,12 +111,12 @@ async fn tail(
 }
 
 pub(crate) struct LogRead {
-    hub: Arc<dyn Hub>,
+    hub: Arc<senate_core::Admin>,
     committee: Option<CommitteeId>,
 }
 
 impl LogRead {
-    pub(crate) fn new(hub: Arc<dyn Hub>, committee: Option<CommitteeId>) -> Self {
+    pub(crate) fn new(hub: Arc<senate_core::Admin>, committee: Option<CommitteeId>) -> Self {
         Self { hub, committee }
     }
 }
@@ -146,12 +150,12 @@ impl ToolExecutor for LogRead {
 }
 
 pub(crate) struct LogSearch {
-    hub: Arc<dyn Hub>,
+    hub: Arc<senate_core::Admin>,
     committee: Option<CommitteeId>,
 }
 
 impl LogSearch {
-    pub(crate) fn new(hub: Arc<dyn Hub>, committee: Option<CommitteeId>) -> Self {
+    pub(crate) fn new(hub: Arc<senate_core::Admin>, committee: Option<CommitteeId>) -> Self {
         Self { hub, committee }
     }
 }
@@ -190,12 +194,12 @@ impl ToolExecutor for LogSearch {
 }
 
 pub(crate) struct MemorySearch {
-    hub: Arc<dyn Hub>,
+    hub: Arc<senate_core::Admin>,
     committee: Option<CommitteeId>,
 }
 
 impl MemorySearch {
-    pub(crate) fn new(hub: Arc<dyn Hub>, committee: Option<CommitteeId>) -> Self {
+    pub(crate) fn new(hub: Arc<senate_core::Admin>, committee: Option<CommitteeId>) -> Self {
         Self { hub, committee }
     }
 }
@@ -314,6 +318,7 @@ fn log_search_schema() -> Value {
 
 #[cfg(test)]
 mod tests {
+    use senate_core::hub::FixtureBackend as _;
     use senate_core::{Address, Kind, NewEvent};
 
     use super::*;
@@ -347,7 +352,13 @@ mod tests {
         let hub = MemoryHub::new();
         let committee = CommitteeId::new("refund-v2").expect("committee");
         assert_eq!(
-            head(hub.as_ref(), &committee, Seq(7)).await.expect("head"),
+            head(
+                sins::Admin::fixture(hub.clone()).as_ref(),
+                &committee,
+                Seq(7)
+            )
+            .await
+            .expect("head"),
             Seq::ZERO
         );
         for n in 1..=37 {
@@ -363,16 +374,22 @@ mod tests {
         for hint in [0, 1, 5, 36, 37, 38, 1_000] {
             hub.reset_counts();
             assert_eq!(
-                head(hub.as_ref(), &committee, Seq(hint))
-                    .await
-                    .expect("head"),
+                head(
+                    sins::Admin::fixture(hub.clone()).as_ref(),
+                    &committee,
+                    Seq(hint)
+                )
+                .await
+                .expect("head"),
                 Seq(37),
                 "hint {hint}"
             );
             assert!(hub.gets() <= 24, "hint {hint}: {} point reads", hub.gets());
         }
         hub.reset_counts();
-        let last = tail(hub.as_ref(), &committee, 3).await.expect("tail");
+        let last = tail(sins::Admin::fixture(hub.clone()).as_ref(), &committee, 3)
+            .await
+            .expect("tail");
         let bodies: Vec<_> = last.iter().map(|e| e.body.as_str()).collect();
         assert_eq!(bodies, ["n35", "n36", "n37"]);
         assert_eq!(hub.reads(), 1, "one page read, not the log");

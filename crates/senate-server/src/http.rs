@@ -1,4 +1,4 @@
-//! The HTTP/SSE API, exactly as `senate_core::api` documents it.
+//! The HTTP/SSE API, exactly as `sins::api` documents it.
 
 mod chat_sim;
 mod committee_seat;
@@ -25,21 +25,20 @@ use axum::routing::{delete, get, post, put};
 use axum::{Json, Router};
 use chrono::SecondsFormat;
 use futures::{Stream, StreamExt};
-use senate_core::alias::CommitteeAliases;
-use senate_core::api::{
-    AppendResponse, CheckpointQuery, Cursor, CursorQuery, DEFAULT_SEARCH, EPOCH_HEADER, EventsPage,
-    EventsQuery, Heartbeat, MAX_SEARCH, Me, MemoryQuery, MemoryResults, PresencePage, ResolveQuery,
-    Resolved, SSE_CONFERENCES, SSE_EVENT, SSE_OFFICE, SSE_PING, SearchQuery, SearchResults,
-    StreamQuery, ThreadsPage, ThreadsQuery,
+use sins::alias::CommitteeAliases;
+use sins::api::{
+    AppendResponse, CheckpointQuery, Cursor, CursorQuery, EPOCH_HEADER, EventsPage, EventsQuery,
+    Heartbeat, Me, MemoryQuery, MemoryResults, PresencePage, ResolveQuery, Resolved,
+    SSE_CONFERENCES, SSE_EVENT, SSE_OFFICE, SSE_PING, SearchQuery, SearchResults, StreamQuery,
+    ThreadsPage, ThreadsQuery,
 };
-use senate_core::{
-    Address, Brief, CheckpointRecord, CommitteeId, Hub, Name, NewEvent, SenatorName, Seq,
-};
+use sins::engine::host::procedure;
+use sins::{Brief, CheckpointRecord, CommitteeId, NewEvent, SenatorName, Seq};
 
+mod failure;
 use crate::auth::bearer_token;
-pub(crate) use crate::ops::{
-    ApiFailure, Context, Frame, Person, committee_id, reject_cursor_ahead, seat_duty,
-};
+pub(crate) use crate::ops::{Context, Frame, Person, committee_id};
+use failure::HttpFailure as ApiFailure;
 
 /// The router's state: what every operation needs ([`Context`], which it
 /// dereferences to), and what only the HTTP routes use.
@@ -47,14 +46,13 @@ pub(crate) use crate::ops::{
 pub(crate) struct AppState {
     pub(crate) ops: Context,
     pub(crate) cards: Option<Arc<senate_observe::Registry>>,
-    pub(crate) triggers: Arc<crate::hub::triggers::Triggers>,
-    pub(crate) orders: Arc<crate::hub::orders::OrderEngine>,
+
     pub(crate) bound: std::net::SocketAddr,
-    pub(crate) workers: Option<std::sync::Arc<worker::Book>>,
+
     /// The log's epoch, as stamped on every response.
     pub(crate) epoch_header: HeaderValue,
     /// The chat gateway, for simulated chat.
-    pub(crate) simulator: Option<Arc<dyn senate_core::chat_sim::ChatSimulator>>,
+    pub(crate) simulator: Option<Arc<dyn sins::chat_sim::ChatSimulator>>,
 }
 
 impl std::ops::Deref for AppState {
@@ -68,24 +66,21 @@ impl std::ops::Deref for AppState {
 pub(crate) fn router(state: AppState) -> Router {
     let epoch = state.epoch_header.clone();
     let mut routes = Router::new();
-    if !state.triggers.hooks.is_empty() {
+    if state.ops.has_hooks() {
         routes = routes.route(
             "/v1/webhooks/{name}",
             post(triggers::webhook).layer(axum::extract::DefaultBodyLimit::max(
-                senate_core::trigger::BODY_LIMIT,
+                sins::trigger::BODY_LIMIT,
             )),
         );
     }
     routes
-        .route(senate_core::trigger::ADMIN_PATH, post(triggers::admin))
+        .route(sins::trigger::ADMIN_PATH, post(triggers::admin))
         .route("/healthz", get(|| async { "ok" }))
-        .route(senate_core::worker::ADMIN_PATH, post(worker::admin))
+        .route(sins::worker::ADMIN_PATH, post(worker::admin))
         .merge(worker::routes(state.bound))
-        .route(senate_core::api::DIRECTORY_PATH, get(discovery::directory))
-        .route(
-            senate_core::api::FEDERATION_MEMORY_PATH,
-            get(discovery::memory),
-        )
+        .route(sins::api::DIRECTORY_PATH, get(discovery::directory))
+        .route(sins::api::FEDERATION_MEMORY_PATH, get(discovery::memory))
         .route("/v1/me", get(me))
         .route("/v1/aliases", get(list_aliases))
         .route("/v1/committee-aliases", get(committee_aliases))
@@ -204,12 +199,9 @@ pub(crate) fn router(state: AppState) -> Router {
             "/v1/secretary-teams/{person}/session",
             put(secretary_work::put_session),
         )
+        .route(sins::api::SECRETARY_WORK_PATH, post(secretary_work::work))
         .route(
-            senate_core::api::SECRETARY_WORK_PATH,
-            post(secretary_work::work),
-        )
-        .route(
-            senate_core::api::SECRETARY_REMINDERS_PATH,
+            sins::api::SECRETARY_REMINDERS_PATH,
             post(secretary_work::reminders).put(secretary_work::ack_reminder),
         )
         .route("/v1/children", get(roles::children))
@@ -268,13 +260,7 @@ async fn stamp_epoch(State(epoch): State<HeaderValue>, mut response: Response) -
     response
 }
 
-/// A capability installed only on the private router cloned by the server.
-#[derive(Clone)]
-pub(crate) struct LocalPerson(pub Name);
-
-/// In-process agent seat. Authenticates its owner without granting machine-only routes.
-#[derive(Clone)]
-pub(crate) struct ManagedOwner(pub Name);
+use sins::engine::host::LocalIdentity;
 
 impl FromRequestParts<AppState> for Person {
     type Rejection = ApiFailure;
@@ -283,18 +269,15 @@ impl FromRequestParts<AppState> for Person {
         parts: &mut Parts,
         state: &AppState,
     ) -> Result<Self, Self::Rejection> {
-        if let Some(person) = parts.extensions.get::<LocalPerson>() {
-            return Ok(Person(person.0.clone()));
-        }
-        if let Some(owner) = parts.extensions.get::<ManagedOwner>() {
-            return Ok(Person(owner.0.clone()));
+        if let Some(identity) = parts.extensions.get::<LocalIdentity>() {
+            return Ok(identity.identify(state)?);
         }
         let token = parts
             .headers
             .get(header::AUTHORIZATION)
             .and_then(|value| value.to_str().ok())
             .and_then(bearer_token);
-        crate::ops::identify(state, token).await
+        crate::ops::identify(state, token).await.map_err(Into::into)
     }
 }
 
@@ -310,7 +293,7 @@ impl FromRequestParts<AppState> for CallerCommittee {
         parts: &mut Parts,
         _state: &AppState,
     ) -> Result<Self, Self::Rejection> {
-        let Some(raw) = parts.headers.get(senate_core::api::CALLER_COMMITTEE_HEADER) else {
+        let Some(raw) = parts.headers.get(sins::api::CALLER_COMMITTEE_HEADER) else {
             return Ok(Self(None));
         };
         let text = raw
@@ -328,33 +311,14 @@ impl FromRequestParts<AppState> for CallerCommittee {
 
 fn committee_path(path: Result<Path<String>, PathRejection>) -> Result<CommitteeId, ApiFailure> {
     let Path(raw) = path.map_err(|e| ApiFailure::bad_request(e.body_text()))?;
-    committee_id(&raw)
+    Ok(committee_id(&raw)?)
 }
 
-/// Cursor names are short slugs: `delivered`, `read`, ...
-fn cursor_name(raw: &str) -> Result<&str, ApiFailure> {
-    let valid = !raw.is_empty()
-        && raw.len() <= 64
-        && raw
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
-    if valid {
-        Ok(raw)
-    } else {
-        Err(ApiFailure::bad_request(format!(
-            "cursor name must be 1-64 chars of [A-Za-z0-9_-]: {raw:?}"
-        )))
-    }
+use crate::ops::common::DelegationQuery;
+fn decode_path<T>(path: Result<Path<T>, PathRejection>) -> Result<T, crate::ApiFailure> {
+    path.map(|Path(value)| value)
+        .map_err(|err| crate::ApiFailure::bad_request(err.body_text()))
 }
-
-fn cursor_path(
-    path: Result<Path<(String, String)>, PathRejection>,
-) -> Result<(CommitteeId, String), ApiFailure> {
-    let Path((committee, name)) = path.map_err(|e| ApiFailure::bad_request(e.body_text()))?;
-    let name = cursor_name(&name)?.to_string();
-    Ok((committee_id(&committee)?, name))
-}
-
 fn json_body<T>(body: Result<Json<T>, JsonRejection>) -> Result<T, ApiFailure> {
     body.map(|Json(value)| value)
         .map_err(|e| ApiFailure::bad_request(e.body_text()))
@@ -372,78 +336,34 @@ async fn list_aliases(
     State(state): State<AppState>,
     person: Person,
     caller: CallerCommittee,
-) -> Result<Json<senate_core::api::SenatorAliases>, ApiFailure> {
-    let aliases = filtered_aliases(&state, &person, caller.0.as_ref()).await?;
-    Ok(Json(aliases.flat()))
+) -> Result<Json<sins::api::SenatorAliases>, ApiFailure> {
+    let value = crate::ops::common::list_aliases(state.ops, person, caller.0).await?;
+    Ok(Json(value))
 }
 
-/// Every committee's aliases visible to the caller.
 async fn committee_aliases(
     State(state): State<AppState>,
     person: Person,
     caller: CallerCommittee,
 ) -> Result<Json<CommitteeAliases>, ApiFailure> {
     Ok(Json(
-        filtered_aliases(&state, &person, caller.0.as_ref()).await?,
+        crate::ops::common::committee_aliases(state.ops, person, caller.0).await?,
     ))
 }
-
-async fn filtered_aliases(
-    state: &AppState,
-    person: &Person,
-    caller: Option<&CommitteeId>,
-) -> Result<CommitteeAliases, ApiFailure> {
-    let mut aliases = state.hub.aliases().await;
-    let committees: Vec<CommitteeId> = aliases
-        .iter()
-        .map(|q| q.committee)
-        .collect::<std::collections::BTreeSet<_>>()
-        .into_iter()
-        .collect();
-    let mut allowed = std::collections::BTreeSet::new();
-    for committee in committees {
-        if state
-            .hub
-            .can_access_committee(&person.0, &committee, caller)
-            .await?
-        {
-            allowed.insert(committee);
-        }
-    }
-    aliases.retain_committees(|c| allowed.contains(c));
-    Ok(aliases)
-}
-
 async fn set_alias(
     State(state): State<AppState>,
     person: Person,
     Path(primary): Path<SenatorName>,
-    body: Result<Json<senate_core::api::SetAlias>, JsonRejection>,
+    body: Result<Json<sins::api::SetAlias>, JsonRejection>,
 ) -> Result<Json<SenatorName>, ApiFailure> {
-    let request = json_body(body)?;
-    if !primary.is_session_name() || primary == person.0 {
-        return Err(ApiFailure::bad_request(
-            "an alias needs a coding session's primary senator ID",
-        ));
-    }
-    let roster = state.hub.roster_now();
-    let runs_it = roster.may_act_as(&person.0, &primary);
-    // Only when the person does not run it does the office's grant count.
-    let office = || {
-        request.acted_by.as_ref().is_some_and(|agent| {
-            state.hub.built_in() != Some(agent) && crate::auth::office(&roster, &person.0, agent)
-        })
-    };
-    if let Err(error) = &runs_it
-        && !office()
-    {
-        return Err(ApiFailure::forbidden(error.to_string()));
-    }
-    let set = state
-        .hub
-        .set_alias(&person.0, &primary, request, runs_it.is_ok())
-        .await?;
-    Ok(Json(set.alias))
+    let value = crate::ops::common::set_alias(
+        state.ops,
+        person,
+        primary,
+        json_body(body).map_err(Into::into),
+    )
+    .await?;
+    Ok(Json(value))
 }
 
 /// `DELETE /v1/aliases/{primary}/{alias}`: the alias while it stands for
@@ -452,59 +372,39 @@ async fn remove_alias(
     State(state): State<AppState>,
     person: Person,
     Path((primary, alias)): Path<(SenatorName, SenatorName)>,
-    params: Result<Query<senate_core::api::RemoveAlias>, QueryRejection>,
+    params: Result<Query<sins::api::RemoveAlias>, QueryRejection>,
 ) -> Result<StatusCode, ApiFailure> {
-    let params = query(params)?;
-    if !state
-        .hub
-        .may_remove_alias(&person.0, &primary, params.acted_by.as_ref())
-    {
-        return Err(ApiFailure::forbidden(format!(
-            "{} cannot remove an alias for {primary}",
-            person.0
-        )));
-    }
-    state
-        .hub
-        .remove_alias(
-            &person.0,
-            &primary,
-            &alias,
-            params.committee.as_ref(),
-            params.acted_by.as_ref(),
-        )
-        .await?;
+    crate::ops::common::remove_alias(
+        state.ops,
+        person,
+        primary,
+        alias,
+        query(params).map_err(Into::into),
+    )
+    .await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
 /// `GET .../batch-context`: what a bridge re-checks a granted batch
 /// dispatch against just before it hands it over
-/// ([`senate_core::delivery_check`]): the plan's thread and the dispatch's
+/// ([`sins::delivery_check`]): the plan's thread and the dispatch's
 /// own as stored now, the people and the agents seated now.
 async fn batch_context(
     State(state): State<AppState>,
     person: Person,
     caller: CallerCommittee,
     path: Result<Path<String>, PathRejection>,
-    params: Result<Query<senate_core::BatchContextQuery>, QueryRejection>,
-) -> Result<Json<senate_core::BatchContext>, ApiFailure> {
-    let committee = committee_path(path)?;
-    state
-        .require_committee_access(&person, &committee, caller.0.as_ref())
-        .await?;
-    let params = query(params)?;
-    let roster = state.hub.roster().await?;
-    Ok(Json(senate_core::BatchContext {
-        plan_thread: state.hub.thread(&committee, params.plan_root).await?,
-        dispatch_thread: state.hub.thread(&committee, params.dispatch).await?,
-        people: roster.human_people(),
-        agents: roster.agents(),
-    }))
-}
-
-#[derive(serde::Deserialize)]
-struct DelegationQuery {
-    seq: senate_core::Seq,
+    params: Result<Query<sins::BatchContextQuery>, QueryRejection>,
+) -> Result<Json<sins::BatchContext>, ApiFailure> {
+    let value = crate::ops::common::batch_context(
+        state.ops,
+        person,
+        caller.0,
+        decode_path(path),
+        query(params).map_err(Into::into),
+    )
+    .await?;
+    Ok(Json(value))
 }
 
 async fn delegation_preview(
@@ -513,39 +413,16 @@ async fn delegation_preview(
     caller: CallerCommittee,
     path: Result<Path<String>, PathRejection>,
     params: Result<Query<DelegationQuery>, QueryRejection>,
-) -> Result<Json<senate_core::delegation::AuthorizationPreview>, ApiFailure> {
-    let committee = committee_path(path)?;
-    state
-        .require_committee_access(&person, &committee, caller.0.as_ref())
-        .await?;
-    let event = state
-        .hub
-        .get(&committee, query(params)?.seq)
-        .await?
-        .ok_or_else(|| ApiFailure::bad_request("no such thread"))?;
-    let history = state
-        .hub
-        .thread(&committee, event.thread.unwrap_or(event.seq))
-        .await?;
-    let root = history
-        .first()
-        .ok_or_else(|| ApiFailure::bad_request("no root"))?;
-    let budget = if let Some(prior) = history
-        .iter()
-        .find(|e| senate_core::ExecutionAuthPayload::grant_of(e).is_some())
-    {
-        prior
-            .meta
-            .get(senate_core::meta::DELEGATION_BUDGET)
-            .and_then(|v| serde_json::from_value(v.clone()).ok())
-    } else {
-        crate::delegation::offered_budget(&state.hub, root, &state.hub.roster().await?, &person.0)
-            .await?
-    };
-    Ok(Json(senate_core::delegation::AuthorizationPreview {
-        root_id: root.id.clone(),
-        budget,
-    }))
+) -> Result<Json<sins::delegation::AuthorizationPreview>, ApiFailure> {
+    let value = crate::ops::common::delegation_preview(
+        state.ops,
+        person,
+        caller.0,
+        decode_path(path),
+        query(params).map_err(Into::into),
+    )
+    .await?;
+    Ok(Json(value))
 }
 
 async fn delegation(
@@ -554,17 +431,16 @@ async fn delegation(
     caller: CallerCommittee,
     path: Result<Path<String>, PathRejection>,
     params: Result<Query<DelegationQuery>, QueryRejection>,
-) -> Result<Json<Option<senate_core::DelegationPermit>>, ApiFailure> {
-    let committee = committee_path(path)?;
-    state
-        .require_committee_access(&person, &committee, caller.0.as_ref())
-        .await?;
-    Ok(Json(
-        state
-            .hub
-            .delegation(&committee, query(params)?.seq, &person.0)
-            .await?,
-    ))
+) -> Result<Json<Option<sins::DelegationPermit>>, ApiFailure> {
+    let value = crate::ops::common::delegation(
+        state.ops,
+        person,
+        caller.0,
+        decode_path(path),
+        query(params).map_err(Into::into),
+    )
+    .await?;
+    Ok(Json(value))
 }
 
 /// `GET .../seat-grants`: folded seat grants on a committee.
@@ -573,18 +449,10 @@ async fn seat_grants(
     person: Person,
     caller: CallerCommittee,
     path: Result<Path<String>, PathRejection>,
-) -> Result<Json<senate_core::SeatGrantsPage>, ApiFailure> {
-    let committee = committee_path(path)?;
-    state
-        .require_committee_access(&person, &committee, caller.0.as_ref())
-        .await?;
-    let roster = state.hub.roster().await?;
-    let fold = state.hub.seat_grants(&committee).await?;
-    Ok(Json(senate_core::SeatGrantsPage {
-        committee,
-        head: fold.head(),
-        grants: fold.records_with_roster(&roster),
-    }))
+) -> Result<Json<sins::SeatGrantsPage>, ApiFailure> {
+    let value =
+        crate::ops::common::seat_grants(state.ops, person, caller.0, decode_path(path)).await?;
+    Ok(Json(value))
 }
 
 async fn me(
@@ -592,31 +460,28 @@ async fn me(
     person: Person,
     caller: CallerCommittee,
 ) -> Result<Json<Me>, ApiFailure> {
-    crate::ops::me(&state, &person, caller.0.as_ref())
-        .await
-        .map(Json)
+    let me = crate::ops::me(&state, &person, caller.0.as_ref()).await?;
+    Ok(Json(me))
 }
 
 async fn append(
     State(state): State<AppState>,
     person: Person,
     caller: CallerCommittee,
-    local: Option<axum::Extension<LocalPerson>>,
     path: Result<Path<String>, PathRejection>,
     body: Result<Json<NewEvent>, JsonRejection>,
 ) -> Result<Json<AppendResponse>, ApiFailure> {
     let committee = committee_path(path)?;
     let event = json_body(body)?;
-    crate::ops::append(
+    procedure::invoke(
         &state,
         &person,
         caller.0.as_ref(),
-        local.is_some(),
-        committee,
-        event,
+        procedure::Write(committee, event),
     )
     .await
     .map(Json)
+    .map_err(Into::into)
 }
 
 async fn events(
@@ -627,9 +492,15 @@ async fn events(
     params: Result<Query<EventsQuery>, QueryRejection>,
 ) -> Result<Json<EventsPage>, ApiFailure> {
     let committee = committee_path(path)?;
-    crate::ops::events(&state, &person, caller.0.as_ref(), committee, query(params))
-        .await
-        .map(Json)
+    procedure::invoke(
+        &state,
+        &person,
+        caller.0.as_ref(),
+        procedure::Page(committee, query(params).map_err(Into::into)),
+    )
+    .await
+    .map(Json)
+    .map_err(Into::into)
 }
 
 fn last_event_id(headers: &HeaderMap) -> Result<Option<Seq>, ApiFailure> {
@@ -658,24 +529,26 @@ async fn stream(
 ) -> Result<Response, ApiFailure> {
     let committee = committee_path(path)?;
     let watch_conferences = headers
-        .get(senate_core::api::WATCH_CONFERENCES_HEADER)
+        .get(sins::api::WATCH_CONFERENCES_HEADER)
         .is_some_and(|value| value == "1");
-    let feed = crate::ops::subscribe(
+    let feed = procedure::invoke(
         &state,
         &person,
         caller.0.as_ref(),
-        committee,
-        crate::ops::Subscribe {
-            params: query(params),
-            last_event_id: last_event_id(&headers),
-            watch_conferences,
-        },
+        procedure::Open(
+            committee,
+            procedure::Subscribe {
+                params: query(params).map_err(Into::into),
+                last_event_id: last_event_id(&headers).map_err(Into::into),
+                watch_conferences,
+            },
+        ),
     )
     .await?;
     Ok(sse_response(feed))
 }
 
-/// A stream's frames as an SSE response, each as `senate_core::api` names
+/// A stream's frames as an SSE response, each as `sins::api` names
 /// it. A frame that does not serialize ends the response: the client
 /// reconnects with `Last-Event-ID`.
 pub(super) fn sse_response(feed: impl Stream<Item = Frame> + Send + 'static) -> Response {
@@ -720,6 +593,10 @@ fn sse_event(frame: Frame) -> Option<sse::Event> {
                 .event(SSE_PING)
                 .data(at.to_rfc3339_opts(SecondsFormat::Millis, true)),
         ),
+        _ => {
+            tracing::warn!("unsupported engine frame; ending subscription");
+            None
+        }
     }
 }
 
@@ -730,29 +607,15 @@ async fn get_cursor(
     path: Result<Path<(String, String)>, PathRejection>,
     params: Result<Query<CursorQuery>, QueryRejection>,
 ) -> Result<Json<Cursor>, ApiFailure> {
-    let (committee, name) = cursor_path(path)?;
-    state
-        .require_committee_access(&person, &committee, caller.0.as_ref())
-        .await?;
-    let params = query(params)?;
-    let owner = if params.peek {
-        let owner = params.senator.unwrap_or(
-            SenatorName::new(person.0.clone()).map_err(|e| ApiFailure::forbidden(e.to_string()))?,
-        );
-        state
-            .hub
-            .roster_now()
-            .may_act_as(&person.0, &owner)
-            .map_err(|e| ApiFailure::forbidden(e.to_string()))?;
-        owner
-    } else {
-        let owner = state.act_as_or_self(&person, params.senator).await?;
-        seat_duty::check_seat(&state, &committee, &owner, None).await?;
-        state.hub.take_seat(&committee, &owner).await;
-        owner
-    };
-    let seq = state.hub.owned_cursor(&committee, &owner, &name).await?;
-    Ok(Json(Cursor { seq }))
+    let value = crate::ops::common::get_cursor(
+        state.ops,
+        person,
+        caller.0,
+        decode_path(path),
+        query(params).map_err(Into::into),
+    )
+    .await?;
+    Ok(Json(value))
 }
 
 async fn put_cursor(
@@ -763,21 +626,16 @@ async fn put_cursor(
     params: Result<Query<CursorQuery>, QueryRejection>,
     body: Result<Json<Cursor>, JsonRejection>,
 ) -> Result<Json<Cursor>, ApiFailure> {
-    let (committee, name) = cursor_path(path)?;
-    state
-        .require_committee_access(&person, &committee, caller.0.as_ref())
-        .await?;
-    let owner = state
-        .act_as_or_self(&person, query(params)?.senator)
-        .await?;
-    let cursor = json_body(body)?;
-    seat_duty::check_seat(&state, &committee, &owner, None).await?;
-    state.hub.take_seat(&committee, &owner).await;
-    state
-        .hub
-        .set_owned_cursor(&committee, &owner, &name, cursor.seq)
-        .await?;
-    Ok(Json(cursor))
+    let value = crate::ops::common::put_cursor(
+        state.ops,
+        person,
+        caller.0,
+        decode_path(path),
+        query(params).map_err(Into::into),
+        json_body(body).map_err(Into::into),
+    )
+    .await?;
+    Ok(Json(value))
 }
 
 async fn heartbeat(
@@ -787,23 +645,14 @@ async fn heartbeat(
     path: Result<Path<String>, PathRejection>,
     body: Result<Json<Heartbeat>, JsonRejection>,
 ) -> Result<StatusCode, ApiFailure> {
-    let committee = committee_path(path)?;
-    state
-        .require_committee_access(&person, &committee, caller.0.as_ref())
-        .await?;
-    let beat = json_body(body)?;
-    if state.hub.roster_now().is_person(&beat.agent) {
-        return Err(ApiFailure::bad_request(format!(
-            "a heartbeat is an agent's, and {} is a person",
-            beat.agent
-        )));
-    }
-    state.connect_as(&person, &beat.agent).await?;
-    if !beat.left {
-        // Leaving takes no seat.
-        seat_duty::check_seat(&state, &committee, &beat.agent, None).await?;
-    }
-    state.hub.record_heartbeat(&committee, beat).await?;
+    crate::ops::common::heartbeat(
+        state.ops,
+        person,
+        caller.0,
+        decode_path(path),
+        json_body(body).map_err(Into::into),
+    )
+    .await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -814,17 +663,15 @@ async fn search(
     path: Result<Path<String>, PathRejection>,
     params: Result<Query<SearchQuery>, QueryRejection>,
 ) -> Result<Json<SearchResults>, ApiFailure> {
-    let committee = committee_path(path)?;
-    state
-        .require_committee_access(&person, &committee, caller.0.as_ref())
-        .await?;
-    let params = query(params)?;
-    if params.q.trim().is_empty() {
-        return Err(ApiFailure::bad_request("q must name at least one term"));
-    }
-    let limit = params.limit.unwrap_or(DEFAULT_SEARCH).clamp(1, MAX_SEARCH);
-    let events = state.hub.search(&committee, &params.q, limit).await?;
-    Ok(Json(SearchResults { events }))
+    let value = crate::ops::common::search(
+        state.ops,
+        person,
+        caller.0,
+        decode_path(path),
+        query(params).map_err(Into::into),
+    )
+    .await?;
+    Ok(Json(value))
 }
 
 async fn memory(
@@ -835,9 +682,16 @@ async fn memory(
     params: Result<Query<MemoryQuery>, QueryRejection>,
 ) -> Result<Json<MemoryResults>, ApiFailure> {
     let committee = committee_path(path)?;
-    crate::ops::memory(&state, &person, caller.0.as_ref(), committee, query(params))
-        .await
-        .map(Json)
+    crate::ops::memory(
+        &state,
+        &person,
+        caller.0.as_ref(),
+        committee,
+        query(params).map_err(Into::into),
+    )
+    .await
+    .map(Json)
+    .map_err(Into::into)
 }
 
 async fn brief(
@@ -846,11 +700,8 @@ async fn brief(
     caller: CallerCommittee,
     path: Result<Path<String>, PathRejection>,
 ) -> Result<Json<Brief>, ApiFailure> {
-    let committee = committee_path(path)?;
-    state
-        .require_committee_access(&person, &committee, caller.0.as_ref())
-        .await?;
-    Ok(Json(state.hub.brief(&committee).await?))
+    let value = crate::ops::common::brief(state.ops, person, caller.0, decode_path(path)).await?;
+    Ok(Json(value))
 }
 
 async fn presence(
@@ -859,11 +710,9 @@ async fn presence(
     caller: CallerCommittee,
     path: Result<Path<String>, PathRejection>,
 ) -> Result<Json<PresencePage>, ApiFailure> {
-    let committee = committee_path(path)?;
-    state
-        .require_committee_access(&person, &committee, caller.0.as_ref())
-        .await?;
-    Ok(Json(state.hub.presence(&committee).await?))
+    let value =
+        crate::ops::common::presence(state.ops, person, caller.0, decode_path(path)).await?;
+    Ok(Json(value))
 }
 
 async fn latest_checkpoint(
@@ -873,25 +722,15 @@ async fn latest_checkpoint(
     path: Result<Path<String>, PathRejection>,
     params: Result<Query<CheckpointQuery>, QueryRejection>,
 ) -> Result<Json<CheckpointRecord>, ApiFailure> {
-    let committee = committee_path(path)?;
-    state
-        .require_committee_access(&person, &committee, caller.0.as_ref())
-        .await?;
-    let agent = state
-        .hub
-        .primary_name(&query(params)?.agent, Some(&committee))
-        .await?;
-    state
-        .hub
-        .latest_checkpoint(&committee, &agent)
-        .await?
-        .map(Json)
-        .ok_or_else(|| {
-            ApiFailure::not_found(format!(
-                "{} has no checkpoint on {committee}",
-                Address::senator(&agent)
-            ))
-        })
+    let value = crate::ops::common::latest_checkpoint(
+        state.ops,
+        person,
+        caller.0,
+        decode_path(path),
+        query(params).map_err(Into::into),
+    )
+    .await?;
+    Ok(Json(value))
 }
 
 async fn threads(
@@ -902,36 +741,32 @@ async fn threads(
     params: Result<Query<ThreadsQuery>, QueryRejection>,
 ) -> Result<Json<ThreadsPage>, ApiFailure> {
     let committee = committee_path(path)?;
-    crate::ops::threads(&state, &person, caller.0.as_ref(), committee, query(params))
-        .await
-        .map(Json)
+    crate::ops::threads(
+        &state,
+        &person,
+        caller.0.as_ref(),
+        committee,
+        query(params).map_err(Into::into),
+    )
+    .await
+    .map(Json)
+    .map_err(Into::into)
 }
 
 /// `GET /v1/resolve`: whether a qualified name is in this Senate, answered
-/// for this Senate alone ([`ServerHub::resolve`](crate::ServerHub::resolve)).
+/// for this Senate alone (`resolve`).
 async fn resolve(
     State(state): State<AppState>,
     person: Person,
     caller: CallerCommittee,
     params: Result<Query<ResolveQuery>, QueryRejection>,
 ) -> Result<Json<Resolved>, ApiFailure> {
-    let params = query(params)?;
-    let resolved = state
-        .hub
-        .resolve(&params.name, params.committee.as_ref())
-        .await?;
-    let resolved = match resolved {
-        Resolved::Here { ref committee, .. }
-            if !state
-                .hub
-                .can_access_committee(&person.0, committee, caller.0.as_ref())
-                .await? =>
-        {
-            Resolved::Unknown {
-                reason: format!("unknown committee {committee}"),
-            }
-        }
-        other => other,
-    };
-    Ok(Json(resolved))
+    let value = crate::ops::common::resolve(
+        state.ops,
+        person,
+        caller.0,
+        query(params).map_err(Into::into),
+    )
+    .await?;
+    Ok(Json(value))
 }

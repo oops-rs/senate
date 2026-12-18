@@ -11,7 +11,7 @@ use senate_bridge::ipc::{
 };
 use senate_bridge::{BridgeConfig, testenv};
 use senate_core::alias::AliasName;
-use senate_core::{Address, Hub, Kind, Locale, NewEvent, SenatorName};
+use senate_core::{Address, Kind, Locale, NewEvent, SenatorName};
 use std::os::unix::fs::PermissionsExt;
 
 const CLI: &str = env!("CARGO_BIN_EXE_senate-e2e-cli");
@@ -116,7 +116,9 @@ async fn replacing_a_hosted_chair_transfers_its_alias_and_prompt_on_the_server()
         .unwrap();
     assert_eq!(retired.state, HostState::Stopped);
     assert_eq!(kept.state, HostState::Running);
-    let aliases = Hub::aliases(world.hub().as_ref()).await.unwrap();
+    let aliases = senate_core::Admin::aliases(world.hub().as_ref())
+        .await
+        .unwrap();
     assert_eq!(
         aliases.alias_of(&committee(), &kept.primary),
         Some(&path("reviewer"))
@@ -282,7 +284,9 @@ async fn replacing_a_hosted_chair_transfers_its_alias_and_prompt_on_the_server()
         assert!(output.status.success(), "{output:?}");
         assert_eq!(String::from_utf8(output.stdout).unwrap().trim(), alias);
     }
-    let aliases = Hub::aliases(world.hub().as_ref()).await.unwrap();
+    let aliases = senate_core::Admin::aliases(world.hub().as_ref())
+        .await
+        .unwrap();
     let clerk = aliases.get(&committee(), &path("claude2")).unwrap();
     assert_eq!(
         world.hub().secretaries().get(&path("alice")).unwrap(),

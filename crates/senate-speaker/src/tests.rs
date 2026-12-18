@@ -2,6 +2,7 @@
 //! an in-memory Hub and a fake chat surface; the basis Brain with a scripted
 //! provider.
 
+use senate_core::hub::FixtureBackend as _;
 mod agent;
 mod agents;
 mod agreement;
@@ -38,7 +39,6 @@ mod work;
 /// A short debounce exposes the interval between startup and the uplink's
 /// next report. One child's cached report predates this Speaker.
 async fn startup_seats_rig() -> rig::Rig {
-    use senate_core::Hub;
     let hub = hub::MemoryHub::new();
     hub.append(rig::bind_event(&rig::refund(), rig::GROUP))
         .await
@@ -60,6 +60,7 @@ async fn startup_seats_rig() -> rig::Rig {
 #[tokio::test(start_paused = true)]
 async fn first_announcement_waits_for_each_fresh_report_then_debounces_decisions() {
     use senate_core::{Kind, NewEvent, PresenceState};
+
     use std::time::Duration;
     let rig = startup_seats_rig().await;
     let debounce = Duration::from_millis(100);

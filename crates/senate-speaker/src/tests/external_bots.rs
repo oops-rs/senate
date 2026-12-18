@@ -1,6 +1,8 @@
 use std::time::Duration;
 
-use senate_core::{Address, Hub, Kind, NewEvent, Source, UnboundMention, meta};
+use senate_core::hub::FixtureBackend as _;
+
+use senate_core::{Address, Kind, NewEvent, Source, UnboundMention, meta};
 use serde_json::json;
 
 use super::hub::MemoryHub;

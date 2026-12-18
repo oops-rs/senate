@@ -5,12 +5,13 @@
 //! by `max_hops` and the hop timeout, and resumed from the log after a
 //! restart.
 
+use senate_core::hub::FixtureBackend as _;
+
 use std::sync::Arc;
 use std::time::Duration;
 
 use senate_core::{
-    Address, Event, Hub, Kind, NewEvent, OrchestrationMeta, OrchestrationStage, PostTarget, Seq,
-    meta,
+    Address, Event, Kind, NewEvent, OrchestrationMeta, OrchestrationStage, PostTarget, Seq, meta,
 };
 
 use super::hub::MemoryHub;

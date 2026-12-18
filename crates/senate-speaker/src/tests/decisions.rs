@@ -1,11 +1,13 @@
 //! Decisions said in chat or proposed by agents, the brief as a reply and
 //! its Speaker-written top, and the mirror group with several bound groups.
 
+use senate_core::hub::FixtureBackend as _;
+
 use std::sync::Arc;
 use std::time::Duration;
 
 use senate_core::{
-    Address, BindingAction, BindingPayload, Event, Hub, Kind, Locale, NewEvent, PROPOSAL_DECISION,
+    Address, BindingAction, BindingPayload, Event, Kind, Locale, NewEvent, PROPOSAL_DECISION,
     PostTarget, Seq, meta,
 };
 use serde_json::json;

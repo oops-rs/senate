@@ -2,11 +2,13 @@
 //! check grants an in-scope dispatch without asking the model, and parks
 //! anything out of scope on a person with the reason.
 
+use senate_core::hub::FixtureBackend as _;
+
 use std::sync::Arc;
 
 use chrono::{Duration, Utc};
 use senate_core::{
-    Address, BatchAction, BatchDispatch, BatchPlan, BatchPlanRevocation, Event, EventId, Hub, Kind,
+    Address, BatchAction, BatchDispatch, BatchPlan, BatchPlanRevocation, Event, EventId, Kind,
     NewEvent, RULE_BATCH_PLAN, RULE_BATCH_REFUSED, Seq, StatusPayload, StatusState, TriagePayload,
     TriageVerdict, meta,
 };

@@ -10,6 +10,7 @@
 //! prompts: they are what the model reads to decide what belongs in each
 //! field.
 
+use senate_core::BriefMarkdown as _;
 use std::time::Duration;
 
 use basis::OutputSpec;

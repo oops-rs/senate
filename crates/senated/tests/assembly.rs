@@ -51,7 +51,7 @@ async fn a_layer_brings_its_own_people_tokens_and_components() {
         let stopped = saw_stop.clone();
         async move {
             let committee = CommitteeId::new("intake").unwrap();
-            ctx.hub
+            ctx.admin
                 .append(NewEvent::new(
                     committee,
                     Kind::Note,
@@ -81,7 +81,7 @@ async fn a_layer_brings_its_own_people_tokens_and_components() {
     assert_eq!(reqwest_status(&daemon.base_url(), "dev-token").await, 401);
 
     let committee = CommitteeId::new("intake").unwrap();
-    let hub = daemon.hub();
+    let hub = daemon.admin();
     let mut written = Vec::new();
     for _ in 0..200 {
         written = hub.read(&committee, Seq::ZERO, 10).await.unwrap();

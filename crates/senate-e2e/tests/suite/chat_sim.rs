@@ -13,7 +13,7 @@ use common::*;
 use senate_bridge::ipc::{Request, SessionSelector};
 use senate_bridge::speak;
 use senate_core::chat_sim::{SimTranscript, SimulateChat, SimulatedChat};
-use senate_core::{Address, Hub, Kind};
+use senate_core::{Address, Kind};
 use senate_speaker::{Intent, RelayKind};
 use senated::testing::Caps;
 

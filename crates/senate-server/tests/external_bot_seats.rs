@@ -11,8 +11,8 @@ use senate_core::api::{
     self, ExternalBotSeatInfo, ExternalBotSeatsPage, SetCommitteeSeatPolicy, SetExternalBotSeat,
 };
 use senate_core::{
-    Address, CommitteeSeatPolicy, EventId, ExternalBotSeat, ExternalBotSeatChange, Hub, Kind,
-    Locale, NewEvent, Source, meta,
+    Address, CommitteeSeatPolicy, EventId, ExternalBotSeat, ExternalBotSeatChange, Kind, Locale,
+    NewEvent, Source, meta,
 };
 use senate_log::MemoryStore;
 use serde_json::json;
@@ -205,7 +205,8 @@ async fn bot_seats_are_registered_by_accountable_owners_with_generations_and_quo
     assert_eq!(resp.status(), StatusCode::OK);
     let fold = server
         .running
-        .hub
+        .admin()
+        .expect("test host administration")
         .external_bot_seats(&committee())
         .await
         .unwrap();
@@ -219,10 +220,17 @@ async fn bot_seats_are_registered_by_accountable_owners_with_generations_and_quo
         String::new(),
     );
     forged.from = Address::Speaker;
-    server.running.hub.append(forged).await.unwrap();
+    server
+        .running
+        .admin()
+        .expect("test host administration")
+        .append(forged)
+        .await
+        .unwrap();
     let fold = server
         .running
-        .hub
+        .admin()
+        .expect("test host administration")
         .external_bot_seats(&committee())
         .await
         .unwrap();
@@ -237,7 +245,8 @@ async fn bot_seats_are_registered_by_accountable_owners_with_generations_and_quo
     assert!(resp.status().is_client_error() || resp.status().is_success());
     let fold = server
         .running
-        .hub
+        .admin()
+        .expect("test host administration")
         .external_bot_seats(&committee())
         .await
         .unwrap();
@@ -248,7 +257,7 @@ async fn bot_seats_are_registered_by_accountable_owners_with_generations_and_quo
 #[tokio::test]
 async fn only_a_solicited_bot_answer_is_recorded() {
     let server = start().await;
-    let hub = &server.running.hub;
+    let hub = server.running.admin().expect("test host administration");
     let call = "bc0123456789ab";
     // The Speaker's call to the bot, carrying its call id.
     let root = hub

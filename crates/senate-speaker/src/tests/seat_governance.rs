@@ -3,9 +3,9 @@
 //! own principal — never unauthorized members or simulated chat.
 #![allow(clippy::unwrap_used)]
 
-use senate_core::{
-    CommitteeSeatAction, CommitteeSeatChange, DuplicateDutyPolicy, Hub, Locale, Name,
-};
+use senate_core::hub::FixtureBackend as _;
+
+use senate_core::{CommitteeSeatAction, CommitteeSeatChange, DuplicateDutyPolicy, Locale, Name};
 
 use super::hub::MemoryHub;
 use super::rig::*;

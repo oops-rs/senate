@@ -62,7 +62,7 @@
 //! # Reassignment
 //!
 //! `/reassign alice bob` (or 「把 alice 在 refund-v2 的工作交给 bob」), restated
-//! and confirmed, asks the server ([`Hub::reassign`](senate_core::Hub::reassign))
+//! and confirmed, asks the server (`Admin::reassign`)
 //! to write `presence: reassigned` for alice's agent with `new_owner` bob's,
 //! `on_behalf_of` the asker. It stands until undone: `/reassign bob alice`
 //! (or `/reassign alice alice`, 「把 refund-v2 交还给 alice」) writes alice's

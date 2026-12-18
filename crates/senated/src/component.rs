@@ -1,9 +1,9 @@
-//! Components: what runs beside the server on its [`Hub`], supervised
+//! Components: what runs beside the server on its `Admin`, supervised
 //! together.
 //!
 //! A component is anything a private layer attaches to the daemon: a chat
 //! gateway's transport, an agent-to-agent entry point, a scheduler. It gets
-//! the [`Hub`] and a shutdown signal ([`ComponentContext`]) and runs until
+//! the `Admin` and a shutdown signal ([`ComponentContext`]) and runs until
 //! that signal. The built-in Speaker runs the same way.
 //!
 //! # Supervision
@@ -27,7 +27,7 @@ use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use futures::FutureExt;
-use senate_core::Hub;
+
 use tokio::sync::watch;
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
@@ -46,12 +46,12 @@ pub const STOP_GRACE: Duration = Duration::from_secs(10);
 #[derive(Clone)]
 pub struct ComponentContext {
     /// The log of the Senate this daemon serves.
-    pub hub: Arc<dyn Hub>,
+    pub admin: Arc<senate_core::Admin>,
     /// Cancelled when the daemon shuts down: return soon after.
     pub shutdown: CancellationToken,
 }
 
-/// Something that runs on the [`Hub`] beside the server.
+/// Something that runs on the `Admin` beside the server.
 #[async_trait]
 pub trait Component: Send + Sync + 'static {
     /// A short name for logs (`chat-gateway`, `speaker`).
@@ -153,7 +153,7 @@ impl Budget {
 }
 
 impl Supervisor {
-    pub(crate) fn start(hub: Arc<dyn Hub>, components: Vec<Arc<dyn Component>>) -> Self {
+    pub(crate) fn start(hub: Arc<senate_core::Admin>, components: Vec<Arc<dyn Component>>) -> Self {
         let shutdown = CancellationToken::new();
         let (report, gave_up) = watch::channel(None);
         let report = Arc::new(report);
@@ -163,7 +163,7 @@ impl Supervisor {
         let mut tasks = JoinSet::new();
         for component in components {
             let ctx = ComponentContext {
-                hub: hub.clone(),
+                admin: hub.clone(),
                 shutdown: shutdown.child_token(),
             };
             tasks.spawn(supervise(
@@ -257,7 +257,7 @@ mod tests {
     use super::*;
 
     /// A hub nobody reads: components here never touch it.
-    fn hub() -> Arc<dyn Hub> {
+    fn hub() -> Arc<senate_core::Admin> {
         crate::empty_hub::empty()
     }
 

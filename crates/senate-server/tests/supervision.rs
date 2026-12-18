@@ -11,11 +11,11 @@ use std::sync::atomic::{AtomicU8, Ordering};
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use common::*;
-use ractor::ActorId;
+
 use reqwest::{Method, StatusCode};
 use senate_core::api::{AppendResponse, Heartbeat, events_path};
 use senate_core::{
-    Address, Appended, CommitteeId, Event, Hub, Kind, MirrorRef, NewEvent, SenatorName, Seq, meta,
+    Address, Appended, CommitteeId, Event, Kind, MirrorRef, NewEvent, SenatorName, Seq, meta,
 };
 use senate_log::{CursorOwner, HeartbeatRecord, LogError, LogStore, MemoryStore};
 use tokio::sync::broadcast::error::TryRecvError;
@@ -165,14 +165,8 @@ impl LogStore for Faulty {
     }
 }
 
-fn writer_ids(server: &TestServer) -> Vec<ActorId> {
-    server
-        .running
-        .supervisor
-        .get_children()
-        .iter()
-        .map(|c| c.get_id())
-        .collect()
+fn writer_ids(server: &TestServer) -> Vec<String> {
+    server.running.writer_ids()
 }
 
 #[tokio::test]
@@ -194,7 +188,13 @@ async fn writers_spawn_lazily_one_per_committee() {
     let other = CommitteeId::new("search").unwrap();
     let mut elsewhere = note("elsewhere");
     elsewhere.committee = other;
-    server.running.hub.append(elsewhere).await.unwrap();
+    server
+        .running
+        .admin()
+        .expect("test host administration")
+        .append(elsewhere)
+        .await
+        .unwrap();
     assert_eq!(writer_ids(&server).len(), 2);
     server.running.shutdown().await.unwrap();
 }
@@ -203,7 +203,11 @@ async fn writers_spawn_lazily_one_per_committee() {
 async fn a_crashed_writer_restarts_and_rebuilds_from_the_log() {
     let store = Arc::new(Faulty::default());
     let server = TestServer::start_with(store.clone(), None).await;
-    let hub = server.running.hub.clone();
+    let hub = server
+        .running
+        .admin()
+        .expect("test host administration")
+        .clone();
     let f = committee();
     let alice = path("claude");
 
@@ -262,7 +266,11 @@ async fn a_crashed_writer_restarts_and_rebuilds_from_the_log() {
 async fn a_retry_after_a_lost_commit_ack_is_fanned_out_once() {
     let store = Arc::new(Faulty::default());
     let server = TestServer::start_with(store.clone(), None).await;
-    let mut subscriber = server.running.hub.subscribe();
+    let mut subscriber = server
+        .running
+        .admin()
+        .expect("test host administration")
+        .subscribe();
     let mut stream = server.stream(BOB, None, None).await;
     server.append("one").await;
     server.append("two").await;
@@ -335,7 +343,7 @@ async fn a_chair_discussion_retry_repairs_delivery_after_a_restart_and_chair_cha
     server.running.shutdown().await.unwrap();
 
     let server = TestServer::start_with(store.clone(), None).await;
-    let hub = &server.running.hub;
+    let hub = server.running.admin().expect("test host administration");
     hub.set_chair(&target, path("carol")).await.unwrap();
     let (a, b) = tokio::join!(
         server.post_event(ALICE, &question),
@@ -396,7 +404,11 @@ async fn shutdown_ends_open_streams() {
     server.append("one").await;
     let mut stream = server.stream(ALICE, None, None).await;
     assert_eq!(stream.seqs(1).await, vec![1]);
-    let hub = server.running.hub.clone();
+    let hub = server
+        .running
+        .admin()
+        .expect("test host administration")
+        .clone();
     tokio::time::timeout(WAIT, server.running.shutdown())
         .await
         .expect("shutdown must not wait on open streams")
@@ -420,7 +432,7 @@ async fn retrying_an_unseat_after_a_lost_ack_finishes_alias_cleanup_once() {
     .await;
     let c = committee();
     let alias = path("reviewer");
-    let hub = &server.running.hub;
+    let hub = server.running.admin().expect("test host administration");
     server
         .request(Method::PUT, "/v1/aliases/claude-review", ALICE)
         .json(&json!({"alias":alias,"committee":c}))
@@ -485,7 +497,7 @@ async fn a_writer_rebuilds_the_seat_fence_after_a_lost_commit_ack() {
         server.heartbeat(ALICE, "claude").await.status(),
         StatusCode::NO_CONTENT
     );
-    let hub = &server.running.hub;
+    let hub = server.running.admin().expect("test host administration");
     let agent = path("claude");
     let committee_id = committee();
     let before = hub.last_heartbeat(&committee(), &agent).await.unwrap();
@@ -582,6 +594,7 @@ async fn cancellation_after_writer_admission_needs_an_authorized_retry() {
     let gate = Arc::new(Gate(AtomicBool::new(true)));
     let store = Arc::new(Faulty::default());
     let running = Server::builder(ServerConfig::new(roster(), tokens()), store.clone())
+        .with_administration(sins::Administration::ServicesAndGovernance)
         .auth(gate.clone())
         .start()
         .await
@@ -590,7 +603,11 @@ async fn cancellation_after_writer_admission_needs_an_authorized_retry() {
         running,
         client: reqwest::Client::new(),
     };
-    let mut sub = server.running.hub.subscribe();
+    let mut sub = server
+        .running
+        .admin()
+        .expect("test host administration")
+        .subscribe();
     let input = note("one");
     store.arm(HOLD_IN_STORE);
     {
@@ -658,7 +675,8 @@ async fn a_lost_visibility_ack_cannot_reopen_the_log_to_nonmembers() {
     );
     let visibility = server
         .running
-        .hub
+        .admin()
+        .expect("test host administration")
         .committee_visibility(&committee())
         .await
         .unwrap();

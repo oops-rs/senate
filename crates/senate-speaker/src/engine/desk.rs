@@ -13,7 +13,7 @@
 //!   unattended root, as one configured before Speakers were named: it is
 //!   the Speaker there. Desk workers act in order: it acts on a desk item
 //!   only when no worker before it has a live connection on the committee
-//!   ([`Hub::is_agent_connected`](senate_core::Hub::is_agent_connected));
+//!   (`Admin::is_agent_connected`);
 //!   otherwise the item is left to that worker (and the Speaker sees it).
 //!   It judges task roots (triage) whenever it works the desk, since the
 //!   server tells bridges to hold roots for its verdict then.

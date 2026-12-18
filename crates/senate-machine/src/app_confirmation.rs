@@ -721,8 +721,8 @@ pub(crate) fn request_reason(
             format!("Revoke seat grant {grant_id} on {committee}"),
         ),
         Request::Joint(crate::ipc::JointRequest::Open { mandate }) => locale.pick(
-            format!("确认联席授权 {}", mandate.command()),
-            format!("Confirm joint mandate {}", mandate.command()),
+            format!("确认联席授权 {}", crate::joint::command(mandate)),
+            format!("Confirm joint mandate {}", crate::joint::command(mandate)),
         ),
         Request::Joint(crate::ipc::JointRequest::Dissolve { name, .. }) => locale.pick(
             format!("解散联席委员会 {name}"),

@@ -5,7 +5,7 @@ mod common;
 use common::{ALICE, TestServer, committee, name, person_addr};
 use reqwest::{Method, StatusCode};
 use senate_core::{
-    EventId, Hub, Kind, Name, NewEvent, Principal, Seq,
+    EventId, Kind, Name, NewEvent, Principal, Seq,
     api::{AppendResponse, ThreadOperation},
     meta,
     roster::PrincipalKind,
@@ -76,6 +76,7 @@ async fn start_with_roster(mut roster: senate_core::RosterConfig) -> (Arc<Direct
         ServerConfig::new(roster, common::tokens()),
         Arc::new(senate_log::MemoryStore::new()),
     )
+    .with_administration(sins::Administration::ServicesAndGovernance)
     .auth(directory.clone())
     .start()
     .await
@@ -100,7 +101,15 @@ async fn stale_lookup_cannot_authorize_a_later_write() {
         auth.resume.notify_one();
     });
     assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
-    assert_eq!(s.running.hub.head(&committee()).await.unwrap(), Seq::ZERO);
+    assert_eq!(
+        s.running
+            .admin()
+            .expect("test host administration")
+            .head(&committee())
+            .await
+            .unwrap(),
+        Seq::ZERO
+    );
     assert_eq!(
         s.post_event(ALICE, &note).await.status(),
         StatusCode::UNAUTHORIZED
@@ -144,13 +153,15 @@ async fn stream_revocation(revoke_token: bool) {
         auth.revoked.store(true, Ordering::SeqCst);
     } else {
         s.running
-            .hub
+            .admin()
+            .expect("test host administration")
             .set_principals(vec![Principal::new(name("bob"))])
             .await
             .unwrap();
     }
     s.running
-        .hub
+        .admin()
+        .expect("test host administration")
         .append(NewEvent::new(
             committee(),
             Kind::Note,
@@ -194,7 +205,15 @@ async fn service_can_route_only_its_threads_without_execution_authority() {
             assert!(!status.meta.contains_key(meta::EXECUTION_AUTH));
         } else {
             assert_eq!(result.status(), StatusCode::FORBIDDEN);
-            assert_eq!(s.running.hub.head(&committee()).await.unwrap(), seq);
+            assert_eq!(
+                s.running
+                    .admin()
+                    .expect("test host administration")
+                    .head(&committee())
+                    .await
+                    .unwrap(),
+                seq
+            );
         }
     }
     s.running.shutdown().await.unwrap();
@@ -219,7 +238,15 @@ async fn revoked_speaker_cannot_archive_after_a_stale_lookup() {
         auth.resume.notify_one();
     });
     assert_eq!(result.unwrap().status(), StatusCode::UNAUTHORIZED);
-    assert_eq!(s.running.hub.head(&committee()).await.unwrap(), note.seq);
+    assert_eq!(
+        s.running
+            .admin()
+            .expect("test host administration")
+            .head(&committee())
+            .await
+            .unwrap(),
+        note.seq
+    );
     auth.revoked.store(false, Ordering::SeqCst);
     assert!(archive().await.unwrap().status().is_success());
     s.running.shutdown().await.unwrap();
@@ -231,7 +258,12 @@ async fn privatizing_while_the_first_frame_is_pending_also_stops_replay() {
     let mut roster = common::roster();
     roster.speaker = Some("senator::bob".parse().unwrap());
     let (auth, s) = start_with_roster(roster).await;
-    s.running.hub.append(common::note("public")).await.unwrap();
+    s.running
+        .admin()
+        .expect("test host administration")
+        .append(common::note("public"))
+        .await
+        .unwrap();
     // Extractor, Watch admission, initial office frame.
     auth.pause_at.store(3, Ordering::SeqCst);
     let reader = async {
@@ -264,7 +296,8 @@ async fn privatizing_while_the_first_frame_is_pending_also_stops_replay() {
         .error_for_status()
         .unwrap();
         s.running
-            .hub
+            .admin()
+            .expect("test host administration")
             .append(NewEvent::new(
                 committee(),
                 Kind::Note,
@@ -472,7 +505,8 @@ async fn an_admitted_answer_is_relayed_even_if_its_bearer_is_revoked_right_after
     .to(Address::Speaker);
     let relayed = || async {
         s.running
-            .hub
+            .admin()
+            .expect("test host administration")
             .thread(&committee(), asked.seq)
             .await
             .unwrap()
@@ -557,7 +591,13 @@ async fn a_proxy_withdrawn_while_the_writer_checks_the_bearer_refuses_the_forwar
         }
         .append_command(committee(), person_addr("claude"), root.seq, id)
     };
-    let head = s.running.hub.head(&committee()).await.unwrap();
+    let head = s
+        .running
+        .admin()
+        .expect("test host administration")
+        .head(&committee())
+        .await
+        .unwrap();
 
     auth.call.store(0, Ordering::SeqCst);
     auth.pause_at.store(FORWARD_ADMISSION, Ordering::SeqCst);
@@ -577,7 +617,15 @@ async fn a_proxy_withdrawn_while_the_writer_checks_the_bearer_refuses_the_forwar
             .await
             .unwrap();
     assert_eq!(response.status(), StatusCode::FORBIDDEN);
-    assert_eq!(s.running.hub.head(&committee()).await.unwrap(), head);
+    assert_eq!(
+        s.running
+            .admin()
+            .expect("test host administration")
+            .head(&committee())
+            .await
+            .unwrap(),
+        head
+    );
 
     // A grant made again admits a fresh forward, under the same proxy.
     auth.pause_at.store(0, Ordering::SeqCst);
@@ -669,7 +717,13 @@ async fn a_proxy_withdrawn_during_admission_also_refuses_a_proxy_refusal() {
             EventId::new(),
         )
     };
-    let head = s.running.hub.head(&committee()).await.unwrap();
+    let head = s
+        .running
+        .admin()
+        .expect("test host administration")
+        .head(&committee())
+        .await
+        .unwrap();
 
     auth.call.store(0, Ordering::SeqCst);
     auth.pause_at.store(FORWARD_ADMISSION, Ordering::SeqCst);
@@ -685,7 +739,15 @@ async fn a_proxy_withdrawn_during_admission_also_refuses_a_proxy_refusal() {
             .await
             .unwrap();
     assert_eq!(response.status(), StatusCode::FORBIDDEN);
-    assert_eq!(s.running.hub.head(&committee()).await.unwrap(), head);
+    assert_eq!(
+        s.running
+            .admin()
+            .expect("test host administration")
+            .head(&committee())
+            .await
+            .unwrap(),
+        head
+    );
 
     // No final refusal stands in the way of a later, valid approval.
     auth.pause_at.store(0, Ordering::SeqCst);
@@ -716,7 +778,13 @@ async fn an_office_withdrawn_during_admission_refuses_a_seat_change_for_another_
         duty: None,
         keep_alias: false,
     };
-    let head = s.running.hub.head(&committee()).await.unwrap();
+    let head = s
+        .running
+        .admin()
+        .expect("test host administration")
+        .head(&committee())
+        .await
+        .unwrap();
 
     auth.call.store(0, Ordering::SeqCst);
     auth.pause_at.store(SEAT_ADMISSION, Ordering::SeqCst);
@@ -739,7 +807,15 @@ async fn an_office_withdrawn_during_admission_refuses_a_seat_change_for_another_
         response.text().await.unwrap().contains("no longer current"),
         "refused for the lapsed grant, not the bearer"
     );
-    assert_eq!(s.running.hub.head(&committee()).await.unwrap(), head);
+    assert_eq!(
+        s.running
+            .admin()
+            .expect("test host administration")
+            .head(&committee())
+            .await
+            .unwrap(),
+        head
+    );
 
     auth.pause_at.store(0, Ordering::SeqCst);
     set_desk(&s, &["claude"], None).await;
@@ -821,7 +897,8 @@ async fn a_named_stream_unseated_while_its_first_frame_is_pending_ends_there_eve
             .error_for_status()
             .unwrap();
         s.running
-            .hub
+            .admin()
+            .expect("test host administration")
             .append(NewEvent::new(
                 committee(),
                 Kind::Note,

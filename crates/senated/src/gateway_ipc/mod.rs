@@ -10,7 +10,7 @@ use std::sync::Arc;
 use anyhow::{Context, ensure};
 use async_trait::async_trait;
 use senate_core::{ChatSurface, Locale, Name};
-use senate_log::LogStore;
+
 use serde::{Deserialize, Serialize};
 
 use crate::{ChatGateway, Component, ComponentContext, ParkedGroup, SenatedConfig};
@@ -119,7 +119,7 @@ impl RemoteGateway {
 
 pub(crate) struct Adapter {
     pub(crate) remote: RemoteGateway,
-    pub(crate) store: Arc<dyn LogStore>,
+
     pub(crate) surface: Arc<dyn ChatSurface>,
     pub(crate) locale: Locale,
     pub(crate) speaker_active: bool,
@@ -134,8 +134,7 @@ impl Component for Adapter {
     async fn run(&self, ctx: ComponentContext) -> anyhow::Result<()> {
         let handler = Arc::new(InboundHandler::new(
             self.remote.gateway.clone(),
-            ctx.hub,
-            self.store.clone(),
+            ctx.admin,
             self.remote.settings.platform.to_string(),
             self.surface.clone(),
             self.locale,

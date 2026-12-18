@@ -21,12 +21,12 @@ use senate_core::api::{
 };
 use senate_core::task::{WatchdogPayload, WatchdogPhase};
 use senate_core::{
-    Address, BatchReceiptPhase, Event, EventId, Hub, HubError, Kind, Locale, MemoryPayload,
-    NewEvent, OrderSchedule, OrderScope, OrderState, ProposalEffect, ProposalPayload,
-    ProposalState, ProposalVote, Seq, StandingOrderSpec, StatusPayload, StatusState, meta,
+    Address, BatchReceiptPhase, Event, EventId, HubError, Kind, Locale, MemoryPayload, NewEvent,
+    OrderSchedule, OrderScope, OrderState, ProposalEffect, ProposalPayload, ProposalState,
+    ProposalVote, Seq, StandingOrderSpec, StatusPayload, StatusState, meta,
 };
 use senate_log::MemoryStore;
-use senate_server::{Watchdog, WatchdogConfig};
+use senate_server::WatchdogConfig;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
@@ -143,7 +143,8 @@ async fn error_text(response: reqwest::Response, status: StatusCode) -> String {
 async fn get(server: &TestServer, seq: Seq) -> Event {
     server
         .running
-        .hub
+        .admin()
+        .expect("test host administration")
         .get(&committee(), seq)
         .await
         .unwrap()
@@ -219,7 +220,8 @@ async fn approving_an_action_writes_the_vote_and_one_derived_dispatch() {
     );
     let record = server
         .running
-        .hub
+        .admin()
+        .expect("test host administration")
         .proposal(&c, root.seq)
         .await
         .unwrap()
@@ -228,21 +230,28 @@ async fn approving_an_action_writes_the_vote_and_one_derived_dispatch() {
     // Not held for triage: a person approved it.
     assert!(!senate_core::needs_triage(
         &dispatch,
-        &server.running.hub.roster_now().people()
+        &server
+            .running
+            .admin()
+            .expect("test host administration")
+            .roster_now()
+            .people()
     ));
 
     // A second approval is a conflict; the sweep finds nothing to add.
     error_text(approve(&server, CAROL, &root).await, StatusCode::CONFLICT).await;
     let sweep = server
         .running
-        .hub
+        .admin()
+        .expect("test host administration")
         .sweep_actions(&c, Utc::now())
         .await
         .unwrap();
     assert_eq!(sweep.dispatched, 0);
     let requests = server
         .running
-        .hub
+        .admin()
+        .expect("test host administration")
         .read(&c, Seq::ZERO, 500)
         .await
         .unwrap()
@@ -257,7 +266,7 @@ async fn approving_an_action_writes_the_vote_and_one_derived_dispatch() {
 async fn http_and_the_in_process_seam_resolve_through_one_path() {
     let server = server().await;
     let c = committee();
-    let hub = &server.running.hub;
+    let hub = server.running.admin().expect("test host administration");
     let root = propose(&server, &payload(spec("deployer"))).await;
     let request = ResolveProposalRequest {
         action: senate_core::api::ProposalAction::Approve,
@@ -637,7 +646,8 @@ async fn clients_cannot_forge_a_dispatch_or_a_receipt() {
 async fn by_id(server: &TestServer, id: &EventId) -> Option<Event> {
     server
         .running
-        .hub
+        .admin()
+        .expect("test host administration")
         .read(&committee(), Seq::ZERO, 1_000)
         .await
         .unwrap()
@@ -665,7 +675,15 @@ async fn a_terminal_receipt_is_remembered_once_by_the_speakers_office() {
         StatusCode::OK,
     )
     .await;
-    let read = || async { server.running.hub.read(&c, Seq::ZERO, 500).await.unwrap() };
+    let read = || async {
+        server
+            .running
+            .admin()
+            .expect("test host administration")
+            .read(&c, Seq::ZERO, 500)
+            .await
+            .unwrap()
+    };
     // `started` is not an outcome.
     assert!(outcome_points(&read().await, &dispatch).is_empty());
 
@@ -709,7 +727,8 @@ async fn a_terminal_receipt_is_remembered_once_by_the_speakers_office() {
     assert!(again.duplicate);
     let sweep = server
         .running
-        .hub
+        .admin()
+        .expect("test host administration")
         .sweep_actions(&c, Utc::now())
         .await
         .unwrap();
@@ -729,7 +748,7 @@ async fn a_terminal_receipt_is_remembered_once_by_the_speakers_office() {
 async fn the_sweep_writes_a_dispatch_a_crash_left_out_once() {
     let server = server().await;
     let c = committee();
-    let hub = &server.running.hub;
+    let hub = server.running.admin().expect("test host administration");
     let vote_only = |root: &Event| {
         NewEvent::new(c.clone(), Kind::Note, person_addr("carol"), "approved")
             .in_thread(root.seq)
@@ -757,8 +776,8 @@ async fn the_sweep_writes_a_dispatch_a_crash_left_out_once() {
     left.expires_at = None;
     let seatless = propose(&server, &payload(left)).await;
     hub.append(vote_only(&seatless)).await.unwrap();
-    Hub::set_committee_seat(
-        &**hub,
+    senate_core::Admin::set_committee_seat(
+        hub,
         &c,
         senate_core::CommitteeSeatChange {
             senator: path("claude"),
@@ -791,11 +810,12 @@ async fn the_sweep_writes_a_dispatch_a_crash_left_out_once() {
 async fn the_watchdog_reports_a_started_action_with_no_outcome_once() {
     let server = server().await;
     let c = committee();
-    let hub = &server.running.hub;
+    let hub = server.running.admin().expect("test host administration");
     let (_, dispatch) = dispatched(&server).await;
     let config = WatchdogConfig::default();
     // Nothing started yet: not this phase.
-    let report = Watchdog::run_once(hub, &config, Utc::now() + Duration::hours(2))
+    let report = hub
+        .run_watchdog(&config, Utc::now() + Duration::hours(2))
         .await
         .unwrap();
     assert!(
@@ -815,12 +835,13 @@ async fn the_watchdog_reports_a_started_action_with_no_outcome_once() {
     )
     .await;
     // Too young.
-    let report = Watchdog::run_once(hub, &config, Utc::now() + Duration::minutes(5))
+    let report = hub
+        .run_watchdog(&config, Utc::now() + Duration::minutes(5))
         .await
         .unwrap();
     assert!(report.emitted.is_empty(), "{report:?}");
     let later = Utc::now() + Duration::hours(2);
-    let report = Watchdog::run_once(hub, &config, later).await.unwrap();
+    let report = hub.run_watchdog(&config, later).await.unwrap();
     let stalls: Vec<_> = report
         .emitted
         .iter()
@@ -837,7 +858,8 @@ async fn the_watchdog_reports_a_started_action_with_no_outcome_once() {
     );
     assert!(note.to.contains(&person_addr("carol")));
     // Once.
-    let report = Watchdog::run_once(hub, &config, later + Duration::hours(1))
+    let report = hub
+        .run_watchdog(&config, later + Duration::hours(1))
         .await
         .unwrap();
     assert!(
@@ -858,7 +880,8 @@ async fn the_watchdog_reports_a_started_action_with_no_outcome_once() {
         )
         .await;
     }
-    let report = Watchdog::run_once(hub, &config, later + Duration::hours(3))
+    let report = hub
+        .run_watchdog(&config, later + Duration::hours(3))
         .await
         .unwrap();
     assert!(

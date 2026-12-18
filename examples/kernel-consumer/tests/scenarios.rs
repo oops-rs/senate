@@ -2,20 +2,25 @@
 //! up committees and members, delegate and track a task, keep memory,
 //! approve, and pick up after a restart on the same SQLite log.
 
+#[cfg(feature = "http")]
+use senate_server as runtime;
+#[cfg(not(feature = "http"))]
+use sins::engine as runtime;
+
 use std::sync::Arc;
 use std::time::Duration;
 
 use futures::StreamExt;
 use kernel_consumer::{ALICE, BOB, CI, Directory, start};
-use senate_core::api::{
+use runtime::{ApiFailure, Credentials, EmbeddedClient, Frame};
+use sins::api::{
     EventsQuery, MemoryQuery, ProposalAction, ResolveProposalRequest, StreamQuery, ThreadOperation,
     ThreadsQuery,
 };
-use senate_core::{
+use sins::{
     Address, CommitteeId, Event, EventId, Kind, MemoryPayload, NewEvent, ProposalEffect,
     ProposalPayload, ProposalState, SenatorName, Seq, StatusPayload, StatusState, meta,
 };
-use senate_server::{ApiFailure, Credentials, EmbeddedClient, Frame};
 
 const WAIT: Duration = Duration::from_secs(5);
 

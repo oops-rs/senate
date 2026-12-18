@@ -9,7 +9,7 @@ use common::*;
 use reqwest::{Method, Response, StatusCode};
 use senate_core::api::{self, AppendResponse, CommitteeSeatInfo, SetCommitteeSeat};
 use senate_core::{
-    Address, CommitteeId, CommitteeSeatAction, CommitteeSeatChange, DocketPage, EventId, Hub, Kind,
+    Address, CommitteeId, CommitteeSeatAction, CommitteeSeatChange, DocketPage, EventId, Kind,
     NewEvent, PresenceState, meta,
 };
 use senate_log::{MemoryStore, SqliteStore};
@@ -69,7 +69,13 @@ async fn an_earlier_unseat_cannot_release_an_alias_kept_by_a_later_unseat() {
     assert!(retry.duplicate);
     assert_eq!(retry.seq, latest.seq);
     assert!(retry.removed_aliases.is_empty());
-    let aliases = server.running.hub.aliases().await.unwrap();
+    let aliases = server
+        .running
+        .admin()
+        .expect("test host administration")
+        .aliases()
+        .await
+        .unwrap();
     assert_eq!(
         aliases.get(&committee(), &path("reviewer")),
         Some(&path(PRIMARY))
@@ -78,7 +84,16 @@ async fn an_earlier_unseat_cannot_release_an_alias_kept_by_a_later_unseat() {
         bind("replacement").await.unwrap().status(),
         StatusCode::BAD_REQUEST
     );
-    assert_eq!(server.running.hub.aliases().await.unwrap(), aliases);
+    assert_eq!(
+        server
+            .running
+            .admin()
+            .expect("test host administration")
+            .aliases()
+            .await
+            .unwrap(),
+        aliases
+    );
     server.running.shutdown().await.unwrap();
 }
 
@@ -88,7 +103,7 @@ async fn unseating_an_alias_retires_one_seat_until_an_explicit_join() {
     let db = dir.path().join("senate.db");
     let server =
         TestServer::start_with(Arc::new(SqliteStore::open(&db).await.unwrap()), None).await;
-    let hub = &server.running.hub;
+    let hub = server.running.admin().expect("test host administration");
     let primary = path(PRIMARY);
     let committee = committee();
     let payments = CommitteeId::new("payments").unwrap();
@@ -259,7 +274,7 @@ async fn unseating_an_alias_retires_one_seat_until_an_explicit_join() {
     server.running.shutdown().await.unwrap();
     let server =
         TestServer::start_with(Arc::new(SqliteStore::open(&db).await.unwrap()), None).await;
-    let hub = &server.running.hub;
+    let hub = server.running.admin().expect("test host administration");
     assert_eq!(
         server.heartbeat(ALICE, PRIMARY).await.status(),
         StatusCode::NO_CONTENT
@@ -309,7 +324,7 @@ async fn unseating_an_alias_retires_one_seat_until_an_explicit_join() {
     server.running.shutdown().await.unwrap();
     let server =
         TestServer::start_with(Arc::new(SqliteStore::open(&db).await.unwrap()), None).await;
-    let hub = &server.running.hub;
+    let hub = server.running.admin().expect("test host administration");
     let presence = hub.presence(&committee).await.unwrap();
     let restored = presence
         .agents
@@ -368,7 +383,8 @@ async fn changing_someone_elses_seat_requires_the_speakers_authority() {
     assert_eq!(removed.action, CommitteeSeatAction::Unseat);
     let event = server
         .running
-        .hub
+        .admin()
+        .expect("test host administration")
         .get(&committee(), removed.seq)
         .await
         .unwrap()
@@ -454,7 +470,12 @@ async fn the_speakers_office_aliases_an_agent_it_does_not_run_without_taking_it(
         Some(&path(PRIMARY))
     );
     assert_eq!(
-        server.running.hub.roster_now().owner_of(&path(PRIMARY)),
+        server
+            .running
+            .admin()
+            .expect("test host administration")
+            .roster_now()
+            .owner_of(&path(PRIMARY)),
         Some(&name("alice"))
     );
     server.running.shutdown().await.unwrap();

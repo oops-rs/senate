@@ -6,7 +6,7 @@ use senate_bridge::{
     ipc::{self, Request},
     testenv,
 };
-use senate_core::{Hub, Locale, Seq, trigger::Admin};
+use senate_core::{Locale, Seq, trigger::Admin};
 use serde_json::{Value, json};
 use std::time::Duration;
 
@@ -121,7 +121,7 @@ template = "Build {{{{title}}}}"
     let events = desk
         .senate()
         .daemon
-        .hub
+        .admin
         .read(&committee(), Seq::ZERO, 100)
         .await
         .unwrap();

@@ -3,13 +3,15 @@
 //! updates where there is no Agent group.
 #![allow(clippy::unwrap_used)]
 
+use senate_core::hub::FixtureBackend as _;
+
 use std::sync::Arc;
 use std::time::Duration;
 
 use senate_core::{
-    Address, Event, EventId, ExternalBotSeat, ExternalBotSeatChange, Hub, Kind, Mirror, Name,
-    NewEvent, OrchestrationMeta, OrchestrationStage, OutputLevel, PostTarget, Seq, Source,
-    StatusPayload, StatusState, TriagePayload, TriageVerdict, meta,
+    Address, Event, EventId, ExternalBotSeat, ExternalBotSeatChange, Kind, Mirror, Name, NewEvent,
+    OrchestrationMeta, OrchestrationStage, OutputLevel, PostTarget, Seq, Source, StatusPayload,
+    StatusState, TriagePayload, TriageVerdict, meta,
 };
 use serde_json::json;
 

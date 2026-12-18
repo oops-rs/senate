@@ -6,7 +6,7 @@ use senate_core::conference::{
     ConferenceDetail, ConferenceList, ConferenceRsvpAction, ConferenceSeatInput, ConferenceState,
     ConferenceSummary, PostConferenceEventResponse, SeatStatus,
 };
-use senate_core::{Address, CommitteeId, Hub, Kind, Locator, NewEvent};
+use senate_core::{Address, CommitteeId, Kind, Locator, NewEvent};
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn cross_committee_conference_convenes_rsvps_posts_and_adjourns_over_bridge() {

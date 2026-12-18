@@ -2,7 +2,7 @@
 
 [![crates.io](https://img.shields.io/crates/v/senate-server.svg)](https://crates.io/crates/senate-server) [![docs.rs](https://img.shields.io/docsrs/senate-server)](https://docs.rs/senate-server)
 
-The Senate server: the supervision tree over the log, the HTTP/SSE API for bridges, and the `Hub` in-process components share.
+Senate binds HTTP/SSE routes, handles deployment configuration and translates product errors. SINS owns the log, supervision tree and coordination rules.
 
 ## What it does
 
@@ -10,7 +10,7 @@ The Senate server: the supervision tree over the log, the HTTP/SSE API for bridg
 - **Who is calling**: a bearer token names a person, who acts as themselves or one of their agents; the roster checks it, and a new agent is seated on first contact.
 - **Who presides**: the Speaker's seat, the docket of what awaits it, chairs, secretaries and committee seats.
 - **Child Senates**: a Senate one level down registers with its parent and declares its seats (senator, duty, presence), so the parent can route to them.
-- **`ServerHub`**: the `senate_core::Hub` that in-process components (a chat gateway, the built-in Speaker) share with the HTTP layer.
+- The trusted daemon explicitly requests a scoped SINS Admin at startup. Ordinary applications call the authenticated Client.
 
 Most people run it through [`senated`](https://crates.io/crates/senated) rather than embedding it directly.
 

@@ -970,10 +970,9 @@ version = "0.0.0"
 dependencies = [
  "async-trait",
  "futures",
- "senate-core",
- "senate-log",
  "senate-server",
  "serde_json",
+ "sins",
  "tempfile",
  "tokio",
 ]
@@ -1534,31 +1533,12 @@ version = "0.38.0"
 dependencies = [
  "async-trait",
  "chrono",
- "chrono-tz",
  "hex",
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "sins",
  "thiserror",
- "tokio",
- "ulid",
- "unicode-general-category",
-]
-
-[[package]]
-name = "senate-log"
-version = "0.38.0"
-dependencies = [
- "async-trait",
- "chrono",
- "libc",
- "rusqlite",
- "senate-core",
- "serde",
- "serde_json",
- "thiserror",
- "tokio",
- "tracing",
 ]
 
 [[package]]
@@ -1601,26 +1581,19 @@ dependencies = [
 name = "senate-server"
 version = "0.38.0"
 dependencies = [
- "anyhow",
  "async-trait",
  "axum",
  "chrono",
  "flate2",
  "futures",
- "getrandom 0.4.3",
- "hex",
  "hyper-util",
- "ractor",
  "reqwest",
- "ring",
  "senate-core",
- "senate-log",
  "senate-observe",
  "senate-observe-protocol",
  "serde",
  "serde_json",
- "sha2 0.10.9",
- "subtle",
+ "sins",
  "thiserror",
  "tokio",
  "toml",
@@ -1757,6 +1730,34 @@ name = "simd-adler32"
 version = "0.3.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3a219298ac11a56ea9a6d2120044824d6f01aeb034955e7af7bc16858527deea"
+
+[[package]]
+name = "sins"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4575bb819f1d3f85b36728c8a505f5764f2d2c684d4a0819fce10d78961aa0db"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "chrono",
+ "chrono-tz",
+ "futures",
+ "getrandom 0.4.3",
+ "hex",
+ "libc",
+ "ractor",
+ "ring",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "subtle",
+ "thiserror",
+ "tokio",
+ "tracing",
+ "ulid",
+ "unicode-general-category",
+]
 
 [[package]]
 name = "siphasher"

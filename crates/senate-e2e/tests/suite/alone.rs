@@ -11,7 +11,7 @@ use common::fake_codex::input_text;
 use common::*;
 use senate_bridge::ipc::{ClientError, DocketReply, Posted, Request, StatusReply, codes};
 use senate_core::{
-    Address, Awaiting, Hub, Kind, Locale, NewEvent, PickPayload, SenatePath, Seq, SpeakerSeat,
+    Address, Awaiting, Kind, Locale, NewEvent, PickPayload, SenatePath, Seq, SpeakerSeat,
     is_takeover,
 };
 
@@ -37,7 +37,7 @@ async fn machine_shutdown_reopens_the_same_log_immediately() {
     let mut history: Vec<senate_core::Event> = Vec::new();
     for body in ["first", "second", "third"] {
         desk.start().await;
-        let hub = &desk.senate().daemon.hub;
+        let hub = &desk.senate().daemon.admin;
         for event in &history {
             assert_eq!(
                 hub.get(&committee(), event.seq).await.unwrap().as_ref(),
@@ -66,7 +66,7 @@ async fn machine_shutdown_releases_the_log_with_a_background_reader() {
     let dir = tempfile::tempdir().unwrap();
     let mut desk = Desk::new(dir.path(), "alice", Locale::En, ALONE);
     desk.start().await;
-    let hub = desk.senate().daemon.hub.clone();
+    let hub = desk.senate().daemon.admin.clone();
     let (resume, stopped) = tokio::sync::oneshot::channel();
     let reader = tokio::spawn(async move {
         stopped.await.unwrap();
@@ -105,7 +105,7 @@ fn machine_shutdown_releases_the_log_after_a_cancelled_query() {
             let committee = committee();
             tokio::select! {
                 biased;
-                _ = desk.senate().daemon.hub.get(&committee, Seq(1)) => panic!("query bypassed the blocked pool"),
+                _ = desk.senate().daemon.admin.get(&committee, Seq(1)) => panic!("query bypassed the blocked pool"),
                 () = std::future::ready(()) => {}
             }
         }
@@ -519,7 +519,7 @@ async fn one_person_chains_claude_code_and_codex_under_a_presiding_agent() {
     .await;
     let relay = top
         .daemon
-        .hub
+        .admin
         .get(&committee(), routed.seq)
         .await
         .unwrap()
@@ -605,7 +605,7 @@ async fn one_person_chains_claude_code_and_codex_under_a_presiding_agent() {
         .await;
     let answer = top
         .daemon
-        .hub
+        .admin
         .get(&committee(), covered.seq)
         .await
         .unwrap()
@@ -656,7 +656,7 @@ async fn one_person_chains_claude_code_and_codex_under_a_presiding_agent() {
     )
     .await
     .unwrap();
-    let page = top.daemon.hub.docket(&committee()).await.unwrap();
+    let page = top.daemon.admin.docket(&committee()).await.unwrap();
     assert!(
         page.items.iter().all(|i| i.event.seq != own.seq),
         "{:?}",
@@ -1083,7 +1083,7 @@ async fn two_codex_threads_in_one_worktree_choose_separate_seats() {
         let event = desk
             .senate()
             .daemon
-            .hub
+            .admin
             .get(&committee(), asked.seq)
             .await
             .unwrap()
@@ -1144,7 +1144,7 @@ async fn one_alias_on_two_committees_asks_which_until_one_is_removed() {
     let other = senate_core::CommitteeId::new("other").unwrap();
     desk.senate()
         .daemon
-        .hub
+        .admin
         .append(NewEvent::new(
             other.clone(),
             Kind::Note,

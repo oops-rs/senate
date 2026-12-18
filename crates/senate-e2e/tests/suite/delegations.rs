@@ -15,7 +15,7 @@ use std::time::Duration;
 use common::fake_codex::{FakeCodex, input_text};
 use common::*;
 use senate_bridge::ipc::ClientError;
-use senate_core::{Address, CommitteeId, DelegationPresence, Hub, Kind, NewEvent, PresenceState};
+use senate_core::{Address, CommitteeId, DelegationPresence, Kind, NewEvent, PresenceState};
 use senate_speaker::{Intent, RelayKind};
 use senated::testing::Message;
 

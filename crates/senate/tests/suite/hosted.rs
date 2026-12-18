@@ -4987,7 +4987,7 @@ note = "Use for review."
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn join_preview_matches_hosted_aliases_on_the_real_server() {
-    use senate_core::{Hub, Principal, RosterConfig, SeatDutyPolicy};
+    use senate_core::{Principal, RosterConfig, SeatDutyPolicy};
     use senate_server::{Server, ServerConfig, TokenConfig};
 
     let mut alice = Principal::new(common::name("alice"));
@@ -5002,7 +5002,9 @@ async fn join_preview_matches_hosted_aliases_on_the_real_server() {
     config.seat_duty_policy = SeatDutyPolicy::Off;
     config.seat_policy =
         toml::from_str(r#"default_alias_template = "{display_name}·{dir}""#).unwrap();
-    let server = Server::start(config, std::sync::Arc::new(senate_log::MemoryStore::new()))
+    let server = Server::builder(config, std::sync::Arc::new(senate_log::MemoryStore::new()))
+        .with_administration(senate_server::Administration::ServicesAndGovernance)
+        .start()
         .await
         .unwrap();
     let (mut h, project, _) = fixture_home(3, std::path::Path::new("/tmp")).await;
@@ -5028,11 +5030,39 @@ async fn join_preview_matches_hosted_aliases_on_the_real_server() {
     assert!(preview.contains("李明·watched"), "{preview}");
     assert!(preview.contains("李明 watched"), "{preview}");
     assert!(!project.join(".senate/committee").exists());
-    assert!(!server.hub.committees().await.unwrap().contains(&fresh));
-    assert!(server.hub.aliases().await.unwrap().is_empty());
+    assert!(
+        !server
+            .admin()
+            .expect("test host administration")
+            .committees()
+            .await
+            .unwrap()
+            .contains(&fresh)
+    );
+    assert!(
+        server
+            .admin()
+            .expect("test host administration")
+            .aliases()
+            .await
+            .unwrap()
+            .is_empty()
+    );
     join(&[]).await;
-    assert!(server.hub.committees().await.unwrap().contains(&fresh));
-    let mut joins = server.hub.subscribe_joins().unwrap();
+    assert!(
+        server
+            .admin()
+            .expect("test host administration")
+            .committees()
+            .await
+            .unwrap()
+            .contains(&fresh)
+    );
+    let mut joins = server
+        .admin()
+        .expect("test host administration")
+        .subscribe_joins()
+        .unwrap();
     let mut targets = Vec::new();
     for (alias, expected) in [
         (None, "李明·watched"),
@@ -5066,7 +5096,12 @@ async fn join_preview_matches_hosted_aliases_on_the_real_server() {
             .unwrap();
         assert_eq!(joined, (fresh.clone(), spawned.senator.clone()));
         targets.push((expected, spawned.session_id));
-        let aliases = server.hub.aliases().await.unwrap();
+        let aliases = server
+            .admin()
+            .expect("test host administration")
+            .aliases()
+            .await
+            .unwrap();
         assert_eq!(
             aliases.alias_of(&fresh, &spawned.senator),
             Some(&path(expected)),

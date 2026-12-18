@@ -14,7 +14,7 @@ use std::time::Duration;
 use common::fake_codex::{FakeCodex, input_text};
 use common::*;
 use senate_bridge::ipc::{InboxReply, Request, SessionSelector};
-use senate_core::{Address, Hub, Kind, Locale, NewEvent, SpeakerSeat, meta};
+use senate_core::{Address, Kind, Locale, NewEvent, SpeakerSeat, meta};
 
 /// `senate.toml` of a machine on the team's Senate; `extra`: more of its
 /// top-level keys.

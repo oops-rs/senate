@@ -197,7 +197,7 @@ fn rig(primary: Behaviour, fallback: Option<Behaviour>) -> Rig {
     let (p, f) = (Arc::clone(&primary_calls), Arc::clone(&fallback_calls));
     let brain = BasisBrain::with_models(
         secretary,
-        MemoryHub::new(),
+        sins::Admin::fixture(MemoryHub::new()),
         Arc::new(move |settings: &ModelSettings| {
             let builder = Runtime::builder()
                 .with_ephemeral_history()
@@ -340,7 +340,7 @@ async fn no_model_is_a_problem_not_a_check() {
     ));
     let brain = BasisBrain::with_models(
         secretary,
-        MemoryHub::new(),
+        sins::Admin::fixture(MemoryHub::new()),
         Arc::new(|_: &ModelSettings| Err("unused".into())),
     );
     let report = brain.check_model(None).await;

@@ -17,7 +17,7 @@
 //!    records a [`MirrorRef`] so an external desk secretary or human Speaker
 //!    sees it on the desk/docket and their `Kind::Answer` threads back to chat.
 //! 4. **Durable outbound relay & crash recovery**: advances the `"speaker"`
-//!    cursor per committee, checks [`Hub::mirrors_of_seq`] before posting,
+//!    cursor per committee, checks `Admin::mirrors_of_seq` before posting,
 //!    supplies deterministic [`senate_core::operation_id`] keys to
 //!    [`ChatSurface::post`], and persists [`MirrorRef`] entries so restarts
 //!    produce zero duplicate posts.
@@ -28,7 +28,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use senate_core::{
     Address, BindingAction, BindingPayload, ChatSurface, CommitteeId, DirectReply, Event,
-    GroupRole, Hub, HubError, Kind, Locale, MemoryPayload, Mirror, MirrorRef, NewEvent, PostTarget,
+    GroupRole, HubError, Kind, Locale, MemoryPayload, Mirror, MirrorRef, NewEvent, PostTarget,
     Roster, Seq, Source, SurfaceError, UnboundMention, derived_event_id, is_provisional, meta,
     operation_id, unbound_operation_id,
 };
@@ -78,9 +78,9 @@ impl Component for ChatCoordinator {
             ctx.shutdown.cancelled().await;
             return Ok(());
         };
-        let epoch = ctx.hub.epoch().await?;
+        let epoch = ctx.admin.epoch().await?;
         let mut runner = Runner {
-            hub: ctx.hub,
+            hub: ctx.admin,
             surface: self.surface.clone(),
             locale: self.locale,
             epoch,
@@ -134,7 +134,7 @@ async fn recv_direct(rx: &mut Option<mpsc::Receiver<DirectReply>>) -> Option<Dir
 }
 
 struct Runner {
-    hub: Arc<dyn Hub>,
+    hub: Arc<senate_core::Admin>,
     surface: Arc<dyn ChatSurface>,
     locale: Locale,
     epoch: String,

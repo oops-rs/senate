@@ -1,88 +1,23 @@
-//! Starting and stopping the server.
-//!
-//! [`ServerBuilder::start`] serves the HTTP API (with the `http` feature);
-//! [`ServerBuilder::start_embedded`] starts the very same supervision tree,
-//! writers and schedules with no listener at all. Both go through one
-//! startup path (`ServerBuilder::launch`) and stop through one [`Core`].
+//! Bind the listener, adapt the SINS host to Axum, and drain it on shutdown.
+use crate::http::{self, AppState};
+use crate::{Admin, Authenticate, ServerConfig, ServerError, default_built_in_name};
+use axum::http::HeaderValue;
 
-#[cfg(feature = "http")]
+use sins::chat_sim::ChatSimulator;
+use sins::engine::host::{self, Runtime};
+use sins::storage::LogStore;
+use sins::{Roster, SenatorName};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
+use tokio::{net::TcpListener, sync::oneshot, task::JoinHandle};
 
-#[cfg(feature = "http")]
-use axum::http::HeaderValue;
-use ractor::{Actor, ActorCell};
-#[cfg(feature = "http")]
-use senate_core::chat_sim::ChatSimulator;
-use senate_core::{Roster, SenatorName};
-use senate_log::{EngineLease, LogStore};
-#[cfg(feature = "http")]
-use tokio::net::TcpListener;
-use tokio::sync::broadcast;
-#[cfg(feature = "http")]
-use tokio::sync::oneshot;
-use tokio::task::JoinHandle;
-
-use crate::actors::presence::Presence;
-use crate::actors::supervisor::{Registry, SenateSupervisor, SupervisorArgs};
-use crate::auth::{Authenticate, StaticTokens};
-use crate::config::{ConfigError, ServerConfig};
-#[cfg(feature = "http")]
-use crate::http::{self, AppState};
-use crate::hub::{BROADCAST_CAPACITY, HubParts, ServerHub};
-use crate::office::{self, default_built_in_name};
-use crate::registry;
-use crate::seats::Seats;
-
-/// How long a shutdown waits for each stage.
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(10);
-
-#[derive(Debug, thiserror::Error)]
-pub enum ServerError {
-    #[error("claiming the log for this server: {0}")]
-    Ownership(#[source] senate_log::LogError),
-    #[error(transparent)]
-    Config(#[from] ConfigError),
-    #[error("binding {addr}: {source}")]
-    Bind {
-        addr: String,
-        source: std::io::Error,
-    },
-    #[error("starting the supervision tree: {0}")]
-    Spawn(String),
-    #[error("loading senator aliases: {0}")]
-    Aliases(String),
-    #[error("loading roster registry: {0}")]
-    Registry(#[from] senate_log::LogError),
-    #[error("reading the log's epoch: {0}")]
-    Epoch(String),
-    #[error("HTTP server: {0}")]
-    Serve(std::io::Error),
-    #[error("HTTP server task: {0}")]
-    Join(#[from] tokio::task::JoinError),
-    #[error("shutdown timed out waiting for {0}")]
-    ShutdownTimeout(&'static str),
-}
-
 pub struct Server;
-
-// Also stop the tree if the caller cancels startup at an await point.
-struct Starting(Option<ActorCell>);
-
-impl Drop for Starting {
-    fn drop(&mut self) {
-        if let Some(supervisor) = self.0.take() {
-            supervisor.stop(None);
-        }
-    }
-}
-
 impl Server {
     /// Start with everything from `config`: its tokens authenticate
-    /// ([`StaticTokens`]) and its roster says who exists. Shorthand for
+    /// ([`crate::StaticTokens`]) and its roster says who exists. Shorthand for
     /// `Server::builder(config, store).start()`.
-    #[cfg(feature = "http")]
     pub async fn start(
         config: ServerConfig,
         store: Arc<dyn LogStore>,
@@ -98,10 +33,11 @@ impl Server {
             store,
             auth: None,
             roster: None,
+            service_speaker: None,
             triaged: false,
             built_in: None,
-            #[cfg(feature = "http")]
             http: HttpOptions::default(),
+            administration: None,
         }
     }
 }
@@ -109,43 +45,46 @@ impl Server {
 /// Assembles a [`Server`].
 ///
 /// - **Authentication** ([`Authenticate`]): bearer token to person. Default:
-///   [`StaticTokens`] from `config.tokens`.
+///   [`crate::StaticTokens`] from `config.tokens`.
 /// - **Roster**: the people, and the agents seated from the start. Default:
 ///   `config.roster`. A layer whose people live elsewhere builds the
-///   [`Roster`] itself and passes it here, and can change the people while
-///   the server runs with [`ServerHub::set_principals`]. Agents are seated as
-///   they connect either way.
+///   [`Roster`] itself and passes it here. Agents are seated on first contact.
 pub struct ServerBuilder {
     config: ServerConfig,
     store: Arc<dyn LogStore>,
     auth: Option<Arc<dyn Authenticate>>,
     roster: Option<Roster>,
+    service_speaker: Option<sins::engine::ServiceSpeakerPolicy>,
     triaged: bool,
     built_in: Option<SenatorName>,
-    #[cfg(feature = "http")]
     http: HttpOptions,
+    administration: Option<sins::Administration>,
 }
 
 /// What only the HTTP transport uses.
-#[cfg(feature = "http")]
 #[derive(Default)]
 struct HttpOptions {
     simulator: Option<Arc<dyn ChatSimulator>>,
     observe: Option<Arc<senate_observe::Registry>>,
-    local_person: Option<senate_core::Name>,
-    managed_owners: std::collections::BTreeSet<senate_core::Name>,
+    local_person: Option<sins::Name>,
+    managed_owners: std::collections::BTreeSet<sins::Name>,
 }
 
-#[cfg(feature = "http")]
 impl ServerBuilder {
+    /// Only the host can ask at startup. Remote requests never receive this handle.
+    pub fn with_administration(mut self, grant: sins::Administration) -> Self {
+        self.administration = Some(grant);
+        self
+    }
+
     /// Prepare private transports for configured seat owners only.
-    pub fn managed_owner(mut self, owner: senate_core::Name) -> Self {
+    pub fn managed_owner(mut self, owner: sins::Name) -> Self {
         self.http.managed_owners.insert(owner);
         self
     }
 
     /// Permit this persona on the in-memory router only.
-    pub fn local_person(mut self, person: senate_core::Name) -> Self {
+    pub fn local_person(mut self, person: sins::Name) -> Self {
         self.http.local_person = Some(person);
         self
     }
@@ -155,7 +94,7 @@ impl ServerBuilder {
         self
     }
 
-    /// Serve simulated chat (`senate chat send`, [`senate_core::chat_sim`])
+    /// Serve simulated chat (`senate chat send`, [`sins::chat_sim`])
     /// through `simulator`, the mounted chat gateway. Without one, those
     /// requests are answered that this Senate has no chat platform.
     pub fn chat_simulator(mut self, simulator: Arc<dyn ChatSimulator>) -> Self {
@@ -179,8 +118,14 @@ impl ServerBuilder {
         self
     }
 
+    /// Opt into the engine's scoped Service Speaker policy at startup.
+    pub fn service_speaker(mut self, policy: sins::engine::ServiceSpeakerPolicy) -> Self {
+        self.service_speaker = Some(policy);
+        self
+    }
+
     /// Say that a Speaker attached to this server's hub judges task roots
-    /// (`/v1/me`'s [`triaged`](senate_core::api::Me::triaged)). Off by
+    /// (`/v1/me`'s [`triaged`](sins::api::Me::triaged)). Off by
     /// default: the server alone judges nothing, and a bridge that waited
     /// for a verdict would hold every question for nothing. Whoever attaches
     /// the built-in Speaker turns it on.
@@ -208,40 +153,39 @@ impl ServerBuilder {
     }
 
     /// Spawn the supervision tree over the store, bind `config.listen`, and
-    /// serve the HTTP API. The returned [`Running::hub`] is the same hub the
+    /// serve the HTTP API. The returned [`Running::admin`] is the same hub the
     /// HTTP layer uses; attach the gateway and the Speaker to it.
-    #[cfg(feature = "http")]
     pub async fn start(self) -> Result<Running, ServerError> {
         self.serve(None).await
     }
 
     /// Start on the listener already bound by a local embedded Senate.
-    #[cfg(feature = "http")]
     pub async fn start_with_listener(self, listener: TcpListener) -> Result<Running, ServerError> {
         self.serve(Some(listener)).await
     }
 
-    /// Start the server with no listener: the same supervision tree,
-    /// roster and Speaker's office, engine lease, committee writers, alias
-    /// migration, triage catch-up, triggers, standing orders and watchdog as
-    /// `ServerBuilder::start`, but nothing bound and nothing served. A
-    /// Rust host in this process calls it through
-    /// [`Embedded::client`](crate::Embedded::client), with bearer tokens
-    /// checked exactly as over HTTP.
-    ///
-    /// The HTTP-only settings (`observe`, `chat_simulator`, `local_person`,
-    /// `managed_owner`) mount nothing here.
-    pub async fn start_embedded(self) -> Result<crate::Embedded, ServerError> {
-        #[cfg(feature = "http")]
-        let machine = self.http.local_person.is_some();
-        #[cfg(not(feature = "http"))]
-        let machine = false;
-        let launched = self.launch(machine, |_| Ok(()), async { Ok(()) }).await?;
-        tracing::info!("senate server started embedded, with no listener");
-        Ok(crate::Embedded::new(launched.core, launched.ops))
+    fn into_engine(self) -> sins::engine::ServerBuilder {
+        let mut builder = sins::engine::Server::builder(self.config.runtime, self.store)
+            .product_version(env!("CARGO_PKG_VERSION"))
+            .triaged(self.triaged)
+            .built_in_session(self.built_in);
+        if let Some(auth) = self.auth {
+            builder = builder.auth(auth);
+        }
+        if let Some(roster) = self.roster {
+            builder = builder.roster(roster);
+        }
+        if let Some(policy) = self.service_speaker {
+            builder = builder.service_speaker(policy);
+        }
+        builder
     }
 
-    #[cfg(feature = "http")]
+    pub async fn start_embedded(self) -> Result<crate::Embedded, ServerError> {
+        let machine = self.http.local_person.is_some();
+        host::start_embedded(self.into_engine(), machine).await
+    }
+
     async fn serve(mut self, listener: Option<TcpListener>) -> Result<Running, ServerError> {
         let HttpOptions {
             simulator,
@@ -270,51 +214,64 @@ impl ServerBuilder {
             HeaderValue::from_str(epoch)
                 .map_err(|_| ServerError::Epoch(format!("{epoch:?} is not a valid header value")))
         };
-        let Launched {
-            core,
-            ops,
-            store,
-            triggers,
+        let (hosted, admin) = match self.administration {
+            Some(grant) => {
+                let (hosted, admin) = sins::engine::assembly::launch(
+                    self.into_engine(),
+                    grant,
+                    local_person,
+                    managed_owners,
+                    epoch_header,
+                    bind,
+                )
+                .await?;
+                (hosted, Some(admin))
+            }
+            None => (
+                host::launch(
+                    self.into_engine(),
+                    local_person,
+                    managed_owners,
+                    epoch_header,
+                    bind,
+                )
+                .await?,
+                None,
+            ),
+        };
+        let host::Hosted {
+            observer,
+            runtime: core,
+            requests: ops,
+            local,
+            managed: identities,
+            health: managed,
             epoch: epoch_header,
             bound: (listener, local_addr),
-        } = self
-            .launch(local_person.is_some(), epoch_header, bind)
-            .await?;
-        let hub = ops.hub.clone();
-        let managed = ops.managed.clone();
-        let workers = local_person
-            .as_ref()
-            .map(|_| Arc::new(http::worker::Book::new(store)));
+        } = hosted;
         let observe = observe.filter(|registry| embedded && registry.address() == local_addr);
         let mut app = http::router(AppState {
             ops,
             cards: observe.clone(),
-            triggers,
-            orders: core.orders.clone(),
             bound: local_addr,
-            workers,
             epoch_header,
             simulator,
         });
-        let seat_transports = managed_owners
+        let seat_transports = identities
             .into_iter()
-            .map(|owner| {
+            .map(|(owner, identity)| {
                 let transport = LocalBridge {
-                    app: app
-                        .clone()
-                        .layer(axum::Extension(http::ManagedOwner(owner.clone()))),
+                    app: app.clone().layer(axum::Extension(identity)),
                 };
                 (owner, transport)
             })
             .collect();
-        let local_bridge = local_person.map(|person| LocalBridge {
-            app: app
-                .clone()
-                .layer(axum::Extension(http::LocalPerson(person))),
+        let local_bridge = local.map(|identity| LocalBridge {
+            app: app.clone().layer(axum::Extension(identity)),
         });
         let observe_enabled = observe.is_some();
         if let Some(registry) = &observe {
-            registry.attach_senate(Arc::new(crate::observe::Source::new(&hub, registry)));
+            registry.attach_senate(Arc::new(crate::observe::Source::new(observer, registry)));
             app = app.merge(senate_observe::router(registry.clone()));
         }
         let (stop_http, stopped) = oneshot::channel::<()>();
@@ -340,411 +297,23 @@ impl ServerBuilder {
         tracing::info!(%local_addr, "senate server listening");
 
         Ok(Running {
-            supervisor: core.supervisor.clone(),
             core,
             managed,
             seat_transports,
             local_bridge,
-            hub,
+            admin,
             local_addr,
             stop_http: Some(stop_http),
             http_task: Some(http_task),
         })
     }
-
-    /// The one startup path, whatever serves the result. `check_epoch` checks the
-    /// log's epoch before anything starts (the HTTP layer stamps it on every
-    /// response); `bind` binds the listener, if any, once the writers run
-    /// and before the schedules start. A failure at either stops what had
-    /// started.
-    async fn launch<E, T>(
-        self,
-        machine: bool,
-        check_epoch: impl FnOnce(&str) -> Result<E, ServerError>,
-        bind: impl Future<Output = Result<T, ServerError>>,
-    ) -> Result<Launched<E, T>, ServerError> {
-        let Self {
-            config,
-            store,
-            auth,
-            roster,
-            triaged,
-            built_in,
-            // The HTTP options, if any, are `serve`'s.
-            ..
-        } = self;
-        config.validate_intervals()?;
-        // Claim the actual store (which may differ from config.database_url)
-        // before any registry reads, migrations or writer recovery.
-        let lease = store
-            .acquire_engine()
-            .await
-            .map_err(ServerError::Ownership)?;
-        let store = lease.as_ref().map_or(store, EngineLease::store);
-        let auth: Arc<dyn Authenticate> = match auth {
-            Some(auth) => auth,
-            // Only what is not replaced is read from, and so checked in,
-            // the configuration.
-            None => Arc::new(StaticTokens::new(&config.tokens)?),
-        };
-        let roster = match roster {
-            Some(roster) => roster.to_config(),
-            None => config.roster.clone(),
-        };
-        let (mut roster, notes) = office::settle(
-            roster,
-            config.parent.as_ref(),
-            built_in.clone(),
-            config.locale,
-        )?;
-        let inferred_speaker = roster.defer_inferred_speaker();
-        // What was registered at runtime, over the configuration's: who
-        // runs each agent, the secretaries, the child Senates.
-        let loaded = load_registry(store.as_ref(), &mut roster).await?;
-        let speaker = roster
-            .speaker_seat(built_in.is_some())
-            .map_err(|e| ConfigError::Invalid(format!("the Speaker: {e}")))?;
-        if let Some(office) = roster.office() {
-            tracing::info!(speaker = %office.speaker, kind = ?office.kind, desk = ?office.desk, "the Speaker's office");
-        }
-        let mut said = Vec::with_capacity(notes.len());
-        for note in notes {
-            if registry::first_time(store.as_ref(), &note.key).await {
-                match note.level {
-                    office::Level::Info => tracing::info!("{}", note.text),
-                    office::Level::Warn => tracing::warn!("{}", note.text),
-                }
-            } else {
-                tracing::debug!("{}", note.text);
-            }
-            said.push(note.text);
-        }
-        let aliases = registry::aliases(store.as_ref())
-            .await
-            .map_err(|e| ServerError::Aliases(e.to_string()))?;
-        for q in aliases.iter() {
-            // An alias can predate the agent's first committee event.
-            reserve_name(&mut roster, &q.primary);
-        }
-        for q in aliases.iter() {
-            if roster.knows(&q.alias) || !roster.is_agent(&q.primary) {
-                return Err(ServerError::Aliases(format!(
-                    "invalid stored alias {q} for {}",
-                    q.primary
-                )));
-            }
-        }
-        let seats = Arc::new(Seats::new(roster));
-        let epoch = store
-            .epoch()
-            .await
-            .map_err(|e| ServerError::Epoch(e.to_string()))?;
-        let checked_epoch = check_epoch(&epoch)?;
-
-        let (events, _) = broadcast::channel(BROADCAST_CAPACITY);
-        let presence = Arc::new(Presence::new(config.presence_grace()));
-        let registry = Arc::new(Registry::default());
-        let (supervisor, supervisor_task) = Actor::spawn(
-            None,
-            SenateSupervisor,
-            SupervisorArgs {
-                store: store.clone(),
-                events: events.clone(),
-                presence: presence.clone(),
-                registry: registry.clone(),
-                leases: config.lease_timing(),
-                seats: seats.clone(),
-            },
-        )
-        .await
-        .map_err(|e| ServerError::Spawn(e.to_string()))?;
-        let mut starting = Starting(Some(supervisor.get_cell()));
-        tracing::info!(%epoch, "log epoch");
-        let hub = Arc::new(ServerHub::new(HubParts {
-            store: store.clone(),
-            epoch,
-            supervisor: supervisor.clone(),
-            registry,
-            events,
-            presence,
-            seats,
-            locale: config.locale,
-            seat_duty_policy: config.seat_duty_policy,
-            delegation_policy: config.delegation,
-            seat_policy: config.seat_policy.clone(),
-            owners: config.owners.clone(),
-            speaker,
-            built_in,
-            notes: said,
-            children: loaded,
-            aliases,
-            senate: config.senate_name(),
-            parent: config.parent.clone(),
-        }));
-
-        let ready = async {
-            // Every committee's writer runs its presence leases, so start them all
-            // now: after a restart an agent that never comes back must still go
-            // `disconnected` and `absent`. Starting one also seats again the
-            // agents its log has seen, so this finishes before anything is
-            // served: the roster the hub hands the Speaker, and the agents
-            // `/v1/me` lists, are complete from the first request.
-            hub.clone()
-                .start_writers()
-                .await
-                .map_err(|error| ServerError::Spawn(error.to_string()))?;
-            // Both the registry and every committee's replay now reserve
-            // historical names. Only a new name can take the default owner.
-            if let Some((agent, owner)) = inferred_speaker {
-                hub.act_as(&owner, &agent).await.map_err(|error| {
-                    ConfigError::Invalid(format!(
-                        "cannot infer the owner of Speaker {agent}: {error}. List the agent with its owner"
-                    ))
-                })?;
-            }
-            // Seats are known once the writers run: only now can the
-            // Senate-wide aliases of before move to their agents' committees.
-            hub.migrate_global_aliases()
-                .await
-                .map_err(|e| ServerError::Aliases(e.to_string()))?;
-            hub.catch_up_deterministic_triage().await;
-
-            let bound = bind.await?;
-
-            let triggers = Arc::new(crate::hub::triggers::Triggers::new(
-                &config.triggers,
-                hub.clone(),
-            )?);
-            Ok((bound, triggers))
-        }
-        .await;
-        let (bound, triggers) = match ready {
-            Ok(ready) => ready,
-            Err(error) => {
-                drop(starting);
-                wait_for_supervisor(supervisor_task).await?;
-                return Err(error);
-            }
-        };
-        let scheduler = triggers.start().await;
-        let orders = Arc::new(crate::hub::orders::OrderEngine::new(hub.clone()));
-        let order_scheduler = orders.start();
-        let watchdog = crate::watchdog::Watchdog::new(hub.clone(), config.watchdog.clone()).start();
-        let managed = senate_core::managed::Health::default();
-
-        starting.0 = None;
-        Ok(Launched {
-            core: Core {
-                lease,
-                scheduler,
-                order_scheduler: Some(order_scheduler),
-                #[cfg(feature = "http")]
-                orders,
-                watchdog,
-                supervisor: supervisor.get_cell(),
-                supervisor_task: Some(supervisor_task),
-            },
-            ops: crate::ops::Context {
-                hub,
-                auth,
-                managed,
-                machine,
-                ping_every: config.sse_ping_interval(),
-                triaged,
-                stopped: None,
-            },
-            store,
-            triggers,
-            epoch: checked_epoch,
-            bound,
-        })
-    }
 }
-
-/// What [`ServerBuilder::launch`] started, before anything serves it.
-struct Launched<E, T> {
-    core: Core,
-    ops: crate::ops::Context,
-    /// The store the engine lease names.
-    #[cfg_attr(not(feature = "http"), allow(dead_code))]
-    store: Arc<dyn LogStore>,
-    #[cfg_attr(not(feature = "http"), allow(dead_code))]
-    triggers: Arc<crate::hub::triggers::Triggers>,
-    /// What the epoch check returned.
-    #[cfg_attr(not(feature = "http"), allow(dead_code))]
-    epoch: E,
-    /// What `bind` returned.
-    #[cfg_attr(not(feature = "http"), allow(dead_code))]
-    bound: T,
-}
-
-/// The supervision tree and the server's own tasks: what every way of
-/// running the server stops the same way. Dropping it stops the server
-/// without waiting.
-pub(crate) struct Core {
-    lease: Option<EngineLease>,
-    scheduler: Option<JoinHandle<()>>,
-    /// The standing-order engine's scheduler ([`crate::hub::orders`]).
-    order_scheduler: Option<JoinHandle<()>>,
-    /// For [`Running`]'s orders intake and its test clock.
-    #[cfg(feature = "http")]
-    orders: Arc<crate::hub::orders::OrderEngine>,
-    /// The obligation watchdog ([`crate::watchdog`]), when enabled.
-    watchdog: Option<JoinHandle<()>>,
-    /// The root of the supervision tree.
-    supervisor: ActorCell,
-    supervisor_task: Option<JoinHandle<()>>,
-}
-
-impl Core {
-    /// Evaluate every standing order's schedule as of `now`.
-    #[cfg(feature = "http")]
-    pub(crate) async fn tick_standing_orders(&self, now: chrono::DateTime<chrono::Utc>) {
-        self.orders.tick(now).await;
-    }
-
-    /// Stop the trigger, standing-order and watchdog schedules.
-    async fn stop_schedules(&mut self) {
-        for task in [
-            self.scheduler.take(),
-            self.order_scheduler.take(),
-            self.watchdog.take(),
-        ]
-        .into_iter()
-        .flatten()
-        {
-            task.abort();
-            let _ = task.await;
-        }
-    }
-
-    /// Stop the supervision tree, which ends every open stream, and wait for
-    /// it.
-    async fn stop_tree(&mut self) -> Result<(), ServerError> {
-        self.supervisor.stop(Some("shutdown".into()));
-        if let Some(task) = self.supervisor_task.take() {
-            wait_for_supervisor(task).await?;
-        }
-        Ok(())
-    }
-
-    /// Release the engine lease on the log.
-    async fn release(&mut self) -> Result<(), ServerError> {
-        if let Some(lease) = self.lease.take() {
-            tokio::time::timeout(SHUTDOWN_GRACE, lease.release())
-                .await
-                .map_err(|_| ServerError::ShutdownTimeout("the log"))?;
-        }
-        Ok(())
-    }
-
-    /// Stop with nothing in front of the tree: the schedules, then the
-    /// tree, then the lease.
-    pub(crate) async fn shutdown(mut self) -> Result<(), ServerError> {
-        self.stop_schedules().await;
-        self.stop_tree().await?;
-        self.release().await
-    }
-}
-
-impl Drop for Core {
-    fn drop(&mut self) {
-        for task in [
-            self.scheduler.take(),
-            self.order_scheduler.take(),
-            self.watchdog.take(),
-        ]
-        .into_iter()
-        .flatten()
-        {
-            task.abort();
-        }
-        if self.supervisor_task.is_some() {
-            // Not shut down explicitly: dropping `stop_http` starts the HTTP
-            // shutdown; stop the tree so open streams end too.
-            self.supervisor.stop(Some("server handle dropped".into()));
-        }
-    }
-}
-
-fn reserve_name(roster: &mut Roster, agent: &SenatorName) {
-    if !roster.knows(agent)
-        && let Ok(true) = roster.seat_again(agent.clone())
-    {
-        tracing::warn!(%agent, "agent reserved until its owner is restored in the roster");
-    }
-}
-
-/// Recover ownership before delegation. An unreadable registry cannot
-/// establish which names are new or which configured grants were revoked.
-async fn load_registry(
-    store: &dyn LogStore,
-    roster: &mut Roster,
-) -> Result<
-    std::collections::BTreeMap<senate_core::Name, senate_core::api::ChildSenate>,
-    senate_log::LogError,
-> {
-    for (agent, owner) in registry::seats(store).await? {
-        if roster.built_in() == Some(&agent) {
-            continue;
-        }
-        if let Some(owner) = owner
-            && let Err(e) = roster.seat(agent.clone(), &owner)
-        {
-            tracing::warn!(%agent, %owner, "a kept seat is not seated again: {e}");
-        }
-        reserve_name(roster, &agent);
-    }
-    for (_, members) in registry::secretary_teams(store).await? {
-        for member in members {
-            reserve_name(roster, &member);
-        }
-    }
-    for worker in registry::granted_workers(store).await? {
-        reserve_name(roster, &worker);
-    }
-    // The checked writer always records the secretary list, even for an
-    // older client omitting execution_proxies. Never apply a standalone
-    // proxy record to a configured or otherwise unrelated desk.
-    let mut grants = registry::execution_proxies(store).await?;
-    for (principal, mut secretaries) in registry::secretaries(store).await? {
-        reserve_name(roster, &principal);
-        for secretary in &secretaries {
-            reserve_name(roster, secretary);
-        }
-        secretaries.retain(|s| roster.owner_of(s).is_some() || roster.built_in() == Some(s));
-        roster
-            .set_secretaries(principal.clone(), Vec::new())
-            .map_err(|e| senate_log::LogError::Invalid(e.to_string()))?;
-        if let Err(e) = roster.set_secretaries(principal.clone(), secretaries) {
-            tracing::warn!(%principal, "kept secretaries are not registered again: {e}");
-            continue;
-        }
-        if let Some(proxies) = grants.remove(&principal)
-            && roster.is_human_person(&principal)
-            && let Err(e) = roster.set_execution_proxies(principal.clone(), proxies)
-        {
-            tracing::warn!(%principal, "kept execution proxies are not registered again: {e}");
-        }
-    }
-    Ok(match registry::children(store).await {
-        Ok(children) => children,
-        Err(e) => {
-            tracing::warn!("reading the registered child Senates: {e}");
-            Default::default()
-        }
-    })
-}
-
 // The bridge holds an open SSE stream per seat. Hyper's default limit of
 // 200 streams queues excess seats forever when all the streams are SSE.
 // Change that limit only on the machine-owned loopback listener.
-#[cfg(feature = "http")]
 const EMBEDDED_CONNECTION_LIMIT: usize = 64;
-#[cfg(feature = "http")]
 const FIRST_HTTP_REQUEST: Duration = Duration::from_secs(5);
 
-#[cfg(feature = "http")]
 async fn serve_embedded_http(
     mut listener: TcpListener,
     app: axum::Router,
@@ -832,30 +401,26 @@ async fn serve_embedded_http(
 
 /// A started server. Dropping it stops the server without waiting; prefer
 /// [`Running::shutdown`].
-#[cfg(feature = "http")]
 pub struct Running {
     /// First, so that dropping the handle stops the tree before the HTTP
     /// task is told to stop, as it always has.
-    core: Core,
-    pub managed: senate_core::managed::Health,
-    pub seat_transports: std::collections::BTreeMap<senate_core::Name, LocalBridge>,
+    core: Runtime,
+    pub managed: sins::managed::Health,
+    pub seat_transports: std::collections::BTreeMap<sins::Name, LocalBridge>,
     pub local_bridge: Option<LocalBridge>,
-    pub hub: Arc<ServerHub>,
+    admin: Option<Arc<Admin>>,
     pub local_addr: SocketAddr,
-    /// The root of the supervision tree.
-    pub supervisor: ActorCell,
+
     stop_http: Option<oneshot::Sender<()>>,
     http_task: Option<JoinHandle<std::io::Result<()>>>,
 }
 
 /// A handle to the machine-private router. No socket or bearer grants access.
-#[cfg(feature = "http")]
 #[derive(Clone)]
 pub struct LocalBridge {
     app: axum::Router,
 }
 
-#[cfg(feature = "http")]
 impl LocalBridge {
     pub async fn send(
         &self,
@@ -897,15 +462,18 @@ impl LocalBridge {
     }
 }
 
-async fn wait_for_supervisor(task: JoinHandle<()>) -> Result<(), ServerError> {
-    tokio::time::timeout(SHUTDOWN_GRACE, task)
-        .await
-        .map_err(|_| ServerError::ShutdownTimeout("the supervision tree"))??;
-    Ok(())
-}
-
-#[cfg(feature = "http")]
 impl Running {
+    pub fn admin(&self) -> Option<&Arc<Admin>> {
+        self.admin.as_ref()
+    }
+
+    pub fn writer_ids(&self) -> Vec<String> {
+        self.core.writers()
+    }
+    pub fn tree_stopped(&self) -> impl Future<Output = ()> + Send + 'static {
+        self.core.tree_stopped()
+    }
+
     /// Evaluate every standing order's schedule as of `now`, at once. The
     /// server does this by itself every few seconds; tests call it to
     /// pass a tick without waiting for the clock.
@@ -922,21 +490,26 @@ impl Running {
     /// Stop accepting connections, stop the supervision tree (which ends
     /// every open SSE stream), then wait for in-flight requests to finish.
     pub async fn shutdown(mut self) -> Result<(), ServerError> {
-        self.core.stop_schedules().await;
-        if let Some(stop) = self.stop_http.take() {
-            // Err means the HTTP task already exited; awaiting it reports why.
-            if stop.send(()).is_err() {
-                tracing::debug!("HTTP server already stopped");
-            }
-        }
-        self.core.stop_tree().await?;
-        if let Some(task) = self.http_task.take() {
-            tokio::time::timeout(SHUTDOWN_GRACE, task)
-                .await
-                .map_err(|_| ServerError::ShutdownTimeout("in-flight HTTP requests"))??
-                .map_err(ServerError::Serve)?;
-        }
-        self.core.release().await?;
+        let signal = self.stop_http.take();
+        let task = self.http_task.take();
+        self.core
+            .shutdown_with(
+                move || {
+                    if let Some(tx) = signal {
+                        let _ = tx.send(());
+                    }
+                },
+                async move {
+                    if let Some(task) = task {
+                        tokio::time::timeout(SHUTDOWN_GRACE, task)
+                            .await
+                            .map_err(|_| ServerError::ShutdownTimeout("in-flight HTTP requests"))??
+                            .map_err(ServerError::Serve)?;
+                    }
+                    Ok(())
+                },
+            )
+            .await?;
         tracing::info!("senate server stopped");
         Ok(())
     }

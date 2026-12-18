@@ -13,7 +13,7 @@ use common::*;
 use senate_bridge::ipc::{Registration, Request};
 use senate_bridge::parent::{Ask, ParentContextReply, ParentKind, ParentState, render};
 use senate_core::{
-    Address, CommitteeId, DigestPayload, DigestPoint, DigestTrigger, Event, Hub, Kind, Locale,
+    Address, CommitteeId, DigestPayload, DigestPoint, DigestTrigger, Event, Kind, Locale,
     MemoryPayload, NewEvent, Seq, meta,
 };
 

@@ -1,12 +1,14 @@
 //! Shared scaffolding: a Speaker over the in-memory Hub and fake surface,
 //! plus builders for the events the gateway and the bridges would append.
 
+use senate_core::hub::FixtureBackend as _;
+
 use std::sync::Arc;
 
 use ractor::ActorRef;
 use senate_core::{
-    Account, Address, BindingAction, BindingPayload, CommitteeId, DirectReply, Event, Guest, Hub,
-    Kind, Locale, Mirror, Name, NewEvent, Principal, Roster, SeatedAgent, SenatorName, Seq, Source,
+    Account, Address, BindingAction, BindingPayload, CommitteeId, DirectReply, Event, Guest, Kind,
+    Locale, Mirror, Name, NewEvent, Principal, Roster, SeatedAgent, SenatorName, Seq, Source,
     UnboundMention,
 };
 use serde_json::json;
@@ -299,8 +301,14 @@ impl Rig {
     ) -> Self {
         let (unbound, rx) = mpsc::channel(16);
         let (direct, direct_rx) = mpsc::channel(16);
-        let args = SpeakerArgs::new(hub.clone(), surface.clone(), brain.clone(), config, rx)
-            .with_direct(direct_rx);
+        let args = SpeakerArgs::new(
+            sins::Admin::fixture(hub.clone()),
+            surface.clone(),
+            brain.clone(),
+            config,
+            rx,
+        )
+        .with_direct(direct_rx);
         let mut rig = Self::spawn(hub, surface, brain, args, unbound).await;
         rig.direct = Some(direct);
         rig

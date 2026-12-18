@@ -4,10 +4,12 @@
 //! with one yes, its relays run at once; replay and restart boundaries.
 #![allow(clippy::unwrap_used)]
 
+use senate_core::hub::FixtureBackend as _;
+
 use std::sync::Arc;
 use std::time::Duration;
 
-use senate_core::{Address, Hub, Kind, Locale, OutputLevel, PresenceState, Seq, meta};
+use senate_core::{Address, Kind, Locale, OutputLevel, PresenceState, Seq, meta};
 use serde_json::json;
 
 use super::hub::MemoryHub;

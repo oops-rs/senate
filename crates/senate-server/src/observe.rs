@@ -7,18 +7,18 @@ use std::sync::{Arc, Weak};
 use async_trait::async_trait;
 use chrono::Utc;
 use futures::{StreamExt, TryStreamExt};
-use senate_core::api::ThreadsQuery;
-use senate_core::docket::Awaiting;
-use senate_core::event::meta;
-use senate_core::{Address, CommitteeId, Hub, Kind, PresenceState, SenatorName, Seq};
 use senate_observe::{
     Capture, CardKey, GrantInfo, Hint, LinePolicy, LocalNotice, Preview, ProjectionError, Registry,
     SenateSource,
 };
 use senate_observe_protocol as public;
 use senate_observe_protocol::link::{AppLink, Target};
+use sins::api::ThreadsQuery;
+use sins::docket::Awaiting;
+use sins::event::meta;
+use sins::{Address, CommitteeId, Kind, PresenceState, SenatorName, Seq};
 
-use crate::ServerHub;
+use sins::engine::host::{Observation, Reader};
 
 const OPEN_LIMIT: usize = 40;
 const SETTLED_LIMIT: usize = 10;
@@ -28,20 +28,22 @@ const THREAD_SCAN_PAGES: usize = 8;
 const BOOTSTRAP_CURSOR: &str = "AAAAAAAAAAAAAAAAAAAAAA";
 
 pub(super) struct Source {
-    hub: Weak<ServerHub>,
+    hub: Observation,
     registry: Weak<Registry>,
 }
 
 impl Source {
-    pub(super) fn new(hub: &Arc<ServerHub>, registry: &Arc<Registry>) -> Self {
+    pub(super) fn new(hub: Observation, registry: &Arc<Registry>) -> Self {
         Self {
-            hub: Arc::downgrade(hub),
+            hub,
             registry: Arc::downgrade(registry),
         }
     }
 
-    fn hub(&self) -> Result<Arc<ServerHub>, ProjectionError> {
-        self.hub.upgrade().ok_or(ProjectionError::NotReady)
+    fn hub(&self, grant: &GrantInfo) -> Result<Reader, ProjectionError> {
+        self.hub
+            .reader(grant.committees.as_ref(), grant.topology)
+            .ok_or(ProjectionError::NotReady)
     }
 }
 
@@ -58,13 +60,9 @@ struct CommitteeView {
 
 #[async_trait]
 impl SenateSource for Source {
-    fn subscribe(&self) -> tokio::sync::broadcast::Receiver<senate_core::Event> {
-        self.hub.upgrade().map_or_else(
-            || tokio::sync::broadcast::channel(1).1,
-            |hub| hub.subscribe(),
-        )
+    fn subscribe(&self, grant: &GrantInfo) -> tokio::sync::broadcast::Receiver<()> {
+        self.hub.changes(grant.committees.as_ref())
     }
-
     fn wire_snapshot(
         &self,
         grant: &GrantInfo,
@@ -94,7 +92,7 @@ impl SenateSource for Source {
     }
 
     async fn capture(&self, grant: &GrantInfo) -> Result<Capture, ProjectionError> {
-        let hub = self.hub()?;
+        let hub = self.hub(grant)?;
         let registry = self.registry.upgrade().ok_or(ProjectionError::NotReady)?;
         let id = registry
             .installation_id()
@@ -121,14 +119,10 @@ impl SenateSource for Source {
         if eligible.len() > 256 {
             return Err(ProjectionError::TooLarge);
         }
-        let roster = hub.roster_now();
-        let desk = roster
-            .office()
-            .is_some_and(|office| office.desk_owner().is_some());
-        let aliases = hub.aliases().await;
+        let desk = hub.has_desk();
+        let aliases = hub.aliases().await.map_err(not_ready)?;
         let context = CommitteeContext {
             hub: &hub,
-            roster: &roster,
             aliases: &aliases,
             id: &id,
             desk,
@@ -316,11 +310,12 @@ impl SenateSource for Source {
 
     async fn read(
         &self,
+        grant: &GrantInfo,
         committee: &CommitteeId,
         after: Seq,
         limit: usize,
-    ) -> Result<Vec<senate_core::Event>, ProjectionError> {
-        let hub = self.hub()?;
+    ) -> Result<Vec<sins::Event>, ProjectionError> {
+        let hub = self.hub(grant)?;
         if hub
             .is_committee_private(committee)
             .await
@@ -334,11 +329,11 @@ impl SenateSource for Source {
     async fn hint(
         &self,
         grant: &GrantInfo,
-        event: &senate_core::Event,
+        event: &sins::Event,
         state: &public::Snapshot,
     ) -> Result<Option<Hint>, ProjectionError> {
         if self
-            .hub()?
+            .hub(grant)?
             .is_committee_private(&event.committee)
             .await
             .map_err(not_ready)?
@@ -346,7 +341,7 @@ impl SenateSource for Source {
             return Ok(None);
         }
         let committee = event.committee.as_str();
-        if let Some(change) = senate_core::CommitteeSeatChange::of(event) {
+        if let Some(change) = sins::CommitteeSeatChange::of(event) {
             let id = change.senator.to_string();
             let target = Target::Senator(format!("{committee}::{id}"));
             let row = public::SenatorRef { senator_id: id };
@@ -355,8 +350,8 @@ impl SenateSource for Source {
                 committee_id: Some(committee.into()),
                 link: link(&state.senate.id, target),
                 event: match change.action {
-                    senate_core::CommitteeSeatAction::Join => public::Event::SenatorJoined(row),
-                    senate_core::CommitteeSeatAction::Unseat => public::Event::SenatorLeft(row),
+                    sins::CommitteeSeatAction::Join => public::Event::SenatorJoined(row),
+                    sins::CommitteeSeatAction::Unseat => public::Event::SenatorLeft(row),
                 },
             }));
         }
@@ -365,7 +360,7 @@ impl SenateSource for Source {
         };
         if let Some(root) = event.thread
             && self
-                .hub()?
+                .hub(grant)?
                 .get(&event.committee, root)
                 .await
                 .map_err(not_ready)?
@@ -419,14 +414,20 @@ impl SenateSource for Source {
         }))
     }
     async fn preview(&self, committee: &CommitteeId, seq: Seq) -> Option<Preview> {
-        let hub = self.hub().ok()?;
+        let hub = self.hub.reader(None, false)?;
         if hub.is_committee_private(committee).await.unwrap_or(true) {
             return None;
         }
         let event = hub.get(committee, seq).await.ok().flatten()?;
         eligible(&event)?;
         if let Some(root) = event.thread {
-            let root = self.hub().ok()?.get(committee, root).await.ok().flatten()?;
+            let root = self
+                .hub
+                .reader(None, false)?
+                .get(committee, root)
+                .await
+                .ok()
+                .flatten()?;
             eligible(&root)?;
         }
         let line = senate_observe::first_line(&event.body)?;
@@ -583,7 +584,12 @@ impl Source {
         {
             return Ok(None);
         }
-        let Some(event) = self.hub()?.get(committee, seq).await.map_err(not_ready)? else {
+        let Some(event) = self
+            .hub(grant)?
+            .get(committee, seq)
+            .await
+            .map_err(not_ready)?
+        else {
             return Ok(None);
         };
         if eligible(&event).is_none() {
@@ -665,9 +671,8 @@ fn card_hint(state: &public::Snapshot, key: CardKey, revision: String) -> Option
 }
 
 struct CommitteeContext<'a> {
-    hub: &'a ServerHub,
-    roster: &'a senate_core::Roster,
-    aliases: &'a senate_core::alias::CommitteeAliases,
+    hub: &'a Reader,
+    aliases: &'a sins::alias::CommitteeAliases,
     id: &'a str,
     desk: bool,
     topology: bool,
@@ -680,7 +685,6 @@ async fn committee_view(
 ) -> Result<CommitteeView, ProjectionError> {
     let CommitteeContext {
         hub,
-        roster,
         aliases,
         id,
         desk,
@@ -714,7 +718,7 @@ async fn committee_view(
                 .alias_of(&committee, senator)
                 .map(ToString::to_string),
             runtime: None,
-            kind: if roster.is_person(senator) {
+            kind: if hub.is_person(senator) {
                 public::SenatorKind::Person
             } else {
                 public::SenatorKind::Agent
@@ -749,7 +753,6 @@ async fn committee_view(
                     include_discussions: true,
                     ..Default::default()
                 },
-                |_| false,
             )
             .await
             .map_err(not_ready)?;
@@ -759,7 +762,7 @@ async fn committee_view(
             if counts[0] > OPEN_LIMIT && counts[1] > SETTLED_LIMIT {
                 break;
             }
-            let settled = thread.is_settled() || thread.state == senate_core::StatusState::Archived;
+            let settled = thread.is_settled() || thread.state == sins::StatusState::Archived;
             let index = usize::from(settled);
             let limit = [OPEN_LIMIT, SETTLED_LIMIT][index];
             if counts[index] > limit {
@@ -776,10 +779,7 @@ async fn committee_view(
             let seq = wire_seq(thread.root)?;
             if matches!(
                 thread.waits(),
-                Some(
-                    senate_core::task::WaitsOn::Person
-                        | senate_core::task::WaitsOn::Acceptance { .. }
-                )
+                Some(sins::task::WaitsOn::Person | sins::task::WaitsOn::Acceptance { .. })
             ) && let Some(owner) = &thread.owner
                 && seated.contains(&owner.agent)
             {
@@ -797,11 +797,10 @@ async fn committee_view(
                     .collect(),
                 state: thread_state(thread.state),
                 waits_on: match thread.waits() {
-                    Some(senate_core::task::WaitsOn::Agents) => public::WaitsOn::Agents,
-                    Some(
-                        senate_core::task::WaitsOn::Person
-                        | senate_core::task::WaitsOn::Acceptance { .. },
-                    ) => public::WaitsOn::Person,
+                    Some(sins::task::WaitsOn::Agents) => public::WaitsOn::Agents,
+                    Some(sins::task::WaitsOn::Person | sins::task::WaitsOn::Acceptance { .. }) => {
+                        public::WaitsOn::Person
+                    }
                     None => public::WaitsOn::None,
                 },
                 link: link(id, Target::Thread(committee.to_string(), seq)),
@@ -883,7 +882,7 @@ async fn committee_view(
     })
 }
 
-fn eligible(event: &senate_core::Event) -> Option<public::MessageKind> {
+fn eligible(event: &sins::Event) -> Option<public::MessageKind> {
     if event.on_behalf_of.is_some()
         || event.source.is_some()
         || event.is_chair_discussion()
@@ -931,12 +930,12 @@ fn wire_seq(seq: Seq) -> Result<public::Seq, ProjectionError> {
         .ok_or(ProjectionError::NotReady)
 }
 
-fn thread_state(state: senate_core::StatusState) -> public::ThreadState {
+fn thread_state(state: sins::StatusState) -> public::ThreadState {
     match state {
-        senate_core::StatusState::Processing => public::ThreadState::Processing,
-        senate_core::StatusState::Active => public::ThreadState::Active,
-        senate_core::StatusState::Suspended => public::ThreadState::Suspended,
-        senate_core::StatusState::Archived => public::ThreadState::Archived,
+        sins::StatusState::Processing => public::ThreadState::Processing,
+        sins::StatusState::Active => public::ThreadState::Active,
+        sins::StatusState::Suspended => public::ThreadState::Suspended,
+        sins::StatusState::Archived => public::ThreadState::Archived,
     }
 }
 
@@ -946,7 +945,7 @@ fn link(id: &str, target: Target) -> Option<String> {
         .map(|link| link.to_string())
 }
 
-fn not_ready(_: senate_core::HubError) -> ProjectionError {
+fn not_ready(_: sins::HubError) -> ProjectionError {
     ProjectionError::NotReady
 }
 
@@ -959,7 +958,7 @@ mod tests {
     -> Result<(), Box<dyn std::error::Error>> {
         let committee = "observe-test".parse()?;
         let sender = Address::senator(&"agent-one".parse()?);
-        let event = senate_core::NewEvent::new(committee, Kind::Question, sender, "canary");
+        let event = sins::NewEvent::new(committee, Kind::Question, sender, "canary");
         let at = Utc::now();
         assert_eq!(
             eligible(&event.clone().into_event(Seq(1), at)),

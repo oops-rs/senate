@@ -2,11 +2,13 @@
 //! syntax, answers on an agent's behalf, restarts and outages; which of a
 //! person's agents a relay reaches; what a guest may ask; English.
 
+use senate_core::hub::FixtureBackend as _;
+
 use std::time::Duration;
 
 use senate_core::{
-    Account, Address, BindingAction, Event, Hub, Kind, Locale, Mirror, NewEvent, Origin,
-    PostTarget, Principal, Roster, Seq, SurfaceError, UnboundMention, meta,
+    Account, Address, BindingAction, Event, Kind, Locale, Mirror, NewEvent, Origin, PostTarget,
+    Principal, Roster, Seq, SurfaceError, UnboundMention, meta,
 };
 use serde_json::json;
 

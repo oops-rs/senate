@@ -36,12 +36,13 @@ const MAX_STATE_TOTAL: u32 = 32 * 1024 * 1024;
 /// Implemented by the embedded Senate server. No optional transports.
 #[async_trait]
 pub trait SenateSource: Send + Sync {
-    fn subscribe(&self) -> broadcast::Receiver<Event>;
+    fn subscribe(&self, _grant: &GrantInfo) -> broadcast::Receiver<()>;
 
     async fn capture(&self, grant: &GrantInfo) -> Result<Capture, ProjectionError>;
 
     async fn read(
         &self,
+        _grant: &GrantInfo,
         committee: &CommitteeId,
         after: Seq,
         limit: usize,
@@ -324,7 +325,7 @@ impl Projections {
         source: &dyn SenateSource,
         grant: &Authorized,
     ) -> Result<(), ProjectionError> {
-        let mut log = source.subscribe();
+        let mut log = source.subscribe(&grant.info);
         let mut notices = self.notices.subscribe();
         let mut shutdown = self.shutdown.subscribe();
         let mut revoked = grant.revoked.clone();
@@ -383,11 +384,7 @@ impl Projections {
                     if matches!(result, Err(broadcast::error::RecvError::Closed)) {
                         return Err(ProjectionError::Reset);
                     }
-                    if let Ok(event) = result
-                        && grant.info.committees.as_ref().is_some_and(|allowed| !allowed.contains(&event.committee))
-                    {
-                        continue;
-                    }
+
                     tokio::time::sleep(COALESCE).await;
                     for _ in 0..MAX_DURABLE_GAP {
                         if log.try_recv().is_err() { break; }
@@ -592,7 +589,7 @@ async fn durable_hints(
         }
         if head > &before {
             let target = usize::try_from(head.0 - before.0).map_err(|_| ProjectionError::Reset)?;
-            let events = source.read(committee, before, target).await?;
+            let events = source.read(grant, committee, before, target).await?;
             if events.len() != target || events.last().is_none_or(|event| event.seq != *head) {
                 return Err(ProjectionError::Reset);
             }
@@ -842,12 +839,12 @@ mod tests {
 
     struct Source {
         calls: AtomicUsize,
-        log: broadcast::Sender<Event>,
+        log: broadcast::Sender<()>,
     }
 
     #[async_trait]
     impl SenateSource for Source {
-        fn subscribe(&self) -> broadcast::Receiver<Event> {
+        fn subscribe(&self, _grant: &GrantInfo) -> broadcast::Receiver<()> {
             self.log.subscribe()
         }
 
@@ -861,6 +858,7 @@ mod tests {
 
         async fn read(
             &self,
+            _grant: &GrantInfo,
             _: &CommitteeId,
             _: Seq,
             _: usize,

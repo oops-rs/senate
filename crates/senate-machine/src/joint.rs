@@ -66,6 +66,35 @@ pub fn mandate(
     Ok(mandate)
 }
 
+pub(crate) fn command(mandate: &JointMandate) -> String {
+    let committees = mandate
+        .committees
+        .iter()
+        .map(CommitteeId::as_str)
+        .collect::<Vec<_>>()
+        .join(",");
+    let ttl = mandate
+        .ttl_secs
+        .map_or_else(|| "--no-expiry".to_owned(), |s| format!("--ttl {s}s"));
+    let participants = match mandate.participants {
+        JointParticipants::Chairs => "chairs",
+        JointParticipants::AllMembers => "all",
+    };
+    let scope = match mandate.scope {
+        JointScope::Execute => "execute",
+        JointScope::Discuss => "discuss",
+    };
+    let goal = mandate
+        .goal
+        .as_deref()
+        .map(|goal| format!(" --goal '{}'", goal.replace('\'', r"'\''")))
+        .unwrap_or_default();
+    format!(
+        "senate committee joint open {} --committees {committees} --scope {scope} --participants {participants} {ttl}{goal}",
+        mandate.name
+    )
+}
+
 pub fn describe(info: &JointInfo, locale: Locale) -> String {
     let joint = &info.joint;
     let status = match info.status {
@@ -213,6 +242,23 @@ mod tests {
 
     fn id(s: &str) -> CommitteeId {
         CommitteeId::new(s).expect("committee id")
+    }
+
+    #[test]
+    fn mandate_command_quotes_the_goal() {
+        let mut mandate = mandate(
+            id("audit"),
+            vec![id("a"), id("b")],
+            "execute",
+            "chairs",
+            Some("7d"),
+            Some("Ship the v2 wire format".into()),
+            Locale::En,
+        )
+        .expect("valid mandate");
+        assert!(command(&mandate).ends_with(" --goal 'Ship the v2 wire format'"));
+        mandate.goal = Some("it's done; rm -rf /".into());
+        assert!(command(&mandate).ends_with(r" --goal 'it'\''s done; rm -rf /'"));
     }
 
     #[test]

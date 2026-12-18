@@ -11,7 +11,6 @@ use std::sync::Arc;
 use chrono::{Duration, Utc};
 use common::*;
 use reqwest::{Method, StatusCode};
-use senate_core::Hub as _;
 use senate_core::api::{AppendResponse, CALLER_COMMITTEE_HEADER, Me, ThreadsPage};
 use senate_core::task::WatchdogPhase;
 use senate_core::{
@@ -21,7 +20,7 @@ use senate_core::{
     StatusPayload, StatusState, TriagePayload, TriageVerdict, meta,
 };
 use senate_log::{LogStore, MemoryStore};
-use senate_server::{Server, ServerConfig, TokenConfig, Watchdog, WatchdogConfig};
+use senate_server::{Server, ServerConfig, TokenConfig, WatchdogConfig};
 use serde_json::json;
 
 const SHA: &str = "0a6e8a10c0ffee0a6e8a10c0ffee0a6e8a10c0ff";
@@ -37,6 +36,7 @@ async fn start_server(
     config.watchdog.enabled = false;
     configure(&mut config);
     let running = Server::builder(config, store)
+        .with_administration(sins::Administration::ServicesAndGovernance)
         .built_in_session(built_in.map(path))
         .start()
         .await
@@ -66,7 +66,13 @@ async fn get_me(server: &TestServer, token: &str, caller_committee: Option<&str>
 }
 
 async fn thread_events(server: &TestServer, root: Seq) -> Vec<Event> {
-    server.running.hub.thread(&committee(), root).await.unwrap()
+    server
+        .running
+        .admin()
+        .expect("test host administration")
+        .thread(&committee(), root)
+        .await
+        .unwrap()
 }
 
 fn speaker_verdicts(events: &[Event], root: Seq) -> Vec<TriagePayload> {
@@ -443,7 +449,13 @@ async fn zero_built_in_cross_principal_question_and_watchdog_silent_request() {
     .await;
     let q_thread = thread_events(&server, q.seq).await;
     assert_eq!(q_thread.len(), 1, "no triage note written without a model");
-    let board = server.running.hub.tasks(&committee()).await.unwrap();
+    let board = server
+        .running
+        .admin()
+        .expect("test host administration")
+        .tasks(&committee())
+        .await
+        .unwrap();
     let q_summary = board.get(q.seq).unwrap();
     assert_eq!(q_summary.triage, None);
     assert_eq!(q_summary.state, StatusState::Processing);
@@ -462,13 +474,13 @@ async fn zero_built_in_cross_principal_question_and_watchdog_silent_request() {
         .to(agent_addr("codex")),
     )
     .await;
-    let report = Watchdog::run_once(
-        &server.running.hub,
-        &WatchdogConfig::default(),
-        Utc::now() + Duration::hours(2),
-    )
-    .await
-    .unwrap();
+    let report = server
+        .running
+        .admin()
+        .expect("test host administration")
+        .run_watchdog(&WatchdogConfig::default(), Utc::now() + Duration::hours(2))
+        .await
+        .unwrap();
     assert_eq!(report.errors, Vec::new());
     assert_eq!(report.emitted.len(), 1, "{report:?}");
     assert_eq!(report.emitted[0].root, req.seq);
@@ -491,7 +503,8 @@ async fn startup_catch_up_triages_untriaged_roots_when_office_exists() {
     .await;
     let raw = server
         .running
-        .hub
+        .admin()
+        .expect("test host administration")
         .append(
             NewEvent::new(
                 committee(),
@@ -565,7 +578,8 @@ async fn dynamic_me_triaged_sticky_latch_duty_toggle_and_desk_priority() {
     // Declaring claude as an active external triager flips triaged to true and notifies SSE_OFFICE.
     server
         .running
-        .hub
+        .admin()
+        .expect("test host administration")
         .set_external_triager(path("claude"), true);
     let _ = watcher
         .office()
@@ -574,7 +588,8 @@ async fn dynamic_me_triaged_sticky_latch_duty_toggle_and_desk_priority() {
     assert!(get_me(&server, BOB, Some("refund-v2")).await.triaged);
     server
         .running
-        .hub
+        .admin()
+        .expect("test host administration")
         .set_external_triager(path("claude"), false);
     let _ = watcher
         .office()
@@ -591,7 +606,11 @@ async fn dynamic_me_triaged_sticky_latch_duty_toggle_and_desk_priority() {
     assert!(get_me(&server, BOB, None).await.triaged);
 
     // 2. Disabling Duty::Triage on Built-in flips Me.triaged to false and emits SSE_OFFICE!
-    server.running.hub.set_built_in_triage(false);
+    server
+        .running
+        .admin()
+        .expect("test host administration")
+        .set_built_in_triage(false);
     assert!(!get_me(&server, BOB, None).await.triaged);
     assert!(!get_me(&server, BOB, Some("refund-v2")).await.triaged);
     let notified = watcher
@@ -600,7 +619,11 @@ async fn dynamic_me_triaged_sticky_latch_duty_toggle_and_desk_priority() {
         .expect("SSE_OFFICE fired on triage off");
     assert_eq!(notified.desk, [path("claude"), path("secretary")]);
 
-    server.running.hub.set_built_in_triage(true);
+    server
+        .running
+        .admin()
+        .expect("test host administration")
+        .set_built_in_triage(true);
     assert!(get_me(&server, BOB, None).await.triaged);
     let _ = watcher
         .office()
@@ -668,7 +691,8 @@ async fn in_process_append_service_principal_grants_and_per_committee_triage_ove
     //    automatically runs `triage_deterministic_root` -> `NeedsHuman` (`RULE_REQUEST`)!
     let in_proc_req = server
         .running
-        .hub
+        .admin()
+        .expect("test host administration")
         .append(
             NewEvent::new(
                 committee(),
@@ -694,7 +718,8 @@ async fn in_process_append_service_principal_grants_and_per_committee_triage_ove
     let ops = senate_core::CommitteeId::new("ops").unwrap();
     server
         .running
-        .hub
+        .admin()
+        .expect("test host administration")
         .set_chair(&ops, path("svc-chair"))
         .await
         .unwrap();
@@ -721,7 +746,8 @@ async fn in_process_append_service_principal_grants_and_per_committee_triage_ove
     assert!(get_me(&server, ALICE, Some("ops")).await.triaged);
     server
         .running
-        .hub
+        .admin()
+        .expect("test host administration")
         .set_built_in_committee_triage(&ops, false);
     assert!(!get_me(&server, ALICE, Some("ops")).await.triaged);
     assert!(get_me(&server, ALICE, None).await.triaged);
@@ -807,7 +833,8 @@ async fn startup_repairs_only_interrupted_deterministic_writes() {
         .await;
         let changes = server
             .running
-            .hub
+            .admin()
+            .expect("test host administration")
             .read(&committee(), before, 20)
             .await
             .unwrap();

@@ -13,7 +13,7 @@ use senate_core::api::{
 };
 use senate_core::{
     CommitteeId, CommitteeSeatAction, CommitteeSeatPolicy, DuplicateDutyPolicy, DutyPayload,
-    EventId, Hub, Locale, Name, SeatDutyPolicy, Seq,
+    EventId, Locale, Name, SeatDutyPolicy, Seq,
 };
 use senate_log::MemoryStore;
 use senate_server::SeatPolicyConfig;
@@ -252,7 +252,7 @@ async fn duplicate_duty_replace_own_replaces_offline_seat_and_refuses_online_or_
         };
     })
     .await;
-    let hub = &server.running.hub;
+    let hub = server.running.admin().expect("test host administration");
 
     // 1. Alice seats claude-old with duty + alias, online via stream.
     assert_eq!(
@@ -389,7 +389,8 @@ async fn duplicate_duty_reject_blocks_duty_notes_and_keep_alias_flag_works() {
     assert_eq!(
         server
             .running
-            .hub
+            .admin()
+            .expect("test host administration")
             .aliases()
             .await
             .unwrap()
@@ -482,7 +483,12 @@ async fn senate_owners_and_committee_owners_can_unseat_and_update_policy() {
 async fn join_feed_survives_reconnects_and_only_rearms_on_unseat() {
     let store = Arc::new(MemoryStore::new());
     let server = TestServer::start_with(store.clone(), None).await;
-    let mut joins = server.running.hub.subscribe_joins().unwrap();
+    let mut joins = server
+        .running
+        .admin()
+        .expect("test host administration")
+        .subscribe_joins()
+        .unwrap();
     let c = committee();
     let agent = "codex-abc";
     for _ in 0..2 {
@@ -493,7 +499,12 @@ async fn join_feed_survives_reconnects_and_only_rearms_on_unseat() {
     server.running.shutdown().await.unwrap();
 
     let server = TestServer::start_with(store, None).await;
-    let mut joins = server.running.hub.subscribe_joins().unwrap();
+    let mut joins = server
+        .running
+        .admin()
+        .expect("test host administration")
+        .subscribe_joins()
+        .unwrap();
     assert!(server.heartbeat(ALICE, agent).await.status().is_success());
     assert!(joins.try_recv().is_err());
     assert!(
@@ -543,7 +554,16 @@ async fn new_committee_inherits_the_senate_template_before_its_first_heartbeat()
     let identity = policy.workspace_identity.unwrap();
     assert_eq!(identity.person, name("alice"));
     assert_eq!(identity.display_name.as_deref(), Some("李小明"));
-    assert!(!server.running.hub.committees().await.unwrap().contains(&c));
+    assert!(
+        !server
+            .running
+            .admin()
+            .expect("test host administration")
+            .committees()
+            .await
+            .unwrap()
+            .contains(&c)
+    );
     let agent = path("codex-1");
     let response = server
         .request(Method::POST, &api::heartbeat_path(&c), ALICE)
@@ -562,7 +582,13 @@ async fn new_committee_inherits_the_senate_template_before_its_first_heartbeat()
         .unwrap();
     assert_eq!(response.status(), StatusCode::NO_CONTENT);
     let alias = path("alice·李小明-senate·feat-native-commons-cli");
-    let table = server.running.hub.aliases().await.unwrap();
+    let table = server
+        .running
+        .admin()
+        .expect("test host administration")
+        .aliases()
+        .await
+        .unwrap();
     assert_eq!(table.alias_of(&c, &agent), Some(&alias));
     assert_eq!(table.get(&c, &alias), Some(&agent));
     server.running.shutdown().await.unwrap();
@@ -580,7 +606,7 @@ async fn default_aliases_follow_admission_and_preserve_explicit_names() {
     )
     .unwrap();
     let server = start_with_policy(SeatDutyPolicy::Off, config, Some("alice")).await;
-    let hub = &server.running.hub;
+    let hub = server.running.admin().expect("test host administration");
     let a = path("codex-1");
     let b = path("codex-2");
     let d = path("codex-3");
@@ -662,7 +688,7 @@ async fn child_defaults_are_scoped_to_the_declaration_and_respect_local_and_expl
         Some("alice"),
     )
     .await;
-    let hub = &server.running.hub;
+    let hub = server.running.admin().expect("test host administration");
     let c = committee();
     let child = name("alice-desk");
     hub.register_child(api::ChildSenate::new(child.clone(), path("alice")))
@@ -740,7 +766,13 @@ async fn concurrent_defaults_leave_room_for_utf8_suffixes() {
         server.heartbeat(BOB, "codex-b")
     );
     assert!(a.status().is_success() && b.status().is_success());
-    let aliases = server.running.hub.aliases().await.unwrap();
+    let aliases = server
+        .running
+        .admin()
+        .expect("test host administration")
+        .aliases()
+        .await
+        .unwrap();
     assert!(aliases.get(&c, &path(&base)).is_some());
     assert!(
         aliases

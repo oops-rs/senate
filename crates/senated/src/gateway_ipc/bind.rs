@@ -6,10 +6,10 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use senate_core::{
-    Address, BindingAction, BindingPayload, ChatSurface, CommitteeId, EventId, GroupRole, Hub,
-    Kind, Locale, Mirror, MirrorRef, NewEvent, PostTarget, Source, SurfaceError,
+    Address, BindingAction, BindingPayload, ChatSurface, CommitteeId, EventId, GroupRole, Kind,
+    Locale, Mirror, MirrorRef, NewEvent, PostTarget, Source, SurfaceError,
 };
-use senate_log::LogStore;
+
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -22,8 +22,8 @@ pub(super) struct RejectedInput(pub(super) &'static str);
 
 pub(super) struct InboundHandler {
     gateway: ChatGateway,
-    hub: Arc<dyn Hub>,
-    store: Arc<dyn LogStore>,
+    hub: Arc<senate_core::Admin>,
+
     platform: String,
     surface: Arc<dyn ChatSurface>,
     locale: Locale,
@@ -62,8 +62,8 @@ enum Outcome {
 impl InboundHandler {
     pub(super) fn new(
         gateway: ChatGateway,
-        hub: Arc<dyn Hub>,
-        store: Arc<dyn LogStore>,
+        hub: Arc<senate_core::Admin>,
+
         platform: String,
         surface: Arc<dyn ChatSurface>,
         locale: Locale,
@@ -72,7 +72,6 @@ impl InboundHandler {
         Self {
             gateway,
             hub,
-            store,
             platform,
             surface,
             locale,
@@ -93,7 +92,7 @@ impl InboundHandler {
     }
 
     async fn completed(&self, key: &str, message: &Inbound) -> Result<bool> {
-        let Some(value) = self.store.registry_value(key).await? else {
+        let Some(value) = self.hub.checkpoint(key).await? else {
             return Ok(false);
         };
         let receipt: Receipt = serde_json::from_value(value).context("invalid bind receipt")?;
@@ -111,7 +110,7 @@ impl InboundHandler {
     }
 
     async fn resume_locked(&self) -> Result<()> {
-        let Some(value) = self.store.registry_value(&self.pending_key()).await? else {
+        let Some(value) = self.hub.checkpoint(&self.pending_key()).await? else {
             return Ok(());
         };
         let pending = serde_json::from_value(value).context("invalid pending bind")?;
@@ -127,12 +126,12 @@ impl InboundHandler {
                 fingerprint: digest(&pending.message)?,
                 outcome,
             };
-            self.store
-                .put_registry(&key, Some(serde_json::to_value(receipt)?))
+            self.hub
+                .save_checkpoint(&key, Some(serde_json::to_value(receipt)?))
                 .await?;
         }
         // The durable receipt wins if a crash leaves these two rows present.
-        self.store.put_registry(&self.pending_key(), None).await?;
+        self.hub.save_checkpoint(&self.pending_key(), None).await?;
         Ok(())
     }
 
@@ -231,8 +230,8 @@ impl InboundHandler {
             binding,
             reply,
         };
-        self.store
-            .put_registry(&self.pending_key(), Some(serde_json::to_value(&pending)?))
+        self.hub
+            .save_checkpoint(&self.pending_key(), Some(serde_json::to_value(&pending)?))
             .await?;
         self.settle(&pending).await
     }
@@ -386,8 +385,7 @@ accounts = [{{platform = "chat", id = "u_alice"}}]
             .await?;
         let handler = InboundHandler::new(
             gateway,
-            daemon.hub(),
-            store,
+            daemon.admin(),
             "chat".into(),
             mounted.surface,
             Locale::Zh,
@@ -398,7 +396,7 @@ accounts = [{{platform = "chat", id = "u_alice"}}]
         let mut bot = inbound.clone();
         bot.sender_is_bot = true;
         handler.deliver(bot).await?;
-        assert!(daemon.hub().bindings().await?.is_empty());
+        assert!(daemon.admin().bindings().await?.is_empty());
         assert!(surface.posts().is_empty());
         surface.fail_next_posts(1);
         let retry = handler
@@ -408,7 +406,7 @@ accounts = [{{platform = "chat", id = "u_alice"}}]
             .context("outage accepted")?;
         assert!(retry.is::<SurfaceError>());
         assert!(!retry.is::<RejectedInput>());
-        assert_eq!(daemon.hub().bindings().await?.len(), 1);
+        assert_eq!(daemon.admin().bindings().await?.len(), 1);
         daemon.shutdown().await?;
         drop(handler);
 
@@ -422,8 +420,7 @@ accounts = [{{platform = "chat", id = "u_alice"}}]
             .await?;
         let handler = InboundHandler::new(
             gateway,
-            daemon.hub(),
-            store,
+            daemon.admin(),
             "chat".into(),
             mounted.surface,
             Locale::En,
@@ -455,7 +452,7 @@ accounts = [{{platform = "chat", id = "u_alice"}}]
         assert_eq!(surface.posts().len(), 1);
         handler.deliver(inbound.clone()).await?;
         handler.deliver(inbound.clone()).await?;
-        let bindings = daemon.hub().bindings().await?;
+        let bindings = daemon.admin().bindings().await?;
         assert_eq!(bindings.len(), 1);
         assert_eq!(
             bindings[0].mirror.as_ref().map(|m| m.message_ref.as_str()),
@@ -474,7 +471,7 @@ accounts = [{{platform = "chat", id = "u_alice"}}]
         handler.deliver(reply.inbound().clone()).await?;
         handler.deliver(reply.inbound().clone()).await?;
         let events = daemon
-            .hub()
+            .admin()
             .read(&committee, senate_core::Seq::ZERO, 30)
             .await?;
         let chats: Vec<_> = events
@@ -486,12 +483,12 @@ accounts = [{{platform = "chat", id = "u_alice"}}]
 
         // Control: erase only the receipt from this temporary database.
         // The original command now follows the bound-group route into chat.
-        let receipts = handler.store.registry("gateway:bind:v1:").await?;
+        let receipts = handler.hub.checkpoints("gateway:bind:v1:").await?;
         assert_eq!(receipts.len(), 1);
-        handler.store.put_registry(&receipts[0].0, None).await?;
+        handler.hub.save_checkpoint(&receipts[0].0, None).await?;
         handler.deliver(inbound).await?;
         let events = daemon
-            .hub()
+            .admin()
             .read(&committee, senate_core::Seq::ZERO, 30)
             .await?;
         assert_eq!(

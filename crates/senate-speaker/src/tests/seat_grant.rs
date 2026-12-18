@@ -2,11 +2,13 @@
 //! Speaker's `root_verdict` and `Engine::relay` (strictly after `own_agent`
 //! and `batch_dispatch`, before `request`). Never asks the model.
 
+use senate_core::hub::FixtureBackend as _;
+
 use std::sync::Arc;
 
 use chrono::{Duration, Utc};
 use senate_core::{
-    Address, CommitteeSeatAction, CommitteeSeatChange, Event, EventId, Hub, Kind, NewEvent,
+    Address, CommitteeSeatAction, CommitteeSeatChange, Event, EventId, Kind, NewEvent,
     RULE_SEAT_GRANT, SeatGrant, SeatGrantRevocation, Seq, Source, StatusPayload, StatusState,
     TriagePayload, TriageVerdict, meta,
 };

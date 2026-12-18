@@ -10,6 +10,8 @@
 //! Live-model tests run only with `SENATE_SPEAKER_LIVE=1` (and basis's
 //! usual provider environment).
 
+use senate_core::hub::FixtureBackend as _;
+
 use std::collections::{BTreeSet, VecDeque};
 use std::sync::{Arc, Mutex};
 
@@ -20,7 +22,7 @@ use basis::runtime::{
 use basis::{Provider, Runtime, async_trait};
 use senate_core::{
     Address, CheckpointFiles, CheckpointPayload, CheckpointRecord, CheckpointTrigger, CommitteeId,
-    Event, Hub, Kind, Locale, NewEvent, Roster, Seq, meta,
+    Event, Kind, Locale, NewEvent, Roster, Seq, meta,
 };
 use serde_json::{Value, json};
 
@@ -201,7 +203,7 @@ async fn fixture_with(rounds: Vec<Round>, adjust: impl FnOnce(&mut SpeakerConfig
     let provider = model.clone();
     let brain = BasisBrain::with_runtime(
         &config,
-        hub.clone(),
+        sins::Admin::fixture(hub.clone()),
         Arc::new(move || {
             Runtime::builder()
                 .with_provider_instance(provider.clone())
@@ -1402,7 +1404,7 @@ async fn live_interpret_understands_a_relay() {
         model: std::env::var("SENATE_SPEAKER_LIVE_MODEL").ok(),
         ..config()
     };
-    let brain = BasisBrain::new(&config, hub.clone());
+    let brain = BasisBrain::new(&config, sins::Admin::fixture(hub.clone()));
     let intent = brain
         .interpret(Utterance {
             text: "告诉 alice 的 agent，退款上限是 30 天".into(),
@@ -1480,7 +1482,7 @@ impl Configured {
         let models = made.clone();
         let brain = BasisBrain::with_models(
             secretary.clone(),
-            hub.clone(),
+            sins::Admin::fixture(hub.clone()),
             Arc::new(move |settings: &crate::ModelSettings| {
                 let key = format!(
                     "{}/{}",

@@ -951,9 +951,10 @@ Chinese and English are both first-class.
 
 | Crate | Role |
 | --- | --- |
-| `senate-core` | Contracts and pure deterministic rules: ids, derived ULID/operation ids (`derived_ids`), flat senator names, Senate paths, addresses, qualified names (`Locator`), senator ids, mentions, the roster (principals, the Speaker's office, secretaries), unified secretary selection (`secretary_dispatch`), deterministic root triage (`triage`), thread lifecycle (`lifecycle`), chairs, the event envelope, wire types, the in-process log seam, the chat-surface seam, briefs, memory folds, continuity, tasks, `secretary_work` / intelligent-task contracts, and the one-time conversion of what was stored with paths. |
-| `senate-log` | The log store: in memory, and an embedded on-disk SQLite store; the registry kept beside the log; converting a log written with paths. |
-| `senate-server` | The supervision tree over the log, the HTTP/SSE API, authentication, seating, the boundary rule, deterministic root triage and startup catch-up, gone-seat and offline-child lifecycle reactions, replaceable intelligent task delegation and result validation (`intelligent_work`), oldest-first memory digest discovery, name resolution, chairs, secretaries and child Senates. |
+| [SINS](https://github.com/oops-rs/sins) | Coordination kernel. Owns identities, validation, governance, committee writers, replay, stores and authenticated procedures. |
+| `senate-core` | Compatibility exports and product policies for branch names, secretary selection, Brief rendering, chat surfaces and transport paths. |
+| `senate-log` | Compatibility exports for SINS storage. |
+| `senate-server` | HTTP/SSE adapter, file configuration, connection handling and localized operator guidance. |
 | `senate-speaker` | Optional built-in model session (`senated` feature `builtin-speaker`): the `BasisBrain` engine that works the Speaker's desk or serves as a secretary when a `[model]` is configured. |
 | `senate-work` | Optional containerized coding runner (`senated` feature `builtin-speaker`): coding work on request in a container, delivered as a branch or PR. |
 | `senate-ipc` | What every client of a developer machine shares and nothing above depends back on: where the machine's files live (`paths`), the local transport to its daemon (`local`: a Unix socket, a named pipe on Windows) and the HTTP/SSE client of a Senate server (`client`). No daemon, terminal, MCP or command-line dependency. |
@@ -964,11 +965,10 @@ Chinese and English are both first-class.
 | `senate-app-core` | The native apps' shared core: a client of `senated --machine` over `bridge.sock`, exposed to Swift with UniFFI. It folds the daemon's `watch` stream and reads (inbox per agent, approvals, docket) into one snapshot, writes the sentences built from data for the app's `Locale`, and maps the person's actions (reply, take, close, approve) to IPC requests. The macOS app (`apps/macos`) renders it. The docket is read-only: routing and covering are the desk's own tools. |
 | `senate-e2e` | End-to-end tests: the real server, Speaker and bridges, assembled by `senated`, against the fake chat platform and the fake runner and forge. |
 
-The Speaker and gateways reach the log only through the `Hub` seam in
-`senate-core`. Only `senated` assembles them. On a developer machine,
+The trusted daemon requests an explicit Admin grant at assembly and narrows it for components. A request context cannot mint a grant. On a developer machine,
 `senated`, `senate-app-core` and `senate-bridge` use `senate-machine`, which
 combines `senate-ipc` and `senate-keystore` with the external [oops-rs/agentamer](https://github.com/oops-rs/agentamer)
-0.3.2 [host runtime](host-runtime.md). Machine enables `runtime` for process
+0.4.1 [host runtime](host-runtime.md). Machine enables `runtime` for process
 identity, PTY/ConPTY, terminal state and native agent protocols. It enables
 `acp` for [ACP transport and host services](acp-migration.md) and selects
 the three native transcript readers for [session context](context.md). On Windows,
@@ -1012,18 +1012,17 @@ bearer token and runs in its own request scope, so the bearer is checked on
 the call and again at writer admission and before each stream frame. Each
 call's operation is boxed, as an HTTP request's handler is, so a host
 awaiting many calls in one task does not carry their state on its stack.
-The client calls the same operations in `senate-server`'s `ops` module as
-the HTTP handlers do. A refusal is the same `ApiFailure`, with the same
-status, code and message. The client exposes no hub. Every other route
-remains HTTP-only. With the feature enabled, `ServerBuilder::start` behaves
-exactly as before. The [kernel consumer](../examples/kernel-consumer/README.md)
-is an independent host built on this API alone. Its README lists what the
-API still lacks and what the kernel costs.
+The client and the HTTP handlers share the SINS operation rules. The HTTP
+adapter may add CLI guidance to an error without changing its status or
+code. Senate parses the deployment file, including listener settings and
+application extensions. The kernel receives a typed runtime configuration.
+The [kernel consumer](../examples/kernel-consumer/README.md) exercises
+the public client and can opt into the HTTP adapter.
 
 ```text
    developer machine: senated --machine          senated --config
  ┌────────────────────────────────┐        ┌─────────────────────────────────────┐
- │ Claude Code ─┐                 │  HTTP  │ senate-server ── Hub ──┬─ built-in │
+ │ Claude Code ─┐                 │  HTTP  │ senate-server ─ SINS ──┬─ built-in │
  │ Codex ───────┼ developer-      ├───SSE──┤   (auth, roster,       ├─ chat      │
  │              │ machine side    │        │    supervision)        │  gateway*  │
  │              │ (senate-machine)│        │        │               └─ other     │

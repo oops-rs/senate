@@ -6,6 +6,7 @@
 #[path = "support/common.rs"]
 mod common;
 
+use senate_core::BriefMarkdown as _;
 use std::sync::Arc;
 
 use common::{ALICE, BOB, CAROL, TestServer, agent_addr, committee, name, person_addr};
@@ -16,7 +17,7 @@ use senate_core::api::{
     ResolveProposalResponse, RunOrderResponse,
 };
 use senate_core::{
-    AgendaRecord, AgendaSpec, AgendaState, Brief, CommitteeId, Event, EventId, Hub, Kind, Locale,
+    AgendaRecord, AgendaSpec, AgendaState, Brief, CommitteeId, Event, EventId, Kind, Locale,
     NewEvent, OrderIntake, OrderRunPayload, OrderSchedule, OrderScope, OrderState, Principal,
     ProposalEffect, ProposalPayload, ProposalState, Seq, StandingOrderSpec, meta,
     roster::PrincipalKind,
@@ -105,7 +106,13 @@ async fn resolve(
 }
 
 async fn brief(server: &TestServer, c: &CommitteeId) -> Brief {
-    server.running.hub.brief(c).await.unwrap()
+    server
+        .running
+        .admin()
+        .expect("test host administration")
+        .brief(c)
+        .await
+        .unwrap()
 }
 
 fn order_spec(
@@ -275,7 +282,8 @@ async fn a_decision_proposal_is_revised_then_approved_by_a_person_at_one_revisio
     assert_eq!(resolved.proposal.state, ProposalState::Approved);
     let decision = server
         .running
-        .hub
+        .admin()
+        .expect("test host administration")
         .get(&c, resolved.event_seq)
         .await
         .unwrap()
@@ -512,7 +520,13 @@ async fn backlog_intake_queues_and_a_person_runs_it_now() {
         StatusCode::UNAUTHORIZED
     );
 
-    let head = server.running.hub.head(&c).await.unwrap();
+    let head = server
+        .running
+        .admin()
+        .expect("test host administration")
+        .head(&c)
+        .await
+        .unwrap();
     let first: OrderIntakeReceipt = json_of(
         deliver(
             &server,
@@ -527,7 +541,16 @@ async fn backlog_intake_queues_and_a_person_runs_it_now() {
     .await;
     assert!(first.queued && first.run_seq.is_none());
     // Backlog mode writes nothing until a tick or a person runs it.
-    assert_eq!(server.running.hub.head(&c).await.unwrap(), head);
+    assert_eq!(
+        server
+            .running
+            .admin()
+            .expect("test host administration")
+            .head(&c)
+            .await
+            .unwrap(),
+        head
+    );
     let retry: OrderIntakeReceipt = json_of(
         deliver(
             &server,
@@ -619,7 +642,8 @@ async fn backlog_intake_queues_and_a_person_runs_it_now() {
     assert_eq!(run.matters.len(), 2);
     let event = server
         .running
-        .hub
+        .admin()
+        .expect("test host administration")
         .get(&c, run.run_seq)
         .await
         .unwrap()
@@ -633,7 +657,12 @@ async fn backlog_intake_queues_and_a_person_runs_it_now() {
     assert_eq!((dispatch.order_rev, dispatch.proposal), (1, root.seq));
     assert!(!senate_core::needs_triage(
         &event,
-        &server.running.hub.roster_now().people()
+        &server
+            .running
+            .admin()
+            .expect("test host administration")
+            .roster_now()
+            .people()
     ));
     // One run at a time.
     assert_eq!(
@@ -722,7 +751,14 @@ async fn immediate_intake_runs_once_and_follows_up_with_what_arrived_meanwhile()
     )
     .await;
     assert!(second.run_seq.is_none());
-    let run = server.running.hub.get(&c, run_seq).await.unwrap().unwrap();
+    let run = server
+        .running
+        .admin()
+        .expect("test host administration")
+        .get(&c, run_seq)
+        .await
+        .unwrap()
+        .unwrap();
     let done: CompleteOrderRunResponse = json_of(
         send(
             &server,
@@ -738,7 +774,8 @@ async fn immediate_intake_runs_once_and_follows_up_with_what_arrived_meanwhile()
     assert_eq!(done.pending, 1);
     let follow_up = server
         .running
-        .hub
+        .admin()
+        .expect("test host administration")
         .get(&c, done.follow_up_seq.unwrap())
         .await
         .unwrap()
@@ -816,7 +853,8 @@ async fn rejections_of_an_orders_proposals_feed_its_next_run() {
     .await;
     let event = server
         .running
-        .hub
+        .admin()
+        .expect("test host administration")
         .get(&c, run.run_seq)
         .await
         .unwrap()
@@ -869,7 +907,8 @@ async fn a_worktree_run_is_claimed_once_by_its_machine() {
     .await;
     let event = server
         .running
-        .hub
+        .admin()
+        .expect("test host administration")
         .get(&c, run.run_seq)
         .await
         .unwrap()
@@ -929,12 +968,27 @@ async fn a_backlog_tick_with_nothing_pending_writes_nothing() {
 
     // Due, but the pool is empty: no event, no tokens.
     let due = schedule.next_after(now).unwrap();
-    let head = server.running.hub.head(&c).await.unwrap();
+    let head = server
+        .running
+        .admin()
+        .expect("test host administration")
+        .head(&c)
+        .await
+        .unwrap();
     server
         .running
         .tick_standing_orders(due + chrono::TimeDelta::minutes(1))
         .await;
-    assert_eq!(server.running.hub.head(&c).await.unwrap(), head);
+    assert_eq!(
+        server
+            .running
+            .admin()
+            .expect("test host administration")
+            .head(&c)
+            .await
+            .unwrap(),
+        head
+    );
 
     // With a matter pending, the next tick runs the backlog.
     let token = issue_token(&server, &c, "nightly").await;
@@ -950,7 +1004,16 @@ async fn a_backlog_tick_with_nothing_pending_writes_nothing() {
         StatusCode::CREATED,
     )
     .await;
-    assert_eq!(server.running.hub.head(&c).await.unwrap(), head);
+    assert_eq!(
+        server
+            .running
+            .admin()
+            .expect("test host administration")
+            .head(&c)
+            .await
+            .unwrap(),
+        head
+    );
     let next = schedule
         .next_after(due + chrono::TimeDelta::minutes(1))
         .unwrap();
@@ -960,7 +1023,8 @@ async fn a_backlog_tick_with_nothing_pending_writes_nothing() {
         .await;
     let run = server
         .running
-        .hub
+        .admin()
+        .expect("test host administration")
         .get(&c, Seq(head.0 + 1))
         .await
         .unwrap()

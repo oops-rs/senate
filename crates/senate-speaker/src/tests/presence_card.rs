@@ -3,10 +3,12 @@
 //! a restart, with one line instead where the surface has no cards. The
 //! alerts (a takeover, a reassignment, an agent back) keep their lines.
 
+use senate_core::hub::FixtureBackend as _;
+
 use std::sync::Arc;
 use std::time::Duration;
 
-use senate_core::{Hub, PostTarget, PresencePayload, PresenceState, Seq, SurfaceError};
+use senate_core::{PostTarget, PresencePayload, PresenceState, Seq, SurfaceError};
 use serde_json::{Value, json};
 
 use super::announcement::pass;

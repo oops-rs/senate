@@ -1994,6 +1994,11 @@ mod tests {
         assert!(shared.checked_live_sessions()?.is_empty());
         assert_eq!(shared.store.paused(&agent)?.unwrap().phase, Some(Waking));
         assert!(!shared.store.transition_sleep(&p, Some(Waking))?);
+        // A concurrent fork can hold the same file description until exec.
+        // Model the last owner's release explicitly, as in step 3.
+        #[cfg(unix)]
+        let _inherited = lock.try_clone()?;
+        lock.unlock()?;
         drop(lock);
         shared.recover_hibernation()?;
         let retry = shared.store.paused(&agent)?.unwrap();

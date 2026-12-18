@@ -12,7 +12,6 @@ use std::sync::Arc;
 
 use common::*;
 use reqwest::{Method, StatusCode};
-use senate_core::Hub as _;
 use senate_core::api::{
     AppendResponse, ChairInfo, ChildSeat, ChildSeats, ChildSenate, Me, RegisterChild, Secretaries,
     SetChair, SetSecretaries,
@@ -43,6 +42,7 @@ async fn try_start(
     let mut config = ServerConfig::new(roster(), tokens());
     configure(&mut config);
     let running: Running = Server::builder(config, store)
+        .with_administration(sins::Administration::ServicesAndGovernance)
         .built_in_session(built_in.map(path))
         .start()
         .await?;
@@ -145,7 +145,14 @@ async fn the_speaker_is_named_by_id_in_each_accepted_form() {
         office.desk.is_empty(),
         "nobody works the desk: it waits on alice"
     );
-    assert!(server.running.hub.notes().is_empty());
+    assert!(
+        server
+            .running
+            .admin()
+            .expect("test host administration")
+            .notes()
+            .is_empty()
+    );
     server.running.shutdown().await.unwrap();
 
     // An unattended root: an agent, configured explicitly, works its own
@@ -174,7 +181,15 @@ async fn the_speaker_is_named_by_id_in_each_accepted_form() {
     assert_eq!(office.speaker_here(), None);
     assert_eq!(office.kind, SenatorKind::Person);
     // Whether it is a person there is the parent's to check.
-    assert_eq!(server.running.hub.notes().len(), 1);
+    assert_eq!(
+        server
+            .running
+            .admin()
+            .expect("test host administration")
+            .notes()
+            .len(),
+        1
+    );
     server.running.shutdown().await.unwrap();
 }
 
@@ -184,7 +199,11 @@ async fn older_forms_of_the_speaker_are_read_with_a_note() {
     let server = start(None, |c| c.roster.speaker = speaker_id("alice")).await;
     let office = me(&server, ALICE).await.office.unwrap();
     assert_eq!(office.speaker.to_string(), "senator::alice");
-    let notes = server.running.hub.notes();
+    let notes = server
+        .running
+        .admin()
+        .expect("test host administration")
+        .notes();
     assert_eq!(notes.len(), 1);
     assert!(notes[0].contains("[senator::alice]"), "{notes:?}");
     server.running.shutdown().await.unwrap();
@@ -198,7 +217,11 @@ async fn older_forms_of_the_speaker_are_read_with_a_note() {
     .await;
     let office = me(&server, ALICE).await.office.unwrap();
     assert_eq!(office.speaker.to_string(), "/acme::senator::alice");
-    let notes = server.running.hub.notes();
+    let notes = server
+        .running
+        .admin()
+        .expect("test host administration")
+        .notes();
     assert!(
         notes
             .iter()
@@ -216,7 +239,15 @@ async fn older_forms_of_the_speaker_are_read_with_a_note() {
     assert_eq!(office.kind, SenatorKind::BuiltIn);
     assert_eq!(alice.speaker, Some(SpeakerSeat::BuiltIn));
     assert!(alice.triaged);
-    assert_eq!(server.running.hub.notes().len(), 1);
+    assert_eq!(
+        server
+            .running
+            .admin()
+            .expect("test host administration")
+            .notes()
+            .len(),
+        1
+    );
     // Nobody acts as the built-in session over HTTP.
     assert_eq!(
         server.act_as(ALICE, "secretary").await,
@@ -233,7 +264,14 @@ async fn older_forms_of_the_speaker_are_read_with_a_note() {
     let office = me(&server, ALICE).await.office.unwrap();
     assert_eq!(office.kind, SenatorKind::BuiltIn);
     assert_eq!(office.built_in, Some(path("clerk")));
-    assert!(server.running.hub.notes().is_empty());
+    assert!(
+        server
+            .running
+            .admin()
+            .expect("test host administration")
+            .notes()
+            .is_empty()
+    );
     server.running.shutdown().await.unwrap();
 
     // `built_in_speaker(true)` still reads as the built-in session under
@@ -242,12 +280,25 @@ async fn older_forms_of_the_speaker_are_read_with_a_note() {
         ServerConfig::new(roster(), tokens()),
         Arc::new(MemoryStore::new()),
     )
+    .with_administration(sins::Administration::ServicesAndGovernance)
     .built_in_speaker(true)
     .start()
     .await
     .unwrap();
-    assert_eq!(running.hub.built_in(), Some(&path("secretary")));
-    assert_eq!(running.hub.speaker_seat(), Some(&SpeakerSeat::BuiltIn));
+    assert_eq!(
+        running
+            .admin()
+            .expect("test host administration")
+            .built_in(),
+        Some(&path("secretary"))
+    );
+    assert_eq!(
+        running
+            .admin()
+            .expect("test host administration")
+            .speaker_seat(),
+        Some(&SpeakerSeat::BuiltIn)
+    );
     running.shutdown().await.unwrap();
 }
 
@@ -259,7 +310,15 @@ async fn a_note_is_said_once_across_restarts() {
             .await
             .unwrap();
         // Kept for whoever shows the status, every start.
-        assert_eq!(server.running.hub.notes().len(), 1);
+        assert_eq!(
+            server
+                .running
+                .admin()
+                .expect("test host administration")
+                .notes()
+                .len(),
+            1
+        );
         server.running.shutdown().await.unwrap();
     }
     let said = store.registry("note:").await.unwrap();
@@ -484,7 +543,8 @@ async fn a_committee_is_chaired_by_its_creator_then_its_first_agent_until_one_is
     );
     let log = server
         .running
-        .hub
+        .admin()
+        .expect("test host administration")
         .read(&committee(), senate_core::Seq::ZERO, 100)
         .await
         .unwrap();
@@ -524,7 +584,8 @@ async fn a_committee_is_chaired_by_its_creator_then_its_first_agent_until_one_is
     // Someone who is no longer a principal here may not set it.
     server
         .running
-        .hub
+        .admin()
+        .expect("test host administration")
         .set_principals(vec![
             Principal::new(name("alice")),
             Principal::new(name("bob")),
@@ -552,7 +613,8 @@ async fn a_committee_is_chaired_by_its_creator_then_its_first_agent_until_one_is
 async fn presences(server: &TestServer) -> usize {
     server
         .running
-        .hub
+        .admin()
+        .expect("test host administration")
         .read(&committee(), senate_core::Seq::ZERO, 100)
         .await
         .unwrap()
@@ -897,7 +959,8 @@ async fn whichever_agent_is_put_to_the_chair_then_the_desk_then_refused() {
     eventually("claude is gone", || async {
         !server
             .running
-            .hub
+            .admin()
+            .expect("test host administration")
             .is_agent_connected(&committee(), &path("claude"))
             .await
     })
@@ -1063,7 +1126,7 @@ async fn an_agents_message_with_no_speaker_to_hold_it_is_refused() {
 #[tokio::test]
 async fn a_direct_chair_discussion_has_two_local_threads_and_two_participants() {
     let server = TestServer::start().await;
-    let hub = &server.running.hub;
+    let hub = server.running.admin().expect("test host administration");
     server.append("source opens").await;
     server.append("source local note").await;
     let target_open = stored(
@@ -1193,7 +1256,7 @@ async fn a_direct_chair_discussion_has_two_local_threads_and_two_participants() 
 async fn only_plain_agent_questions_and_notes_open_direct_chair_discussions() {
     let server = start(None, boundary).await;
     open_ledger(&server).await;
-    let hub = &server.running.hub;
+    let hub = server.running.admin().expect("test host administration");
 
     let mut request = meant_for("claude", "ledger::chair");
     request.kind = Kind::Request;
@@ -1277,7 +1340,7 @@ async fn only_plain_agent_questions_and_notes_open_direct_chair_discussions() {
 async fn a_chair_discussion_validates_reply_metadata_before_relaying() {
     let server = TestServer::start().await;
     open_ledger(&server).await;
-    let hub = &server.running.hub;
+    let hub = server.running.admin().expect("test host administration");
     let source = stored(&server, BOB, &meant_for("codex", "ledger::chair")).await;
     let root = hub.get(&ledger(), Seq(2)).await.unwrap().unwrap();
     assert_eq!(root.to, [person_addr("alice")]);
@@ -1373,7 +1436,8 @@ async fn an_answer_where_the_desk_forwarded_goes_back_to_the_asking_thread() {
     let relayed = || async {
         server
             .running
-            .hub
+            .admin()
+            .expect("test host administration")
             .thread(&committee(), asked.seq)
             .await
             .unwrap()
@@ -1442,7 +1506,7 @@ async fn a_question_for_an_offline_child_senate_awaits_the_office() {
         c.roster.agents = vec![seated("claude", "alice")];
     })
     .await;
-    let hub = &server.running.hub;
+    let hub = server.running.admin().expect("test host administration");
     let child = |name: &str, seen: Option<i64>| {
         let mut child = ChildSenate::new(common::name(name), path("bob"));
         child.last_seen = seen.map(|m| chrono::Utc::now() - chrono::Duration::minutes(m));
@@ -1769,7 +1833,11 @@ async fn a_child_senate_registers_as_its_speaker() {
     // The built-in Speaker reads the children through the `Hub` trait, not
     // the HTTP route: it must see the same list, or a relay to a person's
     // child Senate falls back to the person.
-    let hub: Arc<dyn senate_core::Hub> = server.running.hub.clone();
+    let hub: Arc<senate_core::Admin> = server
+        .running
+        .admin()
+        .expect("test host administration")
+        .clone();
     assert_eq!(hub.children().await.unwrap(), std::slice::from_ref(&child));
 
     for (token, child_name, speaker, status) in [
@@ -1884,7 +1952,11 @@ async fn a_child_senate_declares_its_seats_as_its_speaker() {
 
     let route = senate_core::api::child_path(&child);
     put(&server, ALICE, &route, &register("/senate::senator::alice")).await;
-    let hub: Arc<dyn senate_core::Hub> = server.running.hub.clone();
+    let hub: Arc<senate_core::Admin> = server
+        .running
+        .admin()
+        .expect("test host administration")
+        .clone();
     assert!(!hub.children().await.unwrap()[0].is_online(chrono::Utc::now()));
 
     // Only its Speaker declares them.
@@ -2048,11 +2120,21 @@ async fn a_child_senate_parks_a_thread_put_to_it_on_a_person_it_may_name() {
     // The thread is a task thread now, parked on the person.
     let events = server
         .running
-        .hub
+        .admin()
+        .expect("test host administration")
         .thread(&committee(), root.seq)
         .await
         .unwrap();
-    let mut board = TaskBoard::new(server.running.hub.roster().await.unwrap().people());
+    let mut board = TaskBoard::new(
+        server
+            .running
+            .admin()
+            .expect("test host administration")
+            .roster()
+            .await
+            .unwrap()
+            .people(),
+    );
     for event in &events {
         board.observe(event);
     }
@@ -2159,11 +2241,21 @@ async fn a_child_senate_parks_a_thread_put_to_it_on_a_person_it_may_name() {
     .await;
     let events = server
         .running
-        .hub
+        .admin()
+        .expect("test host administration")
         .thread(&committee(), root.seq)
         .await
         .unwrap();
-    let mut board = TaskBoard::new(server.running.hub.roster().await.unwrap().people());
+    let mut board = TaskBoard::new(
+        server
+            .running
+            .admin()
+            .expect("test host administration")
+            .roster()
+            .await
+            .unwrap()
+            .people(),
+    );
     for event in &events {
         board.observe(event);
     }
@@ -2206,7 +2298,13 @@ async fn a_team_principal_runs_agents_but_only_a_person_decides() {
         "from the team's agent",
     );
     stored(&server, "acme-token", &note).await;
-    let roster = server.running.hub.roster().await.unwrap();
+    let roster = server
+        .running
+        .admin()
+        .expect("test host administration")
+        .roster()
+        .await
+        .unwrap();
     assert_eq!(roster.owner_of(&path("acme-bot")), Some(&name("acme")));
     // A decision: refused for the team, accepted for a person.
     let decision = |from: &str| {
@@ -2239,7 +2337,7 @@ async fn a_team_principal_runs_agents_but_only_a_person_decides() {
 async fn a_committee_that_cannot_take_it_is_refused_with_why() {
     let server = start(None, boundary).await;
     open_ledger(&server).await;
-    let hub = &server.running.hub;
+    let hub = server.running.admin().expect("test host administration");
     let quiet = CommitteeId::new("quiet").unwrap();
     hub.append(from_speaker(
         quiet.clone(),
@@ -2293,7 +2391,7 @@ async fn a_committee_that_cannot_take_it_is_refused_with_why() {
     assert_eq!(status, StatusCode::BAD_REQUEST, "{text}");
     assert!(
         text.contains("the committee ledger in /senate is archived")
-            && text.contains("senate committees unarchive ledger"),
+            && text.contains("its Speaker can unarchive it"),
         "{text}"
     );
     // None of it was written anywhere.
@@ -2734,7 +2832,8 @@ async fn mailbox_forward_links_a_non_desk_thread_and_retries_its_receipt_once() 
     assert_eq!(retry.event, destination);
     let thread = server
         .running
-        .hub
+        .admin()
+        .expect("test host administration")
         .thread(&committee(), root.seq)
         .await
         .unwrap();
@@ -2792,7 +2891,13 @@ async fn mailbox_forward_checks_the_actual_actor_and_rechecks_proxy_expiry() {
         .to(agent_addr("aider")),
     )
     .await;
-    let head_after_root = server.running.hub.head(&committee()).await.unwrap();
+    let head_after_root = server
+        .running
+        .admin()
+        .expect("test host administration")
+        .head(&committee())
+        .await
+        .unwrap();
     let forward = |actor: &str| {
         ThreadOperation::Forward {
             to: "senator::codex".parse().unwrap(),
@@ -2815,7 +2920,13 @@ async fn mailbox_forward_checks_the_actual_actor_and_rechecks_proxy_expiry() {
         StatusCode::BAD_REQUEST
     );
     assert_eq!(
-        server.running.hub.head(&committee()).await.unwrap(),
+        server
+            .running
+            .admin()
+            .expect("test host administration")
+            .head(&committee())
+            .await
+            .unwrap(),
         head_after_root
     );
 
@@ -2917,7 +3028,13 @@ async fn mailbox_execution_refusal_is_terminal_and_cannot_be_forged() {
     )
     .await;
     assert_eq!(
-        server.running.hub.head(&committee()).await.unwrap(),
+        server
+            .running
+            .admin()
+            .expect("test host administration")
+            .head(&committee())
+            .await
+            .unwrap(),
         refused.seq
     );
 }

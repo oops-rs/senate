@@ -11,7 +11,6 @@ use std::sync::Arc;
 
 use common::*;
 use reqwest::{Method, StatusCode};
-use senate_core::Hub as _;
 use senate_core::api::{AppendResponse, Me};
 use senate_core::{
     Address, Awaiting, CheckpointFiles, CheckpointPayload, CheckpointTrigger, DocketPage, Kind,
@@ -32,6 +31,7 @@ async fn start(built_in: bool, configure: impl FnOnce(&mut ServerConfig)) -> Bui
     let mut config = ServerConfig::new(roster(), tokens());
     configure(&mut config);
     let running = Server::builder(config, Arc::new(MemoryStore::new()))
+        .with_administration(sins::Administration::ServicesAndGovernance)
         .built_in_speaker(built_in)
         .start()
         .await
@@ -302,12 +302,16 @@ async fn a_named_speaker_with_the_built_in_session_beside_it_is_one_speaker() {
     let mut config = ServerConfig::new(roster(), tokens());
     claude_presides(&mut config);
     let running = Server::builder(config, Arc::new(MemoryStore::new()))
+        .with_administration(sins::Administration::ServicesAndGovernance)
         .built_in_speaker(true)
         .start()
         .await
         .unwrap();
     assert_eq!(
-        running.hub.speaker_seat(),
+        running
+            .admin()
+            .expect("test host administration")
+            .speaker_seat(),
         Some(&senate_core::SpeakerSeat::Senator(path("claude")))
     );
     running.shutdown().await.unwrap();
@@ -317,6 +321,7 @@ async fn a_named_speaker_with_the_built_in_session_beside_it_is_one_speaker() {
         let mut config = ServerConfig::new(roster(), tokens());
         config.roster.speaker = Some(path("claude").into());
         let refused = Server::builder(config, Arc::new(MemoryStore::new()))
+            .with_administration(sins::Administration::ServicesAndGovernance)
             .built_in_speaker(built_in)
             .start()
             .await;
@@ -626,7 +631,11 @@ async fn the_seat_holder_follows_the_senate_as_the_speaker_and_sits_in_it() {
 #[tokio::test]
 async fn the_seat_holder_is_seated_from_the_start_and_counted_by_the_wildcard() {
     let seated = |server: &TestServer| {
-        let hub = server.running.hub.clone();
+        let hub = server
+            .running
+            .admin()
+            .expect("test host administration")
+            .clone();
         async move {
             hub.roster()
                 .await

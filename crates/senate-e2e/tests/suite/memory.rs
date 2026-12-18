@@ -9,7 +9,7 @@ use crate::common;
 
 use common::*;
 use senate_bridge::ipc::Registration;
-use senate_core::{Address, CommitteeId, DigestPayload, DigestPoint, Hub, Kind, Locale, Seq};
+use senate_core::{Address, CommitteeId, DigestPayload, DigestPoint, Kind, Locale, Seq};
 use senate_speaker::{DigestOut, MemoryDraft, ScriptedBrain};
 
 fn refund() -> CommitteeId {
@@ -49,7 +49,7 @@ async fn a_child_secretary_digests_private_chat_and_only_the_answer_crosses_up()
         .await;
     let child = &desk.senate().daemon;
     assert_eq!(child.built_in_session(), Some(&path("secretary")));
-    let office = child.hub.office().unwrap();
+    let office = child.admin.office().unwrap();
     assert_eq!(office.kind, senate_core::SenatorKind::Person);
     assert!(office.desk.contains(&path("secretary")));
     assert_eq!(
@@ -60,7 +60,7 @@ async fn a_child_secretary_digests_private_chat_and_only_the_answer_crosses_up()
     desk.session_start("s-claude", &claude).await.unwrap();
     desk.wait_connected("claude", true).await;
     eventually("claude's seat declared above", || {
-        world.daemon().hub.children().into_iter().find(|c| {
+        world.daemon().admin.child_snapshot().into_iter().find(|c| {
             c.seats.iter().any(|s| {
                 s.senator == path("claude")
                     && s.presence == senate_core::continuity::PresenceState::Online
@@ -88,7 +88,7 @@ async fn a_child_secretary_digests_private_chat_and_only_the_answer_crosses_up()
         )
     };
     let private = child
-        .hub
+        .admin
         .append(chat("alice", "Internal: the retry audit is due Friday"))
         .await
         .unwrap()
@@ -106,12 +106,12 @@ async fn a_child_secretary_digests_private_chat_and_only_the_answer_crosses_up()
         }],
     }));
     child
-        .hub
+        .admin
         .append(chat("claude", "Internal: I will review it"))
         .await
         .unwrap();
     let brief = eventually_async("the child's private memory", || async {
-        let brief = child.hub.brief(&refund()).await.unwrap();
+        let brief = child.admin.brief(&refund()).await.unwrap();
         (!brief.memory.is_empty()).then_some(brief)
     })
     .await;
@@ -146,7 +146,7 @@ async fn a_child_secretary_digests_private_chat_and_only_the_answer_crosses_up()
     let below = eventually_async("the question below", || async {
         desk.senate()
             .daemon
-            .hub
+            .admin
             .read(&refund(), Seq::ZERO, 200)
             .await
             .unwrap()

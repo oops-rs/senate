@@ -10,14 +10,15 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use crate::common;
+use senate_core::BriefMarkdown as _;
 
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 use common::*;
 use senate_core::{
-    Address, CheckpointPayload, CheckpointTrigger, Event, Hub, Kind, PresencePayload,
-    PresenceState, meta,
+    Address, CheckpointPayload, CheckpointTrigger, Event, Kind, PresencePayload, PresenceState,
+    meta,
 };
 use senated::testing::{Message, Post};
 

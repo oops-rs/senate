@@ -249,7 +249,13 @@ async fn an_answer_given_for_an_offline_child_senate_reaches_it_once_and_is_not_
     assert_eq!(brought.to, [Address::Speaker]);
     // The desk item is answered: it does not await alice's desk, so no
     // secretary of hers covers or forwards it.
-    let docket = desk.senate().daemon.hub.docket(&committee()).await.unwrap();
+    let docket = desk
+        .senate()
+        .daemon
+        .admin
+        .docket(&committee())
+        .await
+        .unwrap();
     assert!(
         docket.items.iter().all(|item| item.event.seq != root.seq),
         "answered above, yet on the desk: {:#?}",

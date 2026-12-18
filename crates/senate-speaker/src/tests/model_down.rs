@@ -4,7 +4,9 @@
 //! Agent group, else to the Speaker's person as a note. With no model at
 //! all, a message that is not a command is still "not understood".
 
-use senate_core::{Address, Hub, Kind, Locale, PostTarget, SenatorId, SpeakerName};
+use senate_core::hub::FixtureBackend as _;
+
+use senate_core::{Address, Kind, Locale, PostTarget, SenatorId, SpeakerName};
 
 use super::hub::MemoryHub;
 use super::rig::{

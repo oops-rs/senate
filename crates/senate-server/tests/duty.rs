@@ -8,6 +8,7 @@ mod common;
 
 use common::*;
 use reqwest::{Method, StatusCode};
+use senate_core::BriefMarkdown as _;
 use senate_core::api::{PresencePage, SetChair};
 use senate_core::{Address, Brief, DutyPayload, Kind, NewEvent, meta};
 
@@ -53,7 +54,7 @@ async fn seated_pair() -> TestServer {
 #[tokio::test]
 async fn the_agent_its_owner_and_the_chair_set_a_duty_and_nobody_else() {
     let server = seated_pair().await;
-    let hub = &server.running.hub;
+    let hub = server.running.admin().expect("test host administration");
 
     // The agent itself.
     accepted(
@@ -218,7 +219,13 @@ async fn presence_the_brief_and_the_seat_facts_show_the_duty() {
         brief.to_markdown(senate_core::Locale::En, 8_000)
     );
 
-    let docket = server.running.hub.chair_docket(&committee()).await.unwrap();
+    let docket = server
+        .running
+        .admin()
+        .expect("test host administration")
+        .chair_docket(&committee())
+        .await
+        .unwrap();
     let seat = docket
         .seats
         .iter()

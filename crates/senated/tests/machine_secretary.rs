@@ -4,7 +4,7 @@
 
 #![allow(clippy::unwrap_used)]
 
-use senate_core::{Hub, Name, SenatorKind};
+use senate_core::{Name, SenatorKind};
 use senate_machine::config::Hosted;
 use senate_machine::daemon::Timing;
 use senate_machine::{BridgeConfig, Paths};
@@ -31,7 +31,7 @@ async fn the_built_in_session_works_the_persons_desk_on_a_machine() {
         .await
         .unwrap();
     let senate = machine.senate().unwrap();
-    let roster = senate.daemon.hub.roster().await.unwrap();
+    let roster = senate.daemon.admin.roster().await.unwrap();
     let office = roster.office().unwrap();
     assert_eq!(office.speaker.to_string(), "senator::alice");
     assert_eq!(office.kind, SenatorKind::Person);
@@ -63,7 +63,7 @@ async fn without_a_model_no_built_in_session_runs_on_a_machine() {
         .senate()
         .unwrap()
         .daemon
-        .hub
+        .admin
         .roster()
         .await
         .unwrap()

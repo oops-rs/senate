@@ -17,9 +17,7 @@
 use std::sync::Arc;
 
 use ractor::{Actor, ActorProcessingErr, ActorRef, RpcReplyPort, SpawnErr};
-use senate_core::{
-    ChatSurface, CommitteeId, DirectReply, Event, Hub, SenatorName, Seq, UnboundMention,
-};
+use senate_core::{ChatSurface, CommitteeId, DirectReply, Event, SenatorName, Seq, UnboundMention};
 use senate_work::{Forge, Runner};
 use tokio::sync::{Mutex, broadcast, mpsc};
 use tokio::task::JoinHandle;
@@ -35,11 +33,11 @@ use crate::secretary::SecretaryConfigs;
 /// where the last one left it.
 ///
 /// There is no roster here: who sits in the Senate is the hub's
-/// ([`Hub::roster`]), which seats agents (under the person who runs them) as
+/// (`Admin::roster`), which seats agents (under the person who runs them) as
 /// they connect, so the Speaker asks it rather than hold a copy that goes stale.
 #[derive(Clone)]
 pub struct SpeakerArgs {
-    pub hub: Arc<dyn Hub>,
+    pub admin: Arc<senate_core::Admin>,
     pub surface: Arc<dyn ChatSurface>,
     pub brain: Arc<dyn Brain>,
     pub config: SpeakerConfig,
@@ -61,7 +59,7 @@ pub struct SpeakerArgs {
 
 impl SpeakerArgs {
     pub fn new(
-        hub: Arc<dyn Hub>,
+        hub: Arc<senate_core::Admin>,
         surface: Arc<dyn ChatSurface>,
         brain: Arc<dyn Brain>,
         config: SpeakerConfig,
@@ -69,7 +67,7 @@ impl SpeakerArgs {
     ) -> Self {
         let secretary = Arc::new(SecretaryConfigs::fixed(config.clone()));
         Self {
-            hub,
+            admin: hub,
             surface,
             brain,
             config,
@@ -232,17 +230,17 @@ impl Actor for Speaker {
         args: Self::Arguments,
     ) -> Result<Self::State, ActorProcessingErr> {
         // Subscribe before the first catch-up so nothing falls between them.
-        let log = args.hub.subscribe();
+        let log = args.admin.subscribe();
         // Fetched once; if the log cannot say yet, the first event that
         // needs it fetches it (and stalls until it can).
-        let epoch = match args.hub.epoch().await {
+        let epoch = match args.admin.epoch().await {
             Ok(epoch) => Some(epoch),
             Err(error) => {
                 warn!(%error, "cannot read the log's epoch yet; will retry before posting");
                 None
             }
         };
-        let roster = match args.hub.roster().await {
+        let roster = match args.admin.roster().await {
             Ok(roster) => roster,
             Err(error) => {
                 warn!(%error, "cannot read the roster yet; will read it again before acting");

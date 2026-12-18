@@ -5,9 +5,11 @@
 //! stopping). Never for simulated chat, a fixed command, or a surface that
 //! cannot show it.
 
+use senate_core::hub::FixtureBackend as _;
+
 use std::time::Duration;
 
-use senate_core::{Hub, Locale, SurfaceError};
+use senate_core::{Locale, SurfaceError};
 
 use super::hub::MemoryHub;
 use super::rig::{

@@ -4,10 +4,12 @@
 //! neither runs nothing, cancels nothing and is asked again.
 #![allow(clippy::unwrap_used)]
 
+use senate_core::hub::FixtureBackend as _;
+
 use std::sync::Arc;
 
 use senate_core::{
-    BindingAction, Event, Hub, Kind, Locale, NewEvent, PROPOSAL_DECISION, Seq, UnboundMention, meta,
+    BindingAction, Event, Kind, Locale, NewEvent, PROPOSAL_DECISION, Seq, UnboundMention, meta,
 };
 use serde_json::json;
 

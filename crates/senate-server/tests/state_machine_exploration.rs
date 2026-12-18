@@ -40,9 +40,9 @@ use senate_core::secretary_work::{
     IntelligentTaskSubmission, SecretaryWorkOp, SecretaryWorkReply, SecretaryWorkRequest,
 };
 use senate_core::{
-    Address, CommitteeId, DigestPoint, DispatchDecision, DispatchUrgency, Event, EventId, Hub,
-    Kind, Locale, MemoryFold, MemoryPayload, Name, NewEvent, Principal, PrincipalKind,
-    RULE_OWN_AGENT, RULE_REQUEST, RULE_SEAT_GRANT, Roster, RosterConfig, SeatGrant, SeatGrantFold,
+    Address, CommitteeId, DigestPoint, DispatchDecision, DispatchUrgency, Event, EventId, Kind,
+    Locale, MemoryFold, MemoryPayload, Name, NewEvent, Principal, PrincipalKind, RULE_OWN_AGENT,
+    RULE_REQUEST, RULE_SEAT_GRANT, Roster, RosterConfig, SeatGrant, SeatGrantFold,
     SeatGrantRevocation, SeatedAgent, SecretaryAvailability, SecretaryCandidate,
     SecretaryCapability, SenatorName, Seq, TriageVerdict, authorize_seat_grant_request,
     deterministic_root_triage, meta, select_secretary_candidate,
@@ -507,10 +507,12 @@ async fn exhaustive_task_claim_revocation_and_human_edit_interleavings_preserve_
                 roster,
                 vec![TokenConfig::with_token(alice.clone(), "alice-tok")],
             );
-            let running = Server::start(config, Arc::new(MemoryStore::new()))
+            let running = Server::builder(config, Arc::new(MemoryStore::new()))
+                .with_administration(sins::Administration::ServicesAndGovernance)
+                .start()
                 .await
                 .unwrap();
-            let hub = &running.hub;
+            let hub = running.admin().expect("test host administration");
             let orchard = CommitteeId::new("orchard").unwrap();
 
             // Seed initial point + discussion event.

@@ -10,11 +10,12 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use senate_core::GroupRole;
 use senate_core::{
     Address,
     BindingAction::{self, Bind, Unbind},
-    BindingPayload, CommitteeId, GroupRole, Hub as _, Kind, MemoryPayload, Mirror, NewEvent, Seq,
-    Source, derived_event_id, meta,
+    BindingPayload, CommitteeId, Kind, MemoryPayload, Mirror, NewEvent, Seq, Source,
+    derived_event_id, meta,
 };
 use senate_log::{CursorOwner, LogStore, SqliteStore};
 use senated::testing::{FakeChat, Message, Post};
@@ -196,7 +197,7 @@ async fn same_sequence_rebinds_from_different_committees_do_not_collide() {
     let (fake, daemon) = start_chat(&db).await;
     wait_for_replay(&fake).await;
     let groups: Vec<_> = daemon
-        .hub
+        .admin
         .bindings()
         .await
         .unwrap()
@@ -261,7 +262,7 @@ async fn interrupted_rebind_requires_current_authority_and_latest_unbind() {
         let (fake, daemon) = start_chat(&db).await;
         wait_for_replay(&fake).await;
         let recovered: Vec<_> = daemon
-            .hub
+            .admin
             .bindings()
             .await
             .unwrap()
@@ -302,7 +303,7 @@ async fn reverse_rebind_survives_restart_with_advanced_cursors() {
     let (fake, daemon) = start_chat(&db).await;
     wait_for_replay(&fake).await;
     daemon
-        .hub
+        .admin
         .append(decision(&a, "after restart"))
         .await
         .unwrap();
@@ -418,7 +419,7 @@ async fn chat_gateway_operates_end_to_end_without_builtin_and_recovers_cleanly()
 
     // 3. Seed a memory point, then test `/memory`, `/correct`, and `/forget`.
     let mem_point = daemon
-        .hub
+        .admin
         .append(
             NewEvent::new(c.clone(), Kind::Note, Address::Speaker, "Cache TTL is 60s").with_meta(
                 meta::MEMORY,
@@ -457,7 +458,7 @@ async fn chat_gateway_operates_end_to_end_without_builtin_and_recovers_cleanly()
     assert!(corr_post.markdown.contains("Memory updated"));
 
     let hits = daemon
-        .hub
+        .admin
         .memory_search(&c, "300s", 10, false)
         .await
         .unwrap();
@@ -476,7 +477,7 @@ async fn chat_gateway_operates_end_to_end_without_builtin_and_recovers_cleanly()
     assert!(forget_post.markdown.contains("Memory updated"));
     assert!(
         daemon
-            .hub
+            .admin
             .memory_search(&c, "300s", 10, false)
             .await
             .unwrap()
@@ -499,14 +500,14 @@ async fn chat_gateway_operates_end_to_end_without_builtin_and_recovers_cleanly()
             .contains("Relayed to [senator::claude-worker]")
     );
 
-    let events = daemon.hub.read(&c, Seq::ZERO, 100).await.unwrap();
+    let events = daemon.admin.read(&c, Seq::ZERO, 100).await.unwrap();
     let relayed = events
         .iter()
         .find(|e| e.kind == Kind::Question && e.body == "What port does staging use?")
         .expect("relayed question in log");
 
     daemon
-        .hub
+        .admin
         .append(
             NewEvent::new(
                 c.clone(),
@@ -545,7 +546,7 @@ async fn chat_gateway_operates_end_to_end_without_builtin_and_recovers_cleanly()
     .await;
     assert!(!queued_reply.markdown.is_empty());
 
-    let events = daemon.hub.read(&c, Seq::ZERO, 100).await.unwrap();
+    let events = daemon.admin.read(&c, Seq::ZERO, 100).await.unwrap();
     let desk_q = events
         .iter()
         .find(|e| {
@@ -556,7 +557,7 @@ async fn chat_gateway_operates_end_to_end_without_builtin_and_recovers_cleanly()
         .expect("desk question in log");
 
     daemon
-        .hub
+        .admin
         .append(
             NewEvent::new(
                 c.clone(),
@@ -607,7 +608,7 @@ async fn private_committees_acl_team_principals_guest_notes_and_at_bot_slash_com
     // 1. Seed a private committee `stealth`: external `/bind stealth` MUST fail closed!
     let stealth = CommitteeId::new("stealth").unwrap();
     daemon
-        .hub
+        .admin
         .append(
             senate_core::CommitteeVisibility {
                 private: true,
@@ -734,7 +735,7 @@ async fn private_committees_acl_team_principals_guest_notes_and_at_bot_slash_com
     );
     assert!(
         daemon
-            .hub
+            .admin
             .brief(&refund)
             .await
             .unwrap()
@@ -755,7 +756,10 @@ async fn private_committees_acl_team_principals_guest_notes_and_at_bot_slash_com
     })
     .await;
     assert!(alice_dec_ok.markdown.contains("Decision recorded"));
-    assert_eq!(daemon.hub.brief(&refund).await.unwrap().decisions.len(), 1);
+    assert_eq!(
+        daemon.admin.brief(&refund).await.unwrap().decisions.len(),
+        1
+    );
 
     // 5. Restricted principal `carol` cannot read `/brief` on `refund-v2`!
     fake.deliver(Message::mention(
@@ -774,7 +778,7 @@ async fn private_committees_acl_team_principals_guest_notes_and_at_bot_slash_com
 
     // 6. Guest `/tell claude-worker stop everything` (imperative non-question) is REFUSED without appending Kind::Note!
     let before_len = daemon
-        .hub
+        .admin
         .read(&refund, Seq::ZERO, 200)
         .await
         .unwrap()
@@ -796,7 +800,7 @@ async fn private_committees_acl_team_principals_guest_notes_and_at_bot_slash_com
             .markdown
             .contains("Guests may only ask questions")
     );
-    let after_events = daemon.hub.read(&refund, Seq::ZERO, 200).await.unwrap();
+    let after_events = daemon.admin.read(&refund, Seq::ZERO, 200).await.unwrap();
     assert!(
         !after_events[before_len..]
             .iter()
@@ -807,7 +811,7 @@ async fn private_committees_acl_team_principals_guest_notes_and_at_bot_slash_com
     // 7. Privatizing bound `refund-v2` suppresses all outbound mirroring & external `/brief`,
     //    and restarting `senated` never backfills private-era decisions!
     daemon
-        .hub
+        .admin
         .append(
             senate_core::CommitteeVisibility {
                 private: true,
@@ -825,7 +829,7 @@ async fn private_committees_acl_team_principals_guest_notes_and_at_bot_slash_com
         .unwrap();
     let posts_at_priv = fake.posts().len();
     daemon
-        .hub
+        .admin
         .append(NewEvent::new(
             refund.clone(),
             Kind::Decision,

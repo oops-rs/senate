@@ -9,10 +9,11 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use chrono::Utc;
+use senate_core::hub::FixtureBackend as _;
 use senate_core::{
     Account, Address, Appended, BindingAction, BindingPayload, ChatSurface, CommitteeId, Event,
-    GroupRole, Hub, HubError, Kind, Mirror, MirrorRef, Name, NewEvent, PostTarget, Principal,
-    Roster, SenatorName, Seq, Source,
+    GroupRole, HubError, Kind, Mirror, MirrorRef, Name, NewEvent, PostTarget, Principal, Roster,
+    SenatorName, Seq, Source,
 };
 use senated::testing::{Caps, FakeChat, MembershipKind, MembershipOutcome, Message};
 use senated::{ChatGateway, Component, ComponentContext, MembershipPolicy};
@@ -54,7 +55,7 @@ impl MemoryHub {
 }
 
 #[async_trait]
-impl Hub for MemoryHub {
+impl senate_core::hub::FixtureBackend for MemoryHub {
     async fn append(&self, event: NewEvent) -> Result<Appended, HubError> {
         let stored = {
             let mut logs = self.logs();
@@ -284,7 +285,7 @@ async fn rig_on(hub: Arc<MemoryHub>, platform: impl FnOnce(&FakeChat)) -> Rig {
     let running = tokio::spawn({
         let gateway = gateway.clone();
         let ctx = ComponentContext {
-            hub: hub.clone(),
+            admin: sins::Admin::fixture(hub.clone()),
             shutdown: stop.clone(),
         };
         async move { gateway.run(ctx).await }

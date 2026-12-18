@@ -8,8 +8,8 @@ use chrono::{TimeDelta, Utc};
 use common::{name, path, roster, seated, tokens};
 use reqwest::{Method, Response, StatusCode};
 use senate_core::{
-    Address, CommitteeId, Event, ExecutionAuthMode, ExecutionAuthPayload, Hub, Kind, Locale,
-    NewEvent, Seq,
+    Address, CommitteeId, Event, ExecutionAuthMode, ExecutionAuthPayload, Kind, Locale, NewEvent,
+    Seq,
     api::{AppendResponse, Heartbeat},
     joint::{JointCommittee, JointInfo, JointStatus},
     meta,
@@ -30,6 +30,7 @@ async fn machine(store: Arc<dyn LogStore>, person: &str) -> Running {
         .into();
     r.speaker = Some("senator::alice".parse().unwrap());
     Server::builder(ServerConfig::new(r, tokens()), store)
+        .with_administration(sins::Administration::ServicesAndGovernance)
         .local_person(name(person))
         .start()
         .await
@@ -66,7 +67,8 @@ async fn seed(server: &Running) {
         ("alpha", "member"),
     ] {
         server
-            .hub
+            .admin()
+            .expect("test host administration")
             .record_heartbeat(
                 &id(c),
                 Heartbeat {
@@ -84,7 +86,12 @@ async fn seed(server: &Running) {
             .unwrap();
     }
     for (c, who) in [("alpha", "alpha-chair"), ("beta", "beta-chair")] {
-        server.hub.set_chair(&id(c), path(who)).await.unwrap();
+        server
+            .admin()
+            .expect("test host administration")
+            .set_chair(&id(c), path(who))
+            .await
+            .unwrap();
     }
 }
 
@@ -118,11 +125,24 @@ async fn send(server: &Running, event: &NewEvent) -> Event {
 }
 
 async fn desk(server: &Running, who: &str) {
-    let before = server.hub.head(&id("beta")).await.unwrap();
+    let before = server
+        .admin()
+        .expect("test host administration")
+        .head(&id("beta"))
+        .await
+        .unwrap();
     let receipt = send(server, &message(who, Kind::Request)).await;
     assert_eq!(receipt.to, [Address::Speaker]);
     assert!(!receipt.meta.contains_key(meta::JOINT));
-    assert_eq!(before, server.hub.head(&id("beta")).await.unwrap());
+    assert_eq!(
+        before,
+        server
+            .admin()
+            .expect("test host administration")
+            .head(&id("beta"))
+            .await
+            .unwrap()
+    );
 }
 
 async fn dissolve(server: &Running, name: &str) -> JointInfo {
@@ -150,13 +170,19 @@ async fn execution_requires_a_live_matching_mandate_and_role() {
     assert_eq!(j.expires_at.unwrap() - j.created_at, TimeDelta::days(7));
     assert_eq!(j.authorized_by, Address::senior(&name("alice")));
     desk(&server, "member").await;
-    let start = server.hub.head(&id("beta")).await.unwrap();
+    let start = server
+        .admin()
+        .expect("test host administration")
+        .head(&id("beta"))
+        .await
+        .unwrap();
     let msg = message("alpha-chair", Kind::Request);
     let origin = send(&server, &msg).await;
     assert!(origin.to.is_empty());
     assert_eq!(origin.meta[meta::JOINT], "release");
     let copy = server
-        .hub
+        .admin()
+        .expect("test host administration")
         .get(&id("beta"), start.next())
         .await
         .unwrap()
@@ -175,7 +201,15 @@ async fn execution_requires_a_live_matching_mandate_and_role() {
         "authorized by [senator::alice] via joint:release"
     );
     assert_eq!(send(&server, &msg).await.seq, origin.seq);
-    assert_eq!(server.hub.head(&id("beta")).await.unwrap(), copy.seq);
+    assert_eq!(
+        server
+            .admin()
+            .expect("test host administration")
+            .head(&id("beta"))
+            .await
+            .unwrap(),
+        copy.seq
+    );
 
     // An active mandate covers no client-supplied control metadata.
     for (key, value) in [
@@ -203,9 +237,22 @@ async fn execution_requires_a_live_matching_mandate_and_role() {
         JointStatus::Dissolved
     );
     // Retrying a committed send after revocation returns the original receipt only.
-    let before_retry = server.hub.head(&id("beta")).await.unwrap();
+    let before_retry = server
+        .admin()
+        .expect("test host administration")
+        .head(&id("beta"))
+        .await
+        .unwrap();
     assert_eq!(send(&server, &msg).await.seq, origin.seq);
-    assert_eq!(server.hub.head(&id("beta")).await.unwrap(), before_retry);
+    assert_eq!(
+        server
+            .admin()
+            .expect("test host administration")
+            .head(&id("beta"))
+            .await
+            .unwrap(),
+        before_retry
+    );
     desk(&server, "alpha-chair").await;
 
     let mut members = open(&server, "members", "execute", "all").await;
@@ -223,13 +270,19 @@ async fn execution_requires_a_live_matching_mandate_and_role() {
 
     open(&server, "review", "discuss", "chairs").await;
     for kind in [Kind::Question, Kind::Note] {
-        let before = server.hub.head(&id("beta")).await.unwrap();
+        let before = server
+            .admin()
+            .expect("test host administration")
+            .head(&id("beta"))
+            .await
+            .unwrap();
         assert_eq!(
             send(&server, &message("alpha-chair", kind)).await.meta[meta::JOINT],
             "review"
         );
         let copy = server
-            .hub
+            .admin()
+            .expect("test host administration")
             .get(&id("beta"), before.next())
             .await
             .unwrap()
@@ -253,7 +306,12 @@ async fn execution_requires_a_live_matching_mandate_and_role() {
         ]
     );
     assert_eq!(
-        server.hub.committees().await.unwrap(),
+        server
+            .admin()
+            .expect("test host administration")
+            .committees()
+            .await
+            .unwrap(),
         [id("alpha"), id("beta")]
     );
     server.shutdown().await.unwrap();
@@ -333,8 +391,18 @@ async fn dissolving_leaves_one_roll_up_note_in_each_member_log() {
         .unwrap();
     assert_eq!(listed[0].joint.mandate.goal, opened.joint.mandate.goal);
     let heads = [
-        server.hub.head(&id("alpha")).await.unwrap(),
-        server.hub.head(&id("beta")).await.unwrap(),
+        server
+            .admin()
+            .expect("test host administration")
+            .head(&id("alpha"))
+            .await
+            .unwrap(),
+        server
+            .admin()
+            .expect("test host administration")
+            .head(&id("beta"))
+            .await
+            .unwrap(),
     ];
     let too_long = "x".repeat(senate_core::joint::SUMMARY_CHARS + 1);
     assert_eq!(
@@ -359,9 +427,20 @@ async fn dissolving_leaves_one_roll_up_note_in_each_member_log() {
         assert_eq!(res.status(), StatusCode::OK);
     }
     for (committee, before) in ["alpha", "beta"].into_iter().zip(heads) {
-        let head = server.hub.head(&id(committee)).await.unwrap();
+        let head = server
+            .admin()
+            .expect("test host administration")
+            .head(&id(committee))
+            .await
+            .unwrap();
         assert_eq!(head, before.next(), "exactly one note in {committee}");
-        let note = server.hub.get(&id(committee), head).await.unwrap().unwrap();
+        let note = server
+            .admin()
+            .expect("test host administration")
+            .get(&id(committee), head)
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(note.kind, Kind::Note);
         assert_eq!(note.from, Address::Speaker);
         assert!(note.to.is_empty());

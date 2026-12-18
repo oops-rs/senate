@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use common::{ALICE, BOB, TestServer, agent_addr, committee, name, path, seated};
 use reqwest::{Method, StatusCode};
-use senate_core::{Address, Hub, Kind, NewEvent, Principal, api, meta, roster::PrincipalKind};
+use senate_core::{Address, Kind, NewEvent, Principal, api, meta, roster::PrincipalKind};
 use senate_log::{LogStore, MemoryStore, SqliteStore};
 use senate_server::{Server, ServerConfig, ServerError, TokenConfig};
 use serde_json::json;
@@ -70,7 +70,7 @@ async fn restart_reserves_historical_names_but_allows_first_contact() {
         store.close().await.unwrap();
 
         let (second, store) = open(&db).await;
-        let hub = &second.running.hub;
+        let hub = second.running.admin().expect("test host administration");
         let roster = hub.roster_now();
         assert!(roster.is_agent(&path(HELPER)));
         assert_eq!(
@@ -128,11 +128,23 @@ async fn a_claim_persisted_before_publication_can_only_be_resumed_by_its_owner()
     let claim = json!({"owner":"alice"});
     assert!(store.insert_registry(&key, claim.clone()).await.unwrap());
     assert_eq!(server.act_as(BOB, HELPER).await, StatusCode::FORBIDDEN);
-    assert!(!server.running.hub.roster_now().knows(&path(HELPER)));
+    assert!(
+        !server
+            .running
+            .admin()
+            .expect("test host administration")
+            .roster_now()
+            .knows(&path(HELPER))
+    );
     assert_eq!(store.registry_value(&key).await.unwrap(), Some(claim));
     assert_eq!(server.act_as(ALICE, HELPER).await, StatusCode::OK);
     assert_eq!(
-        server.running.hub.roster_now().owner_of(&path(HELPER)),
+        server
+            .running
+            .admin()
+            .expect("test host administration")
+            .roster_now()
+            .owner_of(&path(HELPER)),
         Some(&name("alice"))
     );
     server.running.shutdown().await.unwrap();
@@ -161,7 +173,15 @@ async fn a_sole_service_cannot_inherit_a_legacy_or_damaged_seat() {
             StatusCode::FORBIDDEN,
             "{agent}"
         );
-        assert_eq!(server.running.hub.roster_now().owner_of(&path(agent)), None);
+        assert_eq!(
+            server
+                .running
+                .admin()
+                .expect("test host administration")
+                .roster_now()
+                .owner_of(&path(agent)),
+            None
+        );
     }
     server.running.shutdown().await.unwrap();
     // Explicit roster repair restores access without rewriting old events.
@@ -200,14 +220,22 @@ async fn a_sole_service_cannot_inherit_a_recovered_speaker() {
     for speaker in ["former", "broken", "legacy"] {
         let key = format!("seat:{speaker}");
         let before = store.registry_value(&key).await.unwrap();
-        let result = Server::start(sole_speaker_config(speaker), store.clone()).await;
+        let result = Server::builder(sole_speaker_config(speaker), store.clone())
+            .with_administration(sins::Administration::ServicesAndGovernance)
+            .start()
+            .await;
         match result {
             Err(ServerError::Config(error)) => {
                 assert!(error.to_string().contains(speaker), "{error}");
             }
             Err(error) => panic!("unexpected startup error: {error}"),
             Ok(server) => {
-                let owner = server.hub.roster_now().owner_of(&path(speaker)).cloned();
+                let owner = server
+                    .admin()
+                    .expect("test host administration")
+                    .roster_now()
+                    .owner_of(&path(speaker))
+                    .cloned();
                 server.shutdown().await.unwrap();
                 panic!("{speaker} was inherited by {owner:?}");
             }
@@ -231,12 +259,15 @@ async fn a_speaker_action_reserves_the_actor_without_seating_a_committee_chair()
         .append(note("alice").with_meta(meta::ACTED_BY, json!("newcomer")))
         .await
         .unwrap();
-    let denied = Server::start(sole_speaker_config("former"), store.clone()).await;
+    let denied = Server::builder(sole_speaker_config("former"), store.clone())
+        .with_administration(sins::Administration::ServicesAndGovernance)
+        .start()
+        .await;
     assert!(matches!(denied, Err(ServerError::Config(_))));
     assert_eq!(store.registry_value("seat:former").await.unwrap(), None);
 
     let server = TestServer::start_with(store, None).await;
-    let hub = &server.running.hub;
+    let hub = server.running.admin().expect("test host administration");
     assert_eq!(hub.roster_now().owner_of(&path("former")), None);
     assert_eq!(server.act_as(ALICE, "former").await, StatusCode::FORBIDDEN);
     assert!(hub.committee_agents(&committee()).await.unwrap().is_empty());
@@ -253,11 +284,17 @@ async fn a_new_speaker_claim_survives_restart_without_prior_activity() {
     let store = Arc::new(MemoryStore::new());
     store.append(note("unrelated")).await.unwrap();
     for _ in 0..2 {
-        let server = Server::start(sole_speaker_config("fresh"), store.clone())
+        let server = Server::builder(sole_speaker_config("fresh"), store.clone())
+            .with_administration(sins::Administration::ServicesAndGovernance)
+            .start()
             .await
             .unwrap();
         assert_eq!(
-            server.hub.roster_now().owner_of(&path("fresh")),
+            server
+                .admin()
+                .expect("test host administration")
+                .roster_now()
+                .owner_of(&path("fresh")),
             Some(&name("robot"))
         );
         server.shutdown().await.unwrap();
@@ -270,7 +307,10 @@ async fn a_new_speaker_claim_survives_restart_without_prior_activity() {
     changed.roster.principals = vec![Principal::new(name("alice"))];
     changed.tokens = vec![TokenConfig::with_token(name("alice"), ALICE)];
     assert!(matches!(
-        Server::start(changed, store).await,
+        Server::builder(changed, store)
+            .with_administration(sins::Administration::ServicesAndGovernance)
+            .start()
+            .await,
         Err(ServerError::Config(_))
     ));
 }
@@ -287,6 +327,7 @@ async fn missing_speaker_owner_requires_explicit_repair_and_releases_sqlite() {
     let config = sole_speaker_config("former");
     let prebuilt = config.roster().unwrap();
     let denied = Server::builder(config, store.clone())
+        .with_administration(sins::Administration::ServicesAndGovernance)
         .roster(prebuilt)
         .start()
         .await;
@@ -294,9 +335,17 @@ async fn missing_speaker_owner_requires_explicit_repair_and_releases_sqlite() {
     assert_eq!(store.registry_value("seat:former").await.unwrap(), None);
     let mut repaired = sole_speaker_config("former");
     repaired.roster.agents.push(seated("former", "robot"));
-    let server = Server::start(repaired, store.clone()).await.unwrap();
+    let server = Server::builder(repaired, store.clone())
+        .with_administration(sins::Administration::ServicesAndGovernance)
+        .start()
+        .await
+        .unwrap();
     assert_eq!(
-        server.hub.roster_now().owner_of(&path("former")),
+        server
+            .admin()
+            .expect("test host administration")
+            .roster_now()
+            .owner_of(&path("former")),
         Some(&name("robot"))
     );
     server.shutdown().await.unwrap();
@@ -317,7 +366,8 @@ async fn office(store: Arc<dyn LogStore>) -> TestServer {
 fn active(server: &TestServer) -> bool {
     server
         .running
-        .hub
+        .admin()
+        .expect("test host administration")
         .roster_now()
         .is_active_execution_proxy(&path(HELPER), chrono::Utc::now())
 }
@@ -331,7 +381,7 @@ async fn generic_registry_cannot_write_or_erase_delegations() {
             .unwrap(),
     );
     let server = office(store.clone()).await;
-    let hub = &server.running.hub;
+    let hub = server.running.admin().expect("test host administration");
     for (key, value) in [
         ("execution-proxies:alice", json!([{"secretary":HELPER}])),
         ("secretaries:alice", json!([HELPER])),
@@ -340,21 +390,24 @@ async fn generic_registry_cannot_write_or_erase_delegations() {
         ("seat:claude-helper", json!({"owner":"bob"})),
         ("append-receipt:fixture", json!("fingerprint")),
     ] {
-        assert!(hub.put_registry(key, Some(value)).await.is_err(), "{key}");
-        assert!(hub.put_registry(key, None).await.is_err(), "{key}");
+        assert!(
+            hub.fixture_put_registry(key, Some(value)).await.is_err(),
+            "{key}"
+        );
+        assert!(hub.fixture_put_registry(key, None).await.is_err(), "{key}");
         assert_eq!(store.registry_value(key).await.unwrap(), None);
     }
-    hub.put_registry("fixture:key", Some(json!(true)))
+    hub.fixture_put_registry("fixture:key", Some(json!(true)))
         .await
         .unwrap();
-    assert_eq!(hub.registry("fixture:").await.unwrap().len(), 1);
+    assert_eq!(hub.fixture_registry("fixture:").await.unwrap().len(), 1);
     store
         .put_registry("append-receipt:fixture", Some(json!("fingerprint")))
         .await
         .unwrap();
     for prefix in ["", "append-", "append-receipt:fixture"] {
         assert!(
-            !hub.registry(prefix)
+            !hub.fixture_registry(prefix)
                 .await
                 .unwrap()
                 .iter()
@@ -436,7 +489,14 @@ async fn delegate_recovery_requires_a_live_owner_and_a_human_grantor() {
     })
     .await;
     assert!(!active(&missing));
-    assert!(missing.running.hub.secretaries().is_empty());
+    assert!(
+        missing
+            .running
+            .admin()
+            .expect("test host administration")
+            .secretaries()
+            .is_empty()
+    );
     assert_eq!(missing.act_as(BOB, HELPER).await, StatusCode::FORBIDDEN);
     missing.running.shutdown().await.unwrap();
 
@@ -450,7 +510,8 @@ async fn delegate_recovery_requires_a_live_owner_and_a_human_grantor() {
     assert!(
         changed
             .running
-            .hub
+            .admin()
+            .expect("test host administration")
             .roster_now()
             .execution_proxies_of(&path("alice"))
             .is_empty()
@@ -479,7 +540,8 @@ async fn principal_refresh_does_not_release_owned_names_or_proxy_rights() {
     assert!(active(&server));
     server
         .running
-        .hub
+        .admin()
+        .expect("test host administration")
         .set_principals(vec![Principal::new(name("alice"))])
         .await
         .unwrap();
@@ -489,7 +551,8 @@ async fn principal_refresh_does_not_release_owned_names_or_proxy_rights() {
     assert!(
         server
             .running
-            .hub
+            .admin()
+            .expect("test host administration")
             .set_principals(vec![robot()])
             .await
             .is_err()

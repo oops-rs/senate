@@ -1839,14 +1839,14 @@ mod forwarded_reply {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn canonical_thread_commands_execute_through_the_daemon_and_server() {
     use senate_core::{
-        ExecutionAuthPayload, Hub, Principal, RosterConfig, SeatedAgent, StatusPayload, StatusState,
+        ExecutionAuthPayload, Principal, RosterConfig, SeatedAgent, StatusPayload, StatusState,
     };
     use senate_log::MemoryStore;
     use senate_server::{Server, ServerConfig, TokenConfig};
     use std::sync::Arc;
 
     let mut h = Harness::new().await;
-    let server = Server::start(
+    let server = Server::builder(
         ServerConfig::new(
             RosterConfig {
                 principals: vec![Principal::new(name("alice")), Principal::new(name("bob"))],
@@ -1857,6 +1857,8 @@ async fn canonical_thread_commands_execute_through_the_daemon_and_server() {
         ),
         Arc::new(MemoryStore::new()),
     )
+    .with_administration(senate_server::Administration::ServicesAndGovernance)
+    .start()
     .await
     .unwrap();
     h.config.server_url = server.base_url();
@@ -1874,7 +1876,8 @@ async fn canonical_thread_commands_execute_through_the_daemon_and_server() {
     assert!(result.status.success(), "{args:?}: {}", err(&result));
     let source = committee();
     let root = server
-        .hub
+        .admin()
+        .expect("test host administration")
         .read(&source, Seq(0), 10)
         .await
         .unwrap()
@@ -1896,7 +1899,8 @@ async fn canonical_thread_commands_execute_through_the_daemon_and_server() {
     }
     let other: senate_core::CommitteeId = "other".parse().unwrap();
     server
-        .hub
+        .admin()
+        .expect("test host administration")
         .append(NewEvent::new(
             other.clone(),
             Kind::Note,
@@ -1914,7 +1918,8 @@ async fn canonical_thread_commands_execute_through_the_daemon_and_server() {
     .await;
     assert!(result.status.success(), "{}", err(&result));
     let dest = server
-        .hub
+        .admin()
+        .expect("test host administration")
         .read(&other, Seq(1), 10)
         .await
         .unwrap()
@@ -1923,7 +1928,12 @@ async fn canonical_thread_commands_execute_through_the_daemon_and_server() {
     assert_eq!(dest.kind, Kind::Question);
     assert_eq!(senate_core::Origin::of(&dest).unwrap().thread, root.seq);
 
-    let thread = server.hub.thread(&source, root.seq).await.unwrap();
+    let thread = server
+        .admin()
+        .expect("test host administration")
+        .thread(&source, root.seq)
+        .await
+        .unwrap();
     assert!(
         thread
             .iter()
@@ -1954,7 +1964,8 @@ async fn canonical_thread_commands_execute_through_the_daemon_and_server() {
     );
     assert!(
         server
-            .hub
+            .admin()
+            .expect("test host administration")
             .brief(&source)
             .await
             .unwrap()

@@ -1,9 +1,11 @@
 //! The Speaker's section of each people group's announcement: people
 //! groups only, sent when what it shows changed, coalesced by priority, and a surface that cannot set it told about once.
 
+use senate_core::hub::FixtureBackend as _;
+
 use std::time::Duration;
 
-use senate_core::{Hub, Kind, NewEvent, PostTarget};
+use senate_core::{Kind, NewEvent, PostTarget};
 
 use super::hub::MemoryHub;
 use super::rig::{GROUP, Rig, agent, agents_bind_event, bind_event, refund, user};

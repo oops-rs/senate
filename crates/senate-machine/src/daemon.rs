@@ -119,6 +119,7 @@
 //! the next push says how many. Ended and stale sessions, and delivered
 //! items, are forgotten after 7 days.
 
+use senate_core::BriefMarkdown as _;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fmt;
 use std::path::{Path, PathBuf};

@@ -2,12 +2,15 @@
 //! scripted Brain: when a digest is written, what it may cite, what it may
 //! supersede, and what it never sees.
 
+use senate_core::BriefMarkdown as _;
+use senate_core::hub::FixtureBackend as _;
+
 use std::sync::Arc;
 use std::time::Duration;
 
 use senate_core::{
-    Address, CommitteeId, DigestPayload, DigestPoint, DigestTrigger, Event, Hub, Kind,
-    MemoryPayload, Mirror, NewEvent, Seq, Source, meta,
+    Address, CommitteeId, DigestPayload, DigestPoint, DigestTrigger, Event, Kind, MemoryPayload,
+    Mirror, NewEvent, Seq, Source, meta,
 };
 use serde_json::json;
 

@@ -150,12 +150,12 @@ struct Playback {
     registry: Weak<Registry>,
     inner: Arc<Mutex<Snapshot>>,
     rows: Mutex<Option<Vec<Row>>>,
-    events: broadcast::Sender<LogEvent>,
+    events: broadcast::Sender<()>,
 }
 
 #[async_trait]
 impl SenateSource for Playback {
-    fn subscribe(&self) -> broadcast::Receiver<LogEvent> {
+    fn subscribe(&self, _grant: &GrantInfo) -> broadcast::Receiver<()> {
         self.events.subscribe()
     }
 
@@ -168,6 +168,7 @@ impl SenateSource for Playback {
 
     async fn read(
         &self,
+        _grant: &GrantInfo,
         _: &CommitteeId,
         _: Seq,
         _: usize,

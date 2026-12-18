@@ -31,9 +31,9 @@ use senate_bridge::ipc::{
 use senate_bridge::session::Runtime;
 use senate_bridge::{BridgeConfig, Paths};
 use senate_core::{
-    Address, Brief, CommitteeId, Event, Hub, Kind, Locale, Name, SenatorName, Seq, StatusPayload,
+    Address, Brief, CommitteeId, Event, Kind, Locale, Name, SenatorName, Seq, StatusPayload,
 };
-use senate_server::ServerHub;
+use senate_server::Admin;
 use senate_speaker::{Brain, ScriptedBrain, SpeakerConfig, WorkConfig};
 use senate_work::testing::{FakeForge, FakeRunner};
 use senate_work::{Forge, RepoAllowlist, Runner};
@@ -447,8 +447,8 @@ token = "tok-carol"
     }
 
     /// The hub the server, the Speaker and the gateway share.
-    pub fn hub(&self) -> &Arc<ServerHub> {
-        &self.daemon().hub
+    pub fn hub(&self) -> &Arc<Admin> {
+        &self.daemon().admin
     }
 
     pub fn server_url(&self) -> String {
@@ -1322,7 +1322,7 @@ impl Desk {
 
     /// Wait until `agent` has a live connection to the hosted Senate.
     pub async fn wait_connected(&self, agent: &str, connected: bool) {
-        let hub = self.senate().daemon.hub.clone();
+        let hub = self.senate().daemon.admin.clone();
         let agent = path(agent);
         eventually_async(&format!("{agent} connected = {connected}"), || {
             let hub = hub.clone();
@@ -1490,7 +1490,7 @@ impl Desk {
     pub async fn events_of(&self, committee: &CommitteeId) -> Vec<Event> {
         self.senate()
             .daemon
-            .hub
+            .admin
             .read(committee, Seq::ZERO, 10_000)
             .await
             .unwrap()

@@ -9,7 +9,7 @@ use crate::common;
 
 use common::*;
 use senate_bridge::ipc::SayKind;
-use senate_core::{CommitteeId, Hub, Kind};
+use senate_core::{CommitteeId, Kind};
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_person_asks_an_agent_on_another_committee_by_its_qualified_name() {

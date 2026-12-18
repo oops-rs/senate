@@ -18,9 +18,7 @@ use senate_bridge::ipc::{self, JoinReply, Request, RosterCommittee};
 use senate_bridge::session::SessionState;
 use senate_bridge::state::Store;
 use senate_core::alias::KnownAliases;
-use senate_core::{
-    Address, Event, Hub, Kind, Locale, NewEvent, Seq, StatusPayload, StatusState, meta,
-};
+use senate_core::{Address, Event, Kind, Locale, NewEvent, Seq, StatusPayload, StatusState, meta};
 use serde_json::json;
 use std::path::Path;
 use std::time::Duration;
@@ -50,7 +48,13 @@ fn names(seats: &[senate_bridge::cleanup::SeatPlan]) -> Vec<&str> {
 }
 
 async fn append(desk: &Desk, event: NewEvent) -> Event {
-    desk.senate().daemon.hub.append(event).await.unwrap().event
+    desk.senate()
+        .daemon
+        .admin
+        .append(event)
+        .await
+        .unwrap()
+        .event
 }
 
 /// How many events of the committee's log are what a cleanup writes: a
@@ -342,7 +346,7 @@ async fn a_cleanup_removes_the_dead_and_only_what_waited_on_them() {
     assert!(
         !senate
             .daemon
-            .hub
+            .admin
             .chair_docket(&committee())
             .await
             .unwrap()
@@ -408,7 +412,7 @@ async fn a_dead_chair_goes_only_when_asked_and_a_kept_senator_never() {
         desk.codex_start_with_identity(id, true).await.unwrap();
         desk.wait_connected(&format!("codex-{id}"), true).await;
     }
-    let hub = desk.senate().daemon.hub.clone();
+    let hub = desk.senate().daemon.admin.clone();
     assert_eq!(
         hub.chair(&committee()).await.unwrap().chair,
         Some(path("codex-chair"))

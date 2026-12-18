@@ -14,7 +14,6 @@ use std::sync::Arc;
 use chrono::{Duration, Utc};
 use common::*;
 use reqwest::{Method, StatusCode};
-use senate_core::Hub as _;
 use senate_core::api::{self, AppendResponse, ChildSeat, ChildSeats, SetAlias};
 use senate_core::{
     Address, Awaiting, ChildSenate, CommitteeSeatAction, CommitteeSeatChange, Event, EventId, Kind,
@@ -37,6 +36,7 @@ async fn start_zero_builtin(
     config.watchdog.enabled = false;
     configure(&mut config);
     let running = Server::builder(config, store)
+        .with_administration(sins::Administration::ServicesAndGovernance)
         .built_in_session(None)
         .start()
         .await
@@ -63,7 +63,8 @@ async fn unseating_an_agent_closes_open_questions_without_builtin_and_preserves_
 
     server
         .running
-        .hub
+        .admin()
+        .expect("test host administration")
         .set_committee_seat(
             &c,
             CommitteeSeatChange {
@@ -126,7 +127,13 @@ async fn unseating_an_agent_closes_open_questions_without_builtin_and_preserves_
         .unwrap();
     assert_eq!(unseat_resp.status(), StatusCode::OK);
 
-    let events = server.running.hub.read(&c, Seq::ZERO, 100).await.unwrap();
+    let events = server
+        .running
+        .admin()
+        .expect("test host administration")
+        .read(&c, Seq::ZERO, 100)
+        .await
+        .unwrap();
     let notes: Vec<&Event> = events
         .iter()
         .filter(|e| e.meta.contains_key(meta::SEAT_REMOVED))
@@ -148,14 +155,21 @@ async fn unseating_an_agent_closes_open_questions_without_builtin_and_preserves_
     assert_eq!(
         server
             .running
-            .hub
+            .admin()
+            .expect("test host administration")
             .close_gone_seat_questions(&c)
             .await
             .unwrap(),
         0
     );
 
-    let brief = server.running.hub.brief(&c).await.unwrap();
+    let brief = server
+        .running
+        .admin()
+        .expect("test host administration")
+        .brief(&c)
+        .await
+        .unwrap();
     assert!(
         !brief.open_questions.iter().any(|q| q.seq == q_agent.seq),
         "unseated agent question closed in brief"
@@ -175,10 +189,17 @@ async fn child_seat_declaration_and_offline_child_hold_work_without_builtin() {
     let c = committee();
 
     let child = ChildSenate::new(name("north-desk"), path("bob"));
-    server.running.hub.register_child(child).await.unwrap();
     server
         .running
-        .hub
+        .admin()
+        .expect("test host administration")
+        .register_child(child)
+        .await
+        .unwrap();
+    server
+        .running
+        .admin()
+        .expect("test host administration")
         .set_child_seats(
             &name("north-desk"),
             vec![ChildSeat {
@@ -219,7 +240,13 @@ async fn child_seat_declaration_and_offline_child_hold_work_without_builtin() {
         .unwrap();
     assert_eq!(declare_resp.status(), StatusCode::OK);
 
-    let events = server.running.hub.read(&c, Seq::ZERO, 100).await.unwrap();
+    let events = server
+        .running
+        .admin()
+        .expect("test host administration")
+        .read(&c, Seq::ZERO, 100)
+        .await
+        .unwrap();
     let seat_notes: Vec<&Event> = events
         .iter()
         .filter(|e| e.thread == Some(q_child_seat.seq) && e.meta.contains_key(meta::SEAT_REMOVED))
@@ -229,7 +256,13 @@ async fn child_seat_declaration_and_offline_child_hold_work_without_builtin() {
 
     let mut offline = ChildSenate::new(name("south-desk"), path("bob"));
     offline.last_seen = Some(Utc::now() - Duration::minutes(10));
-    server.running.hub.register_child(offline).await.unwrap();
+    server
+        .running
+        .admin()
+        .expect("test host administration")
+        .register_child(offline)
+        .await
+        .unwrap();
 
     let south_desk = Address::child(name("south-desk"), c.clone());
     let req = post_ok(
@@ -257,7 +290,13 @@ async fn child_seat_declaration_and_offline_child_hold_work_without_builtin() {
     )
     .await;
 
-    let events = server.running.hub.read(&c, Seq::ZERO, 100).await.unwrap();
+    let events = server
+        .running
+        .admin()
+        .expect("test host administration")
+        .read(&c, Seq::ZERO, 100)
+        .await
+        .unwrap();
     let req_hold: Vec<&Event> = events
         .iter()
         .filter(|e| e.thread == Some(req.seq) && e.meta.contains_key(meta::CHILD_OFFLINE))
@@ -271,7 +310,13 @@ async fn child_seat_declaration_and_offline_child_hold_work_without_builtin() {
             .iter()
             .any(|e| e.thread == Some(q_offline.seq) && e.meta.contains_key(meta::CHILD_OFFLINE))
     );
-    let docket = server.running.hub.docket(&c).await.unwrap();
+    let docket = server
+        .running
+        .admin()
+        .expect("test host administration")
+        .docket(&c)
+        .await
+        .unwrap();
     assert!(docket.items.iter().any(|item| {
         item.event.seq == q_offline.seq
             && matches!(&item.awaiting, Awaiting::ChildOffline { child } if child.as_str() == "south-desk")
@@ -313,7 +358,13 @@ async fn startup_catchup_closes_legacy_open_questions_to_unseated_agents() {
 
     let store = Arc::new(SqliteStore::open(&db).await.unwrap());
     let server = start_zero_builtin(store, |_| {}).await;
-    let events = server.running.hub.read(&c, Seq::ZERO, 100).await.unwrap();
+    let events = server
+        .running
+        .admin()
+        .expect("test host administration")
+        .read(&c, Seq::ZERO, 100)
+        .await
+        .unwrap();
     assert!(
         events
             .iter()

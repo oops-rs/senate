@@ -126,7 +126,14 @@ async fn private_work_and_reminders_follow_team_authority_after_restart() {
         "bad_request",
     )
     .await;
-    assert!(!server.running.hub.roster_now().knows(&unknown.senator));
+    assert!(
+        !server
+            .running
+            .admin()
+            .expect("test host administration")
+            .roster_now()
+            .knows(&unknown.senator)
+    );
     assert_eq!(
         set_member(&server, ALICE, "alice", MEMBER, true)
             .await

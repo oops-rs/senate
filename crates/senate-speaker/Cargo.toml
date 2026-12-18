@@ -8,6 +8,7 @@ repository.workspace = true
 description = "The built-in Speaker: presides over the top Senate on basis. Understands what people ask it in chat, relays, mirrors, triages, answers for absent agents, and does coding work on request."
 
 [dependencies]
+sins = { workspace = true, features = ["embedded"] }
 senate-core = { workspace = true }
 senate-work = { workspace = true }
 async-trait = { workspace = true }
@@ -26,6 +27,7 @@ toml = { workspace = true }
 tracing = { workspace = true }
 
 [dev-dependencies]
+sins = { workspace = true, features = ["fixture"] }
 senate-work = { workspace = true, features = ["testing"] }
 tokio = { workspace = true, features = ["test-util", "rt-multi-thread"] }
 

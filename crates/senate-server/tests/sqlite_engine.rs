@@ -10,7 +10,7 @@ use std::process::{Command, Stdio};
 use std::sync::Arc;
 
 use common::{TestServer, WAIT, committee, note, roster, tokens};
-use senate_core::{Hub, Seq};
+use senate_core::Seq;
 use senate_log::{LogError, LogStore, SqliteStore};
 use senate_server::{Authenticate, Running, Server, ServerConfig, ServerError};
 use tokio::net::TcpListener;
@@ -37,7 +37,11 @@ async fn one_engine_across_handles_and_listeners() {
     let first = Arc::new(SqliteStore::open(&db).await.unwrap());
     let server = TestServer::start_with(first.clone(), None).await;
     let seed = server.append("seed").await;
-    let retained = server.running.hub.clone();
+    let retained = server
+        .running
+        .admin()
+        .expect("test host administration")
+        .clone();
     let other = Arc::new(SqliteStore::open(&db).await.unwrap());
     // If a contender gets as far as alias recovery it will remove this row.
     let aliases = serde_json::json!({});
@@ -48,10 +52,16 @@ async fn one_engine_across_handles_and_listeners() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     assert_busy(
         Server::builder(config(), other.clone())
+            .with_administration(sins::Administration::ServicesAndGovernance)
             .start_with_listener(listener)
             .await,
     );
-    assert_busy(Server::start(config(), first.clone()).await);
+    assert_busy(
+        Server::builder(config(), first.clone())
+            .with_administration(sins::Administration::ServicesAndGovernance)
+            .start()
+            .await,
+    );
     assert_eq!(
         other.registry_value("senator-aliases").await.unwrap(),
         Some(aliases)
@@ -62,12 +72,24 @@ async fn one_engine_across_handles_and_listeners() {
     assert_eq!(live.try_recv().unwrap().id, next.id);
     server.running.shutdown().await.unwrap();
 
-    let replacement = Server::start(config(), other).await.unwrap();
-    assert_eq!(replacement.hub.head(&committee()).await.unwrap(), next.seq);
+    let replacement = Server::builder(config(), other)
+        .with_administration(sins::Administration::ServicesAndGovernance)
+        .start()
+        .await
+        .unwrap();
+    assert_eq!(
+        replacement
+            .admin()
+            .expect("test host administration")
+            .head(&committee())
+            .await
+            .unwrap(),
+        next.seq
+    );
     assert_eq!(first.registry_value("senator-aliases").await.unwrap(), None);
     assert!(
         retained
-            .put_registry("stale", Some(true.into()))
+            .fixture_put_registry("stale", Some(true.into()))
             .await
             .is_err()
     );
@@ -78,12 +100,23 @@ async fn one_engine_across_handles_and_listeners() {
 #[tokio::test]
 async fn private_databases_do_not_exclude_each_other() {
     let shared = SqliteStore::open(":memory:").await.unwrap();
-    let first = Server::start(config(), Arc::new(shared.clone()))
+    let first = Server::builder(config(), Arc::new(shared.clone()))
+        .with_administration(sins::Administration::ServicesAndGovernance)
+        .start()
         .await
         .unwrap();
-    assert_busy(Server::start(config(), Arc::new(shared)).await);
+    assert_busy(
+        Server::builder(config(), Arc::new(shared))
+            .with_administration(sins::Administration::ServicesAndGovernance)
+            .start()
+            .await,
+    );
     let independent = Arc::new(SqliteStore::open(":memory:").await.unwrap());
-    let second = Server::start(config(), independent).await.unwrap();
+    let second = Server::builder(config(), independent)
+        .with_administration(sins::Administration::ServicesAndGovernance)
+        .start()
+        .await
+        .unwrap();
     second.shutdown().await.unwrap();
     first.shutdown().await.unwrap();
 }
@@ -110,6 +143,7 @@ async fn shutdown_holds_ownership_until_http_drains() {
     let other = Arc::new(SqliteStore::open(&db).await.unwrap());
     let gate = Arc::new(Gate::default());
     let server = Server::builder(config(), store)
+        .with_administration(sins::Administration::ServicesAndGovernance)
         .auth(gate.clone())
         .start()
         .await
@@ -123,14 +157,21 @@ async fn shutdown_holds_ownership_until_http_drains() {
     tokio::time::timeout(WAIT, gate.entered.notified())
         .await
         .unwrap();
-    let supervisor = server.supervisor.clone();
+    let stopped = server.tree_stopped();
     let shutdown = tokio::spawn(server.shutdown());
-    supervisor.wait(Some(WAIT)).await.unwrap();
-    assert_busy(Server::start(config(), other.clone()).await);
+    tokio::time::timeout(WAIT, stopped).await.unwrap();
+    assert_busy(
+        Server::builder(config(), other.clone())
+            .with_administration(sins::Administration::ServicesAndGovernance)
+            .start()
+            .await,
+    );
     gate.resume.notify_one();
     pending.await.unwrap().unwrap();
     shutdown.await.unwrap().unwrap();
-    Server::start(config(), other)
+    Server::builder(config(), other)
+        .with_administration(sins::Administration::ServicesAndGovernance)
+        .start()
         .await
         .unwrap()
         .shutdown()
@@ -150,7 +191,10 @@ async fn failed_start_and_drop_allow_a_new_owner() {
         .await
         .unwrap();
     assert!(matches!(
-        Server::start(config(), store.clone()).await,
+        Server::builder(config(), store.clone())
+            .with_administration(sins::Administration::ServicesAndGovernance)
+            .start()
+            .await,
         Err(ServerError::Aliases(_))
     ));
     store.put_registry("senator-aliases", None).await.unwrap();
@@ -158,12 +202,21 @@ async fn failed_start_and_drop_allow_a_new_owner() {
     let mut conflict = config();
     conflict.listen = occupied.local_addr().unwrap().to_string();
     assert!(matches!(
-        Server::start(conflict, store.clone()).await,
+        Server::builder(conflict, store.clone())
+            .with_administration(sins::Administration::ServicesAndGovernance)
+            .start()
+            .await,
         Err(ServerError::Bind { .. })
     ));
-    let owner = Server::start(config(), store.clone()).await.unwrap();
+    let owner = Server::builder(config(), store.clone())
+        .with_administration(sins::Administration::ServicesAndGovernance)
+        .start()
+        .await
+        .unwrap();
     drop(owner);
-    Server::start(config(), store)
+    Server::builder(config(), store)
+        .with_administration(sins::Administration::ServicesAndGovernance)
+        .start()
         .await
         .unwrap()
         .shutdown()
@@ -219,7 +272,10 @@ async fn one_engine_across_processes() {
     let store = Arc::new(SqliteStore::open(db).await.unwrap());
     let seed = store.read(&committee(), Seq::ZERO, 1).await.unwrap();
     assert_eq!(seed[0].body, "seed");
-    let contender = Server::start(config(), store.clone()).await;
+    let contender = Server::builder(config(), store.clone())
+        .with_administration(sins::Administration::ServicesAndGovernance)
+        .start()
+        .await;
     writeln!(child.stdin.as_mut().unwrap(), "stop").unwrap();
     assert_eq!(lines.next().unwrap().unwrap(), "STOPPED");
     let replacement = TestServer::start_with(store.clone(), None).await;

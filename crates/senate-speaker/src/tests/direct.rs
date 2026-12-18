@@ -3,10 +3,12 @@
 //! committed → acknowledged), what is refused, and that nothing falls back
 //! into a group.
 
+use senate_core::hub::FixtureBackend as _;
+
 use std::sync::Arc;
 
 use senate_core::{
-    Address, Event, Hub, Kind, NewEvent, PROPOSAL_DECISION, Seq, StatusState, SurfaceError,
+    Address, Event, Kind, NewEvent, PROPOSAL_DECISION, Seq, StatusState, SurfaceError,
     TriagePayload, meta,
 };
 use serde_json::{Value, json};

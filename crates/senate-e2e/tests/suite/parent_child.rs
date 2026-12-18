@@ -12,7 +12,7 @@ use crate::common;
 
 use common::*;
 use senate_bridge::ipc::{Registration, SayKind};
-use senate_core::{Address, CommitteeId, Hub, Kind, Locale, NewEvent, Origin, meta};
+use senate_core::{Address, CommitteeId, Kind, Locale, NewEvent, Origin, meta};
 
 fn refund() -> CommitteeId {
     committee()
@@ -38,7 +38,7 @@ async fn the_parent_reaches_alices_desk_and_hears_back_in_its_own_thread() {
     let registration = desk.wait_registration().await;
     assert_eq!(registration.registration, Registration::Registered);
     assert_eq!(registration.parent.unwrap().to_string(), "/acme");
-    let children = world.daemon().hub.children();
+    let children = world.daemon().admin.child_snapshot();
     assert_eq!(children.len(), 1);
     assert_eq!(children[0].name.as_str(), "alice-desk");
     assert_eq!(children[0].speaker.as_str(), "alice");
@@ -79,8 +79,8 @@ async fn the_parent_reaches_alices_desk_and_hears_back_in_its_own_thread() {
     let child = eventually("claude's seat declared above", || {
         world
             .daemon()
-            .hub
-            .children()
+            .admin
+            .child_snapshot()
             .into_iter()
             .find(|c| c.seats.iter().any(|s| s.senator == path("claude")))
     })
@@ -108,7 +108,7 @@ async fn the_parent_reaches_alices_desk_and_hears_back_in_its_own_thread() {
     .await
     .unwrap();
     eventually("claude's duty declared above", || {
-        world.daemon().hub.children().into_iter().find(|c| {
+        world.daemon().admin.child_snapshot().into_iter().find(|c| {
             c.seats.iter().any(|s| {
                 s.senator == path("claude") && s.duty.as_deref() == Some("refund callbacks")
             })
@@ -133,7 +133,7 @@ async fn the_parent_reaches_alices_desk_and_hears_back_in_its_own_thread() {
         .await;
     assert_eq!(joined.alias, Some(path("refund-dev")));
     eventually("the alias declared above with the seat", || {
-        world.daemon().hub.children().into_iter().find(|c| {
+        world.daemon().admin.child_snapshot().into_iter().find(|c| {
             c.seats.iter().any(|s| {
                 s.senator == path("codex-refund-thread")
                     && s.dir.as_deref() == Some("work")
@@ -143,7 +143,7 @@ async fn the_parent_reaches_alices_desk_and_hears_back_in_its_own_thread() {
         })
     })
     .await;
-    let unaliased = world.daemon().hub.children()[0]
+    let unaliased = world.daemon().admin.child_snapshot()[0]
         .seats
         .iter()
         .find(|s| s.senator == path("claude"))
@@ -191,7 +191,7 @@ async fn the_parent_reaches_alices_desk_and_hears_back_in_its_own_thread() {
     let origin = Origin::of(&root).expect("an origin");
     assert_eq!(origin.locator.to_string(), "/acme::refund-v2::senator::bob");
     assert_eq!(origin.thread, asked.seq);
-    let docket = desk.senate().daemon.hub.docket(&refund()).await.unwrap();
+    let docket = desk.senate().daemon.admin.docket(&refund()).await.unwrap();
     let item = docket
         .items
         .iter()
@@ -287,7 +287,7 @@ async fn a_child_is_refused_unless_its_speaker_is_on_the_roster_and_registers_it
         panic!("{registration:?}");
     };
     assert!(reason.contains("bob"), "{reason}");
-    assert!(world.daemon().hub.children().is_empty());
+    assert!(world.daemon().admin.child_snapshot().is_empty());
     let status = desk.machine_status().await;
     let uplink = status.roles.as_ref().unwrap().uplink.as_ref().unwrap();
     assert!(matches!(uplink.registration, Registration::Refused { .. }));
@@ -325,7 +325,7 @@ async fn a_child_is_refused_unless_its_speaker_is_on_the_roster_and_registers_it
         text.contains("拒绝了子 Senate [north-desk] 的注册（Speaker [/acme::senator::dave]）"),
         "{text}"
     );
-    assert!(world.daemon().hub.children().is_empty());
+    assert!(world.daemon().admin.child_snapshot().is_empty());
     other.stop().await;
     world.stop().await;
 }
@@ -418,7 +418,7 @@ async fn a_name_is_looked_for_nearest_first_and_a_person_above_is_asked_directly
     assert!(
         desk.senate()
             .daemon
-            .hub
+            .admin
             .committees()
             .await
             .unwrap()
@@ -691,7 +691,7 @@ async fn a_parent_whose_log_was_wiped_is_registered_with_and_read_again() {
 
     // The machine registers again without being restarted.
     eventually_async("the child registered above again", || async {
-        (world.daemon().hub.children().len() == 1).then_some(())
+        (world.daemon().admin.child_snapshot().len() == 1).then_some(())
     })
     .await;
 
@@ -971,7 +971,7 @@ async fn a_wiped_child_log_does_not_replay_threads_it_already_answered_above() {
             .all(|e| e.body != "Already answered before wipe"),
         "already-answered parent thread must not replay into a fresh local log: {below:#?}"
     );
-    let docket = desk2.senate().daemon.hub.docket(&refund()).await.unwrap();
+    let docket = desk2.senate().daemon.admin.docket(&refund()).await.unwrap();
     assert!(
         docket
             .items
@@ -1058,7 +1058,7 @@ async fn the_parents_speaker_relays_to_a_child_senates_seat_and_hears_back() {
     desk.wait_connected("claude", true).await;
     // Her Senate declares the seat above, online.
     eventually("claude's seat declared above", || {
-        world.daemon().hub.children().into_iter().find(|c| {
+        world.daemon().admin.child_snapshot().into_iter().find(|c| {
             c.seats.iter().any(|s| {
                 s.senator == path("claude")
                     && s.committee == refund()
@@ -1107,7 +1107,7 @@ async fn the_parents_speaker_relays_to_a_child_senates_seat_and_hears_back() {
     let root = on_desk(&desk, "Which retry limit does the refund callback use?").await;
     assert_eq!(root.from, Address::Committee);
     assert_eq!(root.to, [senator("claude")]);
-    let docket = desk.senate().daemon.hub.docket(&refund()).await.unwrap();
+    let docket = desk.senate().daemon.admin.docket(&refund()).await.unwrap();
     assert!(
         docket.items.iter().all(|i| i.event.seq != root.seq),
         "not on the desk"
@@ -1184,7 +1184,7 @@ async fn the_parent_reports_a_paused_child_seat() {
     // The same leave heartbeat the bridge sends for a paused session.
     desk.senate()
         .daemon
-        .hub
+        .admin
         .record_heartbeat(
             &refund(),
             senate_core::api::Heartbeat {
@@ -1201,14 +1201,19 @@ async fn the_parent_reports_a_paused_child_seat() {
         .await
         .unwrap();
     eventually("the child declares its paused seat above", || {
-        world.daemon().hub.children().into_iter().find(|child| {
-            child.seats.iter().any(|s| {
-                s.committee == refund()
-                    && s.senator == path("claude")
-                    && s.presence == senate_core::PresenceState::Absent
-                    && s.paused
+        world
+            .daemon()
+            .admin
+            .child_snapshot()
+            .into_iter()
+            .find(|child| {
+                child.seats.iter().any(|s| {
+                    s.committee == refund()
+                        && s.senator == path("claude")
+                        && s.presence == senate_core::PresenceState::Absent
+                        && s.paused
+                })
             })
-        })
     })
     .await;
     world
@@ -1286,7 +1291,7 @@ async fn a_seat_whose_session_ended_is_away_at_once_and_its_mail_goes_to_the_des
     let declared = |state| {
         let world = &world;
         move || {
-            world.daemon().hub.children().into_iter().find(|c| {
+            world.daemon().admin.child_snapshot().into_iter().find(|c| {
                 c.seats
                     .iter()
                     .any(|s| s.senator == path("claude") && s.presence == state)
@@ -1372,8 +1377,8 @@ async fn an_archived_committee_below_leaves_the_parent_and_refuses_new_threads_c
     let declared = || {
         world
             .daemon()
-            .hub
-            .children()
+            .admin
+            .child_snapshot()
             .into_iter()
             .find(|c| c.seats.iter().any(|s| s.committee == refund()))
     };
@@ -1403,7 +1408,7 @@ async fn an_archived_committee_below_leaves_the_parent_and_refuses_new_threads_c
     .await;
     let () = archived;
     eventually("no seat on it declared above", || {
-        world.daemon().hub.children().into_iter().find(|c| {
+        world.daemon().admin.child_snapshot().into_iter().find(|c| {
             c.is_online(chrono::Utc::now()) && c.seats.iter().all(|s| s.committee != refund())
         })
     })
@@ -1437,7 +1442,7 @@ async fn an_archived_committee_below_leaves_the_parent_and_refuses_new_threads_c
     let below = desk
         .senate()
         .daemon
-        .hub
+        .admin
         .read(&refund(), senate_core::Seq::ZERO, 1000)
         .await;
     assert!(

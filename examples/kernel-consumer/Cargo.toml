@@ -1,4 +1,4 @@
-# An independent consumer of the Senate kernel: `senate-server` without
+# An independent consumer of the Senate kernel: `sins` without
 # its HTTP transport, over SQLite, called only through its public API.
 # Its own workspace, so the Senate workspace's features and lints do not
 # reach it. See README.md.
@@ -12,9 +12,8 @@ publish = false
 [workspace]
 
 [dependencies]
-senate-core = { path = "../../crates/senate-core" }
-senate-log = { path = "../../crates/senate-log" }
-senate-server = { path = "../../crates/senate-server", default-features = false }
+sins = { version = "0.1.0", features = ["embedded"] }
+senate-server = { path = "../../crates/senate-server", default-features = false, optional = true }
 async-trait = "0.1"
 futures = "0.3"
 serde_json = "1"

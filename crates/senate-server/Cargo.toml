@@ -5,7 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "The Senate server: supervision tree over the log, HTTP/SSE API for bridges, authentication and roster seams, and the Hub for in-process components."
+description = "HTTP/SSE and loopback transports for the SINS coordination engine."
 
 [features]
 default = ["http"]
@@ -13,6 +13,7 @@ default = ["http"]
 # observer cards. Without it the server starts only embedded
 # (`ServerBuilder::start_embedded`) and is called in process.
 http = [
+    "sins/assembly",
     "dep:axum",
     "dep:flate2",
     "dep:hyper-util",
@@ -23,33 +24,30 @@ http = [
 ]
 
 [dependencies]
+senate-core.workspace = true
+toml.workspace = true
+thiserror.workspace = true
+sins = { workspace = true, features = ["embedded"] }
 senate-observe = { workspace = true, optional = true }
 senate-observe-protocol = { workspace = true, optional = true }
-senate-core = { workspace = true }
-senate-log = { workspace = true }
-anyhow = { workspace = true }
 async-trait = { workspace = true }
 axum = { workspace = true, optional = true }
 hyper-util = { version = "0.1", features = ["server-auto", "server-graceful", "service", "tokio"], optional = true }
 chrono = { workspace = true }
 flate2 = { workspace = true, optional = true }
 futures = { workspace = true }
-getrandom = "0.4"
-subtle = { workspace = true }
-hex = { workspace = true }
-ractor = { workspace = true }
 reqwest = { workspace = true, optional = true }
 tower = { workspace = true, optional = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
-ring.workspace = true
-sha2 = { workspace = true }
-thiserror = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "net", "sync", "time"] }
-toml = { workspace = true }
 tracing = { workspace = true }
 
 [dev-dependencies]
+sins = { workspace = true, features = ["fixture"] }
+senate-log = { workspace = true }
+hex.workspace = true
+ring.workspace = true
 rusqlite.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "net", "sync", "time"] }
 tempfile = { workspace = true }

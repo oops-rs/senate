@@ -8,22 +8,15 @@ repository.workspace = true
 description = "The committee log: one append-only log per committee, kept in memory or in an embedded SQLite file, with cursors, mirror refs and heartbeats."
 
 [dependencies]
-senate-core = { workspace = true }
-async-trait = { workspace = true }
-chrono = { workspace = true }
-rusqlite = { workspace = true }
-serde = { workspace = true }
-serde_json = { workspace = true }
-thiserror = { workspace = true }
-tokio = { workspace = true, features = ["rt", "sync"] }
-tracing = { workspace = true }
-
-[target.'cfg(unix)'.dependencies]
-libc = { workspace = true }
+sins = { workspace = true, features = ["log"] }
 
 [dev-dependencies]
+senate-core.workspace = true
+chrono.workspace = true
+rusqlite.workspace = true
+serde_json.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
-tempfile = { workspace = true }
+tempfile.workspace = true
 
 [lints]
 workspace = true

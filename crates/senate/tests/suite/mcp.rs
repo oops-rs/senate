@@ -2968,14 +2968,14 @@ async fn directory_hosted_client() {
 async fn directory_and_federation_memory_from_hosted_mcp_and_cli() {
     use senate_bridge::daemon::{DaemonOptions, start_with_host_binary};
     use senate_bridge::ipc::{HostedRuntime, SpawnReply};
-    use senate_core::{Hub, MemoryPayload, Principal, RosterConfig};
+    use senate_core::{MemoryPayload, Principal, RosterConfig};
     use senate_log::MemoryStore;
     use senate_server::{Server, ServerConfig, TokenConfig};
     use std::os::unix::fs::PermissionsExt;
     use std::sync::Arc;
 
     let mut h = Harness::new().await;
-    let server = Server::start(
+    let server = Server::builder(
         ServerConfig::new(
             RosterConfig {
                 principals: vec![Principal::new(name("alice"))],
@@ -2985,11 +2985,14 @@ async fn directory_and_federation_memory_from_hosted_mcp_and_cli() {
         ),
         Arc::new(MemoryStore::new()),
     )
+    .with_administration(senate_server::Administration::ServicesAndGovernance)
+    .start()
     .await
     .unwrap();
     for id in ["refund-v2", "other"] {
         server
-            .hub
+            .admin()
+            .expect("test host administration")
             .append(
                 NewEvent::new(
                     id.parse().unwrap(),
@@ -3094,7 +3097,8 @@ async fn directory_and_federation_memory_from_hosted_mcp_and_cli() {
     assert!(!result[3][1].as_str().unwrap().contains("refund-v2"));
     assert_eq!(
         server
-            .hub
+            .admin()
+            .expect("test host administration")
             .memory_search(&"other".parse().unwrap(), "storage", 10, false)
             .await
             .unwrap()

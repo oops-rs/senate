@@ -109,14 +109,15 @@ use std::time::Duration;
 
 use senate_core::api::Me;
 use senate_core::{
-    Address, ChildSeat, ChildSeats, CommitteeId, Event, EventId, Hub, Kind, Locale, Locator, Name,
+    Address, ChildSeat, ChildSeats, CommitteeId, Event, EventId, Kind, Locale, Locator, Name,
     NewEvent, Origin, People, PresenceState, SenatePath, SenatorId, SenatorName, Seq,
     StatusPayload, StatusState, TaskBoard, is_provisional, meta,
 };
+#[cfg(test)]
 use senate_log::LogStore;
 use senate_machine::client::{ApiClient, ApiClientError, Decoded, decode_event};
 use senate_machine::ipc::{Registration, UplinkStatus};
-use senate_server::ServerHub;
+use senate_server::Admin;
 use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
 
@@ -151,7 +152,7 @@ pub struct UplinkConfig {
     pub speaker: senate_core::SenatorName,
     /// The parent's path, when it answered at start (the hosted Senate's
     /// `parent`). `None`: learned at the first answer, which registers and
-    /// tells the hosted Senate ([`ServerHub::set_parent`]).
+    /// tells the hosted Senate ([`Admin::set_parent`]).
     pub parent: Option<SenatePath>,
     /// Where [`UplinkStatus`] is written.
     pub dir: std::path::PathBuf,
@@ -167,16 +168,11 @@ pub struct Uplink {
 
 impl Uplink {
     /// Start the uplink of the hosted Senate `hub`.
-    pub fn spawn(
-        hub: Arc<ServerHub>,
-        store: Arc<dyn LogStore>,
-        config: UplinkConfig,
-    ) -> Result<Self, ApiClientError> {
+    pub fn spawn(hub: Arc<Admin>, config: UplinkConfig) -> Result<Self, ApiClientError> {
         let above = ApiClient::new(&config.url, &config.token)?;
         let stop = CancellationToken::new();
         let mut worker = Worker {
             hub,
-            store,
             above,
             config,
             registered: false,
@@ -366,9 +362,7 @@ impl Above {
 }
 
 struct Worker {
-    hub: Arc<ServerHub>,
-    /// The hosted Senate's store: its registry keeps the cursors.
-    store: Arc<dyn LogStore>,
+    hub: Arc<Admin>,
     above: ApiClient,
     config: UplinkConfig,
     registered: bool,
@@ -395,16 +389,15 @@ struct Worker {
 /// (`uplink:child-cursor:<committee>`), up to `cap`, and when the oldest
 /// of them was written.
 async fn pending_here(
-    hub: &ServerHub,
-    store: &dyn LogStore,
+    hub: &Admin,
     cap: usize,
 ) -> Result<(usize, Option<chrono::DateTime<chrono::Utc>>), String> {
     let mut count = 0;
     let mut oldest: Option<chrono::DateTime<chrono::Utc>> = None;
     for committee in hub.committees().await.map_err(|e| e.to_string())? {
         let key = format!("{CHILD_CURSOR}{committee}");
-        let mut cursor: Seq = store
-            .registry_value(&key)
+        let mut cursor: Seq = hub
+            .checkpoint(&key)
             .await
             .map_err(|e| e.to_string())?
             .map(serde_json::from_value)
@@ -540,7 +533,7 @@ impl Worker {
     /// ([`UplinkHealth::pending_events`]) and when the oldest was written.
     /// A store that cannot be read leaves the last count.
     async fn count_pending(&mut self) {
-        match pending_here(self.hub.as_ref(), self.store(), PENDING_CAP).await {
+        match pending_here(self.hub.as_ref(), PENDING_CAP).await {
             Ok((count, oldest)) => {
                 self.health.pending_events = count;
                 self.health.oldest_pending_at = oldest;
@@ -579,7 +572,7 @@ impl Worker {
             // so `senate status`) names its parent from now on.
             if self.hub.set_parent(parent.clone()) {
                 tracing::info!(
-                    senate = %self.hub.senate_path(),
+                    senate = %self.hub.senate_path().expect("hosted Senate path"),
                     parent = %parent,
                     "the Senate above answered; this Senate now knows its parent"
                 );
@@ -608,14 +601,10 @@ impl Worker {
         }
     }
 
-    fn store(&self) -> &dyn LogStore {
-        self.store.as_ref()
-    }
-
     async fn get<T: for<'de> Deserialize<'de>>(&self, key: &str) -> Result<Option<T>, Pass> {
         let value = self
-            .store()
-            .registry_value(key)
+            .hub
+            .checkpoint(key)
             .await
             .map_err(|e| Pass::Failed(format!("reading {key}: {e}")))?;
         value
@@ -626,15 +615,15 @@ impl Worker {
 
     async fn put<T: Serialize>(&self, key: &str, value: &T) -> Result<(), Pass> {
         let value = serde_json::to_value(value).map_err(|e| Pass::Failed(e.to_string()))?;
-        self.store()
-            .put_registry(key, Some(value))
+        self.hub
+            .save_checkpoint(key, Some(value))
             .await
             .map_err(|e| Pass::Failed(format!("keeping {key}: {e}")))
     }
 
     async fn drop_key(&self, key: &str) -> Result<(), Pass> {
-        self.store()
-            .put_registry(key, None)
+        self.hub
+            .save_checkpoint(key, None)
             .await
             .map_err(|e| Pass::Failed(format!("dropping {key}: {e}")))
     }
@@ -643,13 +632,13 @@ impl Worker {
     /// many there were.
     async fn forget(&self, prefix: &str) -> Result<usize, Pass> {
         let found = self
-            .store()
-            .registry(prefix)
+            .hub
+            .checkpoints(prefix)
             .await
             .map_err(|e| Pass::Failed(format!("reading {prefix}*: {e}")))?;
         for (key, _) in &found {
-            self.store()
-                .put_registry(key, None)
+            self.hub
+                .save_checkpoint(key, None)
                 .await
                 .map_err(|e| Pass::Failed(format!("dropping {key}: {e}")))?;
         }
@@ -669,8 +658,8 @@ impl Worker {
             return Ok(false);
         };
         let known = self
-            .store()
-            .registry_value(EPOCH)
+            .hub
+            .checkpoint(EPOCH)
             .await
             .map_err(|e| Pass::Failed(format!("reading {EPOCH}: {e}")))?
             .and_then(|v| v.as_str().map(String::from));
@@ -710,8 +699,8 @@ impl Worker {
         dropped += self.forget(&format!("{UP}{committee}:")).await?;
         // What was passed up in that committee's threads went with its log.
         let escalated = self
-            .store()
-            .registry(ESCALATED)
+            .hub
+            .checkpoints(ESCALATED)
             .await
             .map_err(|e| Pass::Failed(format!("reading {ESCALATED}*: {e}")))?;
         for (key, value) in escalated {
@@ -721,8 +710,8 @@ impl Worker {
             }
         }
         let key = format!("{CURSOR}{committee}");
-        self.store()
-            .put_registry(&key, None)
+        self.hub
+            .save_checkpoint(&key, None)
             .await
             .map_err(|e| Pass::Failed(format!("dropping {key}: {e}")))?;
         tracing::warn!(
@@ -757,7 +746,9 @@ impl Worker {
             .committees_by_archive()
             .await
             .map_err(|e| Pass::Failed(format!("listing the committees here: {e}")))?;
-        let aliases = Hub::aliases(self.hub.as_ref())
+        let aliases = self
+            .hub
+            .aliases()
             .await
             .map_err(|e| Pass::Failed(format!("reading the aliases here: {e}")))?;
         let mut seats = Vec::new();
@@ -791,7 +782,7 @@ impl Worker {
 
     /// This Senate's path.
     fn here(&self) -> SenatePath {
-        self.hub.senate_path()
+        self.hub.senate_path().expect("hosted Senate path")
     }
 
     /// What is new above.
@@ -2261,8 +2252,12 @@ mod health_tests {
         };
         let store: Arc<dyn LogStore> = Arc::new(MemoryStore::new());
         let config = ServerConfig::new(roster, vec![TokenConfig::with_token(alice, "t")]);
-        let running = Server::start(config, store.clone()).await.unwrap();
-        let hub = running.hub.clone();
+        let running = Server::builder(config, store.clone())
+            .with_administration(sins::Administration::ServicesAndGovernance)
+            .start()
+            .await
+            .unwrap();
+        let hub = running.admin().unwrap().clone();
         let committee = CommitteeId::new("work").unwrap();
         let from: Address = "senator::alice".parse().unwrap();
         let mut seqs = Vec::new();
@@ -2270,7 +2265,7 @@ mod health_tests {
             let event = NewEvent::new(committee.clone(), Kind::Note, from.clone(), format!("n{n}"));
             seqs.push(hub.append(event).await.unwrap().event.seq);
         }
-        assert_eq!(pending_here(&hub, store.as_ref(), 100).await.unwrap().0, 5);
+        assert_eq!(pending_here(hub.as_ref(), 100).await.unwrap().0, 5);
         // The uplink read the first two.
         store
             .put_registry(
@@ -2279,10 +2274,10 @@ mod health_tests {
             )
             .await
             .unwrap();
-        let (count, oldest) = pending_here(&hub, store.as_ref(), 100).await.unwrap();
+        let (count, oldest) = pending_here(hub.as_ref(), 100).await.unwrap();
         let third = hub.get(&committee, seqs[2]).await.unwrap().unwrap();
         assert_eq!((count, oldest), (3, Some(third.ts)));
-        assert_eq!(pending_here(&hub, store.as_ref(), 2).await.unwrap().0, 2);
+        assert_eq!(pending_here(hub.as_ref(), 2).await.unwrap().0, 2);
         // All read: nothing waits.
         store
             .put_registry(
@@ -2291,10 +2286,7 @@ mod health_tests {
             )
             .await
             .unwrap();
-        assert_eq!(
-            pending_here(&hub, store.as_ref(), 100).await.unwrap(),
-            (0, None)
-        );
+        assert_eq!(pending_here(hub.as_ref(), 100).await.unwrap(), (0, None));
         running.shutdown().await.unwrap();
     }
 }
