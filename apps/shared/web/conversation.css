@@ -172,6 +172,7 @@ main { max-width: 700px; margin: 0 auto; padding: 8px 24px 24px; -webkit-user-se
   border: 0.5px solid color-mix(in srgb, var(--tone) 34%, transparent);
   flex: none; -webkit-user-select: none; user-select: none; }
 .sender .by { color: var(--tone); font-weight: 600; font-size: 13px; }
+.sender .role { color: var(--dim); font-weight: 400; font-size: 12px; }
 .k-event .event-head { font: 12px -apple-system, sans-serif; color: var(--dim); margin-bottom: 4px; }
 .k-event .event-head-row { display: flex; align-items: center; flex-wrap: wrap; gap: 2px 0; }
 .k-event:not(.mine) .event-body { padding-left: 27px; }

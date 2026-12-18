@@ -726,6 +726,47 @@ extension ConversationPageTests {
         #expect(summary.hasSuffix("|0"), "\(summary)")
     }
 
+    @Test func conferenceAuthorsShowTheirSeatRoleAndFullIdSafely() async throws {
+        let page = ConversationPage(store: nil)
+        for _ in 0..<500 where !page.isReady { try await Task.sleep(for: .milliseconds(20)) }
+        let chair = ThreadEvent(seq: 1, kind: "note", kindLabel: "note", by: "commons::main", via: nil,
+                                to: [], body: "## Findings\n\n- one", at: Date(), mine: false, status: nil,
+                                executionAuthBadge: nil, executionAuthMode: nil,
+                                byId: "senator::claude-5506523e-1ad2-4d3b-a28e-4422ace71a7b", byRole: "chair")
+        let earlier = ThreadEvent(seq: 2, kind: "note", kindLabel: "note", by: "claude-fb03577a", via: nil,
+                                  to: [], body: "Before", at: Date(), mine: false, status: nil,
+                                  executionAuthBadge: nil, executionAuthMode: nil,
+                                  byId: "senator::claude-fb03577a-2a02", byRole: "commons <b>x</b>")
+        let speaker = ThreadEvent(seq: 3, kind: "note", kindLabel: "note", by: "[speaker]", via: nil,
+                                  to: [], body: "Noted.", at: Date(), mine: false, status: nil,
+                                  executionAuthBadge: nil, executionAuthMode: nil)
+        ConversationPage.fixtureThreads["conference-authors"] = ThreadView(
+            committee: "conf-01", root: 0, title: "Conference", state: nil, stateLabel: nil,
+            kindLabel: "note", phase: nil, artifacts: [], nextOwner: nil, awaitingAcceptance: false,
+            events: [chair, earlier, speaker])
+        page.show(.fixtureThread("conference-authors"))
+        for _ in 0..<200 {
+            if await page.evaluate("return document.querySelectorAll('.row').length") as? Int == 3 { break }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        _ = await page.evaluate("await window.senate.renderAll(); return true")
+        let senders = await page.evaluate("""
+            return [...document.querySelectorAll('.k-event .sender')].map((s) =>
+                [s.querySelector('.by')?.textContent || '', s.querySelector('.role')?.textContent || '',
+                 s.title, s.dataset.tone].join('/')).join('|') + '|' + document.querySelectorAll('.sender b').length;
+            """) as? String ?? ""
+        let parts = senders.split(separator: "|").map(String.init)
+        #expect(parts.count == 4, "\(senders)")
+        #expect(parts[0].hasPrefix("commons::main/chair/senator::claude-5506523e-1ad2-4d3b-a28e-4422ace71a7b/"), "\(senders)")
+        #expect(parts[1].hasPrefix("claude-fb03577a/commons <b>x</b>/senator::claude-fb03577a-2a02/"), "\(senders)")
+        // The Speaker keeps its own byline: no role, no id tooltip.
+        let speakerFields = parts[2].split(separator: "/", omittingEmptySubsequences: false)
+        #expect(speakerFields.count == 4 && speakerFields[1].isEmpty && speakerFields[2].isEmpty, "\(senders)")
+        #expect(parts[3] == "0", "\(senders)")
+        let heading = await page.evaluate("return document.querySelector('.k-event .event-body h2')?.textContent || ''") as? String
+        #expect(heading == "Findings")
+    }
+
     @Test func statusDeliveryMetadataAndArtifactsRenderSafely() async throws {
         let page = ConversationPage(store: nil)
         for _ in 0..<500 where !page.isReady { try await Task.sleep(for: .milliseconds(20)) }

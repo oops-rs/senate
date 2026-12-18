@@ -1372,7 +1372,10 @@ impl Viewer {
             render_mode: RenderMode::Chat,
             sidebar: Sidebar::default(),
             gov: Governance::default(),
-            conferences: Conferences::default(),
+            conferences: Conferences {
+                monochrome: conference::monochrome_env(),
+                ..Conferences::default()
+            },
             secretary: Secretary::default(),
             overlay_anchor: OverlayAnchor::default(),
             secretary_peek: false,
@@ -2079,6 +2082,11 @@ impl Viewer {
                     .conferences
                     .selected()
                     .expect("selected room has a summary");
+                let look = conference::Look {
+                    cols: width,
+                    monochrome: self.conferences.monochrome,
+                    aliases: conference::known_aliases(self.tiles.iter().map(|t| &t.session)),
+                };
                 room.paint(
                     summary,
                     &mut frame,
@@ -2088,6 +2096,7 @@ impl Viewer {
                         rows: status_row,
                         cols: width,
                     },
+                    look,
                     self.locale,
                     self.widths,
                 );

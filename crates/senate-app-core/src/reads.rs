@@ -21,12 +21,33 @@ pub struct ConferenceDetailView {
 pub(crate) fn conference_detail_view(
     detail: senate_core::ConferenceDetail,
     person: Option<&Name>,
+    aliases: Option<&senate_core::alias::KnownAliases>,
     locale: Locale,
 ) -> ConferenceDetailView {
     let me = person.map(Address::senior);
+    let mut events = thread_events(&detail.events, me.as_ref(), locale);
+    // A senator is named by the seat it posted from (`commons::main`),
+    // looked up on that seat's committee, not on the room's own stream;
+    // its role and full id go beside it. Everyone else keeps their byline.
+    for event in &mut events {
+        let Some(source) = detail.events.iter().find(|e| e.seq.0 == event.seq) else {
+            continue;
+        };
+        let author = senate_machine::conference_author::conference_author(
+            source,
+            &detail.summary,
+            aliases,
+            locale,
+        );
+        if let Some(id) = author.id {
+            event.by = author.label;
+            event.by_role = author.role;
+            event.by_id = Some(id);
+        }
+    }
     ConferenceDetailView {
         summary: conference_summary_view(&detail.summary, locale),
-        events: thread_events(&detail.events, me.as_ref(), locale),
+        events,
     }
 }
 
@@ -82,6 +103,15 @@ pub struct ThreadEvent {
     pub execution_auth_badge: Option<String>,
     /// Execution authorization wire mode (`"direct"` or `"secretary_proxy"`).
     pub execution_auth_mode: Option<String>,
+    /// In a conference room: the author's full address
+    /// (`senator::claude-5506523e-1ad2-…`) when `by` is its seat's label or
+    /// short id, for a tooltip.
+    #[uniffi(default = None)]
+    pub by_id: Option<String>,
+    /// In a conference room: what the author's seat says of them, in the
+    /// app's language (`chair`, `delegate`, `commons delegate`).
+    #[uniffi(default = None)]
+    pub by_role: Option<String>,
 }
 
 /// A task status in a thread, as a compact activity line: the state in
@@ -553,6 +583,8 @@ fn thread_event(e: &Event, me: Option<&Address>, locale: Locale) -> ThreadEvent 
         status: None,
         execution_auth_badge: execution_auth.as_ref().map(|a| a.badge(locale)),
         execution_auth_mode: execution_auth.as_ref().map(|a| a.mode_wire().to_string()),
+        by_id: None,
+        by_role: None,
     }
 }
 
@@ -1090,5 +1122,61 @@ mod tests {
             view.events[1].execution_auth_badge.as_deref(),
             Some("authorized via secretary [senator::claude] under [senator::alice]'s proxy")
         );
+    }
+
+    #[test]
+    fn a_conference_names_each_senator_by_its_seat_and_keeps_the_speaker() {
+        const COMMONS: &str = "claude-5506523e-1ad2-4d3b-a28e-4422ace71a7b";
+        const NEXT: &str = "codex-9f9f9f9f-0000-4000-8000-000000000000";
+        let now = Utc::now();
+        let senator = |name: &str| Address::Senator(name.parse().unwrap());
+        // commons::chair was COMMONS's (it signed off); NEXT holds it now
+        // and goes by `main` on commons.
+        let seats = serde_json::json!([{
+            "target": "commons::chair", "committee": "commons",
+            "status": { "state": "seated", "participant": senator(NEXT) },
+            "signoffs": [{ "stance": "approve", "by": senator(COMMONS), "updated_at": now }],
+        }]);
+        let summary: senate_core::ConferenceSummary = serde_json::from_value(serde_json::json!({
+            "id": senate_core::ConferenceId::fresh(), "topic": "Conference fixes",
+            "state": "in_session", "seats": seats, "convener": Address::Speaker,
+            "floor": senate_core::FloorState::default(), "origin": "senate", "created_at": now,
+        }))
+        .unwrap();
+        let events = vec![
+            event(1, Kind::Note, senator(COMMONS), "Before the hand-over."),
+            event(2, Kind::Note, senator(NEXT), "After the hand-over."),
+            event(3, Kind::Note, Address::Speaker, "Noted."),
+        ];
+        let mut table = senate_core::alias::CommitteeAliases::new();
+        table
+            .set(
+                &CommitteeId::new("commons").unwrap(),
+                "main".parse().unwrap(),
+                NEXT.parse().unwrap(),
+            )
+            .unwrap();
+        let aliases = senate_core::alias::KnownAliases::Scoped(table);
+        let detail = senate_core::ConferenceDetail { summary, events };
+        let view = conference_detail_view(detail.clone(), None, Some(&aliases), Locale::En);
+        let shown = view
+            .events
+            .iter()
+            .map(|e| (e.by.as_str(), e.by_role.as_deref(), e.by_id.as_deref()))
+            .collect::<Vec<_>>();
+        let old = format!("senator::{COMMONS}");
+        let new = format!("senator::{NEXT}");
+        assert_eq!(
+            shown,
+            vec![
+                ("claude-5506523e", Some("commons"), Some(old.as_str())),
+                ("commons::main", Some("chair"), Some(new.as_str())),
+                ("[speaker]", None, None),
+            ]
+        );
+        // Without aliases: the short id with its committee, never the room's.
+        let view = conference_detail_view(detail, None, None, Locale::Zh);
+        assert_eq!(view.events[1].by, "codex-9f9f9f9f");
+        assert_eq!(view.events[1].by_role.as_deref(), Some("commons 主席"));
     }
 }
