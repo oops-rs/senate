@@ -17,6 +17,7 @@
 //! [`Action`] is what the window asks for; [`Action::request`] maps it to the
 //! bridge's own IPC [`Request`], so the wire format stays the bridge's.
 
+use senate_machine::inbox_section::{InboxSection, thread_section};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::PathBuf;
 
@@ -234,8 +235,12 @@ pub struct Waiting {
     /// this alone, though its last word is an answer.
     pub unread: Option<Directed>,
     /// It waits on the person, not on their agents: the
-    /// person's rule, or parked on them.
+    /// person's rule, parked on them, or a decision put to them.
     pub for_person: bool,
+    /// The section of the person's inbox it is listed in
+    /// ([`senate_machine::inbox_section::thread_section`]), when it needs
+    /// something of them.
+    pub section: Option<InboxSection>,
 }
 
 /// One thread sponsored by the person (`My Commissions` / 「委派追踪」).
@@ -547,7 +552,10 @@ impl Model {
                     continue;
                 }
                 let unread = wait.and_then(|w| w.unread).cloned();
-                let for_person = wait.is_some() || person.is_some_and(|p| parked_on(t, p));
+                let section = person.and_then(|p| thread_section(t, p, reply.seen_of(t.root)));
+                let for_person = wait.is_some()
+                    || person.is_some_and(|p| parked_on(t, p))
+                    || section == Some(InboxSection::Authorization);
                 let entry = merged
                     .entry((committee.clone(), t.root))
                     .or_insert_with(|| Waiting {
@@ -557,6 +565,7 @@ impl Model {
                         escalated: person.is_some_and(|p| is_escalated_to(t, p)),
                         unread,
                         for_person,
+                        section,
                     });
                 if t.is_for(agent) && !entry.for_agents.contains(agent) {
                     entry.for_agents.push(agent.clone());
@@ -923,9 +932,10 @@ pub(crate) fn escalated_to_now(t: &ThreadSummary) -> Option<&senate_core::Name> 
     }
 }
 
-/// Whether the thread is (still) escalated to `person`.
+/// Whether the thread is (still) escalated to `person`: the rule every
+/// inbox uses ([`senate_machine::inbox_section::escalated_to`]).
 fn is_escalated_to(t: &ThreadSummary, person: &senate_core::Name) -> bool {
-    escalated_to_now(t) == Some(person)
+    senate_machine::inbox_section::escalated_to(t, person)
 }
 
 /// Whether a thread parked on a person ([`WaitsOn::Person`]) is parked on
@@ -1025,7 +1035,7 @@ fn applescript_escape(s: &str) -> String {
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use chrono::Utc;
     use senate_core::{Address, Kind, Name};
@@ -1040,7 +1050,7 @@ mod tests {
         p.parse().unwrap()
     }
 
-    fn status(streams: &[(&str, &str)]) -> StatusReply {
+    pub(crate) fn status(streams: &[(&str, &str)]) -> StatusReply {
         StatusReply {
             hibernation: Default::default(),
             self_built: false,
@@ -1464,6 +1474,7 @@ mod tests {
                 escalated: false,
                 unread: None,
                 for_person: false,
+                section: None,
             };
             crate::state::inbox_thread(&w, Locale::En).escalated_to
         };
