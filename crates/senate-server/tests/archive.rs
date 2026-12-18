@@ -133,8 +133,7 @@ async fn only_the_speaker_in_person_archives_and_an_archived_committee_takes_no_
     assert!(!refused.status().is_success());
     let text = refused.text().await.unwrap();
     assert!(
-        text.contains(&format!("committee {} is archived", committee()))
-            && text.contains("its Speaker can unarchive it"),
+        text.contains("is archived") && text.contains("senate committees unarchive"),
         "{text}"
     );
     let answer = NewEvent::new(

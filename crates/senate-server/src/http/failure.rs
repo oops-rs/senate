@@ -66,6 +66,27 @@ fn guidance(locale: sins::Locale, remedy: &sins::engine::SeatRemedy) -> String {
     }
 }
 
+/// The kernel says an archived committee can be unarchived by its Speaker;
+/// the CLI says how. SINS 0.1.0 words it exactly so (`=0.1.0` pins it, and
+/// the archive tests catch a change).
+fn unarchive_guidance(message: &str) -> Option<String> {
+    let named = |head: &str| {
+        let at = head.rfind("committee ")? + "committee ".len();
+        head[at..].split(' ').next().map(str::to_owned)
+    };
+    if let Some((head, tail)) = message.split_once(" is archived; its Speaker can unarchive it") {
+        let c = named(head)?;
+        return Some(format!(
+            "{head} is archived; `senate committees unarchive {c}` restores it{tail}"
+        ));
+    }
+    let (head, tail) = message.split_once(" (its Speaker can unarchive it)")?;
+    let c = named(head)?;
+    Some(format!(
+        "{head} (its Speaker can run `senate committees unarchive {c}`){tail}"
+    ))
+}
+
 impl IntoResponse for HttpFailure {
     fn into_response(self) -> Response {
         let status =
@@ -75,6 +96,9 @@ impl IntoResponse for HttpFailure {
             .seat_remedy()
             .map(|(locale, remedy)| guidance(*locale, remedy));
         let mut body = ApiError::from(self.0);
+        if let Some(text) = unarchive_guidance(&body.message) {
+            body.message = text;
+        }
         if let Some(text) = suffix {
             body.message.push_str(&text);
         }

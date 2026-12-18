@@ -2391,7 +2391,7 @@ async fn a_committee_that_cannot_take_it_is_refused_with_why() {
     assert_eq!(status, StatusCode::BAD_REQUEST, "{text}");
     assert!(
         text.contains("the committee ledger in /senate is archived")
-            && text.contains("its Speaker can unarchive it"),
+            && text.contains("senate committees unarchive ledger"),
         "{text}"
     );
     // None of it was written anywhere.
