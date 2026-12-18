@@ -304,6 +304,7 @@ fn posted_of(event: &Event, duplicate: bool) -> Posted {
         intended: None,
         notes: Vec::new(),
         unseen_escalation: None,
+        delegation: None,
     }
 }
 

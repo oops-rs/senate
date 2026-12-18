@@ -1342,6 +1342,7 @@ macro_rules! request_selector {
             | Request::Escalate { session, .. }
             | Request::Take { session, .. }
             | Request::ThreadMutate { session, .. }
+            | Request::DelegationCheck { session, .. }
             | Request::Inbox { session, .. }
             | Request::Checkpoint { session, .. }
             | Request::Send { session, .. }

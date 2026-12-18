@@ -1002,6 +1002,7 @@ fn a_message_sent_to_another_committee_names_it_in_the_commands_it_suggests() {
         intended: None,
         notes: Vec::new(),
         unseen_escalation: None,
+        delegation: None,
     };
     let sent = |elsewhere| Sent {
         kind: SayKind::Question,

@@ -396,7 +396,7 @@ pub(crate) fn request_effect(request: &Request) -> RequestEffect {
                 SessionOrRead
             }
         },
-        Request::DelegationPreview { .. } => SessionOrRead,
+        Request::DelegationPreview { .. } | Request::DelegationCheck { .. } => SessionOrRead,
         Request::Thread { mark_seen, .. } => {
             if *mark_seen {
                 Operator

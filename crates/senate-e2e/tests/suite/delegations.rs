@@ -500,3 +500,374 @@ async fn scoped_chair_delivers_to_existing_and_new_seats_with_one_person_decisio
         world.stop().await;
     }
 }
+
+/// What a chair's delegated filing tells it, end to end: a real server,
+/// Speaker, chair daemon and worker inboxes (no mocks). One chair seat
+/// (`claude`, session `lead`) and the workers it delegates to.
+mod filing {
+    use super::*;
+    use senate_bridge::ipc::{
+        CandidateStanding, DelegationDenial, DelegationOutcome, DelegationStanding, DenialReason,
+        Posted, Request,
+    };
+    use senate_core::{EventId, ExecutionAuthMode, ExecutionAuthPayload, Seq};
+    use serde_json::json;
+
+    struct Chair {
+        world: World,
+        alice: Laptop,
+        bob: Laptop,
+        lead: FakeInbox,
+        existing: FakeInbox,
+    }
+
+    /// The log is kept in SQLite, so a server restart reads it back.
+    async fn chair() -> Chair {
+        let world = Setup::new().answer_fallback(60).sqlite().start().await;
+        world.bind().await;
+        let mut alice = world.laptop("alice");
+        alice.open().await;
+        let lead = alice.inbox("lead");
+        alice.session_start("lead", &lead).await;
+        world.wait_connected("claude", true).await;
+        world
+            .hub()
+            .set_chair(&committee(), path("claude"))
+            .await
+            .unwrap();
+        let existing = alice.inbox("existing");
+        alice
+            .session_start_as("existing", &existing, "existing")
+            .await;
+        world.wait_connected("existing", true).await;
+        let (bob, _) = bob_at_work(&world).await;
+        Chair {
+            world,
+            alice,
+            bob,
+            lead,
+            existing,
+        }
+    }
+
+    fn check(parent: Option<Seq>) -> Request {
+        Request::DelegationCheck {
+            session: Laptop::session("lead"),
+            committee: committee(),
+            parent,
+        }
+    }
+
+    fn delegate(parent: Seq, id: &EventId, worker: &str, body: &str) -> Request {
+        Request::ThreadMutate {
+            session: Laptop::session("lead"),
+            committee: committee(),
+            thread: parent,
+            id: id.clone(),
+            operation: serde_json::from_value(
+                json!({"action":"delegate","worker":worker,"body":body}),
+            )
+            .unwrap(),
+        }
+    }
+
+    fn denial(e: senate_bridge::ipc::ClientError) -> DelegationDenial {
+        match e {
+            senate_bridge::ipc::ClientError::Remote(e) if e.code == "delegation_denied" => {
+                *e.denial.expect("a structured denial")
+            }
+            other => panic!("not a delegation denial: {other}"),
+        }
+    }
+
+    async fn person_decides(world: &World, root: Seq, op: serde_json::Value) {
+        let event = NewEvent::new(committee(), Kind::Status, person("alice"), "")
+            .in_thread(root)
+            .with_meta("thread_operation", op);
+        speak(&world.server_url(), "tok-alice", &event)
+            .await
+            .unwrap();
+    }
+
+    /// The children the writer issued an envelope for.
+    async fn delegated(world: &World) -> Vec<senate_core::Event> {
+        world
+            .events()
+            .await
+            .into_iter()
+            .filter(|e| {
+                matches!(
+                    ExecutionAuthPayload::of(e).map(|a| a.mode),
+                    Some(ExecutionAuthMode::Delegated { .. })
+                )
+            })
+            .collect()
+    }
+
+    /// Spawn-before-grant, the grant, a delegated filing next to an
+    /// ordinary one, a retry after a lost reply across a daemon restart,
+    /// the budget running out, and revocation.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn each_outcome_is_reported_and_nothing_falls_back() {
+        let Chair {
+            world,
+            mut alice,
+            mut bob,
+            lead,
+            existing,
+        } = chair().await;
+        let root = bob
+            .request("s-bob", senator("claude"), "split the work")
+            .await
+            .seq;
+
+        // Before the person decides (today's reproduction): refused,
+        // nothing filed, nothing turned into an ordinary request, and the
+        // command the person runs is offered.
+        let head = world.events().await.len();
+        let missing = denial(
+            alice
+                .try_ipc::<Posted>(delegate(root, &EventId::new(), "existing", "test SDK"))
+                .await
+                .unwrap_err(),
+        );
+        assert_eq!(missing.reason, DenialReason::Missing);
+        assert_eq!(
+            missing.offer,
+            Some(format!(
+                "senate thread authorize {root} --committee {}",
+                committee()
+            ))
+        );
+        assert_eq!(world.events().await.len(), head, "nothing appended");
+        // With no parent named, the one candidate is listed, not used.
+        let unnamed = denial(
+            alice
+                .try_ipc::<DelegationStanding>(check(None))
+                .await
+                .unwrap_err(),
+        );
+        assert_eq!(unnamed.reason, DenialReason::ParentRequired);
+        assert_eq!(unnamed.candidates.len(), 1);
+        assert_eq!(unnamed.candidates[0].parent, root);
+        assert!(
+            matches!(
+                unnamed.candidates[0].standing,
+                CandidateStanding::Offerable { .. }
+            ),
+            "{unnamed:?}"
+        );
+
+        person_decides(&world, root, json!({"action":"authorize","refuse":false})).await;
+        lead.wait_for("Execution authorized for this request").await;
+        let standing: DelegationStanding = alice.ipc(check(Some(root))).await;
+        assert_eq!(
+            (standing.limit, standing.used, standing.remaining),
+            (8, 0, 8)
+        );
+
+        // Delegated: a slot, no approval of its own. Ordinary: no outcome,
+        // and no authority.
+        let first = EventId::new();
+        let filed: Posted = alice
+            .ipc(delegate(root, &first, "existing", "test SDK"))
+            .await;
+        assert!(
+            matches!(
+                filed.delegation,
+                Some(DelegationOutcome::Assigned {
+                    slot: 0,
+                    limit: Some(8),
+                    remaining: Some(7),
+                    ..
+                })
+            ),
+            "{filed:?}"
+        );
+        existing.wait_for("test SDK").await;
+        let ordinary = alice
+            .request("lead", senator("existing"), "an ordinary request")
+            .await;
+        assert_eq!(ordinary.delegation, None);
+        let stored = world.events().await;
+        let ordinary_event = stored.iter().find(|e| e.seq == ordinary.seq).unwrap();
+        assert!(ExecutionAuthPayload::of(ordinary_event).is_none());
+
+        // The reply was lost and the daemon restarted: the same command
+        // returns the stored child, and nothing is filed twice.
+        alice.close().await;
+        alice.open().await;
+        let again: Posted = alice
+            .ipc(delegate(root, &first, "existing", "test SDK"))
+            .await;
+        assert!(again.duplicate);
+        assert_eq!(again.seq, filed.seq);
+        assert_eq!(again.delegation, filed.delegation);
+        assert_eq!(delegated(&world).await.len(), 1);
+
+        // Seven more slots, then the budget is used up.
+        for n in 1..8u8 {
+            let posted: Posted = alice
+                .ipc(delegate(
+                    root,
+                    &EventId::new(),
+                    "existing",
+                    &format!("part {n}"),
+                ))
+                .await;
+            assert!(
+                matches!(posted.delegation, Some(DelegationOutcome::Assigned { slot, .. }) if slot == n),
+                "{posted:?}"
+            );
+        }
+        let full = denial(
+            alice
+                .try_ipc::<DelegationStanding>(check(Some(root)))
+                .await
+                .unwrap_err(),
+        );
+        assert_eq!(full.reason, DenialReason::Exhausted);
+        let head = world.events().await.len();
+        let ninth = denial(
+            alice
+                .try_ipc::<Posted>(delegate(root, &EventId::new(), "existing", "part 9"))
+                .await
+                .unwrap_err(),
+        );
+        assert_eq!(ninth.reason, DenialReason::Exhausted);
+        assert_eq!(world.events().await.len(), head, "the ninth filed nothing");
+        // The first attempt's own slot still reconciles.
+        let again: Posted = alice
+            .ipc(delegate(root, &first, "existing", "test SDK"))
+            .await;
+        assert!(again.duplicate && again.seq == filed.seq);
+        assert_eq!(delegated(&world).await.len(), 8);
+
+        // Revoked: a retry names what its first attempt filed, files
+        // nothing, and the check says why.
+        person_decides(&world, root, json!({"action":"revoke_delegation"})).await;
+        let revoked = denial(
+            alice
+                .try_ipc::<DelegationStanding>(check(Some(root)))
+                .await
+                .unwrap_err(),
+        );
+        assert_eq!(revoked.reason, DenialReason::Revoked);
+        let retried = denial(
+            alice
+                .try_ipc::<Posted>(delegate(root, &first, "existing", "test SDK"))
+                .await
+                .unwrap_err(),
+        );
+        assert_eq!(retried.reason, DenialReason::Revoked);
+        assert_eq!(retried.prior, Some(filed.seq));
+        assert_eq!(delegated(&world).await.len(), 8);
+
+        bob.close().await;
+        alice.close().await;
+        world.stop().await;
+    }
+
+    /// Two delegable tasks: no parent is picked for the chair, each keeps
+    /// its own budget, an unseated worker is refused, and the standing
+    /// survives a server restart.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn cross_task_ambiguity_unseated_workers_and_restart() {
+        let Chair {
+            mut world,
+            mut alice,
+            mut bob,
+            lead: _,
+            existing,
+        } = chair().await;
+        let a = bob.request("s-bob", senator("claude"), "task A").await.seq;
+        let b = bob.request("s-bob", senator("claude"), "task B").await.seq;
+        for root in [a, b] {
+            person_decides(&world, root, json!({"action":"authorize","refuse":false})).await;
+        }
+        for root in [a, b] {
+            eventually_async("the grant recorded", || async {
+                alice
+                    .try_ipc::<DelegationStanding>(check(Some(root)))
+                    .await
+                    .ok()
+            })
+            .await;
+        }
+        let unnamed = denial(
+            alice
+                .try_ipc::<DelegationStanding>(check(None))
+                .await
+                .unwrap_err(),
+        );
+        assert_eq!(unnamed.reason, DenialReason::ParentRequired);
+        let mut listed: Vec<_> = unnamed
+            .candidates
+            .iter()
+            .map(|c| (c.parent, c.standing.clone()))
+            .collect();
+        listed.sort_by_key(|(p, _)| *p);
+        assert_eq!(
+            listed,
+            [
+                (a, CandidateStanding::Delegable { remaining: 8 }),
+                (b, CandidateStanding::Delegable { remaining: 8 }),
+            ]
+        );
+
+        let _: Posted = alice
+            .ipc(delegate(a, &EventId::new(), "existing", "A's part"))
+            .await;
+        existing.wait_for("A's part").await;
+        let of = |s: DelegationStanding| (s.parent, s.used);
+        assert_eq!(of(alice.ipc(check(Some(a))).await), (a, 1));
+        assert_eq!(of(alice.ipc(check(Some(b))).await), (b, 0));
+
+        // A worker that joined and was then unseated.
+        let fresh = alice.inbox("fresh");
+        alice.session_start_as("fresh", &fresh, "fresh").await;
+        world.wait_connected("fresh", true).await;
+        let response = reqwest::Client::new()
+            .put(format!(
+                "{}{}",
+                world.server_url(),
+                senate_core::api::committee_seat_path(&committee())
+            ))
+            .bearer_auth("tok-alice")
+            .json(&senate_core::api::SetCommitteeSeat {
+                senator: path("fresh"),
+                action: senate_core::CommitteeSeatAction::Unseat,
+                id: EventId::new(),
+                acted_by: None,
+                duty: None,
+                keep_alias: false,
+            })
+            .send()
+            .await
+            .unwrap();
+        assert!(
+            response.status().is_success(),
+            "{}",
+            response.text().await.unwrap()
+        );
+        let head = world.events().await.len();
+        let unseated = denial(
+            alice
+                .try_ipc::<Posted>(delegate(b, &EventId::new(), "fresh", "B's part"))
+                .await
+                .unwrap_err(),
+        );
+        assert_eq!(unseated.reason, DenialReason::OutOfScope);
+        assert_eq!(world.events().await.len(), head, "nothing filed for it");
+
+        // The server restarts: the standing is read from the log again.
+        world.restart().await;
+        world.wait_connected("claude", true).await;
+        assert_eq!(of(alice.ipc(check(Some(a))).await), (a, 1));
+        assert_eq!(of(alice.ipc(check(Some(b))).await), (b, 0));
+
+        bob.close().await;
+        alice.close().await;
+        world.stop().await;
+    }
+}

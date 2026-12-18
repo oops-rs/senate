@@ -1030,6 +1030,7 @@ fn posted(thread: Seq) -> Posted {
         intended: None,
         notes: Vec::new(),
         unseen_escalation: None,
+        delegation: None,
     }
 }
 
@@ -1389,6 +1390,7 @@ fn handle(world: &Mutex<World>, events: &broadcast::Sender<WatchEvent>, request:
                 intended: None,
                 notes: Vec::new(),
                 unseen_escalation: None,
+                delegation: None,
             })
         }
         Request::Pause { senator, .. } => {

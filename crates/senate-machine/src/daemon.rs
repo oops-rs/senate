@@ -180,6 +180,7 @@ mod claude_recovery;
 mod cleanup;
 mod committee_ops;
 pub mod default_secretary;
+mod delegation;
 mod delivery;
 mod delivery_check;
 mod desk_decision;

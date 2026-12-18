@@ -468,9 +468,26 @@ The chair can decide how to split the work after approval. Use MCP `ask`
 with `request=true` for a named worker or `spawn` with a prompt for a new
 one. Pass `delegation={"committee":"ledger","parent":42}` to either tool.
 Use the worker's primary seat name. A spawn still requires ordinary launch
-authority. The bridge submits the prompt separately after launch. If the
-response is lost, retry the same spawn attempt. A seat may already have
-started even if its prompt was refused. The daemon checks the binding of
+authority.
+
+The parent is always named. Senate never picks one from recency, a sole
+open thread or a displayed link. Without `parent`, the reply lists the
+open requests to the chair and what each needs. Before anything is filed
+or launched, the daemon reads the parent thread and the server's permit
+for its grant. If the check fails, `spawn` starts nothing. A refusal is
+`delegation_denied` with a reason: `missing`, `expired`, `revoked`,
+`out_of_scope`, `exhausted` or `parent_required`. For an eligible root
+with no grant, the refusal names the command the person runs. A refused
+filing never becomes an ordinary request.
+
+Each reply carries an `attempt_id` and a `filing` state. `filed` gives
+the child and its `delegation` outcome. That outcome is either `assigned`
+(the slot, limit, remaining and expiry) or `awaiting_approval` (for
+example `exhausted`). `denied` means nothing was filed. `unknown` means
+the reply was lost. Retry with the same `attempt_id` and arguments: the
+server matches the command ID and returns the stored child. After launch,
+`spawn` succeeds even if the prompt was not filed. Its `child` field then
+says `denied` or `unknown`, and `request` is set only for a filed child. The daemon checks the binding of
 a newly hosted local session through normal cursor admission. An owned
 worker without a confirmed committee seat requires a human decision.
 Secretaries, active execution proxies and workers who can act for the
