@@ -621,6 +621,32 @@ import SenateCore
         #expect(store.place == .desk(item))
     }
 
+    /// Authorize and Refuse in a request's thread: a retry after a failure
+    /// is the same decision (its id); settled, decided or stale, the next
+    /// is a new one. The committee's threads are read again after each.
+    @Test func anExecutionDecisionKeepsItsIdUntilItSettles() async throws {
+        let store = store()
+        core.push(online())
+        try await until(store) { $0.state.online }
+        core.failNext = .Failed(message: "the daemon did not answer in time")
+        await store.decideExecution(committee: "refund-v2", root: 300, refuse: false)
+        #expect(store.actionError == "the daemon did not answer in time")
+        await store.decideExecution(committee: "refund-v2", root: 300, refuse: false)
+        #expect(store.actionError == nil)
+        core.failNext = .Stale(message: "Request #310 was already authorized.")
+        await store.decideExecution(committee: "refund-v2", root: 310, refuse: true)
+        #expect(store.actionError == "Request #310 was already authorized.")
+        await store.decideExecution(committee: "refund-v2", root: 310, refuse: true)
+        #expect(core.calls.filter { $0.hasPrefix("decide-execution") } == [
+            "decide-execution refund-v2 300 desk-test-action authorize",
+            "decide-execution refund-v2 300 desk-test-action authorize",
+            "decide-execution refund-v2 310 desk-test-action-2 refuse",
+            "decide-execution refund-v2 310 desk-test-action-3 refuse",
+        ])
+        #expect(core.calls.filter { $0 == "committee-threads refund-v2" }.count == 4)
+        #expect(ExecutionState.pending.label != "execution.state.pending", "the card's words are in the catalog")
+    }
+
     @Test func statesArriveInTheOrderTheCoreSentThem() async throws {
         let store = store()
         #expect(core.calls == ["start"])

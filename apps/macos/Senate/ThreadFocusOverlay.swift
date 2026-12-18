@@ -156,12 +156,15 @@ struct ThreadFocusOverlay: View {
 
     @ViewBuilder private var content: some View {
         if store.readThread(committee: focus.committee, root: focus.seq) != nil {
-            ConversationPane(
-                store: store,
-                source: focusSource,
-                page: store.focusPage,
-                showScrubber: false
-            )
+            VStack(spacing: 0) {
+                ExecutionRequestSection(store: store, committee: focus.committee, root: focus.seq)
+                ConversationPane(
+                    store: store,
+                    source: focusSource,
+                    page: store.focusPage,
+                    showScrubber: false
+                )
+            }
         } else if let error = store.focusedThreadError {
             VStack(alignment: .leading, spacing: Theme.Space.xs) {
                 Text(verbatim: L("inbox.thread_failed"))

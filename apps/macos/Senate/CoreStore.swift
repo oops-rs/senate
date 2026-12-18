@@ -1182,6 +1182,26 @@ final class CoreStore {
         return try await core.deskDecide(committee: entry.committee, seq: entry.seq, itemId: itemId, id: id, decision: choice, userVerified: verified)
     }
 
+    /// Decisions on requests sent and not yet settled: a retry reuses the id.
+    @ObservationIgnored let executionDecisions = ExecutionDecisions()
+
+    /// Authorize (`refuse` false) or refuse execution of a request in its
+    /// own thread, as the person: the daemon asks them to confirm in
+    /// person (a paired Mac: Touch ID here first). Then the thread and its
+    /// committee's list are read again, whatever came of it, so a request
+    /// decided elsewhere meanwhile shows as it now is.
+    func decideExecution(committee: String, root: UInt64, refuse: Bool) async {
+        let decisions = executionDecisions
+        _ = await run("\(committee):\(root)") { core in
+            _ = try await decisions.decide(
+                core, committee: committee, root: root, refuse: refuse,
+                userVerified: self.app.verifyUser(L("remote.verify.execution")))
+        }
+        await threads.refresh(committee)
+        if thread?.committee == committee, thread?.root == root { await loadThread(committee: committee, root: root) }
+        if focusedThread?.key == "\(committee):\(root)" { await loadFocusedThread() }
+    }
+
     /// One-step confirm/refuse for a desk item from the Inspector context menu.
     func quickDecideDesk(_ entry: DocketEntry, authorize: Bool) async {
         await run("desk:\(entry.committee):\(entry.seq)") { core in

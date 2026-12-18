@@ -115,7 +115,18 @@ nonisolated final class FakeCore: AppCoreProtocol, @unchecked Sendable {
                                committee: away ? "payments" : committee,
                                seq: kind == .answered ? 77 : kind == .closed ? 78 : 75, reason: nil)
     }
-    func newDeskActionId() -> String { "desk-test-action" }
+    private var actionIds = 0
+    /// `desk-test-action`, then numbered: each call a new decision's id.
+    func newDeskActionId() -> String {
+        lock.withLock {
+            actionIds += 1
+            return actionIds == 1 ? "desk-test-action" : "desk-test-action-\(actionIds)"
+        }
+    }
+    func decideExecution(committee: String, root: UInt64, id: String, refuse: Bool, userVerified: Bool) async throws -> ExecutionOutcome {
+        try record("decide-execution \(committee) \(root) \(id) \(refuse ? "refuse" : "authorize")")
+        return ExecutionOutcome(state: refuse ? .refused : .authorized, seq: root + 1, duplicate: false)
+    }
     func setUnsafeIgnoreExecutionAuth(enabled: Bool, userVerified: Bool) async throws -> Bool {
         try record("set-unsafe \(enabled)")
         return enabled

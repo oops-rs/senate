@@ -337,6 +337,13 @@ pub struct World {
     pub docket: DocketReply,
     desk_receipts: std::collections::BTreeMap<EventId, DeskOutcome>,
     pub desk_sources: std::collections::BTreeMap<(CommitteeId, Seq), Event>,
+    /// Threads as the server holds them, by root seq on refund-v2: what
+    /// an execution decision ([`Request::ThreadMutate`]) reads and appends
+    /// to ([`execution_fixture`]).
+    pub execution: std::collections::BTreeMap<u64, Vec<Event>>,
+    /// The person's thread operations, by command id: a retry gets the
+    /// first answer back, as from the server's append receipt.
+    execution_receipts: std::collections::BTreeMap<EventId, Posted>,
     pub requests: Vec<Request>,
     /// Each drop's name, kind and bytes as they arrived unpacked (a
     /// folder's tar).
@@ -434,6 +441,8 @@ impl World {
             docket: docket(),
             desk_receipts: Default::default(),
             desk_sources: Default::default(),
+            execution: Default::default(),
+            execution_receipts: Default::default(),
             requests: Vec::new(),
             dropped: Vec::new(),
             unproven: Vec::new(),
@@ -1215,6 +1224,42 @@ fn handle(world: &Mutex<World>, events: &broadcast::Sender<WatchEvent>, request:
             thread,
             committee: Some(c),
             ..
+        } if c == committee()
+            && let Some(events) = w.execution.get(&thread.0) =>
+        {
+            Reply::ok(&ThreadReply {
+                committee: c,
+                root: thread,
+                events: events.clone(),
+            })
+        }
+        Request::ThreadMutate {
+            session,
+            committee: c,
+            thread,
+            id,
+            operation: senate_core::api::ThreadOperation::Authorize { refuse },
+        } if c == committee() && w.execution.contains_key(&thread.0) => {
+            assert_eq!(
+                session,
+                Default::default(),
+                "the person decides, never a session"
+            );
+            if let Some(posted) = w.execution_receipts.get(&id) {
+                return Reply::ok(posted);
+            }
+            match decide_execution(w.execution.get_mut(&thread.0).unwrap(), refuse) {
+                Ok(posted) => {
+                    w.execution_receipts.insert(id, posted.clone());
+                    Reply::ok(&posted)
+                }
+                Err(message) => Reply::err(IpcError::new("server", message)),
+            }
+        }
+        Request::Thread {
+            thread,
+            committee: Some(c),
+            ..
         } if let Some(event) = w.desk_sources.get(&(c.clone(), thread)) => {
             Reply::ok(&ThreadReply {
                 committee: c,
@@ -1967,6 +2012,239 @@ pub fn setup() -> (tempfile::TempDir, PathBuf, Arc<Mutex<World>>) {
 /// waiting on her, tasks her agents are still working on, and an item put
 /// to the Speaker on another committee. `examples/fake_daemon.rs` serves it;
 /// the tests keep the plain world.
+/// The server's execution decision on `events` (root first), as
+/// `senate-server`'s `decide_execution` makes it: one grant or refusal per
+/// request, with an id derived from the root, so deciding again the same
+/// way finds the first and a different decision conflicts.
+fn decide_execution(events: &mut Vec<Event>, refuse: bool) -> Result<Posted, String> {
+    use senate_core::{ExecutionAuthMode, ExecutionAuthPayload, meta};
+    let root = events[0].clone();
+    if root.meta.contains_key(meta::EXECUTION_AUTH) {
+        return Err("the request already carries execution authorization".into());
+    }
+    let id = ExecutionAuthPayload::grant_id(&root);
+    let decided = |e: &Event| {
+        ExecutionAuthPayload::grant_of(e).is_some() || e.meta.contains_key(meta::EXECUTION_REFUSED)
+    };
+    if let Some(prior) = events.iter().find(|e| decided(e)) {
+        if prior.meta.contains_key(meta::EXECUTION_REFUSED) != refuse {
+            return Err("the request already has a different execution decision".into());
+        }
+        return Ok(Posted {
+            seq: prior.seq,
+            duplicate: true,
+            ..posted(root.seq)
+        });
+    }
+    let archived = events
+        .iter()
+        .filter_map(senate_core::StatusPayload::of)
+        .next_back()
+        .is_some_and(|s| s.state == StatusState::Archived);
+    if archived {
+        return Err("the thread is closed".into());
+    }
+    let seq = Seq(events.last().unwrap().seq.0 + 1);
+    let mut note = Event {
+        seq,
+        id,
+        kind: Kind::Note,
+        from: Address::senior(&alice()),
+        thread: Some(root.seq),
+        body: if refuse {
+            "Execution authorization refused."
+        } else {
+            "Execution authorized for this request."
+        }
+        .into(),
+        meta: Default::default(),
+        ..root.clone()
+    };
+    if refuse {
+        note.meta
+            .insert(meta::EXECUTION_REFUSED.into(), serde_json::json!(root.id));
+    } else {
+        let auth = ExecutionAuthPayload {
+            authorized_by: alice(),
+            mode: ExecutionAuthMode::Direct,
+            note: None,
+            target_event_id: Some(root.id.clone()),
+        };
+        note.meta.insert(meta::EXECUTION_AUTH.into(), auth.value());
+    }
+    events.push(note);
+    Ok(Posted {
+        seq,
+        ..posted(root.seq)
+    })
+}
+
+/// Requests on refund-v2 that wait on a person's execution decision, and
+/// the shapes around them (`World::execution`):
+/// - #280, a parent request alice authorized with a budget of two
+///   children: #300 in its first slot, then one over it; the authority it
+///   delegated was later revoked (`meta.delegation_revoked`,
+///   `feat/delegate-auth`).
+/// - #300, a child of #280 still pending, with its typed parent record.
+/// - #310, a request from before delegation: no parent.
+/// - #320, a child authorized through #280's delegation.
+/// - #330, a request to two senators: no execution decision applies.
+/// - #340, a request already closed.
+/// - #350, a request to refund-v2's chair (`claude`, with `roles()`).
+pub fn execution_fixture(w: &mut World) {
+    use senate_core::{ExecutionAuthMode, ExecutionAuthPayload, meta};
+    let event = |seq: u64, root: u64, kind: Kind, from: &str, to: &[&str], body: &str| Event {
+        seq: Seq(seq),
+        committee: committee(),
+        id: EventId::new(),
+        ts: Utc::now(),
+        kind,
+        from: Address::senator(&path(from)),
+        to: to.iter().map(|a| Address::senator(&path(a))).collect(),
+        thread: (seq != root).then_some(Seq(root)),
+        on_behalf_of: None,
+        source: None,
+        body: body.into(),
+        refs: None,
+        mirror: None,
+        meta: Default::default(),
+    };
+    let parent = event(
+        280,
+        280,
+        Kind::Request,
+        "lead",
+        &["codex"],
+        "Split the refund export",
+    );
+    let mut grant = event(
+        281,
+        280,
+        Kind::Note,
+        "lead",
+        &["codex"],
+        "Execution authorized for this request.",
+    );
+    grant.from = Address::senior(&alice());
+    grant.id = ExecutionAuthPayload::grant_id(&parent);
+    let auth = ExecutionAuthPayload {
+        authorized_by: alice(),
+        mode: ExecutionAuthMode::Direct,
+        note: None,
+        target_event_id: Some(parent.id.clone()),
+    };
+    grant.meta.insert(meta::EXECUTION_AUTH.into(), auth.value());
+    grant.meta.insert(
+        "delegation_budget".into(),
+        serde_json::json!({ "limit": 2, "expires_at": "2026-12-31T00:00:00Z" }),
+    );
+    let usage = |seq: u64, child: u64, slot: Option<u32>, used: u32| {
+        let mut e = event(seq, 280, Kind::Note, "lead", &[], "Delegated.");
+        let mut value = serde_json::json!({
+            "grant_id": grant.id, "child": child, "worker": "codex",
+            "used": used, "remaining": 2 - used,
+        });
+        if let Some(slot) = slot {
+            value["slot"] = slot.into();
+        }
+        e.meta.insert("delegation_usage".into(), value);
+        e
+    };
+    let (first, over) = (usage(282, 300, Some(0), 1), usage(283, 360, None, 1));
+    let mut revoked = event(
+        284,
+        280,
+        Kind::Note,
+        "lead",
+        &[],
+        "Delegated authority revoked.",
+    );
+    revoked.from = Address::senior(&alice());
+    revoked
+        .meta
+        .insert("delegation_revoked".into(), serde_json::json!(grant.id));
+    let delegation = serde_json::json!({
+        "parent": 280,
+        "parent_id": parent.id,
+        "scope": "refund-export/csv",
+        "expires_at": "2026-12-31T00:00:00Z",
+        "slot": 0,
+        "issued_by": "a field the GUI does not know",
+    });
+    let mut pending = event(
+        300,
+        300,
+        Kind::Request,
+        "lead",
+        &["codex"],
+        "Write the CSV exporter\nKeep the column order.",
+    );
+    pending.meta.insert("delegation".into(), delegation.clone());
+    let legacy = event(
+        310,
+        310,
+        Kind::Request,
+        "lead",
+        &["codex"],
+        "Rotate the staging key",
+    );
+    let mut delegated = event(
+        320,
+        320,
+        Kind::Request,
+        "lead",
+        &["codex"],
+        "Write the PDF exporter",
+    );
+    delegated.meta.insert("delegation".into(), delegation);
+    delegated.meta.insert(
+        meta::EXECUTION_AUTH.into(),
+        serde_json::json!({
+            "authorized_by": "alice",
+            "mode": { "kind": "delegated", "grant_id": grant.id },
+        }),
+    );
+    let two = event(
+        330,
+        330,
+        Kind::Request,
+        "lead",
+        &["codex", "claude"],
+        "Both of you, review",
+    );
+    let to_chair = event(
+        350,
+        350,
+        Kind::Request,
+        "tester",
+        &["claude"],
+        "Plan the export work",
+    );
+    let closed = event(
+        340,
+        340,
+        Kind::Request,
+        "lead",
+        &["codex"],
+        "Drop the old table",
+    );
+    let mut close = event(341, 340, Kind::Status, "lead", &[], "");
+    close.meta.insert(
+        senate_core::StatusPayload::META_KEY.into(),
+        senate_core::StatusPayload::new(StatusState::Archived).value(),
+    );
+    w.execution = [
+        (280, vec![parent, grant, first, over, revoked]),
+        (300, vec![pending]),
+        (310, vec![legacy]),
+        (320, vec![delegated]),
+        (330, vec![two]),
+        (340, vec![closed, close]),
+        (350, vec![to_chair]),
+    ]
+    .into();
+}
+
 pub fn desk_fixture(w: &mut World) {
     let page = &mut w.docket.senates[0].pages[0];
     let template = page.items[0].event.clone();

@@ -900,3 +900,53 @@ async fn a_read_only_device_reads_governance_and_runs_nothing() {
     );
     machine.abort();
 }
+
+/// Authorizing or refusing a request from a paired device is a Speaker
+/// act: it needs the Speaker grant and the device's own verification, and
+/// nothing reaches the Mac's daemon without both.
+#[tokio::test]
+async fn a_paired_device_decides_execution_only_with_the_speaker_grant_and_verified() {
+    let decided = |world: &Arc<Mutex<common::World>>| {
+        world
+            .lock()
+            .unwrap()
+            .requests
+            .iter()
+            .filter(|r| matches!(r, Request::ThreadMutate { .. }))
+            .count()
+    };
+    let (_dir, core, world, _daemon, machine) = paired(grant(true, true, false)).await;
+    common::execution_fixture(&mut world.lock().unwrap());
+    let id = core.new_desk_action_id();
+    let no_grant = core
+        .decide_execution("refund-v2".into(), 300, id.clone(), false, true)
+        .await
+        .unwrap_err();
+    assert!(matches!(no_grant, CoreError::Failed { .. }), "{no_grant:?}");
+    assert_eq!(decided(&world), 0);
+    machine.abort();
+
+    let (_dir, core, world, _daemon, machine) = paired(grant(true, true, true)).await;
+    common::execution_fixture(&mut world.lock().unwrap());
+    let pending = core.thread("refund-v2".into(), 300).await.unwrap();
+    assert_eq!(
+        pending.execution.unwrap().state,
+        senate_app_core::ExecutionState::Pending
+    );
+    let unverified = core
+        .decide_execution("refund-v2".into(), 300, id.clone(), false, false)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&unverified, CoreError::Failed { message } if message.contains("Face ID")),
+        "{unverified:?}"
+    );
+    assert_eq!(decided(&world), 0);
+    let outcome = core
+        .decide_execution("refund-v2".into(), 300, id, false, true)
+        .await
+        .unwrap();
+    assert_eq!(outcome.state, senate_app_core::ExecutionState::Authorized);
+    assert_eq!(decided(&world), 1);
+    machine.abort();
+}

@@ -218,6 +218,7 @@ private struct Conversation: View {
     var body: some View {
         VStack(spacing: 0) {
             if store.threadView(for: row) != nil {
+                ExecutionRequestSection(store: store, committee: row.committee, root: row.root)
                 ConversationPane(store: store, source: .thread(committee: row.committee, root: row.root))
             } else if let error = store.threadError {
                 VStack(alignment: .leading, spacing: Theme.Space.xs) {
@@ -239,6 +240,33 @@ private struct Conversation: View {
                     .padding(.top, Theme.Space.xl)
                 Spacer()
             }
+        }
+    }
+}
+
+/// A request's execution decision above its thread, when its root is a
+/// request to one senator (``ExecutionRequestCard``); its parent opens over
+/// the page.
+struct ExecutionRequestSection: View {
+    let store: CoreStore
+    let committee: String
+    let root: UInt64
+
+    var body: some View {
+        if let request = store.readThread(committee: committee, root: root)?.execution {
+            ExecutionRequestCard(
+                request: request,
+                root: root,
+                busy: store.isBusy("\(committee):\(root)"),
+                enabled: store.state.online,
+                decide: { refuse in
+                    Task { await store.decideExecution(committee: committee, root: root, refuse: refuse) }
+                },
+                open: { store.openThreadFocus(committee: committee, seq: $0) }
+            )
+            .frame(maxWidth: Theme.readingWidth)
+            .padding(.horizontal, Theme.Space.xl)
+            .padding(.vertical, Theme.Space.s)
         }
     }
 }

@@ -231,7 +231,18 @@ nonisolated final class FakeCore: AppCoreProtocol, @unchecked Sendable {
     func confirmUpdatePolicy(userVerified _: Bool) async throws -> UpdateStatusView { fatalError() }
     func applyUpdate(version _: String?, restart _: Bool, machines _: [String], userVerified _: Bool) async throws -> UpdateApplyView { fatalError() }
     func markRead(committee _: String, thread _: UInt64, seen _: UInt64) async throws {}
-    func newDeskActionId() -> String { "id" }
+    private var actionIds = 0
+    func newDeskActionId() -> String { lock.withLock { actionIds += 1; return "id-\(actionIds)" } }
+    /// What `decideExecution` throws next instead of deciding.
+    var failExecution: CoreError?
+    func decideExecution(committee: String, root: UInt64, id: String, refuse: Bool, userVerified: Bool) async throws -> ExecutionOutcome {
+        record("decide-execution \(committee) \(root) \(id) \(refuse ? "refuse" : "authorize") verified=\(userVerified)")
+        if let error = failExecution {
+            failExecution = nil
+            throw error
+        }
+        return ExecutionOutcome(state: refuse ? .refused : .authorized, seq: root + 1, duplicate: false)
+    }
     func openAttach(sessionId _: String, rows _: UInt16, cols _: UInt16, listener _: TerminalListener, userVerified _: Bool) throws -> TerminalStream { fatalError() }
     func deskApproveBatch(items _: [DeskBatchItemInput], note _: String?, userVerified _: Bool) async throws -> [DeskBatchResultView] { [] }
     func stats(from _: String, to _: String, tz _: String) async throws -> StatsReport { fatalError() }
@@ -465,6 +476,40 @@ struct SpeakerGateTests {
         #expect(neverAsked, "no Face ID prompt for a device that may not act")
         #expect(ungrantedCore.calls.isEmpty)
         #expect(ungranted.banner?.contains("--app-speaker") == true)
+    }
+
+    /// Authorize and Refuse are Speaker acts: the grant, then Face ID or
+    /// Touch ID, every attempt. A retry after a failure sends the same id;
+    /// once settled (decided, or stale) the next decision gets a new one.
+    @Test func anExecutionDecisionIsASpeakerActThatKeepsItsIdUntilItSettles() async {
+        var asked: [String] = []
+        let (granted, core) = store(speaker: true) { asked.append($0) }
+        core.failExecution = .Failed(message: "connection lost")
+        await granted.decideExecution(committee: "refund-v2", root: 300, refuse: false)
+        #expect(granted.banner == "connection lost")
+        await granted.decideExecution(committee: "refund-v2", root: 300, refuse: false)
+        core.failExecution = .Stale(message: "Request #310 was already authorized.")
+        await granted.decideExecution(committee: "refund-v2", root: 310, refuse: true)
+        #expect(granted.banner == "Request #310 was already authorized.")
+        await granted.decideExecution(committee: "refund-v2", root: 310, refuse: true)
+        #expect(core.calls.filter { $0.hasPrefix("decide-execution") } == [
+            "decide-execution refund-v2 300 id-1 authorize verified=true",
+            "decide-execution refund-v2 300 id-1 authorize verified=true",
+            "decide-execution refund-v2 310 id-2 refuse verified=true",
+            "decide-execution refund-v2 310 id-3 refuse verified=true",
+        ])
+        #expect(asked.count == 4)
+
+        var neverAsked = true
+        let (ungranted, ungrantedCore) = store(speaker: false) { _ in neverAsked = false }
+        await ungranted.decideExecution(committee: "refund-v2", root: 300, refuse: false)
+        #expect(neverAsked)
+        #expect(ungrantedCore.calls.isEmpty)
+
+        let (declined, declinedCore) = store(speaker: true) { _ in throw Refused() }
+        await declined.decideExecution(committee: "refund-v2", root: 300, refuse: false)
+        #expect(!declinedCore.calls.contains { $0.hasPrefix("decide-execution") })
+        #expect(ExecutionState.pending.label != "execution.state.pending", "the card's words are in the catalog")
     }
 
     @Test func aReadOnlyDeviceWritesNothing() async {
