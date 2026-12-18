@@ -964,6 +964,7 @@ pub struct ConferenceParams {
     #[serde(default, alias = "rsvp")]
     pub response: Option<String>,
     /// Invited seat target when holding multiple seats (`rsvp`, `signoff`).
+    /// Without it, `rsvp` takes only the seat this session holds by role.
     #[serde(default)]
     pub target: Option<String>,
     /// Delegate senator name (`rsvp` with `response="delegate"`).

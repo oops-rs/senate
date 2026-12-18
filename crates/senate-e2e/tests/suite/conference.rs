@@ -818,3 +818,89 @@ async fn untargeted_delegation_quorum_and_signoffs_follow_each_seats_holder() {
     assert_eq!(t.summary().await.seats, closed.seats);
     t.stop().await;
 }
+
+/// `senate thread conference rsvp <id>` with no `--target`, run outside
+/// any session: the person holds neither chair seat by role, so it changes
+/// nothing and names the targets. Their agents' sessions take the same IPC
+/// path (`ConferenceRequest::Rsvp`), tested above; this harness gives every
+/// session one process, so it cannot pick one by peer here. Naming a
+/// `--target` still works from the CLI.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cli_rsvp_without_a_target_names_the_choices_and_with_one_attends() {
+    let t = TwoChairs::convene(vec![]).await;
+    t.attend(&t.alpha, Some(t.alpha_seat.clone()))
+        .await
+        .unwrap();
+    let before = t.summary().await;
+
+    let refused = conference_cli(&t.laptop)
+        .args(["thread", "conference", "rsvp", t.id.as_str()])
+        .output()
+        .await
+        .unwrap();
+    assert!(!refused.status.success());
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    for seat in [&t.alpha_seat, &t.beta_seat] {
+        assert!(stderr.contains(&seat.to_string()), "{stderr}");
+    }
+    assert_eq!(t.summary().await.seats, before.seats);
+
+    let target = t.beta_seat.to_string();
+    let named = run_conference(
+        &t.laptop,
+        &["rsvp", t.id.as_str(), "--target", &target, "--json"],
+    )
+    .await;
+    let after: ConferenceSummary = serde_json::from_str(&named).unwrap();
+    assert_eq!(seated_in(&after, &t.alpha_seat), Some(senator("chair-a")));
+    assert_eq!(seated_in(&after, &t.beta_seat), Some(person("alice")));
+    t.stop().await;
+}
+
+/// The stdio MCP `conference` tool, as the beta chair's session, after the
+/// alpha chair sat: `rsvp` with no `target` takes the beta chair seat.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mcp_rsvp_without_a_target_takes_the_sessions_own_seat() {
+    use serde_json::{Value, json};
+    use std::process::Stdio;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    let t = TwoChairs::convene(vec![]).await;
+    t.attend(&t.alpha, Some(t.alpha_seat.clone()))
+        .await
+        .unwrap();
+    let mut child = conference_cli(&t.laptop)
+        .arg("mcp")
+        .env("CLAUDE_CODE_SESSION_ID", "sb")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = child.stdin.take().unwrap();
+    let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+    let init = json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"rsvp-test","version":"1"}}});
+    let ready = json!({"jsonrpc":"2.0","method":"notifications/initialized"});
+    let call = json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"conference","arguments":{"action":"rsvp","id":t.id,"response":"attend"}}});
+    input
+        .write_all(format!("{init}\n{ready}\n{call}\n").as_bytes())
+        .await
+        .unwrap();
+    let mut reply = Value::Null;
+    while reply["id"] != 2 {
+        reply = serde_json::from_str(
+            &tokio::time::timeout(WAIT, lines.next_line())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap(),
+        )
+        .unwrap();
+    }
+    let text = reply["result"]["content"][0]["text"].as_str().unwrap();
+    let after: ConferenceSummary = serde_json::from_str(text).unwrap_or_else(|_| panic!("{reply}"));
+    assert_eq!(seated_in(&after, &t.alpha_seat), Some(senator("chair-a")));
+    assert_eq!(seated_in(&after, &t.beta_seat), Some(senator("chair-b")));
+    drop(input);
+    child.wait().await.unwrap();
+    t.stop().await;
+}

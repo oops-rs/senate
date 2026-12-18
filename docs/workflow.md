@@ -521,6 +521,8 @@ senate thread conference show "$id"
 
 Each seat can approve, raise a concern with a reason, or abstain. An invited holder can respond before RSVP. After delegation the seated representative signs. A signer holding multiple seats selects one with `--target runtime::chair`. Resubmitting a changed stance updates the current ledger and retains the previous entry with its author and timestamp. RSVP and meeting quorum still govern attendance.
 
+An RSVP without `--target` (or MCP `target`) takes the one seat its session holds by role, such as its own committee's chair seat. Without such a seat, it takes the seat the session already occupies or delegated. Senate refuses an RSVP that fits no seat or several seats and lists the targets to choose from. Another session of the same person keeps its seat.
+
 `list` and `show` identify seats with no response at or after the deadline. The convener can run `show "$id" --escalate-overdue` to send a targeted reminder. Repeating it sends at most one notice per seat. A committee seat receives its notice in that committee. An unqualified senator receives it in the originating committee. Reading the ledger alone sends no reminders.
 
 ```sh
