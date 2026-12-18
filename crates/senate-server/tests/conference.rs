@@ -1215,3 +1215,116 @@ async fn only_timely_unanimous_conference_approval_closes_and_indexes_the_review
         }));
     }
 }
+
+/// Alice runs two agents, chairs of `alpha` and `beta`, invited to one
+/// conference. Returns it with the alpha and beta chair seats.
+async fn two_chairs_of_one_person(server: &TestServer) -> (ConferenceSummary, Locator, Locator) {
+    let mut seats = Vec::new();
+    for (committee, chair) in [("alpha", "chair-a"), ("beta", "chair-b")] {
+        let committee = cid(committee);
+        let first = NewEvent::new(
+            committee.clone(),
+            Kind::Note,
+            Address::Senator(path(chair)),
+            format!("{chair} takes its seat"),
+        );
+        assert_eq!(
+            server.post_event(ALICE, &first).await.status(),
+            StatusCode::OK
+        );
+        let res = server
+            .request(
+                Method::PUT,
+                &senate_core::api::chair_path(&committee),
+                ALICE,
+            )
+            .json(&senate_core::api::SetChair {
+                senator: path(chair),
+            })
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        seats.push(Locator::on(committee, Address::Chair));
+    }
+    let created: ConferenceSummary = server
+        .request(Method::POST, conferences_path(), ALICE)
+        .json(&CreateConferenceRequest {
+            profile: None,
+            review: Default::default(),
+            topic: "Two chairs, one person".into(),
+            seats: seats
+                .iter()
+                .map(|target| ConferenceSeatInput {
+                    target: target.clone(),
+                })
+                .collect(),
+            linked_threads: vec![],
+            from: None,
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    (created, seats[0].clone(), seats[1].clone())
+}
+
+fn participant_of(summary: &ConferenceSummary, target: &Locator) -> Option<Address> {
+    match &summary.seats.iter().find(|s| &s.target == target)?.status {
+        SeatStatus::Seated { participant, .. } => Some(participant.clone()),
+        _ => None,
+    }
+}
+
+/// The incident's order (conf-01ma4srz9e8spyn9fgx6s8nw89) against the
+/// server alone. With the explicit target the daemon now resolves, each
+/// chair keeps its own seat. Without one, SINS 0.2.0 still gives the first
+/// seat the person can reach: this pins that upstream gap, which the daemon
+/// works around. Once SINS resolves only an unambiguous seat, this half
+/// fails on purpose; then the daemon's resolution can be revisited.
+async fn attend_as(
+    server: &TestServer,
+    id: &senate_core::conference::ConferenceId,
+    target: Option<&Locator>,
+    who: &str,
+) -> ConferenceSummary {
+    server
+        .request(Method::POST, &conference_rsvp_path(id), ALICE)
+        .json(&ConferenceRsvpAction::Attend {
+            target: target.cloned(),
+            participant: Some(Address::Senator(path(who))),
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn second_chair_of_one_person_keeps_to_its_seat_only_with_a_target() {
+    let chair_a = Some(Address::Senator(path("chair-a")));
+    let chair_b = Some(Address::Senator(path("chair-b")));
+
+    let server = TestServer::start().await;
+    let (conf, alpha, beta) = two_chairs_of_one_person(&server).await;
+    attend_as(&server, &conf.id, Some(&alpha), "chair-a").await;
+    let after = attend_as(&server, &conf.id, Some(&beta), "chair-b").await;
+    assert_eq!(participant_of(&after, &alpha), chair_a);
+    assert_eq!(participant_of(&after, &beta), chair_b);
+    assert_eq!(after.state, ConferenceState::InSession);
+
+    let server = TestServer::start().await;
+    let (conf, alpha, beta) = two_chairs_of_one_person(&server).await;
+    attend_as(&server, &conf.id, Some(&alpha), "chair-a").await;
+    let after = attend_as(&server, &conf.id, None, "chair-b").await;
+    assert_eq!(participant_of(&after, &alpha), chair_b, "SINS upstream gap");
+    assert_eq!(participant_of(&after, &beta), None);
+}
