@@ -386,12 +386,16 @@
       const ch = Array.from(s)[0] || "?";
       return /[a-z]/.test(ch) ? ch.toUpperCase() : ch;
     };
-    const senderBadge = (name) => {
+    // A conference author also carries its seat's role and its full id
+    // (shown on hover); the tone follows the name alone.
+    const senderBadge = (name, role, id) => {
       const tone = senderTone(name);
       const wrap = el("span", "sender");
       wrap.dataset.tone = tone;
       wrap.appendChild(el("span", "avatar", senderInitial(name)));
       wrap.appendChild(el("span", "by", name));
+      if (role) wrap.appendChild(el("span", "role", role));
+      if (id) wrap.title = id;
       return wrap;
     };
 
@@ -422,7 +426,7 @@
         if (row.mine) r.classList.add("mine");
         const head = el("div", "event-head");
         const headRow = el("div", "event-head-row");
-        if (!row.mine) headRow.appendChild(senderBadge(row.by));
+        if (!row.mine) headRow.appendChild(senderBadge(row.by, row.byRole, row.byId));
         headRow.appendChild(el("span", "meta", row.kindLabel + " · " + row.when));
         if (row.executionAuthBadge) {
           const cls = row.executionAuthMode === "direct" ? "auth-badge direct" : "auth-badge proxy";

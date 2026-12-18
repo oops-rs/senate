@@ -233,14 +233,16 @@ private struct ReportBanner: View {
             Text(verbatim: L("conference.report_heading"))
                 .font(Theme.Fonts.label)
                 .foregroundStyle(Theme.primary)
-            Text(verbatim: report.summary)
+            // The report is Markdown, like the messages above it.
+            MarkdownMentionText(report.summary)
                 .font(Theme.Fonts.text)
                 .foregroundStyle(Theme.onSurface)
                 .textSelection(.enabled)
             ForEach(report.decisions, id: \.self) { decision in
-                Text(verbatim: "• \(decision)")
+                MarkdownMentionText("- \(decision)")
                     .font(Theme.Fonts.row)
                     .foregroundStyle(Theme.onSurfaceVariant)
+                    .textSelection(.enabled)
             }
         }
         .frame(maxWidth: Theme.readingWidth, alignment: .leading)

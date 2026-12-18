@@ -1621,6 +1621,7 @@ impl AppCore {
         Ok(reads::conference_detail_view(
             detail,
             person.as_ref(),
+            names::current().aliases.as_ref(),
             locale,
         ))
     }

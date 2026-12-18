@@ -414,6 +414,10 @@ struct ConversationEncoder {
             "when": event.at.formatted(.relative(presentation: .named)),
             "md": markdown("t/\(committee)/\(root)/\(event.seq)", Mentions.shared.plain(event.body, committee: committee)),
         ]
+        // A conference author: its seat's role beside the name, its full id
+        // for the tooltip.
+        if let role = event.byRole { row["byRole"] = role }
+        if let id = event.byId { row["byId"] = id }
         // Words the Speaker's office carried: how they came, and who acted.
         if let via = event.via { row["via"] = Mentions.shared.plain(via, committee: committee) }
         if let badge = event.executionAuthBadge {
