@@ -23,25 +23,13 @@ use std::time::SystemTime;
 
 use senate_core::api::ThreadOperation;
 use senate_core::{
-    CommitteeId, Event, ExecutionAuthPayload, Kind, Locale, Seq, StatusPayload, StatusState, meta,
+    CommitteeId, Event, ExecutionAuthPayload, Kind, Locale, Seq, StatusPayload, StatusState,
+    meta::{self, DELEGATION, DELEGATION_BUDGET, DELEGATION_REVOKED, DELEGATION_USAGE},
 };
 use senate_machine::ipc::{Posted, Request, SessionSelector, ThreadReply};
 use serde::Deserialize;
 
 use crate::ffi::{AppCore, CoreError};
-
-/// The typed parent record a delegated child request carries
-/// (`feat/delegate-auth`); read here for display only.
-// TODO(delegate-auth): use `senate_core::meta::DELEGATION` and
-// `senate_core::Delegation` once they land.
-const DELEGATION: &str = "delegation";
-/// On a note in the parent's thread: the parent grant whose delegated
-/// authority is withdrawn, for every child it covered.
-const DELEGATION_REVOKED: &str = "delegation_revoked";
-/// On the parent's authorization note: what its chair may delegate.
-const DELEGATION_BUDGET: &str = "delegation_budget";
-/// On a note in the parent's thread, one per child delegated under it.
-const DELEGATION_USAGE: &str = "delegation_usage";
 
 /// Where a request stands on execution.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
@@ -129,6 +117,8 @@ pub struct ExecutionOutcome {
     pub duplicate: bool,
 }
 
+/// A delegated request's parent record, read leniently for display only:
+/// an older record without every field still shows.
 #[derive(Deserialize)]
 struct Delegation {
     parent: u64,
