@@ -313,6 +313,7 @@ pub(super) fn refusal(request: &Request) -> Option<IpcError> {
         | Request::BatchReceipt { .. }
         | Request::ActionReceipt { .. }
         | Request::DelegationPreview { .. }
+        | Request::DelegationCheck { .. }
         | Request::Thread { .. }
         // Governance reads, and opening or revising a proposal as itself.
         | Request::Proposals { .. }

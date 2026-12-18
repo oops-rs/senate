@@ -33,8 +33,13 @@ Before waking a worker or handing off a request, the
 bridge or A2A seat checks `GET /v1/committees/{committee}/delegation?seq={seq}`
 on the configured Senate server. The check sends the committee and event
 number with normal authentication. It returns only the current owner's
-event and grant IDs, seat, owner and expiry, or no permit. It contacts no
-additional service.
+event and grant IDs, seat, owner and expiry, or no permit. Before a chair
+files a delegated request or launches a worker for one, its daemon checks
+the parent the same way. It reads the parent thread and the committee's
+chair, and asks for the permit of the parent's grant. For a root with no
+grant, it also reads the preview. A retry of a lapsed delegation reads the
+committee log after the grant. All of these go to the configured Senate
+server. It contacts no additional service.
 
 ## Local session context
 

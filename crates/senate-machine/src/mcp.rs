@@ -188,31 +188,119 @@ struct CardParams {
 pub struct DelegationParams {
     /// Current committee of the chair.
     committee: String,
-    /// Root seq of a person-approved delegable request.
-    parent: u64,
+    /// Root seq of a person-approved delegable request. Always named:
+    /// left out, the reply lists the open requests to you to pick from.
+    #[serde(default)]
+    parent: Option<u64>,
 }
 
 impl DelegationParams {
+    fn committee(&self) -> Result<CommitteeId, String> {
+        self.committee
+            .trim()
+            .parse::<CommitteeId>()
+            .map_err(|e| e.to_string())
+    }
+
+    /// The parent, once named; zero names none.
+    fn parent(&self) -> Option<Seq> {
+        self.parent.filter(|p| *p != 0).map(Seq)
+    }
+
+    /// [`Request::DelegationCheck`]: checks the named parent, or refuses
+    /// with the candidates when none is named.
+    fn check(&self, session: SessionSelector) -> Result<Request, String> {
+        Ok(Request::DelegationCheck {
+            session,
+            committee: self.committee()?,
+            parent: self.parent(),
+        })
+    }
+
     fn command(
-        self,
+        &self,
         session: SessionSelector,
         worker: senate_core::SenatorName,
         body: String,
         id: EventId,
     ) -> Result<Request, String> {
-        if session == SessionSelector::default() || self.parent == 0 || body.trim().is_empty() {
+        let Some(parent) = self.parent() else {
+            return Err("delegation needs an explicit parent".into());
+        };
+        if session == SessionSelector::default() || body.trim().is_empty() {
             return Err("delegation needs a chair session, a parent root and a prompt".into());
         }
         Ok(Request::ThreadMutate {
             session,
-            committee: self
-                .committee
-                .parse::<CommitteeId>()
-                .map_err(|e| e.to_string())?,
-            thread: Seq(self.parent),
+            committee: self.committee()?,
+            thread: parent,
             id,
             operation: senate_core::api::ThreadOperation::Delegate { worker, body },
         })
+    }
+}
+
+/// The command id of one delegated filing: the attempt's UUIDv7, so a
+/// retry with the same attempt is the same command to the server.
+fn delegation_command_id(attempt: &str) -> Result<EventId, String> {
+    let uuid = uuid::Uuid::parse_str(attempt.trim())
+        .map_err(|_| format!("{attempt:?} is not an attempt id (a UUIDv7)"))?;
+    Ok(EventId::from_bytes(*uuid.as_bytes()))
+}
+
+/// What the chair is told to do next about a delegated filing.
+fn filing_next(result: &ipc::FilingResult, attempt: &str, locale: Locale) -> String {
+    use ipc::{AwaitingReason, DelegationOutcome, FilingResult};
+    match result {
+        FilingResult::Filed {
+            delegation: Some(DelegationOutcome::Assigned { .. }),
+            ..
+        } => locale
+            .pick(
+                "已在委派名额内提交：worker 不需要单独批准。",
+                "Filed in a delegation slot: the worker needs no approval of its own.",
+            )
+            .to_owned(),
+        FilingResult::Filed {
+            delegation: Some(DelegationOutcome::AwaitingApproval { reason, .. }),
+            ..
+        } => {
+            let why = match reason {
+                AwaitingReason::Exhausted => {
+                    locale.pick("委派名额已用完", "the delegation budget is used up")
+                }
+                _ => locale.pick(
+                    "服务器把它留给人来批准",
+                    "the server keeps it for a person",
+                ),
+            };
+            locale.pick(
+                format!("已提交，但没有名额（{why}）：它和普通请求一样，等你的人单独批准。"),
+                format!(
+                    "Filed without a slot ({why}): like an ordinary request, it waits for your person's own approval."
+                ),
+            )
+        }
+        FilingResult::Filed { .. } => locale
+            .pick(
+                "已提交；守护进程没有报告委派结果（版本较旧）。",
+                "Filed; the daemon did not report a delegation result (it is older).",
+            )
+            .to_owned(),
+        FilingResult::Denied { .. } => locale
+            .pick(
+                "什么都没提交，也没有退回成普通请求。",
+                "Nothing was filed, and nothing fell back to an ordinary request.",
+            )
+            .to_owned(),
+        FilingResult::Unknown { .. } => locale.pick(
+            format!(
+                "结果未知：可能已提交。用同样的参数和 attempt_id {attempt} 重试，会对上已存的回执，不会重复提交。"
+            ),
+            format!(
+                "Outcome unknown: it may be filed. Retry with the same arguments and attempt_id {attempt}; the retry reconciles with the stored receipt and never files twice."
+            ),
+        ),
     }
 }
 
@@ -227,6 +315,11 @@ pub struct AskParams {
     /// limit need a separate human decision.
     #[serde(default)]
     pub delegation: Option<DelegationParams>,
+    /// With `delegation`: reuse the UUIDv7 a reply gave, with the same
+    /// arguments, to retry after a lost reply without filing twice. Omit
+    /// for a new filing.
+    #[serde(default)]
+    pub attempt_id: Option<String>,
     /// Who to ask: `senator::codex`, `codex` or `senator::*`;
     /// comma-separated for several.
     pub to: String,
@@ -2346,23 +2439,127 @@ impl SenateMcp {
         Ok("Profile card updated.".into())
     }
 
+    /// Why delegating under `delegation` is refused now, in words, with
+    /// the candidates when no parent was named. Files nothing.
+    async fn delegation_refusal(&self, delegation: &DelegationParams) -> String {
+        let request = match delegation.check(self.selector.clone()) {
+            Ok(request) => request,
+            Err(e) => return e,
+        };
+        match self.call::<ipc::DelegationStanding>(&request).await {
+            Ok(standing) => format!(
+                "#{} is delegable: {} of {} slots left",
+                standing.parent, standing.remaining, standing.limit
+            ),
+            Err(ClientError::Remote(e)) => match e.denial {
+                Some(denial) => serde_json::to_string_pretty(&serde_json::json!({
+                    "message": e.message,
+                    "denial": denial,
+                }))
+                .unwrap_or(e.message),
+                None => e.message,
+            },
+            Err(e) => describe(e, self.locale),
+        }
+    }
+
+    /// File one delegated child, once, with the command id the attempt
+    /// names: a lost reply leaves it [`ipc::FilingResult::Unknown`], and a
+    /// retry with the same attempt returns what the server stored.
+    async fn file_delegated(
+        &self,
+        delegation: &DelegationParams,
+        worker: senate_core::SenatorName,
+        body: String,
+        attempt: &str,
+    ) -> Result<ipc::DelegatedFiling, String> {
+        use ipc::FilingResult;
+        let parent = delegation
+            .parent()
+            .ok_or("delegation needs an explicit parent")?;
+        let id = delegation_command_id(attempt)?;
+        let command = delegation.command(self.selector.clone(), worker.clone(), body, id)?;
+        let mut tries = 1;
+        let result = loop {
+            match self.call::<Posted>(&command).await {
+                Ok(posted) => {
+                    break FilingResult::Filed {
+                        request: posted.seq,
+                        duplicate: posted.duplicate,
+                        delegation: posted.delegation,
+                    };
+                }
+                Err(e) if tries < POST_ATTEMPTS && worth_retrying(&e) => {
+                    tracing::warn!("delegated filing failed ({e}); resending the same command");
+                    tries += 1;
+                }
+                // The daemon may have reached the server before failing,
+                // or never answered: the child may be stored.
+                Err(e @ (ClientError::Timeout | ClientError::Io(_) | ClientError::Protocol(_))) => {
+                    break FilingResult::Unknown {
+                        error: describe(e, self.locale),
+                    };
+                }
+                Err(ClientError::Remote(e)) if e.code == ipc::codes::SERVER => {
+                    break FilingResult::Unknown { error: e.message };
+                }
+                Err(ClientError::Remote(e)) => {
+                    break FilingResult::Denied {
+                        message: e.message,
+                        denial: e.denial.map(|d| *d),
+                    };
+                }
+                Err(e @ ClientError::Connect { .. }) => {
+                    break FilingResult::Denied {
+                        message: describe(e, self.locale),
+                        denial: None,
+                    };
+                }
+            }
+        };
+        Ok(ipc::DelegatedFiling {
+            next: filing_next(&result, attempt, self.locale),
+            attempt_id: attempt.to_owned(),
+            parent,
+            worker,
+            result,
+        })
+    }
+
     #[tool(name = "ask", description = ASK)]
     async fn ask(&self, params: Parameters<AskParams>) -> Result<String, String> {
         let p = params.0;
         let l = self.locale;
         if let Some(delegation) = p.delegation {
-            if !p.request || p.thread.is_some() || p.refs.is_some() {
-                return Err("delegation requires a new request without refs".into());
+            if p.thread.is_some() {
+                return Err(l
+                    .pick(
+                        "delegation 会在父请求下提交一个新的子请求，不能在已有 thread 里追问。追问请去掉 delegation；要给 worker 新的工作，去掉 thread 另提交一个。",
+                        "Delegation files a new child request under its parent; it cannot follow up in a thread. Follow up without `delegation`, or drop `thread` to file a new child.",
+                    )
+                    .into());
             }
-            let posted = self
-                .append(delegation.command(
-                    self.selector.clone(),
-                    parse_senator(&p.to)?,
-                    p.body,
-                    EventId::new(),
-                )?)
+            if !p.request || p.refs.is_some() {
+                return Err(l
+                    .pick(
+                        "delegation 需要 request=true，且不带 refs。",
+                        "Delegation needs request=true and no refs.",
+                    )
+                    .into());
+            }
+            let worker = parse_senator(&p.to)?;
+            if delegation.parent().is_none() {
+                return Err(self.delegation_refusal(&delegation).await);
+            }
+            let attempt = p.attempt_id.unwrap_or_else(ipc::new_spawn_attempt_id);
+            let filing = self
+                .file_delegated(&delegation, worker, p.body, &attempt)
                 .await?;
-            return serde_json::to_string_pretty(&posted).map_err(|e| e.to_string());
+            let text = serde_json::to_string_pretty(&filing).map_err(|e| e.to_string())?;
+            return match filing.result {
+                ipc::FilingResult::Filed { .. } => Ok(text),
+                _ => Err(text),
+            };
         }
         let refs = p.refs.map(|r| Refs {
             path: r.path,
@@ -3677,10 +3874,9 @@ impl SenateMcp {
         let request = match params.0 {
             SpawnParams::Spawn(mut args) => {
                 if let Some(delegation) = args.delegation.take() {
-                    if delegation.committee != args.committee
+                    if delegation.committee.trim() != args.committee.trim()
                         || args.chair
                         || args.secretary
-                        || delegation.parent == 0
                     {
                         return Err("delegate to an ordinary worker in the parent committee".into());
                     }
@@ -3689,15 +3885,39 @@ impl SenateMcp {
                         .take()
                         .filter(|s| !s.trim().is_empty())
                         .ok_or("delegation requires a prompt")?;
+                    // Before anything is launched: the parent is named and
+                    // its grant recorded and active now. Otherwise nothing
+                    // starts, and the chair is told why.
+                    if delegation.parent().is_none() {
+                        return Err(self.delegation_refusal(&delegation).await);
+                    }
+                    let check = delegation.check(self.selector.clone())?;
+                    if let Err(e) = self.call::<ipc::DelegationStanding>(&check).await {
+                        let why = match e {
+                            ClientError::Remote(e) => match e.denial {
+                                Some(denial) => serde_json::to_string_pretty(&serde_json::json!({
+                                    "message": e.message,
+                                    "denial": denial,
+                                }))
+                                .unwrap_or(e.message),
+                                None => e.message,
+                            },
+                            e => describe(e, self.locale),
+                        };
+                        return Err(self.locale.pick(
+                            format!("这次调用没有启动任何会话：{why}"),
+                            format!("This call launched nothing: {why}"),
+                        ));
+                    }
+                    // Reuse the timestamp and random bits of this UUIDv7
+                    // across retries, without hashing predictable slot data:
+                    // the same attempt is the same launch and the same child.
                     let attempt = args
                         .attempt_id
-                        .get_or_insert_with(ipc::new_spawn_attempt_id);
-                    // Reuse the timestamp and random bits of this UUIDv7
-                    // across retries, without hashing predictable slot data.
-                    let uuid =
-                        uuid::Uuid::parse_str(attempt).map_err(|_| "invalid spawn attempt")?;
-                    let id = EventId::from_bytes(*uuid.as_bytes());
-                    child = Some((delegation, body, id));
+                        .get_or_insert_with(ipc::new_spawn_attempt_id)
+                        .clone();
+                    delegation_command_id(&attempt)?;
+                    child = Some((delegation, body, attempt));
                 }
                 launch_request(session, *args, self.locale)?
             }
@@ -3728,16 +3948,19 @@ impl SenateMcp {
             client.call(&request).await
         }
         .map_err(|error| describe(error, self.locale))?;
-        if let Some((delegation, body, id)) = child {
-            if reply.committee.as_str() != delegation.committee {
+        if let Some((delegation, body, attempt)) = child {
+            if reply.committee.as_str() != delegation.committee.trim() {
                 return Err("spawn returned another committee, no prompt sent".into());
             }
-            let command =
-                delegation.command(self.selector.clone(), reply.senator.clone(), body, id)?;
-            let posted = self.append(command).await.map_err(|e| {
-                format!("{} started, child request unconfirmed: {e}", reply.senator)
-            })?;
-            reply.request = Some(posted.seq);
+            // The session runs whatever becomes of its brief: the reply
+            // says so rather than failing the launch.
+            let filing = self
+                .file_delegated(&delegation, reply.senator.clone(), body, &attempt)
+                .await?;
+            if let ipc::FilingResult::Filed { request, .. } = &filing.result {
+                reply.request = Some(*request);
+            }
+            reply.child = Some(filing);
         }
         serde_json::to_string_pretty(&reply).map_err(|error| error.to_string())
     }
@@ -6458,6 +6681,7 @@ mod tests {
         let text = server
             .ask(Parameters(AskParams {
                 delegation: None,
+                attempt_id: None,
                 to: "senator::claude".into(),
                 body: "which header?".into(),
                 refs: None,
@@ -6507,6 +6731,57 @@ mod tests {
         (path, seen)
     }
 
+    /// A mock daemon (no server): answers each request with what
+    /// `answer` makes of it, a whole reply line, and records it.
+    fn scripted_daemon(
+        dir: &std::path::Path,
+        answer: impl Fn(&serde_json::Value, usize) -> serde_json::Value + Send + Sync + 'static,
+    ) -> (
+        PathBuf,
+        std::sync::Arc<std::sync::Mutex<Vec<serde_json::Value>>>,
+    ) {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let path = dir.join("bridge.sock");
+        let listener = crate::local::Listener::bind(&path).unwrap();
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::<serde_json::Value>::new()));
+        let log = seen.clone();
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let (r, mut w) = stream.into_split();
+                let mut lines = BufReader::new(r).lines();
+                let Ok(Some(line)) = lines.next_line().await else {
+                    continue;
+                };
+                let request: serde_json::Value = serde_json::from_str(&line).unwrap();
+                let reply = {
+                    let mut log = log.lock().unwrap();
+                    log.push(request.clone());
+                    answer(&request, log.len())
+                };
+                let _ = w.write_all(format!("{reply}\n").as_bytes()).await;
+            }
+        });
+        (path, seen)
+    }
+
+    fn standing(parent: u64) -> serde_json::Value {
+        serde_json::json!({"ok": true, "result": {
+            "committee":"refund-v2","parent":parent,"grant":parent + 1,"limit":8,"used":0,
+            "remaining":8,"expires_at":"2030-01-01T00:00:00Z"}})
+    }
+
+    fn chair_mcp(path: PathBuf) -> SenateMcp {
+        SenateMcp::new(
+            path,
+            SessionSelector {
+                session_id: Some("lead-session".into()),
+                claude_pid: None,
+            },
+        )
+    }
+
+    /// Mock daemon. Spawn checks the parent before launching, then files
+    /// the prompt as the one scoped thread command; ask files the same.
     #[tokio::test]
     async fn delegation_spawn_and_ask_issue_only_scoped_thread_commands() {
         if crate::testenv::code_identity() {
@@ -6514,40 +6789,47 @@ mod tests {
         }
         use serde_json::json;
         let dir = tempfile::tempdir().unwrap();
-        let (path, seen) = recording_daemon(
-            dir.path(),
-            json!({
+        let (path, seen) = scripted_daemon(dir.path(), |req, _| match req["op"].as_str() {
+            Some("delegation_check") => standing(7),
+            _ => json!({"ok": true, "result": {
                 "committee":"refund-v2","senator":"worker","session_id":"worker-session",
-                "seq":17,"to":["senator::worker"],"duplicate":false
-            }),
-        );
-        let server = SenateMcp::new(
-            path,
-            SessionSelector {
-                session_id: Some("lead-session".into()),
-                claude_pid: None,
-            },
-        );
+                "seq":17,"to":["senator::worker"],"duplicate":false,
+                "delegation":{"state":"assigned","parent":7,"slot":0,"limit":8,"remaining":7,
+                    "expires_at":"2030-01-01T00:00:00Z"}}}),
+        });
+        let server = chair_mcp(path);
         let delegation = json!({"committee":"refund-v2","parent":7});
         let spawn = serde_json::from_value(
             json!({"action":"spawn","committee":"refund-v2","cwd":dir.path(),
             "runtime":"codex","prompt":"test GUI","delegation":delegation}),
         )
         .unwrap();
-        let reply = server.spawn(Parameters(spawn)).await.unwrap();
-        assert_eq!(
-            serde_json::from_str::<serde_json::Value>(&reply).unwrap()["request"],
-            17
-        );
+        let reply: serde_json::Value =
+            serde_json::from_str(&server.spawn(Parameters(spawn)).await.unwrap()).unwrap();
+        assert_eq!(reply["request"], 17);
+        assert_eq!(reply["child"]["filing"], "filed");
+        assert_eq!(reply["child"]["delegation"]["state"], "assigned");
         let ask = serde_json::from_value(
             json!({"request":true,"to":"worker","body":"test GUI","delegation":delegation}),
         )
         .unwrap();
-        server.ask(Parameters(ask)).await.unwrap();
+        let filed: serde_json::Value =
+            serde_json::from_str(&server.ask(Parameters(ask)).await.unwrap()).unwrap();
+        assert_eq!(filed["filing"], "filed");
+        assert_eq!(filed["delegation"]["slot"], 0);
         let seen = seen.lock().unwrap();
-        assert_eq!(seen.len(), 3);
-        assert!(seen[0]["prompt"].is_null());
-        for req in &seen[1..] {
+        let ops: Vec<_> = seen.iter().map(|r| r["op"].as_str().unwrap()).collect();
+        assert_eq!(
+            ops,
+            [
+                "delegation_check",
+                "spawn",
+                "thread_mutate",
+                "thread_mutate"
+            ]
+        );
+        assert!(seen[1]["prompt"].is_null());
+        for req in &seen[2..] {
             let Request::ThreadMutate {
                 thread, operation, ..
             } = serde_json::from_value(req.clone()).unwrap()
@@ -6560,6 +6842,213 @@ mod tests {
                 json!({"action":"delegate","worker":"worker","body":"test GUI"})
             );
         }
+    }
+
+    /// Mock daemon. Today's reproduction: a chair spawns with delegation
+    /// before the person authorized the parent. Nothing launches, and the
+    /// chair is told the command its person runs.
+    #[tokio::test]
+    async fn spawn_before_the_grant_launches_nothing_and_offers_the_grant() {
+        if crate::testenv::code_identity() {
+            return;
+        }
+        use serde_json::json;
+        let dir = tempfile::tempdir().unwrap();
+        let (path, seen) = scripted_daemon(dir.path(), |_, _| {
+            json!({"ok": false, "error": {"code":"delegation_denied",
+                "message":"#6749 has no recorded delegation grant. Nothing was filed.",
+                "denial":{"reason":"missing","parent":6749,
+                    "offer":"senate thread authorize 6749 --committee refund-v2"}}})
+        });
+        let server = chair_mcp(path);
+        let spawn = serde_json::from_value(json!({"action":"spawn","committee":"refund-v2",
+            "cwd":dir.path(),"runtime":"codex","prompt":"brief",
+            "delegation":{"committee":"refund-v2","parent":6749}}))
+        .unwrap();
+        let refused = server.spawn(Parameters(spawn)).await.unwrap_err();
+        assert!(
+            refused.starts_with("This call launched nothing"),
+            "{refused}"
+        );
+        assert!(
+            refused.contains("senate thread authorize 6749"),
+            "{refused}"
+        );
+        assert!(refused.contains("\"reason\": \"missing\""), "{refused}");
+        let ops: Vec<_> = seen
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|r| r["op"].clone())
+            .collect();
+        assert_eq!(ops, [json!("delegation_check")], "no spawn, no filing");
+    }
+
+    /// Mock daemon. The session launched, then the filing's reply was lost:
+    /// the spawn still succeeds and says the brief's outcome is unknown,
+    /// and a retry with the attempt sends the same launch and command ids.
+    #[tokio::test]
+    async fn a_lost_filing_after_launch_is_unknown_and_retries_with_the_same_ids() {
+        if crate::testenv::code_identity() {
+            return;
+        }
+        use serde_json::json;
+        let dir = tempfile::tempdir().unwrap();
+        let (path, seen) = scripted_daemon(dir.path(), |req, n| match req["op"].as_str() {
+            Some("delegation_check") => standing(7),
+            Some("spawn") => json!({"ok": true, "result": {"committee":"refund-v2",
+                "senator":"worker","session_id":"worker-session"}}),
+            // The first filing: the daemon could not hear back from the server.
+            _ if n == 3 => json!({"ok": false, "error": {"code":"server",
+                "message":"could not reach the Senate server: connection reset"}}),
+            _ => json!({"ok": true, "result": {"committee":"refund-v2","seq":17,
+                "to":["senator::worker"],"duplicate":true,
+                "delegation":{"state":"assigned","parent":7,"slot":0,
+                    "expires_at":"2030-01-01T00:00:00Z"}}}),
+        });
+        let server = chair_mcp(path);
+        let args = json!({"action":"spawn","committee":"refund-v2","cwd":dir.path(),
+            "runtime":"codex","prompt":"brief","delegation":{"committee":"refund-v2","parent":7}});
+        let first: serde_json::Value = serde_json::from_str(
+            &server
+                .spawn(Parameters(serde_json::from_value(args.clone()).unwrap()))
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(first["senator"], "worker", "the launch is reported");
+        assert!(first["request"].is_null(), "no request is claimed");
+        assert_eq!(first["child"]["filing"], "unknown");
+        let attempt = first["child"]["attempt_id"].as_str().unwrap().to_owned();
+        assert!(first["child"]["next"].as_str().unwrap().contains(&attempt));
+
+        let mut retry = args;
+        retry["attempt_id"] = json!(attempt);
+        let second: serde_json::Value = serde_json::from_str(
+            &server
+                .spawn(Parameters(serde_json::from_value(retry).unwrap()))
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(second["request"], 17);
+        assert_eq!(second["child"]["duplicate"], true);
+        let seen = seen.lock().unwrap();
+        let of = |op: &str| -> Vec<serde_json::Value> {
+            seen.iter().filter(|r| r["op"] == op).cloned().collect()
+        };
+        let spawns = of("spawn");
+        assert_eq!(spawns[0]["attempt_id"], spawns[1]["attempt_id"]);
+        let filings = of("thread_mutate");
+        assert_eq!(filings.len(), 2);
+        assert_eq!(
+            filings[0]["id"], filings[1]["id"],
+            "one command, sent twice"
+        );
+    }
+
+    /// Mock daemon. Ask with delegation: an unnamed parent is never
+    /// inferred, a follow-up in a thread is pointed elsewhere, a denial is
+    /// an error that files nothing, and a retry keeps its command id.
+    #[tokio::test]
+    async fn delegated_ask_needs_a_named_parent_and_reports_each_outcome() {
+        if crate::testenv::code_identity() {
+            return;
+        }
+        use serde_json::json;
+        let dir = tempfile::tempdir().unwrap();
+        let (path, seen) = scripted_daemon(dir.path(), |req, _| {
+            match (
+                req["op"].as_str(),
+                req["parent"].is_null(),
+                req["thread"].as_u64(),
+            ) {
+                (Some("delegation_check"), true, _) => json!({"ok": false, "error": {
+                    "code":"delegation_denied","message":"Delegation needs an explicit `parent`",
+                    "denial":{"reason":"parent_required","candidates":[
+                        {"parent":6749,"title":"H1","standing":{"state":"offerable",
+                            "offer":"senate thread authorize 6749 --committee refund-v2"}},
+                        {"parent":6797,"title":"approval UX","standing":{"state":"delegable","remaining":6}}]}}}),
+                (Some("thread_mutate"), _, Some(6749)) => json!({"ok": false, "error": {
+                    "code":"delegation_denied","message":"#6749's delegation (grant #6760) was revoked. Nothing was filed.",
+                    "denial":{"reason":"revoked","parent":6749}}}),
+                (Some("thread_mutate"), _, _) => json!({"ok": true, "result": {
+                    "committee":"refund-v2","seq":6830,"to":["senator::worker"],"duplicate":false,
+                    "delegation":{"state":"awaiting_approval","parent":6797,"reason":"exhausted"}}}),
+                _ => json!({"ok": false, "error": {"code":"bad_request","message":"unexpected"}}),
+            }
+        });
+        let server = chair_mcp(path);
+        let ask =
+            |v: serde_json::Value| Parameters(serde_json::from_value::<AskParams>(v).unwrap());
+
+        let unnamed = server
+            .ask(ask(json!({"request":true,"to":"worker","body":"b",
+                "delegation":{"committee":"refund-v2"}})))
+            .await
+            .unwrap_err();
+        assert!(
+            unnamed.contains("parent_required")
+                && unnamed.contains("6749")
+                && unnamed.contains("6797"),
+            "{unnamed}"
+        );
+
+        let follow_up = server
+            .ask(ask(
+                json!({"request":true,"to":"worker","body":"b","thread":6811,
+                "delegation":{"committee":"refund-v2","parent":6797}}),
+            ))
+            .await
+            .unwrap_err();
+        assert!(
+            follow_up.contains("cannot follow up in a thread"),
+            "{follow_up}"
+        );
+
+        let denied: serde_json::Value = serde_json::from_str(
+            &server
+                .ask(ask(json!({"request":true,"to":"worker","body":"b",
+                    "delegation":{"committee":"refund-v2","parent":6749}})))
+                .await
+                .unwrap_err(),
+        )
+        .unwrap();
+        assert_eq!(denied["filing"], "denied");
+        assert_eq!(denied["denial"]["reason"], "revoked");
+        assert!(
+            denied["next"]
+                .as_str()
+                .unwrap()
+                .contains("nothing fell back")
+        );
+
+        let attempt = "019b3c3e-7d1a-7c00-8000-000000000001";
+        let waiting: serde_json::Value = serde_json::from_str(
+            &server
+                .ask(ask(
+                    json!({"request":true,"to":"worker","body":"b","attempt_id":attempt,
+                    "delegation":{"committee":"refund-v2","parent":6797}}),
+                ))
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(waiting["filing"], "filed");
+        assert_eq!(waiting["delegation"]["state"], "awaiting_approval");
+        assert_eq!(waiting["attempt_id"], attempt);
+        assert!(waiting["next"].as_str().unwrap().contains("own approval"));
+
+        let seen = seen.lock().unwrap();
+        let ops: Vec<_> = seen.iter().map(|r| r["op"].as_str().unwrap()).collect();
+        assert_eq!(ops, ["delegation_check", "thread_mutate", "thread_mutate"]);
+        assert_eq!(
+            seen[2]["id"],
+            json!(EventId::from_bytes(
+                *uuid::Uuid::parse_str(attempt).unwrap().as_bytes()
+            )),
+            "the attempt names the command"
+        );
     }
 
     /// `ask` with `thread` follows up in that thread (an opener asking for
@@ -6580,6 +7069,7 @@ mod tests {
         let text = server
             .ask(Parameters(AskParams {
                 delegation: None,
+                attempt_id: None,
                 to: "codex".into(),
                 body: "Please also cover the retry path.".into(),
                 refs: None,
@@ -6602,6 +7092,7 @@ mod tests {
         let err = server
             .ask(Parameters(AskParams {
                 delegation: None,
+                attempt_id: None,
                 to: "ledger::codex".into(),
                 body: "?".into(),
                 refs: None,
@@ -7282,6 +7773,7 @@ mod tests {
             intended: None,
             notes: Vec::new(),
             unseen_escalation: None,
+            delegation: None,
         };
         assert_eq!(recipient_notes(&posted, Locale::En), "");
         posted.notes = vec![
@@ -7403,6 +7895,7 @@ mod tests {
             intended: Some("/acme::senate::senator::claude".parse().unwrap()),
             notes: Vec::new(),
             unseen_escalation: None,
+            delegation: None,
         };
         let receipt = |posted: &Posted| {
             answered(

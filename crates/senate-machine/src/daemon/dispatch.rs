@@ -982,6 +982,9 @@ impl Shared {
             ),
             Request::DelegationPreview{committee,thread} =>
                 wrap(on_heap(||self.api.delegation_preview(&committee,thread)).await.map_err(server_error)),
+            Request::DelegationCheck { session, committee, parent } => wrap(
+                on_heap(|| self.on_delegation_check(&session, committee, parent)).await,
+            ),
             Request::Thread {
                 session,
                 committee,
