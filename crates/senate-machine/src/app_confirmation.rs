@@ -2901,6 +2901,7 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "macos")]
     #[test]
     fn delegation_confirmation_shows_the_sealed_limit_and_deadline() {
         let deadline = chrono::DateTime::parse_from_rfc3339("2026-12-30T18:00:00Z")

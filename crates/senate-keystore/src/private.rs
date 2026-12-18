@@ -9,6 +9,7 @@ use anyhow::{Context, ensure};
 use serde::{Serialize, de::DeserializeOwned};
 
 fn dir_builder() -> std::fs::DirBuilder {
+    #[cfg_attr(not(unix), allow(unused_mut))]
     let mut builder = std::fs::DirBuilder::new();
     #[cfg(unix)]
     std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
