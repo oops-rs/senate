@@ -209,7 +209,10 @@ pub(crate) fn request_effect(request: &Request) -> RequestEffect {
                 ipc::CommitteeVisibilityOp::MakePublic | ipc::CommitteeVisibilityOp::AddMember { .. },
             ..
         } => Presence,
-        Request::CommitteeVisibility { .. } | Request::CommitteeSeatPolicy { .. } => SessionOrRead,
+        Request::CommitteeVisibility { .. }
+        | Request::CommitteeSeatPolicy { .. }
+        | Request::Presence { .. }
+        | Request::BotSeats { .. } => SessionOrRead,
 
         Request::VerifyHostOperator
         | Request::OpenCommittee { .. }

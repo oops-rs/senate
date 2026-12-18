@@ -78,6 +78,8 @@ no sleeping agents and never triggers delivery or task acceptance.
 | `senate update` | `github.com`, `api.github.com`, release downloads | You run `senate update` | Manual only |
 | `install.sh` / `install.ps1` | `github.com` release downloads | You run the installer | Manual only |
 | Remote Senate server | your `server_url` | Team profile, including CLI committee previews through the daemon | Off (solo profile is loopback) |
+| Setup credential check (`GET /v1/me`) | your `--server` or `server_url` | You confirm `senate setup` on a profile with a stored token | Manual only |
+| Setup device login | your `--server` or `server_url` | You confirm `senate setup` and no valid token is stored | Manual only |
 | A2A senators | each configured agent URL | Daemon running with `[[a2a_senators]]` or `[[a2a_secretaries]]` | Off |
 | Built-in Speaker model | your `[model]` provider | Server / hosting Senate with `[model]` set | Off |
 | Speaker work runner | git remote, `gh` (GitHub API), your model gateway | A work order runs | Off |
@@ -120,6 +122,15 @@ Senate name. A selected session can also trigger a read of its current
 identity and alias. Preview does not post a duty, bind the directory,
 create a committee or reserve a name. Repository analysis stays local
 during preview. The CLI does not contact a separate identity service.
+
+### `senate setup` sign-in
+
+- **Host:** `--server <url>`, or the profile's `server_url`. With neither, setup falls back to a built-in default host and warns that this is deprecated; pass `--server`. HTTPS only, except plain HTTP on a loopback host. Redirects are refused, so a credential reaches only the host you named.
+- **Trigger:** a confirmed `senate setup` with `--server`, `--team`, `--duty` or `--commons`, or plain `senate setup` on an enrolled profile (`server_url` with `[agent] team`, or the built-in host). A profile without `server_url` never signs in.
+- **Sent:** with a stored token, one `GET /v1/me` bearing it, to check it still names your `person`. Without a valid token, device login: `POST /v1/device/start` with an empty body, the browser opens `/v1/device/verify?request=…`, then `POST /v1/device/claim` every 2 seconds for up to 5 minutes with the request ID, device secret and expected person. Setup checks the new token with `GET /v1/me` and writes `person`, `token` and `server_url`.
+- **Avoid:** `--preview` and `--config-only` make no network calls. Use `senate setup --local` for a standalone profile.
+
+`senate join <committee>` on a profile with a team, `[agent] workspace_duties` or `workspace_analysis = true` reads the directory name, languages and modules locally, infers a seat duty and posts it to the committee. Setup says so before you confirm. Turn it off with `[agent] workspace_analysis = false` or `senate join --no-duty`.
 
 ### A2A senators
 

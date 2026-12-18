@@ -234,6 +234,33 @@ Connect your local coding agents to an existing team Senate:
    senate status
    ```
 
+#### Sign in with `senate setup --server`
+
+If the team server supports device login, setup can write the profile for you:
+
+```sh
+senate setup --server https://senate.example.com --team QA --preview
+senate setup --server https://senate.example.com --team QA
+```
+
+Setup reuses a stored token after checking it with `GET /v1/me`. Otherwise
+it opens the browser for device login and writes `person`, `token` and
+`server_url`. It then installs the service and runs doctor. `--preview`
+and `--config-only` (change only `--team` or `--duty`) make no network
+calls. Without `--server` or a `server_url`, setup falls back to a built-in
+host and prints a deprecation warning. See
+[Privacy](privacy.md#senate-setup-sign-in).
+
+With a team or `[agent] workspace_duties`, `senate join <committee>` reads
+the directory name, languages and modules locally, infers a seat duty and
+posts it. Setup says so before you confirm. Turn it off with
+`[agent] workspace_analysis = false` or `senate join --no-duty`. Setup
+keeps an existing `workspace_analysis` value and never writes one.
+
+Migration: profiles enrolled with `--commons` keep working without signing
+in again. Setup reuses their token and keeps every key. New installs should
+pass `--server <url>`.
+
 ### Mode 3: Deploy a Shared Team Server
 
 Host a central deliberation server for your organization:

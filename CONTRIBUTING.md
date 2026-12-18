@@ -39,6 +39,15 @@ cargo build --locked -p senate -p senated --bin senate --bin senated
 cargo test --locked --workspace --no-fail-fast -- --test-threads=4
 ```
 
+The [embedder examples](examples) are separate workspaces. CI formats and tests them too. Run them after you change a public API.
+
+```sh
+cargo fmt --check --manifest-path examples/kernel-consumer/Cargo.toml
+cargo fmt --check --manifest-path examples/assembly-consumer/Cargo.toml
+cargo test --locked --manifest-path examples/kernel-consumer/Cargo.toml
+cargo test --locked --manifest-path examples/assembly-consumer/Cargo.toml
+```
+
 For tests that launch subprocesses, use temporary homes and the [test environment helpers](crates/senate-machine/src/testenv.rs). An inherited hook or socket can send test traffic to a real session. The [release guide](docs/release.md) lists additional checks that require installed harnesses. Report which ran and which skipped.
 
 For [ACP](docs/acp-migration.md) or [context](docs/context.md) changes, check the

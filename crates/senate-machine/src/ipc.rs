@@ -46,6 +46,8 @@
 //! | `join_as` | `session`, `committee`, `senator` | [`JoinReply`] |
 //! | `join` | `session`, `committee` | [`JoinReply`] |
 //! | `set_committee_seat` | `committee`, `senator`, `action`, `id`, `acted_by?` | [`CommitteeSeatInfo`](senate_core::api::CommitteeSeatInfo) |
+//! | `presence` | `committee` | [`PresencePage`](senate_core::api::PresencePage) |
+//! | `bot_seats` | `committee` | [`ExternalBotSeatsPage`](senate_core::api::ExternalBotSeatsPage) |
 //! | `search` | `session`, `query`, `limit?`, `committee?` | [`SearchReply`] |
 //! | `post` | `session`, `body`, `proposal?`, `committee?`, `id?` | [`Posted`] |
 //! | `brief` | `session`, `committee?` | [`Brief`](senate_core::Brief) |
@@ -2210,6 +2212,16 @@ pub enum Request {
     },
     /// Read a committee's effective seat admission & duplicate-duty policy.
     CommitteeSeatPolicy {
+        committee: CommitteeId,
+    },
+    /// Each agent's presence on a committee of the Senate this machine
+    /// serves (`senate senator list --offline`, `senate senator cleanup`).
+    Presence {
+        committee: CommitteeId,
+    },
+    /// The external bots seated on a committee of the Senate this machine
+    /// serves (`senate committee bots`).
+    BotSeats {
         committee: CommitteeId,
     },
     /// Set or clear (`policy: None`) a committee's runtime seat policy override.
@@ -5412,6 +5424,29 @@ mod tests {
     fn requests_are_tagged_by_op() {
         let r: Request = serde_json::from_str(r#"{"op":"ping"}"#).unwrap();
         assert_eq!(r, Request::Ping);
+        let dev: CommitteeId = "dev".parse().unwrap();
+        for (op, request) in [
+            (
+                "presence",
+                Request::Presence {
+                    committee: dev.clone(),
+                },
+            ),
+            ("bot_seats", Request::BotSeats { committee: dev }),
+        ] {
+            let json = serde_json::to_value(&request).unwrap();
+            assert_eq!(json, serde_json::json!({"op": op, "committee": "dev"}));
+            assert_eq!(serde_json::from_value::<Request>(json).unwrap(), request);
+        }
+        // What a daemon without an op answers (`unreadable request: …`),
+        // and what the CLI names as an older daemon.
+        let unknown = serde_json::from_str::<Request>(r#"{"op":"no_such_op","committee":"dev"}"#)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            unknown.contains("unknown variant `no_such_op`"),
+            "{unknown}"
+        );
         let r: Request = serde_json::from_str(
             r#"{"op":"answer","session":{"session_id":"s"},"thread":118,"body":"b","extra":1}"#,
         )

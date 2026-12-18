@@ -50,6 +50,17 @@ impl WorkspaceConfig {
     }
 }
 
+/// Whether `senate join` to a named committee infers a seat duty from the
+/// directory and posts it.
+pub(super) fn analyzes(server_url: &str, agent: &AgentDefaults) -> bool {
+    agent.workspace_analysis.unwrap_or_else(|| {
+        // Deprecated: the built-in host alone turns analysis on.
+        server_url.trim_end_matches('/') == commons::DEFAULT_SERVER
+            || agent.team.is_some()
+            || !agent.workspace_duties.is_empty()
+    })
+}
+
 fn valid(s: &str) -> bool {
     !s.trim().is_empty() && s.chars().count() <= 300 && !s.chars().any(char::is_control)
 }
@@ -80,13 +91,16 @@ pub(super) fn join(
     let cfg = WorkspaceConfig::load(&paths.config())?;
     let locale = cfg.locale;
     let defaults = &cfg.agent;
-    let analyze = opts.refresh_duty
-        || (committee.is_some()
-            && defaults.workspace_analysis.unwrap_or_else(|| {
-                cfg.server_url.trim_end_matches('/') == commons::DEFAULT_SERVER
-                    || defaults.team.is_some()
-                    || !defaults.workspace_duties.is_empty()
-            }));
+    let analyze = opts.refresh_duty || (committee.is_some() && analyzes(&cfg.server_url, defaults));
+    if analyze && !opts.refresh_duty && !analyzes("", defaults) {
+        eprintln!(
+            "{}",
+            locale.pick(
+                "senate：仓库分析仅因 server_url 为内置默认地址而开启，此隐式默认已弃用。保留请在 senate.toml 设置 [agent] workspace_analysis = true，关闭请设为 false。",
+                "senate: repository analysis is on only because server_url is the built-in host. This implicit default is deprecated: set [agent] workspace_analysis = true in senate.toml to keep it, or false to turn it off."
+            )
+        );
+    }
     if let Some(owner) = &opts.owner {
         ensure!(
             cfg.person.as_ref() == Some(owner) || opts.preview,

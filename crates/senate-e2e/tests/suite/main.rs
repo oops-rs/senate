@@ -39,6 +39,7 @@ mod membership;
 mod memory;
 mod nested;
 mod no_chat;
+mod offline_seats;
 mod parent_child;
 mod parent_memory;
 mod qualified;

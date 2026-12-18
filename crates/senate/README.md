@@ -18,10 +18,11 @@ Build this checkout with `cargo build --locked -p senate`. The native commands
 do not load Commons source files or a Python environment. Install a compatible
 `senated` next to the CLI or on PATH for local session operations.
 
-Run `senate setup --commons --team QA --preview` to inspect the plan. Remove
-`--preview` to verify the existing profile or sign in through the browser,
-then install the client integrations and service. The configured server must
-support device login for first use. For an existing profile, use
+Run `senate setup --server <url> --team QA --preview` to inspect the plan.
+Remove `--preview` to verify the existing profile or sign in through the
+browser, then install the client integrations and service. The server must
+support device login for first use. `--commons` without `--server` uses the
+built-in host and is deprecated. For an existing profile, use
 `senate setup --config-only --team QA` to change only the local defaults.
 `senate setup --local` keeps the standalone setup path.
 
@@ -36,9 +37,10 @@ senate senator list --offline
 senate senator cleanup --offline --older-than 24h
 ```
 
-The Commons server or `[agent].workspace_analysis = true` enables analysis
-on named joins. The CLI considers the explicit duty, a directory rule,
-the profile duty and inferred capabilities in order. The built-in
+A team, `[agent].workspace_duties`, `[agent].workspace_analysis = true` or
+(deprecated) the built-in host enables analysis on named joins. The CLI
+considers the explicit duty, a directory rule, the profile duty and
+inferred capabilities in order. The built-in
 `api-test` rule covers API test generation, debugging and execution.
 To override a rule, set an exact directory name in the user profile:
 
