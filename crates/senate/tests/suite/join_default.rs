@@ -135,6 +135,23 @@ fn preview_preserves_bindings_and_join_checks_the_local_owner() {
         assert_eq!(snapshot(&wd), before);
         assert_eq!(std::fs::read_to_string(&config).unwrap(), profile);
     }
+    // Only the built-in host turning analysis on is deprecated.
+    let host = "server_url='https://commons.wenext.technology'";
+    for (profile, note) in [
+        (host.to_owned(), true),
+        (format!("{host}\n[agent]\nworkspace_analysis=true"), false),
+        ("[agent]\nteam='QA'".to_owned(), false),
+    ] {
+        std::fs::write(&config, &profile).unwrap();
+        let out = join(&["join", "fresh", "--preview", "--alias", "reviewer"]);
+        assert!(ok(&out).contains("接口自动化"), "{out:?}");
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(
+            err.contains("implicit default is deprecated"),
+            note,
+            "{err}"
+        );
+    }
     for profile in ["person=[", "[agent]\nworkspace_analysis='yes'"] {
         std::fs::write(&config, profile).unwrap();
         for args in [&["join", "fresh"][..], &["join", "fresh", "--preview"]] {
