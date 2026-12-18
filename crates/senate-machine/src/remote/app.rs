@@ -110,7 +110,9 @@ pub(crate) fn required_scope(request: &Request) -> Option<AppScope> {
         | Request::Docket { .. }
         | Request::DeskItem { .. }
         | Request::Conference(
-            crate::ipc::ConferenceRequest::List { .. } | crate::ipc::ConferenceRequest::Get { .. },
+            crate::ipc::ConferenceRequest::List { .. }
+                | crate::ipc::ConferenceRequest::Get { .. }
+                | crate::ipc::ConferenceRequest::Read { .. },
         )
         | Request::Search { .. }
         | Request::Brief { .. }

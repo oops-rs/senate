@@ -1215,3 +1215,166 @@ async fn only_timely_unanimous_conference_approval_closes_and_indexes_the_review
         }));
     }
 }
+
+/// The reported room: two agents of one person, each holding a chair seat,
+/// and no person speaking. The floor counts `to` as a mention, so the first
+/// addressed post spends round 0's single hop; every later post addressed
+/// to the peer is stored with no push target, because only a person's
+/// post opens a round. The room's events route serves an attendee only the
+/// events after a seq, refuses a non-attendee, and replays after adjourning.
+#[tokio::test]
+async fn agent_only_room_spends_its_one_hop_and_reads_incrementally() {
+    let server = TestServer::start().await;
+    let senate = cid("senate");
+    let commons = cid("commons");
+    setup_committee_with_chair(&server, &senate, BOB, "bob", "bob").await;
+    setup_committee_with_chair(&server, &commons, BOB, "bob", "bob").await;
+    let conf: ConferenceSummary = server
+        .request(Method::POST, conferences_path(), ALICE)
+        .json(&CreateConferenceRequest {
+            profile: None,
+            review: Default::default(),
+            topic: "Joint report".into(),
+            seats: vec![
+                ConferenceSeatInput {
+                    target: Locator::on(senate.clone(), Address::Chair),
+                },
+                ConferenceSeatInput {
+                    target: Locator::on(commons.clone(), Address::Chair),
+                },
+            ],
+            linked_threads: vec![],
+            from: None,
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let chair_a = Address::Senator(path("chair-a"));
+    let chair_b = Address::Senator(path("chair-b"));
+    for (committee, agent) in [(&senate, &chair_a), (&commons, &chair_b)] {
+        let res = server
+            .request(Method::POST, &conference_rsvp_path(&conf.id), BOB)
+            .json(&ConferenceRsvpAction::Delegate {
+                target: Some(Locator::on(committee.clone(), Address::Chair)),
+                senator: agent.clone(),
+                delegated_by: None,
+                brief: None,
+                ephemeral: false,
+            })
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+    }
+    let post = |from: &Address, to: &Address, body: &str| {
+        server
+            .request(Method::POST, &conference_events_path(&conf.id), BOB)
+            .json(&PostConferenceEventRequest {
+                from: from.clone(),
+                body: body.into(),
+                kind: None,
+                to: vec![to.clone()],
+                meta: Default::default(),
+            })
+            .send()
+    };
+    let r1: PostConferenceEventResponse = post(&chair_a, &chair_b, "Draft v1 is up")
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(r1.push_targets, vec![chair_b.clone()]);
+    assert_eq!((r1.floor.round, r1.floor.agent_hops_remaining), (0, 0));
+    let mut stored = vec![r1.event.clone()];
+    for (from, to) in [
+        (&chair_b, &chair_a),
+        (&chair_a, &chair_b),
+        (&chair_b, &chair_a),
+    ] {
+        let r: PostConferenceEventResponse =
+            post(from, to, "Reply").await.unwrap().json().await.unwrap();
+        assert!(r.push_targets.is_empty(), "{:?}", r.push_targets);
+        assert_eq!(
+            r.event.meta[senate_core::conference::PUSH_TARGETS],
+            json!([])
+        );
+        assert_eq!((r.floor.round, r.floor.agent_hops_remaining), (0, 0));
+        stored.push(r.event);
+    }
+
+    // Incremental read: only what came after the seq the reader has.
+    let read = |token: &'static str, senator: &'static str, after: Seq| {
+        server
+            .request(Method::GET, &conference_events_path(&conf.id), token)
+            .query(&[("senator", senator), ("after", &after.0.to_string())])
+            .send()
+    };
+    let page: EventsPage = read(BOB, "chair-a", stored[1].seq)
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let seqs: Vec<_> = page.events.iter().map(|e| e.seq).collect();
+    assert_eq!(seqs, vec![stored[2].seq, stored[3].seq]);
+    // A non-attendee is refused the room either way.
+    for res in [
+        read(CAROL, "carol", Seq::ZERO).await.unwrap(),
+        server
+            .request(Method::GET, &conference_path(&conf.id), CAROL)
+            .send()
+            .await
+            .unwrap(),
+    ] {
+        assert_eq!(res.status(), StatusCode::FORBIDDEN);
+    }
+    // The person behind the seats reads the detail, not the seat's route.
+    assert_eq!(
+        read(BOB, "bob", Seq::ZERO).await.unwrap().status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        server
+            .request(Method::GET, &conference_path(&conf.id), BOB)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+
+    // Adjourned: read-only, and an attendee still replays from a seq.
+    let res = server
+        .request(Method::POST, &conference_adjourn_path(&conf.id), ALICE)
+        .json(&AdjournConferenceRequest {
+            decision: Default::default(),
+            summary: "Report agreed".into(),
+            decisions: vec![],
+            action_items: vec![],
+            from: None,
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    assert_eq!(
+        post(&chair_a, &chair_b, "Too late").await.unwrap().status(),
+        StatusCode::CONFLICT
+    );
+    let page: EventsPage = read(BOB, "chair-b", stored[2].seq)
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(page.events[0].seq, stored[3].seq);
+    assert!(
+        page.events[1..]
+            .iter()
+            .any(|e| e.body.contains("Report agreed"))
+    );
+}
