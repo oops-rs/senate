@@ -76,7 +76,13 @@ impl Tail {
             _ => Source::claude(&path),
         };
         let reader = Transcript::open(source.expect_session(native_id))?;
-        let cursor = reader.content().at_end(LIMITS)?;
+        // A pinned Claude seek first finds the session's ID from the start of
+        // the file, within one byte budget: give that probe the default one.
+        let probe = Limits {
+            bytes: Limits::default().bytes,
+            ..LIMITS
+        };
+        let cursor = reader.content().at_end(probe)?;
         Ok(Self {
             path,
             reader,
@@ -204,6 +210,22 @@ mod tests {
             [Some("command"), Some("mcp:directory"), Some("other")]
         );
         assert!(calls.iter().all(|row| row.started));
+    }
+
+    #[test]
+    fn a_claude_tail_opens_past_a_long_prefix_without_a_session_id() -> Result<(), ContentError> {
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        let pad = "x".repeat(1024);
+        for _ in 0..(2 * LIMITS.bytes / pad.len()) {
+            let row = serde_json::json!({"type":"file-history-snapshot","snapshot":{"pad":pad}});
+            writeln!(file, "{row}").unwrap();
+        }
+        let user =
+            serde_json::json!({"type":"user","sessionId":"native","message":{"content":"go"}});
+        writeln!(file, "{user}").unwrap();
+        let mut tail = Tail::open(file.path().to_owned(), Runtime::Claude, "native")?;
+        assert!(tail.read("native", &BTreeMap::new())?.is_empty());
+        Ok(())
     }
 
     #[test]

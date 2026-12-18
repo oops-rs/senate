@@ -394,7 +394,7 @@ pub(super) fn events(runtime: Runtime, r: &ContentRecord, cwd: Option<&str>) -> 
             let raw = arguments(r).unwrap_or_default();
             let args = match serde_json::from_str(raw) {
                 Ok(v) => v,
-                Err(_) if name == "apply_patch" => patch_arguments(raw),
+                Err(_) if name == "apply_patch" => patch_arguments(r, raw),
                 Err(_) => Value::Null,
             };
             vec![parse::todo(name, &args).unwrap_or_else(|| parse::tool(id, name, &args, cwd))]
@@ -420,13 +420,14 @@ pub(super) fn events(runtime: Runtime, r: &ContentRecord, cwd: Option<&str>) -> 
     }
 }
 
-/// A freeform patch names its file only in its header. Agentamer keeps the
-/// patch text without a path.
-fn patch_arguments(patch: &str) -> Value {
-    let path = patch.lines().find_map(|line| {
-        ["*** Update File: ", "*** Add File: ", "*** Delete File: "]
-            .iter()
-            .find_map(|prefix| line.strip_prefix(prefix))
+/// A freeform patch is not JSON: Agentamer reports its files as ordered
+/// `Diff` paths, the first of which names the call.
+fn patch_arguments(r: &ContentRecord, patch: &str) -> Value {
+    let path = r.blocks.iter().find_map(|b| match b {
+        Block::Diff {
+            path: Some(path), ..
+        } => Some(path.as_str()),
+        _ => None,
     });
     json!({"path": path, "patch": patch})
 }
