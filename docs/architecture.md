@@ -1039,13 +1039,13 @@ the public client and can opt into the HTTP adapter.
 | --- | --- | --- |
 | Chat surface | `senate_core::ChatSurface`, with `senate_core::UnboundMention` | The Speaker's office speaking on a chat platform, and mentions in groups bound to no committee. Driven by `ChatCoordinator` when the built-in session is off or compiled out (`has_speaker_office`), or by `senate-speaker` when the built-in model session runs. |
 | Chat gateway | `senated::ChatGateway` (`Inbound`, `deliver`) | The platform-neutral half of a gateway: senders to senators or guests, messages in bound groups to `chat` events, unbound mentions, bind = join (a 3-second grace before a release, bounded retries, reconciliation from the log after a restart; `MembershipPolicy`). A layer writes only the platform's transport. |
-| Hub | `senate_core::Hub` | Appending to and observing the log in process. |
+| Hub | `sins::Admin` (`senate_server::Admin`) | Appending to and observing the log in process. The assembly hands each component an administrative grant restricted to what it needs. |
 | Brain | `senate_speaker::Brain` | The Speaker's model. Default `BasisBrain`. |
 | Log store | `senate_log::LogStore` | Where the log is kept: `memory:` or `sqlite:<path>`. |
 | Runner, Forge | `senate_work::Runner`, `senate_work::Forge` | Doing coding work and opening a PR. Defaults from `[work]`: `DockerRunner`, `GhForge`. |
 | Authentication | `senate_server::Authenticate` | Bearer token to person. Default `StaticTokens` from `[[tokens]]`. |
 | Speaker's office | `senate_core::Office`, from the roster (`speaker`, `secretaries`) and `ServerBuilder::built_in_session` | Who the Speaker is (a senator id, and its kind) and who works its desk, in order. A layer that runs its own engine on the Hub names it as the built-in session. |
-| Roster source | `senate_core::Roster`, given to `Assembly::roster`; `ServerHub::set_principals` later | Which principals exist (people, teams, services) and their accounts on outside platforms. Default `[roster]`; agents are seated as they connect either way. |
+| Roster source | `senate_core::Roster`, given to `Assembly::roster`; `Admin::set_principals` later | Which principals exist (people, teams, services) and their accounts on outside platforms. Default `[roster]`; agents are seated as they connect either way. |
 | Name resolution | `GET /v1/resolve` (`senate_core::api::Resolved`) | Whether a qualified name is in this Senate; a caller walks outward, nearest first. |
 | Child Senates | `PUT /v1/children/{name}` | A Senate below registering, authenticated as its Speaker. |
 | Components | `senated::Component` (`component_fn`) | Anything else that runs on the Hub (an agent gateway's entry point, say), supervised with the Speaker. |

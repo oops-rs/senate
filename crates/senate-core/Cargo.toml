@@ -5,7 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Senate contracts: ids, senator paths, addresses, mentions, the roster, locales, the event envelope, wire types, the Hub and chat-surface seams, briefs, continuity, tasks and work runs."
+description = "Senate contracts: ids, senator paths, addresses, mentions, the roster, locales, the event envelope, wire types, the chat-surface seam, Brief Markdown, route helpers, branch naming and duty guidance, over the SINS kernel types."
 
 [dependencies]
 sins.workspace = true
