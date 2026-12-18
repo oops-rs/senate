@@ -4,6 +4,7 @@ pub mod api;
 pub mod brief_render;
 pub mod derived_ids;
 mod duty_guidance;
+mod rsvp_seat;
 pub mod secretary_dispatch;
 pub mod surface;
 pub mod work;
@@ -11,6 +12,7 @@ pub mod work;
 pub use brief_render::BriefMarkdown;
 pub use derived_ids::card_hash;
 pub use duty_guidance::duty_template;
+pub use rsvp_seat::{UnresolvedSeat, resolve_rsvp_seat};
 pub use secretary_dispatch::{
     DeskTurnSelection, DispatchDecision, DispatchUrgency, SecretaryCandidate, SecretaryCapability,
     select_desk_turn, select_secretary_candidate,

@@ -1,4 +1,9 @@
 use super::*;
+use crate::ipc::{ConferenceCatchUp, ConferencePosted};
+
+/// The most events one conference read returns (SINS reads a room's
+/// detail up to the same count).
+const CONFERENCE_READ_CAP: usize = 500;
 
 impl Shared {
     /// How far the person had seen each of `roots` before they spoke.
@@ -92,6 +97,12 @@ impl Shared {
         thread: Seq,
         mark_seen: bool,
     ) -> Result<ThreadReply, IpcError> {
+        if let Some(room) = committee
+            .as_ref()
+            .filter(|c| senate_core::is_conference_stream(c))
+        {
+            return self.conference_thread(selector, room, thread).await;
+        }
         let (_, committee) = self.session_and_committee(selector, committee)?;
         let root = self.task_root(&committee, thread).await?;
         let (roots, mut events) = self.thread_events(&committee, root).await?;
@@ -796,6 +807,186 @@ impl Shared {
         self.api.get_conference(&id).await.map_err(server_error)
     }
 
+    /// Room `id`'s summary and only its events after `after`, as the
+    /// caller may read them: the server's room events route for a seated
+    /// reader; for one it refuses there (an invited seat not yet taken, the
+    /// person behind a seat) the room's detail, whose access the server
+    /// checks the same way as `read` without `after`. A non-attendee is
+    /// refused by the server either way.
+    pub(super) async fn on_conference_read(
+        &self,
+        selector: &SessionSelector,
+        id: senate_core::ConferenceId,
+        after: Seq,
+    ) -> Result<ConferenceCatchUp, IpcError> {
+        let reader = self.conference_actor(selector)?;
+        let detail = self.api.get_conference(&id).await.map_err(server_error)?;
+        let (events, has_more) = match reader.as_senator() {
+            Some(reader) => {
+                self.room_events(&id, reader, after, None, CONFERENCE_READ_CAP)
+                    .await?
+            }
+            None => None,
+        }
+        .unwrap_or_else(|| {
+            let events: Vec<Event> = detail
+                .events
+                .iter()
+                .filter(|e| e.seq > after)
+                .take(CONFERENCE_READ_CAP)
+                .cloned()
+                .collect();
+            let more = detail.events.iter().filter(|e| e.seq > after).count() > events.len();
+            (events, more)
+        });
+        Ok(ConferenceCatchUp {
+            summary: detail.summary,
+            next_after: events.last().map_or(after, |e| e.seq),
+            events,
+            after,
+            has_more,
+        })
+    }
+
+    /// Up to `cap` events of room `id` after `after` (and before `until`)
+    /// as `reader` reads them, oldest first, and whether more follow;
+    /// `None` when the server refuses `reader` the room's events route.
+    async fn room_events(
+        &self,
+        id: &senate_core::ConferenceId,
+        reader: &SenatorName,
+        after: Seq,
+        until: Option<Seq>,
+        cap: usize,
+    ) -> Result<Option<(Vec<Event>, bool)>, IpcError> {
+        let mut events = Vec::new();
+        let mut cursor = after;
+        loop {
+            let page = match self
+                .api
+                .conference_events(id, cursor, api::MAX_PAGE, reader)
+                .await
+            {
+                Ok(page) => page,
+                Err(e) if e.status() == Some(403) && events.is_empty() => return Ok(None),
+                Err(e) => return Err(server_error(e)),
+            };
+            let mut progressed = false;
+            for value in page.events {
+                let decoded = client::decode_event(value);
+                let Some(seq) = decoded.seq().filter(|seq| *seq > cursor) else {
+                    continue;
+                };
+                if until.is_some_and(|until| seq >= until) {
+                    return Ok(Some((events, false)));
+                }
+                cursor = seq;
+                progressed = true;
+                if let Decoded::Event(e) = decoded {
+                    events.push(*e);
+                }
+                if events.len() >= cap {
+                    return Ok(Some((events, true)));
+                }
+            }
+            if !page.has_more || !progressed {
+                return Ok(Some((events, false)));
+            }
+        }
+    }
+
+    /// `thread` on a conference room: the post at `seq` and what followed
+    /// it in the room, read as [`Self::on_conference_read`] reads it, so a
+    /// seated or invited attendee is served and anyone else refused.
+    async fn conference_thread(
+        &self,
+        selector: &SessionSelector,
+        room: &CommitteeId,
+        seq: Seq,
+    ) -> Result<ThreadReply, IpcError> {
+        let id = room
+            .as_str()
+            .parse::<senate_core::ConferenceId>()
+            .map_err(|e| IpcError::bad_request(e.to_string()))?;
+        let read = self
+            .on_conference_read(selector, id, Seq(seq.0.saturating_sub(1)))
+            .await?;
+        if read.events.first().is_none_or(|e| e.seq != seq) {
+            return Err(IpcError::bad_request(format!(
+                "no event at seq {seq} in conference {room}"
+            )));
+        }
+        Ok(ThreadReply {
+            committee: room.clone(),
+            root: seq,
+            events: read.events,
+        })
+    }
+
+    /// Which of the seated agents `post` names in `to` it notifies under
+    /// Senate's bound, and which it does not reach ([`ConferencePosted`]),
+    /// folded from the room log as each recipient's daemon folds it.
+    async fn addressed_of(
+        &self,
+        id: &senate_core::ConferenceId,
+        sender: &Address,
+        post: &senate_core::PostConferenceEventResponse,
+    ) -> Result<(Vec<Address>, Vec<Address>), IpcError> {
+        let people = self.people();
+        let named: Vec<&SenatorName> = post
+            .event
+            .to
+            .iter()
+            .filter_map(|to| people.as_agent(to))
+            .filter(|agent| Address::senator(agent) != *sender)
+            .filter(|agent| !post.push_targets.contains(&Address::senator(agent)))
+            .collect();
+        if named.is_empty() {
+            return Ok((Vec::new(), Vec::new()));
+        }
+        let detail = self.api.get_conference(id).await.map_err(server_error)?;
+        let mut seated = vec![detail.summary.convener.clone()];
+        seated.extend(
+            detail
+                .summary
+                .seats
+                .iter()
+                .filter_map(|seat| match &seat.status {
+                    senate_core::SeatStatus::Seated { participant, .. } => {
+                        Some(participant.clone())
+                    }
+                    _ => None,
+                }),
+        );
+        let mut history = detail.events;
+        history.retain(|e| e.seq < post.event.seq);
+        let last = history.last().map_or(Seq::ZERO, |e| e.seq);
+        if last.next() < post.event.seq
+            && let Some(reader) = sender.as_senator()
+            && let Some((rest, _)) = self
+                .room_events(id, reader, last, Some(post.event.seq), usize::MAX)
+                .await?
+        {
+            history.extend(rest);
+        }
+        let mut floor = crate::conference_floor::AddressedFloor::default();
+        for event in &history {
+            floor.observe(event, &people);
+        }
+        let notified: Vec<Address> = floor
+            .observe(&post.event, &people)
+            .into_iter()
+            .map(|(agent, _)| Address::senator(&agent))
+            .filter(|agent| seated.contains(agent))
+            .collect();
+        let held = named
+            .into_iter()
+            .map(Address::senator)
+            .filter(|agent| seated.contains(agent) && !notified.contains(agent))
+            .collect();
+        Ok((notified, held))
+    }
+
     pub(super) async fn on_conference_rsvp(
         &self,
         selector: &SessionSelector,
@@ -816,6 +1007,22 @@ impl Shared {
             }
             _ => {}
         }
+        let (target, acting) = match &mut action {
+            senate_core::ConferenceRsvpAction::Attend {
+                target,
+                participant,
+            } => (target, participant.clone()),
+            senate_core::ConferenceRsvpAction::Delegate {
+                target,
+                delegated_by,
+                ..
+            } => (target, delegated_by.clone()),
+        };
+        if target.is_none()
+            && let Some(Address::Senator(acting)) = acting
+        {
+            *target = self.rsvp_seat(selector, &id, &acting).await?;
+        }
         let summary = self
             .api
             .rsvp_conference(&id, &action)
@@ -823,6 +1030,59 @@ impl Shared {
             .map_err(server_error)?;
         self.publish(WatchEvent::ConferencesChanged);
         Ok(summary)
+    }
+
+    /// The invited seat an RSVP without a target is for. SINS would take
+    /// the first seat the person can reach, and one person's other session
+    /// may hold it. Refuses, naming the targets, unless exactly one seat fits
+    /// `acting` ([`senate_core::resolve_rsvp_seat`]). `None` leaves an
+    /// adjourned room to SINS, which keeps it read-only.
+    async fn rsvp_seat(
+        &self,
+        selector: &SessionSelector,
+        id: &senate_core::ConferenceId,
+        acting: &SenatorName,
+    ) -> Result<Option<senate_core::Locator>, IpcError> {
+        let own = if selector == &SessionSelector::default() {
+            None
+        } else {
+            self.resolve(selector)?.committee().cloned()
+        };
+        let room = self.api.get_conference(id).await.map_err(server_error)?;
+        if room.summary.state == senate_core::ConferenceState::Adjourned {
+            return Ok(None);
+        }
+        let mut chairs = BTreeMap::new();
+        for seat in &room.summary.seats {
+            if let (Address::Chair, Some(committee)) = (seat.target.address(), &seat.committee)
+                && !chairs.contains_key(committee)
+            {
+                // A chair the person cannot read only narrows the choice.
+                let chair = self.api.chair(committee).await.ok().and_then(|c| c.chair);
+                chairs.insert(committee.clone(), chair);
+            }
+        }
+        senate_core::resolve_rsvp_seat(&room.summary.seats, acting, own.as_ref(), |c| {
+            chairs.get(c).cloned().flatten()
+        })
+        .map(Some)
+        .map_err(|unresolved| {
+            let targets = unresolved
+                .candidates()
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(", ");
+            IpcError::bad_request(match (&unresolved, self.locale) {
+                (senate_core::UnresolvedSeat::NoSeat { .. }, Locale::Zh) => format!(
+                    "senator::{acting} 不持有本会议的任何受邀席位；请用 target 指定席位（受邀：{targets}）"
+                ),
+                (senate_core::UnresolvedSeat::Ambiguous { .. }, Locale::Zh) => format!(
+                    "多个受邀席位都适用于 senator::{acting}；请用 target 指定其一（{targets}）"
+                ),
+                _ => unresolved.to_string(),
+            })
+        })
     }
 
     pub(super) async fn on_conference_signoff(
@@ -879,14 +1139,14 @@ impl Shared {
         id: senate_core::ConferenceId,
         body: String,
         to: Vec<Address>,
-    ) -> Result<senate_core::PostConferenceEventResponse, IpcError> {
+    ) -> Result<ConferencePosted, IpcError> {
         let from = self.conference_actor(selector)?;
         let resp = self
             .api
             .post_conference_event(
                 &id,
                 &senate_core::PostConferenceEventRequest {
-                    from,
+                    from: from.clone(),
                     body,
                     kind: None,
                     to,
@@ -896,7 +1156,19 @@ impl Shared {
             .await
             .map_err(server_error)?;
         self.publish(WatchEvent::ConferencesChanged);
-        Ok(resp)
+        // The post is in: what it reaches is a report, never a failure.
+        let (addressed, held) = self
+            .addressed_of(&id, &from, &resp)
+            .await
+            .unwrap_or_else(|e| {
+                tracing::warn!(conference = %id, "working out a post's addressed notifications: {e}");
+                (Vec::new(), Vec::new())
+            });
+        Ok(ConferencePosted {
+            response: resp,
+            addressed,
+            held,
+        })
     }
 
     pub(super) async fn on_conference_adjourn(

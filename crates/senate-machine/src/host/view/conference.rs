@@ -2,9 +2,12 @@
 
 use std::cell::RefCell;
 
+use senate_core::alias::{CommitteeAliases, KnownAliases};
 use senate_core::conference::{ConferenceState, InvitedSeat, Stance};
 use senate_core::{Address, ConferenceDetail, ConferenceId, ConferenceSummary, SeatStatus};
 use senate_markdown::{Color, Terminal};
+
+use crate::conference_author::{ConferenceAuthor, conference_author};
 
 use super::{
     Frame, Locale, Rect, Session, Widths, erase, fit_with, paint_note, timeline::clip_ansi,
@@ -14,7 +17,50 @@ use super::{
 pub(super) struct Conferences {
     pub summaries: Vec<ConferenceSummary>,
     pub room: Option<Room>,
+    /// Draw the room without colour (`NO_COLOR`, `TERM=dumb`): emphasis
+    /// stays bold, dim and underlined, and authors are told apart by name.
+    pub monochrome: bool,
 }
+
+/// Whether this terminal asks for no colour: `NO_COLOR` set and not
+/// empty, or `TERM=dumb`.
+pub(super) fn monochrome_env() -> bool {
+    std::env::var_os("NO_COLOR").is_some_and(|value| !value.is_empty())
+        || std::env::var_os("TERM").is_some_and(|value| value == "dumb")
+}
+
+/// The aliases the viewer knows from its own session list: a session whose
+/// name is `committee::alias` is `alias` on `committee`. The same names its
+/// sidebar shows.
+pub(super) fn known_aliases<'a>(sessions: impl IntoIterator<Item = &'a Session>) -> KnownAliases {
+    let mut table = CommitteeAliases::new();
+    for session in sessions {
+        let Some((committee, alias)) = session.alias.split_once("::") else {
+            continue;
+        };
+        if let (Ok(committee), Ok(alias), Ok(primary)) =
+            (committee.parse(), alias.parse(), session.primary.parse())
+            && alias != primary
+        {
+            // Two sessions claiming one alias: the first listed keeps it.
+            let _ = table.set(&committee, alias, primary);
+        }
+    }
+    KnownAliases::Scoped(table)
+}
+
+/// What a room's lines depend on besides its events: redrawn when any changes.
+#[derive(Clone, PartialEq)]
+pub(super) struct Look {
+    pub cols: u16,
+    pub monochrome: bool,
+    pub aliases: KnownAliases,
+}
+
+/// The eight tones an author can take, as 256-colour indexes chosen to read
+/// on dark and light backgrounds alike; the same eight the app's
+/// conversation page gives a sender (`senderTone`).
+const TONES: [u8; crate::conference_author::TONES as usize] = [33, 135, 37, 178, 205, 35, 105, 208];
 
 impl Conferences {
     pub fn visible(&self, all: bool) -> impl Iterator<Item = (usize, &ConferenceSummary)> {
@@ -100,7 +146,7 @@ pub(super) struct Room {
 
 #[derive(Default)]
 struct Transcript {
-    cache: Option<(u16, Vec<String>)>,
+    cache: Option<(Look, Vec<String>)>,
     offset: usize,
     max_offset: usize,
 }
@@ -121,6 +167,15 @@ impl Room {
         }
     }
 
+    /// The last message's text as written: what `y` copies.
+    pub fn last_body(&self) -> Option<&str> {
+        self.detail
+            .as_ref()?
+            .events
+            .last()
+            .map(|event| event.body.as_str())
+    }
+
     pub fn scroll(&self, delta: isize) -> bool {
         let mut transcript = self.transcript.borrow_mut();
         let before = transcript.offset;
@@ -135,6 +190,7 @@ impl Room {
         summary: &ConferenceSummary,
         frame: &mut Frame,
         area: Rect,
+        look: Look,
         locale: Locale,
         widths: Widths,
     ) {
@@ -158,9 +214,10 @@ impl Room {
         if transcript
             .cache
             .as_ref()
-            .is_none_or(|(cols, _)| *cols != area.cols)
+            .is_none_or(|(cached, _)| *cached != look)
         {
-            transcript.cache = Some((area.cols, self.lines(width, widths, locale)));
+            let lines = self.lines(width, &look, widths, locale);
+            transcript.cache = Some((look, lines));
         }
         let body_rows = usize::from(area.rows.saturating_sub(2));
         let len = transcript
@@ -212,9 +269,14 @@ impl Room {
         }
     }
 
-    fn lines(&self, width: usize, widths: Widths, locale: Locale) -> Vec<String> {
+    fn lines(&self, width: usize, look: &Look, widths: Widths, locale: Locale) -> Vec<String> {
         let Some(detail) = &self.detail else {
             return Vec::new();
+        };
+        let color = if look.monochrome {
+            Color::None
+        } else {
+            Color::Ansi256
         };
         let mut lines = Vec::new();
         for event in &detail.events {
@@ -224,17 +286,21 @@ impl Room {
                     "─".repeat(width / widths.of("─").max(1))
                 ));
             }
-            let author = crate::format::author(event, locale);
+            let author = conference_author(event, &detail.summary, Some(&look.aliases), locale);
             let time = event
                 .ts
                 .with_timezone(&chrono::Local)
                 .format("%H:%M")
                 .to_string();
-            lines.push(format!(
-                "\x1b[1m{}\x1b[0m",
-                right_aligned(&author, &time, width, widths)
+            lines.push(author_line(
+                &author,
+                &time,
+                look.monochrome,
+                width,
+                widths,
+                locale,
             ));
-            append_markdown(&mut lines, &event.body, width, widths);
+            append_markdown(&mut lines, &event.body, color, width, widths);
         }
         if detail.summary.state == ConferenceState::Adjourned
             && let Some(report) = &detail.summary.report
@@ -249,9 +315,9 @@ impl Room {
                 "\x1b[1m{}\x1b[0m",
                 fit_with(&heading, width, widths)
             ));
-            append_markdown(&mut lines, &report.summary, width, widths);
+            append_markdown(&mut lines, &report.summary, color, width, widths);
             for decision in &report.decisions {
-                append_markdown(&mut lines, &format!("- {decision}"), width, widths);
+                append_markdown(&mut lines, &format!("- {decision}"), color, width, widths);
             }
             for item in &report.action_items {
                 let owner = item
@@ -264,19 +330,83 @@ impl Room {
                     || format!("**{action}** · {}", item.description),
                     |owner| format!("**{action}** · {owner} · {}", item.description),
                 );
-                append_markdown(&mut lines, &description, width, widths);
+                append_markdown(&mut lines, &description, color, width, widths);
             }
         }
         lines
     }
 }
 
-fn append_markdown(lines: &mut Vec<String>, text: &str, width: usize, widths: Widths) {
+/// A message's author line: the author in its tone (bold alone without
+/// colour), its role dim, the full id dim when no alias names it, and the
+/// time at the right. What does not fit is cut from the right of the
+/// author side; the time stays.
+fn author_line(
+    author: &ConferenceAuthor,
+    time: &str,
+    monochrome: bool,
+    width: usize,
+    widths: Widths,
+    locale: Locale,
+) -> String {
+    let time_width = widths.of(time);
+    let (budget, time) = if time_width + 1 >= width {
+        (width, "")
+    } else {
+        (width - time_width - 1, time)
+    };
+    let tone = match author.tone {
+        Some(tone) if !monochrome => format!("\x1b[0;1;38;5;{}m", TONES[usize::from(tone)]),
+        _ => "\x1b[0;1m".to_owned(),
+    };
+    let role = author
+        .role
+        .as_ref()
+        .map(|role| crate::person::role(locale, "", role));
+    let id = author
+        .id
+        .as_ref()
+        .filter(|_| !author.aliased)
+        .map(|id| format!(" · {id}"));
+    let mut out = String::new();
+    let mut used = 0;
+    for (style, text) in [
+        (tone.as_str(), Some(author.label.as_str())),
+        ("\x1b[0;2m", role.as_deref()),
+        ("\x1b[0;2m", id.as_deref()),
+    ] {
+        let Some(text) = text else { continue };
+        let fitted = super::truncate_ellipsis(text, budget - used, widths);
+        used += widths.of(&fitted);
+        out.push_str(style);
+        out.push_str(&fitted);
+        if used >= budget {
+            break;
+        }
+    }
+    out.push_str("\x1b[0m");
+    out.extend(std::iter::repeat_n(' ', budget - used));
+    if !time.is_empty() {
+        out.push_str("\x1b[0;1m ");
+        out.push_str(time);
+    }
+    out.push_str("\x1b[0m");
+    out
+}
+
+fn append_markdown(
+    lines: &mut Vec<String>,
+    text: &str,
+    color: Color,
+    width: usize,
+    widths: Widths,
+) {
+    // Only the renderer's own escapes reach the terminal: a body's are text.
     let text: String = text
         .chars()
         .filter(|&ch| !ch.is_control() || matches!(ch, '\n' | '\t'))
         .collect();
-    let rendered = crate::format::markdown_for(Terminal::new(width, Color::None), &text);
+    let rendered = crate::format::markdown_for(Terminal::new(width, color), &text);
     lines.extend(rendered.lines().map(|line| clip_ansi(line, width, widths)));
 }
 
@@ -630,5 +760,401 @@ mod tests {
         let failed = viewer.paint(18, 120);
         assert!(failed.contains("Retry this post"));
         assert!(failed.contains("channel closed"));
+    }
+
+    // ── Author labels and Markdown in the room ──────────────────────────
+
+    const COMMONS: &str = "claude-5506523e-1ad2-4d3b-a28e-4422ace71a7b";
+    const SENATE: &str = "claude-fb03577a-2a02-428d-9c7f-56c55f837cb1";
+    const NEXT: &str = "codex-9f9f9f9f-0000-4000-8000-000000000000";
+
+    fn chair_seat(committee: &str, holder: &str) -> InvitedSeat {
+        InvitedSeat {
+            target: format!("{committee}::chair").parse().unwrap(),
+            committee: Some(committee.parse().unwrap()),
+            status: SeatStatus::Seated {
+                participant: format!("senator::{holder}").parse().unwrap(),
+                delegated_by: None,
+                ephemeral: false,
+            },
+            signoffs: Vec::new(),
+        }
+    }
+
+    /// A room seating `seats` with `bodies` said in it, open in a viewer
+    /// whose sessions are `sessions` (`(committee, alias, primary)`).
+    fn room(
+        seats: Vec<InvitedSeat>,
+        bodies: &[(&str, &str)],
+        sessions: &[(&str, &str, &str)],
+        state: ConferenceState,
+    ) -> Viewer {
+        let mut summary = summary("Conference fixes", state);
+        summary.seats = seats;
+        summary.signoffs.clear();
+        let events = bodies
+            .iter()
+            .enumerate()
+            .map(|(i, (from, body))| {
+                event(
+                    &summary,
+                    i as u64 + 1,
+                    from.parse().unwrap(),
+                    (*body).to_owned(),
+                )
+            })
+            .collect();
+        let mut viewer = Viewer::new(Mode::Grid, None);
+        viewer.widths = Widths::measured([1, 1, 1]);
+        viewer.conferences.monochrome = false;
+        viewer.sidebar.all = true;
+        viewer.tiles = sessions
+            .iter()
+            .map(|(committee, alias, primary)| {
+                let mut tile =
+                    crate::host::view::tests::tile(&format!("{committee}::{alias}"), "", false);
+                tile.session.primary = (*primary).into();
+                tile.session.committee = (*committee).into();
+                tile
+            })
+            .collect();
+        viewer.conferences.room = Some(Room::new(summary.id.clone()));
+        viewer.update_conferences(
+            Some(ConferenceList {
+                conferences: vec![summary.clone()],
+            }),
+            Some(ConferenceDetail { summary, events }),
+        );
+        viewer.sidebar.focused = false;
+        viewer
+    }
+
+    /// The room's part of the screen as text, the clock masked.
+    fn room_text(viewer: &Viewer, rows: u16, cols: u16) -> String {
+        let painted = viewer.paint(rows, cols);
+        let side = viewer.sidebar_width(cols);
+        let time = viewer
+            .conferences
+            .selected()
+            .unwrap()
+            .created_at
+            .with_timezone(&chrono::Local)
+            .format("%H:%M")
+            .to_string();
+        crate::host::view::tests::shows(rows, cols, &painted)
+            .screen()
+            .rows(side, cols - side)
+            .take(usize::from(rows - 1))
+            .map(|row| row.replace(&time, "HH:MM").trim_end().to_owned())
+            .collect::<Vec<_>>()
+            .join("\n")
+            .trim_end()
+            .to_owned()
+    }
+
+    /// The room's escapes, without the sidebar's: what its own rows wrote.
+    fn room_bytes(viewer: &Viewer, rows: u16, cols: u16) -> String {
+        let side = viewer.sidebar_width(cols);
+        viewer
+            .compose(rows, cols)
+            .regions
+            .iter()
+            .filter(|((_, col), _)| *col == side)
+            .map(|(_, text)| text.as_str())
+            .collect()
+    }
+
+    /// Every SGR sequence in `bytes` that sets a colour (30–38, 40–48,
+    /// 90–97, 100–107): what a monochrome terminal must never be sent.
+    fn colours(bytes: &str) -> Vec<String> {
+        let mut found = Vec::new();
+        for sgr in bytes.split("\x1b[").skip(1) {
+            let Some(end) = sgr.find(|c: char| !(c.is_ascii_digit() || c == ';')) else {
+                continue;
+            };
+            if !sgr[end..].starts_with('m') {
+                continue;
+            }
+            if sgr[..end].split(';').any(|p| {
+                matches!(
+                    p.parse::<u16>(),
+                    Ok(30..=38 | 40..=48 | 90..=97 | 100..=107)
+                )
+            }) {
+                found.push(sgr[..=end].to_owned());
+            }
+        }
+        found
+    }
+
+    const REPORT: &str = "## Findings\n\nThe gateway **must** stay small; see `senate-ipc`.\n\n\
+        - one\n- two\n\n> quoted\n\n| seat | stance |\n|---|---|\n| commons | approve |\n\n\
+        ```rust\nlet n = 1;\n```";
+
+    fn chairs() -> Viewer {
+        room(
+            vec![chair_seat("senate", SENATE), chair_seat("commons", COMMONS)],
+            &[
+                (
+                    &format!("senator::{SENATE}"),
+                    "Opening: **scope** is `conf-render`.",
+                ),
+                (&format!("senator::{COMMONS}"), REPORT),
+                ("speaker", "Noted."),
+            ],
+            &[("senate", "main", SENATE), ("commons", "main", COMMONS)],
+            ConferenceState::InSession,
+        )
+    }
+
+    #[tokio::test]
+    async fn authors_are_their_seats_alias_and_role_in_a_stable_tone() {
+        let viewer = chairs();
+        let text = room_text(&viewer, 30, 100);
+        let expected = "\
+Conference fixes                                          in_session
+◌ senate · ◌ commons
+senate::main (chair)                                           HH:MM
+Opening: scope is conf-render.
+────────────────────────────────────────────────────────────────────
+commons::main (chair)                                          HH:MM
+Findings
+
+The gateway must stay small; see senate-ipc.
+
+• one
+• two
+
+│ quoted
+
+│ seat    │ stance  │
+├─────────┼─────────┤
+│ commons │ approve │
+
+  let n = 1;
+────────────────────────────────────────────────────────────────────
+[speaker]                                                      HH:MM
+Noted.";
+        println!("--- colour, 100 cols ---\n{text}");
+        assert_eq!(text, expected);
+        let bytes = room_bytes(&viewer, 30, 100);
+        let tone = |label: &str| {
+            format!(
+                "\x1b[0;1;38;5;{}m{label}",
+                TONES[usize::from(crate::conference_author::tone(label))]
+            )
+        };
+        assert!(bytes.contains(&tone("senate::main")), "{bytes:?}");
+        assert!(bytes.contains(&tone("commons::main")), "{bytes:?}");
+        // The Speaker keeps its own rendering: bold, no tone.
+        assert!(bytes.contains("\x1b[0;1m[speaker]"), "{bytes:?}");
+        // The body is Markdown in colour: more than the authors' tones.
+        assert!(colours(&bytes).len() > 3, "{bytes:?}");
+        assert!(!bytes.contains(COMMONS) && !bytes.contains("claude-5506523e"));
+    }
+
+    #[tokio::test]
+    async fn monochrome_lays_out_the_same_text_without_colour() {
+        let mut viewer = chairs();
+        let coloured = room_text(&viewer, 30, 100);
+        viewer.conferences.monochrome = true;
+        let mono = room_text(&viewer, 30, 100);
+        println!("--- monochrome, 100 cols ---\n{mono}");
+        // Without colour a heading keeps its marker; nothing else moves.
+        assert_eq!(mono.replace("## Findings", "Findings"), coloured);
+        assert!(mono.contains("\n## Findings\n"), "{mono}");
+        let bytes = room_bytes(&viewer, 30, 100);
+        assert_eq!(colours(&bytes), Vec::<String>::new(), "{bytes:?}");
+        // Emphasis survives: bold author lines and bold Markdown.
+        assert!(bytes.contains("\x1b[0;1msenate::main"), "{bytes:?}");
+        assert!(bytes.contains("\x1b[1m"), "{bytes:?}");
+    }
+
+    #[tokio::test]
+    async fn narrow_cjk_wraps_by_cell_width_and_never_overflows() {
+        let body = "## 审议结论\n\n会议决定：网关保持精简，所有宽字符按两列计算，不能在行尾被截断。\n\n- 第一项：作者标签\n- 第二项：`代码` 与 **强调**";
+        let viewer = room(
+            vec![chair_seat("commons", COMMONS)],
+            &[(&format!("senator::{COMMONS}"), body)],
+            &[("commons", "主席助理", COMMONS)],
+            ConferenceState::InSession,
+        );
+        for (rows, cols) in [(18, 60), (18, 52)] {
+            let side = viewer.sidebar_width(cols);
+            let text = room_text(&viewer, rows, cols);
+            println!("--- CJK, {} room cols ---\n{text}", cols - side);
+            let room_width = usize::from(cols - side);
+            for line in text.lines() {
+                assert!(
+                    viewer.widths.of(line) <= room_width,
+                    "{line:?} wider than {room_width}"
+                );
+            }
+            // Nothing lost to wrapping: every character is still shown.
+            let shown: String = text.chars().filter(|c| !c.is_whitespace()).collect();
+            for needle in ["审议结论", "会议决定", "不能在行尾被截断", "代码", "强调"]
+            {
+                let needle: String = needle.chars().collect();
+                assert!(
+                    shown.contains(&needle) || {
+                        let joined: String = text.lines().map(str::trim).collect::<String>();
+                        joined.contains(&needle)
+                    },
+                    "{needle} in {text}"
+                );
+            }
+            assert!(text.contains("commons::主席助理 (chair)"), "{text}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_long_adjourned_report_renders_as_markdown_and_scrolls() {
+        let mut viewer = room(
+            vec![chair_seat("senate", SENATE), chair_seat("commons", COMMONS)],
+            &[(&format!("senator::{COMMONS}"), "Ready to adjourn.")],
+            &[("senate", "main", SENATE), ("commons", "main", COMMONS)],
+            ConferenceState::Adjourned,
+        );
+        let long = (1..=30)
+            .map(|i| format!("- finding {i:02}: keep `seat::{i}` *small*"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let mut detail = viewer
+            .conferences
+            .room
+            .as_ref()
+            .unwrap()
+            .detail
+            .clone()
+            .unwrap();
+        detail.summary.report = Some(ConferenceReport {
+            summary: format!("# Report\n\n{long}\n\n```\nend of report\n```"),
+            decisions: vec!["Use **aliases** in headers".into()],
+            action_items: vec![],
+        });
+        viewer.conferences.summaries = vec![detail.summary.clone()];
+        viewer.update_conferences(None, Some(detail));
+        let bottom = room_text(&viewer, 16, 90);
+        println!("--- long report, bottom ---\n{bottom}");
+        assert!(bottom.contains("end of report") && bottom.contains("• Use aliases in headers"));
+        assert!(!bottom.contains("```") && !bottom.contains("**"));
+        for _ in 0..4 {
+            input(&mut viewer, b"\x1b[5~", 16, 90);
+        }
+        let top = room_text(&viewer, 16, 90);
+        println!("--- long report, top ---\n{top}");
+        assert!(top.contains("commons::main (chair)") && top.contains("Ready to adjourn."));
+        assert!(top.contains("Report") && !top.contains("# Report"));
+        assert!(top.contains("• finding 01: keep seat::1 small"), "{top}");
+    }
+
+    #[tokio::test]
+    async fn escapes_in_a_body_are_shown_as_text_and_never_reach_the_terminal() {
+        let hostile = "\x1b[31mred\x1b[0m \x1b]52;c;ZXZpbA==\x07clip \x1b[2Jclear \x1b]8;;https://evil\x1b\\link\x1b]8;;\x1b\\ \u{9b}31mcsi";
+        let viewer = room(
+            vec![chair_seat("commons", COMMONS)],
+            &[(&format!("senator::{COMMONS}"), hostile)],
+            &[("commons", "main", COMMONS)],
+            ConferenceState::InSession,
+        );
+        let bytes = room_bytes(&viewer, 12, 100);
+        for injected in [
+            "\x1b[31m",
+            "\x1b]52",
+            "\x07",
+            "\x1b[2J",
+            "\x1b]8;;https://evil",
+            "\u{9b}",
+        ] {
+            assert!(
+                !bytes.contains(injected),
+                "{injected:?} reached the terminal"
+            );
+        }
+        let text = room_text(&viewer, 12, 100);
+        println!("--- ANSI injection ---\n{text}");
+        let joined = text
+            .lines()
+            .map(str::trim_end)
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(
+            joined.contains(
+                "[31mred[0m ]52;c;ZXZpbA==clip [2Jclear ]8;;https://evil\\link]8;;\\ 31mcsi"
+            ),
+            "{text}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_seat_that_changes_hands_keeps_each_message_with_who_posted_it() {
+        // commons::chair was COMMONS's (it signed off); NEXT holds it now
+        // and has the alias `commons::main`.
+        let mut seat = chair_seat("commons", NEXT);
+        seat.signoffs.push(Signoff {
+            stance: Stance::Approve,
+            by: format!("senator::{COMMONS}").parse().unwrap(),
+            updated_at: chrono::Utc::now(),
+            note: None,
+        });
+        let viewer = room(
+            vec![seat],
+            &[
+                (&format!("senator::{COMMONS}"), "Before the hand-over."),
+                (&format!("senator::{NEXT}"), "After the hand-over."),
+            ],
+            &[("commons", "main", NEXT)],
+            ConferenceState::InSession,
+        );
+        let text = room_text(&viewer, 12, 100);
+        println!("--- seat change ---\n{text}");
+        let expected = "\
+Conference fixes                                          in_session
+✓ commons
+claude-5506523e (commons) · senator::claude-5506523e-1ad2-4d3… HH:MM
+Before the hand-over.
+────────────────────────────────────────────────────────────────────
+commons::main (chair)                                          HH:MM
+After the hand-over.";
+        assert_eq!(text, expected);
+    }
+
+    #[tokio::test]
+    async fn copying_in_the_room_gives_plain_text_and_y_the_source() {
+        use base64::{Engine as _, engine::general_purpose::STANDARD};
+        let mut viewer = chairs();
+        let (rows, cols) = (30, 100);
+        let side = viewer.sidebar_width(cols);
+        let text = room_text(&viewer, rows, cols);
+        let row = text
+            .lines()
+            .position(|l| l.starts_with("The gateway"))
+            .unwrap()
+            + 1;
+        let col = side + 1;
+        let drag = format!(
+            "\x1b[<0;{col};{row}M\x1b[<32;{};{row}M\x1b[<0;{};{row}m",
+            col + 40,
+            col + 40
+        );
+        input(&mut viewer, drag.as_bytes(), rows, cols);
+        let osc = viewer.clipboard.take_osc().unwrap();
+        let encoded = osc
+            .strip_prefix("\x1b]52;c;")
+            .and_then(|o| o.strip_suffix("\x1b\\"))
+            .unwrap();
+        let copied = String::from_utf8(STANDARD.decode(encoded).unwrap()).unwrap();
+        assert!(
+            copied.starts_with("The gateway must stay small"),
+            "{copied:?}"
+        );
+        assert!(!copied.contains('\x1b'), "{copied:?}");
+        input(&mut viewer, b"\x1b", rows, cols);
+        input(&mut viewer, b"y", rows, cols);
+        let osc = viewer.clipboard.take_osc().unwrap();
+        assert_eq!(
+            osc,
+            format!("\x1b]52;c;{}\x1b\\", STANDARD.encode("Noted."))
+        );
     }
 }

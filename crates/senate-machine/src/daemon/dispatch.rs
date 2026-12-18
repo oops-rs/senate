@@ -638,6 +638,9 @@ impl Shared {
                 ipc::ConferenceRequest::Get { session, id } => {
                     wrap(on_heap(|| self.on_conference_get(&session, id)).await)
                 }
+                ipc::ConferenceRequest::Read { session, id, after } => {
+                    wrap(on_heap(|| self.on_conference_read(&session, id, after)).await)
+                }
                 ipc::ConferenceRequest::Rsvp {
                     session,
                     id,

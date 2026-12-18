@@ -1401,6 +1401,26 @@ fn conference_footer(event: &Event, locale: Locale) -> Option<String> {
             ));
         }
         let post = format!("mcp__senate__conference(action=\"post\", id=\"{conf_id}\", body=...)");
+        if let Some(addressed) = crate::conference_floor::Addressed::of(event) {
+            let (nth, of, seq) = (addressed.nth, addressed.of, event.seq);
+            let catch_up =
+                format!("mcp__senate__conference(action=\"read\", id=\"{conf_id}\", after={seq})");
+            let rest = if addressed.last() {
+                locale.pick(
+                    format!("本轮已用完；在有人发言前，同伴再点名你的帖子只留在会议室，用 {catch_up} 查看。"),
+                    format!("That was the last this round: until a person posts, peers' posts addressed to you stay in the room; catch up with {catch_up}."),
+                )
+            } else {
+                locale.pick(
+                    format!("之后的新帖用 {catch_up} 查看。"),
+                    format!("Catch up on newer posts with {catch_up}."),
+                )
+            };
+            return Some(locale.pick(
+                format!("↳ 点名给你的通知（本轮第 {nth}/{of} 条；会议发言权未轮到你）。仅在需要时用 {post} 回复。{rest}"),
+                format!("↳ Addressed to you (notification {nth} of {of} this round; the floor gave you no turn). Reply with {post} only if a reply is needed. {rest}"),
+            ));
+        }
         let signoff =
             format!("mcp__senate__conference(action=\"signoff\", id=\"{conf_id}\", stance=...)");
         return Some(locale.pick(
@@ -4102,4 +4122,46 @@ mod batch_tests {
             "{revoked_rendered}"
         );
     }
+}
+
+#[test]
+fn an_addressed_room_notification_says_it_is_no_turn_and_how_to_catch_up() {
+    use crate::conference_floor::{ADDRESSED_META, Addressed};
+    let reader = Reader::new(
+        "senator::claude".parse().unwrap(),
+        People::default(),
+        BTreeSet::new(),
+    );
+    let mut post = senate_core::NewEvent::new(
+        CommitteeId::new("conf-abc").unwrap(),
+        Kind::Note,
+        Address::senator(&"codex".parse().unwrap()),
+        "Draft v2 is up",
+    )
+    .to(Address::senator(&"claude".parse().unwrap()))
+    .with_meta(meta::CONFERENCE_ID, serde_json::json!("conf-abc"))
+    .into_event(senate_core::Seq(12), chrono::Utc::now());
+    let mark = |nth| serde_json::json!(Addressed { nth, of: 3 });
+    post.meta.insert(ADDRESSED_META.into(), mark(1));
+    let en = footer(&post, &reader, Locale::En).unwrap();
+    assert!(
+        en.starts_with(
+            "↳ Addressed to you (notification 1 of 3 this round; the floor gave you no turn)."
+        ),
+        "{en}"
+    );
+    assert!(
+        en.contains("mcp__senate__conference(action=\"read\", id=\"conf-abc\", after=12)"),
+        "{en}"
+    );
+    assert!(!en.contains("last this round"), "{en}");
+    post.meta.insert(ADDRESSED_META.into(), mark(3));
+    let en = footer(&post, &reader, Locale::En).unwrap();
+    assert!(en.contains("That was the last this round"), "{en}");
+    let zh = footer(&post, &reader, Locale::Zh).unwrap();
+    assert!(zh.starts_with("↳ 点名给你的通知（本轮第 3/3 条"), "{zh}");
+    // A plain floor turn keeps the usual reply line.
+    post.meta.remove(ADDRESSED_META);
+    let en = footer(&post, &reader, Locale::En).unwrap();
+    assert!(en.starts_with("↳ Reply with"), "{en}");
 }

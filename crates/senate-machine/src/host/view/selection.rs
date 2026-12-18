@@ -296,6 +296,9 @@ impl Viewer {
                     String::new()
                 }
             })
+        } else if let Some(room) = &self.conferences.room {
+            // In a room: the last message as written, Markdown and all.
+            room.last_body().unwrap_or_default().to_owned()
         } else {
             self.selected_session_index()
                 .filter(|_| self.pane(cols).is_none())

@@ -337,6 +337,7 @@ pub(super) fn refusal(request: &Request) -> Option<IpcError> {
             crate::ipc::ConferenceRequest::Convene { .. }
             | crate::ipc::ConferenceRequest::List { .. }
             | crate::ipc::ConferenceRequest::Get { .. }
+            | crate::ipc::ConferenceRequest::Read { .. }
             | crate::ipc::ConferenceRequest::Rsvp { .. }
             | crate::ipc::ConferenceRequest::Signoff { .. }
             | crate::ipc::ConferenceRequest::Escalate { .. }

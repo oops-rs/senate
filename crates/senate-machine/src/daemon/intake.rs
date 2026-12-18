@@ -1,6 +1,7 @@
 use serde::Deserialize;
 
 use super::*;
+use crate::conference_floor::{ADDRESSED_META, Addressed, AddressedFloor};
 
 fn adjourned_delegate(event: &Event, agent: &SenatorName) -> bool {
     if event.from != Address::Speaker
@@ -180,6 +181,7 @@ impl Shared {
             Ok(summary) => {
                 lock(&self.escalations).clear();
                 lock(&self.conference_subscriptions).clear();
+                lock(&self.conference_floors).clear();
                 lock(&self.triage_notes).clear();
                 *generation += 1;
                 self.resyncs.send_replace(*generation);
@@ -465,6 +467,92 @@ impl Shared {
         }
     }
 
+    /// Fold the room event `event` into `agent`'s addressed floor
+    /// ([`crate::conference_floor`]): the floor after it, and the
+    /// notification it gives `agent`, if any. Intake reads every room event
+    /// in order, so a kept floor is current; one that is missing (a
+    /// restart) is rebuilt from the room log before `event`, so the answer
+    /// never depends on this daemon's past. A room this agent cannot read
+    /// gives no floor and no notification. The caller keeps the floor once
+    /// the event is ingested.
+    async fn fold_addressed(
+        &self,
+        agent: &SenatorName,
+        event: &Event,
+    ) -> Result<(Option<AddressedFloor>, Option<Addressed>), Intake> {
+        let key = (agent.clone(), event.committee.clone());
+        let cached = lock(&self.conference_floors).get(&key).cloned();
+        let floor = match cached {
+            Some(floor) => Some(floor),
+            // A lifecycle note notifies no one: the next post rebuilds.
+            None if crate::conference_floor::lifecycle(event) => None,
+            None => {
+                self.rebuild_floor(agent, &event.committee, event.seq)
+                    .await?
+            }
+        };
+        let Some(mut floor) = floor else {
+            return Ok((None, None));
+        };
+        let addressed = floor
+            .observe(event, &self.people())
+            .into_iter()
+            .find_map(|(to, addressed)| (&to == agent).then_some(addressed));
+        Ok((Some(floor), addressed))
+    }
+
+    /// `agent`'s addressed floor of `room` folded over its events before
+    /// `until`, read as `agent` reads the room; `None` when the server
+    /// refuses `agent` the room.
+    async fn rebuild_floor(
+        &self,
+        agent: &SenatorName,
+        room: &CommitteeId,
+        until: Seq,
+    ) -> Result<Option<AddressedFloor>, Intake> {
+        let mut floor = AddressedFloor::default();
+        let Ok(id) = room.as_str().parse::<senate_core::ConferenceId>() else {
+            return Ok(None);
+        };
+        let people = self.people();
+        let mut after = Seq::ZERO;
+        while after.next() < until {
+            let page = match self
+                .api
+                .conference_events(&id, after, api::MAX_PAGE, agent)
+                .await
+            {
+                Err(e) if matches!(e.status(), Some(403 | 404)) => {
+                    tracing::info!(%agent, %room, "cannot read the room for its addressed floor: {e}");
+                    return Ok(None);
+                }
+                page => self.checked_page(page)?,
+            };
+            let Some(page) = page else {
+                break;
+            };
+            let mut progressed = false;
+            for value in page.events {
+                let decoded = client::decode_event(value);
+                let Some(seq) = decoded.seq().filter(|seq| *seq > after) else {
+                    continue;
+                };
+                if seq >= until {
+                    return Ok(Some(floor));
+                }
+                after = seq;
+                progressed = true;
+                if let Decoded::Event(e) = decoded {
+                    floor.observe(&e, &people);
+                }
+            }
+            if !page.has_more || !progressed {
+                break;
+            }
+        }
+        Ok(Some(floor))
+    }
+
     /// Move the cursor past an event this build cannot read, so it is never
     /// fetched again.
     fn skip_undecodable(
@@ -523,7 +611,13 @@ impl Shared {
             return Ok(());
         }
         if senate_core::is_conference_stream(&event.committee) {
-            let state = event.meta.get(meta::CONFERENCE_STATE);
+            // Only this daemon marks an addressed notification.
+            let mut event = event.clone();
+            event.meta.remove(ADDRESSED_META);
+            let (floor, addressed) = self.fold_addressed(agent, &event).await?;
+            let event = &mut event;
+            let state = event.meta.get(meta::CONFERENCE_STATE).cloned();
+            let state = state.as_ref();
             let adjourned = state.and_then(|v| v.as_str()) == Some("adjourned");
             if adjourned {
                 self.store
@@ -543,23 +637,44 @@ impl Shared {
             };
             let recipient = Address::senator(agent);
             // Older posts did not store the floor decision. Only historical
-            // lifecycle notes have reliable delivery targets.
+            // lifecycle notes have reliable delivery targets. A post the
+            // floor gave no turn still reaches an agent its `to` names,
+            // within Senate's bound ([`crate::conference_floor`]).
             let (directed, ingested) = {
                 // Serialize the decision and queue write with subscription updates.
                 let rooms = lock(&self.conference_subscriptions);
                 let current = Self::conference_replay_end(&rooms, agent, &event.committee)
                     .flatten()
                     .is_none_or(|end| event.seq == end);
+                let turn = state.is_none() && conference_target(event, agent);
+                let addressed = addressed.filter(|_| state.is_none() && !turn);
                 let directed = current
                     && !stopped
                     && event.from != recipient
                     && if state.is_some() {
                         event.to.contains(&recipient)
                     } else {
-                        conference_target(event, agent)
+                        turn || addressed.is_some()
                     };
+                if directed && let Some(addressed) = addressed {
+                    event
+                        .meta
+                        .insert(ADDRESSED_META.into(), serde_json::json!(addressed));
+                }
                 (directed, self.store.ingest(agent, event, directed, None)?)
             };
+            {
+                let mut floors = lock(&self.conference_floors);
+                let key = (agent.clone(), event.committee.clone());
+                match floor {
+                    Some(floor) if !adjourned => {
+                        floors.insert(key, floor);
+                    }
+                    _ => {
+                        floors.remove(&key);
+                    }
+                }
+            }
             if ingested.is_some() {
                 if directed {
                     self.work.notify_one();
@@ -1183,7 +1298,10 @@ impl Shared {
             event.meta.retain(|key, _| {
                 matches!(
                     key.as_str(),
-                    meta::CONFERENCE_ID | meta::CONFERENCE_STATE | meta::CONFERENCE_REPORT
+                    meta::CONFERENCE_ID
+                        | meta::CONFERENCE_STATE
+                        | meta::CONFERENCE_REPORT
+                        | ADDRESSED_META
                 )
             });
             return event;
@@ -1535,6 +1653,14 @@ mod tests {
     }
 
     fn conference_fixture(home: &Path) -> Arc<Shared> {
+        conference_fixture_serving(home, Arc::new(Mutex::new(Some(Vec::new()))))
+    }
+
+    /// A room's log as the fixture's server serves it from the room events
+    /// route: `None` refuses the reader (403).
+    type RoomLog = Arc<Mutex<Option<Vec<Event>>>>;
+
+    fn conference_fixture_serving(home: &Path, room: RoomLog) -> Arc<Shared> {
         let codex = CodexAppServerAdapter {
             transport: CodexConfig::default().transport().unwrap(),
             routes: Default::default(),
@@ -1548,11 +1674,31 @@ mod tests {
             (timing.backoff_base, timing.backoff_max),
             watch.clone(),
         ));
-        let local: client::LocalTransport = Arc::new(|request| {
+        let local: client::LocalTransport = Arc::new(move |request| {
+            let room = room.clone();
             async move {
-                let body = match request.url().path() {
-                    "/v1/committees/project/chair" => r#"{"committee":"project"}"#,
-                    "/v1/committee-aliases" => "{}",
+                let path = request.url().path();
+                let body = match path {
+                    "/v1/committees/project/chair" => r#"{"committee":"project"}"#.to_owned(),
+                    "/v1/committee-aliases" => "{}".to_owned(),
+                    path if path.starts_with("/v1/conferences/") && path.ends_with("/events") => {
+                        let after = request
+                            .url()
+                            .query_pairs()
+                            .find(|(k, _)| k == "after")
+                            .and_then(|(_, v)| v.parse::<u64>().ok())
+                            .unwrap_or(0);
+                        let Some(events) = lock(&room).clone() else {
+                            return Ok(axum::http::Response::builder()
+                                .status(403)
+                                .body(r#"{"error":"forbidden"}"#.to_owned())
+                                .unwrap()
+                                .into());
+                        };
+                        let events: Vec<_> =
+                            events.into_iter().filter(|e| e.seq.0 > after).collect();
+                        serde_json::json!({"events": events, "has_more": false}).to_string()
+                    }
                     path => panic!("unexpected request: {path}"),
                 };
                 Ok(axum::http::Response::new(body).into())
@@ -1742,6 +1888,235 @@ mod tests {
                 .unwrap()
                 .status,
             ItemStatus::Cancelled,
+        );
+        Ok(())
+    }
+
+    /// Two chairs, agent sessions of one person on different committees,
+    /// in one room: `chair-a` is ours, `chair-b` its peer.
+    struct Room {
+        shared: Arc<Shared>,
+        log: RoomLog,
+        agent: SenatorName,
+        room: CommitteeId,
+        _home: tempfile::TempDir,
+    }
+
+    impl Room {
+        async fn open() -> anyhow::Result<Self> {
+            let home = tempfile::tempdir()?;
+            let log: RoomLog = Arc::new(Mutex::new(Some(Vec::new())));
+            let shared = conference_fixture_serving(home.path(), log.clone());
+            let agent: SenatorName = "chair-a".parse()?;
+            let project: CommitteeId = "project".parse()?;
+            let id: senate_core::ConferenceId = "conf-addressed".parse()?;
+            shared
+                .store
+                .upsert_session(&conference_session(home.path(), &agent, &project))?;
+            shared
+                .set_conference_subscriptions(
+                    &agent,
+                    &project,
+                    vec![ConferenceSubscription {
+                        id: id.clone(),
+                        end: None,
+                    }],
+                    0,
+                )
+                .await
+                .map_err(intake_error)?;
+            let room = id.as_committee_id();
+            shared
+                .store
+                .seed_cursor(&agent, &room, Seq::ZERO, Seq::ZERO)?;
+            Ok(Self {
+                shared,
+                log,
+                agent,
+                room,
+                _home: home,
+            })
+        }
+
+        /// Append the room's next post, as the server stores it.
+        fn post(&self, from: &str, to: &[&str], turns: &[&str]) -> Event {
+            let mut log = lock(&self.log);
+            let events = log.as_mut().unwrap();
+            let seq = events.len() as u64 + 1;
+            let name = |n: &str| Address::senator(&n.parse::<SenatorName>().unwrap());
+            let mut new = NewEvent::new(
+                self.room.clone(),
+                Kind::Note,
+                name(from),
+                format!("post {seq}"),
+            );
+            new.to = to.iter().map(|t| name(t)).collect();
+            let event = new
+                .with_meta(meta::CONFERENCE_ID, serde_json::json!(self.room.as_str()))
+                .with_meta(
+                    senate_core::conference::PUSH_TARGETS,
+                    serde_json::json!(
+                        turns
+                            .iter()
+                            .map(|t| name(t).to_string())
+                            .collect::<Vec<_>>()
+                    ),
+                )
+                .into_event(Seq(seq), chrono::Utc::now());
+            events.push(event.clone());
+            event
+        }
+
+        async fn arrive(&self, event: &Event) -> anyhow::Result<()> {
+            self.shared
+                .take_in(
+                    &self.agent,
+                    &self.room,
+                    Incoming::Event(Box::new(event.clone())),
+                    0,
+                    &Notify::new(),
+                )
+                .await
+                .map_err(intake_error)
+        }
+
+        /// What waits for `chair-a`: seq and its addressed mark.
+        fn queued(&self) -> anyhow::Result<Vec<(u64, Option<crate::conference_floor::Addressed>)>> {
+            Ok(self
+                .shared
+                .store
+                .pending()?
+                .into_iter()
+                .filter(|item| item.agent == self.agent && item.event.committee == self.room)
+                .map(|item| {
+                    (
+                        item.event.seq.0,
+                        crate::conference_floor::Addressed::of(&item.event),
+                    )
+                })
+                .collect())
+        }
+    }
+
+    fn nth(n: u8) -> Option<crate::conference_floor::Addressed> {
+        Some(crate::conference_floor::Addressed {
+            nth: n,
+            of: crate::conference_floor::ADDRESSED_PER_ROUND,
+        })
+    }
+
+    /// The reported case: the floor spends its one hop on the first
+    /// addressed post, and every later one is stored with no push target.
+    /// Each still reaches its addressee once, however the stream delivers
+    /// it: in order, the later one first (the gap read from the log), or
+    /// twice.
+    #[tokio::test]
+    async fn crossing_addressed_posts_reach_each_addressee_once_in_any_arrival_order()
+    -> anyhow::Result<()> {
+        for order in [[0usize, 1, 2, 2], [2, 0, 1, 2], [1, 2, 0, 1]] {
+            let room = Room::open().await?;
+            let posts = [
+                room.post("chair-b", &["chair-a"], &["chair-a"]), // the floor's hop
+                room.post("chair-a", &["chair-b"], &[]),          // ours, crossing
+                room.post("chair-b", &["chair-a"], &[]),          // floor spent
+            ];
+            for i in order {
+                room.arrive(&posts[i]).await?;
+            }
+            assert_eq!(
+                room.queued()?,
+                vec![(1, None), (3, nth(1))],
+                "order {order:?}"
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn an_addressed_reply_loop_stops_at_the_bound_until_a_person_posts() -> anyhow::Result<()>
+    {
+        let room = Room::open().await?;
+        for turn in 0..12 {
+            let post = if turn % 2 == 0 {
+                room.post("chair-b", &["chair-a"], &[])
+            } else {
+                room.post("chair-a", &["chair-b"], &[])
+            };
+            room.arrive(&post).await?;
+        }
+        let bound = crate::conference_floor::ADDRESSED_PER_ROUND;
+        let expected: Vec<_> = (1..=bound)
+            .map(|n| (u64::from(n) * 2 - 1, nth(n)))
+            .collect();
+        assert_eq!(room.queued()?, expected);
+        // A person's post opens a round: the floor pushes it, and the
+        // next addressed post notifies again.
+        let person = room.post("alice", &[], &["chair-a"]);
+        room.arrive(&person).await?;
+        let again = room.post("chair-b", &["chair-a"], &[]);
+        room.arrive(&again).await?;
+        let queued = room.queued()?;
+        assert_eq!(
+            &queued[queued.len() - 2..],
+            [(person.seq.0, None), (again.seq.0, nth(1))]
+        );
+        Ok(())
+    }
+
+    /// A restart loses the daemon's fold: it is rebuilt from the room log,
+    /// so the bound holds across it.
+    #[tokio::test]
+    async fn a_restart_rebuilds_the_bound_from_the_room_log() -> anyhow::Result<()> {
+        let room = Room::open().await?;
+        for _ in 0..crate::conference_floor::ADDRESSED_PER_ROUND {
+            let post = room.post("chair-b", &["chair-a"], &[]);
+            room.arrive(&post).await?;
+            lock(&room.shared.conference_floors).clear();
+        }
+        let over = room.post("chair-b", &["chair-a"], &[]);
+        room.arrive(&over).await?;
+        assert!(room.queued()?.iter().all(|(seq, _)| *seq != over.seq.0));
+        assert_eq!(
+            room.queued()?.len(),
+            usize::from(crate::conference_floor::ADDRESSED_PER_ROUND)
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_planted_mark_is_dropped_and_an_unreadable_room_notifies_no_one() -> anyhow::Result<()>
+    {
+        let room = Room::open().await?;
+        let planted = |event: Event| {
+            let mut event = event;
+            event.meta.insert(
+                crate::conference_floor::ADDRESSED_META.into(),
+                serde_json::json!({"nth": 1, "of": 3}),
+            );
+            event
+        };
+        // Not addressed to us: a mark from the server pushes nothing.
+        let other = planted(room.post("chair-b", &["chair-c"], &[]));
+        room.arrive(&other).await?;
+        // A floor turn keeps no mark it did not earn.
+        let turn = planted(room.post("chair-b", &["chair-a"], &["chair-a"]));
+        room.arrive(&turn).await?;
+        assert_eq!(room.queued()?, vec![(turn.seq.0, None)]);
+
+        // The server refuses the room's log: no floor, no notification.
+        lock(&room.shared.conference_floors).clear();
+        *lock(&room.log) = None;
+        let mut blind = Event::clone(&other);
+        blind.seq = Seq(3);
+        blind.to = vec![Address::senator(&room.agent)];
+        blind.meta.remove(crate::conference_floor::ADDRESSED_META);
+        room.arrive(&blind).await?;
+        assert_eq!(room.queued()?, vec![(turn.seq.0, None)]);
+        assert_eq!(
+            room.shared
+                .store
+                .delivered_cursor(&room.agent, &room.room)?,
+            Seq(3)
         );
         Ok(())
     }

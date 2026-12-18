@@ -6,12 +6,12 @@ use clap::{Args, Subcommand};
 use clap_complete::engine::ArgValueCandidates;
 use senate_core::conference::{ConferenceReview, DecisionOptions};
 use senate_core::{
-    Address, CommitteeId, ConferenceActionItem, ConferenceDetail, ConferenceId, ConferenceList,
-    ConferenceRsvpAction, ConferenceSeatInput, ConferenceState, ConferenceSummary, LinkedThread,
-    Locale, Locator, PostConferenceEventResponse, SeatStatus, Seq,
+    Address, CommitteeId, ConferenceActionItem, ConferenceId, ConferenceList, ConferenceRsvpAction,
+    ConferenceSeatInput, ConferenceState, ConferenceSummary, LinkedThread, Locale, Locator,
+    SeatStatus, Seq,
 };
 
-use crate::ipc::Request;
+use crate::ipc::{ConferenceCatchUp, ConferencePosted, Request};
 use crate::{BridgeConfig, Paths};
 
 use super::{daemon_call, print_json, runtime};
@@ -60,6 +60,8 @@ enum Action {
         id: ConferenceId,
         #[arg(long, help = cli_help::locale().pick("提醒逾期席位", "Notify overdue seat holders"))]
         escalate_overdue: bool,
+        #[arg(long, value_name = "SEQ", help = cli_help::locale().pick("只显示该 seq 之后的会议记录", "Show only the transcript after this seq"))]
+        after: Option<u64>,
         /// Print JSON instead of formatted text.
         #[arg(long)]
         json: bool,
@@ -306,6 +308,7 @@ pub(super) fn run(args: Conference) -> anyhow::Result<()> {
                 id,
                 json,
                 escalate_overdue,
+                after,
             } => {
                 if escalate_overdue {
                     let _: ConferenceSummary = daemon_call(
@@ -317,9 +320,13 @@ pub(super) fn run(args: Conference) -> anyhow::Result<()> {
                     )
                     .await?;
                 }
-                let detail: ConferenceDetail = daemon_call(
+                let detail: ConferenceCatchUp = daemon_call(
                     &paths,
-                    &Request::Conference(crate::ipc::ConferenceRequest::Get { session, id }),
+                    &Request::Conference(crate::ipc::ConferenceRequest::Read {
+                        session,
+                        id,
+                        after: Seq(after.unwrap_or(0)),
+                    }),
                 )
                 .await?;
                 if json {
@@ -373,6 +380,15 @@ pub(super) fn run(args: Conference) -> anyhow::Result<()> {
                 print_decision_reference(s, locale);
                 for ev in &detail.events {
                     println!("[#{} {}] {}", ev.seq, ev.from, ev.body);
+                }
+                if detail.has_more {
+                    println!(
+                        "{}",
+                        locale.pick(
+                            format!("…还有更多，用 --after {} 继续", detail.next_after),
+                            format!("… more follow: continue with --after {}", detail.next_after),
+                        )
+                    );
                 }
                 Ok(())
             }
@@ -438,7 +454,7 @@ pub(super) fn run(args: Conference) -> anyhow::Result<()> {
                     .into_iter()
                     .map(|raw| parse_address(&raw))
                     .collect::<anyhow::Result<Vec<_>>>()?;
-                let resp: PostConferenceEventResponse = daemon_call(
+                let posted: ConferencePosted = daemon_call(
                     &paths,
                     &Request::Conference(crate::ipc::ConferenceRequest::Post {
                         session,
@@ -449,8 +465,9 @@ pub(super) fn run(args: Conference) -> anyhow::Result<()> {
                 )
                 .await?;
                 if json {
-                    return print_json(&resp);
+                    return print_json(&posted);
                 }
+                let resp = &posted.response;
                 println!(
                     "{}",
                     locale.pick(
@@ -464,6 +481,33 @@ pub(super) fn run(args: Conference) -> anyhow::Result<()> {
                         ),
                     )
                 );
+                let names = |list: &[Address]| {
+                    list.iter()
+                        .map(ToString::to_string)
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                };
+                if !posted.addressed.is_empty() {
+                    println!(
+                        "{}",
+                        locale.pick(
+                            format!("  已通知：{}", names(&posted.addressed)),
+                            format!("  notified: {}", names(&posted.addressed)),
+                        )
+                    );
+                }
+                if !posted.held.is_empty() {
+                    println!(
+                        "{}",
+                        locale.pick(
+                            format!("  本轮通知已用完，留在会议室：{}", names(&posted.held)),
+                            format!(
+                                "  not notified (this round's notifications are spent; it stays in the room): {}",
+                                names(&posted.held)
+                            ),
+                        )
+                    );
+                }
                 Ok(())
             }
             Action::Adjourn {

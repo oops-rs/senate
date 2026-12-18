@@ -75,6 +75,8 @@ pub mod checkpoint;
 pub mod cleanup;
 pub use senate_ipc::client;
 pub mod companion;
+pub mod conference_author;
+pub mod conference_floor;
 pub mod config;
 pub mod context;
 pub mod daemon;
