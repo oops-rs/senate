@@ -901,10 +901,12 @@ fn approval_body(notice: &ApprovalNotice, locale: Locale) -> String {
     if notice.screen {
         return match locale {
             Locale::En => format!(
-                "{who} is waiting on a prompt in its terminal in committee \u{0060}{committee}\u{0060} that Senate does not answer (its screen shows a choice and has not changed for a while).\nAsk a person to run \u{0060}{attach}\u{0060} and choose in the terminal."
+                "{who} is waiting on a prompt in its terminal in committee \u{0060}{committee}\u{0060} that Senate does not answer (its screen shows a choice and has not changed for a while).\nIf it is Claude Code's folder trust dialog, a person can answer it with \u{0060}senate session approve {agent}\u{0060} (or \u{0060}--deny\u{0060} to exit). Otherwise ask a person to run \u{0060}{attach}\u{0060} and choose in the terminal.",
+                agent = notice.agent
             ),
             Locale::Zh => format!(
-                "{who} 在委员会 \u{0060}{committee}\u{0060} 的终端里停在一个 Senate 不会回答的提示上（屏幕显示一个选择，已有一段时间没有变化）。\n请让人员运行 \u{0060}{attach}\u{0060}，在终端内选择。"
+                "{who} 在委员会 \u{0060}{committee}\u{0060} 的终端里停在一个 Senate 不会回答的提示上（屏幕显示一个选择，已有一段时间没有变化）。\n如果是 Claude Code 的文件夹信任对话，人员可以运行 \u{0060}senate session approve {agent}\u{0060} 回答（\u{0060}--deny\u{0060} 退出）。否则请让人员运行 \u{0060}{attach}\u{0060}，在终端内选择。",
+                agent = notice.agent
             ),
         };
     }

@@ -14,8 +14,13 @@
 //!   Claude Code's permission dialog and types the chosen option's number
 //!   ([`host::prompt::permission_key`]), and types nothing when it does not.
 //!
-//! A choice the host only saw on the screen, which no runtime told of, is
-//! not answered this way. Only a person asks: the connection is refused from
+//! - Claude Code's folder trust dialog at startup reaches no hook. When no
+//!   hooked prompt waits, the host checks that its screen shows that dialog
+//!   and types the keys that trust the folder (allow) or exit (deny)
+//!   ([`host::prompt::trust_keys`]), and types nothing when it does not.
+//!
+//! Any other choice the host only saw on the screen is not answered this
+//! way. Only a person asks: the connection is refused from
 //! inside a coding session's process tree ([`super::approval_guard`]). Each
 //! answer is a note in the committee log from the person, naming the
 //! session, the tool and the choice, and a line in the daemon's log.
@@ -29,6 +34,8 @@ use crate::host::prompt::PermissionChoice;
 use crate::ipc::ApproveSessionReply;
 
 const AUDIT_TIMEOUT: Duration = Duration::from_secs(4);
+/// What the log names when the folder trust dialog was answered.
+const TRUST: &str = "Claude Code folder trust";
 
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 enum PendingPrompt {
@@ -195,10 +202,20 @@ impl Shared {
                     }
                 };
                 let _answering = self.hosted_approvals.claude_answer.read().await;
-                let candidate = self
+                let Some(candidate) = self
                     .claude_candidate(&host_id, &session.session_id)
                     .map_err(internal)?
-                    .ok_or_else(|| self.nothing_pending(&host_id, &session))?;
+                else {
+                    // No hook told of a prompt: only the folder trust
+                    // dialog at startup, which the host recognizes itself.
+                    if expected.is_some() {
+                        return Err(self.nothing_pending(&host_id, &session));
+                    }
+                    self.answer_trust(&host_id, &session, decision).await?;
+                    return self
+                        .audit_answer(auth, session, committee, who, Some(TRUST.into()), decision)
+                        .await;
+                };
                 if expected.is_some_and(|prompt| !matches!(prompt, PendingPrompt::Claude { fingerprint, at } if fingerprint == &candidate.fingerprint && *at == candidate.at)) {
                     return Err(IpcError::bad_request("The permission prompt changed while awaiting confirmation"));
                 }
@@ -252,6 +269,20 @@ impl Shared {
                 )));
             }
         };
+        self.audit_answer(auth, session, committee, who, tool, decision)
+            .await
+    }
+
+    /// Note an answer in the committee log and the daemon's log.
+    async fn audit_answer(
+        &self,
+        auth: &HostAuthority,
+        session: Session,
+        committee: CommitteeId,
+        who: String,
+        tool: Option<String>,
+        decision: Decision,
+    ) -> Result<ApproveSessionReply, IpcError> {
         tracing::info!(
             senator = %session.agent,
             %committee,
@@ -298,14 +329,39 @@ impl Shared {
         })
     }
 
+    /// Type the answer to Claude Code's folder trust dialog: trust the
+    /// folder (allow), or exit (deny). The host types nothing unless its
+    /// screen shows that dialog ([`host::prompt::trust_keys`]).
+    async fn answer_trust(
+        &self,
+        host_id: &EventId,
+        session: &Session,
+        decision: Decision,
+    ) -> Result<(), IpcError> {
+        let paths = Paths::new(&self.home);
+        let trust = decision != Decision::Deny;
+        match host::control::answer_trust(&paths, host_id, trust).await? {
+            Answer::Answered => Ok(()),
+            Answer::NoDialog | Answer::NoOption => Err(self.nothing_pending(host_id, session)),
+            Answer::Unchanged => {
+                let who = Address::senator(&session.agent).in_text();
+                let attach = format!("senate attach {}", session.agent);
+                Err(IpcError::internal(self.locale.pick(
+                    format!("已在 {who} 的终端回答文件夹信任对话，但终端没有变化。请运行 `{attach}` 查看。"),
+                    format!("The folder trust answer was typed into {who}'s terminal, but the terminal did not change. Run `{attach}` to check."),
+                )))
+            }
+        }
+    }
+
     /// Nothing Senate can answer waits: say whether something else does.
     fn nothing_pending(&self, host_id: &EventId, session: &Session) -> IpcError {
         let who = Address::senator(&session.agent).in_text();
         let attach = format!("senate attach {}", session.agent);
         if host::prompt::read(&Paths::new(&self.home), host_id).is_some() {
             return IpcError::bad_request(self.locale.pick(
-                format!("{who} 的终端停在一个提示上，但它不是 Senate 知道的权限请求，Senate 不能回答。请运行 `{attach}` 在终端内选择。"),
-                format!("{who}'s terminal waits on a prompt that is not a permission prompt Senate knows of, so Senate cannot answer it. Run `{attach}` and choose in the terminal."),
+                format!("{who} 的终端停在一个提示上，但它不是 Senate 知道的权限请求或文件夹信任对话，Senate 不能回答。请运行 `{attach}` 在终端内选择。"),
+                format!("{who}'s terminal waits on a prompt that is neither a permission prompt nor a folder trust dialog Senate knows of, so Senate cannot answer it. Run `{attach}` and choose in the terminal."),
             ));
         }
         IpcError::bad_request(self.locale.pick(
@@ -323,6 +379,23 @@ fn audit_body(
     tool: Option<&str>,
     decision: Decision,
 ) -> String {
+    if tool == Some(TRUST) {
+        let trust = decision != Decision::Deny;
+        return match locale {
+            Locale::En => format!(
+                "{actor} answered the Claude Code folder trust dialog of {who} in committee `{committee}`, from outside its terminal: {}.",
+                if trust { "trust the folder" } else { "exit" }
+            ),
+            Locale::Zh => format!(
+                "{actor} 在终端外回答了 {who} 在委员会 `{committee}` 的 Claude Code 文件夹信任对话：{}。",
+                if trust {
+                    "信任该文件夹"
+                } else {
+                    "退出"
+                }
+            ),
+        };
+    }
     let tool = tool.map_or_else(String::new, |tool| {
         let quoted = serde_json::json!(crate::host_approval::tool_label(tool));
         match locale {

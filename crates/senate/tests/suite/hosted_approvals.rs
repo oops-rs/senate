@@ -1507,7 +1507,7 @@ async fn a_quiet_choice_on_the_screen_is_a_notice_until_someone_answers_it() {
     assert!(
         refused
             .to_string()
-            .contains("not a permission prompt Senate knows of"),
+            .contains("neither a permission prompt nor a folder trust dialog Senate knows of"),
         "{refused}"
     );
     assert!(refused.to_string().contains("senate attach"), "{refused}");
@@ -2344,6 +2344,88 @@ async fn session_approve_chooses_the_option_of_a_hosted_claude_dialog() {
         );
     }
     assert_eq!(keys(), "123");
+    terminal.stop();
+    h.stop().await;
+}
+
+/// Claude Code 2.1.352's folder trust dialog for a git worktree, as it
+/// draws it in the host's 80x24 terminal, highlight on "No, exit".
+fn claude_trust_program(h: &Harness) {
+    let rows = [
+        " Accessing workspace:",
+        " /w/wt",
+        " Quick safety check: Is this a project you created or one you trust? (Like your",
+        " own code, a well-known open source project, or work from your team). If not,",
+        " take a moment to review what's in this folder first.",
+        " Claude Code'll be able to read, edit, and execute files here.",
+        " Files here can run code and change settings without asking. Security guide",
+        " This folder is part of the repository at:",
+        " /w/proj",
+        " Saying yes trusts that whole repository, including anything added there later,",
+        " and its settings can run commands.",
+        "",
+        " ❯ No, exit",
+        "   Yes, I trust this folder and its repository",
+        "",
+        " enter to confirm · esc to cancel",
+    ];
+    let screen = rows.join("\\r\\n").replace('\'', "'\\''");
+    std::fs::write(
+        h.dir.path().join("tui"),
+        format!(
+            "#!/bin/sh\n{RECORD_HOSTED_ARGV}\n\
+             stty raw -echo\n\
+             dialog() {{ printf '\\033[2J\\033[H{screen}\\r\\n'; }}\n\
+             dialog\n\
+             : > .drawn\n\
+             while :; do\n\
+               key=$(dd bs=1 count=1 2>/dev/null | od -An -tx1 | tr -d ' \\n')\n\
+               printf '\\033[2J\\033[Hchose %s\\r\\n' \"$key\"\n\
+               sleep 0.3\n\
+               dialog\n\
+               printf '%s ' \"$key\" >> .keys\n\
+             done\n"
+        ),
+    )
+    .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn session_approve_answers_claude_folder_trust_from_the_screen() {
+    let (mut h, project) = fixture(true, Locale::En).await;
+    claude_trust_program(&h);
+    start(&mut h).await;
+    let (launch, terminal) = Terminal::spawn(&h, project.clone(), HostedRuntime::Claude).await;
+    hosted_fixture_argv(&terminal.socket, &project, WAIT).await;
+    let keys = || std::fs::read_to_string(project.join(".keys")).unwrap_or_default();
+    eventually("the dialog is drawn", WAIT, || {
+        project.join(".drawn").exists().then_some(())
+    })
+    .await;
+    // Trust: move from "No, exit" to the trust option, then Enter.
+    let reply = approve_session(&h, &launch, Decision::Allow).await.unwrap();
+    assert_eq!(reply.tool.as_deref(), Some("Claude Code folder trust"));
+    eventually("the dialog took the keys", WAIT, || {
+        (keys() == "1b 5b 42 0d ").then_some(())
+    })
+    .await;
+    let note = eventually("the answer is noted in the log", WAIT, || {
+        answer_notes(&h).first().cloned()
+    })
+    .await;
+    assert!(
+        note.body
+            .contains("answered the Claude Code folder trust dialog"),
+        "{}",
+        note.body
+    );
+    assert!(note.body.ends_with("trust the folder."), "{}", note.body);
+    // Drawn again, highlight on "No, exit": exit is Enter alone.
+    approve_session(&h, &launch, Decision::Deny).await.unwrap();
+    eventually("the dialog took Enter", WAIT, || {
+        (keys() == "1b 5b 42 0d 0d ").then_some(())
+    })
+    .await;
     terminal.stop();
     h.stop().await;
 }

@@ -163,8 +163,9 @@ checks for a new Senate release.
 
 Hosted Claude Code, native agy and dedicated Codex receive hooks and the Senate MCP server
 on launch and restore. They need no global registration. Claude may ask for
-workspace trust on first use. Attach with `senate attach <alias>` to review
-the prompt. Senate leaves that choice to you.
+workspace trust on first use. Senate leaves that choice to you: answer it with
+`senate session approve <alias>` (`--deny` exits), or attach with
+`senate attach <alias>` to review the prompt first.
 
 Bind any git repository and start working:
 

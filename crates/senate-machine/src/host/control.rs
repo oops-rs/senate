@@ -91,6 +91,14 @@ struct AnswerRequest {
     answer: PermissionChoice,
 }
 
+/// Type the keys that answer Claude Code's folder trust dialog on the
+/// screen ([`prompt::trust_keys`]): trust when true, exit when false;
+/// nothing when there is none.
+#[derive(Serialize, Deserialize)]
+struct TrustRequest {
+    answer_trust: bool,
+}
+
 /// Why a host typed no answer, or what came of the one it typed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Answer {
@@ -253,6 +261,16 @@ pub(super) async fn next_stop(
         }
         if let Ok(AnswerRequest { answer }) = serde_json::from_str::<AnswerRequest>(&line) {
             answer_once(&mut stream, tty, answer).await;
+            continue;
+        }
+        if let Ok(TrustRequest { answer_trust }) = serde_json::from_str::<TrustRequest>(&line) {
+            let before = tty.screen.rows();
+            match prompt::trust_keys(&before, answer_trust) {
+                Ok(keys) => type_answer(&mut stream, tty, &before, &keys).await,
+                Err(_) => {
+                    let _ = stream.write_u8(NO_DIALOG).await;
+                }
+            }
             continue;
         }
         if serde_json::from_str::<CheckPermissionRequest>(&line).is_ok() {
@@ -592,14 +610,15 @@ async fn answer_once(stream: &mut UnixStream, tty: &Tty, choice: PermissionChoic
         }
     };
     let mut buf = [0; 4];
-    let typed = tty
-        .write
-        .lock()
-        .await
-        .write_all(key.encode_utf8(&mut buf).as_bytes())
-        .await;
+    type_answer(stream, tty, &before, key.encode_utf8(&mut buf).as_bytes()).await;
+}
+
+/// Type `keys` as a person at the terminal would, and wait for the TUI to
+/// redraw from `before`.
+async fn type_answer(stream: &mut UnixStream, tty: &Tty, before: &[String], keys: &[u8]) {
+    let typed = tty.write.lock().await.write_all(keys).await;
     if let Err(error) = typed {
-        tracing::warn!(%error, "typing a permission answer into the coding TUI");
+        tracing::warn!(%error, "typing an answer into the coding TUI");
         let _ = stream.write_u8(FAILED).await;
         return;
     }
@@ -642,8 +661,32 @@ pub(crate) async fn answer(
     id: &EventId,
     choice: PermissionChoice,
 ) -> Result<Answer, IpcError> {
-    let mut payload =
-        serde_json::to_vec(&AnswerRequest { answer: choice }).map_err(IpcError::internal)?;
+    send_answer(paths, id, &AnswerRequest { answer: choice }).await
+}
+
+/// Ask host `id` to answer the Claude Code folder trust dialog on its
+/// screen: trust the folder, or exit.
+pub(crate) async fn answer_trust(
+    paths: &Paths,
+    id: &EventId,
+    trust: bool,
+) -> Result<Answer, IpcError> {
+    send_answer(
+        paths,
+        id,
+        &TrustRequest {
+            answer_trust: trust,
+        },
+    )
+    .await
+}
+
+async fn send_answer(
+    paths: &Paths,
+    id: &EventId,
+    request: &impl Serialize,
+) -> Result<Answer, IpcError> {
+    let mut payload = serde_json::to_vec(request).map_err(IpcError::internal)?;
     payload.push(b'\n');
     tokio::time::timeout(HANDSHAKE + ANSWER_SETTLE, async {
         let mut stream = UnixStream::connect(socket(paths, id))
