@@ -390,10 +390,11 @@ impl Shared {
                 "A managed ACP seat's committee is fixed by configuration.",
             )));
         }
-        let warning = match tokio::time::timeout(Duration::from_secs(5), self.api.me()).await {
-            Ok(Ok(me)) => {
+        let warning = match tokio::time::timeout(Duration::from_secs(5), self.api.me_stated()).await
+        {
+            Ok(Ok((me, confirmed))) => {
                 self.note_triaged(me.triaged);
-                self.note_senate(&me);
+                self.note_senate(&me, confirmed);
                 if !me.committees.is_empty() && !me.committees.contains(&committee) {
                     let known: Vec<&str> = me.committees.iter().map(CommitteeId::as_str).collect();
                     return Err(IpcError::bad_request(format!(

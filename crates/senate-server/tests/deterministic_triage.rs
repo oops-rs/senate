@@ -686,6 +686,28 @@ async fn in_process_append_service_principal_grants_and_per_committee_triage_ove
         get_me(&server, ALICE, None).await.person_kind,
         PrincipalKind::Person
     );
+    // A header names both kinds; a person's body still omits it, as
+    // older readers expect.
+    for (token, kind) in [
+        (SVC_TOKEN, PrincipalKind::Service),
+        (ALICE, PrincipalKind::Person),
+    ] {
+        let resp = server
+            .request(Method::GET, "/v1/me", token)
+            .send()
+            .await
+            .unwrap();
+        let named = resp.headers()[senate_core::api::PERSON_KIND_HEADER]
+            .to_str()
+            .unwrap();
+        assert_eq!(senate_core::api::stated_person_kind(named), Some(kind));
+        let body: serde_json::Value = resp.json().await.unwrap();
+        assert_eq!(
+            body.get("person_kind").is_none(),
+            kind.is_person(),
+            "{body}"
+        );
+    }
 
     // 2. Direct in-process `Hub::append` of an ungranted cross-owner `Kind::Request`
     //    automatically runs `triage_deterministic_root` -> `NeedsHuman` (`RULE_REQUEST`)!

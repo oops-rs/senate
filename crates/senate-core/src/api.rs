@@ -110,6 +110,37 @@ pub fn child_seats_path(name: &Name) -> String {
     format!("{CHILDREN_PATH}/{name}/seats")
 }
 
+/// The `/v1/me` response header that names the principal's kind, which
+/// the body omits for a person. Senates up to v0.38.0 know team and
+/// service principals but name no kind for any of them.
+pub const PERSON_KIND_HEADER: &str = "x-senate-person-kind";
+
+/// The principal kind a [`PERSON_KIND_HEADER`] value names. `None` where
+/// the Senate names none: the kind is then unknown, not a person
+/// ([`Me::person_kind`] still reads a person, for routing).
+pub fn stated_person_kind(header: &str) -> Option<crate::PrincipalKind> {
+    serde_json::from_value(serde_json::Value::String(header.trim().to_owned())).ok()
+}
+
+/// The [`PERSON_KIND_HEADER`] value for `kind`.
+pub fn person_kind_header(kind: crate::PrincipalKind) -> String {
+    match serde_json::to_value(kind) {
+        Ok(serde_json::Value::String(name)) => name,
+        _ => String::new(),
+    }
+}
+
+#[test]
+fn the_person_kind_header_round_trips() {
+    use crate::PrincipalKind::{Person, Service, Team};
+    for kind in [Person, Team, Service] {
+        assert_eq!(stated_person_kind(&person_kind_header(kind)), Some(kind));
+    }
+    assert_eq!(person_kind_header(Service), "service");
+    assert_eq!(stated_person_kind(""), None);
+    assert_eq!(stated_person_kind("robot"), None);
+}
+
 #[test]
 fn routes_preserve_the_wire_paths() -> Result<(), Box<dyn std::error::Error>> {
     let c = CommitteeId::new("refund-v2")?;

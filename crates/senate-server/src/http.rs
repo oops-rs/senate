@@ -455,13 +455,16 @@ async fn seat_grants(
     Ok(Json(value))
 }
 
+/// `/v1/me`: [`Me`], whose body omits a person's kind as older readers
+/// expect, and the kind named in [`senate_core::api::PERSON_KIND_HEADER`].
 async fn me(
     State(state): State<AppState>,
     person: Person,
     caller: CallerCommittee,
-) -> Result<Json<Me>, ApiFailure> {
+) -> Result<([(&'static str, String); 1], Json<Me>), ApiFailure> {
     let me = crate::ops::me(&state, &person, caller.0.as_ref()).await?;
-    Ok(Json(me))
+    let kind = senate_core::api::person_kind_header(me.person_kind);
+    Ok(([(senate_core::api::PERSON_KIND_HEADER, kind)], Json(me)))
 }
 
 async fn append(

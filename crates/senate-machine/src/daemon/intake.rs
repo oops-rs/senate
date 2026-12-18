@@ -1489,12 +1489,14 @@ mod tests {
         assert_eq!(workspace_hints(&root).await, (Some("MyRepo".into()), None));
     }
 
-    /// A Senate older than `person_kind` answers `/v1/me` without it. The
-    /// bridge then reads the configured person as a person and marks her
-    /// messages "your user", but only once that answer is in; a service
-    /// principal's handle is nobody's user.
+    /// A Senate up to v0.38.0 names no principal kind in `/v1/me`, for a
+    /// team or service token as much as for a person. The bridge routes
+    /// such a principal as a person, but its messages are not "your
+    /// user"'s instructions until a Senate names a person; nothing is
+    /// before `/v1/me` answers at all.
     #[tokio::test]
-    async fn your_user_waits_for_me_and_reads_a_legacy_answer_as_a_person() {
+    async fn only_a_named_person_is_your_user() {
+        use senate_core::PrincipalKind::{Person, Service};
         let home = tempfile::tempdir().unwrap();
         let shared = conference_fixture(home.path());
         let agent: SenatorName = "worker".parse().unwrap();
@@ -1507,7 +1509,7 @@ mod tests {
         .to(Address::Senator(agent.clone()))
         .into_event(Seq(1), chrono::Utc::now());
         let marked = || format::from_user(&hers, &shared.reader(&agent));
-        assert!(!marked());
+        let routed_as_person = || lock(&shared.person_kind).is_person();
 
         // The fields v0.1.0 through v0.38.0 sent.
         let legacy: senate_core::api::Me = serde_json::from_value(serde_json::json!({
@@ -1520,14 +1522,16 @@ mod tests {
             "triaged": true,
         }))
         .unwrap();
-        assert!(legacy.person_kind.is_person());
-        shared.note_senate(&legacy);
-        assert!(marked());
-
         let mut service = legacy.clone();
-        service.person_kind = senate_core::PrincipalKind::Service;
-        shared.note_senate(&service);
-        assert!(!marked());
+        service.person_kind = Service;
+        shared.note_senate(&legacy, None);
+        assert_eq!((marked(), routed_as_person()), (false, true));
+        shared.note_senate(&legacy, Some(Person));
+        assert_eq!((marked(), routed_as_person()), (true, true));
+        shared.note_senate(&service, Some(Service));
+        assert_eq!((marked(), routed_as_person()), (false, false));
+        shared.note_senate(&legacy, None);
+        assert_eq!((marked(), routed_as_person()), (false, true));
     }
 
     fn conference_fixture(home: &Path) -> Arc<Shared> {
@@ -2836,7 +2840,7 @@ mod tests {
         let pushes = Arc::new(ConferencePushes(Mutex::new(Vec::new())));
         Arc::get_mut(&mut shared).unwrap().ladder = Ladder::new(vec![pushes.clone()]);
         let me: senate_core::api::Me = serde_json::from_value(lock(&state.me).clone()).unwrap();
-        shared.note_senate(&me);
+        shared.note_senate(&me, Some(me.person_kind));
         (shared, pushes, state)
     }
 
