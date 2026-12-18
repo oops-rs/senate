@@ -750,7 +750,10 @@ async fn the_inbox_lists_what_came_back_to_the_person_until_they_read_it() {
         let text = inbox_text(&h, &[]).await;
         let first = text.lines().next().unwrap();
         if zh {
-            assert_eq!(first, "审批与提示（1 项）：");
+            assert_eq!(
+                first,
+                "待你授权或决定（1 项）——授权、拒绝或作出决定；你操作之前不会授予任何权限："
+            );
             assert!(text.contains("对你是新的"), "{text}");
             assert!(
                 text.contains("[senator::claude] 把它转给了你：\n      1. which header?\n      2. which table?"),
@@ -758,7 +761,10 @@ async fn the_inbox_lists_what_came_back_to_the_person_until_they_read_it() {
             );
             assert!(text.contains("读：`senate thread "), "{text}");
         } else {
-            assert_eq!(first, "Approvals & Prompts (1):");
+            assert_eq!(
+                first,
+                "Needs your authorization (1) — authorize, refuse or decide; nothing is granted until you act:"
+            );
             assert!(
                 text.contains(&format!("- thread {root} · The plan · new for you")),
                 "{text}"
@@ -791,14 +797,16 @@ async fn the_inbox_lists_what_came_back_to_the_person_until_they_read_it() {
             assert!(
                 !text.contains("对你是新的")
                     && text.contains("你已看过，等你处理")
-                    && text.contains("审批与提示（1 项）："),
+                    && text.contains(
+                        "待你授权或决定（1 项）——授权、拒绝或作出决定；你操作之前不会授予任何权限："
+                    ),
                 "{text}"
             );
         } else {
             assert!(
                 !text.contains("new for you")
                     && text.contains("seen; it waits until you act")
-                    && text.contains("Approvals & Prompts (1):"),
+                    && text.contains("Needs your authorization (1) — authorize, refuse or decide; nothing is granted until you act:"),
                 "{text}"
             );
         }

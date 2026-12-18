@@ -348,9 +348,13 @@ enum Cmd {
     },
     /// Show what waits for you; with --follow, as it arrives.
     ///
-    /// Default view presents the unified Inbox: Approvals & Prompts (hosted
-    /// terminal prompts, Codex approvals, Speaker desk/docket), Waiting
-    /// Threads, and My Commissions (deduplicated against Waiting Threads).
+    /// The default view has one section per kind of item, each with the
+    /// action it needs and its command: Needs your authorization
+    /// (escalations and requests put to you, the Speaker's desk), Hosted
+    /// sessions at a prompt (terminal prompts, Codex approvals), Delivered,
+    /// awaiting your acceptance, and Unread updates; then My Commissions
+    /// (what you sponsored that is in none of them). Listing or reading
+    /// grants nothing.
     ///
     /// With --follow it stays in the foreground and prints answers, notes,
     /// questions and escalations (with their reason) as they arrive, on the
@@ -359,9 +363,9 @@ enum Cmd {
     #[command(
         args_conflicts_with_subcommands = true,
         after_help = "Examples:
-  senate inbox                  Unified inbox (approvals, desk, threads)
-  senate inbox --approvals      Approvals, terminal prompts, and Speaker desk
-  senate inbox --threads        Only threads waiting on you
+  senate inbox                  Authorization, prompts, acceptance, unread
+  senate inbox --approvals      Authorization (with the Speaker desk) and prompts
+  senate inbox --threads        Acceptance and unread updates
   senate inbox --commissions    All sponsored commissions
   senate inbox --all            Also settled threads and idle seats
   senate inbox --mark-read      List, then mark what was new as read
@@ -374,10 +378,10 @@ enum Cmd {
         /// The committee (default: the one `senate committee where` shows for this directory).
         #[arg(long, add = ArgValueCandidates::new(completion::committees))]
         committee: Option<CommitteeId>,
-        /// Show only approvals, hosted terminal prompts, and Speaker desk items.
+        /// Show only what needs your authorization (with the Speaker desk) and hosted prompts.
         #[arg(long, conflicts_with_all = ["follow", "threads", "commissions"])]
         approvals: bool,
-        /// Show only threads waiting on you.
+        /// Show only delivered work awaiting your acceptance and unread updates.
         #[arg(long, conflicts_with_all = ["follow", "approvals", "commissions"])]
         threads: bool,
         /// Show all sponsored commissions.

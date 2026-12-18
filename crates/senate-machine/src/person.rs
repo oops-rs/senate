@@ -8,12 +8,11 @@
 
 use std::collections::HashSet;
 
-use senate_core::{
-    Address, CommissionBucket, Directed, Kind, Locale, Mention, Seq, StatusState, ThreadSummary,
-};
+use senate_core::{Address, CommissionBucket, Directed, Kind, Locale, Mention, Seq, ThreadSummary};
 
 use crate::approvals::Approval;
 use crate::format;
+use crate::inbox_section::{self, InboxSection};
 use crate::ipc::{DocketReply, InboxReply, SessionRow};
 use crate::mcp::{self, ShowAll};
 use crate::preside;
@@ -276,26 +275,53 @@ pub struct InboxView<'a> {
     pub locale: Locale,
     pub aliases: Option<&'a senate_core::alias::KnownAliases>,
     pub verbose: bool,
+    /// The terminal it is printed to: section headings in colour there
+    /// (unless `NO_COLOR`), plain when piped or `None`.
+    pub terminal: Option<crate::terminal::Terminal>,
 }
 
 /// Filter for [`render_unified_inbox`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InboxViewFilter {
     All,
+    /// The authorization and hosted-prompt sections.
     Approvals,
+    /// The acceptance and unread sections, and the agents' threads.
     Threads,
     Commissions,
 }
 
-/// Whether a thread waiting on `person` asks for a decision/escalation
-/// (shown under Approvals & Prompts / Speaker Desk) rather than a reply.
-fn is_to_decide(t: &ThreadSummary, person: &senate_core::Name) -> bool {
-    let escalated = match &t.escalation {
-        Some(e) => e.to == *person,
-        None if t.state == StatusState::Suspended => t.escalated_to.as_ref() == Some(person),
-        None => false,
+impl InboxViewFilter {
+    fn shows(self, section: InboxSection) -> bool {
+        match self {
+            Self::All => true,
+            Self::Approvals => matches!(
+                section,
+                InboxSection::Authorization | InboxSection::HostedPrompt
+            ),
+            Self::Threads => matches!(section, InboxSection::Acceptance | InboxSection::Unread),
+            Self::Commissions => false,
+        }
+    }
+}
+
+/// A section's heading: its name, how many, and the action it needs.
+fn section_heading(
+    section: InboxSection,
+    n: usize,
+    locale: Locale,
+    terminal: Option<crate::terminal::Terminal>,
+) -> String {
+    let title = section.title(locale);
+    let action = section.action(locale);
+    let heading = match locale {
+        Locale::Zh => format!("{title}（{n} 项）——{action}："),
+        Locale::En => format!("{title} ({n}) — {action}:"),
     };
-    escalated || matches!(t.kind, Kind::Request | Kind::Decision)
+    match terminal {
+        Some(terminal) => terminal.emphasis(&heading).into_owned(),
+        None => heading,
+    }
 }
 
 fn render_prompt_line(row: &SessionRow, locale: Locale) -> String {
@@ -313,13 +339,17 @@ fn render_prompt_line(row: &SessionRow, locale: Locale) -> String {
     let screen_only = row.prompt.as_ref().is_some_and(|p| p.screen);
     let action = if screen_only {
         match locale {
-            Locale::Zh => format!("接管终端：`senate attach {label}`"),
-            Locale::En => format!("attach: `senate attach {label}`"),
+            Locale::Zh => format!("在终端里回答：`senate attach {label}`"),
+            Locale::En => format!("answer in its terminal: `senate attach {label}`"),
         }
     } else {
         match locale {
-            Locale::Zh => format!("审批：`senate session approve {label}`"),
-            Locale::En => format!("answer: `senate session approve {label}`"),
+            Locale::Zh => format!(
+                "允许：`senate session approve {label}` · 拒绝：`senate session approve {label} --deny`"
+            ),
+            Locale::En => format!(
+                "allow: `senate session approve {label}` · deny: `senate session approve {label} --deny`"
+            ),
         }
     };
     format!("\n- [prompt] {label}{committee_tag} · {tool}\n    {action}")
@@ -339,14 +369,85 @@ fn render_approval_line(approval: &Approval, locale: Locale) -> String {
     }
     let id = &approval.id;
     out.push_str(&match locale {
-        Locale::Zh => format!("\n    编号：{id}（请在 Senate App 中确认）"),
-        Locale::En => format!("\n    id: {id} (approve in the Senate app)"),
+        Locale::Zh => format!("\n    编号：{id}（在 Senate App 的收件箱里点“允许”或“拒绝”）"),
+        Locale::En => format!("\n    id: {id} (Allow or Deny in the Senate app's Inbox)"),
     });
     out
 }
 
-/// Render the unified CLI `senate inbox` view:
-/// Approvals & Prompts → Speaker Desk → Waiting Threads → Commissions (deduplicated).
+/// The section-specific action under a thread, above the read / reply /
+/// take-over commands every thread has.
+fn section_action(
+    reply: &InboxReply,
+    t: &ThreadSummary,
+    section: InboxSection,
+    locale: Locale,
+) -> String {
+    let c = &reply.committee;
+    let root = t.root;
+    let person = &reply.person;
+    let mut out = String::new();
+    match section {
+        InboxSection::Authorization if inbox_section::authorizable_request(t, person) => {
+            out.push_str(&match locale {
+                Locale::Zh => format!(
+                    "\n    授权：`senate thread authorize {root} --committee {c}` · 拒绝：`senate thread authorize {root} --committee {c} --refuse`"
+                ),
+                Locale::En => format!(
+                    "\n    authorize: `senate thread authorize {root} --committee {c}` · refuse: `senate thread authorize {root} --committee {c} --refuse`"
+                ),
+            });
+        }
+        InboxSection::Authorization => {
+            out.push_str(&match locale {
+                Locale::Zh => format!("\n    决定：`senate reply {root} --committee {c} <文字>`"),
+                Locale::En => format!("\n    decide: `senate reply {root} --committee {c} <text>`"),
+            });
+        }
+        InboxSection::Acceptance => {
+            // What was delivered, unless the news line above already says.
+            if let Some(line) = t.answer_line.as_deref().map(format::one_line)
+                && !line.trim().is_empty()
+                && t.unread_for(person, reply.seen_of(root)).is_empty()
+            {
+                out.push_str(&match locale {
+                    Locale::Zh => format!("\n    交付：{line}"),
+                    Locale::En => format!("\n    delivered: {line}"),
+                });
+            }
+            out.push_str(&match locale {
+                Locale::Zh => format!("\n    验收：`senate inbox close {root} --committee {c}`"),
+                Locale::En => format!("\n    accept: `senate inbox close {root} --committee {c}`"),
+            });
+        }
+        InboxSection::Unread => {
+            out.push_str(&match locale {
+                Locale::Zh => format!("\n    标为已读：`senate inbox --mark-read --committee {c}`"),
+                Locale::En => {
+                    format!("\n    mark read: `senate inbox --mark-read --committee {c}`")
+                }
+            });
+        }
+        InboxSection::HostedPrompt => {}
+    }
+    if section == InboxSection::Authorization && inbox_section::awaits_acceptance_of(t, person) {
+        out.push_str(&match locale {
+            Locale::Zh => format!(
+                "\n    它也在等你验收：决定之后用 `senate inbox close {root} --committee {c}` 验收"
+            ),
+            Locale::En => format!(
+                "\n    it also awaits your acceptance: after deciding, `senate inbox close {root} --committee {c}`"
+            ),
+        });
+    }
+    out
+}
+
+/// Render the unified CLI `senate inbox` view, one section per kind of
+/// item ([`InboxSection`]), each saying the action it needs and giving its
+/// command: authorization (with the Speaker's desk), hosted prompts,
+/// acceptance, unread updates; then My Commissions (what the person
+/// sponsored that is in none of them) and the agents' own threads.
 pub fn render_unified_inbox(inbox: UnifiedInbox<'_>, view: InboxView<'_>) -> String {
     let UnifiedInbox {
         reply,
@@ -361,6 +462,7 @@ pub fn render_unified_inbox(inbox: UnifiedInbox<'_>, view: InboxView<'_>) -> Str
         locale,
         aliases,
         verbose,
+        terminal,
     } = view;
     let display_byline = |by: String| -> String {
         if verbose {
@@ -370,28 +472,33 @@ pub fn render_unified_inbox(inbox: UnifiedInbox<'_>, view: InboxView<'_>) -> Str
         }
     };
 
-    let waiting_prompts: Vec<&SessionRow> = prompts.iter().filter(|r| r.prompt.is_some()).collect();
-    let mut desk_threads: Vec<&ThreadSummary> = Vec::new();
-    let mut waiting_threads: Vec<&ThreadSummary> = Vec::new();
+    let waiting_prompts: Vec<&SessionRow> = prompts
+        .iter()
+        .filter(|r| inbox_section::session_section(r).is_some())
+        .collect();
+    let mut sectioned: Vec<(InboxSection, &ThreadSummary)> = Vec::new();
     let mut rest: Vec<&ThreadSummary> = Vec::new();
-
     for t in &reply.threads {
-        if reply.waits_on_person(t).is_some() {
-            if is_to_decide(t, &reply.person) {
-                desk_threads.push(t);
-            } else {
-                waiting_threads.push(t);
-            }
-        } else {
-            rest.push(t);
+        match inbox_section::thread_section(t, &reply.person, reply.seen_of(t.root)) {
+            Some(section) => sectioned.push((section, t)),
+            None => rest.push(t),
         }
     }
-
-    let waiting_roots: HashSet<Seq> = desk_threads
-        .iter()
-        .chain(waiting_threads.iter())
-        .map(|t| t.root)
-        .collect();
+    // News first within a section; the daemon's order otherwise.
+    sectioned.sort_by_key(|(section, t)| {
+        (
+            *section,
+            reply.waits_on_person(t).is_none_or(|w| w.unread.is_none()),
+        )
+    });
+    let listed: HashSet<Seq> = sectioned.iter().map(|(_, t)| t.root).collect();
+    let of = |section: InboxSection| -> Vec<&ThreadSummary> {
+        sectioned
+            .iter()
+            .filter(|(s, _)| *s == section)
+            .map(|(_, t)| *t)
+            .collect()
+    };
 
     let mut sponsored: Vec<(CommissionBucket, &ThreadSummary)> = Vec::new();
     let mut others: Vec<&ThreadSummary> = Vec::new();
@@ -407,11 +514,10 @@ pub fn render_unified_inbox(inbox: UnifiedInbox<'_>, view: InboxView<'_>) -> Str
             others.push(t);
         }
     }
-    // In Commissions-only mode include any waiting/desk threads that are also sponsored.
+    // In Commissions-only mode, every sponsored thread, sectioned or not.
     if filter == InboxViewFilter::Commissions {
-        for t in desk_threads.iter().chain(waiting_threads.iter()) {
-            let seen = reply.seen_of(t.root);
-            let bucket = t.commission_bucket(seen);
+        for (_, t) in &sectioned {
+            let bucket = t.commission_bucket(reply.seen_of(t.root));
             if t.is_sponsored_by(&reply.person) && bucket != CommissionBucket::CompletedRead {
                 sponsored.push((bucket, *t));
             }
@@ -419,101 +525,88 @@ pub fn render_unified_inbox(inbox: UnifiedInbox<'_>, view: InboxView<'_>) -> Str
     }
     sponsored.sort_by_key(|(bucket, t)| (*bucket, std::cmp::Reverse(t.updated), t.root));
 
-    let show_approvals = matches!(filter, InboxViewFilter::All | InboxViewFilter::Approvals);
-    let show_threads = matches!(filter, InboxViewFilter::All | InboxViewFilter::Threads);
-    let show_commissions = matches!(filter, InboxViewFilter::All | InboxViewFilter::Commissions);
+    let docket_count: usize = docket.map_or(0, |d| {
+        d.senates
+            .iter()
+            .flat_map(|s| &s.pages)
+            .map(|p| p.items.len())
+            .sum()
+    });
+    let show_docket = docket.is_some_and(|d| !d.senates.is_empty() && (docket_has_items || all));
 
     let mut sections: Vec<String> = Vec::new();
     let mut showed_thread_or_commission = false;
 
-    if show_approvals {
-        let docket_count = docket.map_or(0, |d| {
-            d.senates
-                .iter()
-                .flat_map(|s| &s.pages)
-                .map(|p| p.items.len())
-                .sum()
-        });
-        let approvals_total =
-            waiting_prompts.len() + approvals.len() + desk_threads.len() + docket_count;
-        if approvals_total > 0 || (docket.is_some_and(|d| !d.senates.is_empty()) && all) {
-            let mut sec = match locale {
-                Locale::Zh => format!("审批与提示（{approvals_total} 项）："),
-                Locale::En => format!("Approvals & Prompts ({approvals_total}):"),
-            };
-            for row in &waiting_prompts {
-                sec.push_str(&render_prompt_line(row, locale));
-            }
-            for item in approvals {
-                sec.push_str(&render_approval_line(item, locale));
-            }
-            if !desk_threads.is_empty() {
-                desk_threads
-                    .sort_by_key(|t| reply.waits_on_person(t).is_none_or(|w| w.unread.is_none()));
-                for t in &desk_threads {
-                    sec.push_str(&person_thread(reply, t, locale, &display_byline));
-                }
-                showed_thread_or_commission = true;
-            }
-            if let Some(docket_reply) = docket
-                && !docket_reply.senates.is_empty()
-                && (docket_has_items || all)
-            {
-                sec.push_str("\n\n");
-                sec.push_str(preside::render_docket(docket_reply, locale).trim_end());
-            }
-            sections.push(sec);
-        } else if filter == InboxViewFilter::Approvals {
-            sections.push(
-                locale
-                    .pick(
-                        "没有待处理的审批或提示。",
-                        "No approvals or prompts waiting.",
-                    )
-                    .to_string(),
-            );
+    for section in InboxSection::ALL {
+        if !filter.shows(section) {
+            continue;
         }
-    }
-
-    if show_threads {
-        if !waiting_threads.is_empty() {
-            waiting_threads
-                .sort_by_key(|t| reply.waits_on_person(t).is_none_or(|w| w.unread.is_none()));
-            let news = waiting_threads
-                .iter()
-                .filter(|t| reply.waits_on_person(t).is_some_and(|w| w.unread.is_some()))
-                .count();
-            let me = Address::senior(&reply.person).in_text();
-            let c = &reply.committee;
-            let n = waiting_threads.len();
-            let mut sec = match locale {
-                Locale::Zh => {
-                    format!("{c} 上有 {n} 个 thread 在等你（{me}），其中 {news} 个有新内容：")
+        let threads = of(section);
+        let mut body = String::new();
+        let mut n = threads.len();
+        match section {
+            InboxSection::HostedPrompt => {
+                n += waiting_prompts.len() + approvals.len();
+                for row in &waiting_prompts {
+                    body.push_str(&render_prompt_line(row, locale));
                 }
-                Locale::En => {
-                    format!("{n} thread(s) on {c} wait on you ({me}); {news} with news:")
+                for item in approvals {
+                    body.push_str(&render_approval_line(item, locale));
                 }
-            };
-            for t in &waiting_threads {
-                sec.push_str(&person_thread(reply, t, locale, &display_byline));
             }
-            sections.push(sec);
+            InboxSection::Authorization => n += docket_count,
+            InboxSection::Acceptance | InboxSection::Unread => {}
+        }
+        for t in &threads {
+            let mut line = person_thread(reply, t, locale, &display_byline);
+            // The section's own action goes above the commands line.
+            let action = section_action(reply, t, section, locale);
+            match line.rfind("\n    ") {
+                Some(at) => line.insert_str(at, &action),
+                None => line.push_str(&action),
+            }
+            body.push_str(&line);
             showed_thread_or_commission = true;
-        } else if filter == InboxViewFilter::Threads && others.is_empty() {
-            let c = &reply.committee;
-            sections.push(match locale {
-                Locale::Zh => format!("{c} 上没有在等你的 thread。"),
-                Locale::En => format!("No threads waiting on you on {c}."),
-            });
         }
+        let docket_here = section == InboxSection::Authorization && show_docket;
+        if n == 0 && !docket_here {
+            continue;
+        }
+        let mut sec = section_heading(section, n, locale, terminal);
+        sec.push_str(&body);
+        if docket_here && let Some(docket_reply) = docket {
+            sec.push_str("\n\n");
+            sec.push_str(preside::render_docket(docket_reply, locale).trim_end());
+        }
+        sections.push(sec);
+    }
+    if sections.is_empty() && filter == InboxViewFilter::Approvals {
+        sections.push(
+            locale
+                .pick(
+                    "没有待授权的事项或待回答的提示。",
+                    "Nothing waits for your authorization or at a prompt.",
+                )
+                .to_string(),
+        );
+    }
+    if filter == InboxViewFilter::Threads
+        && !sectioned.iter().any(|(s, _)| filter.shows(*s))
+        && others.is_empty()
+    {
+        let c = &reply.committee;
+        sections.push(match locale {
+            Locale::Zh => format!("{c} 上没有在等你的 thread。"),
+            Locale::En => format!("No threads waiting on you on {c}."),
+        });
     }
 
-    if show_commissions {
+    if matches!(filter, InboxViewFilter::All | InboxViewFilter::Commissions) {
         let shown_commissions: Vec<(CommissionBucket, &ThreadSummary)> =
             if filter == InboxViewFilter::All {
                 sponsored
                     .into_iter()
-                    .filter(|(_, t)| !waiting_roots.contains(&t.root))
+                    .filter(|(_, t)| !listed.contains(&t.root))
                     .collect()
             } else {
                 sponsored
@@ -522,8 +615,10 @@ pub fn render_unified_inbox(inbox: UnifiedInbox<'_>, view: InboxView<'_>) -> Str
             let c = &reply.committee;
             let n = shown_commissions.len();
             let mut sec = match locale {
-                Locale::Zh => format!("委派追踪（{c}，{n} 个）："),
-                Locale::En => format!("My Commissions ({c}, {n}):"),
+                Locale::Zh => format!("委派追踪（{c}，{n} 个）——进展供你了解，无需操作："),
+                Locale::En => {
+                    format!("My Commissions ({c}, {n}) — for your information, no action needed:")
+                }
             };
             for (bucket, t) in shown_commissions {
                 sec.push_str(&commission_line(reply, t, bucket, locale, &display_byline));
@@ -1214,250 +1309,4 @@ fn sponsored_commissions_render_sorted_and_mark_unread_completions() {
 }
 
 #[cfg(test)]
-#[test]
-fn unified_inbox_orders_sections_deduplicates_commissions_and_filters_cleanly() {
-    use chrono::Utc;
-    use senate_core::{CommitteeId, Name, SenatorName, Seq, StatusState};
-
-    let alice = Name::new("alice").unwrap();
-    let alice_senator: SenatorName = "alice".parse().unwrap();
-    let codex: SenatorName = "codex".parse().unwrap();
-    let now = Utc::now();
-    let committee = CommitteeId::new("payments").unwrap();
-
-    let mut waiting_thread = ThreadSummary {
-        root: Seq(10),
-        kind: Kind::Question,
-        from: Address::senator(&alice_senator),
-        on_behalf_of: None,
-        to: vec![Address::senator(&codex)],
-        agents: vec![codex.clone()],
-        title: "Need answer".into(),
-        state: StatusState::Suspended,
-        since: Seq(10),
-        since_ts: now,
-        updated: Seq(12),
-        activity: None,
-        steps: Vec::new(),
-        links: Vec::new(),
-        owner: None,
-        triage: None,
-        escalated_to: None,
-        takeover: None,
-        reason: None,
-        answered: false,
-        answered_by: None,
-        reopened: false,
-        escalation: None,
-        directed: vec![Directed {
-            person: alice.clone(),
-            seq: Seq(12),
-            ts: now,
-            from: Address::senator(&codex),
-            on_behalf_of: None,
-            kind: Kind::Answer,
-            escalated: false,
-            line: "Which retry policy?".into(),
-        }],
-        desk_person: None,
-        execution_auth: None,
-        origin: None,
-        answer_seq: None,
-        answer_line: None,
-        phase: None,
-        artifacts: Vec::new(),
-        next_owner: None,
-        awaiting_acceptance: true,
-        linked_downstream: None,
-    };
-    waiting_thread.answered = true;
-    waiting_thread.state = StatusState::Active;
-    waiting_thread.answer_seq = Some(Seq(12));
-    waiting_thread.answer_line = Some("Which retry policy?".into());
-
-    let mut desk_thread = waiting_thread.clone();
-    desk_thread.root = Seq(11);
-    desk_thread.from = Address::senator(&codex);
-    desk_thread.kind = Kind::Request;
-    desk_thread.title = "Approve rollout".into();
-    desk_thread.awaiting_acceptance = false;
-    desk_thread.directed = vec![Directed {
-        person: alice.clone(),
-        seq: Seq(13),
-        ts: now,
-        from: Address::senator(&codex),
-        on_behalf_of: None,
-        kind: Kind::Request,
-        escalated: true,
-        line: "Ship v2?".into(),
-    }];
-
-    let distinct_commission = ThreadSummary {
-        root: Seq(25),
-        kind: Kind::Request,
-        from: Address::senator(&alice_senator),
-        on_behalf_of: None,
-        to: vec![Address::senator(&codex)],
-        agents: vec![codex.clone()],
-        title: "Distinct commission".into(),
-        state: StatusState::Processing,
-        since: Seq(25),
-        since_ts: now,
-        updated: Seq(25),
-        activity: None,
-        steps: Vec::new(),
-        links: Vec::new(),
-        owner: None,
-        triage: None,
-        escalated_to: None,
-        takeover: None,
-        reason: None,
-        answered: false,
-        answered_by: None,
-        reopened: false,
-        escalation: None,
-        directed: Vec::new(),
-        desk_person: None,
-        execution_auth: None,
-        origin: None,
-        answer_seq: None,
-        answer_line: None,
-        phase: None,
-        artifacts: Vec::new(),
-        next_owner: None,
-        awaiting_acceptance: false,
-        linked_downstream: None,
-    };
-
-    let reply = InboxReply {
-        committee: committee.clone(),
-        agents: vec![codex],
-        person: alice,
-        threads: vec![desk_thread, waiting_thread, distinct_commission],
-        settled: 2,
-        seen: Vec::new(),
-        at_desk: Vec::new(),
-    };
-    let approvals = vec![Approval {
-        id: "ap-1".into(),
-        session_id: "thr".into(),
-        kind: crate::approvals::ApprovalKind::Command,
-        method: "m".into(),
-        summary: "run: cargo test".into(),
-        command: Some("cargo test".into()),
-        cwd: None,
-        reason: None,
-        files: Vec::new(),
-        params: serde_json::json!({}),
-        received_at: now,
-    }];
-
-    let all_view = render_unified_inbox(
-        UnifiedInbox {
-            reply: &reply,
-            approvals: &approvals,
-            prompts: &[],
-            docket: None,
-            docket_has_items: false,
-        },
-        InboxView {
-            filter: InboxViewFilter::All,
-            all: false,
-            locale: Locale::En,
-            aliases: None,
-            verbose: true,
-        },
-    );
-    let idx_approvals = all_view.find("Approvals & Prompts (2):").unwrap();
-    let idx_desk = all_view.find("thread 11 · Approve rollout").unwrap();
-    let idx_threads = all_view
-        .find("1 thread(s) on payments wait on you")
-        .unwrap();
-    let idx_commissions = all_view.find("My Commissions (payments, 1):").unwrap();
-    assert!(
-        idx_approvals < idx_desk && idx_desk < idx_threads && idx_threads < idx_commissions,
-        "{all_view}"
-    );
-    // Thread 10 is already in Waiting Threads, so All mode deduplicates it out of Commissions.
-    let commissions_block = &all_view[idx_commissions..];
-    assert!(
-        commissions_block.contains("thread 25 · Distinct commission")
-            && !commissions_block.contains("thread 10"),
-        "{all_view}"
-    );
-    assert!(
-        all_view.contains("senate inbox close <seq> --committee payments"),
-        "{all_view}"
-    );
-
-    // `--commissions` shows all sponsored commissions (including 10) without Approvals or Waiting.
-    let comm_view = render_unified_inbox(
-        UnifiedInbox {
-            reply: &reply,
-            approvals: &approvals,
-            prompts: &[],
-            docket: None,
-            docket_has_items: false,
-        },
-        InboxView {
-            filter: InboxViewFilter::Commissions,
-            all: false,
-            locale: Locale::En,
-            aliases: None,
-            verbose: true,
-        },
-    );
-    assert!(!comm_view.contains("Approvals & Prompts"), "{comm_view}");
-    assert!(
-        comm_view.contains("My Commissions (payments, 2):")
-            && comm_view.contains("thread 10 · Need answer")
-            && comm_view.contains("thread 25 · Distinct commission"),
-        "{comm_view}"
-    );
-
-    // `--approvals` shows only Approvals & Prompts + Desk.
-    let app_view = render_unified_inbox(
-        UnifiedInbox {
-            reply: &reply,
-            approvals: &approvals,
-            prompts: &[],
-            docket: None,
-            docket_has_items: false,
-        },
-        InboxView {
-            filter: InboxViewFilter::Approvals,
-            all: false,
-            locale: Locale::En,
-            aliases: None,
-            verbose: true,
-        },
-    );
-    assert!(app_view.contains("Approvals & Prompts (2):"), "{app_view}");
-    assert!(!app_view.contains("My Commissions"), "{app_view}");
-
-    // `--threads` shows only Waiting Threads (non-desk).
-    let threads_view = render_unified_inbox(
-        UnifiedInbox {
-            reply: &reply,
-            approvals: &approvals,
-            prompts: &[],
-            docket: None,
-            docket_has_items: false,
-        },
-        InboxView {
-            filter: InboxViewFilter::Threads,
-            all: false,
-            locale: Locale::En,
-            aliases: None,
-            verbose: true,
-        },
-    );
-    assert!(
-        threads_view.contains("thread 10 · Need answer"),
-        "{threads_view}"
-    );
-    assert!(
-        !threads_view.contains("Approvals & Prompts"),
-        "{threads_view}"
-    );
-}
+mod unified_tests;

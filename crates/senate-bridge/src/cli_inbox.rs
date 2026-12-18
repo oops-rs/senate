@@ -28,6 +28,7 @@ pub(super) async fn inbox(
     mark_read: bool,
     locale: Locale,
     verbose: bool,
+    terminal: Option<crate::terminal::Terminal>,
 ) -> anyhow::Result<String> {
     if let Some(caller) = ipc::caller_session(&paths.socket()).await? {
         anyhow::ensure!(
@@ -122,6 +123,7 @@ pub(super) async fn inbox(
             locale,
             aliases: aliases.as_ref(),
             verbose,
+            terminal,
         },
     );
     if matches!(
@@ -423,7 +425,14 @@ pub(super) fn run_inbox(args: InboxArgs, output: Output) -> anyhow::Result<()> {
         let paths = Paths::from_env()?;
         let locale = BridgeConfig::locale_at(&paths.config());
         let text = runtime(false)?.block_on(inbox(
-            &paths, committee, filter, all, mark_read, locale, verbose,
+            &paths,
+            committee,
+            filter,
+            all,
+            mark_read,
+            locale,
+            verbose,
+            output.terminal,
         ))?;
         output.print(&text);
         Ok(())
