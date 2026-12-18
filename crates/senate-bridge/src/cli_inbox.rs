@@ -20,6 +20,13 @@ pub(super) enum InboxCmd {
     },
 }
 
+/// How the person's inbox is printed: in full or not, and in colour when
+/// stdout is a terminal that takes it.
+pub(super) struct InboxLook {
+    pub verbose: bool,
+    pub terminal: Option<crate::terminal::Terminal>,
+}
+
 pub(super) async fn inbox(
     paths: &Paths,
     committee: Option<CommitteeId>,
@@ -27,8 +34,9 @@ pub(super) async fn inbox(
     all: bool,
     mark_read: bool,
     locale: Locale,
-    verbose: bool,
+    look: InboxLook,
 ) -> anyhow::Result<String> {
+    let InboxLook { verbose, terminal } = look;
     if let Some(caller) = ipc::caller_session(&paths.socket()).await? {
         anyhow::ensure!(
             !mark_read
@@ -122,6 +130,7 @@ pub(super) async fn inbox(
             locale,
             aliases: aliases.as_ref(),
             verbose,
+            terminal,
         },
     );
     if matches!(
@@ -423,7 +432,16 @@ pub(super) fn run_inbox(args: InboxArgs, output: Output) -> anyhow::Result<()> {
         let paths = Paths::from_env()?;
         let locale = BridgeConfig::locale_at(&paths.config());
         let text = runtime(false)?.block_on(inbox(
-            &paths, committee, filter, all, mark_read, locale, verbose,
+            &paths,
+            committee,
+            filter,
+            all,
+            mark_read,
+            locale,
+            InboxLook {
+                verbose,
+                terminal: output.terminal,
+            },
         ))?;
         output.print(&text);
         Ok(())

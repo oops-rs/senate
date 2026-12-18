@@ -6,17 +6,20 @@
 //! recorded, what agents noted as decided), open questions, the latest
 //! checkpoints (marked stale under a newer unanswered question) and the
 //! members with their duties. The Inbox row at the top of the sidebar shows
-//! what waits on the person: permission prompts, escalations, delivered
-//! work awaiting their acceptance, and threads with something addressed to
-//! them they have not seen. Both are read from the daemon in the background
-//! (`brief`, `inbox`), the way `senate brief` and `senate inbox` read them.
+//! what waits on the person in the sections `senate inbox` uses
+//! ([`InboxSection`]), each under a heading with its action and keys: what
+//! needs their authorization (escalations, requests put to them, open
+//! proposals), hosted sessions at a prompt, delivered work awaiting their
+//! acceptance, and unread updates. Both are read from the daemon in the
+//! background (`brief`, `inbox`), the way `senate brief` and `senate inbox`
+//! read them.
 //!
 //! | key | Brief | Inbox |
 //! | --- | --- | --- |
 //! | `↑` `↓`, `k` `j` | scroll (pane focused) | select (pane focused) |
 //! | PgUp / PgDn | scroll a page | a page of items |
 //! | Enter | the committee's sessions | jump to the item's session or committee; read a proposal |
-//! | `a` | | accept (archive) delivered work; answer a prompt; approve a proposal read |
+//! | `a` | | accept (archive) delivered work; answer a prompt; approve a proposal read; on an escalation or request, show the command that authorizes it (it authorizes nothing itself) |
 //!
 //! Above a committee's Brief sit the Senate-wide `office` agendas (when it
 //! is another committee and they can be read) and how its standing orders
@@ -25,6 +28,7 @@
 //! where `a` approves and `x` rejects the exact revision shown.
 use super::timeline::clip_ansi;
 use super::*;
+use crate::inbox_section::{self, InboxSection};
 use crate::ipc::{InboxReply, Posted, Request, SessionSelector};
 use chrono::{DateTime, Utc};
 use senate_core::api::{
@@ -54,15 +58,19 @@ pub(super) enum Pane<'a> {
     Inbox,
 }
 
-/// Why an Inbox item waits on the person, most pressing first.
+/// Why an Inbox item waits on the person, in the order the Inbox lists
+/// them: grouped by [`InboxSection`] (authorization, hosted prompts,
+/// acceptance, unread), as `senate inbox` and the app group them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum Need {
-    /// A session asks permission for a tool.
-    Prompt,
-    /// An agent escalated a thread to the person.
+    /// An agent (or the Speaker) escalated a thread to the person.
     Escalation,
+    /// A request or decision was put to the person in a thread.
+    Decision,
     /// An open proposal waits on the person's vote.
     Proposal,
+    /// A session asks permission for a tool.
+    Prompt,
     /// Delivered work waits on the person's acceptance.
     Acceptance,
     /// Something addressed to the person they have not seen.
@@ -70,10 +78,20 @@ pub(super) enum Need {
 }
 
 impl Need {
+    pub(super) fn section(self) -> InboxSection {
+        match self {
+            Self::Escalation | Self::Decision | Self::Proposal => InboxSection::Authorization,
+            Self::Prompt => InboxSection::HostedPrompt,
+            Self::Acceptance => InboxSection::Acceptance,
+            Self::Unread => InboxSection::Unread,
+        }
+    }
+
     fn glyph(self) -> &'static str {
         match self {
             Self::Prompt => "✋",
             Self::Escalation => "⚑",
+            Self::Decision => "⚐",
             Self::Proposal => "§",
             Self::Acceptance => "◆",
             Self::Unread => "●",
@@ -82,13 +100,57 @@ impl Need {
 
     fn label(self, locale: Locale) -> &'static str {
         match self {
-            Self::Prompt => locale.pick("待批准", "approval"),
+            Self::Prompt => locale.pick("待回答", "prompt"),
             Self::Escalation => locale.pick("已上报", "escalated"),
+            Self::Decision => locale.pick("待决定", "to decide"),
             Self::Proposal => locale.pick("待审议案", "proposal"),
             Self::Acceptance => locale.pick("待验收", "to accept"),
             Self::Unread => locale.pick("未读", "unread"),
         }
     }
+}
+
+/// The keys that act on a section's items in the Inbox pane.
+fn section_keys(section: InboxSection, locale: Locale) -> &'static str {
+    match section {
+        InboxSection::Authorization => locale.pick(
+            "⏎ 打开 · 议案按 a 批准 · 请求用 senate thread authorize <#>",
+            "⏎ open · a approves a proposal · senate thread authorize <#> for a request",
+        ),
+        InboxSection::HostedPrompt => {
+            locale.pick("a 回答 · ⏎ 跳到会话", "a answer · ⏎ go to session")
+        }
+        InboxSection::Acceptance => {
+            locale.pick("a 验收（归档） · ⏎ 跳转", "a accept (archive) · ⏎ jump")
+        }
+        InboxSection::Unread => locale.pick("⏎ 跳转阅读", "⏎ jump to read"),
+    }
+}
+
+/// One row of the Inbox pane: a section's heading or an item.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum InboxRow {
+    Heading(InboxSection, usize),
+    Item(usize),
+}
+
+/// `items` (in [`Need`] order) with a heading before each section.
+pub(super) fn inbox_rows(items: &[NeedsYou]) -> Vec<InboxRow> {
+    let mut rows = Vec::with_capacity(items.len() + InboxSection::ALL.len());
+    let mut current = None;
+    for (i, item) in items.iter().enumerate() {
+        let section = item.need.section();
+        if current != Some(section) {
+            current = Some(section);
+            let n = items
+                .iter()
+                .filter(|it| it.need.section() == section)
+                .count();
+            rows.push(InboxRow::Heading(section, n));
+        }
+        rows.push(InboxRow::Item(i));
+    }
+    rows
 }
 
 /// One thing in the Inbox.
@@ -694,7 +756,7 @@ impl Viewer {
         drop(resolved);
         let accepted = lock(&self.gov.accepted);
         for (committee, reply) in lock(&self.gov.replies).iter() {
-            let person = Address::senior(&reply.person);
+            let person = &reply.person;
             for thread in &reply.threads {
                 if thread.state == StatusState::Archived
                     || accepted.contains(&(committee.clone(), thread.root))
@@ -702,19 +764,19 @@ impl Viewer {
                 {
                     continue;
                 }
-                let need = if let Some(wait) = reply.waits_on_person(thread) {
-                    if wait.escalation.is_some() {
-                        Need::Escalation
-                    } else if thread.awaiting_acceptance {
-                        Need::Acceptance
-                    } else {
-                        Need::Unread
-                    }
-                } else if thread.awaiting_acceptance && thread.acceptance_owner() == person {
-                    Need::Acceptance
-                } else {
-                    continue;
-                };
+                let need =
+                    match inbox_section::thread_section(thread, person, reply.seen_of(thread.root))
+                    {
+                        Some(InboxSection::Authorization)
+                            if inbox_section::escalated_to(thread, person) =>
+                        {
+                            Need::Escalation
+                        }
+                        Some(InboxSection::Authorization) => Need::Decision,
+                        Some(InboxSection::Acceptance) => Need::Acceptance,
+                        Some(InboxSection::Unread) => Need::Unread,
+                        Some(InboxSection::HostedPrompt) | None => continue,
+                    };
                 let tile = self.tiles.iter().position(|t| {
                     &t.session.committee == committee
                         && self.sidebar.includes(&t.session)
@@ -885,6 +947,19 @@ impl Viewer {
                     *lock(&flash) = Some(said);
                     changed.notify_one();
                 });
+            }
+            // `a` never authorizes: that is the person's own act, with its
+            // own consent check, on the command line or in the app.
+            (Need::Escalation | Need::Decision, Some(root), _) => {
+                let c = &item.committee;
+                self.notice = Some(l.pick(
+                    format!(
+                        "授权或拒绝：senate thread authorize {root} --committee {c} [--refuse]；决定：senate reply {root} --committee {c} <文字>"
+                    ),
+                    format!(
+                        "Authorize or refuse: senate thread authorize {root} --committee {c} [--refuse]; decide: senate reply {root} --committee {c} <text>"
+                    ),
+                ));
             }
             _ => {
                 self.notice = Some(
@@ -1111,21 +1186,53 @@ impl Viewer {
                     return;
                 }
                 let at = self.gov.selected.min(items.len() - 1);
+                let lines = inbox_rows(&items);
+                let selected = lines
+                    .iter()
+                    .position(|row| *row == InboxRow::Item(at))
+                    .unwrap_or(0);
                 let rows = usize::from(body.rows);
-                let first = (at + 1).saturating_sub(rows);
+                let mut first = (selected + 1).saturating_sub(rows);
+                // Keep the selected item's heading in view with it.
+                if first == selected
+                    && first > 0
+                    && matches!(lines[first - 1], InboxRow::Heading(..))
+                    && rows > 1
+                {
+                    first -= 1;
+                }
                 let now = Utc::now();
                 for row in 0..body.rows {
                     let out = frame.region(body.row + row, body.col);
                     out.push_str("\x1b[0m");
                     erase(out, body.cols);
-                    let index = first + usize::from(row);
-                    if let Some(item) = items.get(index) {
-                        self.paint_item(out, item, index == at, focused, width, now);
+                    match lines.get(first + usize::from(row)) {
+                        Some(InboxRow::Item(index)) => {
+                            let item = &items[*index];
+                            self.paint_item(out, item, *index == at, focused, width, now);
+                        }
+                        Some(InboxRow::Heading(section, n)) => {
+                            out.push_str(&self.inbox_heading(*section, *n, width));
+                        }
+                        None => {}
                     }
                     out.push_str("\x1b[0m");
                 }
             }
         }
+    }
+
+    /// A section's heading row: its name and count in bold, then (dim)
+    /// the action it needs and the keys that do it.
+    fn inbox_heading(&self, section: InboxSection, n: usize, width: usize) -> String {
+        let l = self.locale;
+        let line = format!(
+            " \x1b[0;1m{} {n}\x1b[0m{DIM} — {} · {}",
+            section.title(l),
+            section.action(l),
+            section_keys(section, l)
+        );
+        clip_ansi(&line, width, self.widths)
     }
 
     fn paint_item(
@@ -1156,7 +1263,10 @@ impl Viewer {
         } else {
             (fit_with(&left, width, widths), String::new())
         };
-        let urgent = matches!(item.need, Need::Prompt | Need::Escalation | Need::Proposal);
+        let urgent = matches!(
+            item.need.section(),
+            InboxSection::Authorization | InboxSection::HostedPrompt
+        );
         let style = match (selected, focused) {
             (true, true) if urgent => "\x1b[0;1;7;33m",
             (true, true) => "\x1b[0;1;7m",
@@ -1416,9 +1526,13 @@ mod tests {
         // Keys: into the pane, move, `a` on a non-acceptance item explains.
         type_keys(&mut v, b"\r");
         assert!(!v.sidebar_focused(120));
-        assert!(text(&v, 24, 120).contains("a accept"));
+        assert!(text(&v, 24, 120).contains("a answer"), "a prompt's key");
         type_keys(&mut v, b"j");
         assert_eq!(v.gov.selected, 1);
+        assert!(
+            text(&v, 24, 120).contains("a accept"),
+            "delivered work's key"
+        );
         type_keys(&mut v, b"j");
         assert_eq!(v.gov.selected, 1, "clamped at the last item");
         type_keys(&mut v, b"k");
@@ -1674,5 +1788,243 @@ mod tests {
         assert!(v.gov.reader.is_none());
         lock(&v.gov.resolved).insert(("senate".into(), Seq(77)));
         assert!(v.needs_you().iter().all(|i| i.need != Need::Proposal));
+    }
+
+    /// The Inbox pane with one item of every section: a request the
+    /// Speaker parked on the person, a request put to them mid-thread, an
+    /// open proposal, a hosted prompt, delivered work, and an unread answer.
+    fn sectioned_inbox(locale: Locale) -> Viewer {
+        use crate::host::view::governance::tests::{detail, order_spec};
+        use senate_core::{Kind, Name, NewEvent, People, TaskBoard, meta};
+        let mut v = grid(vec![session("a", "senate"), session("b", "ops")]);
+        v.locale = locale;
+        v.tiles[1].session.approval = Some(Approval::Request {
+            id: "r".into(),
+            summary: "Bash(cargo test)".into(),
+        });
+        let committee = CommitteeId::new("senate").unwrap();
+        let mut board = TaskBoard::new(People::new([Name::new("wendell").unwrap()]));
+        let mut seq = 0;
+        let mut put = |e: NewEvent| {
+            seq += 1;
+            board.observe(&e.into_event(Seq(seq), Utc::now()));
+            Seq(seq)
+        };
+        let addr = |a: &str| -> Address { a.parse().unwrap() };
+        let ev =
+            |kind, from: &str, body: &str| NewEvent::new(committee.clone(), kind, addr(from), body);
+        let status = |root: Seq, from: &str, p: StatusPayload| {
+            NewEvent::new(committee.clone(), Kind::Status, addr(from), "")
+                .in_thread(root)
+                .with_meta(meta::STATUS, p.value())
+        };
+        let keys = put(ev(
+            Kind::Request,
+            "senator::claude-b",
+            "Rotate the signing keys",
+        )
+        .to(addr("senator::claude-a")));
+        let mut park = StatusPayload::new(StatusState::Suspended);
+        park.escalated_to = Some(Name::new("wendell").unwrap());
+        park.reason = Some("A change request goes to the person first".into());
+        put(status(keys, "speaker", park));
+        let docs =
+            put(ev(Kind::Request, "senator::wendell", "Tidy the docs")
+                .to(addr("senator::claude-a")));
+        put(
+            ev(Kind::Request, "senator::claude-a", "May I delete docs/old?")
+                .to(addr("senator::wendell"))
+                .in_thread(docs),
+        );
+        let report =
+            put(ev(Kind::Request, "senator::wendell", "Ship the report")
+                .to(addr("senator::claude-a")));
+        let mut delivered = StatusPayload::new(StatusState::Active);
+        delivered.awaiting_acceptance = true;
+        put(status(report, "senator::claude-a", delivered));
+        let ci =
+            put(ev(Kind::Question, "senator::wendell", "Is CI green?")
+                .to(addr("senator::claude-a")));
+        put(ev(Kind::Answer, "senator::claude-a", "Yes")
+            .to(addr("senator::wendell"))
+            .in_thread(ci));
+        let reply = InboxReply {
+            committee,
+            agents: vec!["claude-a".parse().unwrap()],
+            person: Name::new("wendell").unwrap(),
+            threads: board.threads(None).into_iter().cloned().collect(),
+            settled: 0,
+            seen: Vec::new(),
+            at_desk: Vec::new(),
+        };
+        lock(&v.gov.replies).insert("senate".into(), reply);
+        let d = detail(
+            senate_core::ProposalEffect::StandingOrder {
+                spec: order_spec("Audit every crate."),
+            },
+            "## Why\nDrift.",
+        );
+        lock(&v.gov.proposals).insert("senate".into(), vec![d.summary()]);
+        v.select(sidebar::Item::Inbox);
+        type_keys(&mut v, b"\r");
+        v
+    }
+
+    /// The pane's text, ages written `<age>`.
+    fn pane_text(v: &Viewer, rows: u16, cols: u16) -> String {
+        let screen = shows(rows, cols, &v.paint(rows, cols));
+        let from = v.sidebar.width(cols);
+        let lines: Vec<String> = screen
+            .screen()
+            .rows(from, cols - from)
+            .map(|row| {
+                let row = row.trim_end().to_owned();
+                // `… · 3s`: a time since, which moves.
+                match row.rfind(" · ") {
+                    Some(at)
+                        if row[at + " · ".len()..]
+                            .strip_suffix(['s', 'm', 'h', 'd'])
+                            .is_some_and(|n| {
+                                !n.is_empty() && n.chars().all(|c| c.is_ascii_digit())
+                            }) =>
+                    {
+                        format!("{} · <age>", &row[..at])
+                    }
+                    _ => row,
+                }
+            })
+            .collect();
+        let mut text = lines.join("\n");
+        text.truncate(text.trim_end().len());
+        text.push('\n');
+        text
+    }
+
+    fn snapshot(name: &str, actual: &str) {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("src/host/view/snapshots")
+            .join(format!("{name}.txt"));
+        if std::env::var_os("SENATE_UPDATE_SNAPSHOTS").is_some() {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, actual).unwrap();
+            return;
+        }
+        let expected = std::fs::read_to_string(&path).unwrap_or_else(|e| {
+            panic!(
+                "{}: {e}; rerun with SENATE_UPDATE_SNAPSHOTS=1",
+                path.display()
+            )
+        });
+        assert_eq!(actual, expected, "snapshot {name} differs");
+    }
+
+    #[tokio::test]
+    async fn the_inbox_pane_groups_items_by_section_with_their_action_and_keys() {
+        let v = sectioned_inbox(Locale::En);
+        let needs: Vec<Need> = v.needs_you().iter().map(|i| i.need).collect();
+        assert_eq!(
+            needs,
+            [
+                Need::Escalation,
+                Need::Decision,
+                Need::Proposal,
+                Need::Prompt,
+                Need::Acceptance,
+                Need::Unread
+            ]
+        );
+        let rows = inbox_rows(&v.needs_you());
+        assert_eq!(
+            rows.iter()
+                .filter_map(|r| match r {
+                    InboxRow::Heading(s, n) => Some((*s, *n)),
+                    InboxRow::Item(_) => None,
+                })
+                .collect::<Vec<_>>(),
+            [
+                (InboxSection::Authorization, 3),
+                (InboxSection::HostedPrompt, 1),
+                (InboxSection::Acceptance, 1),
+                (InboxSection::Unread, 1),
+            ]
+        );
+        let text = pane_text(&v, 24, 160);
+        snapshot("inbox_en", &text);
+        for heading in [
+            "Needs your authorization 3 — authorize, refuse or decide; nothing is granted until you act · ⏎ open",
+            "Hosted sessions at a prompt 1 — answer the prompt in that session · a answer · ⏎ go to session",
+            "Delivered, awaiting your acceptance 1 — check the work, then accept (archive) it or follow up · a accept (archive) · ⏎ jump",
+            "Unread updates 1 — read it; no decision needed · ⏎ jump to read",
+        ] {
+            assert!(text.contains(heading), "{heading}\n{text}");
+        }
+
+        // Colour: headings bold, authorization and prompts amber, the
+        // rest plain; the same cells carry the same text in every case.
+        let screen = shows(24, 160, &v.paint(24, 160));
+        let from = v.sidebar.width(160);
+        let find = |needle: &str| -> (u16, u16) {
+            for (r, row) in screen.screen().rows(from, 160 - from).enumerate() {
+                if let Some(c) = row.find(needle) {
+                    let col = from + u16::try_from(row[..c].chars().count()).unwrap();
+                    return (u16::try_from(r).unwrap(), col);
+                }
+            }
+            panic!("{needle} not on screen")
+        };
+        let cell = |(r, c): (u16, u16)| screen.screen().cell(r, c).unwrap().clone();
+        assert!(cell(find("Needs your authorization")).bold());
+        assert!(cell(find("Unread updates")).bold());
+        let amber = vt100::Color::Idx(3);
+        assert_eq!(cell(find("Rotate the signing keys")).fgcolor(), amber);
+        assert_eq!(cell(find("Bash(cargo test)")).fgcolor(), amber);
+        assert_eq!(cell(find("Is CI green?")).fgcolor(), vt100::Color::Default);
+        assert_eq!(
+            cell(find("Ship the report")).fgcolor(),
+            vt100::Color::Default
+        );
+    }
+
+    #[tokio::test]
+    async fn the_inbox_pane_fits_a_narrow_cjk_terminal() {
+        let mut v = sectioned_inbox(Locale::Zh);
+        // East Asian ambiguous glyphs two columns wide, as a CJK terminal
+        // draws them.
+        v.widths = Widths::measured([2, 2, 2]);
+        let text = pane_text(&v, 24, 72);
+        snapshot("inbox_zh_narrow", &text);
+        for heading in [
+            "待你授权或决定 3",
+            "托管会话在等提示 1",
+            "待你验收 1",
+            "未读更新 1",
+        ] {
+            assert!(text.contains(heading), "{heading}\n{text}");
+        }
+        // Nothing runs past the right edge: every row fits the pane.
+        let screen = shows(24, 72, &v.paint(24, 72));
+        let from = v.sidebar.width(72);
+        for row in screen.screen().rows(from, 72 - from) {
+            assert!(
+                unicode_width::UnicodeWidthStr::width_cjk(row.trim_end()) <= usize::from(72 - from),
+                "{row}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_on_an_authorization_item_shows_the_command_and_grants_nothing() {
+        let mut v = sectioned_inbox(Locale::En);
+        v.gov.selected = 0;
+        assert!(text(&v, 24, 160).contains("a shows the authorize command"));
+        type_keys(&mut v, b"a");
+        let notice = v.notice.clone().unwrap_or_default();
+        assert!(
+            notice.contains("senate thread authorize 1 --committee senate [--refuse]"),
+            "{notice}"
+        );
+        assert!(v.prompt.is_none() && v.gov.reader.is_none());
+        assert!(lock(&v.gov.accepted).is_empty(), "nothing accepted or sent");
+        assert!(lock(&v.gov.flash).is_none(), "no call made");
     }
 }

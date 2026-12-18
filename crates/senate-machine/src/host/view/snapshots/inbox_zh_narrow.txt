@@ -1,0 +1,24 @@
+▶ 收件箱                              6
+ 待你授权或决定 3 — 授权、拒绝或作出决
+ ⚑ senate #1  Rotate the s  已上报 · <age>
+ ⚐ senate #3  Tidy the doc  待决定 · <age>
+ § senate #77  常设令    待审议案 · <age>
+ 托管会话在等提示 1 — 在该会话里回答提
+ ✋ ops  b: Bash(cargo test)      待回答
+ 待你验收 1 — 检查交付的工作，然后验收
+ ◆ senate #5  Ship the re  待验收 · <age>
+ 未读更新 1 — 阅读即可，无需决定 · ⏎
+ ● senate #7  Is CI green?   未读 · <age>
+
+
+
+
+
+
+
+
+
+
+
+
+[1] ✦ 秘书           ↑↓ 选择 · ⏎ 跳转

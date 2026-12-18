@@ -603,11 +603,23 @@ reader of a person's inbox (`senate inbox`, the app core) uses it:
   An existing `state.db` gets the empty table when the daemon opens it, so
   what was answered and never opened shows once as new; seqs belong to a log
   epoch, so a new epoch drops the marks with the cursors.
-- `senate inbox` lists the threads that wait on the person first (news
-  marked, with who wrote, the kind and the first line, an escalation with its
-  reason, and the commands to read, reply and take over), then the threads
-  that wait for other reasons, then how many settled ones were left out. The
-  daemon's sessionless `inbox` carries `seen` so the reader can apply the rule.
+- `senate inbox` lists what waits on the person in four sections, each
+  headed by the action it needs, each item with its command
+  (`senate_machine::inbox_section`, which the `senate watch` Inbox and the app
+  core use too, so an item lands in the same section everywhere):
+  *needs your authorization* (an escalation naming them, including a request
+  the Speaker parked on them, or a request or decision said to them and not
+  yet answered by them; the Speaker's desk; `senate thread authorize` for a
+  request they can authorize), *hosted sessions at a prompt* (a terminal
+  prompt or a relayed Codex approval), *delivered, awaiting your
+  acceptance* (`awaiting_acceptance` whose acceptance owner is them) and
+  *unread updates* (news, no decision). A thread is in one section only, the
+  first that applies in that order. Then come their commissions in none of
+  them, the threads that wait for other reasons, and how many settled ones
+  were left out. Listing, reading or marking read grants nothing: every
+  authorization is the person's own act, checked where it is taken. The
+  daemon's sessionless `inbox` carries `seen` so the reader can apply the
+  rule.
 
 ### Being told
 
