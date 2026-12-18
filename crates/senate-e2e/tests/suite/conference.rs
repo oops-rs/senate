@@ -515,3 +515,306 @@ async fn conference_notifications_reach_home_sessions_and_replay_privately() {
         );
     }
 }
+
+/// One person runs two sessions, chairs of two committees, in one
+/// conference. `alpha_rsvp` is the alpha chair's RSVP, sent first.
+struct TwoChairs {
+    world: World,
+    laptop: Laptop,
+    id: senate_core::ConferenceId,
+    alpha_seat: Locator,
+    beta_seat: Locator,
+    alpha: SessionSelector,
+    beta: SessionSelector,
+}
+
+impl TwoChairs {
+    async fn convene(extra_seats: Vec<Locator>) -> Self {
+        use senate_bridge::ipc::ConferenceRequest;
+
+        let world = Setup::new().locale(senate_core::Locale::En).start().await;
+        let alpha_c = CommitteeId::new("alpha").unwrap();
+        let beta_c = CommitteeId::new("beta").unwrap();
+        let mut laptop = world.laptop("alice");
+        laptop.open().await;
+        let inbox = laptop.inbox("in");
+        // Each session's committee comes from its checkout.
+        let home_work = laptop.work.clone();
+        for (session, agent, committee) in [("sa", "chair-a", &alpha_c), ("sb", "chair-b", &beta_c)]
+        {
+            let work = home_work.join(session);
+            std::fs::create_dir_all(work.join(".senate")).unwrap();
+            std::fs::write(work.join(".senate/committee"), committee.as_str()).unwrap();
+            laptop.work = work;
+            laptop.session_start_as(session, &inbox, agent).await;
+        }
+        laptop.work = home_work;
+        world
+            .hub()
+            .set_chair(&alpha_c, path("chair-a"))
+            .await
+            .unwrap();
+        world
+            .hub()
+            .set_chair(&beta_c, path("chair-b"))
+            .await
+            .unwrap();
+
+        let alpha = SessionSelector {
+            session_id: Some("sa".into()),
+            ..Default::default()
+        };
+        let beta = SessionSelector {
+            session_id: Some("sb".into()),
+            ..Default::default()
+        };
+        let alpha_seat = Locator::on(alpha_c, Address::Chair);
+        let beta_seat = Locator::on(beta_c, Address::Chair);
+        let mut seats = vec![
+            ConferenceSeatInput {
+                target: alpha_seat.clone(),
+            },
+            ConferenceSeatInput {
+                target: beta_seat.clone(),
+            },
+        ];
+        seats.extend(
+            extra_seats
+                .into_iter()
+                .map(|target| ConferenceSeatInput { target }),
+        );
+        let opened: ConferenceSummary = laptop
+            .ipc(Request::Conference(ConferenceRequest::Convene {
+                profile: None,
+                review: Default::default(),
+                session: alpha.clone(),
+                topic: "Two chairs, one person".into(),
+                seats,
+                linked_threads: vec![],
+            }))
+            .await;
+        Self {
+            world,
+            laptop,
+            id: opened.id,
+            alpha_seat,
+            beta_seat,
+            alpha,
+            beta,
+        }
+    }
+
+    async fn rsvp(
+        &self,
+        session: &SessionSelector,
+        action: ConferenceRsvpAction,
+    ) -> Result<ConferenceSummary, senate_bridge::ipc::ClientError> {
+        self.laptop
+            .try_ipc(Request::Conference(
+                senate_bridge::ipc::ConferenceRequest::Rsvp {
+                    session: session.clone(),
+                    id: self.id.clone(),
+                    action,
+                },
+            ))
+            .await
+    }
+
+    async fn attend(
+        &self,
+        session: &SessionSelector,
+        target: Option<Locator>,
+    ) -> Result<ConferenceSummary, senate_bridge::ipc::ClientError> {
+        self.rsvp(
+            session,
+            ConferenceRsvpAction::Attend {
+                target,
+                participant: None,
+            },
+        )
+        .await
+    }
+
+    async fn summary(&self) -> ConferenceSummary {
+        let detail: ConferenceDetail = self
+            .laptop
+            .ipc(Request::Conference(
+                senate_bridge::ipc::ConferenceRequest::Get {
+                    session: self.alpha.clone(),
+                    id: self.id.clone(),
+                },
+            ))
+            .await;
+        detail.summary
+    }
+
+    async fn stop(mut self) {
+        self.laptop.close().await;
+        self.world.stop().await;
+    }
+}
+
+fn seated_in(summary: &ConferenceSummary, target: &Locator) -> Option<Address> {
+    let seat = summary.seats.iter().find(|s| &s.target == target)?;
+    match &seat.status {
+        SeatStatus::Seated { participant, .. } => Some(participant.clone()),
+        _ => None,
+    }
+}
+
+/// The order seen in conf-01ma4srz9e8spyn9fgx6s8nw89: the alpha chair sits
+/// first, then the beta chair (the same person's other session) RSVPs with
+/// no target. Each awaited call completes before the next is sent, so the
+/// order is fixed without sleeps.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn untargeted_rsvp_by_a_second_chair_of_one_person_takes_its_own_seat() {
+    let t = TwoChairs::convene(vec![]).await;
+    t.attend(&t.alpha, Some(t.alpha_seat.clone()))
+        .await
+        .unwrap();
+
+    let after = t.attend(&t.beta, None).await.unwrap();
+
+    assert_eq!(
+        seated_in(&after, &t.alpha_seat),
+        Some(senator("chair-a")),
+        "the beta chair's untargeted RSVP must not replace the alpha chair"
+    );
+    assert_eq!(seated_in(&after, &t.beta_seat), Some(senator("chair-b")));
+    assert_eq!(after.state, ConferenceState::InSession);
+    t.stop().await;
+}
+
+/// Two seats fit the beta chair on its own committee: no guess, nothing
+/// changes, and the refusal names both. A person's own untargeted RSVP,
+/// holding no seat by role, is refused the same way. Naming the seat works.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_untargeted_rsvp_that_fits_several_seats_or_none_is_refused_and_changes_nothing() {
+    let beta_c = CommitteeId::new("beta").unwrap();
+    let second = Locator::on(beta_c, senator("chair-b"));
+    let t = TwoChairs::convene(vec![second.clone()]).await;
+    t.attend(&t.alpha, Some(t.alpha_seat.clone()))
+        .await
+        .unwrap();
+    let before = t.summary().await;
+
+    let refused = t.attend(&t.beta, None).await.unwrap_err().to_string();
+    for part in [t.beta_seat.to_string(), second.to_string()] {
+        assert!(refused.contains(&part), "{refused}");
+    }
+    let person = t
+        .attend(&SessionSelector::default(), None)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(person.contains(&t.alpha_seat.to_string()), "{person}");
+    assert_eq!(t.summary().await.seats, before.seats);
+
+    let named = t.attend(&t.beta, Some(t.beta_seat.clone())).await.unwrap();
+    assert_eq!(seated_in(&named, &t.beta_seat), Some(senator("chair-b")));
+    assert_eq!(seated_in(&named, &t.alpha_seat), Some(senator("chair-a")));
+    t.stop().await;
+}
+
+/// Untargeted delegation resolves the delegator's own seat; quorum follows;
+/// each sign-off is the signer's and lands on its own seat only; a re-attend
+/// with an explicit target keeps the seat; an adjourned room stays as it was.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn untargeted_delegation_quorum_and_signoffs_follow_each_seats_holder() {
+    use senate_bridge::ipc::ConferenceRequest;
+    use senate_core::conference::Stance;
+
+    let t = TwoChairs::convene(vec![]).await;
+    let first = t.attend(&t.alpha, None).await.unwrap();
+    assert_eq!(seated_in(&first, &t.alpha_seat), Some(senator("chair-a")));
+    assert_eq!(first.state, ConferenceState::Convening);
+
+    let delegated = t
+        .rsvp(
+            &t.beta,
+            ConferenceRsvpAction::Delegate {
+                target: None,
+                senator: senator("beta-del"),
+                delegated_by: None,
+                brief: Some("Carry beta's constraints".into()),
+                ephemeral: true,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(delegated.state, ConferenceState::InSession);
+    assert_eq!(
+        seated_in(&delegated, &t.alpha_seat),
+        Some(senator("chair-a"))
+    );
+    let beta = delegated
+        .seats
+        .iter()
+        .find(|s| s.target == t.beta_seat)
+        .unwrap();
+    assert_eq!(
+        beta.status,
+        SeatStatus::Seated {
+            participant: senator("beta-del"),
+            delegated_by: Some(senator("chair-b")),
+            ephemeral: true,
+        }
+    );
+
+    let sign = |session: &SessionSelector, target: Option<Locator>| {
+        Request::Conference(ConferenceRequest::Signoff {
+            session: session.clone(),
+            id: t.id.clone(),
+            stance: Stance::Approve,
+            note: None,
+            target,
+        })
+    };
+    let signed: ConferenceSummary = t.laptop.ipc(sign(&t.alpha, None)).await;
+    let alpha = signed
+        .seats
+        .iter()
+        .find(|s| s.target == t.alpha_seat)
+        .unwrap();
+    assert_eq!(alpha.signoffs.len(), 1);
+    assert_eq!(alpha.signoffs[0].by, senator("chair-a"));
+    // The beta chair delegated its seat and holds no other: it signs for none.
+    for target in [None, Some(t.alpha_seat.clone()), Some(t.beta_seat.clone())] {
+        assert!(
+            t.laptop
+                .try_ipc::<ConferenceSummary>(sign(&t.beta, target))
+                .await
+                .is_err()
+        );
+    }
+    let again = t
+        .attend(&t.alpha, Some(t.alpha_seat.clone()))
+        .await
+        .unwrap();
+    assert_eq!(seated_in(&again, &t.alpha_seat), Some(senator("chair-a")));
+    let after = t.summary().await;
+    let beta = after
+        .seats
+        .iter()
+        .find(|s| s.target == t.beta_seat)
+        .unwrap();
+    assert!(beta.signoffs.is_empty());
+
+    let _: ConferenceSummary = t
+        .laptop
+        .ipc(Request::Conference(ConferenceRequest::Adjourn {
+            decision: Default::default(),
+            session: t.alpha.clone(),
+            id: t.id.clone(),
+            summary: "Closed".into(),
+            decisions: vec![],
+            action_items: vec![],
+        }))
+        .await;
+    let closed = t.summary().await;
+    assert_eq!(closed.state, ConferenceState::Adjourned);
+    assert!(t.attend(&t.beta, None).await.is_err());
+    assert!(t.attend(&t.beta, Some(t.beta_seat.clone())).await.is_err());
+    assert_eq!(t.summary().await.seats, closed.seats);
+    t.stop().await;
+}

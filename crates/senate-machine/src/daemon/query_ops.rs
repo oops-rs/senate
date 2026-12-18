@@ -816,6 +816,22 @@ impl Shared {
             }
             _ => {}
         }
+        let (target, acting) = match &mut action {
+            senate_core::ConferenceRsvpAction::Attend {
+                target,
+                participant,
+            } => (target, participant.clone()),
+            senate_core::ConferenceRsvpAction::Delegate {
+                target,
+                delegated_by,
+                ..
+            } => (target, delegated_by.clone()),
+        };
+        if target.is_none()
+            && let Some(Address::Senator(acting)) = acting
+        {
+            *target = self.rsvp_seat(selector, &id, &acting).await?;
+        }
         let summary = self
             .api
             .rsvp_conference(&id, &action)
@@ -823,6 +839,59 @@ impl Shared {
             .map_err(server_error)?;
         self.publish(WatchEvent::ConferencesChanged);
         Ok(summary)
+    }
+
+    /// The invited seat an RSVP without a target is for. SINS would take
+    /// the first seat the person can reach, and one person's other session
+    /// may hold it. Refuses, naming the targets, unless exactly one seat fits
+    /// `acting` ([`senate_core::resolve_rsvp_seat`]). `None` leaves an
+    /// adjourned room to SINS, which keeps it read-only.
+    async fn rsvp_seat(
+        &self,
+        selector: &SessionSelector,
+        id: &senate_core::ConferenceId,
+        acting: &SenatorName,
+    ) -> Result<Option<senate_core::Locator>, IpcError> {
+        let own = if selector == &SessionSelector::default() {
+            None
+        } else {
+            self.resolve(selector)?.committee().cloned()
+        };
+        let room = self.api.get_conference(id).await.map_err(server_error)?;
+        if room.summary.state == senate_core::ConferenceState::Adjourned {
+            return Ok(None);
+        }
+        let mut chairs = BTreeMap::new();
+        for seat in &room.summary.seats {
+            if let (Address::Chair, Some(committee)) = (seat.target.address(), &seat.committee)
+                && !chairs.contains_key(committee)
+            {
+                // A chair the person cannot read only narrows the choice.
+                let chair = self.api.chair(committee).await.ok().and_then(|c| c.chair);
+                chairs.insert(committee.clone(), chair);
+            }
+        }
+        senate_core::resolve_rsvp_seat(&room.summary.seats, acting, own.as_ref(), |c| {
+            chairs.get(c).cloned().flatten()
+        })
+        .map(Some)
+        .map_err(|unresolved| {
+            let targets = unresolved
+                .candidates()
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(", ");
+            IpcError::bad_request(match (&unresolved, self.locale) {
+                (senate_core::UnresolvedSeat::NoSeat { .. }, Locale::Zh) => format!(
+                    "senator::{acting} 不持有本会议的任何受邀席位；请用 target 指定席位（受邀：{targets}）"
+                ),
+                (senate_core::UnresolvedSeat::Ambiguous { .. }, Locale::Zh) => format!(
+                    "多个受邀席位都适用于 senator::{acting}；请用 target 指定其一（{targets}）"
+                ),
+                _ => unresolved.to_string(),
+            })
+        })
     }
 
     pub(super) async fn on_conference_signoff(
