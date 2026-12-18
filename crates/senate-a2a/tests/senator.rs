@@ -539,6 +539,41 @@ async fn the_card_gives_the_duty() {
 }
 
 #[tokio::test]
+async fn directed_follow_up_answers_its_author_without_transferring_the_thread() {
+    let s = seat(false).await;
+    let root = ask(&s.running, "original").await;
+    wait_for(&s.running, "first reply", in_thread(root.seq, Kind::Answer)).await;
+    let alice = Address::senator(&senator("alice"));
+    post_as(
+        &s.running,
+        ALICE,
+        NewEvent::new(committee(), Kind::Question, alice.clone(), "follow up")
+            .to(agent())
+            .in_thread(root.seq),
+    )
+    .await;
+    let reply = wait_for(&s.running, "follow-up reply", |e| {
+        in_thread(root.seq, Kind::Answer)(e) && e.body == "echo: follow up"
+    })
+    .await;
+    assert_eq!(reply.to, vec![alice]);
+
+    post_as(
+        &s.running,
+        BOB,
+        NewEvent::new(committee(), Kind::Note, bob(), "original again").in_thread(root.seq),
+    )
+    .await;
+    let reply = wait_for(&s.running, "original asker reply", |e| {
+        in_thread(root.seq, Kind::Answer)(e) && e.body == "echo: original again"
+    })
+    .await;
+    assert_eq!(reply.to, vec![bob()]);
+    s.shutdown.cancel();
+    s.task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
 async fn a_question_becomes_a_task_and_its_artifact_the_answer() {
     let s = seat(false).await;
     let root = ask(&s.running, "hello there").await;

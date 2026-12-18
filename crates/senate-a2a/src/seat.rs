@@ -1064,7 +1064,18 @@ impl Inner {
         task_id: Option<String>,
         outcome: Outcome,
     ) {
-        let asker = thread.asker.clone();
+        // A directed follow-up can come from a different senator than the
+        // root. Route this turn only; never transfer the thread or an
+        // outstanding input/authorization request to another participant.
+        let asker = if attribution.event_seq != key.root
+            && matches!(attribution.kind, Kind::Question | Kind::Request)
+            && thread.task_id.is_none()
+            && !matches!(&outcome, Outcome::NeedsInput(..))
+        {
+            attribution.asker().clone()
+        } else {
+            thread.asker.clone()
+        };
         match outcome {
             Outcome::NeedsInput(state, prompt) => {
                 self.threads.update(key, |t| t.task_id = task_id.clone());
