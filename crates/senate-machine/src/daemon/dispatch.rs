@@ -246,6 +246,15 @@ impl Shared {
             Request::CommitteeSeatPolicy { committee } => {
                 wrap(on_heap(|| self.on_committee_seat_policy(committee)).await)
             }
+            Request::Presence { committee } => {
+                wrap(self.api.presence(&committee).await.map_err(|error| self.refusal(error)))
+            }
+            Request::BotSeats { committee } => wrap(
+                self.api
+                    .external_bot_seats(&committee)
+                    .await
+                    .map_err(|error| self.refusal(error)),
+            ),
             Request::SetCommitteeSeatPolicy {
                 committee,
                 policy,

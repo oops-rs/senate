@@ -1458,6 +1458,8 @@ macro_rules! request_selector {
             | Request::CommitteeVisibility { .. }
             | Request::SetCommitteeVisibility { .. }
             | Request::CommitteeSeatPolicy { .. }
+            | Request::Presence { .. }
+            | Request::BotSeats { .. }
             | Request::SetCommitteeSeatPolicy { .. }
             | Request::ArchivedCommittees
             | Request::FindSession { .. }
