@@ -17,6 +17,35 @@ pub enum InboxFilter {
     Gates,
 }
 
+/// Which section of the Inbox an item is listed in, in the order the
+/// Inbox shows them: the same classification as `senate inbox` and the
+/// `senate watch` Inbox ([`senate_machine::inbox_section`]). Each section
+/// has one action; listing or viewing an item grants nothing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, uniffi::Enum)]
+pub enum InboxSection {
+    /// Authorize, refuse or decide: an escalation naming the person, a
+    /// request or decision put to them, a desk item, an open proposal.
+    Authorization,
+    /// A hosted session (or a relayed Codex approval) waits at a prompt.
+    HostedPrompt,
+    /// Delivered work awaits the person's acceptance.
+    Acceptance,
+    /// Something said to the person they have not read; no decision.
+    Unread,
+}
+
+impl From<senate_machine::inbox_section::InboxSection> for InboxSection {
+    fn from(section: senate_machine::inbox_section::InboxSection) -> Self {
+        use senate_machine::inbox_section::InboxSection as S;
+        match section {
+            S::Authorization => Self::Authorization,
+            S::HostedPrompt => Self::HostedPrompt,
+            S::Acceptance => Self::Acceptance,
+            S::Unread => Self::Unread,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
 pub enum SessionGateAction {
     Allow,
@@ -93,6 +122,9 @@ pub struct UnifiedThread {
     pub title: String,
     pub since: SystemTime,
     pub updated: Option<u64>,
+    /// The Inbox section it is listed in, as [`InboxItem::section`].
+    #[uniffi(default = None)]
+    pub section: Option<InboxSection>,
     pub needs_me: bool,
     pub needs_authorization: bool,
     pub initiated_by_me: bool,
@@ -129,6 +161,10 @@ pub enum InboxItemPayload {
 pub struct InboxItem {
     pub id: String,
     pub payload: InboxItemPayload,
+    /// The section it is listed in; `None` for a thread that needs nothing
+    /// of the person now (their agents' work, what they sent).
+    #[uniffi(default = None)]
+    pub section: Option<InboxSection>,
 }
 
 impl InboxItem {
@@ -153,6 +189,15 @@ pub struct InboxCounts {
     /// Open proposals awaiting the person's vote.
     #[uniffi(default = 0)]
     pub proposals: u32,
+    /// Items in each [`InboxSection`].
+    #[uniffi(default = 0)]
+    pub authorization: u32,
+    #[uniffi(default = 0)]
+    pub hosted_prompts: u32,
+    #[uniffi(default = 0)]
+    pub acceptance: u32,
+    #[uniffi(default = 0)]
+    pub unread: u32,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, uniffi::Record)]
@@ -292,6 +337,15 @@ impl ThreadSources<'_> {
             || waiting.is_some_and(|t| t.for_person && !t.unread)
             || docket.is_some_and(|entry| entry.can_decide);
         let needs_me = needs_action || unread_for_me;
+        let section = if needs_authorization || docket.is_some_and(|entry| entry.can_decide) {
+            Some(InboxSection::Authorization)
+        } else if awaiting_my_acceptance {
+            Some(InboxSection::Acceptance)
+        } else if unread_for_me {
+            Some(InboxSection::Unread)
+        } else {
+            None
+        };
         let done = current_sent.is_some_and(|t| t.bucket == "completed_unread")
             || current_waiting.is_some_and(|t| t.answered && t.state != "processing");
         let state = match (needs_action, done, unread_for_me) {
@@ -305,6 +359,7 @@ impl ThreadSources<'_> {
             committee,
             root_seq,
             updated,
+            section,
             needs_me,
             needs_authorization,
             initiated_by_me,
@@ -461,21 +516,32 @@ impl AppState {
                 payload: InboxItemPayload::Gate {
                     gate: Box::new(gate),
                 },
+                section: Some(InboxSection::HostedPrompt),
             })
             .chain(proposals.into_iter().map(|proposal| InboxItem {
                 id: format!("proposal:{}:{}", proposal.committee, proposal.root_seq),
                 payload: InboxItemPayload::Proposal {
                     proposal: Box::new(proposal.clone()),
                 },
+                section: Some(InboxSection::Authorization),
             }))
             .chain(threads.into_iter().map(|thread| InboxItem {
                 id: thread.id.clone(),
+                section: thread.section,
                 payload: InboxItemPayload::Thread {
                     thread: Box::new(thread),
                 },
             }))
             .collect();
         let total = |filter| count(items.iter().filter(|item| item.matches(filter)).count());
+        let in_section = |section| {
+            count(
+                items
+                    .iter()
+                    .filter(|item| item.section == Some(section))
+                    .count(),
+            )
+        };
         InboxFeed {
             counts: InboxCounts {
                 all: count(items.len()),
@@ -488,6 +554,10 @@ impl AppState {
                         .filter(|item| matches!(item.payload, InboxItemPayload::Proposal { .. }))
                         .count(),
                 ),
+                authorization: in_section(InboxSection::Authorization),
+                hosted_prompts: in_section(InboxSection::HostedPrompt),
+                acceptance: in_section(InboxSection::Acceptance),
+                unread: in_section(InboxSection::Unread),
             },
             items,
         }
@@ -503,6 +573,9 @@ fn thread_order(t: &UnifiedThread) -> (u8, SystemTime, Reverse<Option<u64>>, &st
     };
     (rank, t.since, Reverse(t.updated), &t.id)
 }
+
+#[cfg(test)]
+mod section_tests;
 
 #[cfg(test)]
 mod tests {
@@ -564,6 +637,10 @@ mod tests {
                 sent: 3,
                 gates: 3,
                 proposals: 0,
+                authorization: 1,
+                hosted_prompts: 3,
+                acceptance: 0,
+                unread: 0,
             }
         );
         assert_eq!(

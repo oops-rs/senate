@@ -51,11 +51,29 @@ impl Viewer {
                     "↑↓ scroll · a approve · x reject · Esc back to inbox · ? help",
                 );
             }
-            let proposal = pane == Pane::Inbox && self.selected_need() == Some(Need::Proposal);
+            let need = if pane == Pane::Inbox {
+                self.selected_need()
+            } else {
+                None
+            };
             return match (pane, self.sidebar_focused(cols)) {
-                (Pane::Inbox, false) if proposal => l.pick(
+                (Pane::Inbox, false) if need == Some(Need::Proposal) => l.pick(
                     "↑↓ 选择 · ⏎ 阅读议案 · a 批准 · Tab 侧栏 · ? 帮助",
                     "↑↓ select · ⏎ read proposal · a approve · Tab sidebar · ? help",
+                ),
+                (Pane::Inbox, false) if matches!(need, Some(Need::Escalation | Need::Decision)) => {
+                    l.pick(
+                        "↑↓ 选择 · ⏎ 跳转 · a 显示授权命令 · Tab 侧栏 · ? 帮助",
+                        "↑↓ select · ⏎ jump · a shows the authorize command · Tab sidebar · ? help",
+                    )
+                }
+                (Pane::Inbox, false) if need == Some(Need::Prompt) => l.pick(
+                    "↑↓ 选择 · ⏎ 跳转 · a 回答 · Tab 侧栏 · ? 帮助",
+                    "↑↓ select · ⏎ jump · a answer · Tab sidebar · ? help",
+                ),
+                (Pane::Inbox, false) if need == Some(Need::Unread) => l.pick(
+                    "↑↓ 选择 · ⏎ 跳转阅读 · Tab 侧栏 · ? 帮助",
+                    "↑↓ select · ⏎ jump to read · Tab sidebar · ? help",
                 ),
                 (Pane::Brief(_), true) => l.pick(
                     "↑↓ 选择 · ⏎ 展开/折叠 · → 会话 · PgUp/PgDn 滚动 · Tab 简报 · ? 帮助",

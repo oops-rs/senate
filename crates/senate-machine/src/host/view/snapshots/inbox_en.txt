@@ -1,0 +1,24 @@
+▶ Inbox                                                                                                                        6
+ Needs your authorization 3 — authorize, refuse or decide; nothing is granted until you act · ⏎ open · a approves a proposal · s
+ ⚑ senate #1  Rotate the signing keys                                                                             escalated · <age>
+ ⚐ senate #3  Tidy the docs                                                                                       to decide · <age>
+ § senate #77  standing order · Run the audit nightly                                                              proposal · <age>
+ Hosted sessions at a prompt 1 — answer the prompt in that session · a answer · ⏎ go to session
+ ✋ ops  b: Bash(cargo test)                                                                                              prompt
+ Delivered, awaiting your acceptance 1 — check the work, then accept (archive) it or follow up · a accept (archive) · ⏎ jump
+ ◆ senate #5  Ship the report                                                                                     to accept · <age>
+ Unread updates 1 — read it; no decision needed · ⏎ jump to read
+ ● senate #7  Is CI green?                                                                                           unread · <age>
+
+
+
+
+
+
+
+
+
+
+
+
+[1] ✦ sec                                              ↑↓ select · ⏎ jump · a shows the authorize command · Tab sidebar · ? help

@@ -133,15 +133,7 @@ impl Shared {
         &self,
         event: NewEvent,
     ) -> Result<(Posted, Option<senate_core::joint::JointProvenance>), IpcError> {
-        approval_guard::check_person_author(
-            event.from == self.person() || self.people().is_person_address(&event.from),
-        )?;
-        let event = if self.api.uses_local_transport() {
-            approval_guard::annotate_origin(event)
-        } else {
-            event
-        };
-        let r = match self.api.append(&event).await {
+        let r = match self.append_raw(event).await? {
             Ok(r) => r,
             Err(e) => {
                 if let Some(candidates) = e.ambiguous_candidates() {
@@ -153,6 +145,29 @@ impl Shared {
                 return Err(server_error(e));
             }
         };
+        let joint = senate_core::joint::JointProvenance::of(&r.event);
+        Ok((self.posted(r).await, joint))
+    }
+
+    /// Append as [`Self::post`] does, keeping the server's own refusal: the
+    /// outer error is the daemon's, the inner one the server's.
+    pub(super) async fn append_raw(
+        &self,
+        event: NewEvent,
+    ) -> Result<Result<api::AppendResponse, ApiClientError>, IpcError> {
+        approval_guard::check_person_author(
+            event.from == self.person() || self.people().is_person_address(&event.from),
+        )?;
+        let event = if self.api.uses_local_transport() {
+            approval_guard::annotate_origin(event)
+        } else {
+            event
+        };
+        Ok(self.api.append(&event).await)
+    }
+
+    /// The receipt of an append the server took: what the agent is told.
+    pub(super) async fn posted(&self, r: api::AppendResponse) -> Posted {
         if !r.duplicate {
             // An agent that writes in a thread has acted on what it was
             // handed there.
@@ -172,20 +187,17 @@ impl Shared {
                 None,
             );
         }
-        let joint = senate_core::joint::JointProvenance::of(&r.event);
-        Ok((
-            Posted {
-                intended: senate_core::locator::intended(&r.event),
-                notes: self.recipient_notes(&r.event).await,
-                committee: r.event.committee,
-                seq: r.event.seq,
-                to: r.event.to,
-                thread: r.event.thread,
-                duplicate: r.duplicate,
-                unseen_escalation: None,
-            },
-            joint,
-        ))
+        Posted {
+            intended: senate_core::locator::intended(&r.event),
+            notes: self.recipient_notes(&r.event).await,
+            committee: r.event.committee,
+            seq: r.event.seq,
+            to: r.event.to,
+            thread: r.event.thread,
+            duplicate: r.duplicate,
+            unseen_escalation: None,
+            delegation: None,
+        }
     }
 
     /// The agents a message just sent is for that have no session open, so
@@ -914,7 +926,9 @@ impl Shared {
             }
             Address::senator(&session.agent)
         };
-        if let api::ThreadOperation::Delegate { worker, .. } = &operation {
+        if let (api::ThreadOperation::Delegate { worker, .. }, Address::Senator(chair)) =
+            (&operation, &from)
+        {
             // A hosted launch can publish locally before its first stream.
             // Confirm that exact local binding through normal seat admission
             // before submitting the child. Never claim an arbitrary address.
@@ -935,6 +949,10 @@ impl Shared {
                     break;
                 }
             }
+            let chair = chair.clone();
+            return self
+                .delegate(committee, &chair, thread, id, operation)
+                .await;
         }
         self.post(operation.append_command(committee, from, thread, id))
             .await
@@ -1481,6 +1499,7 @@ impl Shared {
             thread: r.event.thread,
             duplicate: r.duplicate,
             unseen_escalation: None,
+            delegation: None,
         })
     }
 

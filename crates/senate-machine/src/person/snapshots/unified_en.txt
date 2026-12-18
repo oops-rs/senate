@@ -1,0 +1,44 @@
+Needs your authorization (2) — authorize, refuse or decide; nothing is granted until you act:
+- thread 1 · Roll out v2 · new for you
+    codex escalated this to you:
+      Ship v2 to all regions, or EU first?
+    decide: `senate reply 1 --committee payments <text>`
+    it also awaits your acceptance: after deciding, `senate inbox close 1 --committee payments`
+    read: `senate thread 1 --committee payments` · reply: `senate reply 1 --committee payments <text>` · take over: `senate take 1 --committee payments`
+- thread 4 · Rotate the signing keys · new for you
+    [speaker] escalated this to you:
+      A change request goes to the person first
+    authorize: `senate thread authorize 4 --committee payments` · refuse: `senate thread authorize 4 --committee payments --refuse`
+    read: `senate thread 4 --committee payments` · reply: `senate reply 4 --committee payments <text>` · take over: `senate take 4 --committee payments`
+
+Hosted sessions at a prompt (3) — answer the prompt in that session:
+- [prompt] payments::reviewer (payments) · Bash(cargo test)
+    allow: `senate session approve payments::reviewer` · deny: `senate session approve payments::reviewer --deny`
+- [prompt] payments::docs (payments) · Trust this folder?
+    answer in its terminal: `senate attach payments::docs`
+- [approval] run: cargo publish --dry-run · cargo publish --dry-run
+    id: thr-9:4 (Allow or Deny in the Senate app's Inbox)
+
+Delivered, awaiting your acceptance (1) — check the work, then accept (archive) it or follow up:
+- thread 6 · Write the retry policy · new for you
+    codex answered: Done: exponential backoff, 5 tries
+    accept: `senate inbox close 6 --committee payments`
+    read: `senate thread 6 --committee payments` · reply: `senate reply 6 --committee payments <text>` · take over: `senate take 6 --committee payments`
+
+Unread updates (1) — read it; no decision needed:
+- thread 9 · Is CI green? · new for you
+    copilot answered: Yes, all 412 tests pass
+    mark read: `senate inbox --mark-read --committee payments`
+    read: `senate thread 9 --committee payments` · reply: `senate reply 9 --committee payments <text>` · take over: `senate take 9 --committee payments`
+
+My Commissions (payments, 1) — for your information, no action needed:
+- [in progress] thread 11 · Profile the ledger
+    read: `senate thread 11 --committee payments`
+
+2 open task thread(s) on payments for [senator::codex], [senator::copilot], [senator::alice], longest waiting first:
+- thread 11 · processing in progress · Profile the ledger · request from [senator::alice] · to [senator::codex] · not answered yet
+- thread 12 · processing in progress · Which schema version? · question from [senator::bob] · to [senator::codex] · not answered yet
+Answer with answer(thread=<n>); take one over as your user with take(thread=<n>).
+1 answered thread(s) not shown; all=true lists them.
+
+Close a settled thread: `senate inbox close <seq> --committee payments`

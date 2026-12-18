@@ -1454,6 +1454,7 @@ impl Shared {
                     thread: r.event.thread,
                     duplicate: r.duplicate,
                     unseen_escalation: None,
+                    delegation: None,
                 }
             }
             None => self.post(forwarded).await?,

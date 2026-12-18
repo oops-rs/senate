@@ -2079,7 +2079,10 @@ extension CoreStoreTests {
         try await until(store) { $0.state.commissions.count == 2 }
 
         let feed = store.inboxFeed
-        #expect(feed.counts == InboxCounts(all: 7, needsMe: 6, sent: 2, gates: 2))
+        #expect(feed.counts == InboxCounts(
+            all: 7, needsMe: 6, sent: 2, gates: 2,
+            authorization: 3, hostedPrompts: 2, acceptance: 0, unread: 1
+        ))
         #expect(store.count(.inbox) == 6)
         #expect(Set(feed.items.map(\.id)).count == feed.items.count)
 

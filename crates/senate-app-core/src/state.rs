@@ -675,8 +675,9 @@ pub struct InboxThread {
     /// It was put to the person: it waits on them whichever agent it was for.
     pub escalated: bool,
     /// It asks the person for a yes or a no rather than a reply: escalated
-    /// to them, or a request or a decision waiting on them. Listed on the
-    /// Speaker's desk, among the approvals, not in the inbox.
+    /// to them, or a request or a decision said to them that they have not
+    /// answered ([`InboxSection::Authorization`]). An answer to a request
+    /// they sent is not one.
     pub to_decide: bool,
     /// Something was said to the person in it that they have not seen:
     /// `news_*` describe the latest such event. It may be listed for this
@@ -1511,8 +1512,7 @@ pub(crate) fn inbox_thread(w: &Waiting, locale: Locale) -> InboxThread {
         asker: asker(w),
         for_agents: w.for_agents.iter().map(ToString::to_string).collect(),
         escalated: w.escalated,
-        to_decide: w.for_person
-            && (w.escalated || matches!(t.kind, Kind::Request | Kind::Decision)),
+        to_decide: w.section == Some(senate_machine::inbox_section::InboxSection::Authorization),
         unread: w.unread.is_some(),
         news_from: w.unread.as_ref().map(|d| {
             Mention::author(&d.from, d.on_behalf_of.as_ref())

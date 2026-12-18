@@ -263,6 +263,7 @@ async fn headless_secretary_streams_progress_and_continues_its_thread() {
                 intended: None,
                 notes: Vec::new(),
                 unseen_escalation: None,
+                delegation: None,
             })
         })
         .await;

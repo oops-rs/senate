@@ -468,9 +468,26 @@ The chair can decide how to split the work after approval. Use MCP `ask`
 with `request=true` for a named worker or `spawn` with a prompt for a new
 one. Pass `delegation={"committee":"ledger","parent":42}` to either tool.
 Use the worker's primary seat name. A spawn still requires ordinary launch
-authority. The bridge submits the prompt separately after launch. If the
-response is lost, retry the same spawn attempt. A seat may already have
-started even if its prompt was refused. The daemon checks the binding of
+authority.
+
+The parent is always named. Senate never picks one from recency, a sole
+open thread or a displayed link. Without `parent`, the reply lists the
+open requests to the chair and what each needs. Before anything is filed
+or launched, the daemon reads the parent thread and the server's permit
+for its grant. If the check fails, `spawn` starts nothing. A refusal is
+`delegation_denied` with a reason: `missing`, `expired`, `revoked`,
+`out_of_scope`, `exhausted` or `parent_required`. For an eligible root
+with no grant, the refusal names the command the person runs. A refused
+filing never becomes an ordinary request.
+
+Each reply carries an `attempt_id` and a `filing` state. `filed` gives
+the child and its `delegation` outcome. That outcome is either `assigned`
+(the slot, limit, remaining and expiry) or `awaiting_approval` (for
+example `exhausted`). `denied` means nothing was filed. `unknown` means
+the reply was lost. Retry with the same `attempt_id` and arguments: the
+server matches the command ID and returns the stored child. After launch,
+`spawn` succeeds even if the prompt was not filed. Its `child` field then
+says `denied` or `unknown`, and `request` is set only for a filed child. The daemon checks the binding of
 a newly hosted local session through normal cursor admission. An owned
 worker without a confirmed committee seat requires a human decision.
 Secretaries, active execution proxies and workers who can act for the
@@ -586,11 +603,23 @@ reader of a person's inbox (`senate inbox`, the app core) uses it:
   An existing `state.db` gets the empty table when the daemon opens it, so
   what was answered and never opened shows once as new; seqs belong to a log
   epoch, so a new epoch drops the marks with the cursors.
-- `senate inbox` lists the threads that wait on the person first (news
-  marked, with who wrote, the kind and the first line, an escalation with its
-  reason, and the commands to read, reply and take over), then the threads
-  that wait for other reasons, then how many settled ones were left out. The
-  daemon's sessionless `inbox` carries `seen` so the reader can apply the rule.
+- `senate inbox` lists what waits on the person in four sections, each
+  headed by the action it needs, each item with its command
+  (`senate_machine::inbox_section`, which the `senate watch` Inbox and the app
+  core use too, so an item lands in the same section everywhere):
+  *needs your authorization* (an escalation naming them, including a request
+  the Speaker parked on them, or a request or decision said to them and not
+  yet answered by them; the Speaker's desk; `senate thread authorize` for a
+  request they can authorize), *hosted sessions at a prompt* (a terminal
+  prompt or a relayed Codex approval), *delivered, awaiting your
+  acceptance* (`awaiting_acceptance` whose acceptance owner is them) and
+  *unread updates* (news, no decision). A thread is in one section only, the
+  first that applies in that order. Then come their commissions in none of
+  them, the threads that wait for other reasons, and how many settled ones
+  were left out. Listing, reading or marking read grants nothing: every
+  authorization is the person's own act, checked where it is taken. The
+  daemon's sessionless `inbox` carries `seen` so the reader can apply the
+  rule.
 
 ### Being told
 

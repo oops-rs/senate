@@ -321,6 +321,9 @@ pub mod codes {
     pub const CONFIRMATION_CANCELED: &str = "confirmation_canceled";
     /// What a person was asked to confirm changed before it could be done.
     pub const CONFIRMATION_STALE: &str = "confirmation_stale";
+    /// A delegated child request was not filed under its parent:
+    /// [`IpcError::denial`](super::IpcError::denial) says why.
+    pub const DELEGATION_DENIED: &str = "delegation_denied";
 }
 
 /// Identity resolved on the originating machine. The destination checks
@@ -646,6 +649,10 @@ pub struct SpawnReply {
     /// The request carrying the spawn's prompt, when it had one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub request: Option<Seq>,
+    /// A delegated prompt: whether it was filed under its parent. The
+    /// session runs either way; `request` is set only once it was filed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub child: Option<DelegatedFiling>,
 }
 
 /// One step of `senate session replace`, in the order they run.
@@ -2503,6 +2510,16 @@ pub enum Request {
         committee: CommitteeId,
         thread: Seq,
     },
+    /// Whether the calling chair may delegate under `parent` now, checked
+    /// against the parent's recorded grant ([`DelegationStanding`]). With
+    /// no `parent`, refused with the roots to choose from: a parent is
+    /// never inferred. Files nothing and grants nothing.
+    DelegationCheck {
+        session: SessionSelector,
+        committee: CommitteeId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        parent: Option<Seq>,
+    },
     /// The events of one thread, root first.
     Thread {
         session: SessionSelector,
@@ -4123,6 +4140,156 @@ pub struct Posted {
     /// new in their inbox.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unseen_escalation: Option<Seq>,
+    /// A delegated child request: what the writer stored of it. Only on
+    /// a thread operation that delegates; an older daemon leaves it out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delegation: Option<DelegationOutcome>,
+}
+
+/// What became of a delegated child request, read from the event the
+/// server's writer stored: the delegated envelope it issued, or the
+/// display link it left on a child that still needs a person.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum DelegationOutcome {
+    /// Filed in a slot of the parent's budget: the worker needs no
+    /// approval of its own.
+    Assigned {
+        parent: Seq,
+        /// Counted from 0.
+        slot: u8,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        limit: Option<u8>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        remaining: Option<u8>,
+        expires_at: DateTime<Utc>,
+    },
+    /// Filed under the parent without a slot: it waits for the person's
+    /// own approval, as an ordinary request does.
+    AwaitingApproval { parent: Seq, reason: AwaitingReason },
+    /// A state a newer daemon knows and this one does not.
+    #[serde(other)]
+    Other,
+}
+
+/// Why a delegated child was filed without a slot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AwaitingReason {
+    /// Every slot of the parent's budget was used.
+    Exhausted,
+    /// The worker had not joined, or holds a desk or secretary role: the
+    /// server keeps such a child for the person.
+    SeparateApproval,
+    #[serde(other)]
+    Other,
+}
+
+/// Why a delegated child request was not filed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DenialReason {
+    /// No parent was named; [`DelegationDenial::candidates`] lists them.
+    ParentRequired,
+    /// The parent has no recorded delegation grant (yet).
+    Missing,
+    Expired,
+    Revoked,
+    /// Not this chair's root, closed, refused, or the server issues no
+    /// permit for it or this worker now.
+    OutOfScope,
+    /// Every slot of the budget is used.
+    Exhausted,
+    #[serde(other)]
+    Other,
+}
+
+/// The structured part of a [`codes::DELEGATION_DENIED`] error.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DelegationDenial {
+    pub reason: DenialReason,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent: Option<Seq>,
+    /// What the person runs to give this eligible root a bounded
+    /// delegation. Nothing is used until that grant is recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offer: Option<String>,
+    /// An earlier attempt with the same id filed this child; it no longer
+    /// carries authority.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prior: Option<Seq>,
+    /// With [`DenialReason::ParentRequired`]: the roots to pick from.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub candidates: Vec<ParentCandidate>,
+}
+
+/// An open request root addressed to the chair, and whether it can be
+/// delegated under.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ParentCandidate {
+    pub parent: Seq,
+    pub title: String,
+    pub standing: CandidateStanding,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum CandidateStanding {
+    /// A recorded, active grant with slots left.
+    Delegable { remaining: u8 },
+    /// No grant yet; the person can give one ([`DelegationDenial::offer`]).
+    Offerable { offer: String },
+    /// Neither: why, in words.
+    NotDelegable { why: DenialReason },
+    #[serde(other)]
+    Other,
+}
+
+/// [`Request::DelegationCheck`]: the parent's recorded grant is active.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DelegationStanding {
+    pub committee: CommitteeId,
+    pub parent: Seq,
+    /// The person's decision that issued the budget.
+    pub grant: Seq,
+    pub limit: u8,
+    pub used: u8,
+    pub remaining: u8,
+    pub expires_at: DateTime<Utc>,
+}
+
+/// What the MCP `ask` and `spawn` tools report of a delegated prompt.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DelegatedFiling {
+    /// Reuse it with the same arguments to retry: the server reconciles
+    /// the retry with what it stored, never filing twice.
+    pub attempt_id: String,
+    pub parent: Seq,
+    pub worker: SenatorName,
+    #[serde(flatten)]
+    pub result: FilingResult,
+    /// What to do next, in words.
+    pub next: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "filing", rename_all = "snake_case")]
+pub enum FilingResult {
+    Filed {
+        request: Seq,
+        duplicate: bool,
+        /// `None` only from a daemon too old to say.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        delegation: Option<DelegationOutcome>,
+    },
+    /// Nothing was filed.
+    Denied {
+        message: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        denial: Option<DelegationDenial>,
+    },
+    /// The reply was lost: it may or may not be filed.
+    Unknown { error: String },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -4759,6 +4926,9 @@ pub struct IpcError {
     /// With [`codes::AMBIGUOUS_RECIPIENT`]: the agents to choose from.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub candidates: Vec<SenatorName>,
+    /// With [`codes::DELEGATION_DENIED`]: why, and what can be done.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub denial: Option<Box<DelegationDenial>>,
 }
 
 impl IpcError {
@@ -4767,6 +4937,15 @@ impl IpcError {
             code: code.to_string(),
             message: message.into(),
             candidates: Vec::new(),
+            denial: None,
+        }
+    }
+
+    /// A delegated child request that was not filed.
+    pub fn delegation_denied(message: impl Into<String>, denial: DelegationDenial) -> Self {
+        Self {
+            denial: Some(Box::new(denial)),
+            ..Self::new(codes::DELEGATION_DENIED, message)
         }
     }
 
@@ -4777,6 +4956,7 @@ impl IpcError {
             code: codes::AMBIGUOUS_RECIPIENT.to_string(),
             message: message.into(),
             candidates,
+            denial: None,
         }
     }
 
@@ -5835,5 +6015,83 @@ mod tests {
         assert!(read_line(&mut r).await.is_err());
         let mut empty = BufReader::new(&b""[..]);
         assert_eq!(read_line(&mut empty).await.unwrap(), None);
+    }
+}
+
+#[cfg(test)]
+mod delegation_wire_tests {
+    use super::*;
+    use serde_json::json;
+
+    /// `Posted` as b44aab4f wrote and read it: no `delegation`.
+    #[derive(Debug, Deserialize, Serialize)]
+    struct OldPosted {
+        committee: CommitteeId,
+        seq: Seq,
+        to: Vec<Address>,
+        #[serde(default)]
+        thread: Option<Seq>,
+        duplicate: bool,
+    }
+
+    #[test]
+    fn old_and_new_posted_read_each_other() {
+        let new = Posted {
+            committee: "refund-v2".parse().unwrap(),
+            seq: Seq(17),
+            to: vec![Address::senator(&"worker".parse().unwrap())],
+            thread: None,
+            duplicate: false,
+            intended: None,
+            notes: Vec::new(),
+            unseen_escalation: None,
+            delegation: Some(DelegationOutcome::Assigned {
+                parent: Seq(7),
+                slot: 0,
+                limit: Some(8),
+                remaining: Some(7),
+                expires_at: "2030-01-01T00:00:00Z".parse().unwrap(),
+            }),
+        };
+        let wire = serde_json::to_value(&new).unwrap();
+        let old: OldPosted = serde_json::from_value(wire).unwrap();
+        assert_eq!((old.seq, old.duplicate), (Seq(17), false));
+
+        let from_old: Posted = serde_json::from_value(serde_json::to_value(&old).unwrap()).unwrap();
+        assert_eq!(from_old.delegation, None);
+        assert_eq!(from_old.seq, Seq(17));
+        // An undelegated receipt is written exactly as before.
+        let plain = Posted {
+            delegation: None,
+            ..new
+        };
+        assert!(
+            serde_json::to_value(&plain)
+                .unwrap()
+                .get("delegation")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn unknown_states_from_a_newer_daemon_still_read() {
+        let posted: Posted = serde_json::from_value(json!({
+            "committee":"refund-v2","seq":3,"to":[],"duplicate":false,
+            "delegation":{"state":"queued_somewhere_new","parent":1}
+        }))
+        .unwrap();
+        assert_eq!(posted.delegation, Some(DelegationOutcome::Other));
+        let error: IpcError = serde_json::from_value(json!({
+            "code":"delegation_denied","message":"m",
+            "denial":{"reason":"some_new_reason","candidates":[
+                {"parent":4,"title":"t","standing":{"state":"brand_new"}}]}
+        }))
+        .unwrap();
+        let denial = error.denial.unwrap();
+        assert_eq!(denial.reason, DenialReason::Other);
+        assert_eq!(denial.candidates[0].standing, CandidateStanding::Other);
+        // An old error, without `denial`, reads as before.
+        let old: IpcError = serde_json::from_value(json!({"code":"server","message":"m"})).unwrap();
+        assert_eq!(old.denial, None);
     }
 }

@@ -1,0 +1,44 @@
+待你授权或决定（2 项）——授权、拒绝或作出决定；你操作之前不会授予任何权限：
+- thread 1 · Roll out v2 · 对你是新的
+    codex 把它转给了你：
+      Ship v2 to all regions, or EU first?
+    决定：`senate reply 1 --committee payments <文字>`
+    它也在等你验收：决定之后用 `senate inbox close 1 --committee payments` 验收
+    读：`senate thread 1 --committee payments` · 回复：`senate reply 1 --committee payments <文字>` · 接管：`senate take 1 --committee payments`
+- thread 4 · Rotate the signing keys · 对你是新的
+    [speaker] 把它转给了你：
+      A change request goes to the person first
+    授权：`senate thread authorize 4 --committee payments` · 拒绝：`senate thread authorize 4 --committee payments --refuse`
+    读：`senate thread 4 --committee payments` · 回复：`senate reply 4 --committee payments <文字>` · 接管：`senate take 4 --committee payments`
+
+托管会话在等提示（3 项）——在该会话里回答提示：
+- [prompt] payments::reviewer (payments) · Bash(cargo test)
+    允许：`senate session approve payments::reviewer` · 拒绝：`senate session approve payments::reviewer --deny`
+- [prompt] payments::docs (payments) · Trust this folder?
+    在终端里回答：`senate attach payments::docs`
+- [approval] run: cargo publish --dry-run · cargo publish --dry-run
+    编号：thr-9:4（在 Senate App 的收件箱里点“允许”或“拒绝”）
+
+待你验收（1 项）——检查交付的工作，然后验收（归档）或追问：
+- thread 6 · Write the retry policy · 对你是新的
+    codex 回答了：Done: exponential backoff, 5 tries
+    验收：`senate inbox close 6 --committee payments`
+    读：`senate thread 6 --committee payments` · 回复：`senate reply 6 --committee payments <文字>` · 接管：`senate take 6 --committee payments`
+
+未读更新（1 项）——阅读即可，无需决定：
+- thread 9 · Is CI green? · 对你是新的
+    copilot 回答了：Yes, all 412 tests pass
+    标为已读：`senate inbox --mark-read --committee payments`
+    读：`senate thread 9 --committee payments` · 回复：`senate reply 9 --committee payments <文字>` · 接管：`senate take 9 --committee payments`
+
+委派追踪（payments，1 个）——进展供你了解，无需操作：
+- [推进中] thread 11 · Profile the ledger
+    阅读：`senate thread 11 --committee payments`
+
+payments 上有 2 个等着 [senator::codex], [senator::copilot], [senator::alice] 的任务 thread，等得最久的在前：
+- thread 11 · processing 进行中 · Profile the ledger · request，来自 [senator::alice] · 给 [senator::codex] · 尚未回答
+- thread 12 · processing 进行中 · Which schema version? · question，来自 [senator::bob] · 给 [senator::codex] · 尚未回答
+用 answer(thread=<n>) 回答；用 take(thread=<n>) 以你的用户的身份接管。
+已答复的 1 个 thread 未显示；用 all=true 列出。
+
+关闭已完成的 thread：`senate inbox close <seq> --committee payments`

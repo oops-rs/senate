@@ -119,6 +119,7 @@ pub(crate) fn required_scope(request: &Request) -> Option<AppScope> {
         | Request::ChatThread { .. }
         | Request::Desk { set: None }
         | Request::DelegationPreview { .. }
+        | Request::DelegationCheck { .. }
         | Request::SeatGrants { .. }
         | Request::CommitteeVisibility { .. }
         | Request::CommitteeSeatPolicy { .. }

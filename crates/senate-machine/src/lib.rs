@@ -95,6 +95,7 @@ pub mod hook;
 pub mod host;
 #[doc(hidden)]
 pub mod host_approval;
+pub mod inbox_section;
 pub mod install;
 pub mod ipc;
 pub mod joinname;
