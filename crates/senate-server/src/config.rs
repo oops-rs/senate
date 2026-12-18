@@ -160,7 +160,9 @@ impl Server {
         config: ServerConfig,
         store: std::sync::Arc<dyn sins::storage::LogStore>,
     ) -> sins::engine::ServerBuilder {
+        // `/v1/me` reports Senate's version, as with HTTP.
         sins::engine::Server::builder(config.runtime, store)
+            .product_version(env!("CARGO_PKG_VERSION"))
     }
 }
 
@@ -425,6 +427,17 @@ mod tests {
 
     #[test]
     fn config_watchdog_overrides() {
+        let defaults = sins::engine::WatchdogConfig::default();
+        assert!(defaults.enabled);
+        assert_eq!(
+            (
+                defaults.check_interval_secs,
+                defaults.orphan_grace_secs,
+                defaults.request_silent_secs,
+                defaults.stale_acceptance_secs
+            ),
+            (60, 120, 1_800, 86_400)
+        );
         let config = ServerConfig::from_toml_str(
             "listen = \"127.0.0.1:0\"\ndatabase_url = \"memory:\"\n[watchdog]\nenabled = false\nrequest_silent_secs = 600\n",
         )
