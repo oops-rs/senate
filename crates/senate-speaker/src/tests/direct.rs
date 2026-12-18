@@ -621,3 +621,51 @@ async fn a_restated_action_confirmed_in_the_group_first_is_not_run_again_private
             .is_some_and(|d| d.markdown.contains("已经不在等你了"))
     );
 }
+
+// ----- the grant it runs on ----------------------------------------------------------------
+
+/// senated runs the Speaker on a handle restricted to the Services grant,
+/// which is all the private offer and its binding need. The registry
+/// takes only the key families SINS lists, and only on that grant: a
+/// handle without it, or a key outside them, is refused and writes
+/// nothing. (The Speaker reads a refusal as "no registry" and then
+/// offers nothing privately.)
+#[tokio::test]
+async fn the_registry_takes_the_speakers_keys_on_the_services_grant_alone() {
+    let hub = bound_hub().await;
+    let services = sins::Admin::fixture(hub.clone())
+        .restrict(sins::Administration::Services)
+        .expect("a narrower grant");
+    let rig = Rig::start_admin(
+        hub.clone(),
+        direct_surface(),
+        ScriptedBrain::new(),
+        config(),
+        services.clone(),
+    )
+    .await;
+    rig.append(NewEvent::new(refund(), Kind::Request, agent("bob"), ASK).to(agent("alice")))
+        .await;
+    rig.settle().await;
+    assert_eq!(rig.surface.directs().len(), 1);
+    let (key, _) = binding(&hub);
+
+    let before = hub.registry_entries("");
+    let governance = sins::Admin::fixture(hub.clone())
+        .restrict(sins::Administration::Governance)
+        .expect("a narrower grant");
+    for refused in [
+        governance.checkpoints(PREFIX).await.map(drop),
+        governance.save_checkpoint(&key, None).await,
+        services.checkpoints("speaker:").await.map(drop),
+        services
+            .save_checkpoint("speaker:other", Some(json!(true)))
+            .await,
+    ] {
+        assert!(
+            matches!(refused, Err(senate_core::HubError::Rejected(_))),
+            "{refused:?}"
+        );
+    }
+    assert_eq!(hub.registry_entries(""), before);
+}
