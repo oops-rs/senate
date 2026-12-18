@@ -1873,7 +1873,7 @@ mod tests {
     /// The pane's text, ages written `<age>`.
     fn pane_text(v: &Viewer, rows: u16, cols: u16) -> String {
         let screen = shows(rows, cols, &v.paint(rows, cols));
-        let from = u16::try_from(v.sidebar.width(cols)).unwrap();
+        let from = v.sidebar.width(cols);
         let lines: Vec<String> = screen
             .screen()
             .rows(from, cols - from)
@@ -1962,7 +1962,7 @@ mod tests {
         // Colour: headings bold, authorization and prompts amber, the
         // rest plain; the same cells carry the same text in every case.
         let screen = shows(24, 160, &v.paint(24, 160));
-        let from = u16::try_from(v.sidebar.width(160)).unwrap();
+        let from = v.sidebar.width(160);
         let find = |needle: &str| -> (u16, u16) {
             for (r, row) in screen.screen().rows(from, 160 - from).enumerate() {
                 if let Some(c) = row.find(needle) {
@@ -2003,7 +2003,7 @@ mod tests {
         }
         // Nothing runs past the right edge: every row fits the pane.
         let screen = shows(24, 72, &v.paint(24, 72));
-        let from = u16::try_from(v.sidebar.width(72)).unwrap();
+        let from = v.sidebar.width(72);
         for row in screen.screen().rows(from, 72 - from) {
             assert!(
                 unicode_width::UnicodeWidthStr::width_cjk(row.trim_end()) <= usize::from(72 - from),

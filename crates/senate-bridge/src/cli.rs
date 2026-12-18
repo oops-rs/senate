@@ -364,7 +364,7 @@ enum Cmd {
         args_conflicts_with_subcommands = true,
         after_help = "Examples:
   senate inbox                  Authorization, prompts, acceptance, unread
-  senate inbox --approvals      Authorization (with the Speaker desk) and prompts
+  senate inbox --approvals      What needs your authorization, and prompts
   senate inbox --threads        Acceptance and unread updates
   senate inbox --commissions    All sponsored commissions
   senate inbox --all            Also settled threads and idle seats
