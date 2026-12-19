@@ -85,6 +85,13 @@ pub(super) fn join(
     let cfg = WorkspaceConfig::load(&paths.config())?;
     let locale = cfg.locale;
     let defaults = &cfg.agent;
+    ensure!(
+        !opts.refresh_duty || analyzes(defaults),
+        locale.pick(
+            "--refresh-duty 需要在 senate.toml 的 [agent] 中设置 workspace_analysis = true",
+            "--refresh-duty needs workspace_analysis = true under [agent] in senate.toml"
+        )
+    );
     let analyze = analyzes(defaults) && (committee.is_some() || opts.refresh_duty);
     if let Some(owner) = &opts.owner {
         ensure!(

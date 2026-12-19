@@ -149,7 +149,10 @@ fn preview_preserves_bindings_and_join_checks_the_local_owner() {
     assert!(preview(&["--no-duty"]).contains("Duty: unchanged"));
     assert!(preview(&["--duty", "manual"]).contains("Duty: manual"));
     std::fs::write(&config, "[agent]\nworkspace_analysis=false").unwrap();
-    assert!(preview(&["--refresh-duty"]).contains("Duty: unchanged"));
+    assert!(
+        failed(&join(&["join", "fresh", "--preview", "--refresh-duty"]))
+            .contains("--refresh-duty needs workspace_analysis = true")
+    );
     for profile in ["person=[", "[agent]\nworkspace_analysis='yes'"] {
         std::fs::write(&config, profile).unwrap();
         for args in [&["join", "fresh"][..], &["join", "fresh", "--preview"]] {
