@@ -600,9 +600,20 @@ struct ToolResult {
 }
 
 impl ToolResult {
-    fn fold_into(self, item: &mut TimelineItem) {
-        if let TimelineKind::ToolCall { status, detail, .. } = &mut item.kind {
+    fn fold_into(mut self, item: &mut TimelineItem) {
+        if let TimelineKind::ToolCall {
+            status,
+            detail,
+            output,
+            ..
+        } = &mut item.kind
+        {
             if let Some(finished) = self.detail {
+                // ACP supplies the finished snapshot. Shell output lives in
+                // its typed detail, other content belongs on the call itself.
+                if !matches!(finished, TimelineToolDetail::Shell { .. }) {
+                    *output = self.output.take();
+                }
                 *detail = finished;
             }
             *status = if self.failed || self.exit_code.is_some_and(|code| code != 0) {

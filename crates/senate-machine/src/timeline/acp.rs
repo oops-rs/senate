@@ -226,6 +226,41 @@ mod tests {
     }
 
     #[test]
+    fn late_search_result_updates_the_same_row_and_truncation_resets_the_reader() {
+        use crate::{session::Runtime, timeline::Transcript};
+        use std::io::Write;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("activity.jsonl");
+        let mut file = std::fs::File::create(&path).unwrap();
+        let mut call =
+            ToolCall::parse(&json!({"toolCallId":"find","kind":"search","title":"symbols"}))
+                .unwrap();
+        writeln!(file, "{}", record("tool_call", &call)).unwrap();
+        writeln!(file, "{}", json!({"type":"assistant","text":"next"})).unwrap();
+        let mut reader = Transcript::open(path.clone(), Runtime::Acp).unwrap();
+        let mut read = |after| {
+            let end = reader.refreshed_len(&path, Runtime::Acp).unwrap()?;
+            Some(reader.updates(end, after).unwrap())
+        };
+        let first = read(0).unwrap();
+        assert_eq!(first.len(), 2);
+        call.status = ToolStatus::Completed;
+        call.content
+            .push(agentamer::acp::ToolContent::Text("src/lib.rs".into()));
+        write!(file, "{}", record("tool_result", &call)).unwrap();
+        assert!(read(2).unwrap().is_empty());
+        writeln!(file).unwrap();
+        let update = read(2).unwrap();
+        assert_eq!(update.len(), 1);
+        assert_eq!(update[0].seq, first[0].seq);
+        assert!(
+            matches!(&update[0].kind,Kind::ToolCall{output:Some(text),status:TimelineToolStatus::Completed,..} if text=="src/lib.rs")
+        );
+        file.set_len(0).unwrap();
+        assert!(read(2).is_none());
+    }
+
+    #[test]
     fn tool_records_from_the_acp_types_map_to_details() {
         let mut call = ToolCall::parse(
             &json!({"toolCallId":"t","title":"cargo test","kind":"execute",
