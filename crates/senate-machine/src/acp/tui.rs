@@ -163,28 +163,53 @@ fn kind_icon(kind: ToolKind) -> &'static str {
     }
 }
 
-/// The Markdown before the last paragraph break outside a code fence: the
-/// part of a streaming reply that will not change.
-fn stable_prefix(text: &str) -> usize {
-    let mut in_fence = false;
-    let mut cut = 0;
-    let mut offset = 0;
-    let mut previous_blank = false;
-    for line in text.split_inclusive('\n') {
-        let trimmed = line.trim();
-        let end = offset + line.len();
-        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
-            in_fence = !in_fence;
-            if !in_fence && line.ends_with('\n') {
+/// Only inspect a line when its newline arrives. An unterminated code
+/// fence or a long paragraph must not be rescanned on every token.
+#[derive(Default)]
+struct Reply {
+    text: String,
+    line: usize,
+    fence: Option<(u8, usize)>,
+}
+
+impl Reply {
+    fn append(&mut self, chunk: &str) -> Option<String> {
+        let base = self.text.len();
+        self.text.push_str(chunk);
+        let mut cut = 0;
+        for (i, _) in chunk.match_indices('\n') {
+            let end = base + i + 1;
+            let line = self.text[self.line..end].trim();
+            self.line = end;
+            if let Some((marker, len)) = self.fence {
+                if line.len() >= len && line.bytes().all(|b| b == marker) {
+                    self.fence = None;
+                    cut = end;
+                }
+            } else if line.is_empty() {
                 cut = end;
+            } else if let Some(&marker @ (b'~' | b'\x60')) = line.as_bytes().first() {
+                let len = line.bytes().take_while(|&b| b == marker).count();
+                if len >= 3 {
+                    self.fence = Some((marker, len));
+                }
             }
-        } else if !in_fence && trimmed.is_empty() && line.ends_with('\n') && !previous_blank {
-            cut = end;
         }
-        previous_blank = trimmed.is_empty();
-        offset = end;
+        if cut == 0 {
+            return None;
+        }
+        self.line -= cut;
+        let tail = self.text.split_off(cut);
+        Some(std::mem::replace(&mut self.text, tail))
     }
-    cut
+}
+
+fn tail(text: &str, lines: usize, bytes: usize) -> &str {
+    let start = text.ceil_char_boundary(text.len().saturating_sub(bytes));
+    let text = &text[start..];
+    text.rmatch_indices('\n')
+        .nth(lines - 1)
+        .map_or(text, |(i, _)| &text[i + 1..])
 }
 
 /// A permission request waiting in the prompt box.
@@ -229,7 +254,7 @@ pub struct View {
     draft: Option<Composer>,
     /// Lines ready for the scrollback, oldest first.
     committed: VecDeque<String>,
-    reply: String,
+    reply: Reply,
     thought: String,
     thought_started: Option<Instant>,
     show_thoughts: bool,
@@ -290,7 +315,7 @@ impl View {
             draft: None,
             color,
             committed: VecDeque::new(),
-            reply: String::new(),
+            reply: Reply::default(),
             thought: String::new(),
             thought_started: None,
             show_thoughts: false,
@@ -348,20 +373,22 @@ impl View {
         }
     }
 
-    fn commit_markdown(&mut self, text: &str) {
-        let text = sanitize(text);
-        if text.trim().is_empty() {
-            return;
-        }
-        let terminal = senate_markdown::Terminal::new(
-            self.width.saturating_sub(2),
+    fn terminal(&self) -> senate_markdown::Terminal {
+        senate_markdown::Terminal::new(
+            self.width - 2,
             if self.color {
-                senate_markdown::Color::Ansi256
+                senate_markdown::Color::Ansi16
             } else {
                 senate_markdown::Color::None
             },
-        );
-        let rendered = crate::format::markdown_for(terminal, &text);
+        )
+    }
+
+    fn commit_markdown(&mut self, text: &str) {
+        if text.trim().is_empty() {
+            return;
+        }
+        let rendered = crate::format::markdown_for(self.terminal(), &sanitize(text));
         for line in rendered.lines() {
             let line = format!("  {line}");
             self.commit(clip(&line, self.width));
@@ -373,17 +400,11 @@ impl View {
         self.committed.drain(..).collect()
     }
 
-    fn flush_reply(&mut self, all: bool) {
-        let cut = if all {
-            self.reply.len()
-        } else {
-            stable_prefix(&self.reply)
-        };
-        if cut == 0 {
-            return;
+    fn flush_reply(&mut self) {
+        if !self.reply.text.is_empty() {
+            let reply = std::mem::take(&mut self.reply);
+            self.commit_markdown(&reply.text);
         }
-        let done: String = self.reply.drain(..cut).collect();
-        self.commit_markdown(&done);
     }
 
     fn flush_thought(&mut self) {
@@ -409,7 +430,7 @@ impl View {
 
     fn flush_streams(&mut self) {
         self.flush_thought();
-        self.flush_reply(true);
+        self.flush_reply();
     }
 
     fn commit_tool(&mut self, call: &ToolCall) {
@@ -587,14 +608,13 @@ impl View {
                 if !self.thought.is_empty() {
                     self.flush_thought();
                 }
-                self.reply.push_str(&text);
-                self.flush_reply(false);
+                if let Some(done) = self.reply.append(&text) {
+                    self.commit_markdown(&done);
+                }
             }
             AcpEvent::Thought { text } => {
                 self.ensure_replay_banner();
-                if !self.reply.is_empty() {
-                    self.flush_reply(true);
-                }
+                self.flush_reply();
                 if self.thought.is_empty() {
                     self.thought_started = Some(Instant::now());
                 }
@@ -751,14 +771,12 @@ impl View {
         }
         match self.turn_started {
             Some(started) => {
-                let spinner = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
-                let tick = (started.elapsed().as_millis() / 100) as usize % spinner.len();
+                let seconds = started.elapsed().as_secs();
                 parts.push(self.style(
                     YELLOW,
                     &format!(
-                        "{} working {}s (Esc to cancel)",
-                        spinner[tick],
-                        started.elapsed().as_secs()
+                        "◌ {} {seconds}s · Esc",
+                        self.locale.pick("工作中", "working")
                     ),
                 ));
             }
@@ -775,12 +793,7 @@ impl View {
         }
         for option in self.config.iter().take(2) {
             if let Some(value) = option.current() {
-                let name = option
-                    .choices()
-                    .into_iter()
-                    .find(|(choice, _)| choice == value)
-                    .map_or_else(|| value.to_owned(), |(_, name)| name);
-                parts.push(label(&format!("{} {name}", option.name.to_lowercase())));
+                parts.push(label(&format!("{} {value}", option.name.to_lowercase())));
             }
         }
         if let Some((used, size)) = self.usage {
@@ -809,18 +822,30 @@ impl View {
         let mut lines = Vec::new();
         if !self.thought.is_empty() {
             let seconds = self.thought_started.map_or(0, |s| s.elapsed().as_secs());
-            let last = self.thought.trim().lines().last().unwrap_or_default();
+            let last = tail(self.thought.trim_end_matches('\n'), 1, width * 4);
             lines.push(clip(
                 &self.style(DIM, &format!("✻ Thinking {seconds}s · {}", sanitize(last))),
                 width,
             ));
         }
-        if !self.reply.is_empty() {
-            let mut tail = wrap_plain(&sanitize(&self.reply), width.saturating_sub(2));
-            let keep = tail.len().saturating_sub(8);
-            tail.drain(..keep);
-            for line in tail {
-                lines.push(format!("  {line}"));
+        if !self.reply.text.is_empty() {
+            let text = &self.reply.text;
+            let inner = width - 2;
+            // Lay out small prose blocks live. An open fence gets a bounded
+            // plain preview and one complete syntax pass at commitment.
+            if self.reply.fence.is_none()
+                && text.len() <= 2048
+                && text.contains(['#', '*', '[', '|', '\x60', '_', '-'])
+            {
+                let rendered = crate::format::markdown_for(self.terminal(), &sanitize(text));
+                for line in tail(&rendered, 8, rendered.len()).lines() {
+                    lines.push(clip(&format!("  {line}"), width));
+                }
+            } else {
+                let preview = tail(text.trim_end_matches('\n'), 8, inner * 32);
+                let wrapped = wrap_plain(preview, inner);
+                let skip = wrapped.len().saturating_sub(8);
+                lines.extend(wrapped.into_iter().skip(skip).map(|s| format!("  {s}")));
             }
         }
         for call in &self.running {
@@ -1546,6 +1571,9 @@ fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
 #[derive(Default)]
 struct Drawn {
     cursor_row: usize,
+    cursor_col: usize,
+    lines: Vec<String>,
+    size: (usize, usize),
     displayed: Option<u64>,
 }
 
@@ -1553,11 +1581,6 @@ struct Drawn {
 #[cfg(any(unix, test))]
 fn frame(view: &mut View, drawn: &mut Drawn, rows: usize) -> String {
     let mut out = String::new();
-    // Back to the top of the old live region, and clear it.
-    if drawn.cursor_row > 0 {
-        out.push_str(&format!("\x1b[{}A", drawn.cursor_row));
-    }
-    out.push_str("\r\x1b[J");
     let front = view.asking.front().map(|a| a.id);
     if front != drawn.displayed {
         drawn.displayed = front;
@@ -1570,29 +1593,55 @@ fn frame(view: &mut View, drawn: &mut Drawn, rows: usize) -> String {
             }
         }
     }
-    for line in view.take_committed() {
-        out.push_str(&line);
-        out.push_str("\r\n");
-    }
     let (lines, (row, col)) = view.live(rows.saturating_sub(1));
-    let last = lines.len().saturating_sub(1);
-    for (index, line) in lines.iter().enumerate() {
-        out.push_str(line);
-        if index < last {
+    let mut at = drawn.cursor_row;
+    let size = (view.width, rows);
+    if view.committed.is_empty() && drawn.size == size && lines.len() == drawn.lines.len() {
+        // Cursor addressing is safe inside the already allocated region.
+        for (i, line) in lines.iter().enumerate() {
+            if *line != drawn.lines[i] {
+                move_row(&mut out, at, i);
+                out.push_str("\r\x1b[K");
+                out.push_str(line);
+                at = i;
+            }
+        }
+        if out.is_empty() && (at, drawn.cursor_col) == (row, col) {
+            return out;
+        }
+    } else {
+        move_row(&mut out, at, 0);
+        out.push_str("\r\x1b[J");
+        for line in view.committed.drain(..) {
+            out.push_str(&line);
             out.push_str("\r\n");
         }
+        for (i, line) in lines.iter().enumerate() {
+            if i > 0 {
+                out.push_str("\r\n");
+            }
+            out.push_str(line);
+        }
+        at = lines.len().saturating_sub(1);
     }
-    // From the last line, up to the cursor.
-    let up = last.saturating_sub(row);
-    if up > 0 {
-        out.push_str(&format!("\x1b[{up}A"));
+    move_row(&mut out, at, row);
+    out.push('\r');
+    if col > 0 {
+        out.push_str(&format!("\x1b[{col}C"));
     }
-    out.push_str(&format!("\r\x1b[{col}C"));
-    if col == 0 {
-        out.push_str("\x1b[D");
-    }
+    drawn.size = size;
+    drawn.lines = lines;
     drawn.cursor_row = row;
+    drawn.cursor_col = col;
     out
+}
+
+#[cfg(any(unix, test))]
+fn move_row(out: &mut String, from: usize, to: usize) {
+    if from != to {
+        let direction = if from < to { 'B' } else { 'A' };
+        out.push_str(&format!("\x1b[{}{direction}", from.abs_diff(to)));
+    }
 }
 
 #[cfg(unix)]
@@ -1680,7 +1729,8 @@ pub async fn run(
 ) -> anyhow::Result<()> {
     let _raw = raw::Raw::enter()?;
     let (width, mut rows) = terminal_size();
-    let color = std::env::var_os("NO_COLOR").is_none_or(|value| value.is_empty());
+    let color = !std::env::var("TERM").is_ok_and(|t| t == "dumb")
+        && std::env::var_os("NO_COLOR").is_none_or(|value| value.is_empty());
     let mut view = View::new(width, color, policy);
     view.locale = terminal_locale();
     let mut drawn = Drawn::default();
@@ -1701,12 +1751,21 @@ pub async fn run(
         }
     });
     let mut parser = KeyParser::default();
-    let mut tick = tokio::time::interval(std::time::Duration::from_millis(120));
+    let mut resize = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::window_change())?;
+    stdout.write(frame(&mut view, &mut drawn, rows)).await?;
     let result = loop {
         let mut quit = false;
         tokio::select! {
             input = inputs.recv() => match input {
-                Some(input) => view.on_input(input),
+                Some(input) => {
+                    view.on_input(input);
+                    // Drain only the currently available burst. Bound the work
+                    // per selection so keys and resize signals still get a turn.
+                    for _ in 1..32 {
+                        let Ok(input) = inputs.try_recv() else {break;};
+                        view.on_input(input);
+                    }
+                }
                 None => break Ok(()),
             },
             read = bytes.recv() => match read {
@@ -1723,7 +1782,8 @@ pub async fn run(
                 }
                 None => quit = true,
             },
-            _ = tick.tick() => {
+            _ = tokio::time::sleep(std::time::Duration::from_secs(1)), if view.busy() => {}
+            _ = resize.recv() => {
                 let (width, height) = terminal_size();
                 view.resize(width);
                 rows = height;
@@ -2354,11 +2414,25 @@ mod tests {
         // Rule, composer, status: the cursor is on the composer, one up.
         assert_eq!(drawn.cursor_row, 1);
         let second = frame(&mut view, &mut drawn, 24);
-        assert!(second.starts_with("\x1b[1A\r\x1b[J"), "{second:?}");
+        assert!(second.is_empty(), "{second:?}");
+        typed(&mut view, "d");
+        let patch = frame(&mut view, &mut drawn, 24);
+        assert!(patch.contains("abcd") && !patch.contains("ready"));
+        view.resize(32);
+        assert!(frame(&mut view, &mut drawn, 10).contains("\x1b[J"));
     }
 
     #[test]
     fn stable_prefix_waits_out_open_code_fences() {
+        let stable_prefix = |s: &str| Reply::default().append(s).map_or(0, |s| s.len());
+        let mut stream = Reply::default();
+        assert!(stream.append("~~~~rust\n~").is_none());
+        assert!(stream.append("~~\n\n~~~").is_none());
+        assert_eq!(
+            stream.append("~~\nok").as_deref(),
+            Some("~~~~rust\n~~~\n\n~~~~~\n")
+        );
+        assert_eq!(stream.text, "ok");
         assert_eq!(stable_prefix("one\n\ntwo"), 5);
         assert_eq!(stable_prefix("```\na\n\nb"), 0);
         assert_eq!(stable_prefix("```\na\n```\nmore"), 10);
