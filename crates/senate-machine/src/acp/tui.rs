@@ -2535,3 +2535,6 @@ mod tests {
 
 #[cfg(test)]
 mod perf;
+
+#[cfg(test)]
+mod frames;
