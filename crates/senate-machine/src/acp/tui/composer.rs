@@ -157,7 +157,7 @@ impl Composer {
             }
             if lines.len() >= rows {
                 if let Some((row, _)) = cursor {
-                    if row < rows / 2 {
+                    if row < rows / 2 || lines.len() > row + rows / 2 {
                         break;
                     }
                 } else {

@@ -51,15 +51,27 @@ const CYAN: &str = "\x1b[36m";
 const MAGENTA: &str = "\x1b[35m";
 
 /// Slash commands the front end handles itself.
-const LOCAL_COMMANDS: &[(&str, &str)] = &[
-    ("/mode", "switch the agent's mode: /mode <id>"),
-    ("/config", "change a session setting: /config <id> <value>"),
-    ("/tool", "show full result · /tool [number]"),
-    ("/thoughts", "show thoughts in full, or collapse them again"),
-    ("/clear-queue", "discard waiting prompts"),
-    ("/cancel", "cancel the running turn"),
-    ("/help", "list commands and keys"),
-    ("/quit", "end the session"),
+const LOCAL_COMMANDS: &[(&str, &str, &str)] = &[
+    ("/mode", "切换模式 · /mode <id>", "switch mode · /mode <id>"),
+    (
+        "/config",
+        "查看设置 · /config <id> <值>",
+        "settings · /config <id> <value>",
+    ),
+    (
+        "/tool",
+        "查看完整结果 · /tool [编号]",
+        "full result · /tool [number]",
+    ),
+    ("/thoughts", "展开或收起思考摘要", "toggle full thoughts"),
+    (
+        "/clear-queue",
+        "清空等待中的提示",
+        "discard waiting prompts",
+    ),
+    ("/cancel", "取消当前任务", "cancel the running turn"),
+    ("/help", "命令和快捷键", "commands and keys"),
+    ("/quit", "结束会话", "end the session"),
 ];
 
 /// Split only CSI styling emitted by the renderer. Never pass peer escapes
@@ -434,7 +446,7 @@ impl View {
         if self.plan.is_empty() {
             return;
         }
-        self.commit(self.style(BOLD, "Plan"));
+        self.commit(self.style(BOLD, self.locale.pick("计划", "Plan")));
         let plan = std::mem::take(&mut self.plan);
         for entry in &plan {
             let line = format!("  {} {}", plan_mark(&entry.status), label(&entry.content));
@@ -454,8 +466,9 @@ impl View {
                 self.flush_streams();
                 let name = label(&name);
                 self.senator = Some(name.clone());
-                let line =
-                    format!("Seated as [{name}]. Senate messages arrive here between turns.");
+                let line = self
+                    .locale
+                    .pick(format!("已入席 [{name}]"), format!("Seated as [{name}]"));
                 self.commit(self.style(DIM, &line));
             }
             Input::Event(event) => self.on_event(event),
@@ -496,7 +509,13 @@ impl View {
     fn ensure_replay_banner(&mut self) {
         if self.replaying && !self.replay_banner_shown {
             self.replay_banner_shown = true;
-            self.commit(self.style(DIM, "── earlier in this session ──"));
+            self.commit(
+                self.style(
+                    DIM,
+                    self.locale
+                        .pick("── 会话历史 ──", "── earlier in this session ──"),
+                ),
+            );
         }
     }
 
@@ -513,7 +532,7 @@ impl View {
                 }
                 self.commit_plan();
                 if info.loaded {
-                    self.commit(self.style(DIM, "── resumed ──"));
+                    self.commit(self.style(DIM, self.locale.pick("── 已恢复 ──", "── resumed ──")));
                 } else if info.fallback.is_some() {
                     self.commit(self.style(
                         YELLOW,
@@ -532,7 +551,14 @@ impl View {
                     self.policy
                 );
                 self.commit(clip(&line, self.width));
-                self.commit(self.style(DIM, "Enter sends · Shift+Enter or Ctrl-J for a new line · Esc cancels a turn · /help"));
+                self.commit_wrapped(
+                    "",
+                    DIM,
+                    self.locale.pick(
+                        "Enter 发送 · Ctrl-J 换行 · Esc 取消 · /help",
+                        "Enter send · Ctrl-J newline · Esc cancel · /help",
+                    ),
+                );
             }
             AcpEvent::Usage { size, used } => {
                 self.usage = Some((used, size));
@@ -599,11 +625,19 @@ impl View {
                 if let Some(error) = error {
                     self.commit(self.style(RED, &format!("Turn failed: {}", label(&error))));
                 } else if stop_reason == Some(StopReason::Cancelled) {
-                    self.commit(self.style(YELLOW, "Turn cancelled"));
+                    self.commit(
+                        self.style(YELLOW, self.locale.pick("任务已取消", "Turn cancelled")),
+                    );
                 } else if let Some(reason) = stop_reason.filter(|r| *r != StopReason::EndTurn) {
                     self.commit(self.style(YELLOW, &format!("Turn ended: {reason:?}")));
                 } else {
-                    self.commit(self.style(DIM, &format!("Done in {seconds}s")));
+                    self.commit(self.style(
+                        DIM,
+                        &self.locale.pick(
+                            format!("已完成 · {seconds}s"),
+                            format!("Done in {seconds}s"),
+                        ),
+                    ));
                 }
             }
             AcpEvent::PermissionRequested { id, request } => {
@@ -870,14 +904,24 @@ impl View {
             ));
         }
         if lines.len() < rows {
-            let hint = self.locale.pick(
-                "↑↓ Enter · Esc 拒绝 · 数字选择",
-                "↑↓ Enter · Esc deny · 1–9 select",
-            );
-            lines.push(clip(
-                format!("{hint} · +{}", self.asking.len() - 1).trim_end_matches(" · +0"),
-                self.width,
-            ));
+            let hint = if self.composer.text.is_empty() && !self.composer.overflow {
+                self.locale.pick(
+                    "↑↓ Enter · Esc 拒绝 · 数字选择",
+                    "↑↓ Enter · Esc deny · 1–9 select",
+                )
+            } else {
+                self.locale.pick(
+                    "↑↓ Enter · Esc 拒绝 · 草稿已保留",
+                    "↑↓ Enter · Esc deny · draft saved",
+                )
+            };
+            let count = self.asking.len();
+            let line = if count > 1 {
+                format!("{hint} · +{}", count - 1)
+            } else {
+                hint.to_owned()
+            };
+            lines.push(clip(&line, self.width));
         }
         lines.truncate(rows);
         (lines, ((top + selected - start).min(rows - 1), 0))
@@ -912,7 +956,7 @@ impl View {
     fn suggestions(&self, typed: &str) -> Vec<(String, String)> {
         let local = LOCAL_COMMANDS
             .iter()
-            .map(|(name, about)| ((*name).to_owned(), (*about).to_owned()));
+            .map(|&(name, zh, en)| (name.to_owned(), self.locale.pick(zh, en).to_owned()));
         let agent = self.commands.iter().map(|command| {
             (
                 format!("/{}", command.name),
@@ -922,8 +966,8 @@ impl View {
                 },
             )
         });
-        agent
-            .chain(local)
+        local
+            .chain(agent.filter(|(name, _)| !LOCAL_COMMANDS.iter().any(|(cmd, _, _)| name == cmd)))
             .filter(|(name, _)| name.starts_with(typed))
             .collect()
     }
@@ -963,7 +1007,11 @@ impl View {
     fn submit(&mut self) -> Action {
         if self.composer.overflow {
             self.composer = Composer::default();
-            self.commit("Input too long. Prompt discarded.".into());
+            self.commit(
+                self.locale
+                    .pick("提示过长，已丢弃。", "Input too long. Prompt discarded.")
+                    .into(),
+            );
             return Action::None;
         }
         let text = self.composer.text.clone();
@@ -977,7 +1025,7 @@ impl View {
             let local = match name {
                 "quit" | "exit" => Some(Action::Quit),
                 "help" => {
-                    self.commit(self.style(BOLD, "Commands"));
+                    self.commit(self.style(BOLD, self.locale.pick("命令", "Commands")));
                     let lines: Vec<String> = self
                         .suggestions("/")
                         .into_iter()
@@ -986,7 +1034,9 @@ impl View {
                     for line in lines {
                         self.commit(clip(&line, self.width));
                     }
-                    self.commit(self.style(DIM, "Keys: Enter send · Shift+Enter/Ctrl-J newline · Esc/Ctrl-C cancel turn · Ctrl-D quit · ↑ history"));
+                    self.commit_wrapped("", DIM, self.locale.pick(
+                        "Enter 发送或排队 · Ctrl-J 换行 · ↑↓ 历史 · Tab 补全\nCtrl-A/E 行首/行尾 · Ctrl-W 删词 · Ctrl-U 清除到行首\nEsc/Ctrl-C 取消 · Ctrl-D 退出 · 使用终端滚动查看历史",
+                        "Enter send or queue · Ctrl-J newline · ↑↓ history · Tab complete\nCtrl-A/E line start/end · Ctrl-W delete word · Ctrl-U erase to start\nEsc/Ctrl-C cancel · Ctrl-D quit · Scroll back for history"));
                     Some(Action::None)
                 }
                 "tool" => {
@@ -1007,7 +1057,10 @@ impl View {
                     self.discard_queue();
                     Some(Action::None)
                 }
-                "cancel" => Some(Action::Send(AcpCommand::Cancel)),
+                "cancel" => {
+                    self.discard_queue();
+                    Some(Action::Send(AcpCommand::Cancel))
+                }
                 "mode" => Some(match (&self.modes, args) {
                     (Some(modes), "") => {
                         let list: Vec<String> = modes
@@ -1037,7 +1090,13 @@ impl View {
                         Action::None
                     }
                     (None, _) => {
-                        self.commit(self.style(DIM, "This agent offers no modes."));
+                        self.commit(self.style(
+                            DIM,
+                            self.locale.pick(
+                                "无独立模式，请查看 /config。",
+                                "No separate modes. Check /config.",
+                            ),
+                        ));
                         Action::None
                     }
                 }),
@@ -1063,7 +1122,13 @@ impl View {
                             })
                             .collect();
                         if list.is_empty() {
-                            self.commit(self.style(DIM, "This agent offers no settings."));
+                            self.commit(self.style(
+                                DIM,
+                                self.locale.pick(
+                                    "此 agent 未提供设置。",
+                                    "This agent offers no settings.",
+                                ),
+                            ));
                         }
                         for line in list {
                             self.commit_wrapped("  ", DIM, label(&line).trim());
@@ -1145,11 +1210,15 @@ impl View {
         if let Some(asking) = self.asking.front()
             && previous != Some(asking.id)
         {
-            let mut prompt = format!("Permission · {}\n", asking.title());
+            let mut prompt = format!(
+                "{} · {}\n",
+                self.locale.pick("权限", "Permission"),
+                asking.title()
+            );
             for index in 0..asking.request.options.len() {
                 prompt.push_str(&format!("  {}\n", asking.option(index, self.locale)));
             }
-            prompt.push_str("Answer with a number.");
+            prompt.push_str(self.locale.pick("输入数字选择。", "Answer with a number."));
             self.commit(prompt);
         }
     }
@@ -1202,6 +1271,9 @@ impl View {
     }
 
     pub fn on_key(&mut self, key: Key) -> Action {
+        if self.busy() && (key == Key::CtrlC || (key == Key::Esc && self.asking.is_empty())) {
+            self.discard_queue();
+        }
         if key != Key::CtrlC {
             self.quit_armed = false;
         }
@@ -1224,7 +1296,11 @@ impl View {
                         return self.answer(i);
                     }
                 }
-                Key::Char(ch @ '1'..='9') => return self.answer(ch as usize - '1' as usize),
+                Key::Char(ch @ '1'..='9')
+                    if self.composer.text.is_empty() && !self.composer.overflow =>
+                {
+                    return self.answer(ch as usize - '1' as usize);
+                }
                 Key::Esc => return self.decline(),
                 Key::CtrlC => return Action::Send(AcpCommand::Cancel),
                 Key::Paste(text) => self.composer.insert(&text),
@@ -2195,6 +2271,7 @@ mod tests {
         }
         assert_eq!(v.displayed_key(None, Key::Char('1')), Action::None);
         assert_eq!(v.displayed_key(Some(7), Key::Enter), Action::None);
+        assert_eq!(v.displayed_key(Some(7), Key::Char('1')), Action::None);
         v.on_event(AcpEvent::PermissionResolved {
             id: 7,
             request: permission(),
