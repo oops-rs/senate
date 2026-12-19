@@ -6,8 +6,8 @@
 //! reply, running tools, the plan, a permission prompt, the status bar and
 //! the composer.
 //!
-//! It depends only on the ACP core's interface: it renders [`AcpEvent`]s and
-//! sends [`AcpCommand`]s.
+//! It renders [`AcpEvent`]s and the same admitted prompt items used by
+//! the Timeline. Interaction sends [`AcpCommand`]s through the adapter.
 
 use std::collections::VecDeque;
 use std::time::Instant;
@@ -223,6 +223,16 @@ struct Asking {
 }
 
 impl Asking {
+    fn visible(&self, width: usize, rows: usize) -> std::ops::Range<usize> {
+        // Leave a title and a hint. The scope must fit before we accept a choice.
+        if width < 20 || rows < 3 {
+            return 0..0;
+        }
+        let room = (rows - 2).min(self.request.options.len());
+        let start = (self.selected.unwrap_or(0) + 1).saturating_sub(room);
+        start..start + room
+    }
+
     fn option(&self, i: usize, locale: senate_core::Locale) -> String {
         use PermissionOptionKind::*;
         let option = &self.request.options[i];
@@ -744,6 +754,9 @@ impl View {
             None if self.sending => {
                 parts.push(self.style(YELLOW, self.locale.pick("发送中", "sending")))
             }
+            None if self.agent.is_none() => {
+                parts.push(self.style(DIM, self.locale.pick("正在连接", "connecting")))
+            }
             None => parts.push(self.style(GREEN, self.locale.pick("● 就绪", "● ready"))),
         }
         if let Some(agent) = &self.agent {
@@ -861,10 +874,20 @@ impl View {
 
     // Give the front request its own viewport. A long draft is kept intact.
     fn permission_lines(&self, asking: &Asking, rows: usize) -> (Vec<String>, (usize, usize)) {
-        let count = asking.request.options.len();
-        let room = rows.saturating_sub(2).max(1).min(count);
+        let choices = asking.visible(self.width, rows);
+        if choices.is_empty() {
+            let hint = if asking.request.options.is_empty() {
+                self.locale
+                    .pick("无选项 · Esc 拒绝", "No choices · Esc deny")
+            } else {
+                self.locale
+                    .pick("请放大终端 · Esc 拒绝", "Resize · Esc deny")
+            };
+            return (vec![clip(hint, self.width)], (0, 0));
+        }
+        let room = choices.len();
+        let start = choices.start;
         let selected = asking.selected.unwrap_or(0);
-        let start = (selected + 1).saturating_sub(room);
         let title = format!(
             "{} · {}",
             self.locale.pick("权限", "Permission"),
@@ -884,7 +907,7 @@ impl View {
             ));
         }
         let top = lines.len();
-        for i in start..start + room {
+        for i in choices {
             let marker = if Some(i) == asking.selected {
                 "❯"
             } else {
@@ -1261,11 +1284,21 @@ impl View {
     }
 
     #[cfg(any(unix, test))]
-    fn displayed_key(&mut self, seen: Option<u64>, key: Key) -> Action {
-        if seen != self.asking.front().map(|a| a.id) {
+    fn displayed_key(&mut self, seen: &Displayed, key: Key) -> Action {
+        if seen.as_ref().map(|(id, _)| *id) != self.asking.front().map(|a| a.id) {
             // Do not apply buffered input to a new request or reinterpret
             // an old permission digit as a user prompt.
             return Action::None;
+        }
+        if let Some((_, visible)) = seen {
+            let target = match key {
+                Key::Char(ch @ '1'..='9') => Some(ch as usize - '1' as usize),
+                Key::Enter => self.asking.front().and_then(|a| a.selected),
+                _ => None,
+            };
+            if target.is_some_and(|i| !visible.contains(&i)) {
+                return Action::None;
+            }
         }
         self.on_key(key)
     }
@@ -1468,6 +1501,10 @@ const PASTE_END: &[u8] = b"\x1b[201~";
 
 impl KeyParser {
     pub fn feed(&mut self, bytes: &[u8]) -> Vec<Key> {
+        self.parse(bytes, false)
+    }
+
+    fn parse(&mut self, bytes: &[u8], wait_for_escape: bool) -> Vec<Key> {
         self.pending.extend_from_slice(bytes);
         let mut keys = Vec::new();
         loop {
@@ -1499,7 +1536,7 @@ impl KeyParser {
                     }
                 }
             }
-            if self.pending.is_empty() {
+            if self.pending.is_empty() || (wait_for_escape && self.pending == b"\x1b") {
                 return keys;
             }
             if self.pending.starts_with(PASTE_START) {
@@ -1590,6 +1627,9 @@ fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
         .position(|window| window == needle)
 }
 
+#[cfg(any(unix, test))]
+type Displayed = Option<(u64, std::ops::Range<usize>)>;
+
 /// The live region last drawn: how far the cursor is below its top.
 #[cfg(any(unix, test))]
 #[derive(Default)]
@@ -1598,23 +1638,30 @@ struct Drawn {
     cursor_col: usize,
     lines: Vec<String>,
     size: (usize, usize),
-    displayed: Option<u64>,
+    displayed: Displayed,
 }
 
 /// Draw one frame: committed lines into the scrollback, then the live region.
 #[cfg(any(unix, test))]
 fn frame(view: &mut View, drawn: &mut Drawn, rows: usize) -> String {
     let mut out = String::new();
-    let front = view.asking.front().map(|a| a.id);
-    if front != drawn.displayed {
-        drawn.displayed = front;
-        if let Some(asking) = view.asking.front() {
-            let title = format!("Permission · {}", asking.title());
-            // A short terminal drops the top of the live region. Preserve the
-            // entire host action in scrollback once when it reaches the front.
-            if wrap_plain(&title, view.width).len() + asking.request.options.len() + 8 >= rows {
-                view.commit_wrapped("", BOLD, &title);
-            }
+    let previous = drawn.displayed.as_ref().map(|(id, _)| *id);
+    drawn.displayed = view
+        .asking
+        .front()
+        .map(|a| (a.id, a.visible(view.width, rows.saturating_sub(1))));
+    if let Some(asking) = view.asking.front()
+        && Some(asking.id) != previous
+    {
+        let title = format!(
+            "{} · {}",
+            view.locale.pick("权限", "Permission"),
+            asking.title()
+        );
+        // A short terminal drops the top of the live region. Preserve the
+        // entire host action in scrollback once when it reaches the front.
+        if wrap_plain(&title, view.width).len() + asking.request.options.len() + 8 >= rows {
+            view.commit_wrapped("", BOLD, &title);
         }
     }
     let (lines, (row, col)) = view.live(rows.saturating_sub(1));
@@ -1761,24 +1808,37 @@ pub async fn run(
     let stdout = Output::stdout();
     // Bracketed paste on; a kitty-protocol terminal reports Shift+Enter.
     stdout.write("\x1b[?2004h\x1b[>1u".into()).await?;
-    let (displayed, at_input) = tokio::sync::watch::channel(None);
+    let (displayed, at_input) = tokio::sync::watch::channel::<Displayed>(None);
     let (keys_send, mut bytes) = mpsc::channel(16);
     std::thread::spawn(move || {
         use std::io::Read as _;
         let mut stdin = std::io::stdin();
         let mut buf = [0u8; 4096];
         while let Ok(n @ 1..) = stdin.read(&mut buf) {
-            let seen = *at_input.borrow();
+            let seen = at_input.borrow().clone();
             if keys_send.blocking_send((seen, buf[..n].to_vec())).is_err() {
                 break;
             }
         }
     });
     let mut parser = KeyParser::default();
+    let mut escape: Option<(tokio::time::Instant, Displayed)> = None;
     let mut resize = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::window_change())?;
     stdout.write(frame(&mut view, &mut drawn, rows)).await?;
     let result = loop {
         let mut quit = false;
+        // A read may stop between ESC and the rest of a cursor or paste
+        // sequence. Arm a deadline only for that ambiguous byte and keep
+        // the original display binding while other events are processed.
+        let read_keys = async {
+            if let Some((deadline, seen)) = &escape {
+                tokio::time::timeout_at(*deadline, bytes.recv())
+                    .await
+                    .unwrap_or_else(|_| Some((seen.clone(), Vec::new())))
+            } else {
+                bytes.recv().await
+            }
+        };
         tokio::select! {
             input = inputs.recv() => match input {
                 Some(input) => {
@@ -1792,10 +1852,14 @@ pub async fn run(
                 }
                 None => break Ok(()),
             },
-            read = bytes.recv() => match read {
+            read = read_keys => match read {
                 Some((seen, read)) => {
-                    for key in parser.feed(&read) {
-                        match view.displayed_key(seen, key) {
+                    let keys = parser.parse(&read, !read.is_empty());
+                    escape = (parser.paste.is_none() && parser.pending == b"\x1b").then(||
+                        (tokio::time::Instant::now() + std::time::Duration::from_millis(35), seen.clone())
+                    );
+                    for key in keys {
+                        match view.displayed_key(&seen, key) {
                             Action::None => {}
                             Action::Send(command) => {
                                 let _ = commands.send(command).await;
@@ -1818,7 +1882,7 @@ pub async fn run(
         }
         let frame = frame(&mut view, &mut drawn, rows);
         stdout.write(frame).await?;
-        displayed.send_replace(drawn.displayed);
+        displayed.send_replace(drawn.displayed.clone());
         if quit || view.is_closed() {
             break Ok(());
         }
@@ -2053,6 +2117,13 @@ mod tests {
             vec![Key::Paste("line1\nline2".into()), Key::Char('x')]
         );
         assert_eq!(parser.feed(b"\x1b"), vec![Key::Esc]);
+        assert!(parser.parse(b"\x1b", true).is_empty());
+        assert_eq!(
+            parser.parse(b"[200~1\r\x1b[201~", true),
+            vec![Key::Paste("1\n".into())]
+        );
+        assert!(parser.parse(b"\x1b", true).is_empty());
+        assert_eq!(parser.parse(b"", false), vec![Key::Esc]);
         assert_eq!(parser.feed(b"\x03\x04"), vec![Key::CtrlC, Key::CtrlD]);
     }
 
@@ -2269,21 +2340,42 @@ mod tests {
                 request: permission(),
             });
         }
-        assert_eq!(v.displayed_key(None, Key::Char('1')), Action::None);
-        assert_eq!(v.displayed_key(Some(7), Key::Enter), Action::None);
-        assert_eq!(v.displayed_key(Some(7), Key::Char('1')), Action::None);
+        assert_eq!(v.displayed_key(&None, Key::Char('1')), Action::None);
+        assert_eq!(v.displayed_key(&Some((7, 0..2)), Key::Enter), Action::None);
+        assert_eq!(
+            v.displayed_key(&Some((7, 0..2)), Key::Char('1')),
+            Action::None
+        );
         v.on_event(AcpEvent::PermissionResolved {
             id: 7,
             request: permission(),
             outcome: PermissionOutcome::Cancelled,
             resolver: Resolver::TurnCancelled,
         });
-        assert_eq!(v.displayed_key(Some(7), Key::Char('1')), Action::None);
-        v.displayed_key(Some(8), Key::Down);
-        v.displayed_key(Some(8), Key::Down);
-        assert!(matches!(v.displayed_key(Some(8),Key::Enter),
+        assert_eq!(
+            v.displayed_key(&Some((7, 0..2)), Key::Char('1')),
+            Action::None
+        );
+        v.displayed_key(&Some((8, 0..2)), Key::Down);
+        v.displayed_key(&Some((8, 0..2)), Key::Down);
+        assert!(matches!(v.displayed_key(&Some((8,0..2)),Key::Enter),
             Action::Send(AcpCommand::ResolvePermission{id:8, outcome: PermissionOutcome::Selected{option_id},..}) if option_id=="n"));
         assert_eq!(v.composer.text, "draft");
+        v.composer = Composer::default();
+        let mut drawn = Drawn::default();
+        frame(&mut v, &mut drawn, 4);
+        assert_eq!(drawn.displayed, Some((8, 1..2)));
+        assert_eq!(
+            v.displayed_key(&drawn.displayed, Key::Char('1')),
+            Action::None
+        );
+        v.resize(12);
+        frame(&mut v, &mut drawn, 4);
+        assert_eq!(v.displayed_key(&drawn.displayed, Key::Enter), Action::None);
+        assert!(matches!(
+            v.displayed_key(&drawn.displayed, Key::Esc),
+            Action::Send(_)
+        ));
     }
 
     #[test]

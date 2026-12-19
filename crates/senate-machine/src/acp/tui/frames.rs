@@ -12,10 +12,7 @@ fn conversation_frames() {
     let mut capture = |v: &mut View, title: &str, expected: &str| {
         tty.process(frame(v, &mut d, 14).as_bytes());
         let screen = tty.screen().contents();
-        println!(
-            "\n### {title}\n\n```text\n{}\n```",
-            screen.trim_end()
-        );
+        println!("\n### {title}\n\n```text\n{}\n```", screen.trim_end());
         assert!(screen.contains(expected), "{screen}");
         assert_eq!(usize::from(tty.screen().cursor_position().1), d.cursor_col);
         screen

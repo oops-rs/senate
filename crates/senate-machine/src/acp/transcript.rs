@@ -5,7 +5,7 @@
 //! Codex's own transcripts.
 //!
 //! ```json
-//! {"timestamp":"…","type":"user","text":"…"}
+//! {"timestamp":"…","type":"user","text":"…","parts":{"origin":"person","start":0}}
 //! {"timestamp":"…","type":"assistant","text":"…"}
 //! {"timestamp":"…","type":"reasoning","text":"…"}
 //! {"timestamp":"…","type":"tool_call","call":{…}}     // running
