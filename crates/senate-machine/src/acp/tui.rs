@@ -54,6 +54,7 @@ const MAGENTA: &str = "\x1b[35m";
 const LOCAL_COMMANDS: &[(&str, &str)] = &[
     ("/mode", "switch the agent's mode: /mode <id>"),
     ("/config", "change a session setting: /config <id> <value>"),
+    ("/tool", "show full result · /tool [number]"),
     ("/thoughts", "show thoughts in full, or collapse them again"),
     ("/clear-queue", "discard waiting prompts"),
     ("/cancel", "cancel the running turn"),
@@ -151,17 +152,7 @@ fn clip(line: &str, width: usize) -> String {
     out
 }
 
-fn kind_icon(kind: ToolKind) -> &'static str {
-    match kind {
-        ToolKind::Read => "📖",
-        ToolKind::Edit | ToolKind::Delete | ToolKind::Move => "✏️",
-        ToolKind::Search => "🔍",
-        ToolKind::Execute => "⚡",
-        ToolKind::Think => "💭",
-        ToolKind::Fetch => "🌐",
-        ToolKind::SwitchMode | ToolKind::Other => "🔧",
-    }
-}
+mod tools;
 
 /// Only inspect a line when its newline arrives. An unterminated code
 /// fence or a long paragraph must not be rescanned on every token.
@@ -259,6 +250,9 @@ pub struct View {
     thought_started: Option<Instant>,
     show_thoughts: bool,
     running: Vec<ToolCall>,
+    recent: VecDeque<ToolCall>,
+    tool_number: usize,
+    finished_this_turn: usize,
     plan: Vec<PlanEntry>,
     asking: VecDeque<Asking>,
     commands: Vec<AvailableCommand>,
@@ -320,6 +314,9 @@ impl View {
             thought_started: None,
             show_thoughts: false,
             running: Vec::new(),
+            recent: VecDeque::new(),
+            tool_number: 0,
+            finished_this_turn: 0,
             plan: Vec::new(),
             asking: VecDeque::new(),
             commands: Vec::new(),
@@ -433,65 +430,6 @@ impl View {
         self.flush_reply();
     }
 
-    fn commit_tool(&mut self, call: &ToolCall) {
-        let (mark, style) = match call.status {
-            ToolStatus::Failed => ("✗", RED),
-            _ => ("⏺", GREEN),
-        };
-        let title = format!("{} {}", kind_icon(call.kind), label(&call.label()));
-        let head = format!("{} {}", self.style(style, mark), self.style(BOLD, &title));
-        self.commit(clip(&head, self.width));
-        let mut shown = 0;
-        for content in &call.content {
-            match content {
-                ToolContent::Diff {
-                    path,
-                    old_text,
-                    new_text,
-                } => {
-                    self.commit(clip(
-                        &format!("  ⎿ {}", self.style(DIM, &label(path))),
-                        self.width,
-                    ));
-                    for line in diff_lines(old_text.as_deref().unwrap_or(""), new_text) {
-                        let line = label(&line);
-                        if shown >= 16 {
-                            break;
-                        }
-                        let styled = match line.chars().next() {
-                            Some('+') => self.style(GREEN, &line),
-                            Some('-') => self.style(RED, &line),
-                            _ => self.style(DIM, &line),
-                        };
-                        self.commit(clip(&format!("    {styled}"), self.width));
-                        shown += 1;
-                    }
-                }
-                ToolContent::Text(text) => {
-                    let lines: Vec<&str> = text.trim_end().lines().collect();
-                    for line in lines.iter().take(5) {
-                        let line = format!("  ⎿ {}", label(line));
-                        self.commit(clip(&self.style(DIM, &line), self.width));
-                    }
-                    if lines.len() > 5 {
-                        let more = format!("    … {} more lines", lines.len() - 5);
-                        self.commit(self.style(DIM, &more));
-                    }
-                }
-                ToolContent::Terminal(_) => {}
-            }
-        }
-        if let [(path, line), ..] = call.locations.as_slice()
-            && call.content.is_empty()
-        {
-            let at = line.map_or_else(|| path.clone(), |line| format!("{path}:{line}"));
-            self.commit(clip(
-                &self.style(DIM, &format!("  ⎿ {}", label(&at))),
-                self.width,
-            ));
-        }
-    }
-
     fn commit_plan(&mut self) {
         if self.plan.is_empty() {
             return;
@@ -529,6 +467,7 @@ impl View {
             self.sending = false;
         }
         self.waiting = false;
+        self.finished_this_turn = 0;
         self.flush_streams();
         self.turn_started = Some(Instant::now());
         self.commit(String::new());
@@ -569,6 +508,10 @@ impl View {
             }
             AcpEvent::Ready(info) => {
                 self.flush_streams();
+                for call in std::mem::take(&mut self.running) {
+                    self.finish_tool(call);
+                }
+                self.commit_plan();
                 if info.loaded {
                     self.commit(self.style(DIM, "── resumed ──"));
                 } else if info.fallback.is_some() {
@@ -620,27 +563,7 @@ impl View {
                 }
                 self.thought.push_str(&text);
             }
-            AcpEvent::ToolCall(call) => {
-                self.ensure_replay_banner();
-                self.flush_streams();
-                if matches!(call.status, ToolStatus::Completed | ToolStatus::Failed) {
-                    self.commit_tool(&call);
-                } else {
-                    self.running.retain(|running| running.id != call.id);
-                    self.running.push(call);
-                }
-            }
-            AcpEvent::ToolCallUpdate(call) => {
-                if matches!(call.status, ToolStatus::Completed | ToolStatus::Failed) {
-                    self.flush_streams();
-                    self.running.retain(|running| running.id != call.id);
-                    self.commit_tool(&call);
-                } else if let Some(running) = self.running.iter_mut().find(|r| r.id == call.id) {
-                    *running = call;
-                } else {
-                    self.running.push(call);
-                }
-            }
+            AcpEvent::ToolCall(call) | AcpEvent::ToolCallUpdate(call) => self.tool(call),
             AcpEvent::Plan { entries } => self.plan = entries,
             AcpEvent::Commands { commands } => self.commands = commands,
             AcpEvent::ModeChanged { mode_id } => {
@@ -663,7 +586,7 @@ impl View {
                 self.asking.clear();
                 self.flush_streams();
                 for call in std::mem::take(&mut self.running) {
-                    self.commit_tool(&call);
+                    self.finish_tool(call);
                 }
                 self.commit_plan();
                 let seconds = self
@@ -739,6 +662,10 @@ impl View {
             AcpEvent::Closed { error } => {
                 self.flush_streams();
                 self.asking.clear();
+                for call in std::mem::take(&mut self.running) {
+                    self.finish_tool(call);
+                }
+                self.commit_plan();
                 self.turn_started = None;
                 self.sending = false;
                 self.discard_queue();
@@ -848,14 +775,18 @@ impl View {
                 lines.extend(wrapped.into_iter().skip(skip).map(|s| format!("  {s}")));
             }
         }
-        for call in &self.running {
+        for call in self.running.iter().rev().take(4).rev() {
             let line = format!(
                 "{} {} {}",
                 self.style(YELLOW, "◌"),
-                kind_icon(call.kind),
+                tools::kind(call.kind),
                 label(&call.label())
             );
             lines.push(clip(&line, width));
+            if let Some(ToolContent::Text(text)) = call.content.last() {
+                let last = tail(text.trim_end_matches('\n'), 1, width * 4);
+                lines.push(clip(&self.style(DIM, &format!("  {}", label(last))), width));
+            }
         }
         if !self.plan.is_empty() {
             for entry in self.plan.iter().take(6) {
@@ -1058,6 +989,10 @@ impl View {
                     self.commit(self.style(DIM, "Keys: Enter send · Shift+Enter/Ctrl-J newline · Esc/Ctrl-C cancel turn · Ctrl-D quit · ↑ history"));
                     Some(Action::None)
                 }
+                "tool" => {
+                    self.inspect_tool(args);
+                    Some(Action::None)
+                }
                 "thoughts" => {
                     self.show_thoughts = !self.show_thoughts;
                     let state = if self.show_thoughts {
@@ -1131,8 +1066,21 @@ impl View {
                             self.commit(self.style(DIM, "This agent offers no settings."));
                         }
                         for line in list {
-                            self.commit(line);
+                            self.commit_wrapped("  ", DIM, label(&line).trim());
                         }
+                        Action::None
+                    } else if !self.config.iter().any(|option| {
+                        option.id == id
+                            && option.choices().iter().any(|(choice, _)| choice == value)
+                    }) {
+                        self.commit(
+                            self.locale
+                                .pick(
+                                    "请用 /config 查看可选值。",
+                                    "Use /config to see available choices.",
+                                )
+                                .into(),
+                        );
                         Action::None
                     } else {
                         Action::Send(AcpCommand::SetConfigOption {
@@ -2156,6 +2104,11 @@ mod tests {
         assert!(
             matches!(view.on_key(Key::Enter), Action::Send(AcpCommand::SetMode { mode_id }) if mode_id == "plan")
         );
+        typed(&mut view, "/config model absent");
+        assert_eq!(view.on_key(Key::Enter), Action::None);
+        view.on_event(AcpEvent::ConfigOptions {options:vec![serde_json::from_value(serde_json::json!({
+            "id":"model","name":"Model","type":"select","currentValue":"fast","options":[{"options":[{"value":"deep","name":"Deep"}]}]
+        })).unwrap()]});
         typed(&mut view, "/config model deep");
         assert!(matches!(view.on_key(Key::Enter),
             Action::Send(AcpCommand::SetConfigOption { config_id, value }) if config_id == "model" && value == "deep"));
@@ -2402,6 +2355,38 @@ mod tests {
             "{committed}"
         );
         assert!(committed.contains("Done in"), "{committed}");
+    }
+
+    #[test]
+    fn tool_snapshots_replace_partial_results_and_keep_explicit_detail() {
+        let mut v = view();
+        let mut call =
+            ToolCall::parse(&serde_json::json!({"toolCallId":"t","title":"List","kind":"search"}))
+                .unwrap();
+        v.on_event(AcpEvent::ToolCall(call.clone()));
+        call.content = vec![ToolContent::Text("partial".into())];
+        v.on_event(AcpEvent::ToolCallUpdate(call.clone()));
+        assert!(v.live(24).0.join("").contains("partial"));
+        call.content = vec![ToolContent::Text("line\n".repeat(30) + "last result")];
+        call.status = ToolStatus::Completed;
+        for _ in 0..2 {
+            v.on_event(AcpEvent::ToolCallUpdate(call.clone()));
+        }
+        let short = v.take_committed().join("\n");
+        assert_eq!(short.matches("List").count(), 1);
+        assert!(short.contains("/tool 1") && !short.contains("last result"));
+        typed(&mut v, "/tool 1");
+        v.on_key(Key::Enter);
+        assert!(v.take_committed().join("").contains("last result"));
+        call.status = ToolStatus::InProgress;
+        v.on_event(AcpEvent::ToolCall(call));
+        v.on_event(AcpEvent::TurnEnded {
+            turn: 1,
+            stop_reason: Some(StopReason::Cancelled),
+            error: None,
+        });
+        let out = v.take_committed().join("");
+        assert!(out.contains("unfinished") && !out.contains('✓'));
     }
 
     #[test]
