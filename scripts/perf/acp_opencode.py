@@ -59,7 +59,28 @@ class Provider(BaseHTTPRequestHandler):
         self.wfile.write(f"data: {json.dumps(event)}\n\n".encode())
 
 
-def run(fx, binary, server, terminal, refuse_tool):
+def idle_client(pid, reader, seconds):
+    """Sample only Senate's client, excluding the harness and daemon."""
+    def switches():
+        tasks = Path(f"/proc/{pid}/task")
+        if tasks.exists():
+            return sum(bench.context_switches(int(t.name)) or 0 for t in tasks.iterdir())
+        return bench.context_switches(pid) or 0
+
+    before, cpu = switches(), bench.cpu_seconds(pid)
+    volume = 0
+    end = time.monotonic() + seconds
+    while time.monotonic() < end and select.select([reader], [], [], max(0, end - time.monotonic()))[0]:
+        data = os.read(reader, 65536)
+        if not data:
+            raise RuntimeError("client closed during idle measurement")
+        volume += len(data)
+    used = bench.cpu_seconds(pid) - cpu
+    print(f"idle={seconds}s cpu={used:.3f}s switches={switches() - before} "
+          f"rss={bench.rss_mb(pid):.2f}MiB bytes={volume}")
+
+
+def run(fx, binary, server, terminal, refuse_tool, idle):
     fx.home.mkdir()
     fx.work.mkdir()
     fx.senate_home.mkdir(mode=0o700)
@@ -106,10 +127,10 @@ def run(fx, binary, server, terminal, refuse_tool):
 
             output = b""
 
-            def until(marker):
+            def until(marker, start=0):
                 nonlocal output
                 deadline = time.monotonic() + 30
-                while marker.encode() not in output:
+                while output.find(marker.encode(), start) < 0:
                     if not select.select([reader], [], [], max(0, deadline - time.monotonic()))[0]:
                         raise RuntimeError(f"timeout waiting for {marker!r}")
                     data = os.read(reader, 65536)
@@ -132,8 +153,14 @@ def run(fx, binary, server, terminal, refuse_tool):
                 until("Fixture response 你好")
                 first = time.monotonic() - start
                 until("Done in")
+                if terminal:
+                    # A PTY can split the final status and cursor placement
+                    # after the Done line. Account for that frame before idle.
+                    until("\x1b[2C", output.index(b"Done in"))
                 elapsed = time.monotonic() - start
                 print(f"resume={resume} first={first:.4f}s end={elapsed:.4f}s bytes={len(output)}")
+                if idle > 0:
+                    idle_client(child.pid, reader, idle)
                 if resume and refuse_tool:
                     output = b""
                     send("request the fixture tool")
@@ -170,6 +197,7 @@ if __name__ == "__main__":
     parser.add_argument("--terminal", action="store_true", help="exercise the interactive PTY frontend")
     parser.add_argument("--refuse-tool", action="store_true", help="also refuse one synthetic shell tool")
     parser.add_argument("--stream-code", action="store_true", help="stream 96 different lines of Rust")
+    parser.add_argument("--idle", type=float, default=0, help="measure idle client for this many seconds per turn")
     parser.add_argument("--bin", type=Path, default=Path("target/debug"))
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(dir="/tmp") as root, ThreadingHTTPServer(("127.0.0.1", 0), Provider) as server:
@@ -179,6 +207,6 @@ if __name__ == "__main__":
         threading.Thread(target=server.serve_forever, daemon=True).start()
         try:
             run(bench.Fixture(Path(root), args.bin.resolve()), args.opencode.resolve(), server,
-                args.terminal, args.refuse_tool)
+                args.terminal, args.refuse_tool, args.idle)
         finally:
             server.shutdown()
