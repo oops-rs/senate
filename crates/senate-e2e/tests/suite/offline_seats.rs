@@ -93,20 +93,28 @@ impl Relay {
 /// comes from no process below the test. `answer` is typed once the
 /// confirmation shows. The exit code and what the terminal showed.
 fn on_a_terminal(home: &Path, root: &Path, args: &[&str], answer: Option<&str>) -> (i32, String) {
+    let quote = |s: &str| format!("'{}'", s.replace('\'', r"'\''"));
+    let line = std::iter::once(CLI)
+        .chain(args.iter().copied())
+        .map(quote)
+        .collect::<Vec<_>>()
+        .join(" ");
+    // util-linux `script` takes the command with -c; BSD `script` after the file.
+    let script = if cfg!(target_os = "linux") {
+        r#"exec 3<&0; ( exec /usr/bin/script -q -c "$SENATE_E2E_LINE" /dev/null <&3 3<&- ) &"#
+    } else {
+        r#"exec 3<&0; ( exec /usr/bin/script -q /dev/null /bin/sh -c "$SENATE_E2E_LINE" <&3 3<&- ) &"#
+    };
     let mut cmd = std::process::Command::new("/bin/sh");
     senate_bridge::testenv::isolate(&mut cmd, root);
     let mut shell = cmd
         .env("HOME", root)
         .env("SENATE_HOME", home)
         .env("TERM", "dumb")
+        .env("SENATE_E2E_LINE", format!(r#"{line}; echo "[exit $?]""#))
         .current_dir(root)
         .arg("-c")
-        .arg(
-            r#"exec 3<&0; ( exec /usr/bin/script -q /dev/null /bin/sh -c '"$@"; echo "[exit $?]"' sh "$@" <&3 3<&- ) &"#,
-        )
-        .arg("sh")
-        .arg(CLI)
-        .args(args)
+        .arg(script)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
