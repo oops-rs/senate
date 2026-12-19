@@ -378,3 +378,165 @@ provider offered `loop/demo`. Only the tested subset above is claimed.
 The protocol fixture is intentionally specific to OpenCode. No such model
 or mode identifiers appear in the generic terminal changes. No inference,
 personal credentials or production histories were used.
+
+## Performance and ablation
+
+These are local Linux x86-64 debug measurements with Rust 1.100.1 and a
+four-CPU quota. The initial benchmark was added at `3d1807cf` before
+production edits. Its source is byte-identical on the branch. The synthetic
+test drives `View` and the ANSI frame encoder in memory. The OpenCode test
+also includes pipes, process scheduling, protocol handling and a PTY.
+
+### Per-event drawing
+
+Five pairs of fresh processes were run for each setting. The order was
+reversed on alternate rounds. Each cell shows the median of each run's
+p50 or p95 in microseconds. Volumes are total bytes passed to the in-memory
+terminal for a workload, with one paint per event. These costs exclude
+terminal I/O and model execution. A history query includes opening a fresh
+reader and requesting its last 50 items.
+
+| Operation | n | Base p50 | Branch p50 | Base p95 | Branch p95 | Base bytes | Branch bytes |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Unchanged frame | 100 | 3.3 | 4.4 | 6.5 | 8.5 | 35,400 | 0 |
+| First greeting | 200 | 34.4 | 32.7 | 93.6 | 122.6 | 84,800 | 80,200 |
+| Markdown document | 30 | 6,763.6 | 6,077.9 | 12,630.9 | 9,040.2 | 388,500 | 388,500 |
+| Open code fence | 1,024 | 883.5 | 54.4 | 1,857.4 | 124.7 | 597,516 | 3,453 |
+| Key during stream | 100 | 1,527.2 | 81.0 | 2,168.7 | 148.6 | 53,800 | 24 |
+| Resize during stream | 50 | 1,355.7 | 55.5 | 1,835.8 | 142.5 | 27,975 | 28,350 |
+| Large tool snapshot | 256 | 8.0 | 10.4 | 11.7 | 14.5 | 227,328 | 68,107 |
+| Short turn at 32 columns | 2,000 | 34.6 | 48.7 | 101.9 | 130.8 | 614,000 | 614,000 |
+| Tail of 10,000 records | 20 | 28,621.2 | 28,747.4 | 73,283.0 | 80,432.7 | 0 | 0 |
+
+The clearest gains were typing and resizing during a growing code block.
+A key plus frame dropped from 1.527 ms to 0.081 ms at the median.
+The trade-offs include higher first-greeting p95, 14.1 µs more per
+short turn at narrow width and 2.4 µs more per large tool update at
+the median. Resizes emit slightly more bytes. The history reader saw
+little median change. A forced, unchanged paint costs more CPU, but an
+idle terminal no longer schedules those paints.
+
+- The first-output workload starts a turn and paints a short mixed-language
+  greeting. Its time starts inside the view, after protocol delivery.
+- One Markdown document contains 100 repetitions of a heading, list,
+  link, emphasis and inline code. Each fenced-code increment adds the same
+  Chinese and English Rust line. The last eight rows eventually stop
+  changing. The key workload inserts a character, paints, then backspaces
+  without painting. Repeated visible frames therefore exercise no-op
+  suppression. The real PTY comparison below varies every line.
+- The resize workload alternates 28 and 120 columns during that unfinished
+  block. The tool workload repeatedly submits a 112,000-byte partial result.
+  Its first paint also commits the prior code block. The long session sends
+  2,000 short mixed-width turns at 32 columns. The same 10,000-record file is
+  reopened for each history sample. Historical navigation uses the existing
+  Timeline reader.
+- With a paint per event, peak and final resident memory both measured
+  31,308 KiB on the base and 34,892 KiB on the branch. These Linux
+  process measurements include the test binary, allocator and reader. They cannot isolate
+  per-frame allocations or establish the absence of a leak. Allocation
+  counts were not measured.
+
+### Ablation
+
+The same microbenchmark paints every event or groups 32 ready events. Only
+the code and partial-tool phases change with this setting. Production
+drains **up to** 32 ready events without waiting for a batch to fill.
+Total elapsed time in milliseconds is the median of five runs. Percentiles
+of batched increments would mostly measure steps without a frame.
+
+| Renderer | Events per paint | Code stream, ms | Code bytes | Tool updates, ms | Tool bytes |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Base | 1 | 931.61 | 597,516 | 2.82 | 227,328 |
+| Base | 32 | 131.51 | 18,710 | 1.06 | 96,384 |
+| Branch | 1 | 67.88 | 3,453 | 3.69 | 68,107 |
+| Branch | 32 | 2.84 | 607 | 1.21 | 68,107 |
+
+Disabling batching in the branch raises the code phase from 2.84 to
+67.88 ms. Even without batching, incremental fence scanning, the bounded
+preview and changed-row painting together reduce the base's 931.61 ms
+to 67.88 ms. Batching the old renderer alone still costs 131.51 ms.
+Those comparisons isolate batching from the renderer changes as a group.
+They do not assign individual gains to each change. Batching also lowers
+the branch's tool cost, although the old renderer was slightly quicker
+for identical partial snapshots at the same batch size.
+
+There is also a functional ablation. Before recording the adapter's
+boundary, the quoted-envelope case failed. A new-format record with the
+same text and a person origin keeps the quote. A host origin exposes the
+sender and thread. Omitting `parts` deliberately exercises the old parser.
+
+### OpenCode and hosted traffic
+
+In three alternating pairs of fresh and restored sessions (six turns per
+build), the real OpenCode executable streamed 96 distinct Rust lines
+through a 100 × 24 PTY. We measured from sending each prompt to reading
+the completed frame and checked the full text in JSONL. Median bytes
+fell from **81,320 to 9,954** per turn (87.8%). Median time to the
+first greeting was 1.419 s versus 1.132 s. Median time to the completed
+frame was 1.546 s versus 1.187 s. Sessions were local and the replies
+were synthetic.
+
+Timing was sensitive to scheduling. During an earlier comparison under
+heavy compilation load, first greeting medians went the other way
+(2.087 s versus 2.629 s). That trial measured to the Done marker and
+could omit the last status row. The reported comparison waits for the
+completed frame after the builds finished. Small sample size and concurrent
+tests limit latency conclusions. The drop in terminal traffic was
+consistent across both sets.
+
+The idle test starts after the terminal restores its cursor. In two
+five-second windows, fresh and restored, the baseline emitted 19,740 bytes
+each, spent 70 and 50 ms of process CPU, and had 314 and 367 thread
+context switches. The branch emitted zero bytes in both, with zero
+observed switches and less than one reported CPU tick (10 ms resolution).
+The client RSS samples were 52.07 and 51.99 MiB before and 48.98 and
+49.41 MiB after. These are short client-only observations. The harness
+and daemon are separate processes. Context switches indicate activity.
+Kernel wakeups were not traced.
+
+The existing hosted stress test passed with four 100 MiB synthetic histories
+and two simulated agents. On one loaded run the scanner took 8 queries
+and 9.75 s. Concurrent delivery reached the Timeline in 305 ms, approval
+took 31 ms and a resized hosted terminal sent a prompt to the Timeline in
+128 ms. The test also checks that usage and the outstanding decision stay
+with their original sessions. A separate 100-transport simulation passed.
+These times describe one run.
+
+### Reproducing the measurements
+
+Run from the branch root. The comparison commit contains the baseline
+production code and the same measurement module. Use fresh temporary
+directories and the same toolchain and profile on both sides.
+
+```sh
+tmp=$(mktemp -d)
+git worktree add --detach "$tmp/before" 3d1807cf
+for tree in "$tmp/before" "$PWD"
+do
+  (
+    cd "$tree" || exit 1
+    cargo build --locked -p senate -p senated --bin senate --bin senated
+    for batch in 1 32
+    do
+      ACP_BATCH="$batch" cargo test --locked -p senate-machine --lib \
+        acp::tui::perf::conversation -- --exact --ignored --nocapture
+    done
+  )
+done
+```
+
+For paired measurements repeat the test commands five times, reversing
+order on alternate rounds. On this machine the prebuilt Rust test binaries
+were pinned to logical CPU 4 with `taskset -c 4`. For the real comparison
+set `agent` as in [manual acceptance](#manual-acceptance). Run the
+branch's Python script for **both** targets.
+
+```sh
+for bins in "$tmp/before/target/debug" "$PWD/target/debug"
+do
+  python3 -B scripts/perf/acp_opencode.py "$agent" --bin "$bins" --terminal --stream-code
+  python3 -B scripts/perf/acp_opencode.py "$agent" --bin "$bins" --terminal --idle 5
+done
+cargo test --locked -p senate-machine --lib context::tests::context_acp_costs -- --exact --ignored --nocapture
+cargo test --locked -p senate-e2e --test suite acp::large_context_during_hosted_work -- --exact --ignored --nocapture
+```
