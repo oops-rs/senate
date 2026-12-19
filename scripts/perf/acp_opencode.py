@@ -5,6 +5,7 @@ import argparse
 import json
 import os
 import pty
+import re
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 import select
@@ -34,18 +35,31 @@ class Provider(BaseHTTPRequestHandler):
             self.wfile.write(json.dumps({"choices": [{"index": 0, "message": {"role": "assistant", "content": text},
                                                        "finish_reason": "stop"}]}).encode())
             return
+        # OpenCode also asks for a title without offering any tools.
+        messages = body["messages"]
+        if (body.get("tools") and "fixture tool" in str(messages[-1]["content"])
+                and not any(m["role"] == "tool" for m in messages)):
+            tool = {"index": 0, "id": "call_fixture", "type": "function",
+                    "function": {"name": "bash", "arguments": json.dumps(
+                        {"command": "printf senate-fixture", "description": "Test fixture"})}}
+            for delta, stop in [({"role": "assistant", "tool_calls": [tool]}, None), ({}, "tool_calls")]:
+                self.chunk(delta, stop)
+            self.wfile.write(b"data: [DONE]\n\n")
+            return
         for part in ["Fixture ", "response 你好", ""]:
-            event = {"id": "chatcmpl-fixture", "model": "demo", "created": 1,
-                     "object": "chat.completion.chunk",
-                     "choices": [{"index": 0, "delta": {"content": part},
-                                  "finish_reason": None if part else "stop"}]}
-            if not part:
-                event["usage"] = {"prompt_tokens": 50, "completion_tokens": 5, "total_tokens": 55}
-            self.wfile.write(f"data: {json.dumps(event)}\n\n".encode())
+            self.chunk({"content": part}, None if part else "stop")
         self.wfile.write(b"data: [DONE]\n\n")
 
+    def chunk(self, delta, stop):
+        event = {"id": "chatcmpl-fixture", "model": "demo", "created": 1,
+                 "object": "chat.completion.chunk",
+                 "choices": [{"index": 0, "delta": delta, "finish_reason": stop}]}
+        if stop:
+            event["usage"] = {"prompt_tokens": 50, "completion_tokens": 5, "total_tokens": 55}
+        self.wfile.write(f"data: {json.dumps(event)}\n\n".encode())
 
-def run(fx, binary, port, terminal):
+
+def run(fx, binary, port, terminal, refuse_tool):
     fx.home.mkdir()
     fx.work.mkdir()
     fx.senate_home.mkdir(mode=0o700)
@@ -56,6 +70,8 @@ def run(fx, binary, port, terminal):
               "provider": {"loop": {"name": "Loop", "npm": "@ai-sdk/openai-compatible",
                                     "options": {"baseURL": f"http://127.0.0.1:{port}/v1", "apiKey": "fixture"},
                                     "models": {"demo": {"name": "Demo"}}}}}
+    if refuse_tool:
+        config["permission"] = {"bash": "ask"}
     env = dict(PATH=os.environ["PATH"], HOME=str(fx.home), SENATE_HOME=str(fx.senate_home),
                SENATE_CONFINE_TO=str(fx.root), SENATE_TEST_OWNER=str(os.getpid()),
                OPENCODE_DISABLE_MODELS_FETCH="true", OPENCODE_DISABLE_AUTOUPDATE="true",
@@ -114,6 +130,16 @@ def run(fx, binary, port, terminal):
                 send("second prompt" if resume else "first prompt")
                 until("Done in")
                 assert "Fixture response 你好" in output.decode()
+                if resume and refuse_tool:
+                    output = b""
+                    send("request the fixture tool")
+                    until("Esc deny" if terminal else "Answer with a number.")
+                    assert b"printf senate-fixture" in output
+                    deny = re.search(rb"([1-9])\. reject once", output)
+                    assert deny, output
+                    os.write(writer, deny.group(1) + (b"" if terminal else b"\n"))
+                    until("Done in")
+                    assert "✗ Reject" in output.decode()
                 send("/quit")
                 assert child.wait(timeout=10) == 0
             finally:
@@ -124,7 +150,11 @@ def run(fx, binary, port, terminal):
                     os.close(reader)
         records = [json.loads(line) for line in (fx.senate_home / "acp/fixture.jsonl").read_text().splitlines()]
         assert [r["text"] for r in records if r["type"] == "assistant"] == ["Fixture response 你好"] * 2
-        assert sum(r["type"] == "user" for r in records) == 2
+        prompts = [r for r in records if r["type"] == "user"]
+        assert len(prompts) == 2 + int(refuse_tool)
+        assert prompts[0]["text"].endswith("first prompt") and prompts[1]["text"].endswith("second prompt")
+        if refuse_tool:
+            assert [r["call"]["status"] for r in records if r["type"] == "tool_result"] == ["failed"]
     finally:
         daemon.terminate()
         daemon.wait(timeout=15)
@@ -134,11 +164,13 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("opencode", type=Path)
     parser.add_argument("--terminal", action="store_true", help="exercise the interactive PTY frontend")
+    parser.add_argument("--refuse-tool", action="store_true", help="also refuse one synthetic shell tool")
     parser.add_argument("--bin", type=Path, default=Path("target/debug"))
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(dir="/tmp") as root, ThreadingHTTPServer(("127.0.0.1", 0), Provider) as server:
         threading.Thread(target=server.serve_forever, daemon=True).start()
         try:
-            run(bench.Fixture(Path(root), args.bin.resolve()), args.opencode.resolve(), server.server_port, args.terminal)
+            run(bench.Fixture(Path(root), args.bin.resolve()), args.opencode.resolve(), server.server_port,
+                args.terminal, args.refuse_tool)
         finally:
             server.shutdown()

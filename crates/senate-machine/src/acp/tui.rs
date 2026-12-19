@@ -1627,7 +1627,6 @@ fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
         .position(|window| window == needle)
 }
 
-#[cfg(any(unix, test))]
 type Displayed = Option<(u64, std::ops::Range<usize>)>;
 
 /// The live region last drawn: how far the cursor is below its top.
@@ -1748,36 +1747,63 @@ fn terminal_size() -> (usize, usize) {
         .unwrap_or((80, 24))
 }
 
-type Frame = (String, tokio::sync::oneshot::Sender<std::io::Result<()>>);
+type Frame = (
+    String,
+    Displayed,
+    tokio::sync::oneshot::Sender<std::io::Result<()>>,
+);
 
 /// A pipe can stay full indefinitely. Never hold a Tokio worker or runtime
-/// shutdown hostage to it. Acknowledge a frame only after flushing.
-pub(super) struct Output(std::sync::mpsc::SyncSender<Frame>);
+/// shutdown hostage to it. Publish the visible choices on the writer thread
+/// after flushing, before waking the frontend. An immediate reply on a pipe
+/// may already be in the reader by the time the frontend gets scheduled.
+pub(super) struct Output {
+    tx: std::sync::mpsc::SyncSender<Frame>,
+    displayed: tokio::sync::watch::Receiver<(u64, Displayed)>,
+}
+
 impl Output {
     fn start(mut writer: impl std::io::Write + Send + 'static) -> Self {
         let (tx, rx) = std::sync::mpsc::sync_channel::<Frame>(1);
+        let (publish, displayed) = tokio::sync::watch::channel((0u64, None));
         std::thread::spawn(move || {
-            for (text, ack) in rx {
+            for (text, front, ack) in rx {
                 let result = writer
                     .write_all(text.as_bytes())
                     .and_then(|_| writer.flush());
+                if result.is_ok() {
+                    publish.send_if_modified(|(epoch, current)| {
+                        if *current == front {
+                            return false;
+                        }
+                        *epoch = epoch.wrapping_add(1);
+                        *current = front;
+                        true
+                    });
+                }
                 if ack.send(result).is_err() {
                     break;
                 }
             }
         });
-        Self(tx)
+        Self { tx, displayed }
     }
+
     pub(super) fn stdout() -> Self {
         Self::start(std::io::stdout())
     }
+
     pub(super) async fn write(&self, text: String) -> anyhow::Result<()> {
-        if text.is_empty() {
+        self.present(text, None).await
+    }
+
+    async fn present(&self, text: String, front: Displayed) -> anyhow::Result<()> {
+        if text.is_empty() && self.displayed.borrow().1 == front {
             return Ok(());
         }
         let (ack, done) = tokio::sync::oneshot::channel();
-        self.0
-            .try_send((text, ack))
+        self.tx
+            .try_send((text, front, ack))
             .map_err(|_| anyhow::anyhow!("terminal unavailable"))?;
         done.await??;
         Ok(())
@@ -1808,14 +1834,14 @@ pub async fn run(
     let stdout = Output::stdout();
     // Bracketed paste on; a kitty-protocol terminal reports Shift+Enter.
     stdout.write("\x1b[?2004h\x1b[>1u".into()).await?;
-    let (displayed, at_input) = tokio::sync::watch::channel::<Displayed>(None);
+    let at_input = stdout.displayed.clone();
     let (keys_send, mut bytes) = mpsc::channel(16);
     std::thread::spawn(move || {
         use std::io::Read as _;
         let mut stdin = std::io::stdin();
         let mut buf = [0u8; 4096];
         while let Ok(n @ 1..) = stdin.read(&mut buf) {
-            let seen = at_input.borrow().clone();
+            let seen = at_input.borrow().1.clone();
             if keys_send.blocking_send((seen, buf[..n].to_vec())).is_err() {
                 break;
             }
@@ -1881,8 +1907,7 @@ pub async fn run(
             commands.send(command).await?;
         }
         let frame = frame(&mut view, &mut drawn, rows);
-        stdout.write(frame).await?;
-        displayed.send_replace(drawn.displayed.clone());
+        stdout.present(frame, drawn.displayed.clone()).await?;
         if quit || view.is_closed() {
             break Ok(());
         }
@@ -1907,17 +1932,21 @@ pub async fn run(
 /// become a separate prompt or permission answer.
 fn plain_line(
     reader: &mut impl std::io::BufRead,
-    displayed: &tokio::sync::watch::Receiver<(u64, Option<u64>)>,
+    displayed: &tokio::sync::watch::Receiver<(u64, Displayed)>,
 ) -> std::io::Result<Option<(String, Option<u64>)>> {
     use std::io::{BufRead, Read};
+    let snapshot = || {
+        let shown = displayed.borrow();
+        (shown.0, shown.1.as_ref().map(|(id, _)| *id))
+    };
     loop {
         // Bind before blocking. Stdin often starts waiting before the first
         // prompt appears. In that case allow just that first display, up to
         // the first byte, never a replacement during the same read.
-        let (epoch, mut seen) = *displayed.borrow();
+        let (epoch, mut seen) = snapshot();
         if seen.is_none() {
             reader.fill_buf()?;
-            let (now, front) = *displayed.borrow();
+            let (now, front) = snapshot();
             if now == epoch.wrapping_add(1) {
                 seen = front;
             }
@@ -1950,7 +1979,8 @@ pub async fn run_plain(
     let mut view = View::new(100, false, policy);
     view.locale = terminal_locale();
     let (lines_send, mut lines) = mpsc::channel(16);
-    let (displayed, at_input) = tokio::sync::watch::channel((0u64, None));
+    let stdout = Output::stdout();
+    let at_input = stdout.displayed.clone();
     std::thread::spawn(move || {
         let mut stdin = std::io::stdin().lock();
         while let Ok(Some(line)) = plain_line(&mut stdin, &at_input) {
@@ -1959,14 +1989,13 @@ pub async fn run_plain(
             }
         }
     });
-    let stdout = Output::stdout();
     let mut stdin_open = true;
     loop {
         tokio::select! {
             input = inputs.recv() => match input {
                 Some(input) => {
                     view.on_input(input);
-                    view.render_plain_permission(displayed.borrow().1);
+                    view.render_plain_permission(stdout.displayed.borrow().1.as_ref().map(|(id, _)| *id));
                 }
                 None => return Ok(()),
             },
@@ -2008,16 +2037,11 @@ pub async fn run_plain(
             .into_iter()
             .map(|line| line + "\n")
             .collect();
-        stdout.write(frame).await?;
-        let front = view.asking.front().map(|a| a.id);
-        displayed.send_if_modified(|(epoch, id)| {
-            if *id == front {
-                return false;
-            }
-            *epoch = epoch.wrapping_add(1);
-            *id = front;
-            true
-        });
+        let front = view
+            .asking
+            .front()
+            .map(|a| (a.id, 0..a.request.options.len()));
+        stdout.present(frame, front).await?;
         if view.is_closed() {
             return Ok(());
         }
@@ -2056,6 +2080,20 @@ mod tests {
         }
         assert_eq!(view.history.len(), HISTORY_LIMIT);
         assert_eq!(view.history[0], "1");
+    }
+
+    #[tokio::test]
+    async fn permission_is_published_before_the_frontend_resumes() {
+        let output = Output::start(std::io::sink());
+        let (ack, written) = tokio::sync::oneshot::channel();
+        output
+            .tx
+            .try_send(("request".into(), Some((9, 0..2)), ack))
+            .unwrap();
+        written.await.unwrap().unwrap();
+        assert_eq!(*output.displayed.borrow(), (1, Some((9, 0..2))));
+        output.present(String::new(), None).await.unwrap();
+        assert_eq!(*output.displayed.borrow(), (2, None));
     }
 
     #[tokio::test]
@@ -2396,7 +2434,7 @@ mod tests {
                 request: permission(),
             });
         }
-        let (display, at_input) = tokio::sync::watch::channel((1, Some(4)));
+        let (display, at_input) = tokio::sync::watch::channel((1, Some((4, 0..2))));
         let finish = Finish(|| {
             view.on_event(AcpEvent::PermissionResolved {
                 id: 4,
@@ -2406,7 +2444,7 @@ mod tests {
             });
             view.render_plain_permission(Some(4));
             view.take_committed();
-            display.send_replace((2, Some(5)));
+            display.send_replace((2, Some((5, 0..2))));
         });
         let mut input = std::io::BufReader::new(b"1".as_slice().chain(finish));
         let (line, seen) = plain_line(&mut input, &at_input).unwrap().unwrap();
