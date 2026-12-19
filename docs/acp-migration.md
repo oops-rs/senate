@@ -26,12 +26,17 @@ checkout. The [conversation guide](acp-conversation.md) includes an isolated
 | Edit | Arrows move. Ctrl-A/E jump to line boundaries. Ctrl-W erases a word and Ctrl-U erases to the line start. |
 | Recall | Up at the first line opens local history. Down past the newest prompt restores the draft. |
 | Continue while busy | Enter queues a prompt. Up to eight may wait, including one being submitted. `/clear-queue` discards waiting prompts. |
-| Interrupt | Esc or Ctrl-C cancels a turn. A cancellation or failed turn clears waiting prompts. Recall them with Up. |
+| Interrupt | Esc or Ctrl-C cancels a turn. Cancellation or failure pauses follow-ups. Use `/resume-queue` to continue or `/clear-queue` to discard. Up recalls submitted text for editing. |
 | Answer a request | Check the operation and scope. Use arrows then Enter, or the visible option number with an empty draft. Esc declines. Ctrl-C cancels the turn. |
-| Inspect | `/tool` shows the latest result. `/tool 4` shows result 4 if still among the last eight. `/thoughts` toggles detail for provider-supplied reasoning. |
+| Inspect | Ctrl-O freezes recent tools. Left and Right select a snapshot. `/tool` prints the latest retained result. `/tool 4` shows result 4 if still among the last eight. `/thoughts` toggles detail for provider-supplied reasoning. |
 | Discover | Type `/` and Tab to complete, or use `/help`. `/mode` and `/config` list advertised choices. `/config <id> <value>` changes an offered setting. |
-| Look back | Scroll in the terminal. Use `senate session history --search <text>` and `senate session show <session>` for persisted history. |
+| Look back | PgUp opens a snapshot. Use arrows, PgUp/PgDn or Home/End. Esc returns to the draft. For older items use `senate session history --search <text>` and `senate session show <session>` for persisted history. |
 | Leave | `/quit` ends the session. In a hosted session Ctrl-] detaches and leaves it running. |
+
+A review page is a snapshot. Output can still reach scrollback while it is
+open. A permission request closes the page before it accepts a choice.
+The local review window retains up to 2,048 rows and 1 MiB of history text.
+An oversized tool result is summarized without keeping its full detail.
 
 Queued text and the draft are local to this client. An accepted prompt appears
 in history. A `Senate waiting` indicator means the daemon tried delivery during
@@ -115,6 +120,11 @@ frontend queue overflows, the session closes and an already accepted
 decision stands.
 
 ## Restore and history
+
+Fallback handoff projects the stored prompt origin before truncating each
+excerpt to 1,200 characters. It omits ambiguous legacy recovery envelopes
+and incomplete rows outside the 256 KiB tail. It cannot guarantee full
+history recovery. Prefer strict resume when continuity is required.
 
 The default restore loads the recorded native ID. Only an unsupported load or
 a confirmed missing conversation permits a new session. The next accepted

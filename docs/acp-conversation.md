@@ -1,5 +1,7 @@
 # Interactive ACP conversations
 
+See [integration and measured trade-offs](acp-integration.md) for the combined terminal.
+
 ## Architecture audit at 4a1e0e89
 
 This section describes the original checkout. Paths without a crate name refer to
@@ -173,7 +175,14 @@ the existing delivery parser to retain committee, thread, sequence and sender.
 Opaque host text is attributed to Senate. Invalid boundaries or unknown
 origins produce no invented speaker. Old records without `parts` keep the
 legacy parser, including its ambiguity. Existing readers can ignore `parts`.
-There is no schema migration, committee operation or new IPC message.
+There is no database schema migration, committee operation or new IPC message.
+
+ACP records a `turn_end` boundary for turns that started tools. Timeline
+preserves the original ordinal, closes unfinished tools as failed, and
+suppresses duplicate completed snapshots within a turn. Search checkpoints
+for ACP use revision 4. Existing transcripts are read in place. On older
+logs a new prompt or the legacy interruption notice closes pending tools.
+A truncated log without a boundary may still show a running tool.
 
 Transcript recording, live token layout and native replay have different
 clocks. JSONL remains append-only and coalesces chunks. A native load can
@@ -188,14 +197,15 @@ typed detail. The reducer still applies its field limits.
 
 - `acp/tui/composer.rs` owns the prompt and a byte cursor at a grapheme
   boundary. Vertical navigation uses terminal cells. The layout keeps a
-  moving window around the cursor. Bracketed paste is literal input. Only
+  moving window around the cursor. Sparse checkpoints every eight rows
+  skip unchanged text. Resizing invalidates the layout. Bracketed paste is literal input. Only
   an ambiguous trailing Escape arms a short deadline for a split sequence.
 - `View` owns unsent prompts, recall, plan, current approval list and the
   working reply. Reserving an in-flight slot before sending closes the
   double-Enter race. A verified push can win before the view sees it. In
   that order `Deferred` puts the unsent text back at the front. Only normal
-  completion advances waiting work. Interrupting clears the pending queue
-  while the local recall buffer remains available. Daemon-owned work is
+  completion advances waiting work. Interrupting or failing pauses pending prompts. Explicitly resume
+  or clear the queue before starting unrelated work. Daemon-owned work is
   independent. Busy receipt text never becomes a transcript message.
 - `Reply` scans only completed new lines for paragraph and fence boundaries.
   It shows short Markdown in progress and bounds the preview of large blocks
@@ -208,7 +218,9 @@ typed detail. The reducer still applies its field limits.
   and up to six rows. Identical finals in the current turn's recent window
   are suppressed on screen. An interrupted running call is unfinished.
   `/tool` expands locally retained content. The view keeps eight completed
-  calls, independent of transcript paging.
+  tool slots, independent of transcript paging. Each retains up to 256 KiB
+  of estimated payload or a digest for oversized results. PgUp and Ctrl-O
+  freeze bounded views. Permission prompts take precedence over both.
 - `Drawn` stores the last live rows and cursor. Stable geometry permits
   updates to individual rows. New scrollback, changed height or resize
   redraw the live region. Unix resize notifications replace the old periodic
@@ -217,7 +229,7 @@ typed detail. The reducer still applies its field limits.
 - The writer publishes the request ID and range of visible options after
   flush. A keyboard answer must refer to that request and an on-screen
   choice. Enter has no default. A draft disables direct number shortcuts.
-  The plain reader binds a line to a display generation. A replacement
+  The plain reader captures the request ID when the first bytes arrive. A replacement
   cannot inherit a prior request's answer. The broker still authorizes,
   settles and invalidates the operation. The screen is never evidence of
   authority. A session's tool options and host approvals stay distinct.
@@ -336,7 +348,7 @@ exercises standalone load, and the simulated harness covers hosted lifecycle.
   terminal. Some pre-existing notices and tool labels remain in English.
   Inspection is bounded to the last eight tool snapshots and the content
   the peer actually exposed. Identical final updates outside this window
-  can repeat. Dedupe is local to the display.
+  can repeat on the live display. Replay deduplication spans the turn.
 - **Protocol.** Raw file paths in a prompt are text. The adapter sends
   no binary attachments. Agentamer's published prompt command accepts one
   string even when a peer advertises image or embedded-context input.
@@ -361,7 +373,7 @@ existing paged Timeline, a streaming Markdown block API inside
 output. Native harnesses can reuse the same history viewer without giving
 up control of their keyboards.
 
-## Capability and evidence matrix
+## Original B candidate capability and evidence matrix
 
 | Client or harness | What ran | What the evidence supports | Still unverified |
 | --- | --- | --- | --- |
@@ -379,9 +391,10 @@ The protocol fixture is intentionally specific to OpenCode. No such model
 or mode identifiers appear in the generic terminal changes. No inference,
 personal credentials or production histories were used.
 
-## Performance and ablation
+## Original B candidate performance and ablation
 
-These are local Linux x86-64 debug measurements with Rust 1.100.1 and a
+These historical results refer to `5a9fa483` before integration.
+They are local Linux x86-64 debug measurements with Rust 1.100.1 and a
 four-CPU quota. The initial benchmark was added at `3d1807cf` before
 production edits. Its source is byte-identical on the branch. The synthetic
 test drives `View` and the ANSI frame encoder in memory. The OpenCode test
