@@ -54,8 +54,8 @@ orientation / handoff → context prefix ─────────────
   workspace notes waits for an accepted prompt. Pause/resume and replacement
   are machine operations (`daemon/hosts.rs`, `daemon/replace.rs`).
   Automatic hibernation excludes ACP in `daemon/hibernation.rs`.
-- **Interaction.** A Unix raw reader and key parser or a plain line reader
-  feeds `acp/tui.rs`. `acp/mod.rs` refreshes the hook, prefixes context
+- **Interaction.** Unix raw input, Windows console events or a plain line reader
+  feed `acp/tui.rs`. `acp/mod.rs` refreshes the hook, prefixes context
   and awaits local admission. Agentamer `acp/client.rs` writes a single
   text block, emits TurnStarted, then replies with the turn number. This
   establishes submission, never proof of inference. It checks session IDs,
@@ -223,8 +223,8 @@ typed detail. The reducer still applies its field limits.
   freeze bounded views. Permission prompts take precedence over both.
 - `Drawn` stores the last live rows and cursor. Stable geometry permits
   updates to individual rows. New scrollback, changed height or resize
-  redraw the live region. Unix resize notifications replace the old periodic
-  refresh. Only a busy view needs an elapsed-time wakeup. A read drains up
+  redraw the live region. SIGWINCH on Unix and console resize events on Windows
+  trigger reflow. Only a busy view needs an elapsed-time wakeup. A read drains up
   to 32 ready events in order and never waits for a batch to fill.
 - The writer publishes the request ID and range of visible options after
   flush. A keyboard answer must refer to that request and an on-screen
@@ -233,6 +233,17 @@ typed detail. The reducer still applies its field limits.
   cannot inherit a prior request's answer. The broker still authorizes,
   settles and invalidates the operation. The screen is never evidence of
   authority. A session's tool options and host approvals stay distinct.
+
+The interactive client shares a keyboard mode flag with the supervisor.
+On normal exit the UI pops its own keyboard mode. If the UI is aborted
+before cleanup, the supervisor takes the outstanding reset. A second pop
+could change the enclosing terminal's keyboard settings.
+
+History replay borrows common ACP text fields from each JSONL line. Escapes
+can require allocation. Unknown fields, duplicate keys and malformed
+boundaries fall back to the general decoder. Both paths preserve the
+accepted prompt boundary and close pending tools at turn boundaries.
+See [Agentamer compatibility](acp-agentamer.md) for native reader checks.
 
 ### API and operational scope
 

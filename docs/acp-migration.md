@@ -14,6 +14,18 @@ pending approval through Senate. A managed seat has no interactive approver.
 
 ## Interactive controls
 
+On macOS and Linux, use a terminal with both input and output attached.
+On Windows, the interactive view requires a console that accepts virtual
+terminal input and output. Redirecting either stream selects line mode, as
+does an unavailable Windows console. In line mode send one prompt per line.
+Check the visible permission request before typing a number and Enter.
+
+To verify a new Windows host, start a disposable session in Windows Terminal.
+Paste Chinese text and an emoji, resize while editing, and check that the
+draft survives PgUp and Ctrl-O. Deny a synthetic tool request, quit and
+verify that the parent shell still accepts input and echoes normally.
+Repeat with redirected input and check for line-oriented output.
+
 Use `senate session acp --list-agents` to check local commands. For OpenCode
 use `senate session acp --agent opencode --permission-mode ask` in a trusted
 checkout. The [conversation guide](acp-conversation.md) includes an isolated

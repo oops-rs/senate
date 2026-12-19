@@ -2,6 +2,7 @@
 """Run a disposable Senate + OpenCode ACP round trip with an offline chat fixture."""
 
 import argparse
+import errno
 import json
 import os
 import pty
@@ -11,6 +12,7 @@ from pathlib import Path
 import select
 import subprocess
 import tempfile
+import termios
 import threading
 import time
 
@@ -113,6 +115,7 @@ def run(fx, binary, server, terminal, refuse_tool, idle):
             args += ["--", binary, "acp", "--pure"]
             if terminal:
                 reader, slave = pty.openpty()
+                original_mode = termios.tcgetattr(slave)
                 bench.window(reader, 24, 100)
                 child = subprocess.Popen(args, env=env, cwd=fx.work, stdin=slave, stdout=slave)
                 os.close(slave)
@@ -141,6 +144,8 @@ def run(fx, binary, server, terminal, refuse_tool, idle):
 
             try:
                 until("senate acp")
+                if terminal:
+                    assert output.count(b"\x1b[>1u") == 1
                 if resume:
                     assert b"resumed" in output
                 output = b""
@@ -172,7 +177,24 @@ def run(fx, binary, server, terminal, refuse_tool, idle):
                     until("Done in")
                     assert "✗ Reject".encode() in output
                 send("/quit")
+                if terminal:
+                    until("\x1b[?2004l")
                 assert child.wait(timeout=10) == 0
+                if terminal:
+                    # The supervisor may write after the UI task exits.
+                    while select.select([reader], [], [], 0)[0]:
+                        try:
+                            data = os.read(reader, 65536)
+                        except OSError as exc:
+                            if exc.errno != errno.EIO:
+                                raise
+                            break
+                        if not data:
+                            break
+                        output += data
+                    assert output.count(b"\x1b[<u") == 1
+                    assert output.count(b"\x1b[?2004l") == 1
+                    assert termios.tcgetattr(reader) == original_mode
             finally:
                 if child.poll() is None:
                     child.kill()
