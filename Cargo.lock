@@ -24,9 +24,9 @@ checksum = "320119579fcad9c21884f5c4861d16174d0e06250625266f50fe6898340abefa"
 
 [[package]]
 name = "agentamer"
-version = "0.4.1"
+version = "0.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6e88ca20f3347f9237371047bbe1aa0e86f96aa5e2b1d2e805f339a22f805e37"
+checksum = "2d833fce0c9e6e8a20656aff5aac392266e934e461ddb43859393aa753a19a74"
 dependencies = [
  "anyhow",
  "hmac 0.12.1",
