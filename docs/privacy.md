@@ -130,12 +130,16 @@ during preview. The CLI does not contact a separate identity service.
 
 ### `senate setup` sign-in
 
-- **Host:** `--server <url>`, or the profile's `server_url`. With neither, setup falls back to a built-in default host and warns that this is deprecated; pass `--server`. HTTPS only, except plain HTTP on a loopback host. Redirects are refused, so a credential reaches only the host you named.
-- **Trigger:** a confirmed `senate setup` with `--server`, `--team`, `--duty` or `--commons`, or plain `senate setup` on an enrolled profile (`server_url` with `[agent] team`, or the built-in host). A profile without `server_url` never signs in.
+- **Host:** `--server <url>` or the profile's `server_url`. Setup refuses a missing destination, a change of issuer or a redirect. HTTPS is required except on loopback, where HTTP is also accepted.
+- **Trigger:** a confirmed `senate setup` with `--server`, `--team`, `--duty` or the deprecated `--commons`. Plain setup stays local even on an enrolled profile.
 - **Sent:** with a stored token, one `GET /v1/me` bearing it, to check it still names your `person`. Without a valid token, device login: `POST /v1/device/start` with an empty body, the browser opens `/v1/device/verify?request=…`, then `POST /v1/device/claim` every 2 seconds for up to 5 minutes with the request ID, device secret and expected person. Setup checks the new token with `GET /v1/me` and writes `person`, `token` and `server_url`.
 - **Avoid:** `--preview` and `--config-only` make no network calls. Use `senate setup --local` for a standalone profile.
 
-`senate join <committee>` on a profile with a team, `[agent] workspace_duties` or `workspace_analysis = true` reads the directory name, languages and modules locally, infers a seat duty and posts it to the committee. Setup says so before you confirm. Turn it off with `[agent] workspace_analysis = false` or `senate join --no-duty`.
+Only `workspace_analysis = true` under `[agent]` enables repository analysis.
+With that setting, `senate join <committee>` can read the directory name,
+languages and modules locally and post an inferred seat duty to the committee.
+A server URL, team, directory rule or login response cannot enable it.
+Use `--no-duty` to skip inference or `--duty` to provide the text yourself.
 
 ### A2A senators
 

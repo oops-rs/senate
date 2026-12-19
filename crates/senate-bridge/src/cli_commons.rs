@@ -15,8 +15,6 @@ use senate_core::{
 };
 use serde::Deserialize;
 
-pub(super) const DEFAULT_SERVER: &str = "https://commons.wenext.technology";
-
 pub(super) fn client(base: &str) -> anyhow::Result<Client> {
     let url = Url::parse(base).map_err(|_| anyhow::anyhow!("无效的服务地址"))?;
     ensure!(
@@ -43,8 +41,9 @@ struct Api {
 
 impl Api {
     fn load() -> anyhow::Result<Self> {
-        let cfg = BridgeConfig::load(&Paths::from_env()?.config())
-            .map_err(|_| anyhow::anyhow!("请检查 senate.toml 或运行 senate setup --commons"))?;
+        let cfg = BridgeConfig::load(&Paths::from_env()?.config()).map_err(|_| {
+            anyhow::anyhow!("请检查 senate.toml 或运行 senate setup --server <url>")
+        })?;
         let base = cfg.server_url.trim_end_matches('/').to_owned();
         ensure!(!cfg.token.is_empty(), "缺少个人凭据");
         Ok(Self {

@@ -395,7 +395,7 @@ fn detects_ephemeral_agy_swarm_worktree_paths() {
         "/Users/alice/.gemini/antigravity-cli/worktrees/442df79f-a565-400b-a774-dbeece66f1e6/swarm-dial-layer-7bd2676c"
     )));
     assert!(!is_ephemeral_agy_worktree(Path::new(
-        "/Users/alice/Developer/WeNext/commons"
+        "/Users/alice/Developer/example/project"
     )));
     assert!(!is_ephemeral_agy_worktree(Path::new(
         "/private/tmp/senate-worktree"

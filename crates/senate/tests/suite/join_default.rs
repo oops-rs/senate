@@ -104,7 +104,9 @@ fn bound(wd: &Path) -> String {
 fn preview_preserves_bindings_and_join_checks_the_local_owner() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
-    let wd = repo(root, "api-test", "main");
+    let wd = repo(root, "demo", "main");
+    std::fs::write(wd.join("main.rs"), "").unwrap();
+    git(&wd, &["add", "main.rs"]);
     let config = root.join("home/senate.toml");
     std::fs::create_dir(root.join("home")).unwrap();
     let join = |args: &[&str]| senate(root, &wd, args);
@@ -120,6 +122,9 @@ fn preview_preserves_bindings_and_join_checks_the_local_owner() {
         ("[companion]\nclaude_bin='fixture'", false),
         ("server_url='http://127.0.0.1:1'", false),
         ("server_url='https://example.invalid'", false),
+        ("[agent]\nteam='QA'", false),
+        ("[agent.workspace_duties]\ndemo='review'", false),
+        ("[agent]\nworkspace_analysis=false\nteam='QA'", false),
         ("[agent]\nworkspace_analysis=true", true),
     ] {
         std::fs::write(&config, profile).unwrap();
@@ -131,27 +136,20 @@ fn preview_preserves_bindings_and_join_checks_the_local_owner() {
             "reviewer",
         ]));
         assert!(text.contains("reviewer"), "{text}");
-        assert_eq!(text.contains("接口自动化"), inferred, "{text}");
+        assert_eq!(text.contains("负责仓库：demo"), inferred, "{text}");
         assert_eq!(snapshot(&wd), before);
         assert_eq!(std::fs::read_to_string(&config).unwrap(), profile);
     }
-    // Only the built-in host turning analysis on is deprecated.
-    let host = "server_url='https://commons.wenext.technology'";
-    for (profile, note) in [
-        (host.to_owned(), true),
-        (format!("{host}\n[agent]\nworkspace_analysis=true"), false),
-        ("[agent]\nteam='QA'".to_owned(), false),
-    ] {
-        std::fs::write(&config, &profile).unwrap();
-        let out = join(&["join", "fresh", "--preview", "--alias", "reviewer"]);
-        assert!(ok(&out).contains("接口自动化"), "{out:?}");
-        let err = String::from_utf8_lossy(&out.stderr);
-        assert_eq!(
-            err.contains("implicit default is deprecated"),
-            note,
-            "{err}"
-        );
-    }
+    let preview = |flags: &[&str]| {
+        let mut args = vec!["join", "fresh", "--preview"];
+        args.extend_from_slice(flags);
+        ok(&join(&args))
+    };
+    std::fs::write(&config, "[agent]\nworkspace_analysis=true").unwrap();
+    assert!(preview(&["--no-duty"]).contains("Duty: unchanged"));
+    assert!(preview(&["--duty", "manual"]).contains("Duty: manual"));
+    std::fs::write(&config, "[agent]\nworkspace_analysis=false").unwrap();
+    assert!(preview(&["--refresh-duty"]).contains("Duty: unchanged"));
     for profile in ["person=[", "[agent]\nworkspace_analysis='yes'"] {
         std::fs::write(&config, profile).unwrap();
         for args in [&["join", "fresh"][..], &["join", "fresh", "--preview"]] {

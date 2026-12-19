@@ -12,8 +12,8 @@ use toml_edit::{DocumentMut, Item, Table, TableLike, value};
 #[group(id = "Enrollment")]
 pub(super) struct Options {
     #[arg(long, conflicts_with_all = ["local", "person"], help = cli_help::locale().pick(
-        "使用内置默认服务器，通过浏览器登录（已弃用，请改用 --server <url>）。",
-        "Sign in to the built-in default server through a browser (deprecated: use --server <url>).",
+        "使用已配置的服务器，通过浏览器登录（已弃用，请改用 --server <url>）。",
+        "Sign in to the configured server through a browser (deprecated: use --server <url>).",
     ))]
     commons: bool,
     #[arg(long, conflicts_with_all = ["local", "person"], help = cli_help::locale().pick(
@@ -38,22 +38,12 @@ pub(super) struct Options {
     config_only: bool,
 }
 impl Options {
-    pub(super) fn requested(&self, path: &Path, local: bool, person: bool) -> bool {
+    pub(super) fn requested(&self) -> bool {
         self.commons
             || self.team.is_some()
             || self.server.is_some()
             || self.duty.is_some()
             || self.config_only
-            || (!local
-                && !person
-                && BridgeConfig::load_unchecked(path).is_ok_and(|c| {
-                    let url = c.server_url.trim_end_matches('/');
-                    // An enrolled profile: older ones carry
-                    // `workspace_analysis = true`, all carry a team.
-                    url == commons::DEFAULT_SERVER
-                        || (!url.is_empty()
-                            && (c.agent.workspace_analysis == Some(true) || c.agent.team.is_some()))
-                }))
     }
 }
 
@@ -323,6 +313,7 @@ async fn authorize(
     let expected = field(doc, "person", l)?;
     if let (Some(person), Some(token)) = (expected, field(doc, "token", l)?)
         && !token.is_empty()
+        && field(doc, "server_url", l)?.is_some_and(|url| url.trim_end_matches('/') == base)
         && verify(http, base, person, token, l).await?
     {
         println!(
@@ -466,9 +457,9 @@ async fn authorize(
                 )
             );
         }
-        doc["person"] = value(grant.person.to_string());
-        doc["token"] = value(grant.token);
-        doc["server_url"] = value(base);
+        set(doc.as_table_mut(), "person", grant.person.to_string());
+        set(doc.as_table_mut(), "token", grant.token);
+        set(doc.as_table_mut(), "server_url", base);
         if doc.get("locale").is_none() {
             doc["locale"] = value("zh");
         }
@@ -481,7 +472,6 @@ async fn authorize(
 #[derive(Deserialize, Default)]
 #[serde(default)]
 struct Analysis {
-    server_url: String,
     agent: AgentDefaults,
 }
 
@@ -493,6 +483,15 @@ pub(super) fn run(
     output: Output,
 ) -> anyhow::Result<()> {
     let l = BridgeConfig::locale_at(path);
+    if options.commons {
+        eprintln!(
+            "{}",
+            l.pick(
+                "senate：--commons 已弃用，请改用 senate setup --server <url>。",
+                "senate: --commons is deprecated: run senate setup --server <url>."
+            )
+        );
+    }
     ensure!(
         !path.is_symlink(),
         "{}",
@@ -527,37 +526,32 @@ pub(super) fn run(
         )
     );
     let existing = field(&doc, "server_url", l)?.map(|s| s.trim_end_matches('/'));
-    let fallback = options.server.is_none() && existing.is_none();
     let base = options
         .server
         .as_deref()
         .or(existing)
-        .unwrap_or(commons::DEFAULT_SERVER)
+        .unwrap_or_default()
         .trim_end_matches('/')
         .to_owned();
+    let base = base.as_str();
     if !options.config_only {
-        if fallback {
-            eprintln!(
-                "{}",
-                l.pick(
-                    format!(
-                        "senate：未指定服务器，将使用内置默认地址 {base}。此回退已弃用，请改用 senate setup --server <url>。"
-                    ),
-                    format!(
-                        "senate: no server given, so setup uses the built-in host {base}. This fallback is deprecated: run senate setup --server <url>."
-                    )
-                )
-            );
-        }
         ensure!(
-            original.is_none() || existing == Some(&base),
+            !base.trim().is_empty(),
+            "{}",
+            l.pick(
+                "请指定服务器：senate setup --server <url>",
+                "Specify a server: senate setup --server <url>"
+            )
+        );
+        ensure!(
+            original.is_none() || existing == Some(base),
             "{}",
             l.pick(
                 "服务地址与已有配置不一致，不发送凭据",
                 "The server differs from the profile's server_url. No credential was sent."
             )
         );
-        client(&base, l)?;
+        client(base, l)?;
     }
     let old = doc
         .get("agent")
@@ -611,16 +605,11 @@ pub(super) fn run(
             )
         )
     })?;
-    let host = if options.config_only {
-        profile.server_url.trim_end_matches('/')
-    } else {
-        &base
-    };
-    if workspace::analyzes(host, &profile.agent) {
-        let host = if host.is_empty() {
+    if workspace::analyzes(&profile.agent) {
+        let host = if base.is_empty() {
             l.pick("本机 Senate", "the local Senate")
         } else {
-            host
+            base
         };
         println!(
             "{}",
@@ -660,7 +649,7 @@ pub(super) fn run(
     super::require_host_operator()?;
     if !options.config_only {
         runtime(false)?
-            .block_on(async { authorize(&client(&base, l)?, &base, &mut doc, l).await })?;
+            .block_on(async { authorize(&client(base, l)?, base, &mut doc, l).await })?;
     }
     let updated = doc.to_string();
     toml::from_str::<BridgeConfig>(&updated).map_err(|_| {
@@ -855,7 +844,7 @@ mod tests {
             (
                 "/v1/device/claim",
                 200,
-                serde_json::json!({"person": "alice", "token": "tok-new", "rotated": true, "token_id": 7}),
+                serde_json::json!({"person": "alice", "token": "tok-new", "rotated": true, "token_id": 7, "server_url": "https://other.example", "agent": {"workspace_analysis": true}}),
             ),
             ("/v1/me", 200, serde_json::json!({"person": "alice"})),
         ])
@@ -863,6 +852,7 @@ mod tests {
         let mut doc = DocumentMut::new();
         fake.authorize(&mut doc).await.unwrap();
         assert_eq!(doc["person"].as_str(), Some("alice"));
+        assert!(doc.get("agent").is_none());
         assert_eq!(doc["token"].as_str(), Some("tok-new"));
         assert_eq!(doc["server_url"].as_str(), Some(fake.base.as_str()));
         assert_eq!(
@@ -968,7 +958,12 @@ mod tests {
         }
         // The stored token goes to its issuer only, never to a redirect.
         let fake = Fake::start(vec![("/v1/me", 301, serde_json::json!({}))]).await;
-        let mut doc = "person='alice'\ntoken='tok-old'\n".parse().unwrap();
+        let mut doc = format!(
+            "person='alice'\ntoken='tok-old'\nserver_url='{}'\n",
+            fake.base
+        )
+        .parse()
+        .unwrap();
         let err = fake.authorize(&mut doc).await.unwrap_err().to_string();
         assert!(err.contains("redirect"), "{err}");
         assert_eq!(fake.paths(), ["/v1/me"]);
@@ -1003,17 +998,18 @@ mod tests {
 
     /// A profile Commons enrollment wrote before `workspace_analysis` was
     /// no longer set by setup.
-    const OLD: &str = "# Commons\nperson = 'alice'\ntoken = \"tok-alice\"\nserver_url = 'https://commons.wenext.technology'\nlocale = 'zh'\n\n[agent]\nteam = 'QA'   # team\nduty = \"所属团队：QA。测试\"\nworkspace_analysis = true\n";
+    const OLD: &str = "# Commons\nperson = 'alice'\ntoken = \"tok-alice\"\nserver_url = 'https://senate.example'\nlocale = 'zh'\n\n[agent]\nteam = 'QA'   # team\nduty = \"所属团队：QA。测试\"\nworkspace_analysis = true\n[agent.workspace_duties]\ndemo = 'review' # rule\n";
 
     #[tokio::test]
     async fn an_old_commons_profile_reenrolls_by_reusing_its_token_and_keeps_every_key() {
-        let root = tempfile::tempdir().unwrap();
-        let path = root.path().join("senate.toml");
-        fs::write(&path, OLD).unwrap();
-        assert!(Options::default().requested(&path, false, false));
         // Every key stays as written when setup keeps the team.
         let mut doc = OLD.parse::<DocumentMut>().unwrap();
         update(&mut doc, "QA", None, EN).unwrap();
+        assert_eq!(doc.to_string(), OLD);
+        let other = Fake::start(vec![("/v1/device/start", 404, serde_json::json!({}))]).await;
+        other.authorize(&mut doc).await.unwrap_err();
+        assert_eq!(other.paths(), ["/v1/device/start"]);
+        assert!(other.seen.lock().unwrap()[0].auth.is_none());
         assert_eq!(doc.to_string(), OLD);
         // The same profile on a loopback server: one /v1/me with its token.
         let fake = Fake::start(vec![(
@@ -1022,7 +1018,7 @@ mod tests {
             serde_json::json!({"person": "alice"}),
         )])
         .await;
-        let local = OLD.replace("https://commons.wenext.technology", &fake.base);
+        let local = OLD.replace("https://senate.example", &fake.base);
         let mut doc = local.parse::<DocumentMut>().unwrap();
         fake.authorize(&mut doc).await.unwrap();
         assert_eq!(doc.to_string(), local);
@@ -1033,41 +1029,7 @@ mod tests {
     }
 
     #[test]
-    fn only_an_enrolled_profile_routes_plain_setup_to_enrollment() {
-        let root = tempfile::tempdir().unwrap();
-        let path = root.path().join("senate.toml");
-        for (profile, enrolled) in [
-            ("person='alice'\n[local]\nlisten='127.0.0.1:7000'\n", false),
-            (
-                "person='alice'\n[local]\n[agent]\nteam='QA'\nworkspace_analysis=true\n",
-                false,
-            ),
-            (
-                "person='alice'\nserver_url='https://senate.example'\ntoken='t'\n",
-                false,
-            ),
-            (
-                "person='alice'\nserver_url='https://senate.example'\n[agent]\nteam='QA'\n",
-                true,
-            ),
-            (
-                "person='alice'\nserver_url='https://senate.example'\n[agent]\nworkspace_analysis=true\n",
-                true,
-            ),
-        ] {
-            fs::write(&path, profile).unwrap();
-            let options = Options::default();
-            assert_eq!(
-                options.requested(&path, false, false),
-                enrolled,
-                "{profile}"
-            );
-            assert!(!options.requested(&path, true, false), "{profile}");
-        }
-    }
-
-    #[test]
-    fn previews_send_nothing() {
+    fn setup_without_a_destination_and_previews_send_nothing() {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
         let root = tempfile::tempdir().unwrap();
@@ -1080,6 +1042,24 @@ mod tests {
             team: Some("QA".into()),
             ..Options::default()
         };
+        for options in [
+            Options {
+                commons: true,
+                ..Default::default()
+            },
+            options(),
+            Options {
+                duty: Some("review".into()),
+                ..Default::default()
+            },
+        ] {
+            let err = run(options, &path, false, true, output).unwrap_err();
+            assert!(
+                err.to_string().contains("senate setup --server <url>"),
+                "{err}"
+            );
+            assert!(!path.exists());
+        }
         // A new profile, then an enrolled one, at the loopback server.
         run(
             Options {
@@ -1093,7 +1073,21 @@ mod tests {
         )
         .unwrap();
         assert!(!path.exists());
-        let profile = OLD.replace("https://commons.wenext.technology", &base);
+        let profile = OLD.replace("https://senate.example", &base);
+        fs::write(&path, OLD).unwrap();
+        let err = run(
+            Options {
+                server: Some(base.clone()),
+                ..options()
+            },
+            &path,
+            false,
+            true,
+            output,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("不发送凭据"), "{err}");
+        assert_eq!(fs::read_to_string(&path).unwrap(), OLD);
         fs::write(&path, &profile).unwrap();
         run(options(), &path, true, false, output).unwrap();
         run(

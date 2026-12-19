@@ -243,23 +243,23 @@ senate setup --server https://senate.example.com --team QA --preview
 senate setup --server https://senate.example.com --team QA
 ```
 
-Setup reuses a stored token after checking it with `GET /v1/me`. Otherwise
-it opens the browser for device login and writes `person`, `token` and
-`server_url`. It then installs the service and runs doctor. `--preview`
-and `--config-only` (change only `--team` or `--duty`) make no network
-calls. Without `--server` or a `server_url`, setup falls back to a built-in
-host and prints a deprecation warning. See
-[Privacy](privacy.md#senate-setup-sign-in).
+Plain `senate setup` stays local, including on previously enrolled profiles.
+For sign-in, pass `--server <url>` or use the profile's `server_url`.
+The deprecated `--commons` flag, `--team` and `--duty` supply no destination.
+Without one, sign-in stops before any network call or profile write.
+Use `--preview` to inspect the plan or `--config-only` to change the team
+or duty on an existing profile offline.
 
-With a team or `[agent] workspace_duties`, `senate join <committee>` reads
-the directory name, languages and modules locally, infers a seat duty and
-posts it. Setup says so before you confirm. Turn it off with
-`[agent] workspace_analysis = false` or `senate join --no-duty`. Setup
-keeps an existing `workspace_analysis` value and never writes one.
+Setup refuses a server that differs from the profile's issuer. It checks
+a stored token with `GET /v1/me` and reuses it if valid. Otherwise it opens
+the browser for device login and saves the verified person and token with
+the selected server URL. Setup then installs the service and runs doctor.
+See [Privacy](privacy.md#senate-setup-sign-in).
 
-Migration: profiles enrolled with `--commons` keep working without signing
-in again. Setup reuses their token and keeps every key. New installs should
-pass `--server <url>`.
+To infer a seat duty from the repository on `senate join <committee>`, set
+`workspace_analysis = true` under `[agent]`. Setup preserves this setting.
+A team or directory rule alone leaves analysis off. Use `--no-duty` to
+skip inference for one join or `--duty` to supply your own text.
 
 ### Mode 3: Deploy a Shared Team Server
 

@@ -40,10 +40,7 @@ pub(super) fn finish_remote(output: Output) -> anyhow::Result<()> {
 pub(super) fn run(options: Options, output: Output) -> anyhow::Result<()> {
     let paths = Paths::from_env()?;
     let config = paths.config();
-    if options
-        .commons
-        .requested(&config, options.local, options.person.is_some())
-    {
+    if options.commons.requested() {
         return super::enroll::run(
             options.commons,
             &config,

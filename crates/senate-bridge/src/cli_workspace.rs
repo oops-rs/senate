@@ -15,7 +15,7 @@ use std::{
 pub(super) struct Options {
     #[arg(long, help = cli_help::locale().pick("查询目标委员会策略，预览别名和职责，不绑定、不发布。","Check the target committee policy and preview the alias and duty without joining."))]
     preview: bool,
-    /// 跳过默认职责，重新分析仓库。
+    /// 已启用 workspace_analysis 时，跳过默认职责，重新分析仓库。
     #[arg(long, conflicts_with_all=["duty","no_duty"])]
     refresh_duty: bool,
     /// 不主动发布职责。
@@ -34,7 +34,6 @@ pub(super) struct Options {
 #[serde(default)]
 struct WorkspaceConfig {
     person: Option<Name>,
-    server_url: String,
     agent: AgentDefaults,
     locale: Locale,
 }
@@ -52,13 +51,8 @@ impl WorkspaceConfig {
 
 /// Whether `senate join` to a named committee infers a seat duty from the
 /// directory and posts it.
-pub(super) fn analyzes(server_url: &str, agent: &AgentDefaults) -> bool {
-    agent.workspace_analysis.unwrap_or_else(|| {
-        // Deprecated: the built-in host alone turns analysis on.
-        server_url.trim_end_matches('/') == commons::DEFAULT_SERVER
-            || agent.team.is_some()
-            || !agent.workspace_duties.is_empty()
-    })
+pub(super) fn analyzes(agent: &AgentDefaults) -> bool {
+    agent.workspace_analysis == Some(true)
 }
 
 fn valid(s: &str) -> bool {
@@ -91,16 +85,7 @@ pub(super) fn join(
     let cfg = WorkspaceConfig::load(&paths.config())?;
     let locale = cfg.locale;
     let defaults = &cfg.agent;
-    let analyze = opts.refresh_duty || (committee.is_some() && analyzes(&cfg.server_url, defaults));
-    if analyze && !opts.refresh_duty && !analyzes("", defaults) {
-        eprintln!(
-            "{}",
-            locale.pick(
-                "senate：仓库分析仅因 server_url 为内置默认地址而开启，此隐式默认已弃用。保留请在 senate.toml 设置 [agent] workspace_analysis = true，关闭请设为 false。",
-                "senate: repository analysis is on only because server_url is the built-in host. This implicit default is deprecated: set [agent] workspace_analysis = true in senate.toml to keep it, or false to turn it off."
-            )
-        );
-    }
+    let analyze = analyzes(defaults) && (committee.is_some() || opts.refresh_duty);
     if let Some(owner) = &opts.owner {
         ensure!(
             cfg.person.as_ref() == Some(owner) || opts.preview,
@@ -409,8 +394,6 @@ fn describe(root: &Path, dir: &str, defaults: &AgentDefaults, refresh: bool) -> 
     }
     if let Some(rule) = defaults.workspace_duties.get(dir) {
         fields.push(rule.trim_end_matches('。').to_owned());
-    } else if dir.eq_ignore_ascii_case("api-test") {
-        fields.push("角色：接口自动化执行 Agent。负责根据需求文档生成接口自动化脚本，调试并执行接口自动化脚本".into());
     } else if !refresh && let Some(duty) = defaults.duty() {
         return Some(duty.to_owned());
     } else {
@@ -710,18 +693,15 @@ mod tests {
             duty: Some("默认".into()),
             ..Default::default()
         };
-        let text = describe(root.path(), "api-test", &defaults, false).context("missing role")?;
-        assert!(text.contains("所属团队：QA") && text.contains("接口自动化执行 Agent"));
         assert_eq!(
-            describe(root.path(), "api-test-utils", &defaults, false).as_deref(),
+            describe(root.path(), "demo", &defaults, false).as_deref(),
             Some("默认")
         );
         defaults
             .workspace_duties
-            .insert("api-test".into(), "自定义".into());
+            .insert("demo".into(), "自定义".into());
         assert!(
-            describe(root.path(), "api-test", &defaults, true)
-                .is_some_and(|s| s.ends_with("自定义。"))
+            describe(root.path(), "demo", &defaults, true).is_some_and(|s| s.ends_with("自定义。"))
         );
         Ok(())
     }
