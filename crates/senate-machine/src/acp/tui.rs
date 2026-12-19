@@ -60,14 +60,19 @@ const LOCAL_COMMANDS: &[(&str, &str, &str)] = &[
     ),
     (
         "/tool",
-        "查看完整结果 · /tool [编号]",
-        "full result · /tool [number]",
+        "查看近期结果 · /tool [编号]",
+        "recent result · /tool [number]",
     ),
     ("/thoughts", "展开或收起思考摘要", "toggle full thoughts"),
     (
         "/clear-queue",
         "清空等待中的提示",
         "discard waiting prompts",
+    ),
+    (
+        "/resume-queue",
+        "继续发送等待中的提示",
+        "resume paused prompts",
     ),
     ("/cancel", "取消当前任务", "cancel the running turn"),
     ("/help", "命令和快捷键", "commands and keys"),
@@ -164,48 +169,11 @@ fn clip(line: &str, width: usize) -> String {
     out
 }
 
+mod review;
 mod tools;
 
-/// Only inspect a line when its newline arrives. An unterminated code
-/// fence or a long paragraph must not be rescanned on every token.
-#[derive(Default)]
-struct Reply {
-    text: String,
-    line: usize,
-    fence: Option<(u8, usize)>,
-}
-
-impl Reply {
-    fn append(&mut self, chunk: &str) -> Option<String> {
-        let base = self.text.len();
-        self.text.push_str(chunk);
-        let mut cut = 0;
-        for (i, _) in chunk.match_indices('\n') {
-            let end = base + i + 1;
-            let line = self.text[self.line..end].trim();
-            self.line = end;
-            if let Some((marker, len)) = self.fence {
-                if line.len() >= len && line.bytes().all(|b| b == marker) {
-                    self.fence = None;
-                    cut = end;
-                }
-            } else if line.is_empty() {
-                cut = end;
-            } else if let Some(&marker @ (b'~' | b'\x60')) = line.as_bytes().first() {
-                let len = line.bytes().take_while(|&b| b == marker).count();
-                if len >= 3 {
-                    self.fence = Some((marker, len));
-                }
-            }
-        }
-        if cut == 0 {
-            return None;
-        }
-        self.line -= cut;
-        let tail = self.text.split_off(cut);
-        Some(std::mem::replace(&mut self.text, tail))
-    }
-}
+mod stream;
+use stream::Reply;
 
 fn tail(text: &str, lines: usize, bytes: usize) -> &str {
     let start = text.ceil_char_boundary(text.len().saturating_sub(bytes));
@@ -264,6 +232,7 @@ pub struct View {
     sending: bool,
     waiting: bool,
     queue: VecDeque<String>,
+    queue_paused: bool,
     draft: Option<Composer>,
     /// Lines ready for the scrollback, oldest first.
     committed: VecDeque<String>,
@@ -272,7 +241,8 @@ pub struct View {
     thought_started: Option<Instant>,
     show_thoughts: bool,
     running: Vec<ToolCall>,
-    recent: VecDeque<ToolCall>,
+    recent: VecDeque<tools::Recent>,
+    review: review::Review,
     tool_number: usize,
     finished_this_turn: usize,
     plan: Vec<PlanEntry>,
@@ -328,6 +298,7 @@ impl View {
             sending: false,
             waiting: false,
             queue: VecDeque::new(),
+            queue_paused: false,
             draft: None,
             color,
             committed: VecDeque::new(),
@@ -337,6 +308,7 @@ impl View {
             show_thoughts: false,
             running: Vec::new(),
             recent: VecDeque::new(),
+            review: review::Review::default(),
             tool_number: 0,
             finished_this_turn: 0,
             plan: Vec::new(),
@@ -360,7 +332,11 @@ impl View {
     }
 
     pub fn resize(&mut self, width: usize) {
-        self.width = width.clamp(4, 4096);
+        let width = width.clamp(4, 4096);
+        if self.width != width {
+            self.width = width;
+            self.reply.resize(width - 2);
+        }
     }
 
     pub fn is_closed(&self) -> bool {
@@ -376,6 +352,7 @@ impl View {
     }
 
     fn commit(&mut self, line: String) {
+        self.review.remember(&line);
         self.committed.push_back(line);
     }
 
@@ -587,7 +564,7 @@ impl View {
                 if !self.thought.is_empty() {
                     self.flush_thought();
                 }
-                if let Some(done) = self.reply.append(&text) {
+                if let Some(done) = self.reply.append(&text, self.width - 2) {
                     self.commit_markdown(&done);
                 }
             }
@@ -630,7 +607,7 @@ impl View {
                     .take()
                     .map_or(0, |started| started.elapsed().as_secs());
                 if error.is_some() || stop_reason != Some(StopReason::EndTurn) {
-                    self.discard_queue();
+                    self.pause_queue();
                 }
                 if let Some(error) = error {
                     self.commit(self.style(RED, &format!("Turn failed: {}", label(&error))));
@@ -651,6 +628,7 @@ impl View {
                 }
             }
             AcpEvent::PermissionRequested { id, request } => {
+                self.review.close();
                 self.flush_streams();
                 self.asking.push_back(Asking {
                     id,
@@ -704,6 +682,7 @@ impl View {
                 self.commit_wrapped("! ", style, &text);
             }
             AcpEvent::Closed { error } => {
+                self.review.close();
                 self.flush_streams();
                 self.asking.clear();
                 for call in std::mem::take(&mut self.running) {
@@ -730,7 +709,12 @@ impl View {
             parts.push(format!(
                 "{} {}",
                 self.queue.len(),
-                self.locale.pick("排队中", "queued")
+                if self.queue_paused {
+                    self.locale
+                        .pick("已暂停 · /resume-queue", "paused · /resume-queue")
+                } else {
+                    self.locale.pick("排队中", "queued")
+                }
             ));
         }
         if self.waiting {
@@ -793,6 +777,9 @@ impl View {
         if let Some(asking) = self.asking.front() {
             return self.permission_lines(asking, max_rows);
         }
+        if let Some(lines) = self.review.lines(max_rows, width, self.locale) {
+            return (lines, (0, 0));
+        }
         let mut lines = Vec::new();
         if !self.thought.is_empty() {
             let seconds = self.thought_started.map_or(0, |s| s.elapsed().as_secs());
@@ -803,24 +790,7 @@ impl View {
             ));
         }
         if !self.reply.text.is_empty() {
-            let text = &self.reply.text;
-            let inner = width - 2;
-            // Lay out small prose blocks live. An open fence gets a bounded
-            // plain preview and one complete syntax pass at commitment.
-            if self.reply.fence.is_none()
-                && text.len() <= 2048
-                && text.contains(['#', '*', '[', '|', '\x60', '_', '-'])
-            {
-                let rendered = crate::format::markdown_for(self.terminal(), &sanitize(text));
-                for line in tail(&rendered, 8, rendered.len()).lines() {
-                    lines.push(clip(&format!("  {line}"), width));
-                }
-            } else {
-                let preview = tail(text.trim_end_matches('\n'), 8, inner * 32);
-                let wrapped = wrap_plain(preview, inner);
-                let skip = wrapped.len().saturating_sub(8);
-                lines.extend(wrapped.into_iter().skip(skip).map(|s| format!("  {s}")));
-            }
+            self.reply.preview(self.terminal(), width - 2, &mut lines);
         }
         for call in self.running.iter().rev().take(4).rev() {
             let line = format!(
@@ -1000,7 +970,22 @@ impl View {
         self.sending || self.turn_started.is_some()
     }
 
+    fn pause_queue(&mut self) {
+        if !self.queue.is_empty() && !self.queue_paused {
+            self.queue_paused = true;
+            self.commit(
+                self.locale
+                    .pick(
+                        "队列已暂停。/resume-queue 继续，/clear-queue 清空。",
+                        "Queue paused. Use /resume-queue to continue or /clear-queue to discard.",
+                    )
+                    .into(),
+            );
+        }
+    }
+
     fn discard_queue(&mut self) {
+        self.queue_paused = false;
         if !self.queue.is_empty() {
             self.queue.clear();
             self.commit(
@@ -1015,7 +1000,12 @@ impl View {
     }
 
     fn next_prompt(&mut self) -> Option<AcpCommand> {
-        if self.busy() || self.closed || !self.asking.is_empty() || self.replaying {
+        if self.queue_paused
+            || self.busy()
+            || self.closed
+            || !self.asking.is_empty()
+            || self.replaying
+        {
             return None;
         }
         let text = self.queue.pop_front()?;
@@ -1058,8 +1048,8 @@ impl View {
                         self.commit(clip(&line, self.width));
                     }
                     self.commit_wrapped("", DIM, self.locale.pick(
-                        "Enter 发送或排队 · Ctrl-J 换行 · ↑↓ 历史 · Tab 补全\nCtrl-A/E 行首/行尾 · Ctrl-W 删词 · Ctrl-U 清除到行首\nEsc/Ctrl-C 取消 · Ctrl-D 退出 · 使用终端滚动查看历史",
-                        "Enter send or queue · Ctrl-J newline · ↑↓ history · Tab complete\nCtrl-A/E line start/end · Ctrl-W delete word · Ctrl-U erase to start\nEsc/Ctrl-C cancel · Ctrl-D quit · Scroll back for history"));
+                        "Enter 发送或排队 · Ctrl-J 换行 · ↑↓ 历史 · Tab 补全\nCtrl-A/E 行首/行尾 · Ctrl-W 删词 · Ctrl-U 清除到行首\nEsc/Ctrl-C 取消 · Ctrl-D 退出 · PgUp 历史 · Ctrl-O 工具 · ←→ 切换 · Esc 返回",
+                        "Enter send or queue · Ctrl-J newline · ↑↓ history · Tab complete\nCtrl-A/E line start/end · Ctrl-W delete word · Ctrl-U erase to start\nEsc/Ctrl-C cancel · Ctrl-D quit · PgUp history · Ctrl-O tools · ←→ switch · Esc back"));
                     Some(Action::None)
                 }
                 "tool" => {
@@ -1080,8 +1070,21 @@ impl View {
                     self.discard_queue();
                     Some(Action::None)
                 }
+                "resume-queue" => {
+                    if self.queue_paused && !self.busy() && self.asking.is_empty() {
+                        self.queue_paused = false;
+                        Some(self.next_prompt().map_or(Action::None, Action::Send))
+                    } else {
+                        self.commit(
+                            self.locale
+                                .pick("当前无法恢复队列。", "No paused queue ready to resume.")
+                                .into(),
+                        );
+                        Some(Action::None)
+                    }
+                }
                 "cancel" => {
-                    self.discard_queue();
+                    self.pause_queue();
                     Some(Action::Send(AcpCommand::Cancel))
                 }
                 "mode" => Some(match (&self.modes, args) {
@@ -1201,10 +1204,17 @@ impl View {
         } else {
             self.commit(self.style(
                 DIM,
-                self.locale.pick(
-                    "已排队 · /clear-queue 清空",
-                    "Queued · /clear-queue to discard",
-                ),
+                if self.queue_paused {
+                    self.locale.pick(
+                        "已排队 · /resume-queue 继续",
+                        "Queued · /resume-queue to continue",
+                    )
+                } else {
+                    self.locale.pick(
+                        "已排队 · /clear-queue 清空",
+                        "Queued · /clear-queue to discard",
+                    )
+                },
             ));
             Action::None
         }
@@ -1304,8 +1314,16 @@ impl View {
     }
 
     pub fn on_key(&mut self, key: Key) -> Action {
+        if self.asking.is_empty()
+            && self
+                .review
+                .key(&key, &self.recent, &self.running, self.width)
+        {
+            self.quit_armed = false;
+            return Action::None;
+        }
         if self.busy() && (key == Key::CtrlC || (key == Key::Esc && self.asking.is_empty())) {
-            self.discard_queue();
+            self.pause_queue();
         }
         if key != Key::CtrlC {
             self.quit_armed = false;
@@ -1420,7 +1438,7 @@ impl View {
                 self.show_thoughts = !self.show_thoughts;
             }
             Key::TooLong => self.composer.overflow = true,
-            Key::Unknown => {}
+            Key::Unknown | Key::CtrlO | Key::PageUp | Key::PageDown => {}
         }
         Action::None
     }
@@ -1436,29 +1454,34 @@ fn plan_mark(status: &str) -> &'static str {
 
 /// A short line diff: common prefix and suffix lines kept as context.
 pub fn diff_lines(old: &str, new: &str) -> Vec<String> {
-    let old: Vec<&str> = old.lines().collect();
-    let new: Vec<&str> = new.lines().collect();
-    let prefix = old.iter().zip(&new).take_while(|(a, b)| a == b).count();
-    let suffix = old[prefix..]
-        .iter()
-        .rev()
-        .zip(new[prefix..].iter().rev())
-        .take_while(|(a, b)| a == b)
-        .count();
-    let mut out = Vec::new();
-    if prefix > 0 {
-        out.push(format!("  {}", old[prefix - 1]));
+    changed_lines(old, new).collect()
+}
+
+// Scan equal edges without allocating a vector for either input. Preview
+// callers consume just enough changed lines for the available rows.
+fn changed_lines<'a>(old: &'a str, new: &'a str) -> impl Iterator<Item = String> + 'a {
+    let (mut old, mut new) = (old.lines(), new.lines());
+    let (mut before, mut after) = (None, None);
+    while let (Some(a), Some(b)) = (old.clone().next(), new.clone().next()) {
+        if a != b {
+            break;
+        }
+        before = old.next();
+        new.next();
     }
-    for line in &old[prefix..old.len() - suffix] {
-        out.push(format!("- {line}"));
+    while let (Some(a), Some(b)) = (old.clone().next_back(), new.clone().next_back()) {
+        if a != b {
+            break;
+        }
+        after = old.next_back();
+        new.next_back();
     }
-    for line in &new[prefix..new.len() - suffix] {
-        out.push(format!("+ {line}"));
-    }
-    if suffix > 0 {
-        out.push(format!("  {}", old[old.len() - suffix]));
-    }
-    out
+    before
+        .into_iter()
+        .map(|s| format!("  {s}"))
+        .chain(old.map(|s| format!("- {s}")))
+        .chain(new.map(|s| format!("+ {s}")))
+        .chain(after.map(|s| format!("  {s}")))
 }
 
 /// A key the composer understands.
@@ -1483,6 +1506,9 @@ pub enum Key {
     CtrlD,
     CtrlE,
     CtrlT,
+    CtrlO,
+    PageUp,
+    PageDown,
     CtrlU,
     CtrlW,
     TooLong,
@@ -1581,6 +1607,9 @@ impl KeyParser {
                         b"H" | b"1~" | b"7~" => Key::Home,
                         b"F" | b"4~" | b"8~" => Key::End,
                         b"3~" => Key::Delete,
+                        b"5~" => Key::PageUp,
+                        b"6~" => Key::PageDown,
+                        b"111;5u" => Key::CtrlO,
                         b"13;2u" | b"13;3u" | b"13;5u" | b"27;2;13~" => Key::Newline,
                         _ => Key::Unknown,
                     };
@@ -1601,6 +1630,7 @@ impl KeyParser {
             0x04 => (Key::CtrlD, 1),
             0x05 => (Key::CtrlE, 1),
             0x14 => (Key::CtrlT, 1),
+            0x0f => (Key::CtrlO, 1),
             0x15 => (Key::CtrlU, 1),
             0x17 => (Key::CtrlW, 1),
             byte if byte < 0x20 => (Key::Unknown, 1),
@@ -1644,6 +1674,7 @@ struct Drawn {
 #[cfg(any(unix, test))]
 fn frame(view: &mut View, drawn: &mut Drawn, rows: usize) -> String {
     let mut out = String::new();
+    view.review.rows = rows.saturating_sub(2).max(1);
     let previous = drawn.displayed.as_ref().map(|(id, _)| *id);
     drawn.displayed = view
         .asking
@@ -1759,27 +1790,20 @@ type Frame = (
 /// may already be in the reader by the time the frontend gets scheduled.
 pub(super) struct Output {
     tx: std::sync::mpsc::SyncSender<Frame>,
-    displayed: tokio::sync::watch::Receiver<(u64, Displayed)>,
+    displayed: tokio::sync::watch::Receiver<Displayed>,
 }
 
 impl Output {
     fn start(mut writer: impl std::io::Write + Send + 'static) -> Self {
         let (tx, rx) = std::sync::mpsc::sync_channel::<Frame>(1);
-        let (publish, displayed) = tokio::sync::watch::channel((0u64, None));
+        let (publish, displayed) = tokio::sync::watch::channel(None);
         std::thread::spawn(move || {
             for (text, front, ack) in rx {
                 let result = writer
                     .write_all(text.as_bytes())
                     .and_then(|_| writer.flush());
                 if result.is_ok() {
-                    publish.send_if_modified(|(epoch, current)| {
-                        if *current == front {
-                            return false;
-                        }
-                        *epoch = epoch.wrapping_add(1);
-                        *current = front;
-                        true
-                    });
+                    publish.send_replace(front);
                 }
                 if ack.send(result).is_err() {
                     break;
@@ -1798,7 +1822,7 @@ impl Output {
     }
 
     async fn present(&self, text: String, front: Displayed) -> anyhow::Result<()> {
-        if text.is_empty() && self.displayed.borrow().1 == front {
+        if text.is_empty() && *self.displayed.borrow() == front {
             return Ok(());
         }
         let (ack, done) = tokio::sync::oneshot::channel();
@@ -1841,7 +1865,7 @@ pub async fn run(
         let mut stdin = std::io::stdin();
         let mut buf = [0u8; 4096];
         while let Ok(n @ 1..) = stdin.read(&mut buf) {
-            let seen = at_input.borrow().1.clone();
+            let seen = at_input.borrow().clone();
             if keys_send.blocking_send((seen, buf[..n].to_vec())).is_err() {
                 break;
             }
@@ -1932,25 +1956,16 @@ pub async fn run(
 /// become a separate prompt or permission answer.
 fn plain_line(
     reader: &mut impl std::io::BufRead,
-    displayed: &tokio::sync::watch::Receiver<(u64, Displayed)>,
+    displayed: &tokio::sync::watch::Receiver<Displayed>,
 ) -> std::io::Result<Option<(String, Option<u64>)>> {
     use std::io::{BufRead, Read};
-    let snapshot = || {
-        let shown = displayed.borrow();
-        (shown.0, shown.1.as_ref().map(|(id, _)| *id))
-    };
     loop {
-        // Bind before blocking. Stdin often starts waiting before the first
-        // prompt appears. In that case allow just that first display, up to
-        // the first byte, never a replacement during the same read.
-        let (epoch, mut seen) = snapshot();
-        if seen.is_none() {
-            reader.fill_buf()?;
-            let (now, front) = snapshot();
-            if now == epoch.wrapping_add(1) {
-                seen = front;
-            }
+        // A previous prompt may still be on screen when we begin waiting.
+        // Bind once input is available. Never rebind a partial line.
+        if reader.fill_buf()?.is_empty() {
+            return Ok(None);
         }
+        let seen = displayed.borrow().as_ref().map(|(id, _)| *id);
         let mut bytes = Vec::new();
         let n = reader
             .by_ref()
@@ -1995,7 +2010,7 @@ pub async fn run_plain(
             input = inputs.recv() => match input {
                 Some(input) => {
                     view.on_input(input);
-                    view.render_plain_permission(stdout.displayed.borrow().1.as_ref().map(|(id, _)| *id));
+                    view.render_plain_permission(stdout.displayed.borrow().as_ref().map(|(id, _)| *id));
                 }
                 None => return Ok(()),
             },
@@ -2058,7 +2073,7 @@ mod tests {
         let mut bytes = vec![b'x'; MAX_INPUT + 1];
         bytes.extend_from_slice(b"1\nnext\n");
         let mut lines = bytes.as_slice();
-        let (_, displayed) = tokio::sync::watch::channel((0, None));
+        let (_, displayed) = tokio::sync::watch::channel(None);
         assert_eq!(
             plain_line(&mut lines, &displayed)
                 .unwrap()
@@ -2091,9 +2106,9 @@ mod tests {
             .try_send(("request".into(), Some((9, 0..2)), ack))
             .unwrap();
         written.await.unwrap().unwrap();
-        assert_eq!(*output.displayed.borrow(), (1, Some((9, 0..2))));
+        assert_eq!(*output.displayed.borrow(), Some((9, 0..2)));
         output.present(String::new(), None).await.unwrap();
-        assert_eq!(*output.displayed.borrow(), (2, None));
+        assert_eq!(*output.displayed.borrow(), None);
     }
 
     #[tokio::test]
@@ -2223,6 +2238,13 @@ mod tests {
         let output = v.take_committed().join("");
         assert_eq!(output.matches("first").count(), 1);
         assert!(!output.contains("second"));
+        assert!(v.queue_paused);
+        assert_eq!(v.queue.front().unwrap(), "second");
+        typed(&mut v, "/resume-queue");
+        assert!(
+            matches!(v.on_key(Key::Enter), Action::Send(AcpCommand::Prompt { text, .. }) if text == "second")
+        );
+        assert!(v.next_prompt().is_none());
     }
 
     #[test]
@@ -2417,6 +2439,69 @@ mod tests {
     }
 
     #[test]
+    fn an_unpainted_option_cannot_be_confirmed_in_the_same_read() {
+        let mut view = View::new(80, false, "ask".into());
+        let mut drawn = Drawn::default();
+        view.on_event(AcpEvent::PermissionRequested {
+            id: 4,
+            request: permission(),
+        });
+        frame(&mut view, &mut drawn, 4);
+        assert_eq!(drawn.displayed, Some((4, 0..1)));
+        view.displayed_key(&drawn.displayed, Key::Up);
+        assert_eq!(
+            view.displayed_key(&drawn.displayed, Key::Enter),
+            Action::None
+        );
+        frame(&mut view, &mut drawn, 4);
+        assert_eq!(drawn.displayed, Some((4, 1..2)));
+        assert!(matches!(
+            view.displayed_key(&drawn.displayed, Key::Enter),
+            Action::Send(AcpCommand::ResolvePermission { id: 4, .. })
+        ));
+    }
+
+    #[test]
+    fn failed_turn_holds_followups_until_cleared() {
+        let mut v = view();
+        v.on_event(AcpEvent::TurnStarted {
+            turn: 1,
+            origin: PromptOrigin::Person,
+            text: "first".into(),
+        });
+        typed(&mut v, "check work");
+        assert_eq!(v.on_key(Key::Enter), Action::None);
+        v.on_event(AcpEvent::TurnEnded {
+            turn: 1,
+            stop_reason: None,
+            error: Some("failed".into()),
+        });
+        assert!(v.next_prompt().is_none() && v.queue_paused);
+        typed(&mut v, "/clear-queue");
+        assert_eq!(v.on_key(Key::Enter), Action::None);
+        assert!(v.queue.is_empty() && !v.queue_paused);
+        assert!(v.history.iter().any(|s| s == "check work"));
+    }
+
+    #[test]
+    fn plain_permission_is_bound_when_input_arrives() {
+        struct NewPrompt(tokio::sync::watch::Sender<Displayed>);
+        impl std::io::Read for NewPrompt {
+            fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+                self.0.send_replace(Some((5, 0..2)));
+                out[..2].copy_from_slice(b"1\n");
+                Ok(2)
+            }
+        }
+        let (tx, displayed) = tokio::sync::watch::channel(Some((4, 0..2)));
+        let mut input = std::io::BufReader::new(NewPrompt(tx));
+        assert_eq!(
+            plain_line(&mut input, &displayed).unwrap(),
+            Some(("1\n".into(), Some(5)))
+        );
+    }
+
+    #[test]
     fn plain_digit_cannot_follow_a_replaced_prompt_mid_line() {
         struct Finish<F>(F);
         impl<F: FnMut()> std::io::Read for Finish<F> {
@@ -2434,7 +2519,7 @@ mod tests {
                 request: permission(),
             });
         }
-        let (display, at_input) = tokio::sync::watch::channel((1, Some((4, 0..2))));
+        let (display, at_input) = tokio::sync::watch::channel(Some((4, 0..2)));
         let finish = Finish(|| {
             view.on_event(AcpEvent::PermissionResolved {
                 id: 4,
@@ -2444,7 +2529,7 @@ mod tests {
             });
             view.render_plain_permission(Some(4));
             view.take_committed();
-            display.send_replace((2, Some((5, 0..2))));
+            display.send_replace(Some((5, 0..2)));
         });
         let mut input = std::io::BufReader::new(b"1".as_slice().chain(finish));
         let (line, seen) = plain_line(&mut input, &at_input).unwrap().unwrap();
@@ -2616,12 +2701,12 @@ mod tests {
 
     #[test]
     fn stable_prefix_waits_out_open_code_fences() {
-        let stable_prefix = |s: &str| Reply::default().append(s).map_or(0, |s| s.len());
+        let stable_prefix = |s: &str| Reply::default().append(s, 80).map_or(0, |s| s.len());
         let mut stream = Reply::default();
-        assert!(stream.append("~~~~rust\n~").is_none());
-        assert!(stream.append("~~\n\n~~~").is_none());
+        assert!(stream.append("~~~~rust\n~", 80).is_none());
+        assert!(stream.append("~~\n\n~~~", 80).is_none());
         assert_eq!(
-            stream.append("~~\nok").as_deref(),
+            stream.append("~~\nok", 80).as_deref(),
             Some("~~~~rust\n~~~\n\n~~~~~\n")
         );
         assert_eq!(stream.text, "ok");

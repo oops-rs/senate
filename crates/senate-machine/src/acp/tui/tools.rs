@@ -4,6 +4,29 @@ use super::*;
 
 const RECENT: usize = 8;
 
+/// Keep only the identity of oversized results for duplicate suppression.
+pub(super) enum Recent {
+    Detail(std::sync::Arc<ToolCall>),
+    Omitted([u8; 32]),
+}
+
+impl Recent {
+    pub(super) fn detail(&self) -> Option<&std::sync::Arc<ToolCall>> {
+        match self {
+            Self::Detail(call) => Some(call),
+            Self::Omitted(_) => None,
+        }
+    }
+}
+
+fn fingerprint(call: &ToolCall) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    // ToolCall consists of JSON values and the sink is an in-memory digest.
+    let _ = serde_json::to_writer(&mut h, call);
+    h.finalize().into()
+}
+
 pub(super) fn kind(kind: ToolKind) -> &'static str {
     match kind {
         ToolKind::Read => "read",
@@ -26,14 +49,22 @@ impl View {
         if matches!(call.status, ToolStatus::Completed | ToolStatus::Failed) {
             if let Some(i) = at {
                 self.running.remove(i);
-            } else if self
-                .recent
-                .iter()
-                .rev()
-                .take(self.finished_this_turn)
-                .any(|c| c == &call)
-            {
-                return;
+            } else {
+                let mut digest = None;
+                if self
+                    .recent
+                    .iter()
+                    .rev()
+                    .take(self.finished_this_turn)
+                    .any(|item| match item {
+                        Recent::Detail(prev) => **prev == call,
+                        Recent::Omitted(hash) => {
+                            hash == digest.get_or_insert_with(|| fingerprint(&call))
+                        }
+                    })
+                {
+                    return;
+                }
             }
             self.flush_streams();
             self.finish_tool(call);
@@ -101,7 +132,7 @@ impl View {
                     if !row(self, path, DIM) {
                         break;
                     }
-                    for line in diff_lines(old_text.as_deref().unwrap_or(""), new_text) {
+                    for line in changed_lines(old_text.as_deref().unwrap_or(""), new_text) {
                         let color = match line.as_bytes().first() {
                             Some(b'+') => GREEN,
                             Some(b'-') => RED,
@@ -123,13 +154,26 @@ impl View {
             }
             more |= call.raw_output.is_some();
         }
-        if more {
+        let retain = review::fits(&call);
+        if !retain {
+            self.commit(
+                self.style(
+                    DIM,
+                    self.locale
+                        .pick("  … 详情过大，未缓存", "  … detail too large to cache"),
+                ),
+            );
+        } else if more {
             self.commit(self.style(DIM, &format!("  … /tool {}", self.tool_number)));
         }
         if self.recent.len() == RECENT {
             self.recent.pop_front();
         }
-        self.recent.push_back(call);
+        self.recent.push_back(if retain {
+            Recent::Detail(std::sync::Arc::new(call))
+        } else {
+            Recent::Omitted(fingerprint(&call))
+        });
     }
 
     pub(super) fn inspect_tool(&mut self, args: &str) {
@@ -142,6 +186,7 @@ impl View {
         };
         let Some(call) = offset
             .and_then(|i| self.recent.iter().rev().nth(i))
+            .and_then(Recent::detail)
             .cloned()
         else {
             self.commit(
@@ -181,4 +226,19 @@ impl View {
             self.commit_wrapped("  ", DIM, &value.to_string());
         }
     }
+}
+
+#[test]
+fn oversized_retries_are_deduplicated_without_retaining_the_text() {
+    let mut v = View::new(80, false, "ask".into());
+    let mut call = ToolCall::parse(
+        &serde_json::json!({"toolCallId":"x","kind":"read","title":"read","status":"completed"}),
+    )
+    .expect("fixture");
+    call.content
+        .push(ToolContent::Text("large\n".repeat(50000)));
+    v.tool(call.clone());
+    v.tool(call);
+    assert_eq!(v.tool_number, 1);
+    assert!(matches!(v.recent.front(), Some(Recent::Omitted(_))));
 }

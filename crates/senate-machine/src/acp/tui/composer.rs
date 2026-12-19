@@ -1,5 +1,6 @@
 //! A prompt is UTF-8. The cursor is a byte offset at a grapheme boundary.
 //! Screen columns are measured separately, including for vertical movement.
+use std::cell::Cell;
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
@@ -10,6 +11,26 @@ pub(super) struct Composer {
     pub text: String,
     pub cursor: usize,
     pub overflow: bool,
+    layout: Cell<Layout>,
+}
+
+// One visual-row checkpoint per eight rows. Entries are UTF-8 offsets
+// at grapheme boundaries. Even newline-only input uses at most one
+// offset per eight bytes and no second copy of the draft.
+const STRIDE: usize = 8;
+
+#[derive(Default)]
+struct Layout {
+    width: usize,
+    starts: Vec<usize>,
+}
+
+impl Layout {
+    fn advance(&mut self, row: usize, offset: usize) {
+        if row == (self.starts.len() + 1) * STRIDE {
+            self.starts.push(offset);
+        }
+    }
 }
 
 impl Composer {
@@ -18,12 +39,23 @@ impl Composer {
         self.insert(text);
     }
 
+    // An edit can reshape the preceding cluster and move its soft wrap.
+    fn invalidate(&mut self, at: usize) {
+        let from = self.text[..at]
+            .grapheme_indices(true)
+            .next_back()
+            .map_or(0, |(i, _)| i);
+        let starts = &mut self.layout.get_mut().starts;
+        starts.truncate(starts.partition_point(|&start| start < from));
+    }
+
     pub fn insert(&mut self, text: &str) {
         let text = super::sanitize(text);
         if self.text.len() + text.len() > MAX_INPUT {
             self.overflow = true;
             return;
         }
+        self.invalidate(self.cursor);
         self.text.insert_str(self.cursor, &text);
         self.cursor += text.len();
         self.snap();
@@ -66,11 +98,13 @@ impl Composer {
         self.erase_to(self.previous());
     }
     pub fn delete(&mut self) {
+        self.invalidate(self.cursor);
         self.text.drain(self.cursor..self.next());
         self.snap();
     }
 
     pub fn erase_to(&mut self, start: usize) {
+        self.invalidate(start);
         self.text.drain(start..self.cursor);
         self.cursor = start;
         self.snap();
@@ -128,25 +162,52 @@ impl Composer {
 
     /// Retain only the lines around the cursor, even after a large paste.
     pub fn lines(&self, width: usize, rows: usize) -> (Vec<String>, (usize, usize)) {
+        let mut layout = self.layout.take();
+        if width != layout.width {
+            layout.width = width;
+            layout.starts.clear();
+        }
+        // Back up enough rows to fill the viewport even at EOF.
+        let blocks = layout
+            .starts
+            .partition_point(|&start| start <= self.cursor)
+            .saturating_sub(rows.div_ceil(STRIDE));
+        let first = if blocks == 0 {
+            0
+        } else {
+            layout.starts[blocks - 1]
+        };
+        let mut visual_row = blocks * STRIDE;
         let mut lines = std::collections::VecDeque::new();
         let mut line = String::new();
         let mut col = 0;
         let mut cursor = None;
-        for (i, g) in self
-            .text
+        for (i, g) in self.text[first..]
             .grapheme_indices(true)
+            .map(|(i, g)| (first + i, g))
             .chain(std::iter::once((self.text.len(), "")))
         {
             let w = cells(g);
-            if col + w > width || (col == width && i == self.cursor) {
+            if g != "\n" && (col + w > width || (col == width && g.is_empty())) {
                 lines.push_back(std::mem::take(&mut line));
+                visual_row += 1;
+                if !g.is_empty() {
+                    layout.advance(visual_row, i);
+                }
                 col = 0;
             }
             if i == self.cursor {
-                cursor = Some((lines.len(), col));
+                // A full line followed by a newline advances exactly once.
+                cursor = Some(if col == width {
+                    (lines.len() + 1, 0)
+                } else {
+                    (lines.len(), col)
+                });
             }
             if g == "\n" {
                 lines.push_back(std::mem::take(&mut line));
+                visual_row += 1;
+                layout.advance(visual_row, i + 1);
                 col = 0;
             } else if g == "\t" {
                 line.push_str("  ");
@@ -165,6 +226,7 @@ impl Composer {
                 }
             }
         }
+        self.layout.set(layout);
         lines.push_back(line);
         let (row, col) = cursor.unwrap_or_default();
         let offset = row
@@ -179,4 +241,57 @@ impl Composer {
 
 fn cells(g: &str) -> usize {
     if g == "\t" { 2 } else { g.width() }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn full_row_and_newline_advance_once() {
+        let mut draft = Composer::default();
+        for first in ["12345678", "中文🙂ab"] {
+            draft.set(&format!("{first}\nx"));
+            draft.cursor = first.len();
+            let (lines, cursor) = draft.lines(8, 3);
+            assert_eq!(lines, [first, "x"]);
+            assert_eq!(cursor, (1, 0));
+            draft.right();
+            draft.right();
+            assert_eq!(draft.lines(8, 3).1, (1, 1));
+        }
+    }
+
+    #[test]
+    fn warm_layout_matches_cold_after_edits_and_resize() {
+        let mut draft = Composer::default();
+        draft.set(&"测试👩‍💻e\u{301}\tA\n12345678\n".repeat(50));
+        let check = |d: &Composer, width| {
+            let cold = Composer {
+                text: d.text.clone(),
+                cursor: d.cursor,
+                ..Default::default()
+            };
+            assert_eq!(d.lines(width, 8), cold.lines(width, 8));
+        };
+        for width in [8, 15, 5, 80] {
+            check(&draft, width);
+            for s in ["👩", "\u{200d}", "💻", "\n", "e", "\u{301}", "中"] {
+                draft.insert(s);
+                check(&draft, width);
+            }
+            for _ in 0..10 {
+                draft.backspace();
+                check(&draft, width);
+            }
+            for _ in 0..15 {
+                draft.vertical(true);
+                check(&draft, width);
+            }
+            draft.delete();
+            check(&draft, width);
+            draft.cursor = draft.text.len();
+            check(&draft, width);
+        }
+    }
 }
