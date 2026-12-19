@@ -400,6 +400,8 @@ jobs:
             sudo xcode-select -s "$xcode/Contents/Developer"
           fi
           sudo xcodebuild -runFirstLaunch
+          # Newer runner images ship Xcode without the Metal toolchain the app's shaders need.
+          xcrun metal --version >/dev/null 2>&1 || xcodebuild -downloadComponent MetalToolchain
           xcodebuild -version
           swift --version
 
