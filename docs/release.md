@@ -94,6 +94,7 @@ file:
 | `apps/ios/Senate.xcodeproj/project.xcproj` | `"MARKETING_VERSION"` (generated from `Cargo.toml` by `apps/ios/scripts/make-project.sh`, and checked in) |
 | `README.md` | the Version column of the crate table |
 | `Cargo.lock` | `cargo update -w` |
+| `examples/*/Cargo.lock` | the Senate crates each example uses by path |
 
 `scripts/deploy/bump-version.sh --check` says the version and fails when a place
 states another one; the test `release_version` runs it with the workspace

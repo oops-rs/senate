@@ -18,6 +18,7 @@
 #                             "MARKETING_VERSION" (apps/ios/scripts/make-project.sh
 #                             writes it from Cargo.toml; checked in)
 #   README.md                 the Version column of the crate table
+#   examples/*/Cargo.lock     the workspace crates the examples use by path
 #
 # It edits files and lock files only. It never commits, tags, pushes or
 # publishes: those are done by hand, on the owner's word.
@@ -122,6 +123,12 @@ echo "bump-version.sh: $current -> $new in $(places | wc -l | tr -d ' ') places"
 
 if [ "$lock" = 1 ]; then
   (cd "$root" && cargo update -w)
+  # The examples are workspaces of their own that use Senate's crates by
+  # path; reading their metadata moves only those crates' versions.
+  for manifest in "$root"/examples/*/Cargo.toml; do
+    [ -f "$manifest" ] || continue
+    cargo metadata --format-version 1 --manifest-path "$manifest" > /dev/null
+  done
   echo "bump-version.sh: the lock file refreshed"
 fi
 echo "bump-version.sh: nothing is committed. Next: docs/release.md, from \"Commit\"."
