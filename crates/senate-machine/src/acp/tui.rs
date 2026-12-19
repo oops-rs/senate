@@ -29,6 +29,10 @@ pub enum Input {
     Event(AcpEvent),
     /// The senator this session is seated as.
     Senator(String),
+    /// The daemon's delivery won admission before a local submission.
+    Deferred(String),
+    /// A verified push was refused as busy. No delivery has been accepted.
+    Waiting,
     /// An admitted prompt, projected using the boundaries known to the adapter.
     Prompt {
         origin: PromptOrigin,
@@ -50,6 +54,7 @@ const LOCAL_COMMANDS: &[(&str, &str)] = &[
     ("/mode", "switch the agent's mode: /mode <id>"),
     ("/config", "change a session setting: /config <id> <value>"),
     ("/thoughts", "show thoughts in full, or collapse them again"),
+    ("/clear-queue", "discard waiting prompts"),
     ("/cancel", "cancel the running turn"),
     ("/help", "list commands and keys"),
     ("/quit", "end the session"),
@@ -201,7 +206,12 @@ impl Asking {
 /// Everything shown, independent of the terminal.
 pub struct View {
     width: usize,
+    locale: senate_core::Locale,
     color: bool,
+    sending: bool,
+    waiting: bool,
+    queue: VecDeque<String>,
+    draft: Option<Composer>,
     /// Lines ready for the scrollback, oldest first.
     committed: VecDeque<String>,
     reply: String,
@@ -232,108 +242,9 @@ pub struct View {
 const MAX_INPUT: usize = 256 * 1024;
 const HISTORY_LIMIT: usize = 64;
 
-#[derive(Default)]
-struct Composer {
-    text: Vec<char>,
-    cursor: usize,
-    overflow: bool,
-}
-
-impl Composer {
-    fn string(&self) -> String {
-        self.text.iter().collect()
-    }
-
-    fn set(&mut self, text: &str) {
-        self.overflow = text.len() > MAX_INPUT;
-        self.text = text.chars().take(MAX_INPUT).collect();
-        self.cursor = self.text.len();
-    }
-
-    fn insert(&mut self, text: &str) {
-        for ch in text.chars() {
-            let ch = if ch == '\r' { '\n' } else { ch };
-            if ch != '\n' && ch != '\t' && ch.is_control() {
-                continue;
-            }
-            if self.text.len() == MAX_INPUT {
-                self.overflow = true;
-                return;
-            }
-            self.text.insert(self.cursor, ch);
-            self.cursor += 1;
-        }
-    }
-
-    fn backspace(&mut self) {
-        if self.cursor > 0 {
-            self.cursor -= 1;
-            self.text.remove(self.cursor);
-        }
-    }
-
-    fn delete(&mut self) {
-        if self.cursor < self.text.len() {
-            self.text.remove(self.cursor);
-        }
-    }
-
-    fn line_start(&self) -> usize {
-        self.text[..self.cursor]
-            .iter()
-            .rposition(|ch| *ch == '\n')
-            .map_or(0, |at| at + 1)
-    }
-
-    fn line_end(&self) -> usize {
-        self.text[self.cursor..]
-            .iter()
-            .position(|ch| *ch == '\n')
-            .map_or(self.text.len(), |at| self.cursor + at)
-    }
-
-    fn delete_word(&mut self) {
-        let mut at = self.cursor;
-        while at > 0 && self.text[at - 1].is_whitespace() {
-            at -= 1;
-        }
-        while at > 0 && !self.text[at - 1].is_whitespace() {
-            at -= 1;
-        }
-        self.text.drain(at..self.cursor);
-        self.cursor = at;
-    }
-
-    /// Move to the same column one line up (`-1`) or down (`1`); `false`
-    /// when there is no such line.
-    fn vertical(&mut self, direction: i32) -> bool {
-        let start = self.line_start();
-        let column = self.cursor - start;
-        if direction < 0 {
-            if start == 0 {
-                return false;
-            }
-            let previous_end = start - 1;
-            let previous_start = self.text[..previous_end]
-                .iter()
-                .rposition(|ch| *ch == '\n')
-                .map_or(0, |at| at + 1);
-            self.cursor = previous_start + column.min(previous_end - previous_start);
-        } else {
-            let end = self.line_end();
-            if end == self.text.len() {
-                return false;
-            }
-            let next_start = end + 1;
-            let next_end = self.text[next_start..]
-                .iter()
-                .position(|ch| *ch == '\n')
-                .map_or(self.text.len(), |at| next_start + at);
-            self.cursor = next_start + column.min(next_end - next_start);
-        }
-        true
-    }
-}
+mod composer;
+use composer::Composer;
+const QUEUE_LIMIT: usize = 8;
 
 /// What a key asks the session loop to do.
 #[derive(Debug)]
@@ -356,7 +267,12 @@ impl PartialEq for Action {
 impl View {
     pub fn new(width: usize, color: bool, policy: String) -> Self {
         Self {
-            width: width.max(20),
+            width: width.clamp(4, 4096),
+            locale: senate_core::Locale::En,
+            sending: false,
+            waiting: false,
+            queue: VecDeque::new(),
+            draft: None,
             color,
             committed: VecDeque::new(),
             reply: String::new(),
@@ -385,7 +301,7 @@ impl View {
     }
 
     pub fn resize(&mut self, width: usize) {
-        self.width = width.max(20);
+        self.width = width.clamp(4, 4096);
     }
 
     pub fn is_closed(&self) -> bool {
@@ -551,6 +467,11 @@ impl View {
 
     pub fn on_input(&mut self, input: Input) {
         match input {
+            Input::Waiting => self.waiting = true,
+            Input::Deferred(text) => {
+                self.sending = false;
+                self.queue.push_front(text);
+            }
             Input::Prompt { origin, items } => self.begin(origin, items),
             Input::Senator(name) => {
                 self.flush_streams();
@@ -563,7 +484,11 @@ impl View {
         }
     }
 
-    fn begin(&mut self, _origin: PromptOrigin, items: Vec<TimelineKind>) {
+    fn begin(&mut self, origin: PromptOrigin, items: Vec<TimelineKind>) {
+        if origin == PromptOrigin::Person {
+            self.sending = false;
+        }
+        self.waiting = false;
         self.flush_streams();
         self.turn_started = Some(Instant::now());
         self.commit(String::new());
@@ -705,6 +630,9 @@ impl View {
                     .turn_started
                     .take()
                     .map_or(0, |started| started.elapsed().as_secs());
+                if error.is_some() || stop_reason != Some(StopReason::EndTurn) {
+                    self.discard_queue();
+                }
                 if let Some(error) = error {
                     self.commit(self.style(RED, &format!("Turn failed: {}", sanitize(&error))));
                 } else if stop_reason == Some(StopReason::Cancelled) {
@@ -770,6 +698,10 @@ impl View {
             }
             AcpEvent::Closed { error } => {
                 self.flush_streams();
+                self.asking.clear();
+                self.turn_started = None;
+                self.sending = false;
+                self.discard_queue();
                 match error {
                     Some(error) => self
                         .commit(self.style(RED, &format!("The agent ended: {}", sanitize(&error)))),
@@ -782,6 +714,20 @@ impl View {
 
     fn status_line(&self) -> String {
         let mut parts = Vec::new();
+        if !self.queue.is_empty() {
+            parts.push(format!(
+                "{} {}",
+                self.queue.len(),
+                self.locale.pick("排队中", "queued")
+            ));
+        }
+        if self.waiting {
+            parts.push(
+                self.locale
+                    .pick("Senate 待处理", "Senate waiting")
+                    .to_owned(),
+            );
+        }
         match self.turn_started {
             Some(started) => {
                 let spinner = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
@@ -795,7 +741,10 @@ impl View {
                     ),
                 ));
             }
-            None => parts.push(self.style(GREEN, "● ready")),
+            None if self.sending => {
+                parts.push(self.style(YELLOW, self.locale.pick("发送中", "sending")))
+            }
+            None => parts.push(self.style(GREEN, self.locale.pick("● 就绪", "● ready"))),
         }
         if let Some(agent) = &self.agent {
             parts.push(agent.clone());
@@ -896,16 +845,16 @@ impl View {
             }
         }
         // Slash command suggestions.
-        let typed = self.composer.string();
+        let typed = &self.composer.text;
         if typed.starts_with('/') && !typed.contains(char::is_whitespace) {
-            for (name, about) in self.suggestions(&typed).into_iter().take(6) {
+            for (name, about) in self.suggestions(typed).into_iter().take(6) {
                 let line = format!("  {} {}", self.style(CYAN, &name), self.style(DIM, &about));
                 lines.push(clip(&line, width));
             }
         }
         lines.push(self.style(DIM, &"─".repeat(width)));
         let composer_top = lines.len();
-        let (text_lines, cursor) = self.composer_lines(width);
+        let (text_lines, cursor) = self.composer_lines(width, max_rows.saturating_sub(2).min(8));
         lines.extend(text_lines);
         lines.push(self.status_line());
         if self.quit_armed {
@@ -921,73 +870,30 @@ impl View {
         (lines, cursor)
     }
 
-    fn composer_lines(&self, width: usize) -> (Vec<String>, (usize, usize)) {
-        let prompt = "› ";
-        let inner = width.saturating_sub(2).max(1);
-        let mut lines = Vec::new();
-        let mut row = 0;
-        let mut col = 0;
-        let mut current = String::new();
-        let mut used = 0;
-        let mut cursor = (0, 2);
-        for (index, ch) in self.composer.text.iter().enumerate() {
-            if index == self.composer.cursor {
-                cursor = (row, 2 + col);
-            }
-            if *ch == '\n' {
-                lines.push(std::mem::take(&mut current));
-                row += 1;
-                col = 0;
-                used = 0;
-                continue;
-            }
-            let w = ch.width().unwrap_or(0);
-            if used + w > inner {
-                lines.push(std::mem::take(&mut current));
-                row += 1;
-                col = 0;
-                used = 0;
-            }
-            current.push(*ch);
-            used += w;
-            col += w;
-        }
-        if self.composer.cursor == self.composer.text.len() {
-            if col >= inner {
-                lines.push(std::mem::take(&mut current));
-                row += 1;
-                col = 0;
-            }
-            cursor = (row, 2 + col);
-        }
-        lines.push(current);
-        let out = lines
-            .into_iter()
-            .enumerate()
-            .map(|(index, line)| {
-                if index == 0 {
-                    format!("{}{line}", self.style(BOLD, prompt))
-                } else {
-                    format!("  {line}")
-                }
-            })
-            .collect::<Vec<_>>();
+    fn composer_lines(&self, width: usize, rows: usize) -> (Vec<String>, (usize, usize)) {
+        let prompt = self.style(BOLD, "› ");
         if self.composer.text.is_empty() {
-            let hint = if self.turn_started.is_some() {
-                "Type ahead; it is sent once the turn ends"
+            let hint = if self.busy() {
+                self.locale.pick(
+                    "按 Enter 排队，Esc 取消当前任务",
+                    "Enter queues · Esc cancels",
+                )
             } else {
-                "Ask the agent, or / for commands"
+                self.locale.pick(
+                    "输入问题，或按 / 查看命令",
+                    "Ask the agent, or / for commands",
+                )
             };
             return (
-                vec![format!(
-                    "{}{}",
-                    self.style(BOLD, prompt),
-                    self.style(DIM, hint)
-                )],
+                vec![clip(&format!("{prompt}{}", self.style(DIM, hint)), width)],
                 (0, 2),
             );
         }
-        (out, cursor)
+        let (mut lines, (row, col)) = self.composer.lines(width - 2, rows.max(1));
+        for (i, line) in lines.iter_mut().enumerate() {
+            line.insert_str(0, if i == 0 { &prompt } else { "  " });
+        }
+        (lines, (row, col + 2))
     }
 
     fn suggestions(&self, typed: &str) -> Vec<(String, String)> {
@@ -1011,7 +917,34 @@ impl View {
 
     /// Whether a turn runs.
     pub fn busy(&self) -> bool {
-        self.turn_started.is_some()
+        self.sending || self.turn_started.is_some()
+    }
+
+    fn discard_queue(&mut self) {
+        if !self.queue.is_empty() {
+            self.queue.clear();
+            self.commit(
+                self.locale
+                    .pick(
+                        "已清空队列，可用 ↑ 找回提示。",
+                        "Queue cleared. Recall prompts with ↑.",
+                    )
+                    .into(),
+            );
+        }
+    }
+
+    fn next_prompt(&mut self) -> Option<AcpCommand> {
+        if self.busy() || self.closed || !self.asking.is_empty() || self.replaying {
+            return None;
+        }
+        let text = self.queue.pop_front()?;
+        self.sending = true;
+        Some(AcpCommand::Prompt {
+            text,
+            origin: PromptOrigin::Person,
+            reply: None,
+        })
     }
 
     fn submit(&mut self) -> Action {
@@ -1020,7 +953,7 @@ impl View {
             self.commit("Input too long. Prompt discarded.".into());
             return Action::None;
         }
-        let text = self.composer.string();
+        let text = self.composer.text.clone();
         let trimmed = text.trim();
         if trimmed.is_empty() {
             return Action::None;
@@ -1051,6 +984,10 @@ impl View {
                         "collapsed"
                     };
                     self.commit(self.style(DIM, &format!("Thoughts are {state}.")));
+                    Some(Action::None)
+                }
+                "clear-queue" => {
+                    self.discard_queue();
                     Some(Action::None)
                 }
                 "cancel" => Some(Action::Send(AcpCommand::Cancel)),
@@ -1130,21 +1067,29 @@ impl View {
                 return action;
             }
         }
-        if self.busy() {
-            // Keep it for after the turn; Senate refuses busy sessions too.
-            self.commit(self.style(
-                DIM,
-                "A turn is running: press Enter again once it ends, or Esc to cancel it.",
-            ));
+        if self.queue.len() + usize::from(self.sending) >= QUEUE_LIMIT {
+            self.commit(
+                self.locale
+                    .pick("队列已满，草稿已保留。", "Queue full. Draft retained.")
+                    .into(),
+            );
             return Action::None;
         }
         self.remember(&text);
         self.composer = Composer::default();
-        Action::Send(AcpCommand::Prompt {
-            text,
-            origin: PromptOrigin::Person,
-            reply: None,
-        })
+        self.queue.push_back(text);
+        if let Some(command) = self.next_prompt() {
+            Action::Send(command)
+        } else {
+            self.commit(self.style(
+                DIM,
+                self.locale.pick(
+                    "已排队 · /clear-queue 清空",
+                    "Queued · /clear-queue to discard",
+                ),
+            ));
+            Action::None
+        }
     }
 
     fn remember(&mut self, text: &str) {
@@ -1155,6 +1100,7 @@ impl View {
             self.history.push(text.to_owned());
         }
         self.history_at = None;
+        self.draft = None;
     }
 
     fn plain_answer(&mut self, seen: Option<u64>, index: usize) -> Action {
@@ -1249,20 +1195,20 @@ impl View {
             Key::Enter => return self.submit(),
             Key::Backspace => self.composer.backspace(),
             Key::Delete => self.composer.delete(),
-            Key::Left => self.composer.cursor = self.composer.cursor.saturating_sub(1),
-            Key::Right => {
-                self.composer.cursor = (self.composer.cursor + 1).min(self.composer.text.len())
-            }
+            Key::Left => self.composer.left(),
+            Key::Right => self.composer.right(),
             Key::Home | Key::CtrlA => self.composer.cursor = self.composer.line_start(),
             Key::End | Key::CtrlE => self.composer.cursor = self.composer.line_end(),
             Key::CtrlU => {
                 let start = self.composer.line_start();
-                self.composer.text.drain(start..self.composer.cursor);
-                self.composer.cursor = start;
+                self.composer.erase_to(start);
             }
             Key::CtrlW => self.composer.delete_word(),
             Key::Up => {
-                if !self.composer.vertical(-1) && !self.history.is_empty() {
+                if !self.composer.vertical(true) && !self.history.is_empty() {
+                    if self.history_at.is_none() {
+                        self.draft = Some(std::mem::take(&mut self.composer));
+                    }
                     let at = self
                         .history_at
                         .map_or(self.history.len() - 1, |at| at.saturating_sub(1));
@@ -1272,7 +1218,7 @@ impl View {
                 }
             }
             Key::Down => {
-                if !self.composer.vertical(1)
+                if !self.composer.vertical(false)
                     && let Some(at) = self.history_at
                 {
                     if at + 1 < self.history.len() {
@@ -1281,15 +1227,15 @@ impl View {
                         self.composer.set(&text);
                     } else {
                         self.history_at = None;
-                        self.composer = Composer::default();
+                        self.composer = self.draft.take().unwrap_or_default();
                     }
                 }
             }
             Key::Tab => {
-                let typed = self.composer.string();
+                let typed = &self.composer.text;
                 if typed.starts_with('/')
                     && !typed.contains(char::is_whitespace)
-                    && let Some((name, _)) = self.suggestions(&typed).into_iter().next()
+                    && let Some((name, _)) = self.suggestions(typed).into_iter().next()
                 {
                     self.composer.set(&format!("{name} "));
                 }
@@ -1649,6 +1595,12 @@ impl Output {
     }
 }
 
+fn terminal_locale() -> senate_core::Locale {
+    crate::paths::Paths::from_env().map_or(senate_core::Locale::En, |p| {
+        crate::BridgeConfig::locale_at(&p.config())
+    })
+}
+
 /// Run the TUI on the process's terminal until the person quits or the
 /// agent ends. Prompts and answers go out on `commands`.
 #[cfg(unix)]
@@ -1661,6 +1613,7 @@ pub async fn run(
     let (width, mut rows) = terminal_size();
     let color = std::env::var_os("NO_COLOR").is_none_or(|value| value.is_empty());
     let mut view = View::new(width, color, policy);
+    view.locale = terminal_locale();
     let mut drawn = Drawn::default();
     let stdout = Output::stdout();
     // Bracketed paste on; a kitty-protocol terminal reports Shift+Enter.
@@ -1704,6 +1657,9 @@ pub async fn run(
                 view.resize(width);
                 rows = height;
             }
+        }
+        if !quit && let Some(command) = view.next_prompt() {
+            commands.send(command).await?;
         }
         let frame = frame(&mut view, &mut drawn, rows);
         stdout.write(frame).await?;
@@ -1772,6 +1728,7 @@ pub async fn run_plain(
     policy: String,
 ) -> anyhow::Result<()> {
     let mut view = View::new(100, false, policy);
+    view.locale = terminal_locale();
     let (lines_send, mut lines) = mpsc::channel(16);
     let (displayed, at_input) = tokio::sync::watch::channel((0u64, None));
     std::thread::spawn(move || {
@@ -1822,6 +1779,9 @@ pub async fn run_plain(
                 // Stdin closing alone ends nothing: Senate can still deliver.
                 None => stdin_open = false,
             },
+        }
+        if let Some(command) = view.next_prompt() {
+            commands.send(command).await?;
         }
         let frame = view
             .take_committed()
@@ -1953,7 +1913,75 @@ mod tests {
         assert_eq!(origin, PromptOrigin::Person);
         // History comes back with Up.
         view.on_key(Key::Up);
-        assert_eq!(view.composer.string(), "first\nsecond");
+        assert_eq!(view.composer.text, "first\nsecond");
+    }
+
+    #[test]
+    fn typeahead_survives_a_host_race_and_only_normal_completion_advances_it() {
+        let mut v = view();
+        typed(&mut v, "first");
+        assert!(matches!(
+            v.on_key(Key::Enter),
+            Action::Send(AcpCommand::Prompt { .. })
+        ));
+        typed(&mut v, "second");
+        assert_eq!(v.on_key(Key::Enter), Action::None);
+        v.on_event(AcpEvent::TurnStarted {
+            turn: 1,
+            origin: PromptOrigin::Host,
+            text: "work".into(),
+        });
+        v.on_input(Input::Deferred("first".into()));
+        assert!(v.next_prompt().is_none());
+        assert!(!v.take_committed().join("").contains("first"));
+        v.on_event(AcpEvent::TurnEnded {
+            turn: 1,
+            stop_reason: Some(StopReason::EndTurn),
+            error: None,
+        });
+        assert!(matches!(v.next_prompt(), Some(AcpCommand::Prompt {text,..}) if text=="first"));
+        assert!(v.next_prompt().is_none());
+        v.on_event(AcpEvent::TurnStarted {
+            turn: 2,
+            origin: PromptOrigin::Person,
+            text: "first".into(),
+        });
+        v.on_event(AcpEvent::UserMessage {
+            text: "first".into(),
+        });
+        v.on_event(AcpEvent::TurnEnded {
+            turn: 2,
+            stop_reason: Some(StopReason::Cancelled),
+            error: None,
+        });
+        assert!(v.next_prompt().is_none());
+        let output = v.take_committed().join("");
+        assert_eq!(output.matches("first").count(), 1);
+        assert!(!output.contains("second"));
+    }
+
+    #[test]
+    fn edits_clusters_and_keeps_the_cursor_visible_when_resized() {
+        let mut v = view();
+        v.remember("prior");
+        v.on_key(Key::Paste("中👩‍💻e\u{301}".into()));
+        v.on_key(Key::Left);
+        v.on_key(Key::Backspace);
+        assert_eq!(v.composer.text, "中e\u{301}");
+        v.on_key(Key::Up);
+        v.on_key(Key::Down);
+        assert_eq!(v.composer.text, "中e\u{301}");
+        v.on_key(Key::Delete);
+        v.on_key(Key::Paste("\nrow".repeat(50)));
+        for _ in 0..50 {
+            v.on_key(Key::Up);
+        }
+        for width in [10, 40, 5] {
+            v.resize(width);
+            let (lines, (row, col)) = v.live(5);
+            assert!(lines[row].contains('中'));
+            assert!(col < width);
+        }
     }
 
     #[test]

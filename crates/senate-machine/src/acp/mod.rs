@@ -637,6 +637,7 @@ pub async fn run(paths: &Paths, cwd: &Path, options: Options) -> anyhow::Result<
     let mut context: Option<String> = None;
     let mut handoff_bytes = 0;
     let mut submitted = None;
+    let mut waiting_shown = false;
     let mut registered = false;
     let mut incarnation: u64 = 0;
     let mut active_turn: Option<u64> = None;
@@ -689,6 +690,7 @@ pub async fn run(paths: &Paths, cwd: &Path, options: Options) -> anyhow::Result<
                     {
                         anyhow::ensure!(*turn == number, "unexpected ACP turn");
                         active_turn = Some(*turn);
+                        waiting_shown = false;
                         if let Some(transcript) = &mut transcript {
                             transcript.prompt(text, parts);
                         }
@@ -833,8 +835,14 @@ pub async fn run(paths: &Paths, cwd: &Path, options: Options) -> anyhow::Result<
                             return Ok(());
                         }
                         Some(AcpCommand::Prompt { text, origin, reply }) => {
-                            if registered
-                                && let Ok(refresh) = registration.refresh(HookEvent::UserPromptSubmit).await
+                            if active_turn.is_some() {
+                                show(tui::Input::Deferred(text))?;
+                                if let Some(reply) = reply {
+                                    let _ = reply.send(Err(PromptRefused::Busy));
+                                }
+                                continue;
+                            }
+                            if let Ok(refresh) = registration.refresh(HookEvent::UserPromptSubmit).await
                                 && let Some(new) = refresh.context
                             {
                                 context = Some(with_context(context.as_deref(), &new));
@@ -848,6 +856,8 @@ pub async fn run(paths: &Paths, cwd: &Path, options: Options) -> anyhow::Result<
                                 }));
                                 context = None;
                                 active_turn = Some(turn);
+                            } else if matches!(outcome, Err(PromptRefused::Busy)) {
+                                show(tui::Input::Deferred(text))?;
                             }
                             if let Some(reply) = reply {
                                 let _ = reply.send(outcome);
@@ -900,7 +910,11 @@ pub async fn run(paths: &Paths, cwd: &Path, options: Options) -> anyhow::Result<
                             }
                             if push.session_id != session_id {
                                 Receipt::WrongSession
-                            } else if active_turn.is_some() || !registered {
+                            } else if active_turn.is_some() {
+                                if !waiting_shown {
+                                    show(tui::Input::Waiting)?;
+                                    waiting_shown = true;
+                                }
                                 Receipt::Busy
                             } else {
                                 // Acceptance is the handoff to the agent:
