@@ -247,9 +247,14 @@ async fn one_engine_across_processes() {
         return;
     }
     let home = tempfile::tempdir().unwrap();
-    let mut child = Command::new(std::env::current_exe().unwrap())
+    let mut child = Command::new(std::env::current_exe().unwrap());
+    child.env_clear();
+    // Windows sockets do not start in a process without SystemRoot.
+    if let Some(root) = std::env::var_os("SystemRoot") {
+        child.env("SystemRoot", root);
+    }
+    let mut child = child
         .args(["--exact", "one_engine_across_processes", "--nocapture"])
-        .env_clear()
         .env("HOME", home.path())
         .env("SENATE_HOME", home.path())
         .env("TMPDIR", home.path())
