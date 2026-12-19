@@ -1,0 +1,2 @@
+# Test snapshots compare byte for byte: keep them LF on every checkout.
+**/snapshots/*.txt text eol=lf
