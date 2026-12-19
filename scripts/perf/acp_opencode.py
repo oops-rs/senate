@@ -46,7 +46,7 @@ class Provider(BaseHTTPRequestHandler):
                 self.chunk(delta, stop)
             self.wfile.write(b"data: [DONE]\n\n")
             return
-        for part in ["Fixture ", "response 你好", ""]:
+        for part in self.server.parts + [""]:
             self.chunk({"content": part}, None if part else "stop")
         self.wfile.write(b"data: [DONE]\n\n")
 
@@ -59,7 +59,7 @@ class Provider(BaseHTTPRequestHandler):
         self.wfile.write(f"data: {json.dumps(event)}\n\n".encode())
 
 
-def run(fx, binary, port, terminal, refuse_tool):
+def run(fx, binary, server, terminal, refuse_tool):
     fx.home.mkdir()
     fx.work.mkdir()
     fx.senate_home.mkdir(mode=0o700)
@@ -68,7 +68,7 @@ def run(fx, binary, port, terminal, refuse_tool):
         '[notify]\ndesktop=false\n')
     config = {"enabled_providers": ["loop"], "model": "loop/demo", "small_model": "loop/demo",
               "provider": {"loop": {"name": "Loop", "npm": "@ai-sdk/openai-compatible",
-                                    "options": {"baseURL": f"http://127.0.0.1:{port}/v1", "apiKey": "fixture"},
+                                    "options": {"baseURL": f"http://127.0.0.1:{server.server_port}/v1", "apiKey": "fixture"},
                                     "models": {"demo": {"name": "Demo"}}}}}
     if refuse_tool:
         config["permission"] = {"bash": "ask"}
@@ -121,15 +121,19 @@ def run(fx, binary, port, terminal, refuse_tool):
             try:
                 until("senate acp")
                 if resume:
-                    assert "resumed" in output.decode()
+                    assert b"resumed" in output
                 output = b""
                 send("/config")
                 until("model = loop/demo")
                 send("/config mode plan")
                 output = b""
+                start = time.monotonic()
                 send("second prompt" if resume else "first prompt")
+                until("Fixture response 你好")
+                first = time.monotonic() - start
                 until("Done in")
-                assert "Fixture response 你好" in output.decode()
+                elapsed = time.monotonic() - start
+                print(f"resume={resume} first={first:.4f}s end={elapsed:.4f}s bytes={len(output)}")
                 if resume and refuse_tool:
                     output = b""
                     send("request the fixture tool")
@@ -139,7 +143,7 @@ def run(fx, binary, port, terminal, refuse_tool):
                     assert deny, output
                     os.write(writer, deny.group(1) + (b"" if terminal else b"\n"))
                     until("Done in")
-                    assert "✗ Reject" in output.decode()
+                    assert "✗ Reject".encode() in output
                 send("/quit")
                 assert child.wait(timeout=10) == 0
             finally:
@@ -149,7 +153,7 @@ def run(fx, binary, port, terminal, refuse_tool):
                 if terminal:
                     os.close(reader)
         records = [json.loads(line) for line in (fx.senate_home / "acp/fixture.jsonl").read_text().splitlines()]
-        assert [r["text"] for r in records if r["type"] == "assistant"] == ["Fixture response 你好"] * 2
+        assert [r["text"] for r in records if r["type"] == "assistant"] == ["".join(server.parts)] * 2
         prompts = [r for r in records if r["type"] == "user"]
         assert len(prompts) == 2 + int(refuse_tool)
         assert prompts[0]["text"].endswith("first prompt") and prompts[1]["text"].endswith("second prompt")
@@ -165,12 +169,16 @@ if __name__ == "__main__":
     parser.add_argument("opencode", type=Path)
     parser.add_argument("--terminal", action="store_true", help="exercise the interactive PTY frontend")
     parser.add_argument("--refuse-tool", action="store_true", help="also refuse one synthetic shell tool")
+    parser.add_argument("--stream-code", action="store_true", help="stream 96 different lines of Rust")
     parser.add_argument("--bin", type=Path, default=Path("target/debug"))
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(dir="/tmp") as root, ThreadingHTTPServer(("127.0.0.1", 0), Provider) as server:
+        server.parts = ["Fixture ", "response 你好"]
+        if args.stream_code:
+            server.parts += ["\n\n```rust\n"] + [f"let value_{i} = {i}; // 测试\n" for i in range(96)] + ["```"]
         threading.Thread(target=server.serve_forever, daemon=True).start()
         try:
-            run(bench.Fixture(Path(root), args.bin.resolve()), args.opencode.resolve(), server.server_port,
+            run(bench.Fixture(Path(root), args.bin.resolve()), args.opencode.resolve(), server,
                 args.terminal, args.refuse_tool)
         finally:
             server.shutdown()
