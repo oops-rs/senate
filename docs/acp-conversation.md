@@ -235,3 +235,146 @@ uses a disposable local daemon and an HTTP fixture bound to loopback.
 
 See the [interactive controls](acp-migration.md#interactive-controls) and
 [recorded terminal frames](acp-frames.md).
+
+## Manual acceptance
+
+Build both debug binaries. Point the script at a trusted OpenCode executable
+that supports `acp --pure`. It creates temporary homes and a work directory,
+uses an empty environment apart from the fixture settings and PATH, and
+serves a synthetic OpenAI-compatible chat response on `127.0.0.1`. It
+requires neither an account nor a model. It starts no installed service.
+
+```sh
+cargo build --locked -p senate -p senated --bin senate --bin senated
+agent=$(command -v opencode)
+"$agent" --version
+"$agent" acp --help
+python3 -B scripts/perf/acp_opencode.py "$agent" --refuse-tool
+python3 -B scripts/perf/acp_opencode.py "$agent" --terminal --refuse-tool
+python3 -B scripts/perf/acp_opencode.py "$agent" --terminal --stream-code
+```
+
+For a reproducible Linux x86-64 executable, these commands obtain the
+optional test binary in a temporary directory. Only this installation
+step needs npm registry access. Use its path as `"$agent"` above.
+
+```sh
+fixture=$(mktemp -d)
+npm install --prefix "$fixture" --ignore-scripts --no-audit --no-fund opencode-linux-x64@1.19.6
+agent="$fixture/node_modules/opencode-linux-x64/bin/opencode"
+```
+
+Expect a model and session mode from `/config`, a first reply containing
+`你好`, strict restoration of that conversation, then a second reply.
+The script checks the two exact assistant records and prompt order. With
+`--refuse-tool` a third turn offers a harmless `printf` call. The script
+finds and selects the single-use denial and checks for one failed result.
+The PTY trace uses escaped bytes so it can be saved safely. `--stream-code`
+adds 96 different Rust lines to each answer.
+
+For an optional hands-on check, use a disposable Senate instance with a
+trusted agent configured **only for a local provider**. Review the
+[permission model](acp-migration.md#permissions) first.
+
+1. In a scratch checkout run `senate session acp --agent opencode --permission-mode ask`.
+   Try `/help` and `/config`. Choose only a listed setting. Ask for a short
+   Rust example describing 空路径. Paste several lines, move through an emoji
+   and resize during streaming. Queue another prompt, then try cancelling
+   a separate turn with Esc.
+2. Ask for a harmless command. Check the arguments and scope. Press Enter
+   with no selection, then Esc to refuse. Confirm the tool outcome and
+   recall a draft. Run `/tool` and `/quit`.
+3. Search via `senate session history --search 空路径`. Feed the resulting
+   session ID to `senate session show`. Look for one copy of each admitted
+   prompt and no queued-only text.
+4. With an existing scratch committee named `demo`, use
+   `senate spawn acp --committee demo --alias reviewer --require-resume -- opencode acp`.
+   Compare `senate attach --read-only reviewer` and `senate attach reviewer`
+   from separate terminals. Detach with Ctrl-]. Observe with
+   `senate watch --committee demo`. Submit work from another authorized
+   seat during a turn. Verify that a refused busy delivery creates no
+   historical message and that admitted work retains its sender and thread.
+   Once the session has had no keyboard input for five minutes, stop it
+   with `senate session stop reviewer` and restore it with
+   `senate session resume reviewer`. Check the resumed banner.
+
+These last four steps are a manual checklist. The automated OpenCode run
+exercises standalone load, and the simulated harness covers hosted lifecycle.
+
+## Review and limits
+
+- **Why retain a separate live view?** The persisted reader has no cursor,
+  request IDs or uncommitted chunks. A second full history cache would
+  duplicate native storage. Removing only the prompt boundary loses a
+  quoted envelope's author. The regression test first reproduced this
+  ambiguity, then checked both projections, old records and invalid UTF-8
+  offsets. Prefix instructions stay in the full record for compatibility.
+- **Which parts were simplified?** Tracing `hook_items` ruled out another
+  source of ACP delivery bodies. The adapter needs only a byte offset and
+  origin. The existing envelope parser, Markdown renderer, approval broker,
+  timeline pager and PTY host remain the authoritative implementations.
+  No provider catalog, GUI model or new service is needed.
+- **Ordering and permissions.** One admission slot protects the gap before
+  the first event. If a daemon push wins, the local text remains pending.
+  A terminal may shrink between requests, so approval input is bound to
+  visible choices too. An early pipe reply exposed a gap between flush
+  and frontend scheduling. Publication now occurs in the writer. A truly
+  stale answer is discarded. The default policy has no implicit grant.
+  Approval by a different client still settles through the existing broker.
+- **Retention.** Active assistant text, thoughts and running tools still
+  accumulate until a boundary. A very large unfinished block can cost
+  memory and a final syntax pass. Very large drafts can require a scan to
+  the cursor on layout. The prompt queue and the last 64 local inputs
+  vanish on exit. No synthetic turns are written for lost drafts. Existing
+  durable history and terminal scrollback provide navigation. There is no
+  new full-screen history browser. An unflushed chunk can be lost on a hard
+  kill. Receipt loss can still cause a daemon retry.
+- **Fidelity.** The inline preview uses simple paragraph and fence
+  boundaries. Complex nested Markdown can reflow differently on completion.
+  Terminal width for joined emoji can vary by emulator. Tiny permission
+  screens require resize to choose. ANSI palette choices follow the user's
+  terminal. Some pre-existing notices and tool labels remain in English.
+  Inspection is bounded to the last eight tool snapshots and the content
+  the peer actually exposed. Identical final updates outside this window
+  can repeat. Dedupe is local to the display.
+- **Protocol.** Raw file paths in a prompt are text. The adapter sends
+  no binary attachments. Agentamer's published prompt command accepts one
+  string even when a peer advertises image or embedded-context input.
+  Config selection follows advertised options. Unsupported modes, usage,
+  thoughts or plans cannot be inferred. Generic MCP tools use the peer's
+  labels and content. Capability advertisement alone says nothing about
+  the result of a particular model call.
+
+### Upstream opportunities
+
+Agentamer is the appropriate home for typed multi-block prompt content
+with negotiated input support, stronger provenance on replay if the protocol
+allows it, and explicit late-tool revision semantics. Senate should consume
+those public APIs when available. SINS already owns durable committee
+identity and event replay. Moving display state or a per-session draft there
+would make private keyboard input part of a distributed log. No SINS change
+is needed for this work.
+
+For Senate itself, prioritize an optional local history picker over the
+existing paged Timeline, a streaming Markdown block API inside
+`senate-markdown`, and cross-terminal checks for width, focus and slow
+output. Native harnesses can reuse the same history viewer without giving
+up control of their keyboards.
+
+## Capability and evidence matrix
+
+| Client or harness | What ran | What the evidence supports | Still unverified |
+| --- | --- | --- | --- |
+| Senate view and Timeline | Rust unit tests, VT100 emulator, isolated JSONL | Graphemes, width, paste, resize, busy queue, host race, stale approval input, partial tools, plans and settings, cancellation, origin, old records, late replacement and reset | Behavior in every emulator and physical keyboard layout |
+| Agentamer test ACP peer | Senate CLI, local daemon, hosted PTY, sockets and fake agent | Admission and follow-up after permission, local cancellation, remote one-shot decision, committee delivery and Timeline, pause/restore, checkpoint fallback, strict refusal, saturation and idle replacement | Behavior of a specific paid model |
+| OpenCode 1.19.6 on Linux x86-64 | Real executable, temporary homes, synthetic loopback provider, both pipe and PTY | Protocol 1, model and session mode via config, build/plan options, streamed Unicode replies, native load, replay without repeated JSONL, real tool request and explicit rejection | Other releases, successful real tool execution, account auth, model inference, remote answers to this harness |
+| Pi and agy ACP | No executable installed for the experiment | Generic preset and fallback paths only | Handshake, settings, tools, load and display with either executable |
+| Native Codex, Claude and agy | Existing fixture tests and source review | Same hosting and hook entry points, separate native transcript readers and PTY viewer | Real native sessions and cross-platform UI parity |
+
+The OpenCode initialize response advertised `loadSession`, embedded context,
+image input, HTTP and SSE MCP, and session close, fork, list and resume.
+`session/new` returned config select IDs `model` and `mode`. The loopback
+provider offered `loop/demo`. Only the tested subset above is claimed.
+The protocol fixture is intentionally specific to OpenCode. No such model
+or mode identifiers appear in the generic terminal changes. No inference,
+personal credentials or production histories were used.
