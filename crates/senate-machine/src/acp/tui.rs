@@ -19,7 +19,8 @@ use agentamer::acp::{
     ToolContent, ToolKind, ToolStatus,
 };
 use tokio::sync::mpsc;
-use unicode_width::UnicodeWidthChar;
+use unicode_segmentation::UnicodeSegmentation;
+use unicode_width::UnicodeWidthStr;
 
 /// What the harness tells the front end besides the agent's events.
 // Sent once per event over a channel: boxing would only add an allocation.
@@ -60,46 +61,48 @@ const LOCAL_COMMANDS: &[(&str, &str)] = &[
     ("/quit", "end the session"),
 ];
 
-/// The width of `text` on screen, ignoring escape sequences.
-pub fn visible_width(text: &str) -> usize {
-    let mut width = 0;
-    let mut chars = text.chars().peekable();
-    while let Some(ch) = chars.next() {
-        if ch == '\x1b' {
-            // CSI: ESC [ params final; OSC and others are not used here.
-            if chars.peek() == Some(&'[') {
-                chars.next();
-                for next in chars.by_ref() {
-                    if ('@'..='~').contains(&next) {
-                        break;
-                    }
-                }
-            }
-            continue;
+/// Split only CSI styling emitted by the renderer. Never pass peer escapes
+/// through this function as trusted styles.
+fn spans(mut text: &str) -> impl Iterator<Item = (&str, usize)> {
+    std::iter::from_fn(move || {
+        if text.is_empty() {
+            return None;
         }
-        width += ch.width().unwrap_or(0);
-    }
-    width
+        let style = text.starts_with("\x1b[");
+        let n = if style {
+            text[2..]
+                .find(|c: char| ('@'..='~').contains(&c))
+                .map_or(text.len(), |i| i + 3)
+        } else {
+            text.find("\x1b[").unwrap_or(text.len())
+        };
+        let (span, rest) = text.split_at(n);
+        text = rest;
+        Some((span, if style { 0 } else { span.width() }))
+    })
 }
 
-/// Hard-wrap `text` (no escapes) to `width` columns.
+pub fn visible_width(text: &str) -> usize {
+    spans(text).map(|(_, w)| w).sum()
+}
+
 fn wrap_plain(text: &str, width: usize) -> Vec<String> {
     let width = width.max(1);
     let mut lines = Vec::new();
     for raw in text.split('\n') {
         let mut line = String::new();
         let mut used = 0;
-        for ch in raw.chars() {
-            let ch = if ch == '\t' { ' ' } else { ch };
-            if ch.is_control() {
+        for g in raw.graphemes(true) {
+            let g = if g == "\t" { " " } else { g };
+            if g.chars().any(char::is_control) {
                 continue;
             }
-            let w = ch.width().unwrap_or(0);
-            if used + w > width {
+            let w = g.width();
+            if used > 0 && used + w > width {
                 lines.push(std::mem::take(&mut line));
                 used = 0;
             }
-            line.push(ch);
+            line.push_str(g);
             used += w;
         }
         lines.push(line);
@@ -107,44 +110,44 @@ fn wrap_plain(text: &str, width: usize) -> Vec<String> {
     lines
 }
 
-/// Drop terminal controls an agent's text could carry.
 fn sanitize(text: &str) -> String {
     text.chars()
         .filter(|ch| *ch == '\n' || *ch == '\t' || !ch.is_control())
         .collect()
 }
 
-/// Cut a styled line at `width` visible columns.
+/// Peer-controlled names, paths and labels must occupy one terminal row.
+fn label(text: &str) -> String {
+    text.chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect()
+}
+
 fn clip(line: &str, width: usize) -> String {
     if visible_width(line) <= width {
         return line.to_owned();
     }
     let mut out = String::new();
     let mut used = 0;
-    let mut chars = line.chars().peekable();
-    while let Some(ch) = chars.next() {
-        if ch == '\x1b' {
-            out.push(ch);
-            if chars.peek() == Some(&'[') {
-                out.push(chars.next().unwrap_or('['));
-                for next in chars.by_ref() {
-                    out.push(next);
-                    if ('@'..='~').contains(&next) {
-                        break;
-                    }
+    for (span, cells) in spans(line) {
+        if used + cells < width {
+            out.push_str(span);
+            used += cells;
+        } else {
+            for g in span.graphemes(true) {
+                used += g.width();
+                if used >= width {
+                    break;
                 }
+                out.push_str(g);
             }
-            continue;
-        }
-        let w = ch.width().unwrap_or(0);
-        if used + w > width.saturating_sub(1) {
-            out.push('…');
             break;
         }
-        out.push(ch);
-        used += w;
     }
-    out.push_str(RESET);
+    out.push('…');
+    if out.contains('\x1b') {
+        out.push_str(RESET);
+    }
     out
 }
 
@@ -188,10 +191,22 @@ fn stable_prefix(text: &str) -> usize {
 struct Asking {
     id: u64,
     request: PermissionRequest,
-    selected: usize,
+    selected: Option<usize>,
 }
 
 impl Asking {
+    fn option(&self, i: usize, locale: senate_core::Locale) -> String {
+        use PermissionOptionKind::*;
+        let option = &self.request.options[i];
+        let scope = match option.kind {
+            AllowOnce => locale.pick("允许一次", "allow once"),
+            AllowAlways => locale.pick("持续允许", "always allow"),
+            RejectOnce => locale.pick("拒绝一次", "reject once"),
+            RejectAlways => locale.pick("持续拒绝", "always reject"),
+        };
+        format!("{}. {scope} · {}", i + 1, label(&option.name))
+    }
+
     fn title(&self) -> String {
         // The local host action title includes the literal arguments and paths.
         // A generic tool summary can shorten them or select a different label.
@@ -386,7 +401,7 @@ impl View {
             self.commit_wrapped("  ", DIM, thought.trim());
         } else {
             let first = thought.trim().lines().next().unwrap_or_default().to_owned();
-            let line = format!("✻ Thought for {seconds}s · {first}");
+            let line = format!("✻ Thought for {seconds}s · {}", label(&first));
             let line = clip(&self.style(DIM, &line), self.width);
             self.commit(line);
         }
@@ -402,7 +417,7 @@ impl View {
             ToolStatus::Failed => ("✗", RED),
             _ => ("⏺", GREEN),
         };
-        let title = format!("{} {}", kind_icon(call.kind), sanitize(&call.label()));
+        let title = format!("{} {}", kind_icon(call.kind), label(&call.label()));
         let head = format!("{} {}", self.style(style, mark), self.style(BOLD, &title));
         self.commit(clip(&head, self.width));
         let mut shown = 0;
@@ -413,8 +428,12 @@ impl View {
                     old_text,
                     new_text,
                 } => {
-                    self.commit(clip(&format!("  ⎿ {}", self.style(DIM, path)), self.width));
+                    self.commit(clip(
+                        &format!("  ⎿ {}", self.style(DIM, &label(path))),
+                        self.width,
+                    ));
                     for line in diff_lines(old_text.as_deref().unwrap_or(""), new_text) {
+                        let line = label(&line);
                         if shown >= 16 {
                             break;
                         }
@@ -430,7 +449,7 @@ impl View {
                 ToolContent::Text(text) => {
                     let lines: Vec<&str> = text.trim_end().lines().collect();
                     for line in lines.iter().take(5) {
-                        let line = format!("  ⎿ {}", sanitize(line));
+                        let line = format!("  ⎿ {}", label(line));
                         self.commit(clip(&self.style(DIM, &line), self.width));
                     }
                     if lines.len() > 5 {
@@ -445,7 +464,10 @@ impl View {
             && call.content.is_empty()
         {
             let at = line.map_or_else(|| path.clone(), |line| format!("{path}:{line}"));
-            self.commit(clip(&self.style(DIM, &format!("  ⎿ {at}")), self.width));
+            self.commit(clip(
+                &self.style(DIM, &format!("  ⎿ {}", label(&at))),
+                self.width,
+            ));
         }
     }
 
@@ -456,11 +478,7 @@ impl View {
         self.commit(self.style(BOLD, "Plan"));
         let plan = std::mem::take(&mut self.plan);
         for entry in &plan {
-            let line = format!(
-                "  {} {}",
-                plan_mark(&entry.status),
-                sanitize(&entry.content)
-            );
+            let line = format!("  {} {}", plan_mark(&entry.status), label(&entry.content));
             self.commit(clip(&line, self.width));
         }
     }
@@ -475,6 +493,7 @@ impl View {
             Input::Prompt { origin, items } => self.begin(origin, items),
             Input::Senator(name) => {
                 self.flush_streams();
+                let name = label(&name);
                 self.senator = Some(name.clone());
                 let line =
                     format!("Seated as [{name}]. Senate messages arrive here between turns.");
@@ -539,7 +558,7 @@ impl View {
                 }
                 self.replaying = false;
                 self.replay_banner_shown = false;
-                self.agent = info.agent_name.clone().or(Some("agent".into()));
+                self.agent = Some(label(info.agent_name.as_deref().unwrap_or("agent")));
                 self.modes = info.modes;
                 self.config = info.config_options;
                 let agent = self.agent.clone().unwrap_or_default();
@@ -608,7 +627,7 @@ impl View {
                 if let Some(modes) = &mut self.modes {
                     modes.current_mode_id = mode_id.clone();
                 }
-                self.commit(self.style(DIM, &format!("Mode: {mode_id}")));
+                self.commit(self.style(DIM, &format!("Mode · {}", label(&mode_id))));
             }
             AcpEvent::ConfigOptions { options } => self.config = options,
             AcpEvent::TurnStarted { origin, text, .. } => {
@@ -621,6 +640,7 @@ impl View {
             AcpEvent::TurnEnded {
                 stop_reason, error, ..
             } => {
+                self.asking.clear();
                 self.flush_streams();
                 for call in std::mem::take(&mut self.running) {
                     self.commit_tool(&call);
@@ -634,7 +654,7 @@ impl View {
                     self.discard_queue();
                 }
                 if let Some(error) = error {
-                    self.commit(self.style(RED, &format!("Turn failed: {}", sanitize(&error))));
+                    self.commit(self.style(RED, &format!("Turn failed: {}", label(&error))));
                 } else if stop_reason == Some(StopReason::Cancelled) {
                     self.commit(self.style(YELLOW, "Turn cancelled"));
                 } else if let Some(reason) = stop_reason.filter(|r| *r != StopReason::EndTurn) {
@@ -648,7 +668,7 @@ impl View {
                 self.asking.push_back(Asking {
                     id,
                     request,
-                    selected: 0,
+                    selected: None,
                 });
             }
             AcpEvent::PermissionResolved {
@@ -663,7 +683,7 @@ impl View {
                         .options
                         .iter()
                         .find(|option| &option.option_id == option_id)
-                        .map(|option| (option.kind.allows(), option.name.clone())),
+                        .map(|option| (option.kind.allows(), label(&option.name))),
                     PermissionOutcome::Cancelled => None,
                 };
                 let by_policy = resolver == Resolver::Policy;
@@ -671,12 +691,12 @@ impl View {
                     Resolver::Policy => "by policy".to_owned(),
                     Resolver::Local => "here".to_owned(),
                     Resolver::Remote { actor } => match actor {
-                        Some(actor) => format!("by {actor} from Senate"),
+                        Some(actor) => format!("by {} from Senate", label(&actor)),
                         None => "from Senate".to_owned(),
                     },
                     Resolver::TurnCancelled => "turn cancelled".to_owned(),
                 };
-                let summary = sanitize(&request.summary());
+                let summary = label(&request.summary());
                 let line = match &chosen {
                     Some((true, name)) => self.style(GREEN, &format!("✓ {name}: {summary} ({by})")),
                     Some((_, name)) => self.style(RED, &format!("✗ {name}: {summary} ({by})")),
@@ -703,8 +723,9 @@ impl View {
                 self.sending = false;
                 self.discard_queue();
                 match error {
-                    Some(error) => self
-                        .commit(self.style(RED, &format!("The agent ended: {}", sanitize(&error)))),
+                    Some(error) => {
+                        self.commit(self.style(RED, &format!("The agent ended: {}", label(&error))))
+                    }
                     None => self.commit(self.style(DIM, "The agent ended.")),
                 }
                 self.closed = true;
@@ -750,7 +771,7 @@ impl View {
             parts.push(agent.clone());
         }
         if let Some(modes) = &self.modes {
-            parts.push(format!("mode {}", modes.current_mode_id));
+            parts.push(format!("mode {}", label(&modes.current_mode_id)));
         }
         for option in self.config.iter().take(2) {
             if let Some(value) = option.current() {
@@ -759,7 +780,7 @@ impl View {
                     .into_iter()
                     .find(|(choice, _)| choice == value)
                     .map_or_else(|| value.to_owned(), |(_, name)| name);
-                parts.push(format!("{} {name}", option.name.to_lowercase()));
+                parts.push(label(&format!("{} {name}", option.name.to_lowercase())));
             }
         }
         if let Some((used, size)) = self.usage {
@@ -781,6 +802,10 @@ impl View {
     /// within them.
     pub fn live(&self, max_rows: usize) -> (Vec<String>, (usize, usize)) {
         let width = self.width;
+        let max_rows = max_rows.max(1);
+        if let Some(asking) = self.asking.front() {
+            return self.permission_lines(asking, max_rows);
+        }
         let mut lines = Vec::new();
         if !self.thought.is_empty() {
             let seconds = self.thought_started.map_or(0, |s| s.elapsed().as_secs());
@@ -803,52 +828,25 @@ impl View {
                 "{} {} {}",
                 self.style(YELLOW, "◌"),
                 kind_icon(call.kind),
-                sanitize(&call.label())
+                label(&call.label())
             );
             lines.push(clip(&line, width));
         }
         if !self.plan.is_empty() {
             for entry in self.plan.iter().take(6) {
-                let line = format!(
-                    "  {} {}",
-                    plan_mark(&entry.status),
-                    sanitize(&entry.content)
-                );
+                let line = format!("  {} {}", plan_mark(&entry.status), label(&entry.content));
                 lines.push(clip(&self.style(DIM, &line), width));
-            }
-        }
-        if let Some(asking) = self.asking.front() {
-            lines.push(String::new());
-            let title = format!("Permission · {}", asking.title());
-            lines.extend(
-                wrap_plain(&title, width)
-                    .iter()
-                    .map(|line| self.style(BOLD, line)),
-            );
-            if let Some(input) = &asking.request.tool_call.raw_input {
-                let text = sanitize(&input.to_string());
-                lines.push(clip(&self.style(DIM, &format!("  {text}")), width));
-            }
-            for (index, option) in asking.request.options.iter().enumerate() {
-                let marker = if index == asking.selected { "❯" } else { " " };
-                let style = if option.kind.allows() { GREEN } else { RED };
-                let line = format!(
-                    "{marker} {}. {}",
-                    index + 1,
-                    self.style(style, &option.name)
-                );
-                lines.push(clip(&line, width));
-            }
-            lines.push(self.style(DIM, "  ↑↓ or 1-9 to choose · Enter answers · Esc declines"));
-            if self.asking.len() > 1 {
-                lines.push(self.style(DIM, &format!("  {} more waiting", self.asking.len() - 1)));
             }
         }
         // Slash command suggestions.
         let typed = &self.composer.text;
         if typed.starts_with('/') && !typed.contains(char::is_whitespace) {
             for (name, about) in self.suggestions(typed).into_iter().take(6) {
-                let line = format!("  {} {}", self.style(CYAN, &name), self.style(DIM, &about));
+                let line = format!(
+                    "  {} {}",
+                    self.style(CYAN, &label(&name)),
+                    self.style(DIM, &label(&about))
+                );
                 lines.push(clip(&line, width));
             }
         }
@@ -858,16 +856,75 @@ impl View {
         lines.extend(text_lines);
         lines.push(self.status_line());
         if self.quit_armed {
-            lines.push(self.style(DIM, "Press Ctrl-C again to quit"));
+            lines.push(clip(&self.style(DIM, "Press Ctrl-C again to quit"), width));
         }
         // Keep the composer and what follows; drop from the top.
         let mut cursor = (composer_top + cursor.0, cursor.1);
-        if lines.len() > max_rows.max(3) {
-            let drop = lines.len() - max_rows.max(3);
+        if lines.len() > max_rows {
+            let drop = (lines.len() - max_rows).min(cursor.0);
             lines.drain(..drop);
             cursor.0 = cursor.0.saturating_sub(drop);
         }
+        lines.truncate(max_rows);
         (lines, cursor)
+    }
+
+    // Give the front request its own viewport. A long draft is kept intact.
+    fn permission_lines(&self, asking: &Asking, rows: usize) -> (Vec<String>, (usize, usize)) {
+        let count = asking.request.options.len();
+        let room = rows.saturating_sub(2).max(1).min(count);
+        let selected = asking.selected.unwrap_or(0);
+        let start = (selected + 1).saturating_sub(room);
+        let title = format!(
+            "{} · {}",
+            self.locale.pick("权限", "Permission"),
+            asking.title()
+        );
+        let mut lines = wrap_plain(&title, self.width);
+        lines.truncate(rows.saturating_sub(room + 1).max(1));
+        for line in &mut lines {
+            *line = self.style(BOLD, line);
+        }
+        if let Some(input) = &asking.request.tool_call.raw_input
+            && lines.len() + room + 1 < rows
+        {
+            lines.push(clip(
+                &self.style(DIM, &label(&input.to_string())),
+                self.width,
+            ));
+        }
+        let top = lines.len();
+        for i in start..start + room {
+            let marker = if Some(i) == asking.selected {
+                "❯"
+            } else {
+                " "
+            };
+            let style = if asking.request.options[i].kind.allows() {
+                GREEN
+            } else {
+                RED
+            };
+            lines.push(clip(
+                &self.style(
+                    style,
+                    &format!("{marker} {}", asking.option(i, self.locale)),
+                ),
+                self.width,
+            ));
+        }
+        if lines.len() < rows {
+            let hint = self.locale.pick(
+                "↑↓ Enter · Esc 拒绝 · 数字选择",
+                "↑↓ Enter · Esc deny · 1–9 select",
+            );
+            lines.push(clip(
+                format!("{hint} · +{}", self.asking.len() - 1).trim_end_matches(" · +0"),
+                self.width,
+            ));
+        }
+        lines.truncate(rows);
+        (lines, ((top + selected - start).min(rows - 1), 0))
     }
 
     fn composer_lines(&self, width: usize, rows: usize) -> (Vec<String>, (usize, usize)) {
@@ -968,7 +1025,7 @@ impl View {
                     let lines: Vec<String> = self
                         .suggestions("/")
                         .into_iter()
-                        .map(|(name, about)| format!("  {name}  {about}"))
+                        .map(|(name, about)| label(&format!("  {name}  {about}")))
                         .collect();
                     for line in lines {
                         self.commit(clip(&line, self.width));
@@ -1002,11 +1059,11 @@ impl View {
                                 } else {
                                     " "
                                 };
-                                format!("  {current} {} — {}", mode.id, mode.name)
+                                label(&format!("  {current} {} — {}", mode.id, mode.name))
                             })
                             .collect();
                         for line in list {
-                            self.commit(line);
+                            self.commit_wrapped("  ", DIM, label(&line).trim());
                         }
                         Action::None
                     }
@@ -1116,8 +1173,8 @@ impl View {
             && previous != Some(asking.id)
         {
             let mut prompt = format!("Permission · {}\n", asking.title());
-            for (index, option) in asking.request.options.iter().enumerate() {
-                prompt.push_str(&format!("  {}. {}\n", index + 1, sanitize(&option.name)));
+            for index in 0..asking.request.options.len() {
+                prompt.push_str(&format!("  {}\n", asking.option(index, self.locale)));
             }
             prompt.push_str("Answer with a number.");
             self.commit(prompt);
@@ -1161,32 +1218,46 @@ impl View {
         })
     }
 
+    #[cfg(any(unix, test))]
+    fn displayed_key(&mut self, seen: Option<u64>, key: Key) -> Action {
+        if seen != self.asking.front().map(|a| a.id) {
+            // Do not apply buffered input to a new request or reinterpret
+            // an old permission digit as a user prompt.
+            return Action::None;
+        }
+        self.on_key(key)
+    }
+
     pub fn on_key(&mut self, key: Key) -> Action {
         if key != Key::CtrlC {
             self.quit_armed = false;
         }
-        // A waiting permission prompt takes the keys it uses.
         if let Some(asking) = self.asking.front_mut() {
             let count = asking.request.options.len();
             match key {
-                Key::Up => {
-                    asking.selected = asking.selected.checked_sub(1).unwrap_or(count - 1);
-                    return Action::None;
+                Key::Up if count > 0 => {
+                    asking.selected = Some(
+                        asking
+                            .selected
+                            .and_then(|i| i.checked_sub(1))
+                            .unwrap_or(count - 1),
+                    );
                 }
-                Key::Down | Key::Tab => {
-                    asking.selected = (asking.selected + 1) % count;
-                    return Action::None;
+                Key::Down | Key::Tab if count > 0 => {
+                    asking.selected = Some(asking.selected.map_or(0, |i| (i + 1) % count));
                 }
-                Key::Enter if self.composer.text.is_empty() => {
-                    let selected = asking.selected;
-                    return self.answer(selected);
+                Key::Enter => {
+                    if let Some(i) = asking.selected {
+                        return self.answer(i);
+                    }
                 }
-                Key::Char(ch @ '1'..='9') if self.composer.text.is_empty() => {
-                    return self.answer(ch as usize - '1' as usize);
-                }
+                Key::Char(ch @ '1'..='9') => return self.answer(ch as usize - '1' as usize),
                 Key::Esc => return self.decline(),
+                Key::CtrlC => return Action::Send(AcpCommand::Cancel),
+                Key::Paste(text) => self.composer.insert(&text),
                 _ => {}
             }
+            return Action::None;
         }
         match key {
             Key::Char(ch) => self.composer.insert(&ch.to_string()),
@@ -1490,9 +1561,7 @@ fn frame(view: &mut View, drawn: &mut Drawn, rows: usize) -> String {
     let front = view.asking.front().map(|a| a.id);
     if front != drawn.displayed {
         drawn.displayed = front;
-        if let Some(asking) = view.asking.front()
-            && super::broker::is_host_approval_id(asking.id)
-        {
+        if let Some(asking) = view.asking.front() {
             let title = format!("Permission · {}", asking.title());
             // A short terminal drops the top of the live region. Preserve the
             // entire host action in scrollback once when it reaches the front.
@@ -1618,13 +1687,15 @@ pub async fn run(
     let stdout = Output::stdout();
     // Bracketed paste on; a kitty-protocol terminal reports Shift+Enter.
     stdout.write("\x1b[?2004h\x1b[>1u".into()).await?;
-    let (keys_send, mut bytes) = mpsc::channel::<Vec<u8>>(16);
+    let (displayed, at_input) = tokio::sync::watch::channel(None);
+    let (keys_send, mut bytes) = mpsc::channel(16);
     std::thread::spawn(move || {
         use std::io::Read as _;
         let mut stdin = std::io::stdin();
         let mut buf = [0u8; 4096];
         while let Ok(n @ 1..) = stdin.read(&mut buf) {
-            if keys_send.blocking_send(buf[..n].to_vec()).is_err() {
+            let seen = *at_input.borrow();
+            if keys_send.blocking_send((seen, buf[..n].to_vec())).is_err() {
                 break;
             }
         }
@@ -1639,9 +1710,9 @@ pub async fn run(
                 None => break Ok(()),
             },
             read = bytes.recv() => match read {
-                Some(read) => {
+                Some((seen, read)) => {
                     for key in parser.feed(&read) {
-                        match view.on_key(key) {
+                        match view.displayed_key(seen, key) {
                             Action::None => {}
                             Action::Send(command) => {
                                 let _ = commands.send(command).await;
@@ -1663,6 +1734,7 @@ pub async fn run(
         }
         let frame = frame(&mut view, &mut drawn, rows);
         stdout.write(frame).await?;
+        displayed.send_replace(drawn.displayed);
         if quit || view.is_closed() {
             break Ok(());
         }
@@ -1754,7 +1826,7 @@ pub async fn run_plain(
                 Some((line,seen)) => {
                     let line = line.trim().to_owned();
                     if (seen.is_some() || !view.asking.is_empty())
-                        && let Ok(number @ 1..=9) = line.parse::<usize>()
+                        && let Ok(number @ 1..) = line.parse::<usize>()
                     {
                         if let Action::Send(command) = view.plain_answer(seen,number - 1) {
                             let _ = commands.send(command).await;
@@ -2075,6 +2147,53 @@ mod tests {
                 },
             ],
         }
+    }
+
+    #[test]
+    fn peer_metadata_cannot_move_the_terminal_cursor() {
+        let mut v = view();
+        let unsafe_label = "name\x1b[2J\r\n";
+        v.on_event(AcpEvent::Ready(SessionInfo {
+            agent_name: Some(unsafe_label.into()),
+            ..Default::default()
+        }));
+        let mut req = permission();
+        req.options[0].name = unsafe_label.into();
+        v.on_event(AcpEvent::PermissionRequested {
+            id: 1,
+            request: req,
+        });
+        for row in v.take_committed().into_iter().chain(v.live(6).0) {
+            assert!(!row.contains(['\x1b', '\n', '\r']), "{row:?}");
+        }
+        assert_eq!(visible_width("👩‍💻中e\u{301}"), 5);
+        assert_eq!(clip("👩‍💻中文", 3), "👩‍💻…");
+    }
+
+    #[test]
+    fn raw_keys_belong_to_the_painted_request_and_never_default_to_allow() {
+        let mut v = view();
+        typed(&mut v, "draft");
+        for id in [7, 8] {
+            v.on_event(AcpEvent::PermissionRequested {
+                id,
+                request: permission(),
+            });
+        }
+        assert_eq!(v.displayed_key(None, Key::Char('1')), Action::None);
+        assert_eq!(v.displayed_key(Some(7), Key::Enter), Action::None);
+        v.on_event(AcpEvent::PermissionResolved {
+            id: 7,
+            request: permission(),
+            outcome: PermissionOutcome::Cancelled,
+            resolver: Resolver::TurnCancelled,
+        });
+        assert_eq!(v.displayed_key(Some(7), Key::Char('1')), Action::None);
+        v.displayed_key(Some(8), Key::Down);
+        v.displayed_key(Some(8), Key::Down);
+        assert!(matches!(v.displayed_key(Some(8),Key::Enter),
+            Action::Send(AcpCommand::ResolvePermission{id:8, outcome: PermissionOutcome::Selected{option_id},..}) if option_id=="n"));
+        assert_eq!(v.composer.text, "draft");
     }
 
     #[test]
