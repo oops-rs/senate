@@ -9,7 +9,7 @@ sources of SINS 0.2.0 and Agentamer 0.4.1.
 ```text
 person → raw TTY or line reader → tui::View → AcpCommand ──┐
 committee → SINS log → daemon delivery → private socket ──┤
-pending inbox → hook reply → context prefix ──────────────┤
+orientation / handoff → context prefix ───────────────────┤
                                                          ↓
                               acp::run → AcpHandle → session/prompt
                                                          ↓
@@ -126,3 +126,112 @@ pending inbox → hook reply → context prefix ──────────�
 The last option changes only the paths where the available representations
 lose information or do excess work. The remaining sections describe the
 implementation and measurements.
+
+## Implementation
+
+```text
+keys / lines → composer → pending person prompts ─────┐
+                                                     ↓
+committee → verified push ────────────────→ adapter → Agentamer → agent
+                │ busy                        ↑          │
+                ├→ daemon retains work        │          │ ordered events
+                └→ waiting hint only          └──────────┘
+                                              │
+                           admitted TurnStarted + known origin and byte offset
+                                              │
+                          ┌───────────────────┴───────────────────┐
+                          ↓                                       ↓
+              prompt_items → live View                 full text + parts → JSONL
+streams / tools / plan ──→ View                         records ↓             │
+                          ↓                                 Timeline ← prompt_items
+                    terminal frame                           ↓
+                    ├→ scrollback                 history / search / watch / app
+                    └→ replaceable rows
+approval broker ↔ local decision for displayed ID or authenticated remote answer
+```
+
+### One boundary shared by two readers
+
+The adapter already knows which prefix it added. It now remembers one
+accepted turn number and byte offset until the matching `TurnStarted`.
+Agentamer emits that event before acknowledging the prompt. The adapter
+awaits the acknowledgment inside the same loop that drains events, so it
+can pair them without another queue or a new event stream. The adapter
+checks the turn number. It clears one-shot context only on admission.
+
+A new JSONL user record can look like this.
+
+```json
+{"type":"user","text":"notes\n\n修复","parts":{"origin":"person","start":7}}
+```
+
+`start` is the byte count before the actual input. The full `text` is still
+the accepted model input. The timestamp is omitted from this example.
+Both viewers project the suffix through `timeline/acp.rs::prompt_items`.
+A person quoting a Senate header is still the author. A host prompt uses
+the existing delivery parser to retain committee, thread, sequence and sender.
+Opaque host text is attributed to Senate. Invalid boundaries or unknown
+origins produce no invented speaker. Old records without `parts` keep the
+legacy parser, including its ambiguity. Existing readers can ignore `parts`.
+There is no schema migration, committee operation or new IPC message.
+
+Transcript recording, live token layout and native replay have different
+clocks. JSONL remains append-only and coalesces chunks. A native load can
+supply the entire original prompt including instructions. That echo is
+marked `↺` during replay because the harness cannot certify the original
+boundary. Live user echoes are suppressed. Neither path appends the same
+prompt again. A search result arriving after another message now fills the
+original call's `output` on the same sequence. Shell output remains in its
+typed detail. The reducer still applies its field limits.
+
+### Terminal ownership
+
+- `acp/tui/composer.rs` owns the prompt and a byte cursor at a grapheme
+  boundary. Vertical navigation uses terminal cells. The layout keeps a
+  moving window around the cursor. Bracketed paste is literal input. Only
+  an ambiguous trailing Escape arms a short deadline for a split sequence.
+- `View` owns unsent prompts, recall, plan, current approval list and the
+  working reply. Reserving an in-flight slot before sending closes the
+  double-Enter race. A verified push can win before the view sees it. In
+  that order `Deferred` puts the unsent text back at the front. Only normal
+  completion advances waiting work. Interrupting clears the pending queue
+  while the local recall buffer remains available. Daemon-owned work is
+  independent. Busy receipt text never becomes a transcript message.
+- `Reply` scans only completed new lines for paragraph and fence boundaries.
+  It shows short Markdown in progress and bounds the preview of large blocks
+  to eight lines. Closed blocks go through the same `senate-markdown` renderer
+  as history. It handles headings, lists, inline code, links, tables and
+  language-aware code styling. The client uses the terminal palette or
+  disables color for `NO_COLOR` or `TERM=dumb`.
+- `acp/tui/tools.rs` consumes Agentamer's merged tool snapshots. A partial
+  update replaces the current call. A final call gets a number, result mark
+  and up to six rows. Identical finals in the current turn's recent window
+  are suppressed on screen. An interrupted running call is unfinished.
+  `/tool` expands locally retained content. The view keeps eight completed
+  calls, independent of transcript paging.
+- `Drawn` stores the last live rows and cursor. Stable geometry permits
+  updates to individual rows. New scrollback, changed height or resize
+  redraw the live region. Unix resize notifications replace the old periodic
+  refresh. Only a busy view needs an elapsed-time wakeup. A read drains up
+  to 32 ready events in order and never waits for a batch to fill.
+- The writer publishes the request ID and range of visible options after
+  flush. A keyboard answer must refer to that request and an on-screen
+  choice. Enter has no default. A draft disables direct number shortcuts.
+  The plain reader binds a line to a display generation. A replacement
+  cannot inherit a prior request's answer. The broker still authorizes,
+  settles and invalidates the operation. The screen is never evidence of
+  authority. A session's tool options and host approvals stay distinct.
+
+### API and operational scope
+
+`senate_machine::acp::tui::Input` gains `Prompt { origin, items }`,
+`Deferred(String)` and `Waiting`. Exhaustive downstream matches must
+handle them. `View::busy()` includes a prompt in admission. `View::on_event`
+still accepts direct ACP events. Existing text-only `AcpCommand`, native
+harness APIs, public CLI flags, permissions, wire messages and dependencies
+are unchanged. No global agent configuration, telemetry, process or
+additional runtime endpoint is introduced. The optional validation script
+uses a disposable local daemon and an HTTP fixture bound to loopback.
+
+See the [interactive controls](acp-migration.md#interactive-controls) and
+[recorded terminal frames](acp-frames.md).

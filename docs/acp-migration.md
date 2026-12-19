@@ -12,6 +12,32 @@ A local session displays its own terminal UI. A hosted session runs the same
 client in a Senate terminal. Use the numbered options there or answer the
 pending approval through Senate. A managed seat has no interactive approver.
 
+## Interactive controls
+
+Use `senate session acp --list-agents` to check local commands. For OpenCode
+use `senate session acp --agent opencode --permission-mode ask` in a trusted
+checkout. The [conversation guide](acp-conversation.md) includes an isolated
+[OpenCode walkthrough](acp-conversation.md#manual-acceptance) and
+[terminal frames](acp-frames.md).
+
+| Action | In a terminal |
+| --- | --- |
+| Write a prompt | Enter sends. Ctrl-J inserts a line. Bracketed paste preserves newlines. |
+| Edit | Arrows move. Ctrl-A/E jump to line boundaries. Ctrl-W erases a word and Ctrl-U erases to the line start. |
+| Recall | Up at the first line opens local history. Down past the newest prompt restores the draft. |
+| Continue while busy | Enter queues a prompt. Up to eight may wait, including one being submitted. `/clear-queue` discards waiting prompts. |
+| Interrupt | Esc or Ctrl-C cancels a turn. A cancellation or failed turn clears waiting prompts. Recall them with Up. |
+| Answer a request | Check the operation and scope. Use arrows then Enter, or the visible option number with an empty draft. Esc declines. Ctrl-C cancels the turn. |
+| Inspect | `/tool` shows the latest result. `/tool 4` shows result 4 if still among the last eight. `/thoughts` toggles detail for provider-supplied reasoning. |
+| Discover | Type `/` and Tab to complete, or use `/help`. `/mode` and `/config` list advertised choices. `/config <id> <value>` changes an offered setting. |
+| Look back | Scroll in the terminal. Use `senate session history --search <text>` and `senate session show <session>` for persisted history. |
+| Leave | `/quit` ends the session. In a hosted session Ctrl-] detaches and leaves it running. |
+
+Queued text and the draft are local to this client. An accepted prompt appears
+in history. A `Senate waiting` indicator means the daemon tried delivery during
+a turn. The message appears with its sender and thread on admission. The
+`↺` marker identifies a replayed prompt supplied by the harness.
+
 ## Permissions
 
 The agent may ask permission for a tool. Separately it can request a file
