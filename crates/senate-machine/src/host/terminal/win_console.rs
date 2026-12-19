@@ -23,6 +23,7 @@ const LEFT_ALT_PRESSED: u32 = 0x0002;
 const RIGHT_CTRL_PRESSED: u32 = 0x0004;
 const LEFT_CTRL_PRESSED: u32 = 0x0008;
 const VK_SPACE: u16 = 0x20;
+const VK_MENU: u16 = 0x12;
 
 /// Compute the raw VT console input mode from the original input mode.
 pub(super) const fn raw_input_mode(original: u32) -> u32 {
@@ -84,11 +85,18 @@ pub(super) struct InputTranslator {
 
 impl InputTranslator {
     pub(super) fn push_key(&mut self, ev: KeyEvent, out: &mut Vec<u8>) {
-        if !ev.key_down {
+        // The console delivers a character composed with Alt, including text
+        // that has no key in the layout such as a pasted emoji, on Alt's release.
+        let composed = ev.virtual_key == VK_MENU && ev.unicode_char != 0;
+        if !ev.key_down && !composed {
             return;
         }
         let repeat = usize::from(ev.repeat_count.max(1));
         if ev.unicode_char == 0 {
+            // Alt is pressed again before the low half of a composed pair.
+            if ev.virtual_key == VK_MENU {
+                return;
+            }
             self.pending_high_surrogate = None;
             let ctrl = (ev.control_key_state & (LEFT_CTRL_PRESSED | RIGHT_CTRL_PRESSED)) != 0;
             let alt = (ev.control_key_state & (LEFT_ALT_PRESSED | RIGHT_ALT_PRESSED)) != 0;
@@ -696,6 +704,34 @@ mod tests {
         ]);
         assert!(!resized);
         assert_eq!(bytes, "a😀".as_bytes());
+    }
+
+    #[test]
+    fn input_translator_keeps_characters_composed_on_alt_release() {
+        // Records ConPTY produced on Windows 11 for the pasted text "草✓🙂é".
+        let record = |key_down, virtual_key, unicode_char, control_key_state| {
+            ConsoleRecord::Key(KeyEvent {
+                key_down,
+                repeat_count: 1,
+                virtual_key,
+                unicode_char,
+                control_key_state,
+            })
+        };
+        let mut translator = InputTranslator::default();
+        let (bytes, _) = translator.translate_batch([
+            record(true, 0, 0x8349, 0),
+            record(false, 0, 0x8349, 0),
+            record(true, VK_MENU, 0, LEFT_ALT_PRESSED),
+            record(false, VK_MENU, 0x2713, 0),
+            record(true, VK_MENU, 0, LEFT_ALT_PRESSED),
+            record(false, VK_MENU, 0xd83d, 0),
+            record(true, VK_MENU, 0, LEFT_ALT_PRESSED),
+            record(false, VK_MENU, 0xde42, 0),
+            record(true, 0, 0x00e9, 0),
+            record(false, 0, 0x00e9, 0),
+        ]);
+        assert_eq!(String::from_utf8(bytes).unwrap(), "草✓🙂é");
     }
 
     #[test]
