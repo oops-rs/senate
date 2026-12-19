@@ -1293,7 +1293,7 @@ impl View {
         })
     }
 
-    #[cfg(any(unix, test))]
+    #[cfg(any(unix, windows, test))]
     fn displayed_key(&mut self, seen: &Displayed, key: Key) -> Action {
         if seen.as_ref().map(|(id, _)| *id) != self.asking.front().map(|a| a.id) {
             // Do not apply buffered input to a new request or reinterpret
@@ -1660,7 +1660,7 @@ fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
 type Displayed = Option<(u64, std::ops::Range<usize>)>;
 
 /// The live region last drawn: how far the cursor is below its top.
-#[cfg(any(unix, test))]
+#[cfg(any(unix, windows, test))]
 #[derive(Default)]
 struct Drawn {
     cursor_row: usize,
@@ -1671,7 +1671,7 @@ struct Drawn {
 }
 
 /// Draw one frame: committed lines into the scrollback, then the live region.
-#[cfg(any(unix, test))]
+#[cfg(any(unix, windows, test))]
 fn frame(view: &mut View, drawn: &mut Drawn, rows: usize) -> String {
     let mut out = String::new();
     view.review.rows = rows.saturating_sub(2).max(1);
@@ -1737,7 +1737,7 @@ fn frame(view: &mut View, drawn: &mut Drawn, rows: usize) -> String {
     out
 }
 
-#[cfg(any(unix, test))]
+#[cfg(any(unix, windows, test))]
 fn move_row(out: &mut String, from: usize, to: usize) {
     if from != to {
         let direction = if from < to { 'B' } else { 'A' };
@@ -1771,7 +1771,7 @@ mod raw {
     }
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn terminal_size() -> (usize, usize) {
     terminal_size::terminal_size()
         .map(|(w, h)| (usize::from(w.0), usize::from(h.0)))
@@ -1840,26 +1840,95 @@ fn terminal_locale() -> senate_core::Locale {
     })
 }
 
+#[cfg(windows)]
+pub(super) struct Console {
+    // Drop the receiver first so a full queue cannot block reader shutdown.
+    bytes: mpsc::Receiver<(Displayed, Vec<u8>)>,
+    stdout: Output,
+    pub(super) events: std::sync::Arc<crate::host::ConsoleEvents>,
+}
+
+#[cfg(windows)]
+impl Console {
+    pub(super) fn open() -> anyhow::Result<Self> {
+        let stdout = Output::stdout();
+        let at_input = stdout.displayed.clone();
+        let (send, bytes) = mpsc::channel(16);
+        let events = crate::host::ConsoleEvents::open(move |read| {
+            let Ok(data) = read else {
+                return false;
+            };
+            let seen = at_input.borrow().clone();
+            send.blocking_send((seen, data)).is_ok()
+        })?;
+        Ok(Self {
+            bytes,
+            stdout,
+            events: std::sync::Arc::new(events),
+        })
+    }
+}
+
+/// The keyboard protocol is a stack. Only pop a mode that this frontend
+/// pushed, even if the supervisor has to abort it during shutdown.
+#[derive(Clone, Default)]
+pub(super) struct TerminalModes(std::sync::Arc<std::sync::atomic::AtomicBool>);
+
+impl TerminalModes {
+    fn enable(&self) -> &'static str {
+        self.0.store(true, std::sync::atomic::Ordering::Release);
+        "\x1b[?2004h\x1b[>1u"
+    }
+
+    pub(super) fn take_reset(&self) -> Option<&'static str> {
+        self.0
+            .swap(false, std::sync::atomic::Ordering::AcqRel)
+            .then_some("\x1b[<u\x1b[?2004l")
+    }
+}
+
 /// Run the TUI on the process's terminal until the person quits or the
 /// agent ends. Prompts and answers go out on `commands`.
 #[cfg(unix)]
 pub async fn run(
+    inputs: mpsc::Receiver<Input>,
+    commands: mpsc::Sender<AcpCommand>,
+    policy: String,
+) -> anyhow::Result<()> {
+    run_interactive(TerminalModes::default(), inputs, commands, policy).await
+}
+
+#[cfg(any(unix, windows))]
+pub(super) async fn run_interactive(
+    #[cfg(windows)] console: Console,
+    modes: TerminalModes,
     mut inputs: mpsc::Receiver<Input>,
     commands: mpsc::Sender<AcpCommand>,
     policy: String,
 ) -> anyhow::Result<()> {
+    #[cfg(unix)]
     let _raw = raw::Raw::enter()?;
+    #[cfg(windows)]
+    let Console {
+        mut bytes,
+        stdout,
+        events,
+    } = console;
     let (width, mut rows) = terminal_size();
     let color = !std::env::var("TERM").is_ok_and(|t| t == "dumb")
         && std::env::var_os("NO_COLOR").is_none_or(|value| value.is_empty());
     let mut view = View::new(width, color, policy);
     view.locale = terminal_locale();
     let mut drawn = Drawn::default();
+    #[cfg(unix)]
     let stdout = Output::stdout();
     // Bracketed paste on; a kitty-protocol terminal reports Shift+Enter.
-    stdout.write("\x1b[?2004h\x1b[>1u".into()).await?;
+    stdout.write(modes.enable().into()).await?;
+    #[cfg(unix)]
     let at_input = stdout.displayed.clone();
+    #[cfg(unix)]
     let (keys_send, mut bytes) = mpsc::channel(16);
+    #[cfg(unix)]
     std::thread::spawn(move || {
         use std::io::Read as _;
         let mut stdin = std::io::stdin();
@@ -1873,6 +1942,7 @@ pub async fn run(
     });
     let mut parser = KeyParser::default();
     let mut escape: Option<(tokio::time::Instant, Displayed)> = None;
+    #[cfg(unix)]
     let mut resize = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::window_change())?;
     stdout.write(frame(&mut view, &mut drawn, rows)).await?;
     let result = loop {
@@ -1889,6 +1959,10 @@ pub async fn run(
                 bytes.recv().await
             }
         };
+        #[cfg(unix)]
+        let resized = resize.recv();
+        #[cfg(windows)]
+        let resized = events.resized();
         tokio::select! {
             input = inputs.recv() => match input {
                 Some(input) => {
@@ -1921,7 +1995,7 @@ pub async fn run(
                 None => quit = true,
             },
             _ = tokio::time::sleep(std::time::Duration::from_secs(1)), if view.busy() => {}
-            _ = resize.recv() => {
+            _ = resized => {
                 let (width, height) = terminal_size();
                 view.resize(width);
                 rows = height;
@@ -1947,7 +2021,9 @@ pub async fn run(
     } else {
         String::new()
     };
-    let _ = stdout.write(format!("{down}\r\n\x1b[<u\x1b[?2004l")).await;
+    if let Some(reset) = modes.take_reset() {
+        let _ = stdout.write(format!("{down}\r\n{reset}")).await;
+    }
     let _ = commands.send(AcpCommand::Shutdown).await;
     result
 }
@@ -2178,6 +2254,39 @@ mod tests {
         assert!(parser.parse(b"\x1b", true).is_empty());
         assert_eq!(parser.parse(b"", false), vec![Key::Esc]);
         assert_eq!(parser.feed(b"\x03\x04"), vec![Key::CtrlC, Key::CtrlD]);
+    }
+
+    #[test]
+    fn keyboard_mode_is_popped_once_across_frontend_and_supervisor() {
+        let supervisor = TerminalModes::default();
+        assert_eq!(supervisor.take_reset(), None);
+        let frontend = supervisor.clone();
+        assert_eq!(frontend.enable(), "\x1b[?2004h\x1b[>1u");
+        assert_eq!(frontend.take_reset(), Some("\x1b[<u\x1b[?2004l"));
+        assert_eq!(supervisor.take_reset(), None);
+        frontend.enable();
+        drop(frontend);
+        assert!(supervisor.take_reset().is_some());
+        assert!(supervisor.take_reset().is_none());
+    }
+
+    #[test]
+    fn vt_console_records_keep_pasted_crlf_and_unicode_in_one_draft() {
+        let mut parser = KeyParser::default();
+        let keys: Vec<_> = "\x1b[200~文\r\n🌐\x1b[201~\x08\x1b[A\r"
+            .as_bytes()
+            .chunks(1)
+            .flat_map(|chunk| parser.parse(chunk, true))
+            .collect();
+        assert_eq!(
+            keys,
+            [
+                Key::Paste("文\n🌐".into()),
+                Key::Backspace,
+                Key::Up,
+                Key::Enter
+            ]
+        );
     }
 
     #[test]

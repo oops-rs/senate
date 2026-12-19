@@ -353,8 +353,14 @@ mod imp {
     }
 
     pub(in super::super) struct WinConsole {
-        out: Arc<ConsoleOut>,
         input: AsyncMutex<InputState>,
+        pub(in super::super) events: ConsoleEvents,
+    }
+
+    /// The console reader hands bytes to its owner before they enter a queue.
+    /// ACP needs to bind these bytes to the permission displayed at read time.
+    pub(crate) struct ConsoleEvents {
+        out: Arc<ConsoleOut>,
         resize_rx: AsyncMutex<watch::Receiver<u64>>,
         stop_event: OwnedHandle,
         reader: Option<JoinHandle<()>>,
@@ -365,6 +371,54 @@ mod imp {
 
     impl WinConsole {
         pub(in super::super) async fn open(alternate_screen: bool) -> anyhow::Result<Self> {
+            let (input_tx, input_rx) = mpsc::unbounded_channel();
+            let events = ConsoleEvents::open(move |bytes| input_tx.send(bytes).is_ok())?;
+            if alternate_screen {
+                events.draw(b"\x1b[?1049h\x1b[2J\x1b[H").await?;
+            }
+            Ok(Self {
+                events,
+                input: AsyncMutex::new(InputState {
+                    rx: input_rx,
+                    leftover: VecDeque::new(),
+                }),
+            })
+        }
+
+        pub(in super::super) async fn read(&self, buf: &mut [u8]) -> io::Result<usize> {
+            if buf.is_empty() {
+                return Ok(0);
+            }
+            let mut state = self.input.lock().await;
+            loop {
+                if !state.leftover.is_empty() {
+                    let n = buf.len().min(state.leftover.len());
+                    for dst in &mut buf[..n] {
+                        if let Some(byte) = state.leftover.pop_front() {
+                            *dst = byte;
+                        }
+                    }
+                    return Ok(n);
+                }
+                match state.rx.recv().await {
+                    None => return Ok(0),
+                    Some(Err(err)) => return Err(err),
+                    Some(Ok(bytes)) if bytes.is_empty() => continue,
+                    Some(Ok(bytes)) => {
+                        let n = buf.len().min(bytes.len());
+                        buf[..n].copy_from_slice(&bytes[..n]);
+                        state.leftover.extend(&bytes[n..]);
+                        return Ok(n);
+                    }
+                }
+            }
+        }
+    }
+
+    impl ConsoleEvents {
+        pub(crate) fn open(
+            deliver: impl Fn(io::Result<Vec<u8>>) -> bool + Send + 'static,
+        ) -> anyhow::Result<Self> {
             let stdin = io::stdin();
             let stdout = io::stdout();
             ensure!(
@@ -407,7 +461,6 @@ mod imp {
             let stop_event = OwnedHandle(stop_raw);
             let stop_handle = StdHandle(stop_event.0);
 
-            let (input_tx, input_rx) = mpsc::unbounded_channel();
             let (resize_tx, resize_rx) = watch::channel(0u64);
 
             let reader = std::thread::Builder::new()
@@ -425,7 +478,7 @@ mod imp {
                             break;
                         }
                         if wait != WAIT_OBJECT_0 + 1 {
-                            let _ = input_tx.send(Err(io::Error::last_os_error()));
+                            deliver(Err(io::Error::last_os_error()));
                             break;
                         }
                         let mut available = 0u32;
@@ -433,7 +486,7 @@ mod imp {
                         if unsafe { GetNumberOfConsoleInputEvents(input.raw(), &mut available) }
                             == 0
                         {
-                            let _ = input_tx.send(Err(io::Error::last_os_error()));
+                            deliver(Err(io::Error::last_os_error()));
                             break;
                         }
                         if available == 0 {
@@ -447,7 +500,7 @@ mod imp {
                             ReadConsoleInputW(input.raw(), records.as_mut_ptr(), to_read, &mut read)
                         } == 0
                         {
-                            let _ = input_tx.send(Err(io::Error::last_os_error()));
+                            deliver(Err(io::Error::last_os_error()));
                             break;
                         }
                         let (bytes, resized) =
@@ -455,60 +508,23 @@ mod imp {
                         if resized {
                             resize_tx.send_modify(|v| *v = v.wrapping_add(1));
                         }
-                        if !bytes.is_empty() && input_tx.send(Ok(bytes)).is_err() {
+                        if !bytes.is_empty() && !deliver(Ok(bytes)) {
                             break;
                         }
                     }
                 })
                 .context("spawn Windows console input reader thread")?;
 
-            let console = Self {
+            Ok(Self {
                 out: Arc::new(ConsoleOut {
                     handle: out_handle,
                     decoder: Mutex::new(Utf8ToUtf16::default()),
-                }),
-                input: AsyncMutex::new(InputState {
-                    rx: input_rx,
-                    leftover: VecDeque::new(),
                 }),
                 resize_rx: AsyncMutex::new(resize_rx),
                 stop_event,
                 reader: Some(reader),
                 _modes: modes,
-            };
-            if alternate_screen {
-                console.draw(b"\x1b[?1049h\x1b[2J\x1b[H").await?;
-            }
-            Ok(console)
-        }
-
-        pub(in super::super) async fn read(&self, buf: &mut [u8]) -> io::Result<usize> {
-            if buf.is_empty() {
-                return Ok(0);
-            }
-            let mut state = self.input.lock().await;
-            loop {
-                if !state.leftover.is_empty() {
-                    let n = buf.len().min(state.leftover.len());
-                    for dst in &mut buf[..n] {
-                        if let Some(byte) = state.leftover.pop_front() {
-                            *dst = byte;
-                        }
-                    }
-                    return Ok(n);
-                }
-                match state.rx.recv().await {
-                    None => return Ok(0),
-                    Some(Err(err)) => return Err(err),
-                    Some(Ok(bytes)) if bytes.is_empty() => continue,
-                    Some(Ok(bytes)) => {
-                        let n = buf.len().min(bytes.len());
-                        buf[..n].copy_from_slice(&bytes[..n]);
-                        state.leftover.extend(&bytes[n..]);
-                        return Ok(n);
-                    }
-                }
-            }
+            })
         }
 
         pub(in super::super) fn window(&self) -> anyhow::Result<(u16, u16)> {
@@ -535,7 +551,7 @@ mod imp {
                 .map_err(io::Error::other)?
         }
 
-        pub(in super::super) async fn resized(&self) {
+        pub(crate) async fn resized(&self) {
             let mut rx = self.resize_rx.lock().await;
             if rx.changed().await.is_err() {
                 std::future::pending::<()>().await;
@@ -543,7 +559,7 @@ mod imp {
         }
     }
 
-    impl Drop for WinConsole {
+    impl Drop for ConsoleEvents {
         fn drop(&mut self) {
             // SAFETY: `self.stop_event.0` is an open Win32 event handle.
             unsafe {
@@ -556,6 +572,8 @@ mod imp {
     }
 }
 
+#[cfg(windows)]
+pub(crate) use imp::ConsoleEvents;
 #[cfg(windows)]
 pub(super) use imp::WinConsole;
 

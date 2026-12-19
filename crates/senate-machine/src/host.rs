@@ -58,6 +58,8 @@ use agentamer::terminal::{emulation, input, keyboard, scroll};
 pub mod scratch;
 
 mod terminal;
+#[cfg(windows)]
+pub(crate) use terminal::ConsoleEvents;
 
 /// What a terminal sends on for `bytes` typed or pasted into it, for a
 /// test elsewhere.

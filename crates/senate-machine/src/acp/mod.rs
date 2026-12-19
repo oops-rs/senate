@@ -634,10 +634,30 @@ pub async fn run(paths: &Paths, cwd: &Path, options: Options) -> anyhow::Result<
     let show = |input| display(&ui_send, input);
     let (ui_commands, mut from_ui) = mpsc::channel(32);
 
+    // Leave redirected streams and consoles without VT support in line mode.
+    #[cfg(windows)]
+    let console = interactive.then(tui::Console::open).and_then(Result::ok);
+    // Restore the console modes only after the final terminal reset on abort.
+    #[cfg(windows)]
+    let _console_guard = console.as_ref().map(|c| c.events.clone());
+    let modes = tui::TerminalModes::default();
+    let frontend_modes = modes.clone();
     let mut frontend = tokio::spawn(async move {
+        #[cfg(windows)]
+        if let Some(console) = console {
+            return tui::run_interactive(
+                console,
+                frontend_modes,
+                ui_inputs,
+                ui_commands,
+                policy_label,
+            )
+            .await;
+        }
         #[cfg(unix)]
         if interactive {
-            return tui::run(ui_inputs, ui_commands, policy_label).await;
+            return tui::run_interactive(frontend_modes, ui_inputs, ui_commands, policy_label)
+                .await;
         }
         let _ = interactive;
         tui::run_plain(ui_inputs, ui_commands, policy_label).await
@@ -988,12 +1008,9 @@ pub async fn run(paths: &Paths, cwd: &Path, options: Options) -> anyhow::Result<
         let _ = frontend.await;
     }
     // The terminal must be usable again even when the front end was aborted.
-    if interactive {
-        let _ = tokio::time::timeout(
-            LOCAL_TIMEOUT,
-            tui::Output::stdout().write("\x1b[<u\x1b[?2004l".into()),
-        )
-        .await;
+    if let Some(reset) = modes.take_reset() {
+        let _ =
+            tokio::time::timeout(LOCAL_TIMEOUT, tui::Output::stdout().write(reset.into())).await;
     }
     result?;
     let task_result = task_outcome.context("ACP shutdown timed out")??;

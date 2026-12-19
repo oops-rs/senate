@@ -36,6 +36,8 @@ use serde_json::{Value, json};
 
 #[cfg(any(windows, test))]
 mod win_console;
+#[cfg(windows)]
+pub(crate) use win_console::ConsoleEvents;
 
 // Ctrl-] in the legacy and Kitty keyboard encodings. Kitty can also
 // include the event type when the terminal reports key presses separately.
@@ -233,15 +235,15 @@ impl RawTerminal {
     }
 
     pub(super) fn window(&self) -> anyhow::Result<(u16, u16)> {
-        self.0.window()
+        self.0.events.window()
     }
 
     pub(super) async fn draw(&self, bytes: &[u8]) -> io::Result<()> {
-        self.0.draw(bytes).await
+        self.0.events.draw(bytes).await
     }
 
     pub(super) async fn resized(&self) {
-        self.0.resized().await;
+        self.0.events.resized().await;
     }
 }
 
