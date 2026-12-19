@@ -334,7 +334,9 @@ impl Transcript {
             if !self.read_record(until)? {
                 return Ok(None);
             }
-            if let Ok(record) = serde_json::from_slice::<Value>(&self.record) {
+            let handled = self.runtime == Runtime::Acp
+                && self.reduced.acp_text(&self.record, &mut self.changes);
+            if !handled && let Ok(record) = serde_json::from_slice::<Value>(&self.record) {
                 let ts = record["timestamp"]
                     .as_str()
                     .and_then(|value| value.parse().ok());

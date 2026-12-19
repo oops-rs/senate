@@ -216,7 +216,64 @@ fn detail(call: &Value) -> Detail {
     }
 }
 
+/// Borrow ordinary text rows directly from the JSONL buffer. Anything
+/// ambiguous (including duplicate fields) uses the original Value decoder.
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TextRow<'a> {
+    #[serde(rename = "type")]
+    kind: &'a str,
+    timestamp: Option<&'a str>,
+    #[serde(borrow)]
+    text: std::borrow::Cow<'a, str>,
+    #[serde(default, deserialize_with = "present_parts")]
+    parts: Option<crate::acp::transcript::Parts>,
+}
+
+// Only an absent field opts in to legacy attribution. Explicit null or
+// malformed boundaries must still go through the original decoder.
+fn present_parts<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Option<crate::acp::transcript::Parts>, D::Error> {
+    serde::Deserialize::deserialize(d).map(Some)
+}
+
 impl super::Reducer {
+    pub(super) fn acp_text(
+        &mut self,
+        line: &[u8],
+        changes: &mut std::collections::VecDeque<super::Change>,
+    ) -> bool {
+        let Ok(row) = serde_json::from_slice::<TextRow<'_>>(line) else {
+            return false;
+        };
+        let ts = row.timestamp.and_then(|t| t.parse().ok());
+        match row.kind {
+            "user" => {
+                self.end_turn(changes);
+                let events = match row.parts {
+                    Some(parts) => prompt_items(&row.text, parts)
+                        .into_iter()
+                        .map(Event::Item)
+                        .collect(),
+                    None => parse::user_text(&row.text),
+                };
+                changes.extend(events.into_iter().filter_map(|event| self.apply(event, ts)));
+            }
+            "assistant" | "reasoning" => {
+                let text = row.text.into_owned();
+                let item = if row.kind == "assistant" {
+                    Kind::AssistantMessage { text }
+                } else {
+                    Kind::Reasoning { text }
+                };
+                changes.extend(self.apply(Event::Item(item), ts));
+            }
+            _ => return false,
+        }
+        true
+    }
+
     /// ACP can repeat a terminal snapshot, including after reconnect.
     /// Compare the call independently of its recording timestamp.
     pub(super) fn acp_duplicate(&mut self, record: &Value, event: &Event) -> bool {
@@ -251,6 +308,10 @@ impl super::Reducer {
         if !matches!(record["type"].as_str(), Some("user" | "turn_end")) && !legacy_interrupt {
             return;
         }
+        self.end_turn(changes);
+    }
+
+    fn end_turn(&mut self, changes: &mut std::collections::VecDeque<super::Change>) {
         self.acp_finished.clear();
         for (_, mut item) in self.pending.drain() {
             if let Kind::ToolCall { status, .. } = &mut item.kind {
@@ -273,6 +334,64 @@ mod tests {
 
     fn record(kind: &str, call: &ToolCall) -> Value {
         json!({"type": kind, "call": call})
+    }
+
+    #[test]
+    fn borrowed_text_matches_legacy_decoder_and_falls_back_on_ambiguity() {
+        for (line, handled) in [
+            (r#"{"type":"user","text":"legacy"}"#, true),
+            (
+                r#"{"type":"assistant","text":"中文\n\"a\"","timestamp":"2025-01-01T00:00:01Z"}"#,
+                true,
+            ),
+            (r#"{"type":"reasoning","text":"\ud83d\ude00"}"#, true),
+            (
+                r#"{"type":"user","text":"你[senate]","parts":{"start":3,"origin":"person"}}"#,
+                true,
+            ),
+            (
+                r#"{"type":"user","text":"引文","parts":{"start":2,"origin":"person"}}"#,
+                true,
+            ),
+            (
+                r#"{"type":"user","text":"task","parts":{"start":0,"origin":"host"}}"#,
+                true,
+            ),
+            (r#"{"type":"user","text":"legacy","parts":null}"#, false),
+            (r#"{"type":"user","text":"first","text":"last"}"#, false),
+            (
+                r#"{"type":"user","text":"first","parts":{"start":0,"start":1,"origin":"person"}}"#,
+                false,
+            ),
+            (
+                r#"{"type":"notice","level":"warning","text":"Turn interrupted"}"#,
+                false,
+            ),
+        ] {
+            let mut actual = std::collections::VecDeque::new();
+            assert_eq!(
+                super::super::Reducer::default().acp_text(line.as_bytes(), &mut actual),
+                handled,
+                "{line}"
+            );
+            if !handled {
+                assert!(actual.is_empty());
+                continue;
+            }
+            let record: Value = serde_json::from_str(line).unwrap();
+            let mut reducer = super::super::Reducer::default();
+            let ts = record["timestamp"].as_str().and_then(|s| s.parse().ok());
+            let expected: Vec<_> = events(&record)
+                .into_iter()
+                .filter_map(|e| reducer.apply(e, ts))
+                .map(|c| c.item)
+                .collect();
+            assert_eq!(
+                actual.into_iter().map(|c| c.item).collect::<Vec<_>>(),
+                expected,
+                "{line}"
+            );
+        }
     }
 
     #[test]
