@@ -4,6 +4,7 @@
 import argparse
 import json
 import os
+import pty
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 import select
@@ -44,7 +45,7 @@ class Provider(BaseHTTPRequestHandler):
         self.wfile.write(b"data: [DONE]\n\n")
 
 
-def run(fx, binary, port):
+def run(fx, binary, port, terminal):
     fx.home.mkdir()
     fx.work.mkdir()
     fx.senate_home.mkdir(mode=0o700)
@@ -59,7 +60,7 @@ def run(fx, binary, port):
                SENATE_CONFINE_TO=str(fx.root), SENATE_TEST_OWNER=str(os.getpid()),
                OPENCODE_DISABLE_MODELS_FETCH="true", OPENCODE_DISABLE_AUTOUPDATE="true",
                OPENCODE_DISABLE_DEFAULT_PLUGINS="true", OPENCODE_DISABLE_LSP_DOWNLOAD="true",
-               OPENCODE_CONFIG_CONTENT=json.dumps(config))
+               OPENCODE_CONFIG_CONTENT=json.dumps(config), TERM="xterm-256color", NO_COLOR="1")
     daemon = subprocess.Popen([fx.senated, "--machine"], cwd=fx.root, env=env,
                               stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL)
     try:
@@ -73,41 +74,54 @@ def run(fx, binary, port):
             if resume:
                 args += ["--require-resume"]
             args += ["--", binary, "acp", "--pure"]
-            child = subprocess.Popen(args, env=env, cwd=fx.work, stdin=subprocess.PIPE,
-                                     stdout=subprocess.PIPE)
+            if terminal:
+                reader, slave = pty.openpty()
+                bench.window(reader, 24, 100)
+                child = subprocess.Popen(args, env=env, cwd=fx.work, stdin=slave, stdout=slave)
+                os.close(slave)
+                writer = reader
+            else:
+                child = subprocess.Popen(args, env=env, cwd=fx.work, stdin=subprocess.PIPE,
+                                         stdout=subprocess.PIPE)
+                reader, writer = child.stdout.fileno(), child.stdin.fileno()
+
+            def send(line):
+                os.write(writer, line.encode() + (b"\r" if terminal else b"\n"))
+
             output = b""
 
             def until(marker):
                 nonlocal output
                 deadline = time.monotonic() + 30
                 while marker.encode() not in output:
-                    if not select.select([child.stdout], [], [], max(0, deadline - time.monotonic()))[0]:
+                    if not select.select([reader], [], [], max(0, deadline - time.monotonic()))[0]:
                         raise RuntimeError(f"timeout waiting for {marker!r}")
-                    data = os.read(child.stdout.fileno(), 65536)
+                    data = os.read(reader, 65536)
                     if not data:
                         raise RuntimeError(f"client ended waiting for {marker!r}")
-                    print(data.decode(errors="replace"), end="", flush=True)
+                    print(repr(data) if terminal else data.decode(errors="replace"), flush=True)
                     output += data
 
             try:
                 until("senate acp")
                 if resume:
                     assert "resumed" in output.decode()
-                child.stdin.write(b"/config\n/config mode plan\n")
-                child.stdin.flush()
-                until("loop/demo")
                 output = b""
-                child.stdin.write(b"second prompt\n" if resume else b"first prompt\n")
-                child.stdin.flush()
+                send("/config")
+                until("model = loop/demo")
+                send("/config mode plan")
+                output = b""
+                send("second prompt" if resume else "first prompt")
                 until("Done in")
                 assert "Fixture response 你好" in output.decode()
-                child.stdin.write(b"/quit\n")
-                child.stdin.flush()
+                send("/quit")
                 assert child.wait(timeout=10) == 0
             finally:
                 if child.poll() is None:
                     child.kill()
                     child.wait()
+                if terminal:
+                    os.close(reader)
         records = [json.loads(line) for line in (fx.senate_home / "acp/fixture.jsonl").read_text().splitlines()]
         assert [r["text"] for r in records if r["type"] == "assistant"] == ["Fixture response 你好"] * 2
         assert sum(r["type"] == "user" for r in records) == 2
@@ -119,11 +133,12 @@ def run(fx, binary, port):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("opencode", type=Path)
+    parser.add_argument("--terminal", action="store_true", help="exercise the interactive PTY frontend")
     parser.add_argument("--bin", type=Path, default=Path("target/debug"))
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(dir="/tmp") as root, ThreadingHTTPServer(("127.0.0.1", 0), Provider) as server:
         threading.Thread(target=server.serve_forever, daemon=True).start()
         try:
-            run(bench.Fixture(Path(root), args.bin.resolve()), args.opencode.resolve(), server.server_port)
+            run(bench.Fixture(Path(root), args.bin.resolve()), args.opencode.resolve(), server.server_port, args.terminal)
         finally:
             server.shutdown()
