@@ -576,7 +576,12 @@ async fn a_local_acp_session_answers_its_own_permission_and_cancels_a_turn() {
     stdin.write_all(b"hello\n").await.unwrap();
     until(&mut lines, &mut seen, "Hello from fake-acp.").await;
 
-    stdin.write_all(b"permit edit\n").await.unwrap();
+    // One write races the second line against admission of the first.
+    // It must wait for the permission and run exactly once after the turn.
+    stdin
+        .write_all(b"permit edit\nqueued followup\n")
+        .await
+        .unwrap();
     until(&mut lines, &mut seen, "Answer with a number.").await;
     // The same request is open to the person's other surfaces meanwhile.
     let deadline = tokio::time::Instant::now() + WAIT;
@@ -602,6 +607,8 @@ async fn a_local_acp_session_answers_its_own_permission_and_cancels_a_turn() {
     }
     stdin.write_all(b"1\n").await.unwrap();
     until(&mut lines, &mut seen, "permission: allow").await;
+    until(&mut lines, &mut seen, "echo: queued followup").await;
+    assert_eq!(seen.matches("› queued followup").count(), 1);
     bench.no_approvals().await;
 
     stdin.write_all(b"files denied.txt\n").await.unwrap();
@@ -655,12 +662,17 @@ async fn a_local_acp_session_answers_its_own_permission_and_cancels_a_turn() {
     stdin.write_all(b"wait\n").await.unwrap();
     until(&mut lines, &mut seen, "› wait").await;
     let (sent, during) = tokio::join!(
-        stdin.write_all(b"/cancel\n"),
+        stdin.write_all(b"never admitted\n/cancel\n"),
         bench.context(&approval.session_id),
     );
     sent.unwrap();
     assert_eq!(during.context, current.context);
     until(&mut lines, &mut seen, "cancelled").await;
+    let history = bench.timeline(&approval.session_id).await;
+    assert!(
+        history.contains("queued followup") && !history.contains("never admitted"),
+        "{history}"
+    );
 
     stdin.write_all(b"/quit\n").await.unwrap();
     let status = tokio::time::timeout(WAIT, child.wait())
