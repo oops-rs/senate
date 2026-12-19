@@ -78,7 +78,7 @@ fn plain_user_text(text: &str) -> Vec<Event> {
     }
 }
 
-fn senate_messages(text: &str) -> Vec<Event> {
+pub(super) fn senate_messages(text: &str) -> Vec<Event> {
     let mut messages = Vec::new();
     let mut header = None;
     let mut body = Vec::new();

@@ -12,6 +12,7 @@
 use std::collections::VecDeque;
 use std::time::Instant;
 
+use crate::ipc::TimelineKind;
 use agentamer::acp::{
     AcpCommand, AcpEvent, AvailableCommand, ConfigOption, Modes, NoticeLevel, PermissionOptionKind,
     PermissionOutcome, PermissionRequest, PlanEntry, PromptOrigin, Resolver, StopReason, ToolCall,
@@ -28,6 +29,11 @@ pub enum Input {
     Event(AcpEvent),
     /// The senator this session is seated as.
     Senator(String),
+    /// An admitted prompt, projected using the boundaries known to the adapter.
+    Prompt {
+        origin: PromptOrigin,
+        items: Vec<TimelineKind>,
+    },
 }
 
 const DIM: &str = "\x1b[2m";
@@ -545,13 +551,41 @@ impl View {
 
     pub fn on_input(&mut self, input: Input) {
         match input {
+            Input::Prompt { origin, items } => self.begin(origin, items),
             Input::Senator(name) => {
+                self.flush_streams();
                 self.senator = Some(name.clone());
                 let line =
                     format!("Seated as [{name}]. Senate messages arrive here between turns.");
                 self.commit(self.style(DIM, &line));
             }
             Input::Event(event) => self.on_event(event),
+        }
+    }
+
+    fn begin(&mut self, _origin: PromptOrigin, items: Vec<TimelineKind>) {
+        self.flush_streams();
+        self.turn_started = Some(Instant::now());
+        self.commit(String::new());
+        for item in items {
+            match item {
+                TimelineKind::UserMessage { text } => self.commit_wrapped("› ", BOLD, &text),
+                TimelineKind::SenateMessage {
+                    committee,
+                    thread,
+                    from,
+                    text,
+                    ..
+                } => {
+                    let mut title = "⟵ Senate".to_owned();
+                    if let (Some(committee), Some(thread), Some(from)) = (committee, thread, from) {
+                        title.push_str(&format!(" · {committee} #{thread} · {from}"));
+                    }
+                    self.commit_wrapped("", MAGENTA, &title);
+                    self.commit_wrapped("│ ", MAGENTA, &text);
+                }
+                _ => {}
+            }
         }
     }
 
@@ -596,10 +630,13 @@ impl View {
                 self.usage = Some((used, size));
             }
             AcpEvent::UserMessage { text } => {
-                // Only replayed history carries user messages.
-                self.ensure_replay_banner();
-                self.flush_streams();
-                self.commit_wrapped("› ", CYAN, &text);
+                // A live echo has already been shown on TurnStarted. Native
+                // replay carries no trusted person/host boundary.
+                if self.replaying {
+                    self.ensure_replay_banner();
+                    self.flush_streams();
+                    self.commit_wrapped("↺ ", CYAN, &text);
+                }
             }
             AcpEvent::AgentMessage { text } => {
                 self.ensure_replay_banner();
@@ -650,28 +687,11 @@ impl View {
             }
             AcpEvent::ConfigOptions { options } => self.config = options,
             AcpEvent::TurnStarted { origin, text, .. } => {
-                self.flush_streams();
-                self.turn_started = Some(Instant::now());
-                self.commit(String::new());
-                match origin {
-                    PromptOrigin::Person => self.commit_wrapped("› ", BOLD, &text),
-                    PromptOrigin::Host => {
-                        self.commit(self.style(MAGENTA, "⟵ Senate"));
-                        let lines: Vec<&str> =
-                            text.lines().filter(|l| !l.trim().is_empty()).collect();
-                        let shown: Vec<&str> = lines.iter().rev().take(6).rev().copied().collect();
-                        if lines.len() > shown.len() {
-                            let more = format!("  … {} earlier lines", lines.len() - shown.len());
-                            self.commit(self.style(DIM, &more));
-                        }
-                        for line in shown {
-                            self.commit(clip(
-                                &format!("  {}", self.style(MAGENTA, &sanitize(line))),
-                                self.width,
-                            ));
-                        }
-                    }
-                }
+                let parts = super::transcript::Parts {
+                    handoff: 0,
+                    person: (origin == PromptOrigin::Person).then_some(0),
+                };
+                self.begin(origin, crate::timeline::prompt_items(&text, parts));
             }
             AcpEvent::TurnEnded {
                 stop_reason, error, ..

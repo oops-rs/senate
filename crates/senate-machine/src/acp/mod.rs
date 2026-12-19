@@ -635,6 +635,8 @@ pub async fn run(paths: &Paths, cwd: &Path, options: Options) -> anyhow::Result<
     });
 
     let mut context: Option<String> = None;
+    let mut handoff_bytes = 0;
+    let mut submitted = None;
     let mut registered = false;
     let mut incarnation: u64 = 0;
     let mut active_turn: Option<u64> = None;
@@ -680,6 +682,22 @@ pub async fn run(paths: &Paths, cwd: &Path, options: Options) -> anyhow::Result<
                         }
                         return Ok(());
                     };
+                    // Only TurnStarted establishes a submission. Keep the raw prompt
+                    // intact for older readers and project the same boundaries live.
+                    if let AcpEvent::TurnStarted { turn, origin, text } = &event
+                        && let Some((number, parts)) = submitted.take()
+                    {
+                        anyhow::ensure!(*turn == number, "unexpected ACP turn");
+                        active_turn = Some(*turn);
+                        if let Some(transcript) = &mut transcript {
+                            transcript.prompt(text, parts);
+                        }
+                        show(tui::Input::Prompt {
+                            origin: origin.clone(),
+                            items: crate::timeline::prompt_items(text, parts),
+                        })?;
+                        continue;
+                    }
                     if let Some(transcript) = &mut transcript {
                         transcript.record(&event);
                     }
@@ -716,6 +734,7 @@ pub async fn run(paths: &Paths, cwd: &Path, options: Options) -> anyhow::Result<
                                     paths.socket(), session_id.clone(), info.session_id.clone(), incarnation,
                                 ));
                             }
+                            handoff_bytes = fallback_handoff.as_ref().map_or(0, |s| s.len() + 2);
                             context = match (ready.context, fallback_handoff) {
                                 (Some(a), Some(b)) => Some(format!("{b}\n\n{a}")),
                                 (a, b) => b.or(a),
@@ -823,6 +842,10 @@ pub async fn run(paths: &Paths, cwd: &Path, options: Options) -> anyhow::Result<
                             let combined = with_context(context.as_deref(), &text);
                             let outcome = handle.prompt(combined, origin).await;
                             if let Ok(turn) = outcome {
+                                submitted = Some((turn, transcript::Parts {
+                                    handoff: std::mem::take(&mut handoff_bytes),
+                                    person: Some(context.as_ref().map_or(0, |s| s.len() + 2)),
+                                }));
                                 context = None;
                                 active_turn = Some(turn);
                             }
@@ -886,6 +909,10 @@ pub async fn run(paths: &Paths, cwd: &Path, options: Options) -> anyhow::Result<
                                 let combined = with_context(context.as_deref(), &push.text);
                                 match handle.prompt(combined, PromptOrigin::Host).await {
                                     Ok(turn) => {
+                                        submitted = Some((turn, transcript::Parts {
+                                            handoff: std::mem::take(&mut handoff_bytes),
+                                            person: None,
+                                        }));
                                         context = None;
                                         active_turn = Some(turn);
                                         Receipt::Accepted

@@ -7,6 +7,7 @@
 //! SessionEnd. The daemon cannot reliably clear its working state then.
 
 mod acp;
+pub(crate) use acp::prompt_items;
 pub(crate) mod agy;
 mod content;
 pub(crate) mod observe_tools;

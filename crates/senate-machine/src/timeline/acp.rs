@@ -7,9 +7,52 @@ use crate::ipc::{
     TimelineKind as Kind, TimelineTodo, TimelineToolDetail as Detail, TimelineToolStatus,
 };
 
+/// Share only accepted content between the live client and the Timeline.
+/// Older JSONL has no boundaries and retains the legacy interpretation.
+pub(crate) fn prompt_items(text: &str, parts: crate::acp::transcript::Parts) -> Vec<Kind> {
+    let end = parts.person.unwrap_or(text.len());
+    let Some(context) = text.get(parts.handoff..end) else {
+        return Vec::new();
+    };
+    let mut items: Vec<_> = parse::senate_messages(context)
+        .into_iter()
+        .filter_map(|event| match event {
+            Event::Item(item) => Some(item),
+            _ => None,
+        })
+        .collect();
+    if parts.person.is_some() {
+        items.push(Kind::UserMessage {
+            text: text[end..].to_owned(),
+        });
+    } else if items.is_empty() && !context.trim().is_empty() {
+        items.push(Kind::SenateMessage {
+            committee: None,
+            seq: None,
+            thread: None,
+            from: None,
+            kind: None,
+            text: context.to_owned(),
+        });
+    }
+    items
+}
+
 pub(super) fn events(record: &Value) -> Vec<Event> {
     let text = || record["text"].as_str().map(str::to_owned);
     match record["type"].as_str() {
+        Some("user") if record.get("parts").is_some() => {
+            match (
+                record["text"].as_str(),
+                serde_json::from_value(record["parts"].clone()),
+            ) {
+                (Some(text), Ok(parts)) => prompt_items(text, parts)
+                    .into_iter()
+                    .map(Event::Item)
+                    .collect(),
+                _ => Vec::new(),
+            }
+        }
         Some("user") => text()
             .map(|text| parse::user_text(&text))
             .unwrap_or_default(),
@@ -161,6 +204,25 @@ mod tests {
 
     fn record(kind: &str, call: &ToolCall) -> Value {
         json!({"type": kind, "call": call})
+    }
+
+    #[test]
+    fn person_and_committee_stay_distinct_even_when_the_person_quotes_an_envelope() {
+        let header = "[senate · demo · seq 8 · from [senator::kim] · note in thread 2]\n│ 你好\n";
+        let text = format!("{header}{header}{header}");
+        let record = json!({"type":"user","text":text,"parts":{"handoff":header.len(),"person":header.len()*2}});
+        let items = events(&record);
+        assert!(matches!(items.as_slice(), [
+            Event::Item(Kind::SenateMessage { thread: Some(2), from: Some(sender), text, .. }),
+            Event::Item(Kind::UserMessage {text: person})
+        ] if sender=="[senator::kim]" && text=="你好" && person==header));
+        assert!(
+            events(&json!({"type":"user","text":"你","parts":{"handoff":0,"person":2}})).is_empty()
+        );
+        assert!(
+            matches!(events(&json!({"type":"user","text":"legacy"})).as_slice(),
+            [Event::Item(Kind::UserMessage {text})] if text=="legacy")
+        );
     }
 
     #[test]
