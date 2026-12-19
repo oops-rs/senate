@@ -485,8 +485,7 @@ impl ApprovalBroker {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
-    use agentamer::acp::{AcpEvent, PromptOrigin, SessionStart, fake, start};
-    use std::time::Duration;
+    use agentamer::acp::{AcpEvent, PromptOrigin, fake, start};
 
     #[test]
     fn local_argv_and_env_keys_stay_out_of_notices() {
@@ -656,8 +655,12 @@ mod tests {
         let _ = peer.await;
     }
 
+    // Agentamer carries out host writes on Unix only; elsewhere it denies them.
+    #[cfg(unix)]
     #[tokio::test]
     async fn broker_redacts_secrets_enforces_single_resolution_and_cleans_up_on_timeout() {
+        use agentamer::acp::SessionStart;
+        use std::time::Duration;
         let dir = tempfile::tempdir().unwrap();
         let cwd = dir.path().canonicalize().unwrap();
         let (tx, mut rx) = mpsc::unbounded_channel();
@@ -691,7 +694,11 @@ mod tests {
             .prompt("files secret.txt".into(), PromptOrigin::Person)
             .await
             .unwrap();
-        let Some(HostApprovalEvent::Requested { id, request, reply }) = rx.recv().await else {
+        let Some(HostApprovalEvent::Requested { id, request, reply }) =
+            tokio::time::timeout(Duration::from_secs(10), rx.recv())
+                .await
+                .expect("the write was decided without asking")
+        else {
             panic!("expected host write request");
         };
         assert!(is_host_approval_id(id));
