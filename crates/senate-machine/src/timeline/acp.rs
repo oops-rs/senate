@@ -38,6 +38,26 @@ pub(crate) fn prompt_items(text: &str, parts: crate::acp::transcript::Parts) -> 
     items
 }
 
+/// Decode accepted prompts exactly as Timeline does. Older handoff records
+/// lack a reliable suffix boundary, so never promote their quoted history.
+pub(crate) fn handoff_items(record: Value) -> impl Iterator<Item = Kind> {
+    let legacy_handoff = record.get("parts").is_none()
+        && record["type"] == "user"
+        && record["text"]
+            .as_str()
+            .is_some_and(|s| s.starts_with("[senate] This Senate session was restored,"));
+    let items = if !legacy_handoff && matches!(record["type"].as_str(), Some("user" | "assistant"))
+    {
+        events(&record)
+    } else {
+        Vec::new()
+    };
+    items.into_iter().filter_map(|event| match event {
+        Event::Item(item) => Some(item),
+        _ => None,
+    })
+}
+
 pub(super) fn events(record: &Value) -> Vec<Event> {
     let text = || record["text"].as_str().map(str::to_owned);
     match record["type"].as_str() {
@@ -196,6 +216,55 @@ fn detail(call: &Value) -> Detail {
     }
 }
 
+impl super::Reducer {
+    /// ACP can repeat a terminal snapshot, including after reconnect.
+    /// Compare the call independently of its recording timestamp.
+    pub(super) fn acp_duplicate(&mut self, record: &Value, event: &Event) -> bool {
+        use sha2::{Digest, Sha256};
+        let Event::Call { id, result, .. } = event else {
+            return false;
+        };
+        if result.is_none() {
+            self.acp_finished.remove(id);
+            // Repeated starts update the live snapshot but must not create
+            // a second durable row that can never be closed.
+            return self.pending.contains_key(id);
+        }
+        let mut hash = Sha256::new();
+        if serde_json::to_writer(&mut hash, &record["call"]).is_err() {
+            return false;
+        }
+        let digest = hash.finalize().into();
+        self.acp_finished.insert(id.clone(), digest) == Some(digest)
+    }
+
+    /// A partial watch page is not a boundary. A new prompt or an
+    /// interruption notice also closes pending tools in legacy transcripts.
+    pub(super) fn acp_boundary(
+        &mut self,
+        record: &Value,
+        changes: &mut std::collections::VecDeque<super::Change>,
+    ) {
+        let legacy_interrupt = record["type"] == "notice"
+            && record["level"] == "warning"
+            && record["text"] == "Turn interrupted";
+        if !matches!(record["type"].as_str(), Some("user" | "turn_end")) && !legacy_interrupt {
+            return;
+        }
+        self.acp_finished.clear();
+        for (_, mut item) in self.pending.drain() {
+            if let Kind::ToolCall { status, .. } = &mut item.kind {
+                *status = TimelineToolStatus::Failed;
+                changes.push_back(super::Change {
+                    item,
+                    replacement: true,
+                    position: self.seq,
+                });
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -225,6 +294,62 @@ mod tests {
             matches!(events(&json!({"type":"user","text":"legacy"})).as_slice(),
             [Event::Item(Kind::UserMessage {text})] if text=="legacy")
         );
+    }
+
+    #[test]
+    fn terminal_retries_are_turn_local_and_interruption_updates_the_watch() {
+        use crate::{session::Runtime, timeline::Transcript};
+        use std::io::Write;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("tools.jsonl");
+        let mut file = std::fs::File::create(&path).unwrap();
+        let mut call = ToolCall::parse(
+            &json!({"toolCallId":"r","kind":"read","title":"Inspect","status":"completed"}),
+        )
+        .unwrap();
+        writeln!(file, "{}", record("tool_result", &call)).unwrap();
+        let mut reader = Transcript::open(path.clone(), Runtime::Acp).unwrap();
+        let end = reader.snapshot_len().unwrap();
+        assert_eq!(reader.updates(end, 0).unwrap().len(), 1);
+        let checkpoint = reader.search_checkpoint().unwrap();
+        let mut reader = Transcript::open(path.clone(), Runtime::Acp).unwrap();
+        assert!(reader.resume_search(checkpoint).unwrap());
+        let mut retry = record("tool_result", &call);
+        retry["timestamp"] = json!("2025-01-01T00:00:01Z");
+        writeln!(file, "{retry}").unwrap();
+        let end = reader.snapshot_len().unwrap();
+        assert!(reader.updates(end, 1).unwrap().is_empty());
+        writeln!(file, "{}", json!({"type":"user","text":"again"})).unwrap();
+        writeln!(file, "{retry}").unwrap();
+        call.status = ToolStatus::InProgress;
+        writeln!(file, "{}", record("tool_call", &call)).unwrap();
+        writeln!(file, "{}", record("tool_call", &call)).unwrap();
+        let end = reader.snapshot_len().unwrap();
+        let updates = reader.updates(end, 1).unwrap();
+        assert_eq!(updates.len(), 3);
+        assert!(matches!(
+            updates[2].kind,
+            Kind::ToolCall {
+                status: TimelineToolStatus::Running,
+                ..
+            }
+        ));
+        writeln!(
+            file,
+            "{}",
+            json!({"type":"notice","level":"warning","text":"Turn interrupted"})
+        )
+        .unwrap();
+        let end = reader.snapshot_len().unwrap();
+        let updates = reader.updates(end, 4).unwrap();
+        assert_eq!(updates[0].seq, 4);
+        assert!(matches!(
+            updates[0].kind,
+            Kind::ToolCall {
+                status: TimelineToolStatus::Failed,
+                ..
+            }
+        ));
     }
 
     #[test]

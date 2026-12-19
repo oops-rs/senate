@@ -7,7 +7,7 @@
 //! SessionEnd. The daemon cannot reliably clear its working state then.
 
 mod acp;
-pub(crate) use acp::prompt_items;
+pub(crate) use acp::{handoff_items, prompt_items};
 pub(crate) mod agy;
 mod content;
 pub(crate) mod observe_tools;
@@ -338,7 +338,13 @@ impl Transcript {
                 let ts = record["timestamp"]
                     .as_str()
                     .and_then(|value| value.parse().ok());
+                if self.runtime == Runtime::Acp {
+                    self.reduced.acp_boundary(&record, &mut self.changes);
+                }
                 for event in acp::events(&record) {
+                    if self.runtime == Runtime::Acp && self.reduced.acp_duplicate(&record, &event) {
+                        continue;
+                    }
                     if let Some(change) = self.reduced.apply(event, ts) {
                         self.changes.push_back(change);
                     }
@@ -637,6 +643,10 @@ impl ToolResult {
 struct Reducer {
     seq: u64,
     pending: HashMap<String, TimelineItem>,
+    // Retain no tool payloads solely for deduplication. This state survives
+    // search checkpointing across partial turns.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    acp_finished: BTreeMap<String, [u8; 32]>,
 }
 
 impl Reducer {

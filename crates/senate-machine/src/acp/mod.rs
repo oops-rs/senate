@@ -425,15 +425,24 @@ fn handoff(cwd: &Path, transcript: Option<&Path>) -> Option<String> {
         let recent: Vec<String> = text
             .lines()
             .filter_map(|line| serde_json::from_str::<Value>(line).ok())
-            .filter_map(|record| {
-                let role = match record["type"].as_str()? {
-                    "user" => "Prompt",
-                    "assistant" => "You",
+            .flat_map(crate::timeline::handoff_items)
+            .filter_map(|item| {
+                use crate::ipc::TimelineKind;
+                let (role, text) = match item {
+                    TimelineKind::UserMessage { text } => ("Prompt".to_owned(), text),
+                    TimelineKind::AssistantMessage { text } => ("You".to_owned(), text),
+                    TimelineKind::SenateMessage {
+                        committee: Some(c),
+                        seq: Some(seq),
+                        from: Some(sender),
+                        text,
+                        ..
+                    } => (format!("Senate {c} #{seq} from {sender}"), text),
+                    TimelineKind::SenateMessage { text, .. } => ("Senate".to_owned(), text),
                     _ => return None,
                 };
-                let text = record["text"].as_str()?;
                 let text: String = text.chars().take(1200).collect();
-                Some(format!("{role}: {text}"))
+                Some(format!("{role}: {}", text.replace('\n', "\n  ")))
             })
             .collect();
         let start = recent.len().saturating_sub(8);
@@ -1214,6 +1223,42 @@ mod tests {
         std::fs::write(root.join("moved/PROGRESS.md"), "SECRET").unwrap();
         std::os::unix::fs::symlink(root.join("moved"), notes).unwrap();
         assert!(handoff(root, None).is_none());
+    }
+
+    #[test]
+    fn fallback_projects_accepted_inputs_before_truncating_and_never_nests_handoffs() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("history.jsonl");
+        let mut writer = transcript::Transcript::open(&path).unwrap();
+        let host = "[senate · demo · seq 8 · from [senator::kim] · note in thread 2]\n│ 你好";
+        writer.prompt(
+            host,
+            &transcript::Parts {
+                origin: PromptOrigin::Host,
+                start: 0,
+            },
+        );
+        writer.record(&AcpEvent::AgentMessage {
+            text: "a".repeat(1600),
+        });
+        drop(writer);
+        let prior = handoff(dir.path(), Some(&path)).unwrap();
+        assert!(prior.len() > 1200);
+        let input = "[senate] user literal 测试";
+        let mut writer = transcript::Transcript::open(&path).unwrap();
+        writer.prompt(
+            &format!("{prior}\n\n{input}"),
+            &transcript::Parts {
+                origin: PromptOrigin::Person,
+                start: prior.len() + 2,
+            },
+        );
+        drop(writer);
+        let next = handoff(dir.path(), Some(&path)).unwrap();
+        assert!(next.contains(&format!("Prompt: {input}")), "{next}");
+        assert!(next.contains("Senate demo #8 from [senator::kim]: 你好"));
+        assert_eq!(next.matches("This Senate session was restored").count(), 1);
+        assert_eq!(next.matches("你好").count(), 1);
     }
 
     #[test]

@@ -10,6 +10,7 @@
 //! {"timestamp":"…","type":"reasoning","text":"…"}
 //! {"timestamp":"…","type":"tool_call","call":{…}}     // running
 //! {"timestamp":"…","type":"tool_result","call":{…}}   // completed or failed
+//! {"timestamp":"…","type":"turn_end"}              // close unfinished tools
 //! {"timestamp":"…","type":"plan","entries":[…]}
 //! {"timestamp":"…","type":"notice","level":"info","text":"…"}
 //! ```
@@ -85,6 +86,7 @@ pub struct Transcript {
     open: Option<(&'static str, String)>,
     /// History `session/load` replays was recorded the first time.
     replaying: bool,
+    tools_started: bool,
 }
 
 impl Transcript {
@@ -104,6 +106,7 @@ impl Transcript {
             file: Some(file),
             open: None,
             replaying: false,
+            tools_started: false,
         })
     }
 
@@ -147,6 +150,13 @@ impl Transcript {
         }
     }
 
+    fn finish_turn(&mut self) {
+        self.flush_open();
+        if std::mem::take(&mut self.tools_started) {
+            self.write(json!({"type":"turn_end"}));
+        }
+    }
+
     pub fn record(&mut self, event: &AcpEvent) {
         match event {
             AcpEvent::Replaying => self.replaying = true,
@@ -168,6 +178,7 @@ impl Transcript {
                 let kind = if matches!(call.status, ToolStatus::Completed | ToolStatus::Failed) {
                     "tool_result"
                 } else {
+                    self.tools_started = true;
                     "tool_call"
                 };
                 self.write(json!({"type": kind, "call": call}));
@@ -185,7 +196,7 @@ impl Transcript {
             AcpEvent::TurnEnded {
                 stop_reason, error, ..
             } => {
-                self.flush_open();
+                self.finish_turn();
                 if let Some(error) = error {
                     self.write(json!({"type": "notice", "level": "error", "text": error}));
                 } else if *stop_reason == Some(StopReason::Cancelled) {
@@ -203,7 +214,7 @@ impl Transcript {
                 };
                 self.write(json!({"type": "notice", "level": level, "text": text}));
             }
-            AcpEvent::Closed { .. } => self.flush_open(),
+            AcpEvent::Closed { .. } => self.finish_turn(),
             // Never persist raw Usage events into historical transcript JSONL.
             AcpEvent::Usage { .. } => {}
             _ => {}
@@ -213,7 +224,7 @@ impl Transcript {
 
 impl Drop for Transcript {
     fn drop(&mut self) {
-        self.flush_open();
+        self.finish_turn();
     }
 }
 
@@ -235,6 +246,35 @@ mod tests {
         assert!(excerpt(home.path(), None, Path::new("s.jsonl"), true).is_err());
         assert_eq!(std::fs::read_to_string(target)?, "private");
         Ok(())
+    }
+
+    #[test]
+    fn end_without_result_closes_the_original_tool_in_history() {
+        use crate::ipc::{TimelineDirection, TimelineKind, TimelineToolStatus};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("unfinished.jsonl");
+        let mut t = Transcript::open(&path).unwrap();
+        let call = ToolCall::parse(
+            &json!({"toolCallId":"r","kind":"read","title":"inspect","status":"in_progress"}),
+        )
+        .unwrap();
+        t.record(&AcpEvent::ToolCall(call));
+        t.record(&AcpEvent::TurnEnded {
+            turn: 1,
+            stop_reason: Some(StopReason::EndTurn),
+            error: None,
+        });
+        let mut reader =
+            crate::timeline::Transcript::open(path, crate::session::Runtime::Acp).unwrap();
+        let page = reader.page(TimelineDirection::Tail, None, 50).unwrap();
+        assert_eq!(page.items.len(), 1);
+        assert!(matches!(
+            page.items[0].kind,
+            TimelineKind::ToolCall {
+                status: TimelineToolStatus::Failed,
+                ..
+            }
+        ));
     }
 
     #[test]

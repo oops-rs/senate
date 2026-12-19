@@ -24,7 +24,13 @@ const DB: &str = "session-search.sqlite";
 // A parser change can shift timeline ordinals without changing the file.
 // Claude moved to Agentamer's reasoning slots in revision 3.
 fn parser_revision(runtime: Runtime) -> u32 {
-    if super::content::reads(runtime) { 3 } else { 2 }
+    if runtime == Runtime::Acp {
+        4 // Turn-local deduplication changes the ordinals of later items.
+    } else if super::content::reads(runtime) {
+        3
+    } else {
+        2
+    }
 }
 const TOOL_OUTPUT: usize = 512;
 const TOOL_BODY: usize = 4 * 1024;
