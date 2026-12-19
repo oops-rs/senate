@@ -74,9 +74,11 @@ pending inbox → hook reply → context prefix ──────────�
 - **Collaboration.** Machine delivery checks the seat and authority,
   formats a batch and sends an expiring push through `delivery/acp.rs`.
   The private socket verifies the daemon peer and current adapter binding
-  via `AcpVerify`. A busy receipt leaves the hook path available.
-  Hook context can include held deliveries, instructions and notes.
-  Refresh after a turn can claim more work for the next accepted prompt.
+  via `AcpVerify`. Busy refusals leave work in the daemon. Its delivery
+  pass retries held pushes. The turn-end hook resets retry state and
+  signals work. Despite the shared hook interface, `hook_items` admits
+  only Claude and agy. ACP hook context can include orientation and notes,
+  while actual committee batches arrive as host prompts.
   Receipt loss can still lead to redelivery. No terminal operation appends a
   committee event or acknowledges completion.
 - **Permissions.** Agentamer asks policy about tools. Validated host

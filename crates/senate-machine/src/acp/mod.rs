@@ -635,7 +635,6 @@ pub async fn run(paths: &Paths, cwd: &Path, options: Options) -> anyhow::Result<
     });
 
     let mut context: Option<String> = None;
-    let mut handoff_bytes = 0;
     let mut submitted = None;
     let mut waiting_shown = false;
     let mut registered = false;
@@ -686,13 +685,14 @@ pub async fn run(paths: &Paths, cwd: &Path, options: Options) -> anyhow::Result<
                     // Only TurnStarted establishes a submission. Keep the raw prompt
                     // intact for older readers and project the same boundaries live.
                     if let AcpEvent::TurnStarted { turn, origin, text } = &event
-                        && let Some((number, parts)) = submitted.take()
+                        && let Some((number, start)) = submitted.take()
                     {
                         anyhow::ensure!(*turn == number, "unexpected ACP turn");
                         active_turn = Some(*turn);
                         waiting_shown = false;
+                        let parts = transcript::Parts { start, origin: origin.clone() };
                         if let Some(transcript) = &mut transcript {
-                            transcript.prompt(text, parts);
+                            transcript.prompt(text, &parts);
                         }
                         show(tui::Input::Prompt {
                             origin: origin.clone(),
@@ -736,7 +736,6 @@ pub async fn run(paths: &Paths, cwd: &Path, options: Options) -> anyhow::Result<
                                     paths.socket(), session_id.clone(), info.session_id.clone(), incarnation,
                                 ));
                             }
-                            handoff_bytes = fallback_handoff.as_ref().map_or(0, |s| s.len() + 2);
                             context = match (ready.context, fallback_handoff) {
                                 (Some(a), Some(b)) => Some(format!("{b}\n\n{a}")),
                                 (a, b) => b.or(a),
@@ -848,12 +847,10 @@ pub async fn run(paths: &Paths, cwd: &Path, options: Options) -> anyhow::Result<
                                 context = Some(with_context(context.as_deref(), &new));
                             }
                             let combined = with_context(context.as_deref(), &text);
+                            let start = combined.len() - text.len();
                             let outcome = handle.prompt(combined, origin).await;
                             if let Ok(turn) = outcome {
-                                submitted = Some((turn, transcript::Parts {
-                                    handoff: std::mem::take(&mut handoff_bytes),
-                                    person: Some(context.as_ref().map_or(0, |s| s.len() + 2)),
-                                }));
+                                submitted = Some((turn, start));
                                 context = None;
                                 active_turn = Some(turn);
                             } else if matches!(outcome, Err(PromptRefused::Busy)) {
@@ -921,12 +918,10 @@ pub async fn run(paths: &Paths, cwd: &Path, options: Options) -> anyhow::Result<
                                 // ACP answers session/prompt only after the turn.
                                 // Only clear one-shot handoff/context once the prompt is accepted.
                                 let combined = with_context(context.as_deref(), &push.text);
+                                let start = combined.len() - push.text.len();
                                 match handle.prompt(combined, PromptOrigin::Host).await {
                                     Ok(turn) => {
-                                        submitted = Some((turn, transcript::Parts {
-                                            handoff: std::mem::take(&mut handoff_bytes),
-                                            person: None,
-                                        }));
+                                        submitted = Some((turn, start));
                                         context = None;
                                         active_turn = Some(turn);
                                         Receipt::Accepted

@@ -69,12 +69,13 @@ pub(super) fn excerpt(
     })
 }
 
-/// Byte boundaries in the exact text accepted by Agentamer. A fallback
-/// handoff can itself quote old delivery envelopes. Never parse it as new work.
-#[derive(Clone, Copy, serde::Serialize, serde::Deserialize)]
+/// The prompt starts after the adapter's optional context prefix. Keep
+/// the exact accepted text for older readers. Only a host prompt can
+/// contain deliveries, even if a person quotes an envelope verbatim.
+#[derive(serde::Serialize, serde::Deserialize)]
 pub(crate) struct Parts {
-    pub handoff: usize,
-    pub person: Option<usize>,
+    pub start: usize,
+    pub origin: agentamer::acp::PromptOrigin,
 }
 
 pub struct Transcript {
@@ -139,7 +140,7 @@ impl Transcript {
         }
     }
 
-    pub(super) fn prompt(&mut self, text: &str, parts: Parts) {
+    pub(super) fn prompt(&mut self, text: &str, parts: &Parts) {
         if !self.replaying {
             self.flush_open();
             self.write(json!({"type": "user", "text": text, "parts": parts}));
@@ -153,9 +154,14 @@ impl Transcript {
             _ if self.replaying => {}
             AcpEvent::AgentMessage { text } => self.stream("assistant", text),
             AcpEvent::Thought { text } => self.stream("reasoning", text),
-            AcpEvent::TurnStarted { text, .. } => {
-                self.flush_open();
-                self.write(json!({"type": "user", "text": text}));
+            AcpEvent::TurnStarted { text, origin, .. } => {
+                self.prompt(
+                    text,
+                    &Parts {
+                        start: 0,
+                        origin: origin.clone(),
+                    },
+                );
             }
             AcpEvent::ToolCall(call) => {
                 self.flush_open();

@@ -601,8 +601,8 @@ impl View {
             AcpEvent::ConfigOptions { options } => self.config = options,
             AcpEvent::TurnStarted { origin, text, .. } => {
                 let parts = super::transcript::Parts {
-                    handoff: 0,
-                    person: (origin == PromptOrigin::Person).then_some(0),
+                    start: 0,
+                    origin: origin.clone(),
                 };
                 self.begin(origin, crate::timeline::prompt_items(&text, parts));
             }
