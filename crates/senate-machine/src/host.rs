@@ -67,8 +67,10 @@ pub(crate) use terminal::ConsoleEvents;
 pub(crate) fn paste_for_test(bytes: &[u8]) -> Vec<u8> {
     terminal::paste_for_test(bytes)
 }
+pub(crate) mod direct;
 pub(crate) mod title;
 pub mod view;
+pub use direct::submit as submit_prompt;
 
 pub(crate) mod watch;
 
@@ -2445,9 +2447,17 @@ async fn relay_shared(
     if let Some(trace) = trace {
         trace.event("reply", serde_json::json!({"reply": "ATTACHED_SHARED"}));
     }
+    let first = tokio::time::timeout(Duration::from_secs(3), stream.read_u8()).await??;
+    if first == direct::SUBMIT {
+        return tokio::time::timeout(
+            Duration::from_secs(4),
+            direct::receive(&mut stream, tty, viewer, writer_lock, id),
+        )
+        .await?;
+    }
     let (rows, cols) = tokio::time::timeout(Duration::from_secs(3), async {
         ensure!(
-            stream.read_u8().await? == RESIZE,
+            first == RESIZE,
             "attachment must start with its terminal size"
         );
         attachment_size(&mut stream).await

@@ -875,12 +875,21 @@ pub async fn run(paths: &Paths, cwd: &Path, options: Options) -> anyhow::Result<
                             {
                                 context = Some(with_context(context.as_deref(), &new));
                             }
-                            let combined = with_context(context.as_deref(), &text);
+                            // A personal prompt is already complete. Keep pending
+                            // Senate context for the next admitted host delivery.
+                            let host = origin == PromptOrigin::Host;
+                            let combined = if host {
+                                with_context(context.as_deref(), &text)
+                            } else {
+                                text.clone()
+                            };
                             let start = combined.len() - text.len();
                             let outcome = handle.prompt(combined, origin).await;
                             if let Ok(turn) = outcome {
                                 submitted = Some((turn, start));
-                                context = None;
+                                if host {
+                                    context = None;
+                                }
                                 active_turn = Some(turn);
                             } else if matches!(outcome, Err(PromptRefused::Busy)) {
                                 show(tui::Input::Deferred(text))?;

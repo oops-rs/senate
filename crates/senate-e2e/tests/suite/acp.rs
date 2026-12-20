@@ -1089,3 +1089,30 @@ async fn large_context_during_hosted_work() {
     .await
     .unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn timeline_direct_input_preserves_person_text_and_keeps_committee_delivery_separate() {
+    let bench = bench().await;
+    let seat = bench.spawn("direct", fake_launch(&[])).await;
+    let text = "  direct 你好 🌐\n  next line  ";
+    senate_bridge::host::submit_prompt(&bench.laptop().paths, seat.session_id.clone(), text.into())
+        .await
+        .unwrap();
+    bench
+        .wait_timeline(&seat.session_id, &["direct 你好"])
+        .await;
+    let path = senate_bridge::acp::state::transcript_path(&bench.laptop().paths, &seat.session_id)
+        .unwrap();
+    let transcript = std::fs::read_to_string(path).unwrap();
+    let users: Vec<_> = transcript
+        .lines()
+        .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+        .filter(|r| r["type"] == "user")
+        .collect();
+    assert_eq!(users.len(), 1);
+    assert_eq!(users[0]["text"], text);
+    bench.request(&seat, "hello").await;
+    bench
+        .wait_timeline(&seat.session_id, &["Hello from fake-acp."])
+        .await;
+}

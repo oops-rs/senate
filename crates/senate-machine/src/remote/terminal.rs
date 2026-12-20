@@ -102,7 +102,7 @@ async fn attach_input(
                     from.read_exact(&mut frame[1..2]).await?;
                     Ok(2)
                 }
-                KEYS | COLORS => {
+                KEYS | COLORS | crate::host::direct::SUBMIT => {
                     let length = from.read_u16().await?;
                     let n = usize::from(length);
                     ensure!(n <= IO_CHUNK, "oversized terminal input");
@@ -157,6 +157,22 @@ mod tests {
         let start = tokio::time::Instant::now();
         assert!(relay(wire, host, false, false).await.is_err());
         assert!(start.elapsed() >= IDLE);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn prompt_frame_is_complete_or_not_forwarded() -> anyhow::Result<()> {
+        let frame = [crate::host::direct::SUBMIT, 0, 2, b'/', b'x'];
+        let mut host = Vec::new();
+        let activity = watch::channel(()).0;
+        assert!(
+            attach_input(&mut &frame[..4], &mut host, &activity)
+                .await
+                .is_err()
+        );
+        assert!(host.is_empty());
+        attach_input(&mut &frame[..], &mut host, &activity).await?;
+        assert_eq!(host, frame);
         Ok(())
     }
 

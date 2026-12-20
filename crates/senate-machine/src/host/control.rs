@@ -50,7 +50,7 @@ pub(crate) const CONTINUE_LINE: &str =
     "[senate] API connection was lost mid-response. Please continue from where you left off.";
 /// Between the line's text and its Enter: sent together, a TUI can take
 /// the pair as a paste and the Enter as a newline in it.
-const WAKE_ENTER_DELAY: Duration = Duration::from_millis(150);
+pub(super) const WAKE_ENTER_DELAY: Duration = Duration::from_millis(150);
 
 /// The find replies.
 const FOUND: u8 = 13;
@@ -428,7 +428,7 @@ pub(crate) async fn grant_viewer(
 /// Whether the screen shows something a typed Enter would answer: a
 /// prompt or choice as [`prompt::looks_like_prompt`] sees it, or a choice
 /// whose options are spread out by long descriptions.
-fn prompt_on_screen(tty: &Tty) -> bool {
+pub(super) fn prompt_on_screen(tty: &Tty) -> bool {
     if tty
         .screen
         .program()
