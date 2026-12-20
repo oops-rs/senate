@@ -241,6 +241,14 @@ impl Viewer {
         cols: u16,
     ) -> Option<Key> {
         if event == Button::Press {
+            if let Some(dock) = self.dock(rows, cols)
+                && point.0 >= rows.saturating_sub(1 + dock.height())
+                && point.0 < rows.saturating_sub(1)
+                && point.1 >= self.sidebar_width(cols)
+            {
+                self.selection = None;
+                return (!self.secretary.expanded).then_some(Key::Message);
+            }
             self.selection =
                 self.with_screen(rows, cols, |frame| self.begin_selection(point, frame));
             return None;

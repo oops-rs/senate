@@ -136,7 +136,30 @@ senate senator chair main --committee ibot        # make an existing senator the
 
 Run `senate watch` to see running, attached and paused sessions. The secretary stays pinned when stopped. The current worktree’s committee is selected on entry. Select a committee for its terminal grid or a session to zoom. Use `j`/`k` or the arrows to move, `h`/`l` to collapse or expand a group, `gg`/`G` for the first or last item, and `Tab` to switch panes. The sidebar folds on narrow terminals. `b` toggles it, `g` switches between grid and zoom, `s` selects the secretary, and `A` toggles stopped sessions.
 
-Press `/` or `Ctrl-P` to search committees and sessions, including stopped sessions. `Enter` or `o` attaches to the selection, resuming or restoring it if needed. Detach with `Ctrl-]` to return. Watch input stays in the viewer until you attach. On a session, `r` resumes, `x` then `y` stops (checkpoint first), and `a` opens a pending approval with choices for once, for this session, or deny. `?` shows the keys and `q` quits.
+### Writing in Chat
+
+In `senate watch`, focus a hosted session in Chat. The **Direct** bar sits
+under the timeline. Click it or press `i` or Enter to edit. Type `/` to
+start a harness command immediately. The harness decides which commands it
+supports. Use Ctrl-P from navigation to search sessions instead.
+
+- Enter submits. Ctrl-J or Shift-Enter (on terminals that report it) inserts
+  a newline. Bracketed paste keeps multiple lines together.
+- Left and Right move by grapheme. Home and End jump to either end. Esc
+  returns to navigation and keeps the session's draft.
+- A direct send needs writable terminal access. The host must support
+  direct input and bracketed paste. Resolve outstanding prompts or drafts
+  in the terminal first. If the receipt is missing, check the session
+  before resending. A receipt confirms terminal input, not model completion.
+- Input is UTF-8 text up to 8,192 bytes. Newlines and tabs are allowed.
+  Pasted CRLF and CR are normalized to LF. Other terminal controls are
+  not accepted as prompt text. Slash commands can perform actions.
+- A session without a hosted terminal uses the explicitly labelled
+  **Committee thread** composer. Secretary and Conference keep their
+  respective message paths. Direct input never falls back to a thread.
+
+Press `o` to attach, or Enter in Terminal view. Detach with Ctrl-] to return.
+On a session, `r` resumes, `x` then `y` stops (checkpoint first), and `a` opens a pending approval with choices for once, for this session, or deny. `?` shows the keys and `q` quits.
 
 Use `--machine NAME` for a paired machine. Its grants determine which metadata and actions are available. Basic watch pairings support viewing and use a separate grant for attaching. Lifecycle actions require app control. Speaker approvals require verified user presence on a supported device.
 

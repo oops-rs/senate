@@ -4,6 +4,17 @@ Senate keeps everything on your machine by default. It has **no telemetry, produ
 
 This page lists every network endpoint Senate itself can contact. Each one happens only because of something you ran or configured. Your coding agents (Claude Code, Codex, agy) contact their own providers as they always do; Senate does not change that.
 
+## Direct input from Watch
+
+The Direct bar opens a separate writable terminal connection for the
+selected hosted session ID. On a paired machine this uses the existing
+authenticated attach stream and its permissions. The read-only watch
+stream carries no keystrokes. No committee event is created. The harness
+can store the prompt in its own transcript and send it to its configured
+provider. Normal session hooks and separately delivered committee messages
+still apply. In the ACP client, personal prompt text excludes pending
+Senate context. That context is reserved for the next host delivery.
+
 ## Bearer authorization during delivery
 
 When serving bearer-authenticated committee appends, Senate checks the

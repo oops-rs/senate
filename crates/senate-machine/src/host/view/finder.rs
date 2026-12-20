@@ -657,7 +657,7 @@ const HELP: &[(&str, &str, &str)] = &[
     ("t", "切换对话与终端", "Toggle Chat / Terminal"),
     ("e", "折叠或展开工具调用", "Expand or collapse tool calls"),
     ("b", "切换侧栏", "Toggle the sidebar"),
-    ("/", "查找会话或委员会", "Find a session or committee"),
+    ("Ctrl+P", "查找会话或委员会", "Find a session or committee"),
     (
         "o / Enter",
         "连接终端（终端视图中可按 Enter）",

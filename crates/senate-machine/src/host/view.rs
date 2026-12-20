@@ -28,12 +28,12 @@
 //!
 //! | key | does |
 //! | --- | --- |
-//! | `/`, Ctrl-P | find a session by name (`finder`) |
+//! | Ctrl-P | find a session by name |
 //! | arrows, `h` `j` `k` `l` | move to another tile; a count first repeats it (`3j`) |
 //! | `gg`, `G` | the first tile, the last; with a count, that tile (`5G`) |
 //! | `H` `L`, `[` `]`, PgUp / PgDn | the page before, the page after |
 //! | `n`, `N` | the next, the previous tile the last find matches |
-//! | Enter, `i` | message the focused senator in Chat |
+//! | Enter, `i` | edit a Chat draft, or press / for a hosted command |
 //! | `o`, or Enter in Terminal | attach to the focused terminal |
 //! | 1, 2, d | allow once, allow for the session, or deny a pending Chat approval |
 //! | drag, y | copy displayed text, or copy the last raw Chat reply with y |
@@ -44,8 +44,8 @@
 //! | `?` | the keys |
 //! | `q`, Ctrl-] | leave |
 //!
-//! Every key is the viewer's: nothing typed in the grid or the finder
-//! reaches a session.
+//! Grid navigation and search never forward keys. Only a submitted
+//! hosted draft uses a separate authorized writable terminal connection.
 //!
 //! `senate attach --read-only` is the one tile, full screen, under one
 //! status line. The wheel scrolls main-screen history in the focused tile;
@@ -1413,6 +1413,7 @@ impl Viewer {
             overlay_anchor,
         } = options.into();
         self.overlay_anchor = overlay_anchor;
+        self.secretary.remote = self.remote.clone();
         self.secretary.bridge = options.bridge;
         self.secretary_peek = options.secretary_peek;
         if let Some(prompt) = options.initial_secretary_prompt {
@@ -1658,6 +1659,16 @@ impl Viewer {
                 // Closed: the rest is the grid's.
                 continue;
             }
+            // A slash in the focused Chat pane belongs to the harness.
+            // Leave it in the buffer, including when the command arrived in one read.
+            if self.selection.is_none()
+                && pending.first() == Some(&b'/')
+                && let Some(session) = self.direct_session(cols).cloned()
+            {
+                self.secretary.open_senator(&session);
+                dirty = true;
+                continue;
+            }
             let keys = decode_keys(pending, Some(Key::Typing));
             if keys.is_empty() && !matches!(scroll::mouse(pending), Mouse::Button { .. }) {
                 return (dirty, None);
@@ -1800,9 +1811,7 @@ impl Viewer {
                 if self.render_mode == RenderMode::Chat =>
             {
                 let session = selected?;
-                if self.remote.is_some() && self.secretary.bridge.is_none() {
-                    self.notice = Some(secretary::unavailable(self.locale).into());
-                } else if !self.secretary.open_senator(session) {
+                if !self.secretary.open_senator(session) {
                     self.notice = Some(
                         self.locale
                             .pick(
@@ -1870,7 +1879,9 @@ impl Viewer {
             }
             _ => {
                 let width = cols - self.sidebar.width(cols);
-                let (across, down) = grid(self.main_tiles().len(), rows, width);
+                let height =
+                    rows.saturating_sub(self.dock(rows, cols).map_or(0, |dock| dock.height()));
+                let (across, down) = grid(self.main_tiles().len(), height, width);
                 if key == Key::G && self.last_g.is_none() {
                     self.count = count;
                 }
@@ -1884,6 +1895,40 @@ impl Viewer {
             }
         }
         None
+    }
+
+    fn dock(&self, rows: u16, cols: u16) -> Option<secretary::Dock> {
+        let side = self.sidebar_width(cols);
+        self.secretary.dock(
+            Rect {
+                row: 0,
+                col: side,
+                rows: rows.saturating_sub(1),
+                cols: cols - side,
+            },
+            self.direct_session(cols),
+            self.locale,
+            self.widths,
+        )
+    }
+
+    fn direct_session(&self, cols: u16) -> Option<&Session> {
+        if self.mode != Mode::Grid
+            || self.render_mode != RenderMode::Chat
+            || self.sidebar_focused(cols)
+            || self.pane(cols).is_some()
+            || self.conferences.room.is_some()
+            || (self.remote.is_none() && self.secretary.bridge.is_none())
+            || self.secretary.expanded
+            || self.finder.is_some()
+            || self.help
+            || self.prompt.is_some()
+        {
+            return None;
+        }
+        let session = &self.tiles.get(self.selected_session_index()?)?.session;
+        ((self.remote.is_some() || !session.tty.as_os_str().is_empty()) && !session.state.dim())
+            .then_some(session)
     }
 
     fn inline_approval(&self, cols: u16) -> Option<&Approval> {
@@ -2074,6 +2119,8 @@ impl Viewer {
         let side = self.sidebar_width(cols);
         let members = self.main_tiles();
         let width = cols - side;
+        let dock = self.dock(rows, cols);
+        let content_rows = rows.saturating_sub(dock.as_ref().map_or(0, |d| d.height()));
         self.paint_sidebar(&mut frame, status_row, side);
         let status = match self.mode {
             Mode::Grid if self.conferences.room.is_some() => {
@@ -2174,7 +2221,7 @@ impl Viewer {
                 String::new()
             }
             Mode::Grid => {
-                let (across, down) = grid(members.len(), rows, width);
+                let (across, down) = grid(members.len(), content_rows, width);
                 let per_page = usize::from(across) * usize::from(down);
                 let pages = members.len().div_ceil(per_page);
                 let page = members.iter().position(|i| *i == self.focus).unwrap_or(0) / per_page;
@@ -2188,7 +2235,7 @@ impl Viewer {
                         on_page_u16,
                         across,
                         down,
-                        rows,
+                        content_rows,
                         width,
                     );
                     area.col += side;
@@ -2213,7 +2260,7 @@ impl Viewer {
                 }
                 let used_rows = on_page_u16.div_ceil(across);
                 for r in used_rows..down {
-                    let (row, height) = row_span(r, down, rows);
+                    let (row, height) = row_span(r, down, content_rows);
                     paint_note(
                         &mut frame,
                         Rect {
@@ -2274,7 +2321,9 @@ impl Viewer {
         } else if let Some(prompt) = &self.prompt {
             prompt.paint(&mut frame, rows, cols, self.locale);
         }
-        if self.secretary.expanded {
+        if let Some(dock) = dock {
+            cursor = dock.paint(&mut frame, self.widths);
+        } else if self.secretary.expanded {
             cursor = self.secretary.paint(
                 &mut frame,
                 self.overlay_panel(rows, cols),

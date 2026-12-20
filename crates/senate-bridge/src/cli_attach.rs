@@ -1174,6 +1174,10 @@ impl LocalSecretary {
 }
 
 impl SecretaryBridge for LocalSecretary {
+    fn submit_prompt(&self, session_id: String, text: String) -> SecretaryCall<'_> {
+        Box::pin(crate::host::submit_prompt(&self.paths, session_id, text))
+    }
+
     fn ask(
         &self,
         prompt: SecretaryPrompt,

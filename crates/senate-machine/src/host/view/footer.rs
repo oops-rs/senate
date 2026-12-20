@@ -17,6 +17,18 @@ impl Viewer {
     // focused sidebar or another modal still visible behind it.
     fn footer_hints(&self, cols: u16) -> &'static str {
         let l = self.locale;
+        if self.secretary.direct() {
+            return l.pick(
+                "⏎ 直发 · Ctrl+J 换行 · Esc 收起 · Ctrl+O 终端",
+                "⏎ send · Ctrl+J newline · Esc close · Ctrl+O terminal",
+            );
+        }
+        if self.direct_session(cols).is_some() && self.inline_approval(cols).is_none() {
+            return l.pick(
+                "i 输入 · / 命令 · Ctrl+P 搜索 · o 终端",
+                "i message · / command · Ctrl+P find · o attach",
+            );
+        }
         if self.secretary.expanded {
             return l.pick(
                 "⏎ 发送 · Esc 关闭 · Ctrl+P 切换任务 · Ctrl+W 关闭任务",

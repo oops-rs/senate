@@ -1,5 +1,7 @@
 //! The viewer's messaging overlay. IPC stays behind the bridge.
 
+mod dock;
+pub(super) use dock::Dock;
 use std::future::{Future, poll_fn};
 use std::pin::Pin;
 use std::sync::Arc;
@@ -56,6 +58,7 @@ enum Target {
     Secretary,
     Context(SecretaryContext),
     Senator(SenatorTarget),
+    Harness(String),
     Conference(ConferenceId),
 }
 
@@ -91,6 +94,11 @@ pub trait SecretaryBridge: Send + Sync {
 
     fn open_session(&self) -> SecretaryCall<'_>;
 
+    /// Operator input addressed to one hosted session, never to an alias.
+    fn submit_prompt(&self, _session_id: String, _text: String) -> SecretaryCall<'_> {
+        Box::pin(async { anyhow::bail!("Direct input unavailable") })
+    }
+
     fn conferences(&self) -> SecretaryCall<'_, ConferenceList> {
         Box::pin(async {
             Ok(ConferenceList {
@@ -118,6 +126,11 @@ pub struct SecretaryOptions {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Input {
     Insert(char),
+    Left,
+    Right,
+    Home,
+    End,
+    Delete,
     Backspace,
     Clear,
     Tab,
@@ -137,9 +150,11 @@ enum Input {
 pub(super) struct Secretary {
     pub(super) expanded: bool,
     pub(super) bridge: Option<Arc<dyn SecretaryBridge>>,
+    pub(super) remote: Option<crate::remote::Client>,
     tasks: Vec<(Target, Conversation)>,
     active: usize,
     pub(super) pasting: bool,
+    pasted_cr: bool,
 }
 
 #[derive(Default)]
@@ -147,6 +162,8 @@ struct Conversation {
     label: String,
     session: Option<Session>,
     draft: String,
+    // UTF-8 byte distance from the end. Zero also works for restored drafts.
+    tail: usize,
     scroll: usize,
     started: Option<Instant>,
     last_activity: Option<Instant>,
@@ -162,7 +179,7 @@ struct Conversation {
 struct ActiveRequest {
     updates: mpsc::UnboundedReceiver<SecretaryUpdate>,
     job: JoinHandle<anyhow::Result<()>>,
-    conference_draft: Option<String>,
+    pending_draft: Option<String>,
 }
 
 impl Drop for ActiveRequest {
@@ -172,17 +189,23 @@ impl Drop for ActiveRequest {
 }
 
 impl Secretary {
+    pub(super) fn direct(&self) -> bool {
+        self.expanded && matches!(self.tasks.get(self.active), Some((Target::Harness(_), _)))
+    }
+
     pub(super) fn working(&self) -> bool {
         self.tasks.iter().any(|(_, task)| task.working())
     }
 
     pub(super) fn recently_active(&self, now: Instant) -> bool {
         self.tasks.iter().any(|(target, conversation)| {
-            !matches!(target, Target::Senator(_) | Target::Conference(_))
-                && (conversation.working()
-                    || conversation.last_activity.is_some_and(|last| {
-                        now.saturating_duration_since(last) <= Duration::from_secs(15)
-                    }))
+            !matches!(
+                target,
+                Target::Harness(_) | Target::Senator(_) | Target::Conference(_)
+            ) && (conversation.working()
+                || conversation.last_activity.is_some_and(|last| {
+                    now.saturating_duration_since(last) <= Duration::from_secs(15)
+                }))
         })
     }
 
@@ -216,10 +239,13 @@ impl Secretary {
     }
 
     pub(super) fn open_senator(&mut self, session: &Session) -> bool {
-        let Some(senator) = SenatorTarget::of(session) else {
+        if self.remote.is_some() || !session.tty.as_os_str().is_empty() {
+            self.open_target(Target::Harness(session.key.clone()));
+        } else if let Some(senator) = SenatorTarget::of(session) {
+            self.open_target(Target::Senator(senator));
+        } else {
             return false;
         };
-        self.open_target(Target::Senator(senator));
         let task = self.current_mut();
         let mark = if session.chair { "♛" } else { "●" };
         task.label = format!("{mark} {}", alias(session));
@@ -267,17 +293,18 @@ impl Secretary {
 
     fn send(&mut self, locale: Locale) {
         let bridge = self.bridge.clone();
+        let remote = self.remote.clone();
         let target = self.tasks[self.active].0.clone();
         let (senator, context) = match &target {
             Target::Senator(senator) => (Some(senator.clone()), None),
             Target::Context(context) => (None, Some(context.clone())),
-            Target::Secretary | Target::Conference(_) => (None, None),
+            Target::Secretary | Target::Harness(_) | Target::Conference(_) => (None, None),
         };
         let conversation = self.current_mut();
         if conversation.working() || conversation.draft.trim().is_empty() {
             return;
         }
-        let Some(bridge) = bridge else {
+        if bridge.is_none() && !(remote.is_some() && matches!(target, Target::Harness(_))) {
             conversation.error = Some(unavailable(locale).into());
             return;
         };
@@ -288,11 +315,21 @@ impl Secretary {
             thread: conversation.thread.clone(),
         };
         let (send, updates) = mpsc::unbounded_channel();
-        let conference_draft = matches!(target, Target::Conference(_)).then(|| prompt.text.clone());
+        let pending_draft = matches!(target, Target::Conference(_) | Target::Harness(_))
+            .then(|| prompt.text.clone());
         let job = tokio::spawn(async move {
-            match target {
-                Target::Conference(id) => bridge.post_conference(id, prompt.text).await,
-                _ => bridge.ask(prompt, send).await,
+            match (target, remote, bridge) {
+                (Target::Harness(id), Some(client), _) => {
+                    crate::host::direct::paired(&client, id, prompt.text).await
+                }
+                (Target::Harness(id), None, Some(bridge)) => {
+                    bridge.submit_prompt(id, prompt.text).await
+                }
+                (Target::Conference(id), _, Some(bridge)) => {
+                    bridge.post_conference(id, prompt.text).await
+                }
+                (_, _, Some(bridge)) => bridge.ask(prompt, send).await,
+                _ => anyhow::bail!("{}", unavailable(locale)),
             }
         });
         let now = Instant::now();
@@ -305,7 +342,7 @@ impl Secretary {
             request: Some(ActiveRequest {
                 updates,
                 job,
-                conference_draft,
+                pending_draft,
             }),
             ..Conversation::default()
         };
@@ -316,7 +353,11 @@ impl Secretary {
             for (i, (_, conversation)) in self.tasks.iter_mut().enumerate() {
                 let visible = self.expanded && i == self.active;
                 if let Poll::Ready(posted) = conversation.poll_receive(cx, visible, locale) {
-                    if visible && posted && conversation.draft.is_empty() {
+                    if visible
+                        && posted
+                        && conversation.draft.is_empty()
+                        && conversation.session.is_none()
+                    {
                         self.expanded = false;
                     }
                     return Poll::Ready(());
@@ -363,7 +404,9 @@ impl Secretary {
                             pill.push_str(" · ");
                             pill.push_str(&context.alias);
                         }
-                        Target::Senator(_) | Target::Conference(_) => pill.push_str(&task.label),
+                        Target::Harness(_) | Target::Senator(_) | Target::Conference(_) => {
+                            pill.push_str(&task.label)
+                        }
                     }
                     let state = if task.working() {
                         " ◌"
@@ -416,13 +459,32 @@ impl Secretary {
             dirty = true;
             let (target, conversation) = &mut self.tasks[self.active];
             let conference = matches!(target, Target::Conference(_));
-            let targeted = conference || matches!(target, Target::Senator(_));
+            let direct = matches!(target, Target::Harness(_));
+            let targeted = direct || conference || matches!(target, Target::Senator(_));
             match input {
-                Input::Insert(ch) => conversation.draft.push(ch),
+                Input::Insert(ch) => {
+                    let at = conversation.draft.len() - conversation.tail;
+                    conversation.draft.insert(at, ch);
+                    conversation.error = None;
+                }
+                Input::Left
+                | Input::Right
+                | Input::Home
+                | Input::End
+                | Input::Delete
+                | Input::Backspace
+                    if direct =>
+                {
+                    conversation.edit(input);
+                }
+                Input::Left | Input::Right | Input::Home | Input::End | Input::Delete => {}
                 Input::Backspace => {
                     conversation.draft.pop();
                 }
-                Input::Clear => conversation.draft.clear(),
+                Input::Clear => {
+                    conversation.draft.clear();
+                    conversation.tail = 0;
+                }
                 Input::Tab if conversation.draft.is_empty() => self.cycle(1),
                 Input::Tab => {}
                 Input::Cycle(delta) => self.cycle(delta),
@@ -435,7 +497,7 @@ impl Secretary {
                     self.open(session.as_ref());
                 }
                 Input::Secretary => self.expanded = false,
-                Input::New if conference && conversation.working() => {}
+                Input::New if (direct || conference) && conversation.working() => {}
                 Input::New => {
                     *conversation = Conversation {
                         label: std::mem::take(&mut conversation.label),
@@ -451,7 +513,7 @@ impl Secretary {
                             self.set_error(super::chat_only(locale, true).into());
                             None
                         }
-                        (Target::Senator(_), Some(session)) => {
+                        (Target::Harness(_) | Target::Senator(_), Some(session)) => {
                             self.expanded = false;
                             Some(Left::Attach(session.clone(), Trigger::Overlay))
                         }
@@ -499,6 +561,10 @@ impl Secretary {
     }
 
     fn decode(&mut self, bytes: &[u8]) -> Option<(usize, Option<Input>)> {
+        let direct = self.direct();
+        if std::mem::take(&mut self.pasted_cr) && bytes[0] == b'\n' {
+            return Some((1, None));
+        }
         use Input::*;
         match scroll::mouse(bytes) {
             scroll::Mouse::Report { len, scroll } => {
@@ -521,6 +587,12 @@ impl Secretary {
                     b"\x1b[201~" => self.pasting = false,
                     _ if !self.pasting => {
                         let input = match key {
+                            b"\x1b[D" if direct => Some(Left),
+                            b"\x1b[C" if direct => Some(Right),
+                            b"\x1b[H" | b"\x1b[1~" if direct => Some(Home),
+                            b"\x1b[F" | b"\x1b[4~" if direct => Some(End),
+                            b"\x1b[3~" if direct => Some(Delete),
+                            b"\x1b[13;2u" | b"\x1b[27;2;13~" if direct => Some(Insert('\n')),
                             b"\x1b[A" => Some(Scroll(1)),
                             b"\x1b[B" => Some(Scroll(-1)),
                             b"\x1b[5~" => Some(Page(1)),
@@ -560,9 +632,21 @@ impl Secretary {
         }
         if bytes[0].is_ascii_control() {
             let input = if self.pasting {
-                matches!(bytes[0], b'\r' | b'\n' | b'\t').then_some(Insert(' '))
+                if direct {
+                    self.pasted_cr = bytes[0] == b'\r';
+                    match bytes[0] {
+                        b'\n' | b'\r' => Some(Insert('\n')),
+                        b'\t' => Some(Insert('\t')),
+                        _ => None,
+                    }
+                } else {
+                    matches!(bytes[0], b'\r' | b'\n' | b'\t').then_some(Insert(' '))
+                }
             } else {
                 match bytes[0] {
+                    0x01 if direct => Some(Home),
+                    0x05 if direct => Some(End),
+                    b'\n' if direct => Some(Insert('\n')),
                     0x03 => Some(Close),
                     0x0b => Some(Secretary),
                     0x0e => Some(New),
@@ -616,7 +700,12 @@ impl Secretary {
         const GOLD: &str = "\x1b[0;1;33m";
         const TITLE: &str = "\x1b[0;1m";
         let header = match target {
-            Target::Senator(_) | Target::Conference(_) => conversation.label.clone(),
+            Target::Senator(_) => format!(
+                "{} · {}",
+                conversation.label,
+                locale.pick("委员会线程", "Committee thread")
+            ),
+            Target::Harness(_) | Target::Conference(_) => conversation.label.clone(),
             Target::Context(ctx) => format!("{} · {}", secretary_label(locale), ctx.committee),
             Target::Secretary => secretary_label(locale).to_owned(),
         };
@@ -719,6 +808,30 @@ pub(super) fn unavailable(locale: Locale) -> &'static str {
 }
 
 impl Conversation {
+    fn edit(&mut self, key: Input) {
+        use unicode_segmentation::UnicodeSegmentation;
+        let at = self.draft.len() - self.tail;
+        let before = self.draft[..at]
+            .graphemes(true)
+            .next_back()
+            .map_or(0, str::len);
+        let after = self.draft[at..].graphemes(true).next().map_or(0, str::len);
+        match key {
+            Input::Left => self.tail += before,
+            Input::Right => self.tail -= after,
+            Input::Home => self.tail = self.draft.len(),
+            Input::End => self.tail = 0,
+            Input::Backspace => {
+                self.draft.drain(at - before..at);
+            }
+            Input::Delete => {
+                self.draft.drain(at..at + after);
+                self.tail -= after;
+            }
+            _ => {}
+        }
+    }
+
     fn working(&self) -> bool {
         self.started.is_some()
     }
@@ -750,10 +863,10 @@ impl Conversation {
             }
             None => {
                 let result = ready!(Pin::new(&mut request.job).poll(cx));
-                let conference_draft = request.conference_draft.take();
+                let pending_draft = request.pending_draft.take();
                 self.request = None;
                 self.started = None;
-                if let Some(text) = conference_draft {
+                if let Some(text) = pending_draft {
                     if matches!(result, Ok(Ok(()))) {
                         self.last_activity = Some(Instant::now());
                         return Poll::Ready(true);
@@ -1118,5 +1231,109 @@ mod tests {
         assert!(!first.contains("###") && !first.contains("**") && !first.contains("```"));
         overlay.input(&mut b"\x1b[6~".repeat(8), panel, Locale::En, widths);
         assert_eq!(overlay.current_mut().scroll, 0);
+    }
+}
+
+#[cfg(test)]
+mod direct_tests {
+    use super::*;
+    struct Direct(mpsc::UnboundedSender<(String, String)>);
+    impl SecretaryBridge for Direct {
+        fn ask(
+            &self,
+            _: SecretaryPrompt,
+            _: mpsc::UnboundedSender<SecretaryUpdate>,
+        ) -> SecretaryCall<'_> {
+            panic!("direct input must never post a thread")
+        }
+        fn open_session(&self) -> SecretaryCall<'_> {
+            unreachable!()
+        }
+        fn submit_prompt(&self, id: String, text: String) -> SecretaryCall<'_> {
+            Box::pin(async move {
+                self.0.send((id.clone(), text))?;
+                anyhow::ensure!(id != "busy", "busy");
+                Ok(())
+            })
+        }
+    }
+    #[tokio::test]
+    async fn slash_and_multiline_drafts_are_session_bound_and_never_posted() {
+        use super::super::{Mode, Viewer};
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut view = Viewer::new(Mode::Grid, None);
+        view.sidebar.visible = Some(false);
+        view.secretary.bridge = Some(Arc::new(Direct(tx)));
+        let make = |id: &str| Session {
+            key: id.into(),
+            tty: "/unused/tty".into(),
+            alias: "east::lead".into(),
+            primary: "same".into(),
+            committee: "east".into(),
+            ..Default::default()
+        };
+        view.list(vec![make("one"), make("busy")]);
+        let one = view
+            .tiles
+            .iter()
+            .position(|t| t.session.key == "one")
+            .unwrap();
+        view.focus = one;
+        let keys = |v: &mut Viewer, k: &[u8]| {
+            v.input(&mut k.to_vec(), 24, 90);
+        };
+        let idle = view.compose(24, 90);
+        assert!(
+            idle.regions
+                .iter()
+                .any(|((row, col), line)| (*row, *col) == (21, 0) && line.contains("i message"))
+        );
+        keys(&mut view, b"\x10");
+        assert!(view.finder.is_some());
+        keys(&mut view, b"\x03");
+        keys(&mut view, b"\x1b[<0;4;22M\x1b[<0;4;22m");
+        assert!(view.secretary.direct());
+        keys(&mut view, b"\x1b");
+        keys(&mut view, b"/model foo\r");
+        view.secretary.receive(Locale::En).await;
+        assert_eq!(
+            rx.recv().await.unwrap(),
+            ("one".into(), "/model foo".into())
+        );
+        assert!(view.secretary.direct());
+        keys(&mut view, "  文🌐x".as_bytes());
+        keys(&mut view, b"\x1b[D\x7f\x05\x1b[200~\r");
+        keys(&mut view, b"\n  next\t  \x1b[201~");
+        assert_eq!(view.secretary.current_mut().draft, "  文x\n  next\t  ");
+        let frame = view.compose(24, 90);
+        assert_eq!(frame.cursor.unwrap().0, 21);
+        assert!(frame.modal.is_none());
+        let painted = super::super::tests::shows(24, 90, &frame.changes(None, false));
+        let screen = painted.screen().contents();
+        assert!(
+            screen.contains("Direct") && screen.contains("文x") && screen.contains("next"),
+            "{screen}"
+        );
+        for cols in [12, 24, 80] {
+            let resized = view.compose(8, cols);
+            let (r, c) = resized.cursor.unwrap();
+            assert!(r < 7 && c < cols);
+        }
+        keys(&mut view, b"\x1b");
+        view.focus = 1 - one;
+        keys(&mut view, b"iother\r");
+        view.secretary.receive(Locale::En).await;
+        assert_eq!(rx.recv().await.unwrap(), ("busy".into(), "other".into()));
+        assert_eq!(view.secretary.current_mut().draft, "other");
+        assert!(view.secretary.current_mut().error.is_some());
+        keys(&mut view, b"\x1b");
+        view.focus = one;
+        keys(&mut view, b"i\r");
+        view.secretary.receive(Locale::En).await;
+        assert_eq!(
+            rx.recv().await.unwrap(),
+            ("one".into(), "  文x\n  next\t  ".into())
+        );
+        assert!(view.secretary.current_mut().thread.is_none());
     }
 }
