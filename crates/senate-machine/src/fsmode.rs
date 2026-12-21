@@ -103,11 +103,11 @@ impl FileExt for std::fs::File {
     }
 }
 
-/// A file's identity, for noticing that a path now names another file.
-/// Stable Rust exposes no file index on Windows, so the identity there is
-/// the creation time: a file created in another's place has another one
-/// (unless NTFS tunnelling hands the old one on, within 15 seconds of a
-/// delete under the same name; the size and anchor checks still apply).
+/// `dev()` and `ino()` for code that has only a `Metadata`. Stable Rust
+/// exposes no file index on Windows, so `ino()` there is the creation time,
+/// which NTFS tunnelling hands on to a file created under the same name
+/// within 15 seconds of a rename or delete. To tell whether a path now names
+/// another file, use [`identity`] or [`path_identity`].
 #[cfg(windows)]
 pub(crate) trait MetadataExt {
     fn dev(&self) -> u64;
@@ -122,6 +122,46 @@ impl MetadataExt for std::fs::Metadata {
 
     fn ino(&self) -> u64 {
         std::os::windows::fs::MetadataExt::creation_time(self)
+    }
+}
+
+/// The identity of the file `file` is open on, for noticing that a path now
+/// names another file: its device and inode, on Windows its volume serial
+/// number and file index.
+pub(crate) fn identity(file: &std::fs::File) -> io::Result<(u64, u64)> {
+    #[cfg(unix)]
+    {
+        let meta = file.metadata()?;
+        Ok((meta.dev(), meta.ino()))
+    }
+    #[cfg(windows)]
+    {
+        crate::safe_path::file_id(file)
+    }
+}
+
+/// The [`identity`] of the file `path` names, not following a link at it.
+/// Windows keeps a file index only on a handle, so there this opens `path`
+/// for its attributes alone, sharing everything with the file's writers.
+pub(crate) fn path_identity(path: &Path) -> io::Result<(u64, u64)> {
+    #[cfg(unix)]
+    {
+        let meta = std::fs::symlink_metadata(path)?;
+        Ok((meta.dev(), meta.ino()))
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES,
+            FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+        };
+        let file = std::fs::OpenOptions::new()
+            .access_mode(FILE_READ_ATTRIBUTES)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS)
+            .open(path)?;
+        identity(&file)
     }
 }
 

@@ -51,6 +51,21 @@ pub struct FileObservationStamp {
 }
 
 impl FileObservationStamp {
+    /// The stamp of the regular file at `path`, whose `meta` the caller has
+    /// read. On Windows this opens `path` for its attributes, to stamp its
+    /// file index: `meta` carries only the creation time there, which a file
+    /// created in another's place can inherit.
+    pub fn at(path: &Path, meta: &fs::Metadata) -> io::Result<Self> {
+        let (device, inode) = crate::fsmode::path_identity(path)?;
+        Ok(Self {
+            device,
+            inode,
+            ..Self::from_metadata(meta)
+        })
+    }
+
+    /// The stamp from `meta` alone. On Windows its inode is the creation
+    /// time; prefer [`Self::at`].
     pub fn from_metadata(meta: &fs::Metadata) -> Self {
         let (modified_secs, modified_nanos) = match meta.modified() {
             Ok(time) => match time.duration_since(UNIX_EPOCH) {
@@ -104,7 +119,8 @@ impl TranscriptSourceIdentity {
             && self.fingerprints_enabled == other.fingerprints_enabled
     }
 
-    /// Cheap metadata-only check (no file open) for idle scheduling.
+    /// Cheap check for idle scheduling, reading no content (on Windows it
+    /// opens the file for its attributes).
     pub fn peek(path: PathBuf, runtime: Runtime, fingerprints_enabled: bool) -> io::Result<Self> {
         let meta = fs::symlink_metadata(&path)?;
         if !meta.is_file() {
@@ -113,7 +129,7 @@ impl TranscriptSourceIdentity {
                 "transcript source is not a regular file",
             ));
         }
-        let main_stamp = FileObservationStamp::from_metadata(&meta);
+        let main_stamp = FileObservationStamp::at(&path, &meta)?;
         let wal_stamp = if runtime == Runtime::Agy {
             read_optional_sidecar(&path, "-wal")?
         } else {
@@ -182,7 +198,7 @@ fn read_optional_sidecar(base: &Path, suffix: &str) -> io::Result<Option<FileObs
     os.push(suffix);
     let sidecar = PathBuf::from(os);
     match fs::symlink_metadata(&sidecar) {
-        Ok(meta) if meta.is_file() => Ok(Some(FileObservationStamp::from_metadata(&meta))),
+        Ok(meta) if meta.is_file() => FileObservationStamp::at(&sidecar, &meta).map(Some),
         Ok(_) => Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "SQLite sidecar is not a regular file",

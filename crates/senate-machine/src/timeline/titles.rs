@@ -5,7 +5,7 @@ use std::time::SystemTime;
 
 use chrono::{DateTime, Utc};
 
-use super::{Event, agy, content, identity};
+use super::{Event, agy, content};
 use crate::ipc::TimelineKind;
 use crate::session::Runtime;
 
@@ -69,8 +69,12 @@ impl TitleCache {
             self.entries.remove(path);
             return None;
         }
+        let Ok(identity) = crate::fsmode::path_identity(path) else {
+            self.entries.remove(path);
+            return None;
+        };
         let stamp = Stamp {
-            identity: identity(&metadata),
+            identity,
             len: metadata.len(),
             modified: metadata.modified().ok(),
         };

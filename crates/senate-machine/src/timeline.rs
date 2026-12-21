@@ -16,9 +16,9 @@ mod titles;
 
 pub(crate) use titles::{SidebarTranscript, TitleCache};
 
-use crate::fsmode::{FileExt, MetadataExt};
+use crate::fsmode::FileExt;
 use std::collections::{BTreeMap, HashMap, VecDeque};
-use std::fs::{File, Metadata, OpenOptions};
+use std::fs::{File, OpenOptions};
 use std::io::{self, BufRead, BufReader};
 use std::path::{Path, PathBuf};
 
@@ -112,15 +112,11 @@ pub(crate) struct Transcript {
     content: Option<Box<content::Jsonl>>,
 }
 
-fn identity(meta: &Metadata) -> (u64, u64) {
-    (meta.dev(), meta.ino())
-}
-
 impl Transcript {
     pub(crate) fn open(path: PathBuf, runtime: Runtime) -> io::Result<Self> {
         let file = open_file(&path)?;
         Ok(Self {
-            identity: identity(&file.metadata()?),
+            identity: crate::fsmode::identity(&file)?,
             file: BufReader::new(file),
             runtime,
             cwd: None,
@@ -252,7 +248,10 @@ impl Transcript {
             return Ok(None);
         }
         let meta = std::fs::symlink_metadata(path)?;
-        if !meta.is_file() || self.identity != identity(&meta) || meta.len() < self.offset {
+        if !meta.is_file()
+            || meta.len() < self.offset
+            || self.identity != crate::fsmode::path_identity(path)?
+        {
             return Ok(None);
         }
         let mut anchor = [0; 64];

@@ -42,6 +42,15 @@ fn information(file: &File) -> io::Result<BY_HANDLE_FILE_INFORMATION> {
     Ok(info)
 }
 
+/// The volume serial number and file index of the file `file` is open on:
+/// what tells one file from another on Windows. A file created in another's
+/// place has another index, even when it inherits the creation time.
+pub(crate) fn file_id(file: &File) -> io::Result<(u64, u64)> {
+    let info = information(file)?;
+    let index = u64::from(info.nFileIndexHigh) << 32 | u64::from(info.nFileIndexLow);
+    Ok((u64::from(info.dwVolumeSerialNumber), index))
+}
+
 /// Open `path` itself, never what a reparse point at it names, keeping it
 /// from being renamed or removed while the handle lives.
 fn hold(path: &Path, write: bool) -> io::Result<File> {

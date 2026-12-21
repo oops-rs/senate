@@ -404,6 +404,16 @@ fn jsonl_regrowth_and_rotation_invalidate_both_readers() {
                 f.append(&[json!({"type":"session_meta","payload":{"id":ID}})]);
             }
             f.prompt(0, &"after".repeat(100));
+            // NTFS tunnelling gives a file created in a renamed one's place
+            // the old creation time; do it here instead of hoping for it.
+            #[cfg(windows)]
+            if replace {
+                use std::os::windows::fs::FileTimesExt;
+                let old = fs::metadata(f.path.with_extension("old")).unwrap();
+                let times = fs::FileTimes::new().set_created(old.created().unwrap());
+                let new = fs::File::options().write(true).open(&f.path).unwrap();
+                new.set_times(times).unwrap();
+            }
             assert_eq!(view.refresh(&f, ONE), Err(Error::Reset));
             assert!(view.items.is_empty());
             assert!(watch.refreshed_len(&f.path, runtime).unwrap().is_none());

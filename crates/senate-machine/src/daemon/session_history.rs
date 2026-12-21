@@ -1,7 +1,6 @@
 //! History is available to the local person, without changing the session list.
 
 use super::*;
-use crate::fsmode::MetadataExt;
 use crate::ipc::{
     SessionHistoryReply, SessionHistoryRow, SessionIndexProgress, SessionSearchReply,
 };
@@ -19,9 +18,13 @@ struct FileVersion {
 impl FileVersion {
     fn read(path: &Path) -> Option<Self> {
         let meta = std::fs::symlink_metadata(path).ok()?;
-        meta.is_file().then(|| Self {
-            device: meta.dev(),
-            inode: meta.ino(),
+        if !meta.is_file() {
+            return None;
+        }
+        let (device, inode) = crate::fsmode::path_identity(path).ok()?;
+        Some(Self {
+            device,
+            inode,
             size: meta.len(),
             modified: meta.modified().ok(),
         })

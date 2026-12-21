@@ -1,7 +1,7 @@
 //! Rebuildable person-only index. The runtime's transcript is authoritative.
 //! This database is local, separate from bridge state and server traffic.
 
-use crate::fsmode::{DirBuilderExt, MetadataExt};
+use crate::fsmode::DirBuilderExt;
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io;
@@ -74,13 +74,14 @@ impl Stamp {
                 "invalid transcript file",
             ));
         }
+        let (device, inode) = crate::fsmode::path_identity(&path)?;
         Ok(Self {
             path,
             runtime,
             size: meta.len(),
             modified: meta.modified().ok(),
-            device: meta.dev(),
-            inode: meta.ino(),
+            device,
+            inode,
             incomplete: false,
             parser_revision: parser_revision(runtime),
         })
@@ -118,8 +119,11 @@ impl Index {
     }
 
     pub(crate) fn identity(home: &Path) -> Option<(u64, u64)> {
-        let meta = fs::symlink_metadata(home.join("history").join(DB)).ok()?;
-        meta.is_file().then(|| (meta.dev(), meta.ino()))
+        let path = home.join("history").join(DB);
+        let meta = fs::symlink_metadata(&path).ok()?;
+        meta.is_file()
+            .then(|| crate::fsmode::path_identity(&path).ok())
+            .flatten()
     }
 
     pub(crate) fn open(home: &Path) -> anyhow::Result<Self> {

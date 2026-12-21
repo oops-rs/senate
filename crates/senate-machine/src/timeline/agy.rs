@@ -14,7 +14,7 @@ use agentamer::transcript::{
 };
 use chrono::{DateTime, Utc};
 
-use super::{FRAME_BUDGET, MAX_ITEMS, Page, content, identity};
+use super::{FRAME_BUDGET, MAX_ITEMS, Page, content};
 use crate::ipc::{TimelineDirection as Direction, TimelineItem, TimelineKind, TimelineUnavailable};
 use crate::session::{Runtime, Session, agy_session_key};
 
@@ -105,7 +105,7 @@ impl FileStamp {
             return Err(Error::Unreadable);
         }
         Ok(Self {
-            id: identity(&metadata),
+            id: crate::fsmode::path_identity(path).map_err(|_| Error::Unreadable)?,
             modified: metadata.modified().ok(),
             len: metadata.len(),
         })
