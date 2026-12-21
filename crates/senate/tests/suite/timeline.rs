@@ -788,6 +788,7 @@ async fn history_retains_readable_conversations_searches_incrementally_and_forge
     )
     .await;
     assert_eq!(first.hits.len(), 2);
+    let cursor = first.next_cursor.clone();
     let second: SessionSearchReply = search_ready(
         &h,
         &Request::SessionSearch {
@@ -799,7 +800,17 @@ async fn history_retains_readable_conversations_searches_incrementally_and_forge
     )
     .await;
     let hits: Vec<_> = first.hits.into_iter().chain(second.hits).collect();
-    assert_eq!(hits.len(), 3);
+    // Pages are offsets into one ranking, refused once the index changes: a
+    // hit twice means rows moved under an unchanged revision.
+    assert_eq!(
+        hits.len(),
+        3,
+        "cursor {cursor:?}, then {:?}; hits {:?}",
+        second.next_cursor,
+        hits.iter()
+            .map(|hit| (&hit.session_id, hit.seq, hit.kind, hit.ts))
+            .collect::<Vec<_>>()
+    );
     assert!(
         hits.iter()
             .any(|hit| hit.session_id == "live-codex" && hit.live)

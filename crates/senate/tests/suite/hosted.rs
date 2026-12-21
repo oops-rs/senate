@@ -6280,6 +6280,50 @@ async fn delivery_of(h: &Harness, session: &str) -> ipc::SessionDelivery {
         .delivery
 }
 
+/// `session`'s delivery as listed, and what its activity was judged from,
+/// for an assertion's message. The host keeps when its TUI last wrote on the
+/// monotonic clock; the daemon lists it in wall time from an origin it fixed
+/// once. `skew` is how far that listed time is from the same instant
+/// converted with both clocks read now: anything near the 1.5 s working
+/// bound changes what the activity says.
+async fn delivery_with_evidence(h: &Harness, session: &str) -> (ipc::SessionDelivery, String) {
+    let list: ipc::SessionsReply = call(h, &Request::Sessions).await;
+    let row = list
+        .rows
+        .into_iter()
+        .find(|row| row.session_id == session)
+        .expect("the hosted session is listed");
+    let marker = std::fs::read_to_string(
+        h.paths
+            .home()
+            .join("hosts")
+            .join(row.host_id.to_string())
+            .join("output"),
+    )
+    .unwrap_or_default();
+    let now = rustix::time::clock_gettime(rustix::time::ClockId::Monotonic);
+    let monotonic = now.tv_sec as i64 * 1_000_000_000 + now.tv_nsec as i64;
+    let wall = chrono::Utc::now().timestamp_millis();
+    let wrote = serde_json::from_str::<serde_json::Value>(&marker)
+        .ok()
+        .and_then(|marker| marker["at"].as_i64())
+        .map(|at| wall - (monotonic - at) / 1_000_000);
+    let evidence = format!(
+        "activity evidence: wall now {wall} ms, monotonic now {monotonic} ns; marker {}; \
+         last write in wall time by both clocks now {wrote:?}; listed working={} {:?} since {:?} \
+         (skew {:?} ms), last activity {}",
+        marker.trim(),
+        row.working,
+        row.attention_tier,
+        row.attention_since,
+        row.attention_since
+            .zip(wrote)
+            .map(|(listed, now)| listed - now),
+        row.last_activity.timestamp_millis(),
+    );
+    (row.delivery, evidence)
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_idle_hosted_agy_is_woken_a_bounded_number_of_times_and_never_over_a_person() {
     use senate_bridge::ipc::SessionActivity;
@@ -6585,8 +6629,15 @@ async fn a_hosted_claude_is_typed_into_only_when_its_transcript_never_shows_a_pu
         "{}",
         typed()
     );
-    let listed = delivery_of(h, &native).await;
-    assert_eq!(listed.activity, Some(SessionActivity::NotResponding));
+    let (listed, evidence) = delivery_with_evidence(h, &native).await;
+    // The stuck note follows a TUI quiet for the wake's whole quiet period
+    // (2 s here): a last write closer to the note than that was missed.
+    assert_eq!(
+        listed.activity,
+        Some(SessionActivity::NotResponding),
+        "{evidence}; stuck note at {} ms",
+        stuck.ts.timestamp_millis()
+    );
     assert_eq!((listed.waiting, listed.stuck), (1, true));
     tokio::time::sleep(Duration::from_secs(4)).await;
     assert_eq!(typed().matches("[senate] new messages").count(), 3);
@@ -6750,8 +6801,8 @@ async fn a_busy_hosted_session_is_never_typed_into_and_is_not_called_stuck() {
     tokio::time::sleep(Duration::from_millis(6500)).await;
     assert_eq!(read(".fixture-typed"), "", "typed into a running turn");
     assert!(h.delivery_notes("stuck").is_empty());
-    let listed = delivery_of(&h, &seat.session_id).await;
-    assert_eq!(listed.activity, Some(SessionActivity::Active));
+    let (listed, evidence) = delivery_with_evidence(&h, &seat.session_id).await;
+    assert_eq!(listed.activity, Some(SessionActivity::Active), "{evidence}");
     assert_eq!((listed.waiting, listed.stuck), (1, false));
 
     // Past the long bound: one note, and it says busy, not stuck.

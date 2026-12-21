@@ -437,7 +437,8 @@ async fn an_expired_action_is_refused_at_open_revise_and_approval() {
     assert!(body.contains("expired"), "{body}");
 
     let mut soon = spec("deployer");
-    soon.expires_at = Some(Utc::now() + Duration::milliseconds(1_500));
+    let expires_at = Utc::now() + Duration::milliseconds(1_500);
+    soon.expires_at = Some(expires_at);
     let root = propose(&server, &payload(soon)).await;
     let revise = proposal_event(&payload(past)).in_thread(root.seq);
     error_text(
@@ -445,7 +446,11 @@ async fn an_expired_action_is_refused_at_open_revise_and_approval() {
         StatusCode::BAD_REQUEST,
     )
     .await;
-    tokio::time::sleep(std::time::Duration::from_millis(1_600)).await;
+    // Expiry is wall time. Wait until the wall clock is past it: a clock
+    // set back while waiting (as on a VM) leaves a monotonic sleep short.
+    while let Ok(left) = (expires_at - Utc::now() + Duration::milliseconds(50)).to_std() {
+        tokio::time::sleep(left).await;
+    }
     let body = error_text(approve(&server, CAROL, &root).await, StatusCode::CONFLICT).await;
     assert!(body.contains("expired"), "{body}");
     server.running.shutdown().await.unwrap();
