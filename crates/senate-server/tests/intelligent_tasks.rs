@@ -7,7 +7,6 @@ mod work_call;
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
-use std::time::Duration;
 
 use common::*;
 use reqwest::StatusCode;
