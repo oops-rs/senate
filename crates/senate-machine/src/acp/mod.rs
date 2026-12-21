@@ -236,6 +236,24 @@ impl Drop for SocketPath {
     }
 }
 
+fn pending_context(restored: Option<&str>, context: Option<&str>) -> Option<String> {
+    match (restored, context) {
+        (Some(restored), Some(context)) => Some(format!("{restored}\n\n{context}")),
+        (restored, context) => restored.or(context).map(str::to_owned),
+    }
+}
+
+/// Queue hook context for the next host delivery, once: personal turns
+/// leave it pending and each one refreshes it.
+fn add_context(context: &mut Option<String>, new: &str) {
+    if !context
+        .as_deref()
+        .is_some_and(|pending| pending.contains(new))
+    {
+        *context = Some(with_context(context.as_deref(), new));
+    }
+}
+
 fn with_context(context: Option<&str>, text: &str) -> String {
     match context {
         Some(context) => format!("{context}\n\n{text}"),
@@ -663,7 +681,10 @@ pub async fn run(paths: &Paths, cwd: &Path, options: Options) -> anyhow::Result<
         tui::run_plain(ui_inputs, ui_commands, policy_label).await
     });
 
+    // Senate hook context goes only with host deliveries; a restore
+    // handoff goes once with the next prompt of either origin.
     let mut context: Option<String> = None;
+    let mut restored: Option<String> = None;
     let mut submitted = None;
     let mut waiting_shown = false;
     let mut registered = false;
@@ -765,10 +786,8 @@ pub async fn run(paths: &Paths, cwd: &Path, options: Options) -> anyhow::Result<
                                     paths.socket(), session_id.clone(), info.session_id.clone(), incarnation,
                                 ));
                             }
-                            context = match (ready.context, fallback_handoff) {
-                                (Some(a), Some(b)) => Some(format!("{b}\n\n{a}")),
-                                (a, b) => b.or(a),
-                            };
+                            context = ready.context;
+                            restored = fallback_handoff;
                             show(tui::Input::Senator(ready.session.agent.to_string()))?;
                         }
                         AcpEvent::Replaying => replaying = true,
@@ -791,7 +810,7 @@ pub async fn run(paths: &Paths, cwd: &Path, options: Options) -> anyhow::Result<
                             if let Ok(reply) = registration.refresh(HookEvent::UserPromptSubmit).await
                                 && let Some(new) = reply.context
                             {
-                                context = Some(with_context(context.as_deref(), &new));
+                                add_context(&mut context, &new);
                             }
                         }
                         AcpEvent::PermissionRequested { id, request } => {
@@ -873,20 +892,22 @@ pub async fn run(paths: &Paths, cwd: &Path, options: Options) -> anyhow::Result<
                             if let Ok(refresh) = registration.refresh(HookEvent::UserPromptSubmit).await
                                 && let Some(new) = refresh.context
                             {
-                                context = Some(with_context(context.as_deref(), &new));
+                                add_context(&mut context, &new);
                             }
-                            // A personal prompt is already complete. Keep pending
-                            // Senate context for the next admitted host delivery.
+                            // A personal prompt is sent as typed: pending Senate
+                            // context waits for the next host delivery.
                             let host = origin == PromptOrigin::Host;
-                            let combined = if host {
-                                with_context(context.as_deref(), &text)
+                            let pending = if host {
+                                pending_context(restored.as_deref(), context.as_deref())
                             } else {
-                                text.clone()
+                                restored.clone()
                             };
+                            let combined = with_context(pending.as_deref(), &text);
                             let start = combined.len() - text.len();
                             let outcome = handle.prompt(combined, origin).await;
                             if let Ok(turn) = outcome {
                                 submitted = Some((turn, start));
+                                restored = None;
                                 if host {
                                     context = None;
                                 }
@@ -955,11 +976,13 @@ pub async fn run(paths: &Paths, cwd: &Path, options: Options) -> anyhow::Result<
                                 // Acceptance is the handoff to the agent:
                                 // ACP answers session/prompt only after the turn.
                                 // Only clear one-shot handoff/context once the prompt is accepted.
-                                let combined = with_context(context.as_deref(), &push.text);
+                                let pending = pending_context(restored.as_deref(), context.as_deref());
+                                let combined = with_context(pending.as_deref(), &push.text);
                                 let start = combined.len() - push.text.len();
                                 match handle.prompt(combined, PromptOrigin::Host).await {
                                     Ok(turn) => {
                                         submitted = Some((turn, start));
+                                        restored = None;
                                         context = None;
                                         active_turn = Some(turn);
                                         Receipt::Accepted

@@ -13,7 +13,9 @@ stream carries no keystrokes. No committee event is created. The harness
 can store the prompt in its own transcript and send it to its configured
 provider. Normal session hooks and separately delivered committee messages
 still apply. In the ACP client, personal prompt text excludes pending
-Senate context. That context is reserved for the next host delivery.
+Senate context. That context is reserved for the next host delivery. After
+a restore without the agent's own conversation, a summary of the recent
+history goes once with the next prompt, personal or delivered.
 
 ## Bearer authorization during delivery
 
