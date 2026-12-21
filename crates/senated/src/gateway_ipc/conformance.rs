@@ -142,10 +142,13 @@ struct Served {
 async fn serve(capabilities: &'static [&'static str]) -> Served {
     // The socket's directory must be private whatever the umask: binding
     // refuses one other accounts can write to.
+    #[cfg(unix)]
     let dir = tempfile::Builder::new()
         .permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700))
         .tempdir()
         .unwrap();
+    #[cfg(not(unix))]
+    let dir = tempfile::tempdir().unwrap();
     let config = SenatedConfig::from_toml_str(&format!(
         "listen = \"127.0.0.1:0\"\ndatabase_url = 'sqlite:{}'\n",
         dir.path().join("log.db").display(),
