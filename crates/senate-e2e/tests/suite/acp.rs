@@ -468,8 +468,15 @@ async fn an_agent_without_load_session_is_handed_its_checkpoint_on_restore() {
         .world
         .wait_connected(seat.senator.as_str(), true)
         .await;
-    // A fresh agent session, handed what came before with the next prompt.
-    bench.request(&seat, "carry on").await;
+    // A fresh agent session, handed what came before with the next prompt,
+    // even when that prompt is the person's own.
+    senate_bridge::host::submit_prompt(
+        &bench.laptop().paths,
+        seat.session_id.clone(),
+        "carry on".into(),
+    )
+    .await
+    .unwrap();
     bench
         .wait_timeline(
             &seat.session_id,
@@ -492,6 +499,14 @@ async fn an_agent_without_load_session_is_handed_its_checkpoint_on_restore() {
             && transcript.contains("You: Hello from fake-acp."),
         "{transcript}"
     );
+    let person = transcript
+        .lines()
+        .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+        .find(|r| r["type"] == "user" && r["parts"]["origin"] == "person")
+        .unwrap();
+    let start = person["parts"]["start"].as_u64().unwrap() as usize;
+    assert!(start > 0);
+    assert_eq!(&person["text"].as_str().unwrap()[start..], "carry on");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
