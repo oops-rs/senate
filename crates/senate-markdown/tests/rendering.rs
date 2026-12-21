@@ -115,6 +115,20 @@ fn existing_bracketed_mentions_remain_literal_even_with_link_definitions() {
     assert!(html.contains("<a href=\"https://senate.dev\">guide</a>"));
 }
 
+/// Reference definitions that made the parser panic (pulldown-cmark 0.13.4
+/// and Markstride before 0.1.0): a message holding one must still render.
+#[test]
+fn reference_definitions_that_crashed_the_parser_render() {
+    for (text, shown) in [("- [x]:a\n      ", None), ("[x]:a\n    \nb", Some("b"))] {
+        for format in [Format::Html, Format::Terminal] {
+            let out = rendered(text, format, Terminal::new(80, Color::None));
+            if let Some(shown) = shown {
+                assert!(out.contains(shown), "{text:?} as {format:?}: {out:?}");
+            }
+        }
+    }
+}
+
 #[test]
 fn partial_constructs_keep_their_identity_and_settle() {
     let mut document = Document::parse("Unchanged\n\n| name | age |\n");

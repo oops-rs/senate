@@ -37,7 +37,7 @@ senated = { path = "crates/senated", version = "0.39.0" }
 basis = "0.27.2"
 
 # Native agent processes, terminals and harness protocols.
-agentamer = { version = "=0.5.0", default-features = false }
+agentamer = { version = "=0.5.1", default-features = false }
 
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -89,7 +89,7 @@ clap = { version = "4", features = ["derive", "env"] }
 clap_complete = { version = "=4.6.12", features = ["unstable-dynamic"] }
 strsim = "0.11"
 terminal_size = "0.4"
-markstride = { path = "../markstride-ms12.1/markstride" }
+markstride = "=0.1.0"
 unicode-segmentation = "1.13"
 textwrap = { version = "0.16", default-features = false, features = ["unicode-width"] }
 tracing = "0.1"
@@ -149,6 +149,3 @@ unsafe_code = "deny"
 dbg_macro = "warn"
 todo = "warn"
 unwrap_used = "warn"
-
-[patch.crates-io]
-agentamer = { path = "../agentamer-h6" }
