@@ -1340,10 +1340,35 @@ mod tests {
         )
         .await;
         assert_eq!(reply(&mut client).await?, (NUDGED, None));
-        let mut buf = [0; 256];
-        let n = slave.read(&mut buf)?;
+        // The PTY may hand the line over in more than one read (Linux often
+        // holds back the final CR). Read until it is all there, within a
+        // real-time bound: the test's tokio clock is paused.
         let expected = format!("{CONTINUE_LINE}\r");
-        assert_eq!(&buf[..n], expected.as_bytes());
+        let mut typed = vec![0; expected.len()];
+        let mut read = 0;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while read < typed.len() {
+            match slave.read(&mut typed[read..]) {
+                Ok(0) => anyhow::bail!("PTY closed after {read} bytes of the line"),
+                Ok(n) => read += n,
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    anyhow::ensure!(
+                        std::time::Instant::now() < deadline,
+                        "only {:?} of the line arrived",
+                        String::from_utf8_lossy(&typed[..read])
+                    );
+                    tokio::task::yield_now().await;
+                }
+                Err(error) => return Err(error.into()),
+            }
+        }
+        assert_eq!(typed, expected.as_bytes());
+        // Nothing more than the line was typed.
+        let mut extra = [0; 8];
+        match slave.read(&mut extra) {
+            Ok(n) => assert_eq!(n, 0, "typed {:?} after the line", &extra[..n]),
+            Err(error) => assert_eq!(error.kind(), io::ErrorKind::WouldBlock),
+        }
         Ok(())
     }
 
