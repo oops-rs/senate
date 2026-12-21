@@ -253,6 +253,17 @@ impl Secretary {
         true
     }
 
+    /// Keep each conversation's session current, so a send sees its approval.
+    pub(super) fn refresh<'a>(&mut self, sessions: impl Iterator<Item = &'a Session> + Clone) {
+        for (_, task) in &mut self.tasks {
+            if let Some(session) = task.session.as_mut()
+                && let Some(live) = sessions.clone().find(|live| live.key == session.key)
+            {
+                *session = live.clone();
+            }
+        }
+    }
+
     pub(super) fn open_conference(&mut self, id: ConferenceId, topic: &str) {
         self.open_target(Target::Conference(id));
         self.current_mut().label = format!("↳ {topic}");
@@ -490,6 +501,20 @@ impl Secretary {
                 Input::Cycle(delta) => self.cycle(delta),
                 Input::Task(index) => self.select(index),
                 Input::Dismiss => self.dismiss(),
+                // The terminal is asking: the Enter after the text would answer it.
+                Input::Send
+                    if direct
+                        && conversation
+                            .session
+                            .as_ref()
+                            .is_some_and(|s| s.approval.is_some()) =>
+                {
+                    conversation.error = Some(
+                        locale
+                            .pick("请先处理终端里的提示", "Resolve the terminal prompt first")
+                            .into(),
+                    );
+                }
                 Input::Send => self.send(locale),
                 Input::Close => self.expanded = false,
                 Input::Secretary if targeted => {
@@ -1335,5 +1360,23 @@ mod direct_tests {
             ("one".into(), "  文x\n  next\t  ".into())
         );
         assert!(view.secretary.current_mut().thread.is_none());
+
+        // An open approval holds the send, whose Enter would answer it.
+        let asking = Session {
+            approval: Some(super::super::Approval::Request {
+                id: "a1".into(),
+                summary: "ACP Edit".into(),
+            }),
+            ..make("one")
+        };
+        view.list(vec![asking, make("busy")]);
+        keys(&mut view, b"waits\r");
+        assert!(rx.try_recv().is_err());
+        assert_eq!(view.secretary.current_mut().draft, "waits");
+        assert!(view.secretary.current_mut().error.is_some());
+        view.list(vec![make("one"), make("busy")]);
+        keys(&mut view, b"\r");
+        view.secretary.receive(Locale::En).await;
+        assert_eq!(rx.recv().await.unwrap(), ("one".into(), "waits".into()));
     }
 }

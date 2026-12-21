@@ -2065,6 +2065,8 @@ impl Viewer {
             };
             self.tiles.push(tile);
         }
+        self.secretary
+            .refresh(self.tiles.iter().map(|tile| &tile.session));
         let retained = focused
             .and_then(|key| self.tiles.iter().position(|t| t.session.key == key))
             .filter(|&i| self.sidebar.includes(&self.tiles[i].session));
