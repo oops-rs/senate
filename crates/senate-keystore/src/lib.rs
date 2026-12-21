@@ -27,6 +27,11 @@ pub const SERVICE: &str = "dev.senate.remote";
 /// What adding a Keychain item found.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Added {
+    // Only a Keychain, real or fake, adds an item.
+    #[cfg_attr(
+        not(any(target_os = "macos", test, feature = "fake-keychain")),
+        expect(dead_code)
+    )]
     New,
     /// An item for this account was already there; it is unchanged.
     Exists,
