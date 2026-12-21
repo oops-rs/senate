@@ -239,7 +239,9 @@ impl Secretary {
     }
 
     pub(super) fn open_senator(&mut self, session: &Session) -> bool {
-        if self.remote.is_some() || !session.tty.as_os_str().is_empty() {
+        // Only a live session has a terminal to write to.
+        let live = !session.state.dim();
+        if live && (self.remote.is_some() || !session.tty.as_os_str().is_empty()) {
             self.open_target(Target::Harness(session.key.clone()));
         } else if let Some(senator) = SenatorTarget::of(session) {
             self.open_target(Target::Senator(senator));
@@ -1378,5 +1380,21 @@ mod direct_tests {
         keys(&mut view, b"\r");
         view.secretary.receive(Locale::En).await;
         assert_eq!(rx.recv().await.unwrap(), ("one".into(), "waits".into()));
+
+        // A stopped session keeps its row, not a terminal: `i` is no direct input.
+        keys(&mut view, b"\x1b");
+        let stopped = Session {
+            state: super::super::State::Stopped,
+            ..make("one")
+        };
+        view.sidebar.all = true;
+        view.list(vec![stopped, make("busy")]);
+        view.focus = view
+            .tiles
+            .iter()
+            .position(|t| t.session.key == "one")
+            .unwrap();
+        keys(&mut view, b"i");
+        assert!(!view.secretary.direct());
     }
 }
