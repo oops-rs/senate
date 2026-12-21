@@ -194,12 +194,17 @@ pub(super) struct TimelineState {
 }
 
 impl TimelineState {
+    /// Nothing to show: no cached row outlives a source or grant it cannot recheck.
+    fn unavailable(&mut self) {
+        self.status = TimelineStatus::Unavailable;
+        self.items.clear();
+        self.generation = self.generation.wrapping_add(1);
+    }
+
     pub(super) fn apply_page(&mut self, page: TimelineReply) {
         self.epoch = self.epoch.wrapping_add(1);
         if !page.available {
-            self.status = TimelineStatus::Unavailable;
-            self.items.clear();
-            self.generation = self.generation.wrapping_add(1);
+            self.unavailable();
             return;
         }
         self.status = TimelineStatus::Available;
@@ -320,12 +325,12 @@ pub(super) fn spawn_watch(
                 Ok(page) => page,
                 Err(error) => {
                     tracing::debug!(session_id, %error, "timeline fetch failed");
-                    {
-                        let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
-                        if guard.status == TimelineStatus::Loading {
-                            guard.status = TimelineStatus::Unavailable;
-                        }
-                    }
+                    // A reopen that fails (a reset, a revoked grant, a gone
+                    // session) leaves no stale rows on screen.
+                    state
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .unavailable();
                     changed.notify_one();
                     if !live {
                         return;

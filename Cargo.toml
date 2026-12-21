@@ -149,3 +149,6 @@ unsafe_code = "deny"
 dbg_macro = "warn"
 todo = "warn"
 unwrap_used = "warn"
+
+[patch.crates-io]
+agentamer = { path = "../agentamer-h6" }

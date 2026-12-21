@@ -317,6 +317,26 @@ impl Index {
             tx.pragma_update(None, "user_version", 1)?;
             tx.commit()?;
         }
+        if version < 2 {
+            // Agentamer H6 checks wider JSONL edges: a cursor from an older
+            // reader is never resumed. Every source rebuilds from zero, once.
+            let tx = self
+                .0
+                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            let ids = tx
+                .prepare("SELECT session_id FROM sources")?
+                .query_map([], |row| row.get::<_, String>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            let mut changed = false;
+            for id in &ids {
+                changed |= clear(&tx, id)?;
+            }
+            if changed {
+                bump(&tx)?;
+            }
+            tx.pragma_update(None, "user_version", 2)?;
+            tx.commit()?;
+        }
         let mode: u32 = self
             .0
             .pragma_query_value(None, "auto_vacuum", |row| row.get(0))?;
@@ -364,6 +384,7 @@ impl Index {
             &mut stamp,
             #[cfg(feature = "transcript-content")]
             &mut self.1,
+            true,
         )?;
         if changed {
             bump(&tx)?;
@@ -509,6 +530,7 @@ fn index_source(
     session: &Session,
     stamp: &mut Stamp,
     #[cfg(feature = "transcript-content")] content: &mut Content,
+    rebuild: bool,
 ) -> anyhow::Result<(bool, bool)> {
     let id = session.session_id.as_str();
     let previous: Option<(Vec<u8>, Vec<u8>)> = tx
@@ -655,8 +677,24 @@ fn index_source(
                 let change = match transcript.next(end) {
                     Ok(Some(change)) => change,
                     Ok(None) => break,
-                    // A changed source is rebuilt from the start next pass.
-                    Err(_) if transcript.content_driven() => return Ok((clear(tx, id)?, false)),
+                    // The source changed under its cursor: drop what came from it and
+                    // rebuild once from zero, bounded like any pass. Empty is not
+                    // exhausted; a second failure leaves the source unavailable.
+                    Err(_) if transcript.content_driven() => {
+                        let cleared = clear(tx, id)?;
+                        if !rebuild {
+                            return Ok((cleared, false));
+                        }
+                        let (_, more) = index_source(
+                            tx,
+                            session,
+                            stamp,
+                            #[cfg(feature = "transcript-content")]
+                            content,
+                            false,
+                        )?;
+                        return Ok((true, more));
+                    }
                     Err(error) => return Err(error.into()),
                 };
                 scan.timeline(tx, id, &change.item)?;
@@ -840,12 +878,12 @@ mod tests {
         };
         assert_eq!(hits(&index, "leading marker")?, 1);
         assert_eq!(hits(&index, "trailing marker")?, 0);
+        // The H6 migration rebuilds every indexed source, so the expired
+        // one's rows went before the vacuum reclaimed their pages.
         let migrated_pages = count_pages(&index)?;
-        assert!(migrated_pages < legacy_pages);
-        index.delete(&["expired".into()], false)?;
-        assert!(count_pages(&index)? >= migrated_pages);
+        assert!(migrated_pages + 20 < legacy_pages);
         index.retain(&HashSet::from(["keep"]))?;
-        assert!(count_pages(&index)? + 20 < migrated_pages);
+        assert!(count_pages(&index)? <= migrated_pages);
         Ok(())
     }
 
@@ -936,6 +974,34 @@ mod tests {
         )?;
         assert_eq!(writer.refresh_one(&session)?, (true, true));
         assert_eq!(writer.refresh_one(&session)?, (true, false));
+        Ok(())
+    }
+
+    /// Indexes written before Agentamer H6 rebuild once from zero.
+    #[test]
+    fn an_index_from_before_h6_rebuilds_every_source_once() -> anyhow::Result<()> {
+        let home = tempfile::tempdir()?;
+        let index = Index::open(home.path())?;
+        index
+            .0
+            .execute("INSERT INTO sources VALUES ('old', x'7b7d', x'7b7d')", [])?;
+        index.0.execute(
+            "INSERT INTO documents(session_id,seq,kind,ts,body) VALUES ('old',1,0,NULL,'stale words')",
+            [],
+        )?;
+        index.0.pragma_update(None, "user_version", 1)?;
+        drop(index);
+        let index = Index::open(home.path())?;
+        let left: i64 = index.0.query_row(
+            "SELECT (SELECT count(*) FROM sources) + (SELECT count(*) FROM documents)",
+            [],
+            |row| row.get(0),
+        )?;
+        assert_eq!(left, 0);
+        let version: u32 = index
+            .0
+            .pragma_query_value(None, "user_version", |row| row.get(0))?;
+        assert_eq!(version, 2);
         Ok(())
     }
 }
