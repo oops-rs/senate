@@ -2085,12 +2085,22 @@ impl FakeInbox {
             .collect()
     }
 
+    /// The first `n` pushes; on time-out, says which arrived, so a missing
+    /// wake or re-push shows how far delivery got.
     pub async fn wait_messages(&self, n: usize) -> Vec<String> {
-        eventually(&format!("{n} inbox message(s)"), WAIT, || {
+        let deadline = tokio::time::Instant::now() + WAIT;
+        loop {
             let m = self.messages();
-            (m.len() >= n).then_some(m)
-        })
-        .await
+            if m.len() >= n {
+                return m;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for {n} inbox message(s); {} arrived: {m:?}",
+                m.len()
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
     }
 }
 
