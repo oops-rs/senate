@@ -46,18 +46,39 @@ pub(crate) fn marker(paths: &Paths, id: &EventId) -> Option<Output> {
     serde_json::from_slice(&data).ok()
 }
 
-/// A fixed clock origin keeps one marker's timestamp identical across polls.
+/// `at` ([`observed_at`]'s clock) in wall-clock milliseconds. A fixed
+/// origin keeps one marker's timestamp identical across polls.
 pub(crate) fn wall_time(at: u64) -> Option<i64> {
-    use std::sync::OnceLock;
-    static ORIGIN: OnceLock<i64> = OnceLock::new();
-    if at == 0 || at > observed_at() {
+    use std::sync::atomic::AtomicI64;
+    static ORIGIN: AtomicI64 = AtomicI64::new(i64::MIN);
+    let now = observed_at();
+    if at == 0 || at > now {
         return None;
     }
     let millis = |n: u64| i64::try_from(n / 1_000_000).ok();
-    let origin = ORIGIN.get_or_init(|| {
-        chrono::Utc::now().timestamp_millis() - millis(observed_at()).unwrap_or_default()
-    });
+    let origin = anchor(
+        &ORIGIN,
+        chrono::Utc::now().timestamp_millis() - millis(now)?,
+    );
     origin.checked_add(millis(at)?)
+}
+
+/// How far the wall clock may move against the monotonic one before the
+/// origin follows it.
+const REANCHOR_MS: i64 = 250;
+
+/// The origin to use, given the one the clocks imply now. It stays put
+/// through jitter and follows the wall clock once it was set or drifted past
+/// [`REANCHOR_MS`]: a daemon lives for days, and a stale origin misstates how
+/// long ago its TUIs wrote, which decides working from idle within seconds.
+fn anchor(origin: &std::sync::atomic::AtomicI64, implied: i64) -> i64 {
+    use std::sync::atomic::Ordering;
+    let fixed = origin.load(Ordering::Relaxed);
+    if fixed != i64::MIN && (implied - fixed).abs() <= REANCHOR_MS {
+        return fixed;
+    }
+    origin.store(implied, Ordering::Relaxed);
+    implied
 }
 
 #[cfg(test)]
@@ -100,6 +121,22 @@ pub(super) async fn watch(dir: &Path, screen: &Screen) -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// One marker keeps one wall time while the clocks agree; a wall clock
+    /// set back (a VM's time sync) or drifted moves the origin with it, so
+    /// a write two seconds old is not listed as a fresh one.
+    #[test]
+    fn the_origin_holds_through_jitter_and_follows_a_wall_clock_step() {
+        let origin = std::sync::atomic::AtomicI64::new(i64::MIN);
+        assert_eq!(anchor(&origin, 1_000_000), 1_000_000);
+        assert_eq!(anchor(&origin, 1_000_000 + REANCHOR_MS), 1_000_000);
+        assert_eq!(anchor(&origin, 1_000_000 - REANCHOR_MS), 1_000_000);
+        // Set back 600 ms: a write 2 s ago by the monotonic clock is 2 s ago
+        // by the wall clock too, not 1.4 s.
+        let stepped = 1_000_000 - 600;
+        assert_eq!(anchor(&origin, stepped), stepped);
+        assert_eq!(anchor(&origin, stepped + 1), stepped);
+    }
 
     #[tokio::test]
     async fn the_marker_follows_the_screen_and_rests_while_it_is_quiet() -> anyhow::Result<()> {
