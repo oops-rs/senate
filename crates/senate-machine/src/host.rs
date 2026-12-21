@@ -2447,7 +2447,21 @@ async fn relay_shared(
     if let Some(trace) = trace {
         trace.event("reply", serde_json::json!({"reply": "ATTACHED_SHARED"}));
     }
-    let first = tokio::time::timeout(Duration::from_secs(3), stream.read_u8()).await??;
+    let classify = |error: anyhow::Error| {
+        let reason = if error
+            .downcast_ref::<io::Error>()
+            .is_some_and(|error| error.kind() == io::ErrorKind::UnexpectedEof)
+        {
+            "early_eof"
+        } else {
+            "initial_resize_failed"
+        };
+        error.context(Failure(reason))
+    };
+    let first = tokio::time::timeout(Duration::from_secs(3), stream.read_u8())
+        .await
+        .context(Failure("initial_resize_timeout"))?
+        .map_err(|error| classify(error.into()))?;
     if first == direct::SUBMIT {
         return tokio::time::timeout(
             Duration::from_secs(4),
@@ -2464,17 +2478,7 @@ async fn relay_shared(
     })
     .await
     .context(Failure("initial_resize_timeout"))?
-    .map_err(|error| {
-        let reason = if error
-            .downcast_ref::<io::Error>()
-            .is_some_and(|error| error.kind() == io::ErrorKind::UnexpectedEof)
-        {
-            "early_eof"
-        } else {
-            "initial_resize_failed"
-        };
-        error.context(Failure(reason))
-    })?;
+    .map_err(classify)?;
     if let Some(trace) = trace {
         trace.event("initial_resize_received", serde_json::Value::Null);
     }
