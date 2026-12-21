@@ -140,7 +140,12 @@ struct Served {
 /// `senated`'s side as `Assembly` wires it for a `[chat_gateway]`: the
 /// remote surface inside a `ChatGateway`, served on a Unix socket.
 async fn serve(capabilities: &'static [&'static str]) -> Served {
-    let dir = tempfile::tempdir().unwrap();
+    // The socket's directory must be private whatever the umask: binding
+    // refuses one other accounts can write to.
+    let dir = tempfile::Builder::new()
+        .permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700))
+        .tempdir()
+        .unwrap();
     let config = SenatedConfig::from_toml_str(&format!(
         "listen = \"127.0.0.1:0\"\ndatabase_url = 'sqlite:{}'\n",
         dir.path().join("log.db").display(),

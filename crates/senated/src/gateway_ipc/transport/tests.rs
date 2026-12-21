@@ -346,7 +346,11 @@ async fn only_complete_bounded_lines_are_parsed() {
 
 #[tokio::test]
 async fn binding_recovers_abandoned_sockets_and_preserves_live_endpoints_and_files() {
-    let dir = tempfile::tempdir().unwrap();
+    // Private whatever the umask: binding refuses a directory others can write to.
+    let dir = tempfile::Builder::new()
+        .permissions(std::fs::Permissions::from_mode(0o700))
+        .tempdir()
+        .unwrap();
     let path = dir.path().join("gateway.sock");
     drop(tokio::net::UnixListener::bind(&path).unwrap());
     let bound = socket::BoundSocket::bind(&path).await.unwrap();
