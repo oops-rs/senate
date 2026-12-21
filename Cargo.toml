@@ -89,7 +89,7 @@ clap = { version = "4", features = ["derive", "env"] }
 clap_complete = { version = "=4.6.12", features = ["unstable-dynamic"] }
 strsim = "0.11"
 terminal_size = "0.4"
-comrak = { version = "=1.2.0", default-features = false }
+markstride = { path = "../markstride-ms12.1/markstride" }
 unicode-segmentation = "1.13"
 textwrap = { version = "0.16", default-features = false, features = ["unicode-width"] }
 tracing = "0.1"

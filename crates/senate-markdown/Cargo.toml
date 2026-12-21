@@ -8,7 +8,7 @@ repository.workspace = true
 description = "Markdown block trees and incremental HTML and terminal rendering for Senate."
 
 [dependencies]
-comrak = { workspace = true }
+markstride = { workspace = true }
 senate-core = { workspace = true }
 textwrap = { workspace = true }
 terminal_size = { workspace = true }
