@@ -174,8 +174,15 @@ async fn external_secretaries_execute_delegated_tasks_with_lease_failover_and_ca
     .await;
     assert_eq!(conflict.status(), StatusCode::CONFLICT);
 
-    // Advance past the 1s lease so SEC2 can take over on attempt 2.
-    tokio::time::sleep(Duration::from_millis(1150)).await;
+    // Wait until the 1s lease has passed on the clock that judges it, the
+    // wall clock, so SEC2 can take over on attempt 2. A monotonic sleep is
+    // not enough where the wall clock steps back (a VM syncing its time).
+    let lease_until = claimed1.claim.as_ref().expect("claimed").lease_until;
+    while let Ok(left) =
+        (lease_until - chrono::Utc::now() + chrono::Duration::milliseconds(50)).to_std()
+    {
+        tokio::time::sleep(left).await;
+    }
     let claim2_resp = work_call(
         &server,
         ALICE,
