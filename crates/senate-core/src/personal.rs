@@ -178,6 +178,8 @@ pub trait PersonalDesk: Send + Sync {
     /// first that fails. Repeating a batch resumes it with the same ids.
     async fn issue(&self, batch: GrantBatch) -> Result<BatchReceipt, PersonalError>;
     async fn receipts(&self) -> Result<Vec<GrantReceipt>, PersonalError>;
+    /// The confirmation as it was recorded, to resume it unchanged.
+    async fn confirmed(&self, batch: &EventId) -> Result<Option<GrantBatch>, PersonalError>;
     async fn revoke(&self, grant: &EventId) -> Result<GrantReceipt, PersonalError>;
     /// Every operation that took a slot, whether or not its grant still
     /// holds. An operation left without a request may have one in the log.

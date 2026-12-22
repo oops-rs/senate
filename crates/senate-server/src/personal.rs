@@ -405,7 +405,16 @@ impl Personal {
                     "this confirmation was recorded with other terms".into(),
                 ));
             }
-            Some(_) => {}
+            Some(_) => {
+                // What is still to be attempted must fit today's limits.
+                for grant in &batch.lines {
+                    let line = self.line(&grant.id).await?.map(|line| line.line);
+                    if matches!(line, None | Some(LineState::NotTried | LineState::Unknown)) {
+                        self.check_batch(&batch)?;
+                        break;
+                    }
+                }
+            }
             None => {
                 self.check_batch(&batch)?;
                 if !self
@@ -729,6 +738,10 @@ impl PersonalDesk for Personal {
             all.extend(self.batch_receipt(&decode(value)?).await?.lines);
         }
         Ok(all)
+    }
+
+    async fn confirmed(&self, batch: &EventId) -> Result<Option<GrantBatch>, PersonalError> {
+        self.batch(batch).await
     }
 
     // Seeing and ending grants works while new ones are turned off.

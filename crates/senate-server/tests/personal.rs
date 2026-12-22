@@ -466,11 +466,40 @@ async fn an_issue_cut_off_after_its_reservation_stays_unknown_and_is_never_reiss
             .await,
         Err(PersonalError::Refused(_))
     ));
+    // The recorded confirmation is what a later attempt resumes.
+    let kept = rig.desk.confirmed(&confirmed.id).await.unwrap();
+    assert_eq!(kept, Some(confirmed.clone()));
+    assert_eq!(rig.desk.confirmed(&EventId::new()).await.unwrap(), None);
     // The kernel keeps the id reserved, so the same confirmation settles it
     // as refused rather than under a new id.
     let settled = rig.desk.issue(confirmed).await.unwrap();
     assert!(matches!(settled.lines[0].line, LineState::Refused { .. }));
     assert_eq!(settled.lines[1].line, LineState::NotTried);
+}
+
+#[tokio::test]
+async fn resuming_a_confirmation_obeys_limits_tightened_since() {
+    let inner: Arc<dyn LogStore> = Arc::new(MemoryStore::new());
+    let confirmed = batch([line("alpha", 5, 0), line("beta", 5, 0)]);
+    {
+        let rig = open(inner.clone(), on()).await;
+        rig.prepare().await;
+        rig.store.lists.store(true, Ordering::SeqCst);
+        rig.desk.issue(confirmed.clone()).await.unwrap();
+        rig.running.shutdown().await.unwrap();
+    }
+    let tighter = PersonalPolicy {
+        max_requests: 4,
+        ..on()
+    };
+    let rig = open(inner, tighter).await;
+    assert!(matches!(
+        rig.desk.issue(confirmed).await,
+        Err(PersonalError::Invalid(_))
+    ));
+    let kept = rig.desk.receipts().await.unwrap();
+    assert_eq!(kept[0].line, LineState::Unknown);
+    assert_eq!(kept[1].line, LineState::NotTried);
 }
 
 #[tokio::test]
