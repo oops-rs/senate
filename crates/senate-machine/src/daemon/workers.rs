@@ -58,6 +58,9 @@ pub(super) struct Workers {
     deferred: Mutex<BTreeMap<SenatorName, crate::state::Paused>>,
     starting: Mutex<Counts>,
     ledger: Mutex<Option<Ledger>>,
+    queued: tokio::sync::Notify,
+    #[cfg(test)]
+    sweeps: std::sync::atomic::AtomicUsize,
 }
 
 #[derive(Default)]
@@ -69,6 +72,16 @@ struct Connection {
 impl Workers {
     pub(super) fn defer_resume(&self, pause: &crate::state::Paused) {
         lock(&self.deferred).insert(pause.agent.clone(), pause.clone());
+        self.queued.notify_one();
+    }
+
+    fn take_deferred(&self, pause: &crate::state::Paused) -> bool {
+        let mut pending = lock(&self.deferred);
+        if pending.get(&pause.agent) != Some(pause) {
+            return false;
+        }
+        pending.remove(&pause.agent);
+        true
     }
 
     pub(super) async fn reconnect(&self) {
@@ -170,6 +183,10 @@ struct Outcome {
 }
 
 impl Ledger {
+    fn pending(&self) -> bool {
+        !self.line.is_empty() || !self.cancelled.is_empty()
+    }
+
     fn apply(
         &mut self,
         node: &str,
@@ -443,8 +460,7 @@ impl Shared {
             }
         }
         if matches!(action, Action::Poll)
-            && current.line.is_empty()
-            && current.cancelled.is_empty()
+            && !current.pending()
             && report
                 .as_ref()
                 .is_none_or(|(_, _, counts)| current.nodes.get(node) == Some(counts))
@@ -569,6 +585,9 @@ impl Shared {
             self.store
                 .save_worker_queue(&serde_json::to_string(&next).map_err(IpcError::internal)?)
                 .map_err(internal)?;
+            if !current.pending() && next.pending() {
+                self.workers.queued.notify_one();
+            }
             *guard = Some(next);
         }
         if !remote
@@ -931,9 +950,12 @@ impl Shared {
 
     async fn drain_queue(&self) -> Result<(), IpcError> {
         let poll = self.admission(Action::Poll).await?;
-        let deferred = std::mem::take(&mut *lock(&self.workers.deferred));
+        // Only consume a pause after its read succeeds. A reconnect or
+        // another deferral can replace it while this round is in progress.
+        let deferred = lock(&self.workers.deferred).clone();
         for pause in deferred.into_values() {
-            if self.store.paused(&pause.agent).map_err(internal)?.as_ref() == Some(&pause) {
+            let current = self.store.paused(&pause.agent).map_err(internal)?;
+            if self.workers.take_deferred(&pause) && current.as_ref() == Some(&pause) {
                 on_heap(|| self.resume_startup_pause(&pause)).await;
             }
         }
@@ -972,22 +994,38 @@ impl Shared {
 }
 
 pub(super) async fn schedule(shared: Arc<Shared>, mut shutdown: watch::Receiver<bool>) {
+    // Both loops sweep on startup for durable work. Each has one consumer,
+    // so notify_one retains a wake even between checking and parking.
     let followups = async {
         loop {
+            #[cfg(test)]
+            shared.workers.sweeps.fetch_add(1, Ordering::Relaxed);
             if let Err(error) = shared.resume_followups().await {
                 tracing::warn!(%error,"reading worker follow-ups");
+            } else if matches!(shared.store.has_followups(), Ok(false)) {
+                shared.store.followup_added.notified().await;
+                continue;
             }
             tokio::time::sleep(Duration::from_secs(1)).await;
         }
     };
     let queue = async {
-        let mut tick = tokio::time::interval(Duration::from_secs(2));
-        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let workers = &shared.workers;
         loop {
-            tick.tick().await;
+            #[cfg(test)]
+            workers.sweeps.fetch_add(1, Ordering::Relaxed);
+            let next = tokio::time::Instant::now() + Duration::from_secs(2);
             if let Err(error) = shared.drain_queue().await {
                 tracing::debug!(%error,"worker queue unavailable");
+            } else if workers.hub.get().is_none()
+                && lock(&workers.deferred).is_empty()
+                && lock(&workers.ledger).as_ref().is_some_and(|l| !l.pending())
+            {
+                workers.queued.notified().await;
+                continue;
             }
+            // Nodes report even when idle to reconcile counts and lost grants.
+            tokio::time::sleep_until(next).await;
         }
     };
     tokio::select! {
@@ -1000,6 +1038,99 @@ pub(super) async fn schedule(shared: Arc<Shared>, mut shutdown: watch::Receiver<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn worker_limit_deferred_pauses_survive_failed_read() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let front = machines::tests::test_front_with(dir.path(), "studio", None).await;
+        let s = front.primary();
+        let db = rusqlite::Connection::open(dir.path().join("state.db"))?;
+        for name in ["first", "second"] {
+            s.store
+                .mark_paused(&name.parse()?, &"west".parse()?, chrono::Utc::now(), None)?;
+        }
+        let saved = s.store.all_paused()?;
+        assert_eq!(saved.len(), 2);
+        for p in &saved {
+            s.workers.defer_resume(p);
+        }
+        db.execute_batch("ALTER TABLE hosted_paused RENAME TO temporarily_unavailable")?;
+        let failed = Box::pin(s.drain_queue()).await.unwrap_err();
+        assert!(failed.message.contains("hosted_paused"), "{failed:?}");
+        db.execute_batch("ALTER TABLE temporarily_unavailable RENAME TO hosted_paused")?;
+        assert_eq!(s.store.all_paused()?, saved);
+        assert_eq!(
+            lock(&s.workers.deferred).len(),
+            2,
+            "both untried pauses must remain for the next poll"
+        );
+        Box::pin(s.drain_queue()).await?;
+        assert!(lock(&s.workers.deferred).is_empty());
+        for pause in &saved {
+            assert_eq!(
+                s.store.auto_resume(&pause.agent)?.unwrap().paused_at,
+                pause.paused_at
+            );
+        }
+
+        // The next round snapshots the old pause, then a later pause
+        // replaces it between the successful read and removal.
+        let old = &saved[0];
+        s.workers.defer_resume(old);
+        let mut newer = old.clone();
+        newer.paused_at += chrono::TimeDelta::seconds(1);
+        s.workers.defer_resume(&newer);
+        assert!(!s.workers.take_deferred(old));
+        assert_eq!(lock(&s.workers.deferred).get(&old.agent), Some(&newer));
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn worker_limit_idle_scheduler_parks_until_work_is_saved() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let front = machines::tests::test_front_with(dir.path(), "studio", None).await;
+        let s = front.primary();
+        let c: CommitteeId = "west".parse()?;
+        let (stop, rx) = watch::channel(false);
+        let mut scheduler = Box::pin(schedule(s.clone(), rx));
+        let sweeps = || s.workers.sweeps.load(Ordering::Relaxed);
+        assert!(futures::poll!(&mut scheduler).is_pending());
+        assert_eq!(sweeps(), 2);
+        tokio::time::advance(Duration::from_secs(60)).await;
+        assert!(futures::poll!(&mut scheduler).is_pending());
+        assert_eq!(sweeps(), 2);
+
+        let mut permits = Vec::new();
+        for i in 0..8 {
+            permits.push(
+                s.reserve_worker(&c, &i.to_string(), "chair".into(), Source::Agent)
+                    .await?,
+            );
+        }
+        assert_eq!(
+            s.admission(start("held", false, false, false))
+                .await?
+                .waiting
+                .len(),
+            1
+        );
+        assert!(futures::poll!(&mut scheduler).is_pending());
+        assert_eq!(sweeps(), 3);
+        s.store.insert_spawn_attempt("saved", "before", i64::MAX)?;
+        assert!(s.store.bind_spawn_attempt("saved", "before", "after", &c)?);
+        s.store.settle_followup("saved", true)?;
+        assert!(futures::poll!(&mut scheduler).is_pending());
+        assert_eq!(sweeps(), 4);
+        drop(scheduler);
+        // A restart finds both saved rows without another notification.
+        let mut restarted = Box::pin(schedule(s.clone(), stop.subscribe()));
+        assert!(futures::poll!(&mut restarted).is_pending());
+        assert_eq!(sweeps(), 6);
+        tokio::time::advance(Duration::from_secs(2)).await;
+        assert!(futures::poll!(&mut restarted).is_pending());
+        assert_eq!(sweeps(), 8);
+        Ok(())
+    }
 
     #[tokio::test]
     async fn worker_limit_pause_in_progress_still_counts() -> anyhow::Result<()> {

@@ -688,6 +688,12 @@ async fn handoff_refusal_distinguishes_a_failed_return_from_a_failed_close() {
 #[cfg(unix)]
 #[tokio::test]
 async fn handoff_history_keeps_inbox_and_status_calls_bounded() -> anyhow::Result<()> {
+    assert_eq!(history_calls(20).await?, history_calls(2500).await?);
+    Ok(())
+}
+
+#[cfg(unix)]
+async fn history_calls(size: usize) -> anyhow::Result<usize> {
     use senate_log::LogStore;
     let dir = crate::testenv::short_tempdir()?;
     let store = Arc::new(senate_log::MemoryStore::new());
@@ -715,7 +721,7 @@ async fn handoff_history_keeps_inbox_and_status_calls_bounded() -> anyhow::Resul
     server.shutdown().await?;
     // Replay a busy committee without making thousands of transport calls
     // while building the fixture. Include more than two former 128-root batches.
-    for i in 0..2500 {
+    for i in 0..size {
         let mut event = NewEvent::new(
             here(),
             Kind::Request,
@@ -746,6 +752,13 @@ async fn handoff_history_keeps_inbox_and_status_calls_bounded() -> anyhow::Resul
     // cutoff beyond all 320 closures and check both waiting directions.
     let cutoff = (chrono::Utc::now() + chrono::TimeDelta::days(1)).timestamp();
     let aged = s.api.inbox_page(&here(), cutoff, None).await?;
+    let notices = s.api.handoff_status(&here(), cutoff).await?;
+    assert_eq!(notices.len(), aged.handoffs.len());
+    for (root, view) in &notices {
+        let (_, full) = aged.handoffs.iter().find(|(r, _)| r == root).unwrap();
+        assert_eq!(full.info, view.info);
+        assert_eq!(full.refusal, view.refusal);
+    }
     assert_eq!(aged.handoffs.len(), 2);
     assert!(
         aged.handoffs
@@ -782,10 +795,20 @@ async fn handoff_history_keeps_inbox_and_status_calls_bounded() -> anyhow::Resul
     );
     eprintln!("status calls: {calls}");
     assert!(calls <= 4, "{calls} server calls for status");
+    assert!(roles.chairs.iter().all(|c| !c.handoffs_unavailable));
+    server.shutdown().await?;
+    let failed = crate::status::collect_for(&paths, Some(&here())).await?;
+    let roles = failed.roles.unwrap();
+    let chair = roles.chairs.iter().find(|c| c.committee == here()).unwrap();
+    assert!(chair.handoffs_unavailable);
+    assert!(
+        chair
+            .handoff_lines(senate_core::Locale::En)
+            .contains("Could not read handoffs")
+    );
     stop.send(true)?;
     task.await?;
-    server.shutdown().await?;
-    Ok(())
+    Ok(calls)
 }
 
 #[tokio::test]

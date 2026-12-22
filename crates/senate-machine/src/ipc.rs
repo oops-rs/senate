@@ -2633,6 +2633,10 @@ pub enum Request {
         committee: CommitteeId,
         marks: Vec<ThreadSeen>,
     },
+    /// The person's handoff notices for status, without the task board.
+    HandoffStatus {
+        committee: CommitteeId,
+    },
     /// Open task threads that wait on this agent or this person (`/senate
     /// inbox`). Without a session, those of `agent` when given, else of
     /// every agent this bridge holds a stream for on the committee.
@@ -3571,7 +3575,20 @@ pub fn handoff_label(info: &senate_core::api::HandoffView, l: Locale) -> String 
 }
 
 impl ChairStatus {
+    pub fn handoff_error(&self, l: Locale) -> Option<String> {
+        self.handoffs_unavailable.then(|| {
+            format!(
+                "{} · {}",
+                self.committee,
+                l.pick("无法读取跨委员会请求", "Could not read handoffs")
+            )
+        })
+    }
+
     pub fn handoff_lines(&self, l: Locale) -> String {
+        if let Some(error) = self.handoff_error(l) {
+            return format!("\n  {error}");
+        }
         self.handoffs
             .iter()
             .map(|(root, info)| {
@@ -3907,6 +3924,8 @@ pub struct ChairDocketReply {
 /// Current chair and active term for status. Omit both new fields when disabled.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChairStatus {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub handoffs_unavailable: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub handoffs: Vec<(Seq, senate_core::api::HandoffView)>,
     pub committee: CommitteeId,

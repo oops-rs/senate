@@ -1492,6 +1492,7 @@ macro_rules! request_selector {
             | Request::BotSeats { .. }
             | Request::SetCommitteeSeatPolicy { .. }
             | Request::ArchivedCommittees
+            | Request::HandoffStatus { .. }
             | Request::FindSession { .. }
             | Request::DefaultSecretary
             | Request::EnsureSecretary

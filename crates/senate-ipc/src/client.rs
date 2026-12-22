@@ -1255,11 +1255,34 @@ impl ApiClient {
         decided_since: i64,
         agent: Option<&SenatorName>,
     ) -> Result<api::InboxPage, ApiClientError> {
+        self.read_inbox(committee, decided_since, agent, false)
+            .await
+    }
+
+    pub async fn handoff_status(
+        &self,
+        committee: &CommitteeId,
+        decided_since: i64,
+    ) -> Result<Vec<(Seq, api::HandoffView)>, ApiClientError> {
+        Ok(self
+            .read_inbox(committee, decided_since, None, true)
+            .await?
+            .handoffs)
+    }
+
+    async fn read_inbox(
+        &self,
+        committee: &CommitteeId,
+        decided_since: i64,
+        agent: Option<&SenatorName>,
+        handoffs_only: bool,
+    ) -> Result<api::InboxPage, ApiClientError> {
         let _permit = self.short_request().await;
         let path = format!("/v1/committees/{committee}/handoffs/inbox");
         let resp = self
             .authed(self.http.post(self.url(&path)))
             .query(&[("agent", agent)])
+            .query(&[("handoffs_only", handoffs_only)])
             .json(&decided_since)
             .send()
             .await?;
