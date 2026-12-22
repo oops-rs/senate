@@ -1328,6 +1328,18 @@ async fn chair_answers_the_claude_request_its_notice_was_opened_for() -> anyhow:
     assert!(state().claude.is_some(), "still open for the person");
     end().await;
 
+    // One saved before Senate kept all that are open.
+    signal(request("saved")).await;
+    shared.store.edit_hosted_approvals(&id, |state| {
+        state.claude_open.clear();
+        true
+    })?;
+    signal(request("fresh")).await;
+    signal(ClaudeApprovalSignal::Pending).await;
+    let seq = post().await;
+    refused(seq, "the saved request may still be shown").await;
+    end().await;
+
     // An older request whose hook arrives late.
     let older = observed_at();
     signal(request("shown")).await;
