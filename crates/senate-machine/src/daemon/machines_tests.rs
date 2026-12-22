@@ -5622,3 +5622,34 @@ async fn appointment_sweep_skips_a_stalled_node_without_blocking_the_desk() {
         assert!(card.reason.unwrap().contains("device"));
     }
 }
+
+#[tokio::test]
+async fn appointment_review_reconnects() {
+    use super::super::appointments::tests::{enable_fake, fixture_request};
+    let dir = tempfile::tempdir().unwrap();
+    let front = test_front_with(dir.path(), "studio", None).await;
+    enable_fake(&front);
+    let s = front.primary();
+    let hello = || {
+        serde_json::from_value(serde_json::json!({"type":"hello","os":"macos","arch":"arm64","version":"0.41.0","reads_personal_requests":true,"reads_appointed_requests":true})).unwrap()
+    };
+    let c = fixture_request(s, "one").await;
+    let mut r = s.store.appointment(&c.id).unwrap().unwrap();
+    let who = r.requester.as_mut().unwrap();
+    who.machine = "laptop".into();
+    who.device = Some("first".into());
+    s.store.save_appointment(&r).unwrap();
+    tokio::time::pause();
+    let sweep = s.recover_appointments();
+    tokio::pin!(sweep);
+    for _ in 0..20 {
+        let (generation, _kick, mut down, _) =
+            s.machines.register("first", "laptop", hello()).unwrap();
+        tokio::select! {
+            result=&mut sweep => return result.unwrap(),
+            msg=down.recv()=>assert!(msg.is_some()),
+        }
+        s.machines.unregister("laptop", generation);
+    }
+    panic!("sweep restarted the same probe for 20 consecutive connections");
+}

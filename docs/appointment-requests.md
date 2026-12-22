@@ -28,7 +28,7 @@ appointments stay. The question separately lists any archived committee
 whose appointment will end with this change. A change to that archive
 status requires a fresh review.
 The control plane rechecks the current roster, office, committee coverage
-and private flags. A request expires after 24 hours. The session ID,
+and private flags. An unsent request expires after 24 hours. The session ID,
 senator and device identify the requester across process restarts, including
 for refusal blocks. A live call also requires the current process generation.
 The Speaker can approve and apply while the requester sleeps, pauses or
@@ -174,8 +174,10 @@ A complete match finishes the card. A partial match resumes under the
 same ID. If a later secretary change replaced the ID, a changed expected
 state prevents restoring the old scope. A transient error with an unknown
 outcome leaves the original decision pending for the next sweep.
-The 24-hour limit includes approved decisions until SINS records them.
-After that, the card follows SINS progress even if either session ends.
+The 24-hour limit applies until the first dispatch. Before writing, the
+daemon saves a sent marker and an unknown result. It must check the ID
+before closing that card. Chair history is available during a vacancy,
+while a scope lookup waits for a Speaker. Once SINS records the change, the card follows SINS progress even if either session ends.
 Pending cards show the command for stopping the operation and removing
 the entire scope. They also report retained appointments that have ended
 since approval. SINS 7cb5c44 can still restore such an appointment during

@@ -3198,8 +3198,13 @@ async fn sweeper(shared: Arc<Shared>, mut shutdown: watch::Receiver<bool>, contr
                     tracing::warn!(%error,"recovering interrupted hibernation");
                 }
                 shared.sweep_once();
-                if control_plane && shared.appointments_enabled() && let Err(error)=shared.recover_appointments().await {
-                    tracing::warn!(code=%error.code,"recovering appointments");
+                if control_plane && shared.appointments_enabled() {
+                    tokio::select! {
+                        _ = shutdown.changed() => return,
+                        result = shared.recover_appointments() => if let Err(error)=result {
+                            tracing::warn!(code=%error.code,"recovering appointments");
+                        }
+                    }
                 }
                 shared.auto_hibernate().await;
                 shared.reconcile_approvals();

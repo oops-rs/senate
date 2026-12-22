@@ -59,7 +59,7 @@ pub(super) trait AppointmentGrant: Send + Sync {
         &self,
         shared: &Shared,
         card: &Card,
-        authority: &Authority,
+        authority: Option<&Authority>,
     ) -> Result<Snapshot, IpcError>;
     async fn write(
         &self,
@@ -75,7 +75,7 @@ impl AppointmentGrant for LocalDesk {
         &self,
         shared: &Shared,
         card: &Card,
-        authority: &Authority,
+        authority: Option<&Authority>,
     ) -> Result<Snapshot, IpcError> {
         match card.role {
             Role::Chair => {
@@ -87,6 +87,7 @@ impl AppointmentGrant for LocalDesk {
                 })
             }
             Role::Secretary => {
+                let authority = authority.ok_or_else(|| shared.appointment_denied())?;
                 let actor = authority.agent_speaker.then_some(&authority.speaker);
                 let scopes = desk(shared)?
                     .list_secretary_scopes(actor)
@@ -253,36 +254,43 @@ impl Record {
 impl Shared {
     pub(super) async fn apply_card(&self, r: &mut Record, probes: &Probes) -> Result<(), IpcError> {
         let grant = self.appointments.grant();
-        let facts = match grant.authority(self, None).await {
-            Ok(a) => a,
-            Err(e) if e.code == codes::NOT_PRESIDING && !r.recorded => {
-                r.finish(self.locale, State::GrantRefused);
-                return self.save_card(r);
+        // Chair history is readable without an incumbent. A sent scope
+        // change must stay unresolved while there is no Speaker to read it.
+        let facts = if r.card.role == Role::Secretary {
+            match grant.authority(self, None).await {
+                Ok(facts) => Some(facts),
+                Err(e) if e.code == codes::NOT_PRESIDING && !r.sent && !r.recorded => {
+                    r.finish(self.locale, State::GrantRefused);
+                    return self.save_card(r);
+                }
+                Err(e) => return Err(e),
             }
-            Err(e) => return Err(e),
+        } else {
+            None
         };
         let _chair = if r.card.role == Role::Chair {
             Some(self.chair_change(&r.card.committees[0]).await)
         } else {
             None
         };
-        let now = grant.snapshot(self, &r.card, &facts).await?;
+        let now = grant.snapshot(self, &r.card, facts.as_ref()).await?;
         if now.recorded {
             r.progress(self.locale, now.pending, &now.expected);
             if r.card.state == State::Applied {
                 return self.save_card(r);
             }
-        } else if Utc::now() >= r.card.expires_at {
-            r.finish(self.locale, State::Expired);
-            return self.save_card(r);
         } else if now.expected != r.before {
             r.supersede(self.locale, &now.expected);
+            return self.save_card(r);
+        } else if !r.sent && Utc::now() >= r.card.expires_at {
+            r.finish(self.locale, State::Expired);
             return self.save_card(r);
         }
         // SINS owns a recorded operation, including its startup recovery.
         // A session ending cannot revoke it. Only the same Speaker may resume it.
         let (facts, decision) = if now.recorded {
             self.save_card(r)?;
+            let facts = facts.ok_or_else(|| self.appointment_denied())?;
             let Some(decision) = r.decision(&facts) else {
                 return Ok(());
             };
@@ -327,14 +335,28 @@ impl Shared {
             }
             (facts, decision)
         };
-        if !now.recorded && Utc::now() >= r.card.expires_at {
+        if !r.sent && !now.recorded && Utc::now() >= r.card.expires_at {
             r.finish(self.locale, State::Expired);
             return self.save_card(r);
+        }
+        if !r.sent {
+            r.sent = true;
+            if !r.recorded {
+                r.card.reason = Some(
+                    self.locale
+                        .pick(
+                            "结果尚未确定，正在核实。",
+                            "Result not known yet. Checking the appointment.",
+                        )
+                        .into(),
+                );
+            }
+            self.save_card(r)?;
         }
         match grant.write(self, r, decision).await {
             Ok(pending) => r.progress(self.locale, pending, &now.expected),
             Err(error) => {
-                let after = grant.snapshot(self, &r.card, &facts).await?;
+                let after = grant.snapshot(self, &r.card, Some(&facts)).await?;
                 if after.recorded {
                     r.progress(self.locale, after.pending, &after.expected);
                 } else if error.code == code::STATE_CHANGED || after.expected != r.before {

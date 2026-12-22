@@ -36,6 +36,12 @@ pub(crate) struct Record {
     pub before: Expected,
     #[serde(default)]
     pub recorded: bool,
+    #[serde(default)]
+    pub sent: bool,
+    /// The card carries the role and the journal stores the untranslated note.
+    /// Keep the full normalized request before subtracting existing coverage.
+    #[serde(default)]
+    pub asked: Option<Vec<CommitteeId>>,
     pub approving_session: Option<Identity>,
 }
 

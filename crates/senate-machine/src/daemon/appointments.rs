@@ -486,7 +486,7 @@ impl Shared {
         if r.card.removal && Utc::now() < r.card.expires_at {
             let grant = self.appointments.grant();
             let facts = grant.authority(self, None).await?;
-            let current = grant.snapshot(self, &r.card, &facts).await?;
+            let current = grant.snapshot(self, &r.card, Some(&facts)).await?;
             self.refresh_removal(r, &facts, &current.expected)?;
             return Ok(());
         }
@@ -610,7 +610,7 @@ impl Shared {
             return Ok(vec![r.display(self.locale)]);
         }
         if approve {
-            let now = grant.snapshot(self, &r.card, &facts).await?;
+            let now = grant.snapshot(self, &r.card, Some(&facts)).await?;
             if now.expected != r.before {
                 r.supersede(self.locale, &now.expected);
                 self.save_card(&r)?;
@@ -727,12 +727,14 @@ impl Shared {
             self.refresh_card(&mut r, &probes).await?;
             if matches!(r.card.state, State::Open | State::Approved) {
                 if r.card.role == role
-                    && r.card.committees
-                        == committees
+                    && match &r.asked {
+                        Some(asked) => *asked == committees,
+                        None => r
+                            .card
+                            .committees
                             .iter()
-                            .filter(|c| !r.card.retained.contains(c))
-                            .cloned()
-                            .collect::<Vec<_>>()
+                            .eq(committees.iter().filter(|c| !r.card.retained.contains(c))),
+                    }
                     && r.note == note
                 {
                     return Ok(r.display(l));
@@ -752,13 +754,13 @@ impl Shared {
         } else {
             None
         };
-        let mut card = blank_card(who.senator.clone(), role, committees);
+        let mut card = blank_card(who.senator.clone(), role, committees.clone());
         card.session_id = quote(&who.id);
         card.machine = quote(&who.machine);
         let before = self
             .appointments
             .grant()
-            .snapshot(self, &card, &facts)
+            .snapshot(self, &card, Some(&facts))
             .await?;
         if !before.pending.is_empty() {
             return Err(pending_scope(l));
@@ -822,11 +824,13 @@ impl Shared {
             note,
             alias,
             requester: Some(who),
+            asked: Some(committees),
             removal_target: None,
             owner: facts.owner,
             term: facts.term,
             before: before.expected,
             recorded: false,
+            sent: false,
             approving_session: None,
         };
         self.save_card(&record)?;
@@ -864,7 +868,7 @@ impl Shared {
         let snapshot = self
             .appointments
             .grant()
-            .snapshot(self, &card, facts)
+            .snapshot(self, &card, Some(facts))
             .await?;
         let Expected::Secretary(scope) = &snapshot.expected else {
             return Err(self.appointment_denied());
@@ -921,6 +925,7 @@ impl Shared {
         let record = Record {
             card,
             requester: None,
+            asked: None,
             removal_target: committee.cloned(),
             note: None,
             alias: None,
@@ -928,6 +933,7 @@ impl Shared {
             term: facts.term.clone(),
             before: snapshot.expected,
             recorded: false,
+            sent: false,
             approving_session: None,
         };
         self.save_card(&record)?;

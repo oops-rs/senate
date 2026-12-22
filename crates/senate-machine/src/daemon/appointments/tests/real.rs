@@ -648,3 +648,101 @@ async fn pending_card_reports_ended_retained_appointment() {
     );
     server.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn review_replaced_recorded_change_does_not_expire() {
+    let dir = tempfile::tempdir().unwrap();
+    let (server, front) = start(dir.path(), Arc::new(MemoryStore::new()), "alice").await;
+    let s = front.primary();
+    heartbeat(s, &["middle"]).await;
+    seat(s, "middle", CommitteeSeatAction::Unseat).await;
+    let worker = session(s, "run", "worker");
+    let c = one(s, &worker, request(Role::Secretary, &["studio", "middle"])).await;
+    let speaker = local_person(true);
+    let partial = one(s, &speaker, answer(&c, true)).await;
+    assert_eq!(partial.pending, names(&["middle"]));
+    let remove = one(
+        s,
+        &speaker,
+        Action::Desk {
+            decision: Decision::ReviewRemoval {
+                senator: c.senator.clone(),
+                committee: None,
+            },
+        },
+    )
+    .await;
+    assert_eq!(remove.committees, c.committees);
+    assert!(remove.question.contains("pending changes for middle"));
+    assert_eq!(
+        one(s, &speaker, answer(&remove, true)).await.state,
+        State::Applied
+    );
+    let mut r = s.record(&c.id).unwrap();
+    assert!(r.recorded);
+    r.card.expires_at = Utc::now();
+    s.save_card(&r).unwrap();
+    seat(s, "middle", CommitteeSeatAction::Join).await;
+    s.recover_appointments().await.unwrap();
+    assert_eq!(
+        one(s, &speaker, answer(&c, true)).await.state,
+        State::Superseded
+    );
+    for name in c.committees {
+        assert!(
+            s.verified_chair_info(&name)
+                .await
+                .unwrap()
+                .secretary(&c.senator)
+                .is_none()
+        );
+    }
+    server.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn review_archived_retry() {
+    let dir = tempfile::tempdir().unwrap();
+    let (server, front) = start(dir.path(), Arc::new(MemoryStore::new()), "alice").await;
+    let s = front.primary();
+    heartbeat(s, &["old"]).await;
+    let worker = session(s, "run", "worker");
+    let person = local_person(true);
+    let c = one(s, &worker, request(Role::Secretary, &["old"])).await;
+    assert_eq!(
+        one(s, &person, answer(&c, true)).await.state,
+        State::Applied
+    );
+    worker_presence(s, &["old"], true).await;
+    s.on_archive_committee("old".parse().unwrap(), true, None)
+        .await
+        .unwrap();
+    let req = request(Role::Secretary, &["old", "studio"]);
+    let first = one(s, &worker, req.clone()).await;
+    assert!(first.question.contains("Ends for archived old."));
+    let again = s.appointment_call(worker.clone(), req).await;
+    s.on_archive_committee("old".parse().unwrap(), false, None)
+        .await
+        .unwrap();
+    assert_eq!(
+        one(s, &person, answer(&first, true)).await.state,
+        State::Superseded
+    );
+    let second = one(s, &worker, request(Role::Secretary, &["studio"])).await;
+    let mut r = s.record(&second.id).unwrap();
+    r.card.state = State::Approved;
+    r.card.decided_by = s.record(&c.id).unwrap().card.decided_by;
+    r.card.decided_at = Some(Utc::now());
+    s.save_card(&r).unwrap();
+    s.on_set_committee_visibility(
+        "studio".parse().unwrap(),
+        ipc::CommitteeVisibilityOp::MakePrivate,
+        None,
+    )
+    .await
+    .unwrap();
+    s.recover_appointments().await.unwrap();
+    assert_eq!(s.record(&second.id).unwrap().card.state, State::Superseded);
+    server.shutdown().await.unwrap();
+    assert_eq!(read(again).id, first.id);
+}
