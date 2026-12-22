@@ -6,7 +6,7 @@
 mod common;
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use chrono::{DateTime, TimeDelta, Utc};
 use common::*;
@@ -24,7 +24,14 @@ use sins::hub::{Appended, MirrorRef};
 use sins::storage::{CursorOwner, EngineLease, HeartbeatRecord, LogError, LogStore, MemoryStore};
 
 const SECRETARY: &str = "codex-secretary";
-const AGENTS: [&str; 5] = [SECRETARY, "lead", "deputy", "second-lead", "worker"];
+const AGENTS: [&str; 6] = [
+    SECRETARY,
+    "codex-backup",
+    "lead",
+    "deputy",
+    "second-lead",
+    "worker",
+];
 
 /// Fails one chosen write at a time, before or after it takes effect.
 struct Faulty {
@@ -34,6 +41,10 @@ struct Faulty {
     unreadable_decision: AtomicBool,
     /// Store the next personal request, then report a failure.
     replies: AtomicBool,
+    lost_ack: AtomicBool,
+    refuse_ack: AtomicBool,
+    reverse: AtomicBool,
+    reads: AtomicUsize,
 }
 
 fn take(flag: &AtomicBool) -> bool {
@@ -70,6 +81,7 @@ impl LogStore for Faulty {
         self.inner.append_bound(event, bindings).await
     }
     async fn read(&self, c: &CommitteeId, after: Seq, n: usize) -> Result<Vec<Event>, LogError> {
+        self.reads.fetch_add(1, Ordering::SeqCst);
         self.inner.read(c, after, n).await
     }
     async fn get(&self, c: &CommitteeId, seq: Seq) -> Result<Option<Event>, LogError> {
@@ -82,6 +94,7 @@ impl LogStore for Faulty {
         self.inner.get_by_id(c, id).await
     }
     async fn head(&self, c: &CommitteeId) -> Result<Seq, LogError> {
+        self.reads.fetch_add(1, Ordering::SeqCst);
         self.inner.head(c).await
     }
     async fn committees(&self) -> Result<Vec<CommitteeId>, LogError> {
@@ -108,7 +121,12 @@ impl LogStore for Faulty {
         self.inner.epoch().await
     }
     async fn thread(&self, c: &CommitteeId, root: Seq) -> Result<Vec<Event>, LogError> {
-        self.inner.thread(c, root).await
+        self.reads.fetch_add(1, Ordering::SeqCst);
+        let mut events = self.inner.thread(c, root).await?;
+        if self.reverse.load(Ordering::SeqCst) {
+            events.reverse();
+        }
+        Ok(events)
     }
     async fn bindings(&self) -> Result<Vec<Event>, LogError> {
         self.inner.bindings().await
@@ -153,13 +171,21 @@ impl LogStore for Faulty {
         self.inner.last_heartbeat(c, agent).await
     }
     async fn registry(&self, prefix: &str) -> Result<Vec<(String, serde_json::Value)>, LogError> {
+        self.reads.fetch_add(1, Ordering::SeqCst);
         self.inner.registry(prefix).await
     }
     async fn registry_value(&self, key: &str) -> Result<Option<serde_json::Value>, LogError> {
         self.inner.registry_value(key).await
     }
     async fn insert_registry(&self, key: &str, v: serde_json::Value) -> Result<bool, LogError> {
-        self.inner.insert_registry(key, v).await
+        if key.starts_with("senate-personal:v1:ack:") && take(&self.refuse_ack) {
+            return Err(down());
+        }
+        let written = self.inner.insert_registry(key, v).await?;
+        if key.starts_with("senate-personal:v1:ack:") && take(&self.lost_ack) {
+            return Err(down());
+        }
+        Ok(written)
     }
     async fn bind_registry(
         &self,
@@ -189,13 +215,26 @@ fn on() -> PersonalPolicy {
 }
 
 async fn open(inner: Arc<dyn LogStore>, policy: PersonalPolicy) -> Rig {
+    open_scoped(inner, policy, None).await
+}
+
+async fn open_scoped(
+    inner: Arc<dyn LogStore>,
+    policy: PersonalPolicy,
+    scope: Option<Vec<CommitteeId>>,
+) -> Rig {
     let store = Arc::new(Faulty {
         inner,
         lists: AtomicBool::new(false),
         unreadable_decision: AtomicBool::new(false),
         replies: AtomicBool::new(false),
+        lost_ack: AtomicBool::new(false),
+        refuse_ack: AtomicBool::new(false),
+        reverse: AtomicBool::new(false),
+        reads: AtomicUsize::new(0),
     });
     let mut r = roster();
+    r.principals[0].committees = scope.map(|ids| ids.into_iter().collect());
     r.agents = AGENTS.map(|a| seated(a, "alice")).into();
     let running = Server::builder(ServerConfig::new(r, tokens()), store.clone())
         .with_administration(sins::Administration::ServicesAndGovernance)
@@ -258,6 +297,10 @@ impl Rig {
     }
 
     async fn appoint(&self, appointed: bool) {
+        self.set_member(SECRETARY, appointed).await;
+    }
+
+    async fn set_member(&self, member: &str, appointed: bool) {
         let bridge = self.running.local_bridge.clone().unwrap();
         let request = reqwest::Client::new()
             .put(format!(
@@ -266,7 +309,7 @@ impl Rig {
                 senate_core::api::secretary_session_path(&path("alice"))
             ))
             .json(&SetSecretarySession {
-                senator: path(SECRETARY),
+                senator: path(member),
                 appointed,
             })
             .build()
@@ -842,4 +885,212 @@ async fn personal_permit_stays_on_the_persons_link_after_migration() {
             }
         }
     }
+}
+
+use senate_core::personal::{DispatchReceipt, ReplyChange};
+use senate_core::{StatusPayload, StatusState, meta};
+
+impl Rig {
+    async fn change(&self, root: &DispatchReceipt, kind: Kind, status: Option<StatusPayload>) {
+        let mut event = NewEvent::new(
+            root.committee.clone(),
+            kind,
+            agent_addr("lead"),
+            "private v1 answer",
+        )
+        .in_thread(root.root);
+        if let Some(status) = status {
+            event = event.with_meta(meta::STATUS, status.value());
+        }
+        self.running.admin().unwrap().append(event).await.unwrap();
+    }
+
+    async fn changes(&self, root: &DispatchReceipt) {
+        let mut status = StatusPayload::new(StatusState::Processing);
+        for state in [
+            StatusState::Processing,
+            StatusState::Processing,
+            StatusState::Suspended,
+            StatusState::Active,
+        ] {
+            status.state = state;
+            self.change(root, Kind::Status, Some(status.clone())).await;
+        }
+        status.phase = Some("v2".into());
+        self.change(root, Kind::Status, Some(status.clone())).await;
+        status.awaiting_acceptance = true;
+        self.change(root, Kind::Status, Some(status)).await;
+        self.change(root, Kind::Decision, None).await;
+        self.change(root, Kind::Answer, None).await;
+        self.change(root, Kind::Answer, None).await;
+    }
+}
+
+#[tokio::test]
+async fn personal_replies_replay_two_committees_after_disconnect_and_sqlite_restart() {
+    use ReplyChange::*;
+    let dir = tempfile::tempdir().unwrap();
+    let url = format!("sqlite:{}", dir.path().join("replies.db").display());
+    let agents = [path(SECRETARY)];
+    let office = at("office");
+    let rig = open(sins::storage::connect(&url).await.unwrap(), on()).await;
+    rig.prepare().await;
+    rig.seat(&office, SECRETARY).await;
+    assert!(rig.desk.replies(&agents).await.unwrap().is_empty());
+    let reads = rig.store.reads.load(Ordering::SeqCst);
+    assert!(rig.desk.replies(&agents).await.unwrap().is_empty());
+    assert_eq!(rig.store.reads.load(Ordering::SeqCst), reads);
+    let grants = [line("alpha", 1, 0), line("beta", 1, 0)];
+    rig.desk.issue(batch(grants.clone())).await.unwrap();
+    let mut roots = vec![];
+    for grant in grants {
+        let op = intent(&grant, "review");
+        let item = op.item.clone();
+        let receipt = rig.desk.dispatch(&agents[0], op).await.unwrap();
+        roots.push((item, receipt));
+    }
+    for (_, root) in roots.iter().rev() {
+        rig.changes(root).await;
+    }
+    assert!(rig.desk.replies(&[]).await.unwrap().is_empty());
+    rig.store.reverse.store(true, Ordering::SeqCst);
+    let first = rig.desk.replies(&agents).await.unwrap().remove(0);
+    assert_eq!(first.change, TakenUp);
+    let handoff = rig
+        .desk
+        .claim_reply(&first, Some(&office))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(handoff.readable());
+    assert!(
+        rig.desk
+            .claim_reply(&first, Some(&office))
+            .await
+            .unwrap()
+            .is_none()
+    );
+    drop(handoff); // failed push / hibernation wake is not receipt
+    assert_eq!(
+        rig.desk.replies(&agents).await.unwrap(),
+        std::slice::from_ref(&first)
+    );
+    rig.store.lost_ack.store(true, Ordering::SeqCst);
+    let delivery = rig
+        .desk
+        .claim_reply(&first, Some(&office))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(delivery.acknowledge().await.is_err());
+    rig.running.shutdown().await.unwrap();
+    rig.store.inner.close().await.unwrap();
+    let rig = open_scoped(
+        sins::storage::connect(&url).await.unwrap(),
+        on(),
+        Some(vec![office.clone(), at("alpha")]),
+    )
+    .await;
+    for (item, root) in roots {
+        for change in [
+            TakenUp,
+            Blocked,
+            Revised,
+            Revised,
+            AwaitingAcceptance,
+            Answer,
+            Answer,
+        ] {
+            if root.committee == first.committee && change == TakenUp {
+                continue;
+            }
+            let reply = rig.desk.replies(&agents).await.unwrap().remove(0);
+            assert_eq!(reply.reminder.item, item);
+            assert_eq!(reply.committee, root.committee);
+            assert_eq!(reply.root, root.root);
+            assert_eq!(reply.change, change);
+            assert!(!format!("{reply:?}").contains("private v1"));
+            let delivery = rig
+                .desk
+                .claim_reply(&reply, Some(&office))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(delivery.readable(), root.committee == at("alpha"));
+            delivery.acknowledge().await.unwrap();
+            assert!(
+                rig.desk
+                    .claim_reply(&reply, Some(&office))
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+        }
+    }
+    assert!(rig.desk.replies(&agents).await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn personal_replies_follow_subscription_and_recheck_dismissal_at_handoff() {
+    let rig = open(Arc::new(MemoryStore::new()), on()).await;
+    rig.prepare().await;
+    let grant = line("alpha", 1, 0);
+    let agents = [path(SECRETARY)];
+    rig.desk.issue(batch([grant.clone()])).await.unwrap();
+    let root = rig
+        .desk
+        .dispatch(&agents[0], intent(&grant, "review"))
+        .await
+        .unwrap();
+    assert!(rig.desk.replies(&agents).await.unwrap().is_empty());
+    rig.change(&root, Kind::Answer, None).await;
+    tokio::task::yield_now().await;
+    let reply = rig.desk.replies(&agents).await.unwrap().remove(0);
+    assert_eq!(reply.change, ReplyChange::Answer);
+    rig.appoint(false).await;
+    rig.set_member("codex-backup", true).await;
+    assert!(rig.desk.claim_reply(&reply, None).await.unwrap().is_none());
+    assert!(
+        rig.desk
+            .replies(&[path(SECRETARY), path("codex-backup")])
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    rig.appoint(true).await;
+    assert_eq!(rig.desk.replies(&agents).await.unwrap(), [reply]);
+}
+
+#[tokio::test]
+async fn personal_replies_find_uncertain_dispatch_and_retry_only_the_failed_write() {
+    let rig = open(Arc::new(MemoryStore::new()), on()).await;
+    rig.prepare().await;
+    let grant = line("alpha", 1, 0);
+    let agents = [path(SECRETARY)];
+    rig.desk.issue(batch([grant.clone()])).await.unwrap();
+    let op = intent(&grant, "review");
+    rig.store.replies.store(true, Ordering::SeqCst);
+    assert!(matches!(
+        rig.desk.dispatch(&agents[0], op.clone()).await,
+        Err(PersonalError::Unknown(_))
+    ));
+    assert_eq!(rig.desk.dispatched().await.unwrap()[0].root, None);
+    let root = rig.roots(&grant.committee).await.remove(0);
+    rig.running
+        .admin()
+        .unwrap()
+        .append(
+            NewEvent::new(grant.committee, Kind::Answer, agent_addr("lead"), "private")
+                .in_thread(root.seq),
+        )
+        .await
+        .unwrap();
+    let reply = rig.desk.replies(&agents).await.unwrap().remove(0);
+    assert_eq!(reply.reminder.item, op.item);
+    assert_eq!(reply.root, root.seq);
+    let delivery = rig.desk.claim_reply(&reply, None).await.unwrap().unwrap();
+    rig.store.refuse_ack.store(true, Ordering::SeqCst);
+    assert!(delivery.acknowledge().await.is_err());
+    assert!(rig.desk.replies(&agents).await.unwrap().is_empty());
+    assert!(rig.desk.claim_reply(&reply, None).await.unwrap().is_none());
 }

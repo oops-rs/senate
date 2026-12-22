@@ -268,6 +268,7 @@ impl ServerBuilder {
             epoch: epoch_header,
             bound: (listener, local_addr),
         } = hosted;
+        let observer = Arc::new(observer);
         let personal = local.clone().map(|identity| {
             crate::Personal::new(
                 ops.clone(),
@@ -275,6 +276,7 @@ impl ServerBuilder {
                 store.clone(),
                 personal,
                 reader_blocker,
+                observer.clone(),
             )
         });
         let observe = observe.filter(|registry| embedded && registry.address() == local_addr);

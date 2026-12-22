@@ -398,12 +398,21 @@ impl Shared {
         committee: &CommitteeId,
         seq: Seq,
     ) -> Result<Event, IpcError> {
+        self.fetch_event_via(&self.api, committee, seq).await
+    }
+
+    pub(super) async fn fetch_event_via(
+        &self,
+        api: &ApiClient,
+        committee: &CommitteeId,
+        seq: Seq,
+    ) -> Result<Event, IpcError> {
         let not_found =
             || IpcError::bad_request(format!("there is no event with seq {seq} in {committee}"));
         let Some(before) = seq.0.checked_sub(1) else {
             return Err(not_found());
         };
-        let page = match self.api.events(committee, Seq(before), Some(1)).await {
+        let page = match api.events(committee, Seq(before), Some(1)).await {
             Ok(page) => page,
             // `seq - 1` is beyond the head: there is no such event.
             Err(e) if e.is_cursor_ahead() => {
@@ -992,11 +1001,20 @@ impl Shared {
         committee: &CommitteeId,
         root: Event,
     ) -> Result<(Vec<Seq>, Vec<Event>), IpcError> {
+        self.thread_events_via(&self.api, committee, root).await
+    }
+
+    pub(super) async fn thread_events_via(
+        &self,
+        api: &ApiClient,
+        committee: &CommitteeId,
+        root: Event,
+    ) -> Result<(Vec<Seq>, Vec<Event>), IpcError> {
         let mut roots = vec![root.seq];
         let mut after = root.seq;
         let mut events = vec![root];
         loop {
-            let page = match self.api.events(committee, after, Some(api::MAX_PAGE)).await {
+            let page = match api.events(committee, after, Some(api::MAX_PAGE)).await {
                 Ok(page) => page,
                 Err(e) => return Err(self.page_error(e).await),
             };

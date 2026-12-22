@@ -1151,6 +1151,7 @@ pub(super) async fn serve_connection(
     let (read, mut write) = stream.into_split();
     let mut reader = std::io::Cursor::new(Vec::new()).chain(tokio::io::BufReader::new(read));
     loop {
+        let mut hook_delivery = None;
         let (reply, last) = match ipc::read_line(&mut reader).await {
             Ok(None) => return,
             Ok(Some(line)) => {
@@ -1590,7 +1591,11 @@ pub(super) async fn serve_connection(
                                     let Some((reply, next))=while_connected(reader,shutdown.clone(),Box::pin(shared.dispatch(verified))).await else{return};
                                     reader = next;
                                     reply
-                                }else{Box::pin(shared.dispatch(verified)).await}
+                                }else{
+                                    let (reply, delivery) = Box::pin(personal_replies::hook_handoff(shared.dispatch(verified))).await;
+                                    hook_delivery = delivery;
+                                    reply
+                                }
                             }
                             Err(error) => Reply::err(error),
                         };
@@ -1793,6 +1798,11 @@ pub(super) async fn serve_connection(
         out.push('\n');
         if write.write_all(out.as_bytes()).await.is_err() || last {
             return;
+        }
+        if reply.ok
+            && let Some(delivery) = hook_delivery
+        {
+            personal_replies::acknowledge(delivery).await;
         }
     }
 }

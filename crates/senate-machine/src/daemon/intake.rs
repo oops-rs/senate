@@ -727,6 +727,7 @@ impl Shared {
             routing::should_push_covering(event, agent, &covering)
         } || self.for_speaker(agent, event)
             || self.for_chair(agent, event)
+            || self.personal_revocation_for(agent, event).await?
             || self.answered_in_my_name(agent, event);
         // The default receives a single copy through office, including when
         // it happens to have a stream on the origin too.
@@ -1571,6 +1572,7 @@ impl Shared {
 
 #[cfg(test)]
 mod tests {
+    mod personal_replies;
     use super::super::delivery::{DIALOGUE_HOLD_CAP, DIALOGUE_QUIET, DIALOGUE_TYPING};
     use super::*;
     use crate::session::CommitteeSource;

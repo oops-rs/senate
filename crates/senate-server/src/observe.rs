@@ -28,12 +28,12 @@ const THREAD_SCAN_PAGES: usize = 8;
 const BOOTSTRAP_CURSOR: &str = "AAAAAAAAAAAAAAAAAAAAAA";
 
 pub(super) struct Source {
-    hub: Observation,
+    hub: Arc<Observation>,
     registry: Weak<Registry>,
 }
 
 impl Source {
-    pub(super) fn new(hub: Observation, registry: &Arc<Registry>) -> Self {
+    pub(super) fn new(hub: Arc<Observation>, registry: &Arc<Registry>) -> Self {
         Self {
             hub,
             registry: Arc::downgrade(registry),

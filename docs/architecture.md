@@ -226,6 +226,31 @@ list, claim, submit, and fail delegated Senate intelligent tasks
 (`SemanticTriage`, `RouteSelection`, `MemoryDigest`, `BriefTop`,
 `AgreementCheck`, `OfflineCover`).
 
+#### Replies to personal dispatches
+
+With personal dispatch enabled, the local bridge follows the original
+secretary's work item and target root through the dispatch record. It
+subscribes before replaying the recorded threads and reads only the new
+committee suffix on change. No roots means no subscription. The private
+reminder contains the item, committee, root, change sequence and kind.
+An identical consecutive status is one change. Distinct answers and status
+revisions each have their own sequence. Neither a decision nor an answer
+updates or accepts a work item.
+
+The bridge checks the appointment again at handoff. Dismissal leaves the
+roots in their project logs. Pending changes stay tied to the original
+session and are withheld while it is off the team. A replacement does not
+inherit them. Reappointing that same session restores access to its pending
+pointers. The session opens the original thread under its current read
+scope. If access has ended the pointer says so and contains no reply text.
+
+Push injection or a successful hook socket write allows an insert-if-absent
+acknowledgement in the host registry for that committee and sequence.
+A failed transport leaves the event pending. A lost response to a committed
+write is harmless on restart. A process crash between transport acceptance
+and durable storage can replay a pointer, since these transports offer no
+transactional receipt shared with the log.
+
 ### Secretaries
 
 A secretary relation is (principal senator, secretary senator, order),

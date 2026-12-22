@@ -10,6 +10,8 @@
 //! describes, so a crash leaves [`LineState::Unknown`] or a bound slot,
 //! never an effect nobody recorded.
 
+mod replies;
+use senate_core::personal::{PersonalReply, ReplyDelivery};
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -103,6 +105,7 @@ fn refused(failure: &ApiFailure) -> bool {
 }
 
 pub struct Personal {
+    replies: Arc<replies::Replies>,
     ops: ops::Context,
     identity: LocalIdentity,
     store: Arc<dyn LogStore>,
@@ -117,6 +120,7 @@ impl Clone for Personal {
     fn clone(&self) -> Self {
         Self {
             ops: self.ops.clone(),
+            replies: self.replies.clone(),
             identity: self.identity.clone(),
             store: self.store.clone(),
             policy: self.policy,
@@ -133,8 +137,10 @@ impl Personal {
         store: Arc<dyn LogStore>,
         policy: PersonalPolicy,
         reader_blocker: Option<&'static str>,
+        observer: Arc<sins::engine::host::Observation>,
     ) -> Self {
         Self {
+            replies: Arc::new(replies::Replies::new(observer)),
             ops,
             identity,
             store,
@@ -795,6 +801,18 @@ impl PersonalDesk for Personal {
         Ok(all)
     }
 
+    async fn replies(&self, agents: &[SenatorName]) -> Result<Vec<PersonalReply>, PersonalError> {
+        self.replies.pending(self, agents).await
+    }
+
+    async fn claim_reply(
+        &self,
+        reply: &PersonalReply,
+        caller: Option<&CommitteeId>,
+    ) -> Result<Option<Box<dyn ReplyDelivery>>, PersonalError> {
+        self.replies.claim(self, reply, caller).await
+    }
+
     async fn dispatch(
         &self,
         actor: &SenatorName,
@@ -803,6 +821,14 @@ impl PersonalDesk for Personal {
         if !self.policy.enabled {
             return Err(PersonalError::Disabled);
         }
-        finish(self.clone().dispatch_now(actor.clone(), intent)).await
+        let desk = self.clone();
+        let actor = actor.clone();
+        finish(async move {
+            let result = desk.clone().dispatch_now(actor, intent).await;
+            // Even an unknown outcome may have appended a root.
+            desk.replies.invalidate().await;
+            result
+        })
+        .await
     }
 }

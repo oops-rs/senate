@@ -9,7 +9,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::secretary_work::SecretaryGrant;
+use crate::secretary_work::{SecretaryGrant, SecretaryReminder};
 use crate::{CommitteeId, EventId, SenatorName, Seq};
 
 /// Most lines one confirmation can cover.
@@ -173,6 +173,32 @@ pub enum PersonalError {
     Unknown(String),
 }
 
+/// A pointer into the original log, never a copy of the reply.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PersonalReply {
+    pub reminder: SecretaryReminder,
+    pub committee: CommitteeId,
+    pub root: Seq,
+    pub seq: Seq,
+    pub change: ReplyChange,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReplyChange {
+    TakenUp,
+    Blocked,
+    Revised,
+    AwaitingAcceptance,
+    Answer,
+}
+
+/// Exclusive handoff. Dropping it before acceptance leaves the event pending.
+#[async_trait]
+pub trait ReplyDelivery: Send + Sync {
+    fn readable(&self) -> bool;
+    async fn acknowledge(self: Box<Self>) -> Result<(), PersonalError>;
+}
+
 /// The control plane's in-process personal desk. It is a handle, never a
 /// route: a compute node's API calls run with this machine's own identity,
 /// so a route here would answer to every node.
@@ -194,6 +220,14 @@ pub trait PersonalDesk: Send + Sync {
     /// Every operation that took a slot, whether or not its grant still
     /// holds. An operation left without a request may have one in the log.
     async fn dispatched(&self) -> Result<Vec<DispatchRecord>, PersonalError>;
+    /// The next private reminder for each currently appointed session.
+    async fn replies(&self, agents: &[SenatorName]) -> Result<Vec<PersonalReply>, PersonalError>;
+    /// Recheck appointment and access immediately before the transport handoff.
+    async fn claim_reply(
+        &self,
+        reply: &PersonalReply,
+        caller: Option<&CommitteeId>,
+    ) -> Result<Option<Box<dyn ReplyDelivery>>, PersonalError>;
     /// `actor` is the session the host verified, never a name from a message.
     async fn dispatch(
         &self,

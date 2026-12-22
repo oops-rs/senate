@@ -104,8 +104,14 @@ impl Shared {
             return self.conference_thread(selector, room, thread).await;
         }
         let (_, committee) = self.session_and_committee(selector, committee)?;
-        let root = self.task_root(&committee, thread).await?;
-        let (roots, mut events) = self.thread_events(&committee, root).await?;
+        // Every page, including root resolution, observes the reader's current seat.
+        let api = self.api_for(selector);
+        let event = self.fetch_event_via(&api, &committee, thread).await?;
+        let root = match event.thread {
+            Some(seq) if seq != thread => self.fetch_event_via(&api, &committee, seq).await?,
+            _ => event,
+        };
+        let (roots, mut events) = self.thread_events_via(&api, &committee, root).await?;
         events.sort_by_key(|e| e.seq);
         if mark_seen && let Some(last) = events.last() {
             // Showing a thread is reading it: the person has seen all of it

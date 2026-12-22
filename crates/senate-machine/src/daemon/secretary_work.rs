@@ -4,6 +4,7 @@ use senate_core::secretary_work::{
     SetSecretarySession,
 };
 
+use super::personal_replies::Reminder;
 use super::*;
 
 pub(super) const REMINDER_POLL: Duration = Duration::from_secs(2);
@@ -20,7 +21,7 @@ pub(super) fn reminder_text(l: Locale, reminder: &SecretaryReminder) -> String {
 }
 
 impl Shared {
-    fn native_session(&self, session: &Session) -> bool {
+    pub(super) fn native_session(&self, session: &Session) -> bool {
         if session.agent_source != AgentSource::Session
             || Self::is_companion(session)
             || self.hosts.unpublished(&session.session_id)
@@ -130,27 +131,24 @@ impl Shared {
 
     /// A Claude session using only its hooks receives a pending assignment
     /// on its next hook, even when it has no committee binding.
-    pub(super) async fn secretary_hook_reminder(
-        &self,
-        session: &Session,
-    ) -> Option<SecretaryReminder> {
+    pub(super) async fn secretary_hook_reminder(&self, session: &Session) -> Option<Reminder> {
         if session.runtime != Runtime::Claude
             || self.ladder.can_push(session)
             || !self.native_session(session)
         {
             return None;
         }
-        let reminders = tokio::time::timeout(
-            HOOK_REMINDER_TIMEOUT,
-            self.api
-                .secretary_reminders(std::slice::from_ref(&session.agent)),
-        )
+        let agents = std::slice::from_ref(&session.agent);
+        tokio::time::timeout(HOOK_REMINDER_TIMEOUT, async {
+            if let Ok(reminders) = self.api.secretary_reminders(agents).await
+                && let Some(r) = reminders.into_iter().find(|r| r.to == session.agent)
+            {
+                return Some(Reminder::Assignment(r));
+            }
+            self.personal_replies(agents).await.into_iter().next()
+        })
         .await
         .ok()?
-        .ok()?;
-        reminders
-            .into_iter()
-            .find(|reminder| reminder.to == session.agent)
     }
 
     /// Private reminders use the same sequential delivery loop and spacing
@@ -184,14 +182,17 @@ impl Shared {
             return Ok(());
         }
         let agents: Vec<_> = sessions.keys().chain(asleep.keys()).cloned().collect();
-        let Ok(Ok(reminders)) =
+        let mut pending = vec![];
+        if let Ok(Ok(reminders)) =
             tokio::time::timeout(REMINDER_API_TIMEOUT, self.api.secretary_reminders(&agents)).await
-        else {
-            return Ok(());
-        };
-        sent.retain(|item| reminders.contains(item));
-        for reminder in reminders {
-            if !sent.contains(&reminder) {
+        {
+            sent.retain(|item| reminders.contains(item));
+            pending.extend(reminders.into_iter().map(Reminder::Assignment));
+        }
+        pending.extend(self.personal_replies(&agents).await);
+        for entry in pending {
+            let reminder = entry.target();
+            if matches!(entry, Reminder::Reply(_)) || !sent.contains(reminder) {
                 if let Some(sid) = asleep.remove(&reminder.to) {
                     let name = AliasName::bare(reminder.to.clone());
                     if let Err(error) =
@@ -217,7 +218,16 @@ impl Shared {
                 {
                     continue;
                 }
-                let text = reminder_text(self.locale, &reminder);
+                let delivery = match &entry {
+                    Reminder::Assignment(_) => None,
+                    Reminder::Reply(reply) => {
+                        let Some(claim) = self.claim_personal_reply(&session, reply).await else {
+                            continue;
+                        };
+                        Some(claim)
+                    }
+                };
+                let text = entry.text(self.locale, delivery.as_ref().is_none_or(|d| d.readable()));
                 let batch = Batch {
                     committee: None,
                     events: Vec::new(),
@@ -228,11 +238,15 @@ impl Shared {
                 {
                     continue;
                 }
+                if let Some(delivery) = delivery {
+                    personal_replies::acknowledge(delivery).await;
+                    continue;
+                }
                 sent.insert(reminder.clone());
             }
             let _ = tokio::time::timeout(
                 REMINDER_API_TIMEOUT,
-                self.api.ack_secretary_reminder(&reminder),
+                self.api.ack_secretary_reminder(reminder),
             )
             .await;
         }

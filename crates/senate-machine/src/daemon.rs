@@ -210,6 +210,7 @@ mod observe;
 mod observe_tools;
 mod pause;
 mod personal_readers;
+mod personal_replies;
 #[path = "daemon/stats.rs"]
 mod personal_stats;
 mod preside;

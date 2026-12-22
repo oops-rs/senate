@@ -1010,21 +1010,18 @@ impl Shared {
             ),
             _ => (None, None, None),
         };
-        let reminder = self
-            .secretary_hook_reminder(&session)
-            .await
-            .map(|reminder| {
-                let text = secretary_work::reminder_text(self.locale, &reminder);
-                (reminder, text)
-            });
+        let reminder = self.secretary_hook_reminder(&session).await;
         let owed = owed.map(|text| {
             let room = text.chars().count() + 2;
             (text, room)
         });
-        let reserved = reminder
-            .as_ref()
-            .map_or(0, |(_, text)| text.chars().count() + 2)
-            + owed.as_ref().map_or(0, |(_, room)| *room);
+        let reserved = reminder.as_ref().map_or(0, |r| {
+            r.text(self.locale, true)
+                .chars()
+                .count()
+                .max(r.text(self.locale, false).chars().count())
+                + 2
+        }) + owed.as_ref().map_or(0, |(_, room)| *room);
         self.refresh_display_aliases().await;
         let alias_note = if native
             && !changed_host_context
@@ -1111,21 +1108,12 @@ impl Shared {
         // The queue handoff commits at claim_for_hook. Only then acknowledge
         // the separate reminder: the server rechecks team membership and
         // clears its durable pending record, so a failed claim must precede it.
-        if let Some((reminder, text)) = reminder
+        if let Some(reminder) = reminder
             && context.as_ref().map_or(0, |body| body.chars().count()) + reserved
                 <= HOOK_CONTEXT_MAX
         {
-            let ack = tokio::time::timeout(
-                secretary_work::HOOK_REMINDER_TIMEOUT,
-                self.api.ack_secretary_reminder(&reminder),
-            )
-            .await;
-            if !matches!(ack, Ok(Err(error)) if error.status() == Some(403)) {
-                context = Some(match context {
-                    Some(body) => format!("{body}\n\n{text}"),
-                    None => text,
-                });
-            }
+            self.include_hook_reminder(&session, reminder, &mut context)
+                .await;
         }
         // The user is active in the session: a held backlog may try its
         // inbox again right away.
