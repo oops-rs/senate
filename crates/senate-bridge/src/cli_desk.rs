@@ -186,7 +186,7 @@ pub(super) fn run(args: Desk) -> anyhow::Result<()> {
                 }
             }
             if !reviewed.joints.is_empty() {
-                println!("{}",locale.pick("有效的 Joint 协议如下。后续版本将由接收方主席接受请求，协议本身不再授权执行。本版本暂不改变此行为。","Active Joint agreements follow. A future update will require the receiving chair to accept each request. The agreement alone will no longer authorize work. This version keeps current behavior."));
+                println!("{}",locale.pick("有效的 Joint 协议如下。启用后协议本身不授权执行，请求由接收方获任命主席接受。","Active Joint agreements follow. Once enabled, a Joint request needs acceptance by the receiving appointed chair. The agreement alone grants no permission."));
                 for j in &reviewed.joints {
                     let m = &j.joint.mandate;
                     println!(
@@ -200,15 +200,26 @@ pub(super) fn run(args: Desk) -> anyhow::Result<()> {
                     );
                 }
             }
-            if enable && !reviewed.enabled {
-                println!("{}",locale.pick("输入 yes 启用主席权限并确认清单中所有待任命主席。","Type yes to enable chair authority and confirm every chair marked will appoint."));
-                let mut answer = String::new();
-                std::io::stdin().read_line(&mut answer)?;
-                anyhow::ensure!(
-                    answer.trim() == "yes",
+            if reviewed.pending {
+                println!(
                     "{}",
-                    locale.pick("已取消", "Cancelled")
+                    locale.pick(
+                        "已确认的清单尚未完成。用 --enable 继续。",
+                        "Confirmed list unfinished. Use --enable to resume."
+                    )
                 );
+            }
+            if enable && (!reviewed.enabled || reviewed.pending) {
+                if !reviewed.pending {
+                    println!("{}",locale.pick("输入 yes 启用主席权限并确认清单中所有待任命主席。","Type yes to enable chair authority and confirm every chair marked will appoint."));
+                    let mut answer = String::new();
+                    std::io::stdin().read_line(&mut answer)?;
+                    anyhow::ensure!(
+                        answer.trim() == "yes",
+                        "{}",
+                        locale.pick("已取消", "Cancelled")
+                    );
+                }
                 let skipped: Vec<CommitteeId> = rt.block_on(daemon_call(
                     &paths,
                     &Request::Personal(PersonalRequest::EnableChairs { reviewed }),

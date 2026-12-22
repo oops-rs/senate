@@ -170,6 +170,11 @@ pub(crate) fn request_effect(request: &Request) -> RequestEffect {
 
         // A person's batch plan grants agents execution authority: on the
         // person's own confirmation only. Revoking one only takes it away.
+        // Resume only a durable, already confirmed plan. Never take new
+        // rows from this request when the pending flag is set.
+        Request::Personal(ipc::PersonalRequest::EnableChairs { reviewed }) if reviewed.pending => {
+            Operator
+        }
         Request::Personal(
             ipc::PersonalRequest::Issue { .. } | ipc::PersonalRequest::EnableChairs { .. },
         )
@@ -1171,6 +1176,11 @@ impl Front {
         {
             Ok(()) => match request {
                 Request::Personal(ipc::PersonalRequest::Chairs) => wrap(self.chair_review().await),
+                Request::Personal(ipc::PersonalRequest::EnableChairs { reviewed })
+                    if reviewed.pending =>
+                {
+                    wrap(self.enable_chairs(&reviewed).await)
+                }
                 Request::Personal(ipc::PersonalRequest::View) => wrap(self.personal_view().await),
                 Request::Personal(action) => wrap(self.personal(action).await),
                 _ => self.dispatch(request).await,

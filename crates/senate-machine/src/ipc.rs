@@ -1778,6 +1778,8 @@ pub struct PersonalLine {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ChairReview {
+    #[serde(default)]
+    pub pending: bool,
     pub enabled: bool,
     pub chairs: Vec<senate_core::api::ChairInfo>,
     pub joints: Vec<senate_core::joint::JointInfo>,

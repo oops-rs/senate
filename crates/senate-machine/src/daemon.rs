@@ -742,6 +742,8 @@ pub(crate) struct Shared {
     resyncs: watch::Sender<u64>,
     /// A manual rebind waits for pushes and hooks using the previous seat to finish.
     session_bindings: RwLock<()>,
+    retry_chairs: Notify,
+    chair_rollout: tokio::sync::Mutex<()>,
     chair_changes: hibernation::Gates<CommitteeId>,
     sleep_gates: hibernation::Gates,
     hosts: hosts::Launches,
@@ -1449,7 +1451,7 @@ async fn start_bridge(
         codex_sessions: Arc::new(Mutex::new(BTreeMap::new())),
     };
     let shared = Shared::open(config, &paths.state_db(), 0, &common, in_process)?;
-    verify_person(&shared).await?;
+    let retry_reader = verify_person(&shared).await?;
     shared.recover_hibernation()?;
     let recovering = shared.store.begin_delivery_recovery()?;
     let mut front = Front::new(shared.clone(), relay, watch, app_clients);
@@ -1517,6 +1519,22 @@ async fn start_bridge(
             notifier,
             rx.clone(),
         )));
+    }
+    {
+        let shared = front.primary().clone();
+        let mut stop = rx.clone();
+        if retry_reader {
+            shared.retry_chairs.notify_one();
+        }
+        tasks.push(tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _=stop.wait_for(|v|*v)=>return,
+                    _=shared.retry_chairs.notified()=>{},
+                }
+                reconcile_chairs(shared.clone(), stop.clone()).await;
+            }
+        }));
     }
     tasks.push(tokio::spawn(personal_stats::warm(
         front.primary().clone(),
@@ -1741,6 +1759,8 @@ impl Shared {
             generation: RwLock::new(0),
             resyncs,
             session_bindings: RwLock::new(()),
+            retry_chairs: Notify::new(),
+            chair_rollout: Default::default(),
             chair_changes: Default::default(),
             sleep_gates: Default::default(),
             hosts: hosts::Launches::default(),
@@ -1812,10 +1832,37 @@ impl Shared {
     }
 }
 
+async fn reconcile_chairs(shared: Arc<Shared>, mut stop: watch::Receiver<bool>) {
+    let mut delay = Duration::from_secs(1);
+    loop {
+        tokio::select! {
+            _=stop.wait_for(|v| *v)=>return,
+            result=async {
+                let _guard=shared.chair_rollout.lock().await;
+                let me=shared.verified_me().await?;
+                if me.person!=shared.config.person {return Err(IpcError::bad_request("Wrong person"));}
+                shared.recover_chair_rollout(&me).await
+            }=>match result {
+                Ok(())=>return,
+                Err(e)=>tracing::warn!(%e,"Retrying chair policy and rollout"),
+            }
+        }
+        tokio::select! {_=stop.wait_for(|v| *v)=>return,_=tokio::time::sleep(delay)=>{}}
+        delay = (delay * 2).min(Duration::from_secs(60));
+    }
+}
+
 /// Refuse to start on a token that names someone else; tolerate an
 /// unreachable server (the streams retry). The log epoch `/v1/me` names is
 /// checked, and the Senate it serves recorded, before any stream opens.
-async fn verify_person(shared: &Shared) -> anyhow::Result<()> {
+async fn verify_person(shared: &Shared) -> anyhow::Result<bool> {
+    let (enabled, pending) = shared.store.reader_state()?;
+    if enabled || pending {
+        shared
+            .machines
+            .require_appointed
+            .store(true, Ordering::SeqCst);
+    }
     let config = &shared.config;
     match tokio::time::timeout(Duration::from_secs(5), shared.api.me_stated()).await {
         Ok(Ok((me, _))) if me.person != config.person => bail!(
@@ -1828,21 +1875,17 @@ async fn verify_person(shared: &Shared) -> anyhow::Result<()> {
             shared.note_triaged(me.triaged);
             shared.note_senate(&me, confirmed);
             shared.note_office(&me);
-            shared.recover_chair_rollout(&me).await?;
             shared.note_speaker(me.speaker);
-            Ok(())
-        }
-        _ if shared.personal.is_some() => {
-            bail!("Cannot verify local reader policy / 无法核实本机读取策略")
+            Ok(pending)
         }
         Ok(Err(e)) if e.status() == Some(401) => bail!("the server rejected the token: {e}"),
         Ok(Err(e)) => {
             tracing::warn!("could not confirm the person with the server yet: {e}");
-            Ok(())
+            Ok(true)
         }
         Err(_) => {
             tracing::warn!("the server did not answer /v1/me in time; continuing");
-            Ok(())
+            Ok(true)
         }
     }
 }
@@ -2294,10 +2337,11 @@ impl Shared {
         me: &senate_core::api::Me,
         confirmed: Option<senate_core::PrincipalKind>,
     ) {
-        if me.appointed_authority {
-            self.machines
-                .require_appointed
-                .store(true, Ordering::SeqCst);
+        if me.appointed_authority
+            && !self.machines.require_appointed.swap(true, Ordering::SeqCst)
+            && let Err(error) = self.store.remember_appointed_reader()
+        {
+            tracing::error!(%error,"Could not persist appointed reader policy");
         }
         self.note_seat_duty_policy(me.seat_duty_policy);
         lock(&self.server_managed).clone_from(&me.managed_senators);

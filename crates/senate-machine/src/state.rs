@@ -173,6 +173,7 @@ CREATE TABLE IF NOT EXISTS session_ancestors (
     pid        INTEGER NOT NULL,
     PRIMARY KEY (session_id, pid)
 );
+CREATE TABLE IF NOT EXISTS appointed_reader (id INTEGER PRIMARY KEY);
 CREATE TABLE IF NOT EXISTS chair_rollout (
     scope TEXT PRIMARY KEY,
     changes TEXT NOT NULL
@@ -4262,6 +4263,18 @@ impl Store {
 
     // ---- hosted spawn attempts -------------------------------------------
 
+    pub(crate) fn remember_appointed_reader(&self) -> Result<(), StoreError> {
+        self.conn()
+            .execute("INSERT OR IGNORE INTO appointed_reader(id) VALUES(1)", [])?;
+        Ok(())
+    }
+    pub(crate) fn reader_state(&self) -> Result<(bool, bool), StoreError> {
+        Ok(self.conn().query_row(
+            "SELECT EXISTS(SELECT 1 FROM appointed_reader), EXISTS(SELECT 1 FROM chair_rollout)",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?)
+    }
     pub(crate) fn save_chair_rollout(
         &self,
         scope: &str,
