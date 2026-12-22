@@ -12,7 +12,7 @@ repository = "https://github.com/oops-rs/senate"
 # Every version is chosen once, here. A member names what it uses with
 # `workspace = true`.
 [workspace.dependencies]
-sins = { version = "=0.6.0-alpha.5", default-features = false }
+sins = { version = "=0.6.0", default-features = false }
 # Members, bottom of the stack first.
 senate-observe = { path = "crates/senate-observe", version = "0.41.0" }
 senate-observe-client = { path = "crates/senate-observe-client", version = "0.41.0" }
@@ -149,7 +149,3 @@ unsafe_code = "deny"
 dbg_macro = "warn"
 todo = "warn"
 unwrap_used = "warn"
-
-# CI only, until SINS 0.6.0 is on crates.io.
-[patch.crates-io]
-sins = { git = "https://github.com/oops-rs/sins", rev = "f4409ded1aa33d68d3b3c4723562802f7bdeaa58" }
