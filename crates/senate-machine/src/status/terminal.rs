@@ -162,6 +162,10 @@ pub fn render_brief(
         rows.push((l.pick("主席", "Chair"), chair));
     }
     for chair in roles.into_iter().flat_map(|r| &r.chairs) {
+        if let Some(error) = chair.handoff_error(l) {
+            rows.push((l.pick("请求", "Request"), error));
+            continue;
+        }
         for (seq, info) in &chair.handoffs {
             rows.push((
                 l.pick("请求", "Request"),

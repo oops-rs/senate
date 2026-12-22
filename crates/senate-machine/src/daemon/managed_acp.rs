@@ -494,6 +494,7 @@ pub(super) fn refusal(request: &Request) -> Option<IpcError> {
         | Request::BotSeats { .. }
         | Request::SetCommitteeSeatPolicy { .. }
         | Request::ArchivedCommittees
+        | Request::HandoffStatus { .. }
         | Request::FindSession { .. }
         | Request::DefaultSecretary
         | Request::EnsureSecretary

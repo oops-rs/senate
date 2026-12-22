@@ -999,6 +999,7 @@ impl Shared {
                 thread,
                 mark_seen,
             } => wrap(on_heap(|| self.on_thread(&session, committee, thread, mark_seen)).await),
+            Request::HandoffStatus { committee } => wrap(on_heap(|| self.handoff_status(&committee)).await),
             Request::Seen { committee, marks } => wrap(self.on_seen(&committee, &marks)),
             Request::Inbox {
                 session,

@@ -541,6 +541,7 @@ pub(crate) fn request_effect(request: &Request) -> RequestEffect {
         | Request::CatchUp { .. }
         | Request::Join { .. }
         | Request::ArchivedCommittees
+        | Request::HandoffStatus { .. }
         | Request::FindSession { .. }
         | Request::DefaultSecretary
         | Request::Roster
@@ -677,16 +678,18 @@ fn routine_operator_action(request: &Request) -> bool {
     ) {
         return true;
     }
-    matches!(request, Request::FindSession { .. })
-        || matches!(request,
-            Request::Escalate { session, .. }
-            | Request::Checkpoint { session, .. }
-            | Request::Join { session, .. }
-            | Request::JoinAs { session, .. }
-            | Request::Inbox { session, .. }
-            | Request::CatchUp { session, .. }
-            if session == &SessionSelector::default()
-        )
+    matches!(
+        request,
+        Request::FindSession { .. } | Request::HandoffStatus { .. }
+    ) || matches!(request,
+        Request::Escalate { session, .. }
+        | Request::Checkpoint { session, .. }
+        | Request::Join { session, .. }
+        | Request::JoinAs { session, .. }
+        | Request::Inbox { session, .. }
+        | Request::CatchUp { session, .. }
+        if session == &SessionSelector::default()
+    )
 }
 
 /// What only the person does, and what to tell an agent that asks: `None`
@@ -698,6 +701,7 @@ pub(crate) fn person_only(request: &Request) -> Option<&'static str> {
 
 pub(super) fn person_only_in(request: &Request, locale: Locale) -> Option<&'static str> {
     Some(match request {
+        Request::HandoffStatus { .. } => locale.pick("请在本人的终端查看状态。", "Read status from your own terminal."),
         Request::AppointmentDesk {..} => locale.pick("请由 Speaker 在本人的终端或应用中处理。","Use the Speaker’s terminal or app."),
         Request::VerifyHostOperator => {
             "Manage the host service or configuration from your own terminal"

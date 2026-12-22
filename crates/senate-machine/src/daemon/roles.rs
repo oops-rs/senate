@@ -134,6 +134,7 @@ impl ChairCache {
             .filter(|a| enabled && a.ended.is_none() && Some(&a.chair) == chair.as_ref())
             .cloned();
         Some(ipc::ChairStatus {
+            handoffs_unavailable: false,
             handoffs: Vec::new(),
             committee: committee.clone(),
             chair,
