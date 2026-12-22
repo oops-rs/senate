@@ -4239,8 +4239,9 @@ impl Store {
         .collect()
     }
 
-    /// A retired hosted session keeps a history row. A paused session or
-    /// a stopped host whose binding remains is still resumable.
+    /// A native switch moves the hosted binding to a new session ID for
+    /// the same senator. Keep the task while any such binding survives,
+    /// even when stopped. Retired history rows alone do not keep it.
     pub(crate) fn worker_retired(
         &self,
         worker: &SenatorName,
@@ -4248,8 +4249,7 @@ impl Store {
     ) -> Result<bool, StoreError> {
         Ok(self.conn().query_row(
             "SELECT NOT EXISTS (SELECT 1 FROM sessions s WHERE s.agent=?1
-             AND (?2 IS NULL OR s.session_id=?2)
-             AND (s.state!='ended' OR s.host_id IS NOT NULL)
+             AND (s.host_id IS NOT NULL OR (s.state!='ended' AND (?2 IS NULL OR s.session_id=?2)))
              AND NOT EXISTS (SELECT 1 FROM hosted_native_seats n WHERE n.session_id=s.session_id AND n.retired=1))
              AND NOT EXISTS (SELECT 1 FROM hosted_paused WHERE agent=?1)",
              params![agent_text(worker),session],|row|row.get(0))?)

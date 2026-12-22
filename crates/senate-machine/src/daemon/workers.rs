@@ -1314,6 +1314,15 @@ mod tests {
     }
     #[tokio::test]
     async fn review_limit_retired() -> anyhow::Result<()> {
+        check_task_retirement(false).await
+    }
+
+    #[tokio::test]
+    async fn extra_limit_switch() -> anyhow::Result<()> {
+        check_task_retirement(true).await
+    }
+
+    async fn check_task_retirement(switch: bool) -> anyhow::Result<()> {
         use crate::state::{HostedRegistration, SessionUpsert};
         let dir = tempfile::tempdir()?;
         let front = machines::tests::test_front_with(dir.path(), "studio", None).await;
@@ -1358,9 +1367,9 @@ mod tests {
         }
         assert_eq!(shared.occupancy()?[&c], 8);
 
-        let (owner, _, session) = hosts.pop().unwrap();
+        let (owner, host, session) = hosts.pop().unwrap();
         let s = shared;
-        let worker = session.agent;
+        let worker = session.agent.clone();
         let id = ipc::new_spawn_attempt_id();
         let chair: SenatorName = "lead".parse()?;
         let actor = Address::senator(&chair).in_text();
@@ -1388,9 +1397,14 @@ mod tests {
                 .await
                 .is_err()
         );
-        drop(owner);
-        s.store
-            .set_session_state(&session.session_id, crate::session::SessionState::Ended)?;
+        let mut owner = Some(owner);
+        if switch {
+            drop(hosts.pop());
+        } else {
+            drop(owner.take());
+            s.store
+                .set_session_state(&session.session_id, SessionState::Ended)?;
+        }
         let _permit = s
             .reserve_worker(&c, &id, actor.clone(), Source::Queued)
             .await?;
@@ -1404,10 +1418,47 @@ mod tests {
                 cancel: None,
             })
             .await?;
-        assert!(before.briefs.contains_key(&id), "stopped but still bound");
+        assert!(before.briefs.contains_key(&id), "still bound");
+        let retiring = if switch {
+            let notice = NewEvent::new(c.clone(), Kind::Note, Address::Committee, "same seat");
+            let next = SessionUpsert {
+                session_id: "new-native".into(),
+                cwd: dir.path().into(),
+                git_root: None,
+                branch: None,
+                inferred_committee: None,
+                socket: None,
+                token: None,
+                claude_pid: None,
+                transcript_path: None,
+                ancestor_pids: vec![],
+                runtime: Runtime::Claude,
+                agent: session.agent.clone(),
+                agent_source: AgentSource::Harness,
+            };
+            s.store
+                .switch_hosted_session(&session, &next, &host, &notice)?;
+            assert_eq!(s.store.session_host("new-native")?, Some(host));
+            assert_eq!(s.occupancy()?[&c], 8);
+            s.drain_workers().await?;
+            let list = s
+                .admission(Action::Inspect {
+                    committee: c.clone(),
+                    actor: actor.clone(),
+                    cancel: None,
+                })
+                .await?;
+            assert!(list.briefs.contains_key(&id), "lost live seat task");
+            drop(owner.take());
+            s.store
+                .set_session_state(&next.session_id, SessionState::Ended)?;
+            next.session_id
+        } else {
+            session.session_id
+        };
         assert!(
             s.store
-                .retire_session(&session.session_id, &Paths::new(dir.path()))?
+                .retire_session(&retiring, &Paths::new(dir.path()))?
                 .is_some()
         );
         s.drain_workers().await?;
