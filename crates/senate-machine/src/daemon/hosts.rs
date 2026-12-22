@@ -1634,6 +1634,11 @@ impl Shared {
                         "hosted Codex uses its own app-server; codex.listen applies to native sessions"
                     );
                 }
+                // A dedicated backend starts its own process. Release the
+                // guard before catalogue reads and recheck at thread start.
+                let _guard = self
+                    .check_appointment(&committee, appointment.as_ref())
+                    .await?;
                 Some(
                     host::codex_backend::Unpublished::start(
                         &self.config,
