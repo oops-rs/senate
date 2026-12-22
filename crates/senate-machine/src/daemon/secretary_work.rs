@@ -378,7 +378,9 @@ impl Front {
             .filter(|_| {
                 matches!(
                     request,
-                    Request::PersonalGrants { .. } | Request::PersonalDispatch { .. }
+                    Request::PersonalGrants { .. }
+                        | Request::PersonalDispatch { .. }
+                        | Request::PersonalHandover { .. }
                 )
             })
             .ok_or_else(|| IpcError::bad_request("personal work requires a session"))?;
@@ -692,7 +694,16 @@ mod tests {
             session: session.clone(),
             intent,
         };
-        for request in [list.clone(), send(intent.clone())] {
+        let review = Request::PersonalHandover {
+            session: session.clone(),
+            review: senate_core::handover::Review {
+                committee: committee.clone(),
+                thread: Seq(1),
+                digest: "0".repeat(64),
+                action: senate_core::handover::Decision::Accept,
+            },
+        };
+        for request in [list.clone(), send(intent.clone()), review.clone()] {
             assert_eq!(
                 approval_guard::missing_session_code(&request),
                 ipc::codes::NO_SESSION
@@ -752,6 +763,13 @@ mod tests {
                     .is_err()
             );
         }
+        // The hosted secretary gets as far as the desk, which knows no such goal.
+        let unknown = front.personal_work(peer, review).await.unwrap_err();
+        assert!(
+            unknown.message.contains("unauthorized handover"),
+            "{}",
+            unknown.message
+        );
         let history = front.personal_work(peer, list.clone()).await.unwrap();
         assert_eq!(history["grants"].as_array().unwrap().len(), 1);
         assert!(!history.to_string().contains(&foreign_id.to_string()));
