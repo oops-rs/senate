@@ -7,18 +7,22 @@ makes decisions that affect a running Senate. Setup does not change roles.
 1. Upgrade and reconnect paired apps and compute nodes. Close older clients.
    The daemon checks the same readers and external access as a personal
    write. Offline paired apps and unverifiable readers block the change.
-2. As the local human Speaker, run `senate desk chairs --enable`. Check every
-   entry marked **will appoint**. Type `yes` only if you approve all of them.
+2. As the human Speaker, run `senate desk chairs --enable` on the control
+   plane. Check every entry marked **will appoint**. Type `yes` only if you
+   approve all of them.
    The operator check applies even if the machine owner disabled OS presence
    checks. A changed committee list or Joint list needs a fresh review.
 3. Check any skipped committees. A first arrival or creator still coordinates.
    Use `senate senator chair NAME --committee COMMITTEE` to appoint a chair
-   individually. Only a confirmed Speaker action or the verified AI Speaker's
-   own session can make a Speaker appointment. Other ways of naming a chair
-   confer no execution rights.
+   individually, including from a paired compute node. The human Speaker
+   can also confirm an appointment when starting or replacing a chair.
+   The AI Speaker uses its own session to appoint a chair. An agent that
+   starts a chair gives it coordination only.
 
 The switch is persistent. An interrupted migration resumes with the reviewed
-states and original operation IDs. A retry cannot resurrect a removed chair.
+states and original operation IDs. If the list still shows as unfinished,
+run `senate desk chairs --enable` again to resume the confirmed list.
+A retry cannot resurrect a removed chair.
 Keep all readers upgraded once enabled. An older reader cannot interpret
 appointment records and the daemon will refuse it.
 
@@ -28,13 +32,19 @@ An appointed chair starts a worker with a first task in `prompt`, then sends
 ordinary requests to that person's agents on this committee. No delegation
 parent or separate approval is needed. Workers check a live permit before
 starting. The chair can use `chair(action="allow_once", seq=…)` or `deny`
-for a current tool prompt from a worker it started this term. A screen-only
+for a pending prompt from a worker started by any appointed chair of
+this committee, including workers on a paired node. A screen-only
 choice, including folder trust, stays with the person.
 
 Removing or replacing the chair ends the term. The committee may then have
 no chair who can approve work. A returning chair starts a new term.
-Existing Joint rules still apply in this candidate. A future change will
-require the receiving chair to accept the request under a Joint.
+Old assignments lose their permits. The current chair decides new tasks.
+To retry a follow-up, use the same `idempotency_key` on the first call and
+each retry. For a missing first task, repeat the original spawn attempt
+with the same attempt ID. The daemon reuses the worker and task ID.
+
+With authority enabled, a Joint request waits for the receiving appointed
+chair to accept it. The agreement itself grants no execution rights.
 
 ## 主席任命
 
@@ -42,19 +52,24 @@ require the receiving chair to accept the request under a Joint.
 Joint 协议。请先升级并重新连接配对应用和计算节点，关闭旧客户端。无法核实的
 读取方或离线的配对应用会阻止启用。
 
-在本机运行 `senate desk chairs --enable`，核对所有标为「待确认」的主席。
+在控制面运行 `senate desk chairs --enable`，核对所有标为「待确认」的主席。
 仅在同意全部任命时输入 `yes`。关闭系统现场验证也会检查操作者身份。
 启用后旧版读取方不能再连接。中断后，守护进程会按原清单和操作编号继续，
-跳过已变更的主席。需要单独任命时，使用
+跳过已变更的主席。若清单仍未完成，可再次运行带 `--enable` 的命令继续。
+需要单独任命时，也可从配对的计算节点使用
 `senate senator chair NAME --committee COMMITTEE`。先到的主席只能协调。
-AI 议长只能用自己的会话决定任命。
+本人启动或替换主席时也可确认任命。AI 议长只能用自己的会话决定任命。
+代理启动的新主席仅负责协调。
 
 状态、简报和 `whoami` 会显示任命人和任期开始的日志序号。主席通过
 `prompt` 交代首项任务，后续直接向本委员会同一人名下的执行者发送请求。
-执行者开始前核实权限。主席可对本任期内自己启动的执行者发出的工具权限提示，
+执行者开始前核实权限。现任主席可回应本委员会历任获任命主席启动的执行者发出的权限提示，
+包括配对节点上的执行者。请
 使用 `chair(action="allow_once", seq=…)` 或 `deny`。仅在屏幕上出现的选择仍由本人处理。
-撤任或换任即终止权限，原主席回任会开启新任期。当前版本保留 Joint 原有规则，
-后续版本将由接收方主席接受请求。
+撤任或换任即终止权限，原主席回任会开启新任期。旧派工失效，新任务由现任主席决定。
+后续派工从首次调用到每次重试都要使用相同的 `idempotency_key`。首项任务未送达时，
+用原启动编号重试，守护进程会复用执行者和任务编号。启用后，Joint 请求须由接收方
+获任命主席接受，协议本身不授权执行。
 
 ## Execution authorization audit
 

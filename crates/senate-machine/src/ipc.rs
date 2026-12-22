@@ -3774,8 +3774,7 @@ pub struct ChairDocketReply {
     pub checkpoints: Vec<senate_core::CheckpointRecord>,
 }
 
-/// The Speaker's office, the chairs and the child Senates, as `senate
-/// status` shows them.
+/// Current chair and active term for status. Omit both new fields when disabled.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChairStatus {
     pub committee: CommitteeId,
@@ -3787,6 +3786,8 @@ pub struct ChairStatus {
     pub appointment: Option<senate_core::Appointment>,
 }
 
+/// The Speaker's office, the chairs and the child Senates, as `senate
+/// status` shows them.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct RolesReply {
     #[serde(default, skip_serializing_if = "Option::is_none")]
