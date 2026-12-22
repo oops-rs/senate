@@ -683,6 +683,16 @@ impl Shared {
         let auth = self
             .authorize_host_action(&SessionSelector::default())
             .await?;
+        // This machine has already claimed the run. A full committee
+        // follows the same failed-start path as a full machine.
+        let _permit = self
+            .reserve_worker(
+                &order.committee,
+                &ipc::new_spawn_attempt_id(),
+                auth.actor(),
+                workers::Source::Automatic,
+            )
+            .await?;
         let reply = self.spawn_authorized(&auth, order, None).await?;
         let worktree = reply
             .worktree_path
@@ -946,6 +956,10 @@ mod tests {
             failed.error.as_deref(),
             Some("the run's session ended without reporting")
         );
+        let full = completion(None, None, Some("All worker places are taken".into()));
+        assert_eq!(full.outcome, OrderRunOutcome::Failed);
+        assert!(full.handled_matters.is_empty());
+        assert_eq!(full.error.as_deref(), Some("All worker places are taken"));
         let timed_out = completion(None, None, Some("took too long".into()));
         assert_eq!(timed_out.error.as_deref(), Some("took too long"));
     }

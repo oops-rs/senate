@@ -555,6 +555,7 @@ mod filing {
             session: Laptop::session("lead"),
             committee: committee(),
             parent,
+            launch: None,
         }
     }
 

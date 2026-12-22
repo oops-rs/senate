@@ -229,7 +229,8 @@ pub(crate) fn request_effect(request: &Request) -> RequestEffect {
         // operator origin a person's own spawn, restore or stop does. A
         // hosted session naming it is refused like any agent acting as the
         // person. What it may then do is the handler's to scope.
-        Request::Spawn { session, .. }
+        Request::WorkerQueue { session, .. }
+        | Request::Spawn { session, .. }
         | Request::Restore { session, .. }
         | Request::Stop { session, .. }
             if crate::a2a_secretary::is_claimed(session) =>
@@ -247,6 +248,7 @@ pub(crate) fn request_effect(request: &Request) -> RequestEffect {
             secretary: false,
             ..
         }
+        | Request::WorkerQueue { session, .. }
         | Request::Restore { session, .. }
         | Request::Stop { session, .. }
         | Request::DeskOpenCommittee { session, .. }
@@ -263,7 +265,10 @@ pub(crate) fn request_effect(request: &Request) -> RequestEffect {
 
         // Person-level session lifecycle (without a session selector):
         // operator-origin proof only.
-        Request::Restore { .. } | Request::Stop { .. } => Operator,
+        Request::WorkerAdmission { .. }
+        | Request::WorkerQueue { .. }
+        | Request::Restore { .. }
+        | Request::Stop { .. } => Operator,
 
         // Speaker-level operations: acting with the authority of the Speaker's
         // office, changing who holds authority, or answering an agent's
@@ -864,6 +869,7 @@ pub(crate) fn operator_only(request: &Request) -> bool {
         | Request::Desk { set: Some(_) }
         | Request::Attach { .. } => true,
         Request::Restore { session, .. }
+        | Request::WorkerQueue { session, .. }
         | Request::Spawn { session, .. }
         | Request::Stop { session, .. } => {
             session == &SessionSelector::default() || crate::a2a_secretary::is_claimed(session)

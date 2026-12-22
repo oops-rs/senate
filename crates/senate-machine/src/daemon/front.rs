@@ -1327,6 +1327,7 @@ macro_rules! request_selector {
         match $request {
             Request::Ask { session, .. }
             | Request::Answer { session, .. }
+            | Request::WorkerQueue { session, .. }
             | Request::Spawn { session, .. }
             | Request::Restore { session, .. }
             | Request::Stop { session, .. }
@@ -1489,6 +1490,7 @@ macro_rules! request_selector {
             | Request::DeskApproveBatch { .. }
             | Request::RecordDecision { .. }
             | Request::BatchGrant { .. }
+            | Request::WorkerAdmission { .. }
             | Request::OutsideHandover { .. }
             | Request::HandoverResult { .. }
             | Request::Personal(_)

@@ -12,7 +12,10 @@
 //!   that was tried, whatever came of it (even a daemon that died
 //!   mid-launch), is never tried again by a later start: it is reported
 //!   `already_attempted` and waits for `senate session resume`. A later
-//!   pause of the same session is a new one.
+//!   pause of the same session is a new one. A queued try continues from
+//!   its saved intent without claiming the pause again. Before admission
+//!   a disconnected node leaves the pause unclaimed and retries it after
+//!   a successful worker poll. Only the startup snapshot is retried.
 //! - **No permission skips unasked.** The relaunch leaves out the launch
 //!   record's permission-skipping flags ([`strip_permission_skips`]) unless
 //!   `resume_keep_permission_skips`, and records each it left out.
@@ -130,23 +133,27 @@ impl Shared {
             }
         };
         for p in paused.into_iter().filter(|p| p.phase.is_none()) {
-            let Some(record) = self.auto_resume_one(&p).await else {
-                continue;
-            };
-            match record.outcome {
-                AutoResumeOutcome::Resumed | AutoResumeOutcome::AlreadyRunning => {
-                    tracing::info!(senator = %p.agent, reason = %record.reason(), dropped = ?record.dropped, "auto-resume");
-                }
-                AutoResumeOutcome::Disabled => {
-                    tracing::debug!(senator = %p.agent, "auto-resume is off");
-                }
-                _ => {
-                    tracing::warn!(senator = %p.agent, reason = %record.reason(), "auto-resume did not bring a paused session back");
-                }
+            self.resume_startup_pause(&p).await;
+        }
+    }
+
+    pub(super) async fn resume_startup_pause(&self, p: &Paused) {
+        let Some(record) = self.auto_resume_one(p).await else {
+            return;
+        };
+        match record.outcome {
+            AutoResumeOutcome::Resumed | AutoResumeOutcome::AlreadyRunning => {
+                tracing::info!(senator = %p.agent, reason = %record.reason(), dropped = ?record.dropped, "auto-resume");
             }
-            if let Err(error) = self.store.record_auto_resume(&record) {
-                tracing::warn!(senator = %p.agent, %error, "recording an auto-resume");
+            AutoResumeOutcome::Disabled => {
+                tracing::debug!(senator = %p.agent, "auto-resume is off");
             }
+            _ => {
+                tracing::warn!(senator = %p.agent, reason = %record.reason(), "auto-resume did not bring a paused session back");
+            }
+        }
+        if let Err(error) = self.store.record_auto_resume(&record) {
+            tracing::warn!(senator = %p.agent, %error, "recording an auto-resume");
         }
     }
 
@@ -173,9 +180,13 @@ impl Shared {
                 _ => Some(record(AutoResumeOutcome::Disabled, None, Vec::new())),
             };
         }
-        match self.store.claim_auto_resume(paused, Utc::now()) {
-            Ok(None) => {}
-            Ok(Some(earlier)) => {
+        // Check first, but claim only after admission, before launch.
+        // An unclaimed pause remains eligible after a daemon restart.
+        match self.store.auto_resume(&paused.agent) {
+            Ok(Some(earlier))
+                if earlier.paused_at.timestamp_millis() == paused.paused_at.timestamp_millis()
+                    && earlier.outcome != AutoResumeOutcome::Disabled =>
+            {
                 let detail = match earlier.outcome {
                     AutoResumeOutcome::AlreadyAttempted => earlier.detail,
                     _ => Some(earlier.reason()),
@@ -186,14 +197,19 @@ impl Shared {
                     earlier.dropped,
                 ));
             }
+            Ok(_) => {}
             Err(error) => {
                 // Unclaimed: not tried, so that it can never loop.
                 return Some(record(
                     AutoResumeOutcome::Failed,
-                    Some(summary(&format!("claiming the try: {error}"))),
+                    Some(summary(&format!("reading the previous try: {error}"))),
                     Vec::new(),
                 ));
             }
+        }
+        if self.workers.hub.get().is_some_and(|hub| !hub.online()) {
+            self.workers.defer_resume(paused);
+            return None;
         }
         let name = AliasName::bare(paused.agent.clone());
         let target = match self.resolve_restore(&name, None).await {
@@ -240,8 +256,38 @@ impl Shared {
             ),
             _ => (HostedModel::default(), Vec::new()),
         };
-        match self.resume_with(&name, model).await {
+        match self
+            .resume_with(
+                &name,
+                model,
+                workers::RestoreCause::AutoResume(paused.paused_at.timestamp_millis()),
+            )
+            .await
+        {
             Ok(_) => Some(record(AutoResumeOutcome::Resumed, None, dropped)),
+            Err(error)
+                if self.workers.hub.get().is_some()
+                    && matches!(error.code.as_str(), codes::MACHINE_OFFLINE | codes::SERVER)
+                    && error.reason.is_none()
+                    && self.store.auto_resume(&paused.agent).is_ok_and(|last| {
+                        last.is_none_or(|r| {
+                            r.paused_at != paused.paused_at
+                                || r.outcome == AutoResumeOutcome::Disabled
+                        })
+                    }) =>
+            {
+                self.workers.defer_resume(paused);
+                None
+            }
+            Err(error) if error.code == "worker_waiting" => Some(record(
+                AutoResumeOutcome::AlreadyAttempted,
+                Some(
+                    self.locale
+                        .pick("正在等待执行者名额", "Waiting for a worker place")
+                        .into(),
+                ),
+                dropped,
+            )),
             Err(error) => Some(record(
                 AutoResumeOutcome::Failed,
                 Some(summary(&error.message)),

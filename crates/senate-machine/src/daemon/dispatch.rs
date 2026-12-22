@@ -184,6 +184,8 @@ impl Shared {
                 principal,
                 operation,
             } => wrap(on_heap(|| self.on_secretary_work(&session, principal, operation)).await),
+            Request::WorkerAdmission { .. } => Reply::err(IpcError::bad_request("node link required")),
+            Request::WorkerQueue {session,committee,cancel,file} => wrap(on_heap(||self.worker_queue(&session, committee, cancel,file)).await),
             Request::Ping => Reply::ok(&Pong {
                 protocol: ipc::PROTOCOL_VERSION,
                 pid: std::process::id(),
@@ -370,11 +372,11 @@ impl Shared {
                 };
                 let result = match attempt_id {
                     Some(id) => on_heap(|| self.on_spawn_attempt(&session, remote_caller.as_ref(), input, &id)).await,
+                    None if remote_caller.is_some() || session != SessionSelector::default() => on_heap(|| async {
+                        self.on_spawn_attempt(&session, remote_caller.as_ref(), input, &ipc::new_spawn_attempt_id()).await
+                    }).await,
                     None => match self.resolve_spawn_order(input) {
-                        Ok(order) => on_heap(|| async {
-                            let auth = self.authorize_spawn(&session, remote_caller.as_ref()).await?;
-                            self.spawn_authorized(&auth, order, None).await
-                        }).await,
+                        Ok(order) => on_heap(|| self.on_hosted_spawn(&session,order)).await,
                         Err(error) => return Reply::err(error),
                     },
                 };
@@ -994,8 +996,14 @@ impl Shared {
             ),
             Request::DelegationPreview{committee,thread} =>
                 wrap(on_heap(||self.api.delegation_preview(&committee,thread)).await.map_err(server_error)),
-            Request::DelegationCheck { session, committee, parent } => wrap(
-                on_heap(|| self.on_delegation_check(&session, committee, parent)).await,
+            Request::DelegationCheck { session, committee, parent,launch } => wrap(
+                on_heap(||async {
+                    let standing=self.on_delegation_check(&session,committee,parent).await?;
+                    if let Some((id,prompt))=launch{
+                        self.stage_worker(&session,&standing,id,prompt).await?;
+                    }
+                    Ok(standing)
+                }).await,
             ),
             Request::Thread {
                 session,

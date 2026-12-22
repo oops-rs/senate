@@ -349,7 +349,12 @@ impl Shared {
     /// `senate session resume <senator>` ([`Request::Resume`]): one paused
     /// by a graceful stop, or one stopped outright, alike.
     pub(super) async fn on_resume(&self, senator: &AliasName) -> Result<ResumeReply, IpcError> {
-        self.resume_with(senator, HostedModel::default()).await
+        self.resume_with(
+            senator,
+            HostedModel::default(),
+            workers::RestoreCause::Direct,
+        )
+        .await
     }
 
     /// [`Self::on_resume`], with `model` set over the launch record (an
@@ -358,10 +363,25 @@ impl Shared {
         &self,
         senator: &AliasName,
         model: HostedModel,
+        cause: workers::RestoreCause<'_>,
     ) -> Result<ResumeReply, IpcError> {
         let target = self.resolve_restore(senator, None).await?;
         let primary = target.session.agent.clone();
         let paused = self.store.paused(&primary).map_err(internal)?;
+        let mut model = model;
+        if let Some(at) = cause.automatic_pause() {
+            if !paused
+                .as_ref()
+                .is_some_and(|p| p.phase.is_none() && p.paused_at.timestamp_millis() == at)
+            {
+                return Err(IpcError::bad_request("Pause changed / 暂停记录已变更"));
+            }
+            if !self.config.resume_keep_permission_skips
+                && let Some((acp, _)) = auto_resume::without_permission_skips(&target.model.acp)
+            {
+                model.acp = acp;
+            }
+        }
         if paused.as_ref().is_some_and(|p| p.phase.is_some()) {
             return self
                 .wake(&AliasName::bare(primary), hibernation::Trigger::Manual)
@@ -369,7 +389,13 @@ impl Shared {
         }
         let selector = SessionSelector::default();
         let reply = self
-            .on_hosted_restore(&selector, &AliasName::bare(primary.clone()), model)
+            .restore_inner(
+                &selector,
+                &AliasName::bare(primary.clone()),
+                model,
+                None,
+                cause,
+            )
             .await?;
         let checkpoint = match paused.as_ref().and_then(|p| p.checkpoint) {
             Some(seq) => Some(seq),

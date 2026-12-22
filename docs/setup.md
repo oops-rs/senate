@@ -222,6 +222,7 @@ Connect your local coding agents to an existing team Senate:
    # Optional: cap Senate-hosted sessions (spawn/restore) on this machine.
    # Absent: no limit; 0 disables them.
    # hosted_session_limit = 4
+   # worker_limits = { west = 4, east = 12 }
 
    [local]
    speaker = "/acme::senator::alice"
@@ -536,3 +537,69 @@ Set `enabled = false` to skip a seat at the next daemon startup.
 Discovery seats check the card every 30 seconds. Direct endpoints receive a
 read-only `GetTask` liveness check for a fresh ID. A valid task-not-found or
 method-not-found response confirms that the endpoint is answering.
+
+## Committee worker limits
+
+The control plane admits up to eight running workers per committee across
+all machines by default. Chairs, desk secretaries and scratch terminals
+are exempt. A worker releases its place when its host stops, including
+after a pause or hibernation. A person's direct start or wake always goes
+ahead under this policy and counts toward the limit. If the count rises
+above the limit, queued work waits until it falls below the limit again.
+Each machine's separate `hosted_session_limit` still applies.
+
+The machine owner can set a positive limit per committee in the control
+plane's `senate.toml`. Use the top-level `worker_limits` example above and
+restart the daemon. Zero is invalid.
+
+**Upgrade the control plane and every node before relying on this limit.**
+An older control plane continues to allow launches under its previous
+rules. An older node can still start workers independently. The queue
+labels it “older version, not limited” while connected. Before a node's
+first count report, the control plane counts the running workers it can
+see in that node's session listing. An absent node with no report counts
+as zero and appears as “not reported”. A first report can temporarily
+put a committee over its limit.
+
+Once a node reports, its last counts remain in force across disconnections
+and control plane restarts. A disconnected node cannot grant agent starts
+or message wakes. A person's own start or wake counts locally and appears
+in the next report. To release a permanently retired machine's places,
+stop its hosts and revoke its pairing. This also removes its waiting work
+and saved delegated tasks. Pairing another device under the same name
+starts with an empty queue and count. Each time a node reconnects, it
+checks whether the control plane supports worker limits.
+
+If a node starts before the control plane is reachable, automatic resume
+waits for the connection. It retries only sessions that still have their
+original startup pause. A worker going to sleep counts while its host
+is still running.
+
+New agent starts, restores, automatic resumes and message wakes share one
+line in arrival order. A waiting reply includes the attempt ID, position,
+time and machines holding places. Offline entries keep their position.
+The first connected entry can proceed, and a returning node regains its
+original priority. The daemon checks authority and delegated approvals
+again before launch. Only the existing idle hibernation policy puts
+workers to sleep automatically. If every worker is busy or waiting on a
+sleeper, someone must stop or pause a worker unless one finishes or
+hibernates on its own.
+
+Standing orders are an exception. The machine learns the committee after
+claiming a run. If all worker places are taken, that run fails to start.
+Its carried matters remain unhandled, as with other failed starts.
+
+In MCP use `spawn` with action `queue` and the committee name. Add `cancel`
+with your attempt ID to withdraw a waiting launch. A delegated worker starts
+without its prompt. The chair receives a note on the parent thread and can
+use action `file` with just the `attempt_id` to submit the stored prompt.
+Filing checks the original authority again. A refused filing leaves the
+worker running and listed for the chair to file or stop. An unfiled task
+outlives the launch retry window until filed or its worker is permanently
+retired. If the daemon lost the outcome during launch, the queue displays
+“result unknown” with the stored task. Check the sessions before retrying.
+
+The queue uses the launch journal's seven-day retry window. Version 0.41.0
+opens the database and ignores the additional queue table. It cannot resume
+waiting launches and reports an unknown outcome for an unfamiliar receipt.
+Drain or cancel waiting work before rolling back.

@@ -106,6 +106,8 @@ pub enum NodeUp {
         /// when true; an older node is never asked for one.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         drops: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        worker_admission: bool,
         /// The node serves `update_status` and `update_apply` calls. Sent
         /// only when true: an older node, which would drop its tunnel on a
         /// request it does not know, is never sent one.
@@ -725,6 +727,7 @@ async fn serve_tunnel<H: NodeHandler>(
         packed: true,
         binary_pack: true,
         drops: true,
+        worker_admission: true,
         update: hello.update,
         update_remote: hello.update_remote,
         update_available: hello.update_available,
@@ -1375,6 +1378,7 @@ mod tests {
             packed: true,
             binary_pack: true,
             drops: true,
+            worker_admission: true,
             update,
             update_remote: remote,
             update_available: None,
@@ -1413,6 +1417,7 @@ mod tests {
             packed: true,
             binary_pack,
             drops: false,
+            worker_admission: false,
             update: false,
             update_remote: false,
             update_available: None,

@@ -482,13 +482,7 @@ impl Shared {
                 Route::To(s)
                     if sleeping.is_some_and(|(seat, _)| seat.session_id == s.session_id) =>
                 {
-                    if self.config.hibernation.wake_on_message
-                        && sleeping.is_some_and(|(_, phase)| {
-                            *phase == Some(crate::ipc::Hibernation::Hibernated)
-                        })
-                        && wake_item(&item.event, &item.agent, &self.people())
-                        && !self.cancel_revoked_desk_item(&item)
-                    {
+                    if self.may_wake(&item, sleeping.and_then(|(_, phase)| *phase)) {
                         wakes
                             .entry(s.agent.clone())
                             .or_insert_with(|| (s.session_id.clone(), Vec::new()))
@@ -613,6 +607,7 @@ impl Shared {
             let name = AliasName::bare(agent.clone());
             if let Err(error) =
                 on_heap(|| self.wake(&name, hibernation::Trigger::Message(&sid))).await
+                && error.code != "worker_waiting"
             {
                 tracing::warn!(%error, %agent, "message left pending after wake failed");
             }
@@ -640,6 +635,13 @@ impl Shared {
                     crate::host::unbound_context(&Paths::new(&self.home), &id).is_some()
                 });
         Ok(!unbound && self.ladder.can_push(session))
+    }
+
+    pub(super) fn may_wake(&self, item: &QueueItem, phase: Option<ipc::Hibernation>) -> bool {
+        self.config.hibernation.wake_on_message
+            && phase == Some(ipc::Hibernation::Hibernated)
+            && wake_item(&item.event, &item.agent, &self.people())
+            && !self.cancel_revoked_desk_item(item)
     }
 
     /// A desk copy depends on the appointment. A direct recipient keeps its own copy.

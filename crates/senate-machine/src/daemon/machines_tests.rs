@@ -414,13 +414,20 @@ async fn piped_node_with(
         reads_personal_requests: false,
         profiles: Vec::new(),
         trusted_repos: Vec::new(),
-        sessions: vec![row("piped-1", "claude-piped", "writer")],
+        sessions: vec![{
+            let mut r = row("piped-1", "claude-piped", "writer");
+            if name == "going-to-sleep" {
+                r.hibernation = Some(ipc::Hibernation::Hibernating);
+            }
+            r
+        }],
         local_sessions: Vec::new(),
         hardware: None,
         // A node from before packed listings (protocol v7) unless told.
         packed,
         binary_pack,
         drops: true,
+        worker_admission: false,
         // A node from before update calls (0.37.x).
         update: false,
         update_remote: false,
@@ -1298,6 +1305,23 @@ fn node_runtime_fixture() -> anyhow::Result<()> {
 async fn receiving_front(
     dir: &tempfile::TempDir,
 ) -> anyhow::Result<(Arc<Front>, Arc<Mutex<Vec<senate_core::NewEvent>>>)> {
+    receiving_front_with_chair(dir, "claude-lead").await
+}
+
+#[cfg(unix)]
+async fn receiving_front_with_chair(
+    dir: &tempfile::TempDir,
+    chair: &'static str,
+) -> anyhow::Result<(Arc<Front>, Arc<Mutex<Vec<senate_core::NewEvent>>>)> {
+    receiving_front_with_parent(dir, chair, None).await
+}
+
+#[cfg(unix)]
+async fn receiving_front_with_parent(
+    dir: &tempfile::TempDir,
+    chair: &'static str,
+    history: Option<Arc<Vec<Event>>>,
+) -> anyhow::Result<(Arc<Front>, Arc<Mutex<Vec<senate_core::NewEvent>>>)> {
     use serde_json::json;
     let binary = dir.path().join("senate");
     std::fs::write(
@@ -1312,23 +1336,52 @@ exec "$7" --exact daemon::machines::tests::node_runtime_fixture 3>&1 >&2
     let log = audits.clone();
     let local: crate::client::LocalTransport = Arc::new(move |request| {
         let log = log.clone();
+        let history = history.clone();
         Box::pin(async move {
             let body = match (request.method().as_str(), request.url().path()) {
                 ("GET", "/v1/me") => {
                     json!({"person":"alice","people":["alice"],"committees":["west"]})
                 }
                 ("GET", "/v1/committees/west/chair") => {
-                    json!({"committee":"west","chair":"claude-lead"})
+                    json!({"committee":"west","chair":chair})
                 }
                 ("GET", "/v1/committee-aliases") => json!({}),
                 ("PUT", path) if path.starts_with("/v1/aliases/") => json!("claude1"),
-                ("GET", "/v1/committees/west/events") => json!({"events":[],"has_more":false}),
+                ("GET", path)
+                    if path == senate_core::api::committee_seat_path(&"west".parse().unwrap()) =>
+                {
+                    json!({"unseated":false})
+                }
+                ("GET", "/v1/committees/west/delegation") => {
+                    let events = history.as_ref().unwrap();
+                    json!({"event_id":events[0].id,"grant_id":events[1].id,"seat":chair,"owner":"alice","expires_at":chrono::Utc::now()+chrono::Duration::hours(1)})
+                }
+                ("GET", "/v1/committees/west/events") => {
+                    let after = request
+                        .url()
+                        .query_pairs()
+                        .find(|(k, _)| k == "after")
+                        .unwrap()
+                        .1
+                        .parse::<u64>()
+                        .unwrap();
+                    let events: Vec<_> = history
+                        .iter()
+                        .flat_map(|v| v.iter())
+                        .filter(|e| e.seq.0 > after)
+                        .collect();
+                    json!({"events":events,"has_more":false})
+                }
                 ("POST", "/v1/committees/west/events") => {
                     let event: senate_core::NewEvent =
                         serde_json::from_slice(request.body().unwrap().as_bytes().unwrap())
                             .unwrap();
-                    lock(&log).push(event.clone());
-                    json!({"event":event.into_event(Seq(1), chrono::Utc::now()), "duplicate":false})
+                    let mut log = lock(&log);
+                    let duplicate = log.iter().any(|e: &NewEvent| e.id == event.id);
+                    if !duplicate {
+                        log.push(event.clone());
+                    }
+                    json!({"event":event.into_event(Seq(12), chrono::Utc::now()), "duplicate":duplicate})
                 }
                 _ => {
                     return Ok(http::Response::builder()
@@ -1341,7 +1394,8 @@ exec "$7" --exact daemon::machines::tests::node_runtime_fixture 3>&1 >&2
             Ok(http::Response::new(body.to_string()).into())
         })
     });
-    let front = test_front_configured(dir.path(), "studio", Some(local), |common, _| {
+    let front = test_front_configured(dir.path(), "studio", Some(local), |common, cfg| {
+        cfg.resume_on_start = true;
         common.scope_fixture = true;
         #[cfg(target_os = "macos")]
         {
@@ -4183,3 +4237,901 @@ async fn personal_reader_gate_blocks_a_configured_token() {
 #[cfg(all(target_os = "macos", debug_assertions))]
 #[path = "acceptance.rs"]
 pub(in crate::daemon) mod acceptance;
+
+#[tokio::test]
+async fn worker_limit_twenty_on_two_loopback_nodes() -> anyhow::Result<()> {
+    senate_keystore::keychain::use_fake();
+    let hub = Hub::start().await;
+    let mut nodes = Vec::new();
+    for name in ["east", "west"] {
+        let (_, client) = hub.device(
+            name,
+            Scopes {
+                node: true,
+                ..Default::default()
+            },
+        );
+        let link = Arc::new(node_mode::HubLink::new("studio".into(), client));
+        link.connected.store(true, Ordering::SeqCst);
+        let front = test_front_with(&hub.dir.path().join(name), name, None).await;
+        assert!(front.primary().workers.hub.set(link).is_ok());
+        front.primary().drain_workers().await?;
+        nodes.push(front);
+    }
+    let c: CommitteeId = "west".parse()?;
+    let results = within(futures::future::join_all((0..20).map(|i| {
+        let machine = nodes[i % 2].primary();
+        let committee = &c;
+        async move {
+            machine
+                .reserve_worker(
+                    committee,
+                    &format!("job-{i}"),
+                    "lead".into(),
+                    workers::Source::Agent,
+                )
+                .await
+        }
+    })))
+    .await;
+    let mut held = Vec::new();
+    let mut positions = Vec::new();
+    for result in results {
+        match result {
+            Ok(permit) => held.push(permit),
+            Err(e) => {
+                assert_eq!(e.code, "worker_waiting", "{e:?}");
+                positions.push(
+                    serde_json::from_str::<serde_json::Value>(&e.message)?["position"]
+                        .as_u64()
+                        .unwrap(),
+                );
+            }
+        }
+    }
+    positions.sort();
+    assert_eq!(positions, (1..=12).collect::<Vec<_>>());
+    assert_eq!(held.len(), 8);
+    drop(held);
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn worker_limit_release_restarts_fifo_and_replays_receipt() -> anyhow::Result<()> {
+    use crate::state::{HostedRegistration, SessionUpsert};
+    for (sleep, replaced) in [(false, false), (true, false), (false, true)] {
+        let dir = crate::testenv::short_tempdir()?;
+        let (front, _) = receiving_front(&dir).await?;
+        let shared = front.primary();
+        let c: CommitteeId = "west".parse()?;
+        let mut hosts = Vec::new();
+        for i in 0..8 {
+            let id = EventId::new();
+            let path = crate::host::directory(&Paths::new(dir.path()), &id);
+            std::fs::create_dir_all(&path)?;
+            crate::fsmode::set_mode(path.parent().unwrap(), 0o700)?;
+            crate::fsmode::set_mode(&path, 0o700)?;
+            let owner = std::fs::File::create_new(path.join("owner"))?;
+            owner.lock()?;
+            let s = shared.store.register_hosted_session(
+                &SessionUpsert {
+                    session_id: format!("worker-{i}"),
+                    cwd: dir.path().into(),
+                    git_root: None,
+                    branch: None,
+                    inferred_committee: None,
+                    socket: None,
+                    token: None,
+                    claude_pid: None,
+                    transcript_path: None,
+                    ancestor_pids: vec![],
+                    runtime: Runtime::Claude,
+                    agent: format!("claude-worker-{i}").parse()?,
+                    agent_source: AgentSource::Harness,
+                },
+                &id,
+                &c,
+                HostedRegistration {
+                    cursor: None,
+                    model: &Default::default(),
+                    review_mode: None,
+                    private_codex: false,
+                    project: Default::default(),
+                },
+            )?;
+            hosts.push((owner, id, s));
+        }
+        let repo = dir.path().join("repo");
+        assert!(
+            std::process::Command::new("git")
+                .args(["init", "-q"])
+                .arg(&repo)
+                .status()?
+                .success()
+        );
+        let mut request = spawn(None, SessionSelector::default());
+        let id = ipc::new_spawn_attempt_id();
+        if let Request::Spawn {
+            remote_caller,
+            attempt_id,
+            cwd,
+            ..
+        } = &mut request
+        {
+            *remote_caller = Some(ipc::RemoteSpawnCaller::Session {
+                senator: "claude-lead".parse()?,
+                committee: Some(c),
+                managed_acp: false,
+            });
+            *attempt_id = Some(id.clone());
+            *cwd = repo.clone().into();
+        }
+        // The directory check happens after admission. Failure must
+        // release the permit without waiting for the next sweep.
+        let mut bad = spawn(None, SessionSelector::default());
+        if let Request::Spawn { cwd, .. } = &mut bad {
+            *cwd = dir.path().join("missing").into();
+        }
+        assert!(!Box::pin(shared.dispatch(bad)).await.ok);
+        // A person can still start a ninth session directly.
+        let mut direct = spawn(None, SessionSelector::default());
+        if let Request::Spawn { cwd, .. } = &mut direct {
+            *cwd = repo.clone().into();
+        }
+        let reply = Box::pin(shared.dispatch(direct)).await;
+        assert!(reply.ok, "{reply:?}");
+        let first = Box::pin(shared.dispatch(request.clone()))
+            .await
+            .error
+            .unwrap();
+        assert_eq!(first.code, "worker_waiting", "{first:?}");
+        let entry: serde_json::Value = serde_json::from_str(&first.message)?;
+        assert_eq!(entry["id"], id);
+        assert_eq!(entry["position"], 1);
+        drop(front);
+        let (front, audits) = receiving_front_with_chair(
+            &dir,
+            if replaced {
+                "claude-other"
+            } else {
+                "claude-lead"
+            },
+        )
+        .await?;
+        let shared = front.primary();
+        let config = Paths::new(dir.path()).senate_toml();
+        let original = std::fs::read_to_string(&config)?;
+        std::fs::write(
+            config,
+            format!(
+                "{original}allow_agent_spawn_from = [\"studio\"]\n[worktrees]\ntrusted_repos = [{repo:?}]\n"
+            ),
+        )?;
+        let again = Box::pin(shared.dispatch(request.clone()))
+            .await
+            .error
+            .unwrap();
+        if replaced {
+            assert_eq!(again.code, codes::NOT_CHAIRING);
+        } else {
+            assert_eq!(again.message, first.message);
+        }
+        let (owner, host, s) = hosts.pop().unwrap();
+        if sleep {
+            assert!(shared.store.begin_hibernation(&s, &host)?);
+            let intent = shared.store.paused(&s.agent)?.unwrap();
+            drop(owner);
+            shared.store.mark_host_gone(&s.session_id, &host)?;
+            assert!(
+                shared
+                    .store
+                    .transition_sleep(&intent, Some(ipc::Hibernation::Hibernated))?
+            );
+        } else {
+            drop(owner);
+            shared
+                .store
+                .set_session_state(&s.session_id, SessionState::Ended)?;
+        }
+        Box::pin(shared.drain_workers()).await?;
+        assert_eq!(lock(&audits).len(), 1);
+        if replaced {
+            let log = lock(&audits);
+            assert!(log[0].body.contains("dropped"), "{log:?}");
+            assert!(
+                shared
+                    .store
+                    .spawn_attempt(&id)?
+                    .unwrap()
+                    .contains("Withdrawn")
+            );
+            continue;
+        }
+        let replay = Box::pin(shared.dispatch(request)).await;
+        assert!(replay.ok, "{replay:?}, log {:?}", *lock(&audits));
+        assert_eq!(lock(&audits).len(), 1);
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn worker_limit_delegated_launch_follows_chair_restart_and_rechecks_parent()
+-> anyhow::Result<()> {
+    use senate_core::{DelegationBudget, ExecutionAuthMode, ExecutionAuthPayload};
+    let c: CommitteeId = "west".parse()?;
+    let chair: SenatorName = "claude-lead".parse()?;
+    for expired in [false, true] {
+        let dir = crate::testenv::short_tempdir()?;
+        let now = chrono::Utc::now();
+        let alice = Address::senior(&"alice".parse()?);
+        let root = NewEvent::new(c.clone(), Kind::Request, alice.clone(), "split")
+            .to(Address::senator(&chair))
+            .into_event(Seq(10), now - chrono::Duration::hours(2));
+        let auth = ExecutionAuthPayload {
+            authorized_by: "alice".parse()?,
+            mode: ExecutionAuthMode::Direct,
+            note: None,
+            target_event_id: Some(root.id.clone()),
+        };
+        let history = |expires_at| {
+            let grant = NewEvent::new(c.clone(), Kind::Note, alice.clone(), "approved")
+                .in_thread(root.seq)
+                .to(Address::senator(&chair))
+                .with_meta(meta::EXECUTION_AUTH, auth.value())
+                .with_meta(
+                    meta::DELEGATION_BUDGET,
+                    serde_json::json!(DelegationBudget {
+                        limit: 1,
+                        expires_at
+                    }),
+                )
+                .into_event(Seq(11), now - chrono::Duration::hours(1));
+            Some(Arc::new(vec![root.clone(), grant]))
+        };
+        let register = |shared: &Shared, id: &str| -> anyhow::Result<SessionSelector> {
+            shared.store.upsert_session(&SessionUpsert {
+                session_id: id.into(),
+                cwd: dir.path().into(),
+                git_root: None,
+                branch: None,
+                inferred_committee: None,
+                socket: None,
+                token: None,
+                claude_pid: None,
+                transcript_path: None,
+                ancestor_pids: vec![],
+                runtime: Runtime::Claude,
+                agent: chair.clone(),
+                agent_source: AgentSource::Harness,
+            })?;
+            shared.store.join_session(id, &c)?;
+            Ok(SessionSelector {
+                session_id: Some(id.into()),
+                claude_pid: None,
+            })
+        };
+        let (front, _) = receiving_front_with_parent(
+            &dir,
+            "claude-lead",
+            history(now + chrono::Duration::hours(1)),
+        )
+        .await?;
+        let shared = front.primary();
+        let session = register(shared, "original")?;
+        let mut permits = vec![];
+        for i in 0..8 {
+            permits.push(
+                shared
+                    .reserve_worker(&c, &i.to_string(), "lead".into(), workers::Source::Agent)
+                    .await?,
+            );
+        }
+        let id = ipc::new_spawn_attempt_id();
+        let check = Box::pin(shared.dispatch(Request::DelegationCheck {
+            session: session.clone(),
+            committee: c.clone(),
+            parent: Some(root.seq),
+            launch: Some((id.clone(), "check release".into())),
+        }))
+        .await;
+        assert!(check.ok, "{check:?}");
+        let mut req = spawn(None, session);
+        if let Request::Spawn {
+            attempt_id, cwd, ..
+        } = &mut req
+        {
+            *attempt_id = Some(id.clone());
+            *cwd = dir.path().to_path_buf().into();
+        }
+        let queued = Box::pin(shared.dispatch(req)).await;
+        assert_eq!(queued.error.unwrap().code, "worker_waiting");
+        shared
+            .store
+            .set_session_state("original", SessionState::Ended)?;
+        drop(permits);
+        drop(front);
+        let expires = if expired {
+            now - chrono::Duration::minutes(1)
+        } else {
+            now + chrono::Duration::hours(1)
+        };
+        let (front, log) =
+            receiving_front_with_parent(&dir, "claude-lead", history(expires)).await?;
+        let shared = front.primary();
+        let session = register(shared, "restarted")?;
+        Box::pin(shared.drain_workers()).await?;
+        let notices = lock(&log).clone();
+        let note = notices
+            .iter()
+            .find(|e| e.thread == Some(root.seq) && e.body.contains(&id))
+            .unwrap_or_else(|| panic!("{notices:?}"));
+        assert_eq!(note.to, [Address::senator(&chair)]);
+        if expired {
+            assert!(note.body.contains("expired"), "{note:?}");
+            assert_eq!(notices.len(), 1);
+            continue;
+        }
+        assert!(note.body.contains("Task not filed"), "{note:?}");
+        let list = shared
+            .worker_queue(&session, Some(c.clone()), None, None)
+            .await?;
+        assert_eq!(list["briefs"][&id]["prompt"], "check release");
+        assert_eq!(list["briefs"][&id]["status"], "started, task not filed");
+        for duplicate in [false, true] {
+            let receipt = shared
+                .worker_queue(&session, None, None, Some(id.clone()))
+                .await?;
+            assert_eq!(receipt["duplicate"], duplicate);
+        }
+        // The fake writer records the command before SINS expands it
+        // into a child request. Its stable command ID is the attempt UUID.
+        let command = EventId::from_bytes(*uuid::Uuid::parse_str(&id)?.as_bytes());
+        assert_eq!(lock(&log).iter().filter(|e| e.id == command).count(), 1);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn worker_limit_unreported_counts_only_connected_hosts() -> anyhow::Result<()> {
+    check_unreported("old").await
+}
+
+#[tokio::test]
+async fn review_limit_hibernating() -> anyhow::Result<()> {
+    check_unreported("going-to-sleep").await
+}
+
+async fn check_unreported(name: &str) -> anyhow::Result<()> {
+    senate_keystore::keychain::use_fake();
+    let hub = Hub::start().await;
+    let (device, _) = hub.device(
+        name,
+        Scopes {
+            node: true,
+            ..Default::default()
+        },
+    );
+    let (read, write, serving) = piped_node(hub.front.machines(), &device.id, name).await;
+    hub.until("listed", |h| !h.front.machines().sessions().0.is_empty())
+        .await;
+    let s = hub.front.primary();
+    let c = "west".parse()?;
+    let mut held = Vec::new();
+    for i in 0..7 {
+        held.push(
+            s.reserve_worker(&c, &i.to_string(), "lead".into(), workers::Source::Agent)
+                .await?,
+        );
+    }
+    assert!(
+        matches!(s.reserve_worker(&c,"next","lead".into(),workers::Source::Agent).await,Err(e) if e.code=="worker_waiting" && e.message.contains("older version, not limited") && e.message.contains(&format!("\"{name}\":1")))
+    );
+    drop((read, write));
+    tokio::time::timeout(WAIT, serving).await??;
+    hub.until("offline", |h| !h.front.machines().online(name))
+        .await;
+    let later = s
+        .reserve_worker(&c, "later", "lead".into(), workers::Source::Agent)
+        .await
+        .err()
+        .unwrap();
+    assert!(later.message.contains("not reported"));
+    let _grant = s
+        .reserve_worker(&c, "next", "lead".into(), workers::Source::Queued)
+        .await?;
+    hub.service.revoke_for_test(&device.id);
+    Ok(())
+}
+
+#[tokio::test]
+async fn worker_limit_offline_head_keeps_priority() -> anyhow::Result<()> {
+    use workers::Source::*;
+    senate_keystore::keychain::use_fake();
+    let hub = Hub::start().await;
+    let (front, link, stop) = node_daemon(&hub, &hub.dir.path().join("node")).await;
+    until_linked(&link, true).await;
+    let node = front.primary();
+    assert!(node.workers.hub.set(link.clone()).is_ok());
+    node.drain_workers().await?;
+    let local = hub.front.primary();
+    let c = "west".parse()?;
+    let mut held = Vec::new();
+    for i in 0..8 {
+        held.push(
+            local
+                .reserve_worker(&c, &i.to_string(), "lead".into(), Agent)
+                .await?,
+        );
+    }
+    for (s, id, source) in [
+        (node, "first", Agent),
+        (local, "second", Message),
+        (local, "third", Agent),
+    ] {
+        assert!(
+            matches!(s.reserve_worker(&c,id,"lead".into(),source).await,Err(e) if e.code=="worker_waiting")
+        );
+    }
+    drop(stop);
+    hub.until("offline", |h| !h.front.machines().online("laptop"))
+        .await;
+    held.pop();
+    local.drain_workers().await?; // no pending mail, so Poll must discard second
+    let grant = local
+        .reserve_worker(&c, "third", "lead".into(), Queued)
+        .await?;
+    local.remove_waiter("third".into()).await?;
+    let (_stop, shutdown) = watch::channel(false);
+    tokio::spawn(
+        NodeConnector::new(link.client.clone(), TestNode::new())
+            .with_status(link.connected.clone())
+            .run(shutdown),
+    );
+    hub.until("online", |h| h.front.machines().online("laptop"))
+        .await;
+    until_linked(&link, true).await;
+    drop(grant);
+    assert!(
+        matches!(local.reserve_worker(&c,"later","lead".into(),Agent).await,Err(e) if e.code=="worker_waiting")
+    );
+    let _grant = node
+        .reserve_worker(&c, "first", "lead".into(), Queued)
+        .await?;
+    let device = hub
+        .service
+        .node_devices()
+        .into_iter()
+        .find(|d| d.name == "laptop")
+        .unwrap();
+    hub.service.revoke_for_test(&device.id);
+    let _later = local
+        .reserve_worker(&c, "later", "lead".into(), Queued)
+        .await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn worker_limit_person_offline_and_capability() -> anyhow::Result<()> {
+    use workers::Source::*;
+    senate_keystore::keychain::use_fake();
+    let hub = Hub::start().await;
+    let (_, client) = hub.device(
+        "node",
+        Scopes {
+            node: true,
+            ..Default::default()
+        },
+    );
+    let link = Arc::new(node_mode::HubLink::new("studio".into(), client));
+    let front = test_front_with(&hub.dir.path().join("node"), "node", None).await;
+    let s = front.primary();
+    assert!(s.workers.hub.set(link.clone()).is_ok());
+    let c = "west".parse()?;
+    let _a = s
+        .reserve_worker(&c, "direct", "person".into(), Person)
+        .await?;
+    let _b = s
+        .reserve_worker(&c, "manual", "person".into(), ManualWake)
+        .await?;
+    assert!(
+        s.reserve_worker(&c, "agent", "lead".into(), Agent)
+            .await
+            .is_err()
+    );
+    link.connected.store(true, Ordering::SeqCst);
+    let result = link.call(&Request::Machines, true).await.result.unwrap();
+    assert_eq!(result["worker_admission"], true);
+    s.drain_workers().await?;
+    link.connected.store(false, Ordering::SeqCst);
+    assert!(
+        s.reserve_worker(&c, "agent", "lead".into(), Agent)
+            .await
+            .is_err()
+    );
+    let mut held = Vec::new();
+    for i in 0..6 {
+        held.push(
+            hub.front
+                .primary()
+                .reserve_worker(&c, &i.to_string(), "lead".into(), Agent)
+                .await?,
+        );
+    }
+    assert!(
+        hub.front
+            .primary()
+            .reserve_worker(&c, "ninth", "lead".into(), Agent)
+            .await
+            .is_err()
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+async fn queued_restore(automatic: bool) -> anyhow::Result<()> {
+    let dir = crate::testenv::short_tempdir()?;
+    let (front, _) = receiving_front_with_chair(&dir, "claude-lead").await?;
+    let shared = front.primary();
+    let c: CommitteeId = "west".parse()?;
+    let chair: SenatorName = "claude-lead".parse()?;
+    let register =
+        |shared: &Shared, id: &str, chair: SenatorName| -> anyhow::Result<SessionSelector> {
+            shared.store.upsert_session(&SessionUpsert {
+                session_id: id.into(),
+                cwd: dir.path().into(),
+                git_root: None,
+                branch: None,
+                inferred_committee: None,
+                socket: None,
+                token: None,
+                claude_pid: None,
+                transcript_path: None,
+                ancestor_pids: vec![],
+                runtime: Runtime::Claude,
+                agent: chair.clone(),
+                agent_source: if id == "worker" {
+                    AgentSource::Session
+                } else {
+                    AgentSource::Harness
+                },
+            })?;
+            shared.store.join_session(id, &c)?;
+            Ok(SessionSelector {
+                session_id: Some(id.into()),
+                claude_pid: None,
+            })
+        };
+
+    let original = register(shared, "original", chair.clone())?;
+    let worker: SenatorName = "claude-worker".parse()?;
+    register(shared, "worker", worker.clone())?;
+    shared
+        .store
+        .mark_paused(&worker, &c, chrono::Utc::now(), None)?;
+    let mut held = Vec::new();
+    for i in 0..8 {
+        held.push(
+            shared
+                .reserve_worker(&c, &i.to_string(), "lead".into(), workers::Source::Agent)
+                .await?,
+        );
+    }
+    if automatic {
+        Box::pin(shared.auto_resume_on_start()).await;
+        Box::pin(shared.auto_resume_on_start()).await;
+        let record = shared.store.auto_resume(&worker)?.unwrap();
+        assert_eq!(record.detail.as_deref(), Some("Waiting for a worker place"));
+    } else {
+        let error = Box::pin(shared.restore_inner(
+            &original,
+            &AliasName::bare(worker.clone()),
+            Default::default(),
+            None,
+            workers::RestoreCause::Direct,
+        ))
+        .await
+        .err()
+        .unwrap();
+        assert_eq!(error.code, "worker_waiting", "{error:?}");
+    }
+    let queue = shared
+        .worker_queue(&original, Some(c.clone()), None, None)
+        .await?;
+    let waiting = queue["waiting"].as_array().unwrap();
+    assert_eq!(waiting.len(), 1);
+    let id = waiting[0]["id"].as_str().unwrap();
+    shared
+        .store
+        .set_session_state("original", SessionState::Ended)?;
+    register(shared, "replacement", chair)?;
+    drop(held);
+    Box::pin(shared.drain_workers()).await?;
+    assert_eq!(shared.store.spawn_attempt(id)?.as_deref(), Some("null"));
+    if automatic {
+        let record = shared.store.auto_resume(&worker)?.unwrap();
+        assert_eq!(
+            record.outcome,
+            ipc::AutoResumeOutcome::Resumed,
+            "{record:?}"
+        );
+    }
+    assert!(shared.store.session_host("worker")?.is_some());
+    Ok(())
+}
+#[cfg(unix)]
+#[tokio::test]
+async fn worker_limit_automatic_resume_queues() -> anyhow::Result<()> {
+    queued_restore(true).await
+}
+#[cfg(unix)]
+#[tokio::test]
+async fn worker_limit_restore_after_chair_restart() -> anyhow::Result<()> {
+    queued_restore(false).await
+}
+
+#[tokio::test]
+async fn review_limit_reuse() -> anyhow::Result<()> {
+    use workers::Source::*;
+    senate_keystore::keychain::use_fake();
+    let hub = Hub::start().await;
+    let (front, link, stop) = node_daemon(&hub, &hub.dir.path().join("node")).await;
+    until_linked(&link, true).await;
+    let node = front.primary();
+    assert!(node.workers.hub.set(link.clone()).is_ok());
+    node.drain_workers().await?;
+    let local = hub.front.primary();
+    let c = "west".parse()?;
+    let mut held = Vec::new();
+    for i in 0..8 {
+        held.push(
+            local
+                .reserve_worker(&c, &i.to_string(), "lead".into(), Agent)
+                .await?,
+        );
+    }
+    for (s, id, source) in [
+        (node, "first", Agent),
+        (local, "second", Message),
+        (local, "third", Agent),
+    ] {
+        assert!(
+            matches!(s.reserve_worker(&c,id,"lead".into(),source).await,Err(e) if e.code=="worker_waiting")
+        );
+    }
+    drop(stop);
+    hub.until("offline", |h| !h.front.machines().online("laptop"))
+        .await;
+    held.pop();
+    local.drain_workers().await?; // no pending mail, so Poll must discard second
+    let grant = local
+        .reserve_worker(&c, "third", "lead".into(), Queued)
+        .await?;
+    local.remove_waiter("third".into()).await?;
+    let (_stop, shutdown) = watch::channel(false);
+    tokio::spawn(
+        NodeConnector::new(link.client.clone(), TestNode::new())
+            .with_status(link.connected.clone())
+            .run(shutdown),
+    );
+    hub.until("online", |h| h.front.machines().online("laptop"))
+        .await;
+    until_linked(&link, true).await;
+    drop(grant);
+    assert!(
+        matches!(local.reserve_worker(&c,"later","lead".into(),Agent).await,Err(e) if e.code=="worker_waiting")
+    );
+    let _grant = node
+        .reserve_worker(&c, "first", "lead".into(), Queued)
+        .await?;
+    let device = hub
+        .service
+        .node_devices()
+        .into_iter()
+        .find(|d| d.name == "laptop")
+        .unwrap();
+    hub.service.revoke_for_test(&device.id);
+    drop(_stop);
+    hub.until("offline", |h| !h.front.machines().online("laptop"))
+        .await;
+    let (new_device, _) = hub.device(
+        "laptop",
+        Scopes {
+            node: true,
+            ..Default::default()
+        },
+    );
+    assert_ne!(device.id, new_device.id);
+    let _later = local
+        .reserve_worker(&c, "later", "lead".into(), Queued)
+        .await?;
+    Ok(())
+}
+
+#[cfg(unix)]
+async fn review_limit_restore(offline: bool) -> anyhow::Result<()> {
+    let automatic = true;
+    let dir = crate::testenv::short_tempdir()?;
+    let (front, _) = receiving_front_with_chair(&dir, "claude-lead").await?;
+    let shared = front.primary();
+    let c: CommitteeId = "west".parse()?;
+    let chair: SenatorName = "claude-lead".parse()?;
+    let register =
+        |shared: &Shared, id: &str, chair: SenatorName| -> anyhow::Result<SessionSelector> {
+            shared.store.upsert_session(&SessionUpsert {
+                session_id: id.into(),
+                cwd: dir.path().into(),
+                git_root: None,
+                branch: None,
+                inferred_committee: None,
+                socket: None,
+                token: None,
+                claude_pid: None,
+                transcript_path: None,
+                ancestor_pids: vec![],
+                runtime: Runtime::Claude,
+                agent: chair.clone(),
+                agent_source: if id == "worker" {
+                    AgentSource::Session
+                } else {
+                    AgentSource::Harness
+                },
+            })?;
+            shared.store.join_session(id, &c)?;
+            Ok(SessionSelector {
+                session_id: Some(id.into()),
+                claude_pid: None,
+            })
+        };
+
+    let original = register(shared, "original", chair.clone())?;
+    let worker: SenatorName = "claude-worker".parse()?;
+    register(shared, "worker", worker.clone())?;
+    shared
+        .store
+        .mark_paused(&worker, &c, chrono::Utc::now(), None)?;
+    let mut held = Vec::new();
+    for i in 0..8 {
+        held.push(
+            shared
+                .reserve_worker(&c, &i.to_string(), "lead".into(), workers::Source::Agent)
+                .await?,
+        );
+    }
+    if offline {
+        senate_keystore::keychain::use_fake();
+        let hub = Hub::start().await;
+        let (_, client) = hub.device(
+            "node",
+            Scopes {
+                node: true,
+                ..Default::default()
+            },
+        );
+        let link = Arc::new(node_mode::HubLink::new("hub".into(), client));
+        assert!(shared.workers.hub.set(link.clone()).is_ok());
+        Box::pin(shared.auto_resume_on_start()).await;
+        let first = shared.store.auto_resume(&worker)?;
+        link.connected.store(true, Ordering::SeqCst);
+        drop(held);
+        shared.drain_workers().await?;
+        let resumed = shared
+            .store
+            .session_host("worker")?
+            .expect("reconnect alone resumes the worker");
+        Box::pin(shared.auto_resume_on_start()).await;
+        shared.drain_workers().await?;
+        assert_eq!(shared.store.session_host("worker")?, Some(resumed));
+        assert!(
+            shared.store.session_host("worker")?.is_some(),
+            "{first:?} then {:?}",
+            shared.store.auto_resume(&worker)?
+        );
+        return Ok(());
+    }
+    if automatic {
+        Box::pin(shared.auto_resume_on_start()).await;
+        Box::pin(shared.auto_resume_on_start()).await;
+        let record = shared.store.auto_resume(&worker)?.unwrap();
+        assert_eq!(record.detail.as_deref(), Some("Waiting for a worker place"));
+    } else {
+        let error = Box::pin(shared.restore_inner(
+            &original,
+            &AliasName::bare(worker.clone()),
+            Default::default(),
+            None,
+            workers::RestoreCause::Direct,
+        ))
+        .await
+        .err()
+        .unwrap();
+        assert_eq!(error.code, "worker_waiting", "{error:?}");
+    }
+    let queue = shared
+        .worker_queue(&original, Some(c.clone()), None, None)
+        .await?;
+    let waiting = queue["waiting"].as_array().unwrap();
+    assert_eq!(waiting.len(), 1);
+    let id = waiting[0]["id"].as_str().unwrap();
+    shared
+        .store
+        .set_session_state("original", SessionState::Ended)?;
+    register(shared, "replacement", chair)?;
+    drop(held);
+    drop(front);
+    let (front, _) = receiving_front_with_chair(&dir, "claude-lead").await?;
+    let shared = front.primary();
+    Box::pin(shared.auto_resume_on_start()).await;
+    Box::pin(shared.drain_workers()).await?;
+    assert_eq!(shared.store.spawn_attempt(id)?.as_deref(), Some("null"));
+    if automatic {
+        let record = shared.store.auto_resume(&worker)?.unwrap();
+        assert_eq!(
+            record.outcome,
+            ipc::AutoResumeOutcome::Resumed,
+            "{record:?}"
+        );
+    }
+    assert!(shared.store.session_host("worker")?.is_some());
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn review_limit_boot() -> anyhow::Result<()> {
+    review_limit_restore(false).await
+}
+#[cfg(unix)]
+#[tokio::test]
+async fn review_limit_offline() -> anyhow::Result<()> {
+    review_limit_restore(true).await
+}
+
+#[tokio::test]
+async fn review_limit_reconnect_to_old_control_plane() -> anyhow::Result<()> {
+    senate_keystore::keychain::use_fake();
+    let hub = Hub::start().await;
+    let (front, link, stop) = node_daemon(&hub, &hub.dir.path().join("node")).await;
+    until_linked(&link, true).await;
+    let node = front.primary();
+    assert!(node.workers.hub.set(link.clone()).is_ok());
+    node.drain_workers().await?;
+    drop(stop);
+    until_linked(&link, false).await;
+    hub.until("disconnected", |h| !h.front.machines().online("laptop"))
+        .await;
+    let c = "west".parse()?;
+    assert!(
+        node.reserve_worker(&c, "offline", "lead".into(), workers::Source::Agent)
+            .await
+            .is_err()
+    );
+    // Simulate rollback on the same authenticated endpoint. The legacy
+    // server omits the capability and refuses the unknown operation.
+    hub.front
+        .primary()
+        .workers
+        .legacy_fixture
+        .store(true, Ordering::SeqCst);
+    let (_stop, shutdown) = watch::channel(false);
+    let handler = Arc::new(node_mode::FrontNode::new(front.clone(), "studio".into()));
+    tokio::spawn(
+        NodeConnector::new(link.client.clone(), handler)
+            .with_status(link.connected.clone())
+            .run(shutdown),
+    );
+    until_linked(&link, true).await;
+    assert!(
+        link.call(&Request::Machines, true)
+            .await
+            .result
+            .unwrap()
+            .get("worker_admission")
+            .is_none()
+    );
+    let _permit = node
+        .reserve_worker(&c, "after-rollback", "lead".into(), workers::Source::Agent)
+        .await?;
+    Ok(())
+}

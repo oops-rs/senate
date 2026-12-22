@@ -468,6 +468,23 @@ impl Shared {
             }
             return Err(changed());
         };
+        let _permit = if self.worker_exempt(&target.committee, &s.agent) {
+            None
+        } else {
+            Some(
+                self.reserve_worker(
+                    &target.committee,
+                    &format!("wake-{sid}"),
+                    s.agent.to_string(),
+                    if automatic {
+                        workers::Source::Message
+                    } else {
+                        workers::Source::ManualWake
+                    },
+                )
+                .await?,
+            )
+        };
         if self.lifecycle_closing()
             || p.sleep_session.as_ref() != Some(sid)
             || p.committee != target.committee
@@ -501,6 +518,7 @@ impl Shared {
                 &AliasName::bare(s.agent.clone()),
                 HostedModel::default(),
                 Some(sid),
+                workers::RestoreCause::Direct,
             )
             .await
         }

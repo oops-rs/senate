@@ -21,6 +21,7 @@ enum CallerSession {
 
 pub(super) struct HostAuthority {
     caller_session: Option<CallerSession>,
+    pub(super) term: Option<(SenatorName, Option<EventId>)>,
     pub(super) sender: Address,
     pub(super) acted_by: Option<SenatorName>,
     committee_scope: Option<CommitteeId>,
@@ -205,10 +206,29 @@ impl Shared {
         self.authorize_spawn(selector, None).await
     }
 
+    async fn chair_term(
+        &self,
+        committee: &CommitteeId,
+    ) -> Result<Option<(SenatorName, Option<EventId>)>, IpcError> {
+        Ok(self
+            .verified_chair(committee)
+            .await?
+            .map(|name| (name, None)))
+    }
+
     pub(super) async fn authorize_spawn(
         &self,
         selector: &SessionSelector,
         remote: Option<&RemoteSpawnCaller>,
+    ) -> Result<HostAuthority, IpcError> {
+        self.authorize_spawn_inner(selector, remote, false).await
+    }
+
+    pub(super) async fn authorize_spawn_inner(
+        &self,
+        selector: &SessionSelector,
+        remote: Option<&RemoteSpawnCaller>,
+        from_queue: bool,
     ) -> Result<HostAuthority, IpcError> {
         let me = self.verified_me().await?;
         let desk = me.office.as_ref().and_then(|o| o.desk_owner()).cloned();
@@ -220,6 +240,7 @@ impl Shared {
                     && !matches!(office.kind, SenatorKind::Agent | SenatorKind::BuiltIn)
             });
             return Ok(HostAuthority {
+                term: None,
                 caller_session: None,
                 sender: Address::senior(&me.person),
                 acted_by: None,
@@ -251,6 +272,7 @@ impl Shared {
                 self.locale,
             )?;
             return Ok(HostAuthority {
+                term: None,
                 caller_session: Some(if remote.is_some() {
                     CallerSession::Remote
                 } else {
@@ -280,8 +302,15 @@ impl Shared {
             ),
             Some(RemoteSpawnCaller::A2aSecretary(_)) => unreachable!(),
             None => {
-                let session = self.resolve(selector)?;
-                if !session.is_live() {
+                let session = self.resolve_with_activity(selector, !from_queue)?;
+                if !session.is_live()
+                    && !(from_queue
+                        && self
+                            .store
+                            .sleeping_phase(&session.session_id)
+                            .map_err(internal)?
+                            == Some(ipc::Hibernation::Hibernated))
+                {
                     return Err(IpcError::new(
                         codes::NO_SESSION,
                         "the calling session is not live",
@@ -303,6 +332,7 @@ impl Shared {
                 .is_some_and(|office| office.agent_workers().any(|worker| worker == &senator))
         {
             return Ok(HostAuthority {
+                term: None,
                 caller_session: Some(caller),
                 sender: Address::Speaker,
                 acted_by: Some(senator),
@@ -318,11 +348,13 @@ impl Shared {
         let committee = committee
             .as_ref()
             .ok_or_else(|| not_hosting(self.locale, None, desk.as_ref()))?;
-        let chair = self.verified_chair(committee).await?;
+        let term = self.chair_term(committee).await?;
+        let chair = term.as_ref().map(|(name, _)| name.clone());
         if chair.as_ref() != Some(&senator) {
             return Err(not_hosting(self.locale, chair.as_ref(), desk.as_ref()));
         }
         Ok(HostAuthority {
+            term,
             caller_session: Some(caller),
             sender: Address::senator(&senator),
             acted_by: None,
@@ -444,6 +476,21 @@ impl Shared {
         order: SpawnOrder,
     ) -> Result<SpawnReply, IpcError> {
         let auth = self.authorize_host_action(selector).await?;
+        // Direct starts bypass the line, but must occupy a place even
+        // before their host registers.
+        let _direct = if !order.chair && !order.secretary {
+            Some(
+                self.reserve_worker(
+                    &order.committee,
+                    &ipc::new_spawn_attempt_id(),
+                    auth.actor(),
+                    workers::Source::Person,
+                )
+                .await?,
+            )
+        } else {
+            None
+        };
         self.spawn_authorized(&auth, order, None).await
     }
 
@@ -756,7 +803,14 @@ impl Shared {
         senator: &AliasName,
         model: HostedModel,
     ) -> Result<SpawnReply, IpcError> {
-        self.restore_inner(selector, senator, model, None).await
+        self.restore_inner(
+            selector,
+            senator,
+            model,
+            None,
+            workers::RestoreCause::Direct,
+        )
+        .await
     }
 
     pub(super) async fn restore_inner(
@@ -765,8 +819,15 @@ impl Shared {
         senator: &AliasName,
         model: HostedModel,
         waking: Option<&str>,
+        cause: workers::RestoreCause<'_>,
     ) -> Result<SpawnReply, IpcError> {
-        let auth = self.authorize_host_action(selector).await?;
+        let auth = self
+            .authorize_spawn_inner(
+                selector,
+                None,
+                matches!(cause, workers::RestoreCause::Queued(_)),
+            )
+            .await?;
         let target = self
             .resolve_restore(senator, auth.committee_scope.as_ref())
             .await?;
@@ -812,6 +873,44 @@ impl Shared {
         auth.check_target(&target.committee, false)?;
         self.check_restore_seat(&target.committee, &target.session.agent)
             .await?;
+        let _permit = if waking.is_some()
+            || (!matches!(cause, workers::RestoreCause::Queued(_))
+                && self.worker_exempt(&target.committee, &target.session.agent))
+        {
+            None
+        } else {
+            Some(
+                self.reserve_restore(
+                    selector,
+                    &auth,
+                    &target.session,
+                    &target.committee,
+                    &model,
+                    cause,
+                )
+                .await?,
+            )
+        };
+        // Admission and authority checks may need a node connection.
+        // Claim only when they succeeded, while the pause gate is held.
+        if let workers::RestoreCause::AutoResume(at) = cause {
+            let pause = self
+                .store
+                .paused(&target.session.agent)
+                .map_err(internal)?
+                .filter(|p| p.phase.is_none() && p.paused_at.timestamp_millis() == at)
+                .ok_or_else(|| IpcError::bad_request("Pause changed / 暂停记录已变更"))?;
+            if self
+                .store
+                .claim_auto_resume(&pause, chrono::Utc::now())
+                .map_err(internal)?
+                .is_some()
+            {
+                return Err(IpcError::bad_request(
+                    "Resume already claimed / 恢复请求已处理",
+                ));
+            }
+        }
         let launch_senator = target.session.agent.clone();
         // So a refusal can name the session by its alias.
         self.refresh_display_aliases().await;
@@ -1439,6 +1538,7 @@ note="review"
     fn authority(a2a_allowed: Option<&[&str]>, locale: Locale) -> HostAuthority {
         let a2a = a2a_allowed.is_some();
         HostAuthority {
+            term: None,
             caller_session: a2a.then(|| CallerSession::Local("a2a:secretary-orca".to_owned())),
             sender: Address::Speaker,
             acted_by: Some("orca".parse().unwrap()),

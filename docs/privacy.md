@@ -202,6 +202,22 @@ Use `--no-duty` to skip inference or `--duty` to provide the text yourself.
 
 ### Remote machines (experimental)
 
+Each paired compute node reports running and starting worker counts by committee
+to the control plane on its existing authenticated connection. The node also
+polls for waiting work every two seconds. Admission includes the committee,
+attempt ID, requester and operation. A wake uses the sleeping session ID.
+The control plane keeps the queue and last counts in its local state database.
+A delegated launch also sends the parent, grant, chair and prompt to the
+control plane for later filing. The launch machine keeps the launch order
+and receives the parent and grant references. The node and control plane
+advertise worker admission support during node registration and machine
+listing. The control plane binds each machine's counts and waiting work
+to the authenticated pairing ID. Poll replies include unfiled attempt IDs,
+worker names and session IDs for that node so it can report retirement of
+the specific session. Queue notices use the existing
+committee log. See [worker limits](setup.md#committee-worker-limits).
+
+
 - **Host:** a machine you pair with explicitly, on your LAN or mesh.
 - Compute nodes and paired apps announce whether they can read personal requests on the existing tunnel or app session. This flag carries no grant or request contents. A new app can reopen an empty session without the flag if an older host closes the handshake.
 - **Trigger:** `[remote] experimental = true` on the target plus an administrator's pairing. See [Remote Machines](remote-machines.md).
