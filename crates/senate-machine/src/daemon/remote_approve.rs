@@ -51,10 +51,116 @@ pub(super) struct HostedApprovalTarget {
     pub description: String,
 }
 
+const PROMPT_TIMEOUT: Duration = Duration::from_secs(15);
+
+impl Front {
+    pub(super) async fn route_chair_prompt(
+        &self,
+        session: SessionSelector,
+        seq: Seq,
+        allow: bool,
+    ) -> Reply {
+        let Some((shared, _)) = self.locate_with_activity(&session, false) else {
+            return Reply::err(self.no_session_authority(codes::NO_SESSION));
+        };
+        let proof = match shared.chair_relay(&session).await {
+            Ok(proof) => proof,
+            Err(e) => return Reply::err(e),
+        };
+        if let Some(hub) = &self.hub {
+            return hub
+                .call(
+                    &Request::ChairPrompt {
+                        session,
+                        seq,
+                        allow,
+                        relay: Some(Box::new(proof)),
+                    },
+                    true,
+                )
+                .await;
+        }
+        self.deliver_chair_prompt(&shared, proof, seq, allow)
+            .await
+            .unwrap_or_else(Reply::err)
+    }
+
+    pub(super) async fn deliver_chair_prompt(
+        &self,
+        shared: &Shared,
+        proof: ipc::ChairRelay,
+        seq: Seq,
+        allow: bool,
+    ) -> Result<Reply, IpcError> {
+        let c = &proof.committee;
+        let event = shared.fetch_event(c, seq).await?;
+        let worker = event
+            .from
+            .as_senator()
+            .filter(|_| event.meta.contains_key(meta::HOSTED_APPROVAL))
+            .ok_or_else(|| IpcError::bad_request("Expected a permission notice"))?;
+        let local = shared
+            .store
+            .hosted_approval_states()
+            .map_err(internal)?
+            .iter()
+            .any(|(_, state)| {
+                state
+                    .notices
+                    .iter()
+                    .any(|n| n.committee == *c && n.seq == Some(seq))
+            });
+        if !local
+            && let Some(node) = self.machines.find_senator_node(&AliasName {
+                committee: Some(c.clone()),
+                alias: worker.clone(),
+            })
+        {
+            // Serialize with control-plane changes while the holder verifies
+            // and consumes the exact pending prompt under its own lock.
+            let _guard = shared
+                .check_appointment(c, Some(&proof.appointment))
+                .await?;
+            return self
+                .machines
+                .call_node(
+                    &node,
+                    Request::ChairPrompt {
+                        session: SessionSelector::default(),
+                        seq,
+                        allow,
+                        relay: Some(Box::new(proof)),
+                    },
+                    (false, true),
+                    PROMPT_TIMEOUT,
+                )
+                .await;
+        }
+        Ok(wrap(shared.answer_chair_prompt(&proof, seq, allow).await))
+    }
+}
+
 impl Shared {
-    pub(super) async fn chair_prompt(
+    pub(super) async fn chair_relay(
         &self,
         selector: &SessionSelector,
+    ) -> Result<ipc::ChairRelay, IpcError> {
+        let caller = self.resolve(selector)?;
+        let committee = self.bound(&caller)?;
+        let auth = self.authorize_host_action(selector).await?;
+        let appointment = auth
+            .appointment
+            .ok_or_else(|| IpcError::new(codes::NOT_PRESIDING, "Appointed chair required"))?;
+        Ok(ipc::ChairRelay {
+            committee,
+            chair: caller.agent,
+            appointment,
+        })
+    }
+
+    pub(super) async fn answer_chair_prompt(
+        &self,
+        proof: &ipc::ChairRelay,
         seq: Seq,
         allow: bool,
     ) -> Result<ApproveSessionReply, IpcError> {
@@ -62,18 +168,27 @@ impl Shared {
             IpcError::new(
                 codes::NOT_PRESIDING,
                 self.locale.pick(
-                    "仅可回应本任期启动的执行者当前的权限提示。",
-                    "Only a pending prompt from your own worker in this term can be answered.",
+                    "仅现任获任命主席可回应本委员会执行者当前的权限提示。",
+                    "Only the current appointed chair can answer a pending prompt from this committee’s appointed workers.",
                 ),
             )
         };
-        if *selector == SessionSelector::default() {
-            return Err(denied());
-        }
-        let caller = self.resolve(selector)?;
-        let committee = self.bound(&caller)?;
-        let auth = self.authorize_host_action(selector).await?;
-        let term = auth.appointment.as_ref().ok_or_else(denied)?;
+        let committee = proof.committee.clone();
+        let auth = self
+            .authorize_spawn(
+                &SessionSelector::default(),
+                Some(&ipc::RemoteSpawnCaller::Session {
+                    senator: proof.chair.clone(),
+                    committee: Some(committee.clone()),
+                    managed_acp: false,
+                }),
+            )
+            .await?;
+        let term = auth
+            .appointment
+            .as_ref()
+            .filter(|id| **id == proof.appointment)
+            .ok_or_else(denied)?;
         let (host, state) = self
             .store
             .hosted_approval_states()
@@ -106,14 +221,13 @@ impl Shared {
             .ok_or_else(denied)?;
         if live != host
             || worker.agent != notice.agent
-            || worker.agent == caller.agent
+            || worker.agent == proof.chair
             || worker.committee() != Some(&committee)
             || self
                 .store
                 .worker_term(session, &committee, &worker.agent)
                 .map_err(internal)?
-                .as_ref()
-                != Some(term)
+                .is_none()
         {
             return Err(denied());
         }
@@ -263,7 +377,7 @@ impl Shared {
             .ok_or_else(|| IpcError::bad_request(format!("no committee is recorded for {who}")))?;
         auth.check_target(&committee, false)?;
 
-        if let Some(term) = &auth.appointment {
+        if auth.appointment.is_some() {
             let me = self.verified_me().await?;
             if !me.agents.contains(&session.agent)
                 || self.seat_is_unseated(&committee, &session.agent).await?
@@ -271,8 +385,7 @@ impl Shared {
                     .store
                     .worker_term(session_id, &committee, &session.agent)
                     .map_err(internal)?
-                    .as_ref()
-                    != Some(term)
+                    .is_none()
             {
                 return Err(IpcError::bad_request("Worker changed / 执行者已变更"));
             }

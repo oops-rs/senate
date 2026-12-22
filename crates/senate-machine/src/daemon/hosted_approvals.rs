@@ -539,7 +539,7 @@ impl Shared {
                 .flatten();
             if !chair
                 .appointment()
-                .is_some_and(|a| Some(&a.id) == term.as_ref() && a.chair != notice.agent)
+                .is_some_and(|a| term.is_some() && a.chair != notice.agent)
                 || notice.screen
             {
                 return Ok(Address::senior(&self.config.person));
@@ -826,7 +826,7 @@ impl Shared {
                 if recipient == Address::Chair
                     && self.machines.require_appointed.load(Ordering::SeqCst)
                 {
-                    body.push_str(self.locale.pick("\n本任期启动该执行者的主席可用 chair 和本提示的序号选择 allow_once 或 deny。","\nThe chair who started this worker this term can use chair with this notice’s seq and allow_once or deny."));
+                    body.push_str(self.locale.pick("\n现任获任命主席可用 chair 和本提示的序号选择 allow_once 或 deny。","\nThe current appointed chair can use chair with this notice’s seq and allow_once or deny."));
                 }
                 let mut event =
                     NewEvent::new(notice.committee.clone(), Kind::Question, sender, body)

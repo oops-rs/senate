@@ -528,7 +528,7 @@ impl Shared {
             } => wrap(on_heap(|| self.on_set_chair(&session, committee, senator, None)).await),
             Request::ChairDocket { session } => wrap(on_heap(|| self.on_chair_docket(&session)).await),
             Request::ChairLedger { session } => wrap(on_heap(|| self.on_chair_ledger(&session)).await),
-            Request::ChairPrompt {session,seq,allow} => wrap(on_heap(||self.chair_prompt(&session,seq,allow)).await),
+            Request::ChairPrompt {..} => Reply::err(IpcError::bad_request("Chair prompt requires a verified local session")),
             Request::ChairRoute {
                 session,
                 seq,

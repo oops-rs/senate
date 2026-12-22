@@ -709,6 +709,12 @@ impl Front {
             return Reply::err(refused);
         }
         match request {
+            Request::ChairPrompt {
+                session,
+                seq,
+                allow,
+                relay: None,
+            } => Box::pin(self.route_chair_prompt(session, seq, allow)).await,
             Request::NativeAuthorityCandidate { session_id } => {
                 wrap(self.pending_native_details(&session_id))
             }

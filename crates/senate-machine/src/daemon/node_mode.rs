@@ -331,6 +331,24 @@ impl NodeHandler for FrontNode {
         user_verified: bool,
         caller_is_agent: bool,
     ) -> Result<Reply, String> {
+        if let Request::ChairPrompt {
+            session,
+            seq,
+            allow,
+            relay,
+        } = request
+        {
+            if !caller_is_agent || user_verified {
+                return Err("Invalid chair relay".into());
+            }
+            return Ok(match relay {
+                None => wrap(self.front.primary().chair_relay(&session).await),
+                Some(proof) if session == SessionSelector::default() => wrap(
+                    Box::pin(self.front.primary().answer_chair_prompt(&proof, seq, allow)).await,
+                ),
+                _ => return Err("Invalid chair session".into()),
+            });
+        }
         if !node_admits(&request) {
             return Err("this request is not served for a control plane".into());
         }

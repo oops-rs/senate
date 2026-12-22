@@ -1067,20 +1067,9 @@ impl Shared {
             tokio::task::spawn_blocking(move || restore_trust(recorded, person, &cwd))
                 .await
                 .map_err(IpcError::internal)?;
-        let appointment = self
-            .store
-            .worker_term(&session.session_id, &target.committee, &session.agent)
-            .map_err(internal)?;
-        if let Some(caller) = caller_term
-            && appointment
-                .as_ref()
-                .is_some_and(|original| original != caller)
-        {
-            return Err(IpcError::bad_request(
-                "Worker belongs to an earlier term / 执行者属于先前任期",
-            ));
-        }
-        let appointment = appointment.or_else(|| caller_term.cloned());
+        // Provenance belongs to the worker. Only the caller's live term
+        // constrains a restore. Person and authorized delivery have none.
+        let appointment = caller_term.cloned();
         on_heap(|| {
             self.launch_host(
                 HostLaunch {
@@ -1676,9 +1665,6 @@ impl Shared {
         let restoring = resume.is_some();
         // agy runs its effort as part of its model's name.
         let mut folded_effort = None;
-        let _term = self
-            .check_appointment(&committee, appointment.as_ref())
-            .await?;
         let mut session_id = match runtime {
             HostedRuntime::Claude => resume.unwrap_or_else(|| uuid::Uuid::new_v4().to_string()),
             // Until its first hook names it, a new agy's session is only
@@ -1751,6 +1737,9 @@ impl Shared {
                             if delay_ms > 0 {
                                 tokio::time::sleep(Duration::from_millis(delay_ms)).await;
                             }
+                            let _guard = self
+                                .check_appointment(&committee, appointment.as_ref())
+                                .await?;
                             // The first load of the thread: it takes the
                             // review mode's settings with it.
                             match tokio::time::timeout(
@@ -1810,6 +1799,9 @@ impl Shared {
                     }
                     id
                 } else {
+                    let guard = self
+                        .check_appointment(&committee, appointment.as_ref())
+                        .await?;
                     if let Some(attempt) = attempt.as_deref_mut() {
                         attempt.begin_launch(&self.store)?;
                     }
@@ -1822,6 +1814,7 @@ impl Shared {
                         IpcError::new(codes::SERVER, "timed out creating the Codex thread")
                     })?
                     .map_err(IpcError::internal)?;
+                    drop(guard);
                     fallbacks.extend(warning);
                     let seeded =
                         tokio::time::timeout(CODEX_PUSH_TIMEOUT, server.seed_hosted_thread(&id))
@@ -1914,10 +1907,7 @@ impl Shared {
             facts.committee_file.as_deref(),
             self.convention.as_ref(),
         );
-        drop(_term);
-        let _term = self
-            .check_appointment(&committee, appointment.as_ref())
-            .await?;
+
         let mut start_terminal = |cwd: &Path| {
             // A standing order's confined run gets no outbound credentials.
             let confined = self.confines_launch(cwd).then(|| self.empty_gh_config());
@@ -1959,8 +1949,10 @@ impl Shared {
             if unnamed {
                 // A new agy names its conversation only once it runs: start
                 // it, then wait for verified conversation evidence.
+                let guard=self.check_appointment(&committee,appointment.as_ref()).await?;
                 let (child, errors) = start_terminal(&cwd)?;
                 let (ready, ack) = await_ready(child, errors).await?;
+                drop(guard);
                 process = Some(ready);
                 publication = Some(ack);
                 // Keep the hook live throughout the original deadline. A
@@ -2012,8 +2004,10 @@ impl Shared {
                 Some((generation, (delivered, reported)))
             };
             if !unnamed {
+                let guard=self.check_appointment(&committee,appointment.as_ref()).await?;
                 let (child, errors) = start_terminal(&cwd)?;
                 let (ready, ack) = await_ready(child, errors).await?;
+                drop(guard);
                 process = Some(ready);
                 publication = Some(ack);
                 if runtime == HostedRuntime::Acp {

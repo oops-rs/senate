@@ -1073,6 +1073,65 @@ impl Front {
             }
             return Ok(self.outside_at(node, request).await);
         }
+        if let Request::ChairPrompt {
+            session,
+            seq,
+            allow,
+            relay: Some(proof),
+        } = request
+        {
+            if !caller_is_agent
+                || user_verified
+                || self.hub.is_some()
+                || session == SessionSelector::default()
+            {
+                return Err("Invalid chair relay".into());
+            }
+            // Re-resolve on the authenticated originating machine. No
+            // assertion in a node request alone identifies a live chair.
+            let check = self
+                .machines
+                .call_node(
+                    node,
+                    Request::ChairPrompt {
+                        session,
+                        seq,
+                        allow,
+                        relay: None,
+                    },
+                    (false, true),
+                    CALL_TIMEOUT,
+                )
+                .await
+                .map_err(|e| e.message)?;
+            if !check.ok
+                || check
+                    .result
+                    .and_then(|v| serde_json::from_value::<ipc::ChairRelay>(v).ok())
+                    .as_ref()
+                    != Some(&proof)
+            {
+                return Err("Chair session or appointment changed".into());
+            }
+            return Ok(
+                Box::pin(self.deliver_chair_prompt(self.primary(), *proof, seq, allow))
+                    .await
+                    .unwrap_or_else(Reply::err),
+            );
+        }
+        if let Request::SetChair { session, .. } = &request {
+            if caller_is_agent
+                || session != &SessionSelector::default()
+                || (!user_verified && self.user_presence_auth)
+                || self.hub.is_some()
+            {
+                return Err("Speaker confirmation required on the control plane".into());
+            }
+            return self
+                .confirmed_chair_action(&request)
+                .await
+                .ok_or_else(|| "Chair authority is off".into());
+        }
         let admitted = match &request {
             Request::Machines | Request::Sessions | Request::Spawn { .. } => true,
             Request::Timeline { .. }

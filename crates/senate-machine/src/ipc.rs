@@ -343,6 +343,13 @@ pub enum RemoteSpawnCaller {
     A2aSecretary(SenatorName),
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChairRelay {
+    pub committee: CommitteeId,
+    pub chair: SenatorName,
+    pub appointment: EventId,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionSelector {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2870,8 +2877,11 @@ pub enum Request {
     ChairLedger {
         session: SessionSelector,
     },
-    /// Answer one recorded permission prompt from a worker this chair launched.
+    /// Answer one pending permission prompt from an appointed worker.
     ChairPrompt {
+        /// Only accepted between authenticated nodes.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        relay: Option<Box<ChairRelay>>,
         session: SessionSelector,
         seq: Seq,
         allow: bool,

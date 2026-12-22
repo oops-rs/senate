@@ -4262,6 +4262,7 @@ impl SenateMcp {
             action @ ("allow_once" | "deny") => {
                 let reply: ipc::ApproveSessionReply = self
                     .call(&Request::ChairPrompt {
+                        relay: None,
                         session: self.selector.clone(),
                         seq: Seq(p.seq.ok_or("permission notice seq required")?),
                         allow: action == "allow_once",
