@@ -138,6 +138,10 @@ pub struct DispatchIntent {
     pub item: EventId,
     pub grant: EventId,
     pub body: String,
+    /// The latest settled operation with the same item, committee and text,
+    /// when sending that work again is intended.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repeat_of: Option<EventId>,
 }
 
 impl DispatchIntent {

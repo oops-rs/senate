@@ -238,8 +238,9 @@ Keep the same `id`, item, grant and exact text across retries. If the first
 call omitted `id`, omitting it again derives the same operation. Check
 `list_grants` after losing a reply. An operation with no recorded root may
 already have sent its request. A second ID cannot take another slot for the
-same unsettled work. To deliberately repeat a settled task, set `repeat_of`
-to its operation ID. A retry repairs a missing thread note on the work item.
+same unsettled work, under this grant or another for the same committee. To
+deliberately repeat a settled task, set `repeat_of` to its latest operation
+ID. A retry repairs a missing thread note on the work item.
 
 A personal request or its delegated child confers no action approval.
 The hosting daemon remembers handover provenance across queue pruning and

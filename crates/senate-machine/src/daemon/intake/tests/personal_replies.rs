@@ -152,6 +152,7 @@ async fn personal_replies_survive_hibernation_push_restart_hook_and_revocation()
                 item: item.clone(),
                 grant: grant.id.clone(),
                 body: "review".into(),
+                repeat_of: None,
             },
             Arc::new(Allow),
         )

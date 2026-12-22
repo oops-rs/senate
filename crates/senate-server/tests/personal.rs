@@ -402,6 +402,7 @@ fn intent(grant: &SecretaryGrant, body: &str) -> DispatchIntent {
         item: EventId::new(),
         grant: grant.id.clone(),
         body: body.into(),
+        repeat_of: None,
     }
 }
 
@@ -1238,6 +1239,7 @@ async fn an_unsettled_dispatch_cannot_move_to_a_new_operation_after_restart() {
     );
     assert_eq!(rig.desk.dispatched().await.unwrap().len(), 1);
     assert_eq!(rig.roots(&at("alpha")).await.len(), 1);
+    let first = lost.operation.clone();
     assert_eq!(
         rig.desk
             .dispatch(&me, lost, Arc::new(Allow))
@@ -1246,14 +1248,27 @@ async fn an_unsettled_dispatch_cannot_move_to_a_new_operation_after_restart() {
             .slot,
         0
     );
-    assert_eq!(
+    // Settled, it still goes out again only on purpose, and each time once.
+    assert!(matches!(
         rig.desk
-            .dispatch(&me, another, Arc::new(Allow))
-            .await
-            .unwrap()
-            .slot,
-        1
-    );
+            .dispatch(&me, another.clone(), Arc::new(Allow))
+            .await,
+        Err(PersonalError::Conflict(_))
+    ));
+    let again = DispatchIntent {
+        repeat_of: Some(first),
+        ..another
+    };
+    let sent = rig.desk.dispatch(&me, again.clone(), Arc::new(Allow)).await;
+    assert_eq!(sent.unwrap().slot, 1);
+    let fork = DispatchIntent {
+        operation: EventId::new(),
+        ..again
+    };
+    assert!(matches!(
+        rig.desk.dispatch(&me, fork, Arc::new(Allow)).await,
+        Err(PersonalError::Conflict(_))
+    ));
 }
 
 struct Allow;
@@ -1452,4 +1467,65 @@ async fn sensitive_words_give_neither_root_nor_child_an_action_approval() {
         assert!(ExecutionAuthPayload::grant_of(request).is_none());
     }
     assert_eq!(rig.desk.receipts().await.unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn an_unsettled_dispatch_cannot_move_to_another_grant_of_the_same_committee() {
+    let rig = open(Arc::new(MemoryStore::new()), on()).await;
+    rig.prepare().await;
+    let [first, second] = [line("alpha", 2, 0), line("alpha", 2, 0)];
+    for grant in [&first, &second] {
+        rig.desk.issue(batch([grant.clone()])).await.unwrap();
+    }
+    let me = path(SECRETARY);
+    let lost = intent(&first, "review");
+    rig.store.replies.store(true, Ordering::SeqCst);
+    assert!(matches!(
+        rig.desk.dispatch(&me, lost.clone(), Arc::new(Allow)).await,
+        Err(PersonalError::Unknown(_))
+    ));
+    rig.desk.revoke(&first.id).await.unwrap();
+    let moved = DispatchIntent {
+        operation: EventId::new(),
+        grant: second.id.clone(),
+        ..lost.clone()
+    };
+    let result = rig.desk.dispatch(&me, moved.clone(), Arc::new(Allow)).await;
+    assert_eq!(rig.roots(&at("alpha")).await.len(), 1, "{result:?}");
+    assert!(
+        matches!(&result, Err(PersonalError::Conflict(reason)) if reason.contains(&lost.operation.to_string())),
+        "{result:?}"
+    );
+    let moved = DispatchIntent {
+        repeat_of: Some(lost.operation),
+        ..moved
+    };
+    assert!(rig.desk.dispatch(&me, moved, Arc::new(Allow)).await.is_ok());
+}
+
+#[tokio::test]
+async fn an_attempt_that_never_reached_the_log_blocks_only_while_its_grant_can_send() {
+    let rig = open(Arc::new(MemoryStore::new()), on()).await;
+    rig.prepare().await;
+    let [first, second] = [line("alpha", 2, 0), line("alpha", 2, 0)];
+    for grant in [&first, &second] {
+        rig.desk.issue(batch([grant.clone()])).await.unwrap();
+    }
+    let me = path(SECRETARY);
+    let lost = intent(&first, "review");
+    rig.store.before_append.store(true, Ordering::SeqCst);
+    assert!(matches!(
+        rig.desk.dispatch(&me, lost.clone(), Arc::new(Allow)).await,
+        Err(PersonalError::Unknown(_))
+    ));
+    let moved = DispatchIntent {
+        operation: EventId::new(),
+        grant: second.id.clone(),
+        ..lost
+    };
+    let send = || rig.desk.dispatch(&me, moved.clone(), Arc::new(Allow));
+    assert!(matches!(send().await, Err(PersonalError::Conflict(_))));
+    rig.desk.revoke(&first.id).await.unwrap();
+    assert!(send().await.is_ok());
+    assert_eq!(rig.roots(&at("alpha")).await.len(), 1);
 }

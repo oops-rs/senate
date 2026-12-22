@@ -4005,6 +4005,7 @@ async fn personal_reader_gate_rechecks_pairings_and_replaced_tunnels() {
                 item: EventId::new(),
                 grant: grant.id.clone(),
                 body: "review".into(),
+                repeat_of: None,
             },
             Arc::new(Readers(shared.clone())),
         )

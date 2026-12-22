@@ -2957,8 +2957,6 @@ pub enum Request {
     PersonalDispatch {
         session: SessionSelector,
         intent: senate_core::personal::DispatchIntent,
-        #[serde(default)]
-        repeat_of: Option<EventId>,
     },
     /// Explicit team work as this session, or as the person without a selector.
     SecretaryWork {

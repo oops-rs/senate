@@ -57,6 +57,8 @@ struct Binding {
     grant: EventId,
     slot: u32,
     digest: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    repeat_of: Option<EventId>,
 }
 
 /// Where a bound slot's request was found.
@@ -559,44 +561,67 @@ impl Personal {
             .transpose()
     }
 
-    /// Choose a free slot without reserving it until the host check passes.
-    async fn free_slot(
+    /// Send the same item and text to a committee again only when the caller
+    /// names the latest time it was sent, under any grant, and only once that
+    /// attempt is settled. Checked in the same turn as the send: after a lost
+    /// reply even the caller may no longer know which operation it used.
+    async fn refuse_duplicate(
         &self,
         grant: &SecretaryGrant,
         wanted: &Binding,
-    ) -> Result<u32, PersonalError> {
+    ) -> Result<(), PersonalError> {
+        let mut sent = Vec::new();
+        let operations = format!("{PREFIX}operation:");
+        for (_, value) in self.store.registry(&operations).await.map_err(stored)? {
+            let earlier: Binding = decode(value)?;
+            if earlier.item != wanted.item || earlier.digest != wanted.digest {
+                continue;
+            }
+            let (held, line) = self.grant(&earlier.grant).await?;
+            if held.committee != grant.committee {
+                continue;
+            }
+            let root = format!("{}{}", root_prefix(&held.id), earlier.slot);
+            let settled = self.store.registry_value(&root).await.map_err(stored)?;
+            if settled.is_none() {
+                // An ended grant cannot send any more, so the log has the answer.
+                let ended = line.line != LineState::Issued || held.expires_at <= Utc::now();
+                let found = self.find_root(&held, earlier.slot, line.since);
+                if ended && found.await?.is_none() {
+                    continue;
+                }
+                return Err(PersonalError::Conflict(format!(
+                    "unsettled dispatch: {} must repeat operation {} with the identical item, grant and text",
+                    earlier.actor, earlier.operation
+                )));
+            }
+            sent.push(earlier);
+        }
+        let latest = sent
+            .iter()
+            .map(|b| &b.operation)
+            .find(|id| !sent.iter().any(|b| b.repeat_of.as_ref() == Some(*id)));
+        if wanted.repeat_of.as_ref() == latest {
+            return Ok(());
+        }
+        Err(PersonalError::Conflict(match latest {
+            Some(id) => {
+                format!("this work was already sent, to send it again set repeat_of to {id}")
+            }
+            None => "repeat_of names no settled operation for this item and text".into(),
+        }))
+    }
+
+    /// Choose a free slot without reserving it until the host check passes.
+    async fn free_slot(&self, grant: &SecretaryGrant) -> Result<u32, PersonalError> {
         let prefix = slot_prefix(&grant.id);
-        // Check under the same turn as allocation. After a lost reply even
-        // the caller may no longer know which operation took the slot.
-        let roots = root_prefix(&grant.id);
-        let settled: std::collections::BTreeSet<_> = self
-            .store
-            .registry(&roots)
-            .await
-            .map_err(stored)?
-            .into_iter()
-            .map(|(key, _)| key)
-            .collect();
         let mut taken = std::collections::BTreeSet::new();
-        for (key, value) in self.store.registry(&prefix).await.map_err(stored)? {
+        for (key, _) in self.store.registry(&prefix).await.map_err(stored)? {
             let slot: u32 = key
                 .strip_prefix(&prefix)
                 .and_then(|s| s.parse().ok())
                 .ok_or_else(|| PersonalError::Unknown("invalid personal slot".into()))?;
             taken.insert(slot);
-            if settled.contains(&format!("{roots}{slot}")) {
-                continue;
-            }
-            let operation = decode(value)?;
-            let pending = self
-                .binding(&operation)
-                .await?
-                .ok_or_else(|| PersonalError::Unknown("missing personal operation".into()))?;
-            if pending.item == wanted.item && pending.digest == wanted.digest {
-                return Err(PersonalError::Conflict(format!(
-                    "unsettled dispatch: repeat only operation {operation} with the identical item, grant and text"
-                )));
-            }
         }
         (0..grant.max_requests)
             .find(|slot| !taken.contains(slot))
@@ -665,6 +690,7 @@ impl Personal {
             grant: intent.grant.clone(),
             slot: 0,
             digest: intent.digest(),
+            repeat_of: intent.repeat_of.clone(),
         };
         if let Some(before) = &before {
             // Settle a repeated operation from the log first: its request
@@ -696,7 +722,8 @@ impl Personal {
             ));
         }
         if before.is_none() {
-            binding.slot = self.free_slot(&grant, &binding).await?;
+            self.refuse_duplicate(&grant, &binding).await?;
+            binding.slot = self.free_slot(&grant).await?;
         }
         tokio::time::timeout(std::time::Duration::from_secs(2), check.before_send(&grant))
             .await

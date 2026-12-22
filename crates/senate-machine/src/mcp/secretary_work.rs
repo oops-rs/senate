@@ -114,8 +114,8 @@ impl SecretaryWorkParams {
                         item,
                         grant,
                         body,
+                        repeat_of,
                     },
-                    repeat_of,
                 });
             }
             "members" => SecretaryWorkOp::Members,

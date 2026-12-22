@@ -414,9 +414,7 @@ impl Front {
                     json!({"grants":grants,"operations":operations,"notice":"History only. These grants may have unused slots. Only dispatch checks current authority. A missing root means unknown. Retry only the recorded operation with identical inputs."}),
                 )
             }
-            Request::PersonalDispatch {
-                intent, repeat_of, ..
-            } => {
+            Request::PersonalDispatch { intent, .. } => {
                 let item = intent.item.clone();
                 let read = shared
                     .api
@@ -429,27 +427,6 @@ impl Front {
                 if !matches!(read,SecretaryWorkReply::History { item: found, .. } if found.id == item)
                 {
                     return Err(IpcError::bad_request("cannot read this team item"));
-                }
-                let digest = intent.digest();
-                if let Some(previous) = repeat_of
-                    && !desk
-                        .dispatched()
-                        .await
-                        .map_err(|_| IpcError::internal("cannot load personal operations"))?
-                        .iter()
-                        .any(|r| {
-                            r.actor == actor
-                                && r.item == item
-                                && r.grant == intent.grant
-                                && r.digest == digest
-                                && r.operation == *previous
-                                && r.root.is_some()
-                                && *previous != intent.operation
-                        })
-                {
-                    return Err(IpcError::bad_request(
-                        "repeat_of must name a settled operation for this item, grant and text",
-                    ));
                 }
                 check()?;
                 let guard = LocalDispatch {
@@ -667,11 +644,11 @@ mod tests {
             item: item.clone(),
             grant: grant.id.clone(),
             body: "review for beta".into(),
+            repeat_of: None,
         };
         let send = |intent| Request::PersonalDispatch {
             session: session.clone(),
             intent,
-            repeat_of: None,
         };
         for request in [list.clone(), send(intent.clone())] {
             assert!(approval_guard::requires_role_proof(&request));
@@ -819,9 +796,9 @@ mod tests {
         chair_lock.lock()?;
         let again = |body: String| Request::PersonalDispatch {
             session: session.clone(),
-            repeat_of: Some(intent.operation.clone()),
             intent: DispatchIntent {
                 operation: EventId::new(),
+                repeat_of: Some(intent.operation.clone()),
                 body,
                 ..intent.clone()
             },
