@@ -127,24 +127,24 @@ observed usage and shows compaction evidence when available.
 
 | Crate | Version | Description |
 | :--- | :--- | :--- |
-| [`senate-core`](crates/senate-core) | `0.41.0` | SINS contracts, Senate presentation, chat surfaces and product policies. |
-| [`senate-a2a`](crates/senate-a2a) | `0.41.0` | A2A v1.0 senator bridge: Agent Card discovery, JSON-RPC and SSE streaming, a per-request auth/header hook, and Senate thread <-> A2A task mapping (`senate senator a2a`). |
-| [`senate-log`](crates/senate-log) | `0.41.0` | Compatibility exports for SINS memory and SQLite stores. |
-| [`senate-server`](crates/senate-server) | `0.41.0` | HTTP/SSE transport and deployment configuration over [SINS](https://github.com/oops-rs/sins). |
-| [`senate-speaker`](crates/senate-speaker) | `0.41.0` | Built-in model session engine (actor-based via `ractor`), triage, cover generation, and task synthesis. |
-| [`senate-work`](crates/senate-work) | `0.41.0` | Containerized autonomous worker (`DockerRunner`) and GitHub Pull Request automation (`GhForge`). |
-| [`senate-markdown`](crates/senate-markdown) | `0.41.0` | Markdown as a block tree with streaming diffs, and lazy HTML and terminal rendering with syntax highlighting. |
-| [`senate-remote-admin`](crates/senate-remote-admin) | `0.41.0` | Root-owned administrator helper for remote machine authorization (experimental). |
-| [`senate-ipc`](crates/senate-ipc) | `0.41.0` | Developer-machine foundation: file paths, the local IPC transport (Unix socket / named pipe), and the HTTP/SSE client of a Senate server. |
-| [`senate-machine`](crates/senate-machine) | `0.41.0` | Developer workstation bridge daemon, local IPC protocol, hosted terminals, MCP server, and hooks. |
-| [`senate-bridge`](crates/senate-bridge) | `0.41.0` | The library behind the `senate` CLI. |
-| [`senate`](crates/senate) | `0.41.0` | The `senate` CLI: the one `senate` binary (`cargo install senate`). |
-| [`senated`](crates/senated) | `0.41.0` | Universal daemon executable (`--config`, `--machine`) and extensible assembly library (`Assembly`). |
-| [`senate-observe-protocol`](crates/senate-observe-protocol) | `0.41.0` | Observe v1 wire types, JSON Schema, and the `senate://` link grammar. |
-| [`senate-observe`](crates/senate-observe) | `0.41.0` | The read-only Observe service: grants, projection, resumable event stream, record and replay. |
-| [`senate-observe-client`](crates/senate-observe-client) | `0.41.0` | Rust client for Observe: bootstrap, resume, and reset handling. |
-| [`senate-scene`](crates/senate-scene) | `0.41.0` | The rules a scene bundle must satisfy: manifest, files, and the `.senatescene` archive. |
-| [`senate-app-core`](crates/senate-app-core) | `0.41.0` | UniFFI Rust bridge backing the native SwiftUI macOS companion app. |
+| [`senate-core`](crates/senate-core) | `0.42.0` | SINS contracts, Senate presentation, chat surfaces and product policies. |
+| [`senate-a2a`](crates/senate-a2a) | `0.42.0` | A2A v1.0 senator bridge: Agent Card discovery, JSON-RPC and SSE streaming, a per-request auth/header hook, and Senate thread <-> A2A task mapping (`senate senator a2a`). |
+| [`senate-log`](crates/senate-log) | `0.42.0` | Compatibility exports for SINS memory and SQLite stores. |
+| [`senate-server`](crates/senate-server) | `0.42.0` | HTTP/SSE transport and deployment configuration over [SINS](https://github.com/oops-rs/sins). |
+| [`senate-speaker`](crates/senate-speaker) | `0.42.0` | Built-in model session engine (actor-based via `ractor`), triage, cover generation, and task synthesis. |
+| [`senate-work`](crates/senate-work) | `0.42.0` | Containerized autonomous worker (`DockerRunner`) and GitHub Pull Request automation (`GhForge`). |
+| [`senate-markdown`](crates/senate-markdown) | `0.42.0` | Markdown as a block tree with streaming diffs, and lazy HTML and terminal rendering with syntax highlighting. |
+| [`senate-remote-admin`](crates/senate-remote-admin) | `0.42.0` | Root-owned administrator helper for remote machine authorization (experimental). |
+| [`senate-ipc`](crates/senate-ipc) | `0.42.0` | Developer-machine foundation: file paths, the local IPC transport (Unix socket / named pipe), and the HTTP/SSE client of a Senate server. |
+| [`senate-machine`](crates/senate-machine) | `0.42.0` | Developer workstation bridge daemon, local IPC protocol, hosted terminals, MCP server, and hooks. |
+| [`senate-bridge`](crates/senate-bridge) | `0.42.0` | The library behind the `senate` CLI. |
+| [`senate`](crates/senate) | `0.42.0` | The `senate` CLI: the one `senate` binary (`cargo install senate`). |
+| [`senated`](crates/senated) | `0.42.0` | Universal daemon executable (`--config`, `--machine`) and extensible assembly library (`Assembly`). |
+| [`senate-observe-protocol`](crates/senate-observe-protocol) | `0.42.0` | Observe v1 wire types, JSON Schema, and the `senate://` link grammar. |
+| [`senate-observe`](crates/senate-observe) | `0.42.0` | The read-only Observe service: grants, projection, resumable event stream, record and replay. |
+| [`senate-observe-client`](crates/senate-observe-client) | `0.42.0` | Rust client for Observe: bootstrap, resume, and reset handling. |
+| [`senate-scene`](crates/senate-scene) | `0.42.0` | The rules a scene bundle must satisfy: manifest, files, and the `.senatescene` archive. |
+| [`senate-app-core`](crates/senate-app-core) | `0.42.0` | UniFFI Rust bridge backing the native SwiftUI macOS companion app. |
 | [`senate-e2e`](crates/senate-e2e) | — | Comprehensive end-to-end integration and lifecycle verification test suite. |
 
 </details>
