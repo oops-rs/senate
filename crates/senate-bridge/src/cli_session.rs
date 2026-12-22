@@ -36,7 +36,8 @@ pub(super) struct SpawnArgs {
     /// Appoint the new senator as a secretary of the Speaker’s desk.
     #[arg(long)]
     secretary: bool,
-    /// The directory where the coding session will run.
+    /// The directory where the coding session will run. With --machine, write
+    /// an absolute path as that node does, such as /srv/app or D:\work.
     #[arg(long, default_value = ".")]
     dir: PathBuf,
     /// A first instruction for the new senator, sent once it is seated
@@ -654,6 +655,25 @@ pub(super) struct PauseSelection {
     committee: Option<CommitteeId>,
 }
 
+/// The directory a launch asks for. One already absolute on the node named by
+/// `--machine` goes there as typed: that node may run another system, and it
+/// checks the path itself. Everything else resolves here.
+fn launch_dir(dir: PathBuf, remote: bool) -> std::io::Result<PathBuf> {
+    if remote && absolute_somewhere(&dir) {
+        return Ok(dir);
+    }
+    std::path::absolute(dir)
+}
+
+/// Whether `path` is absolute on Unix or on Windows, whichever this is.
+fn absolute_somewhere(path: &std::path::Path) -> bool {
+    match path.as_os_str().as_encoded_bytes() {
+        [b'/', ..] | [b'\\', b'\\', ..] => true,
+        [drive, b':', b'/' | b'\\', ..] => drive.is_ascii_alphabetic(),
+        _ => false,
+    }
+}
+
 /// The committee `senate spawn` seats on: `--committee`; else, with
 /// `--dir` elsewhere, the one bound there; else this directory's. When
 /// `--dir` binds none, says on stderr which committee was used instead.
@@ -674,7 +694,10 @@ async fn spawn_committee(
         return committee_here(None).await;
     }
     let (paths, settings) = settings_here();
-    if let Some(committee) = binding::directory_committee(&paths, dir, &settings).await {
+    // Another system's path names nothing here to look up.
+    if dir.is_absolute()
+        && let Some(committee) = binding::directory_committee(&paths, dir, &settings).await
+    {
         return Ok(committee);
     }
     let committee = committee_here(None).await?;
@@ -1738,7 +1761,7 @@ pub(super) fn run_spawn(args: SpawnArgs, output: Output) -> anyhow::Result<()> {
     if duty.as_deref().is_some_and(|d| d.trim().is_empty()) {
         anyhow::bail!("the duty is empty");
     }
-    let dir = std::path::absolute(dir)?;
+    let dir = launch_dir(dir, machine.is_some())?;
     let paths = Paths::from_env()?;
     let rt = runtime(false)?;
     let caller = match rt.block_on(ipc::caller_session(&paths.socket())) {
@@ -2652,6 +2675,37 @@ fn a_spawn_without_a_runtime_names_the_runtimes_and_profiles() {
     );
     let zh = no_runtime(&["review".to_owned()], Locale::Zh);
     assert!(zh.contains("`senate spawn --profile review`"), "{zh}");
+}
+
+#[cfg(test)]
+#[test]
+fn a_directory_on_another_machine_is_sent_as_typed() {
+    let here = std::env::current_dir().unwrap();
+    for typed in [
+        r"D:\",
+        r"D:\work\app",
+        "d:/work",
+        r"\\host\share",
+        "/srv/app",
+    ] {
+        assert_eq!(
+            launch_dir(typed.into(), true).unwrap(),
+            PathBuf::from(typed),
+            "{typed}"
+        );
+    }
+    // A relative one still means this directory, for nodes laid out alike.
+    for (typed, meant) in [(".", here.clone()), ("app", here.join("app"))] {
+        assert_eq!(launch_dir(typed.into(), true).unwrap(), meant, "{typed}");
+    }
+    // On this machine every path follows this system's rules.
+    for typed in [r"D:\work", "app", "/srv/app"] {
+        assert_eq!(
+            launch_dir(typed.into(), false).unwrap(),
+            std::path::absolute(typed).unwrap(),
+            "{typed}"
+        );
+    }
 }
 
 #[cfg(test)]
