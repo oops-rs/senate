@@ -580,6 +580,22 @@ pub fn render_unified_inbox_with_appointments(
                         locale.pick("等待 Speaker 答复", "Awaiting the Speaker")
                     };
                     body.push_str(&format!("\n  {} · {state} · {}", card.id, card.question));
+                    for (label, items) in [
+                        (locale.pick("已完成", "Completed"), &card.completed),
+                        (locale.pick("待处理", "Pending"), &card.pending),
+                    ] {
+                        if !items.is_empty() {
+                            let names = items
+                                .iter()
+                                .map(ToString::to_string)
+                                .collect::<Vec<_>>()
+                                .join(", ");
+                            body.push_str(&format!("\n    {label} · {names}"));
+                        }
+                    }
+                    if let Some(reason) = &card.reason {
+                        body.push_str(&format!("\n    {reason}"));
+                    }
                     if let Some(alias) = &card.quoted_alias {
                         body.push_str(&format!("\n    {alias}"))
                     }

@@ -4,10 +4,10 @@ Senate keeps everything on your machine by default. It has **no telemetry, produ
 
 This page lists every network endpoint Senate itself can contact. Each one happens only because of something you ran or configured. Your coding agents (Claude Code, Codex, agy) contact their own providers as they always do; Senate does not change that.
 
-## Appointment requests (disabled)
+## Appointment requests
 
-The [appointment request interface](appointment-requests.md) is off in this
-version. When enabled, paired compute nodes would send the verified session
+With the [appointment rules](appointment-requests.md) enabled, paired
+compute nodes send the verified session
 reference, requested role, committees and optional note over their existing
 authenticated connection. The control plane checks the session identity,
 committee and status on that node and stores the request, alias, decision

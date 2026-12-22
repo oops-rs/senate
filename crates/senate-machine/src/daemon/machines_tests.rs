@@ -5245,12 +5245,46 @@ async fn appointment_on_a_node_uses_its_own_authenticated_session_and_only_the_h
             .code,
         codes::MACHINE_OFFLINE
     );
+    let prompt = hub
+        .front
+        .person_appointment(
+            ipc::AppointmentDecision::Show {
+                id: card.id.clone(),
+            },
+            false,
+            "studio",
+        )
+        .await;
+    assert!(prompt.ok);
+    let approve = hub
+        .front
+        .person_appointment(
+            ipc::AppointmentDecision::Approve {
+                id: card.id.clone(),
+            },
+            true,
+            "studio",
+        )
+        .await;
+    assert_eq!(approve.error.unwrap().code, codes::MACHINE_OFFLINE);
+    let refuse = hub
+        .front
+        .person_appointment(
+            ipc::AppointmentDecision::Refuse {
+                id: card.id.clone(),
+            },
+            true,
+            "studio",
+        )
+        .await;
+    assert!(refuse.ok, "{:?}", refuse.error);
+    assert_eq!(read().state, ipc::AppointmentState::Refused);
     assert!(!laptop.primary().store.has_appointment_table());
 }
 
 #[tokio::test]
 async fn appointment_node_person_preserves_presence() {
-    use super::super::appointments::tests::{ask, enable_fake};
+    use super::super::appointments::tests::{chair, enable_fake};
     use ipc::{AppointmentActor, AppointmentCard, AppointmentDecision as D};
     senate_keystore::keychain::use_fake();
     for checked in [true, false] {
@@ -5276,11 +5310,12 @@ async fn appointment_node_person_preserves_presence() {
                     &Request::AppointmentRelay {
                         session_id: id.into(),
                         incarnation,
-                        action: ask(),
+                        action: chair(),
                     },
                     true,
                 )
                 .await;
+            assert!(reply.ok, "{:?}", reply.error);
             serde_json::from_value::<Vec<AppointmentCard>>(reply.result.unwrap())
                 .unwrap()
                 .remove(0)
@@ -5484,4 +5519,137 @@ async fn appointed_legacy_node_request() {
             .unwrap();
         assert!(reply.ok, "{version} {:?}", reply.error);
     }
+}
+
+#[tokio::test]
+async fn appointment_sweep_skips_a_stalled_node_without_blocking_the_desk() {
+    use super::super::appointments::tests::{enable_fake, fixture_request};
+    use ipc::{AppointmentDecision as D, AppointmentState};
+    let dir = tempfile::tempdir().unwrap();
+    let front = test_front_with(dir.path(), "studio", None).await;
+    enable_fake(&front);
+    let s = front.primary();
+    let hello = || {
+        serde_json::from_value(serde_json::json!({"type":"hello","os":"macos","arch":"arm64","version":"0.41.0","reads_personal_requests":true,"reads_appointed_requests":true})).unwrap()
+    };
+    let (generation, _kick, mut down, _) = s.machines.register("first", "laptop", hello()).unwrap();
+    let mut ids = vec![];
+    for id in ["one", "two", "three"] {
+        let c = fixture_request(s, id).await;
+        let mut r = s.store.appointment(&c.id).unwrap().unwrap();
+        let who = r.requester.as_mut().unwrap();
+        who.machine = "laptop".into();
+        who.device = Some("first".into());
+        s.store.save_appointment(&r).unwrap();
+        ids.push(c.id);
+    }
+    // Another connected node has a completely full outbound queue.
+    // Both timeouts must fit into a single five-second probe interval.
+    let (_full_generation, _kick, _full_rx, _) =
+        s.machines.register("second", "full", hello()).unwrap();
+    let tx = lock(&s.machines.state).nodes["full"].down.clone();
+    while tx.try_send(vec![]).is_ok() {}
+    let blocked = fixture_request(s, "blocked").await;
+    let mut r = s.store.appointment(&blocked.id).unwrap().unwrap();
+    let who = r.requester.as_mut().unwrap();
+    who.machine = "full".into();
+    who.device = Some("second".into());
+    s.store.save_appointment(&r).unwrap();
+    let local = fixture_request(s, "local").await;
+    tokio::time::pause();
+    let sweep = s.recover_appointments();
+    tokio::pin!(sweep);
+    tokio::select! {
+        result=&mut sweep => panic!("early sweep {result:?}"),
+        msg=down.recv()=>assert!(msg.is_some()),
+    }
+    tokio::time::timeout(Duration::from_secs(1), async {
+        assert!(front.person_appointment(D::List, false, "studio").await.ok);
+        assert!(
+            front
+                .person_appointment(
+                    D::Approve {
+                        id: local.id.clone()
+                    },
+                    true,
+                    "studio"
+                )
+                .await
+                .ok
+        );
+    })
+    .await
+    .expect("a stalled machine must not hold up List or a local decision");
+    tokio::time::timeout(Duration::from_secs(6), &mut sweep)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(down.try_recv().is_err(), "only one timeout per machine");
+    assert_eq!(
+        s.store
+            .appointment(&blocked.id)
+            .unwrap()
+            .unwrap()
+            .card
+            .state,
+        AppointmentState::Open
+    );
+    assert!(lock(&s.machines.state).nodes["full"].pending.is_empty());
+    // Also cover the journal boundary after approval but before the first write.
+    let c = fixture_request(s, "approved").await;
+    let mut r = s.store.appointment(&c.id).unwrap().unwrap();
+    let who = r.requester.as_mut().unwrap();
+    who.machine = "laptop".into();
+    who.device = Some("first".into());
+    r.card.state = AppointmentState::Approved;
+    r.card.decided_by = s
+        .store
+        .appointment(&local.id)
+        .unwrap()
+        .unwrap()
+        .card
+        .decided_by;
+    r.card.decided_at = Some(chrono::Utc::now());
+    s.store.save_appointment(&r).unwrap();
+    ids.push(c.id);
+    s.machines.unregister("laptop", generation);
+    let (_generation, _kick, _down, _) =
+        s.machines.register("different", "laptop", hello()).unwrap();
+    s.recover_appointments().await.unwrap();
+    for id in ids {
+        let card = s.store.appointment(&id).unwrap().unwrap().card;
+        assert_eq!(card.state, AppointmentState::SessionEnded);
+        assert!(card.reason.unwrap().contains("device"));
+    }
+}
+
+#[tokio::test]
+async fn appointment_review_reconnects() {
+    use super::super::appointments::tests::{enable_fake, fixture_request};
+    let dir = tempfile::tempdir().unwrap();
+    let front = test_front_with(dir.path(), "studio", None).await;
+    enable_fake(&front);
+    let s = front.primary();
+    let hello = || {
+        serde_json::from_value(serde_json::json!({"type":"hello","os":"macos","arch":"arm64","version":"0.41.0","reads_personal_requests":true,"reads_appointed_requests":true})).unwrap()
+    };
+    let c = fixture_request(s, "one").await;
+    let mut r = s.store.appointment(&c.id).unwrap().unwrap();
+    let who = r.requester.as_mut().unwrap();
+    who.machine = "laptop".into();
+    who.device = Some("first".into());
+    s.store.save_appointment(&r).unwrap();
+    tokio::time::pause();
+    let sweep = s.recover_appointments();
+    tokio::pin!(sweep);
+    for _ in 0..20 {
+        let (generation, _kick, mut down, _) =
+            s.machines.register("first", "laptop", hello()).unwrap();
+        tokio::select! {
+            result=&mut sweep => return result.unwrap(),
+            msg=down.recv()=>assert!(msg.is_some()),
+        }
+        s.machines.unregister("laptop", generation);
+    }
+    panic!("sweep restarted the same probe for 20 consecutive connections");
 }

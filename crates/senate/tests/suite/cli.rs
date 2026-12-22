@@ -1433,6 +1433,7 @@ fn help_groups_the_commands_and_gives_each_one_line_when_piped() {
             "batch",
             "seat",
             "app",
+            "appointment",
             "brief",
             "proposal",
             "agenda",

@@ -601,11 +601,23 @@ pub(crate) fn thread_event(e: &Event, me: Option<&Address>, locale: Locale) -> T
 /// prompt uses Show to retrieve the winner after it leaves List.
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Enum)]
 pub enum AppointmentChoice {
+    ReviewRemoval {
+        senator: String,
+        committee: Option<String>,
+    },
     List,
-    Show { id: String },
-    Approve { id: String },
-    Refuse { id: String },
-    AllowRetry { id: String },
+    Show {
+        id: String,
+    },
+    Approve {
+        id: String,
+    },
+    Refuse {
+        id: String,
+    },
+    AllowRetry {
+        id: String,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
@@ -670,6 +682,11 @@ pub struct AppointmentView {
     pub session_id: String,
     pub machine: String,
     pub chair: bool,
+    pub removal: bool,
+    pub retained: Vec<String>,
+    pub completed: Vec<String>,
+    pub pending: Vec<String>,
+    pub reason: Option<String>,
     pub committees: Vec<String>,
     pub question: String,
     /// Separate from the original question when a chair change supersedes it.
@@ -703,6 +720,11 @@ impl From<senate_machine::ipc::AppointmentCard> for AppointmentView {
             session_id: c.session_id,
             machine: c.machine,
             chair: c.role == senate_machine::ipc::AppointmentRole::Chair,
+            removal: c.removal,
+            retained: c.retained.into_iter().map(|c| c.to_string()).collect(),
+            completed: c.completed.into_iter().map(|c| c.to_string()).collect(),
+            pending: c.pending.into_iter().map(|c| c.to_string()).collect(),
+            reason: c.reason,
             committees: c.committees.into_iter().map(|c| c.to_string()).collect(),
             question: c.question,
             chair_now: c.chair_now,

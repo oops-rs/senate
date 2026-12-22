@@ -3,12 +3,15 @@ use crate::daemon::machines::tests::test_front_with;
 
 #[derive(Default)]
 struct Ledger {
-    changes: Vec<(EventId, Change)>,
+    vacant: bool,
+    chair: Option<SenatorName>,
+    generation: Option<EventId>,
     applied: Vec<EventId>,
     managed: Vec<CommitteeId>,
     ai: bool,
     lost: bool,
     interrupted: bool,
+    stale: bool,
     drop_reply: Option<(tokio::sync::watch::Sender<bool>, Arc<tokio::sync::Notify>)>,
     removed: bool,
     unseated: bool,
@@ -26,6 +29,11 @@ fn names(ids: &[&str]) -> Vec<CommitteeId> {
 impl AppointmentGrant for Fake {
     async fn roster(&self, _: &Shared) -> Result<senate_core::api::Me, IpcError> {
         let ledger = lock(&self.0);
+        if ledger.vacant {
+            return Ok(serde_json::from_value(serde_json::json!({
+                "person":"alice","epoch":"test","office":null,"agents":["worker"],"committees":["senate"]
+            })).unwrap());
+        }
         let ai = ledger.ai;
         Ok(serde_json::from_value(serde_json::json!({
             "person":"alice","epoch":"test","office":{
@@ -33,88 +41,75 @@ impl AppointmentGrant for Fake {
                 "kind":if ai{"agent"}else{"person"}
             },
             "agents":if ledger.unseated{vec![]}else{vec!["claude","judge","worker","child","secretary"]},
-            "committees":["senate","sins","agentamer","extra","elsewhere","private"],
+            "committees":if ledger.removed{vec![]}else{vec!["senate","sins","agentamer","extra","private"]},
             "private":[{"committee":"private","private":true}]
         }))
         .unwrap())
     }
-    async fn scope(&self, _: &Shared, _: Option<&SenatorName>) -> Result<Scope, IpcError> {
-        let db = lock(&self.0);
-        Ok(Scope {
-            term: format!("term-{}", db.ai),
-            held: if db.removed {
-                vec![]
-            } else {
-                names(&["senate", "sins", "agentamer", "extra", "private", "missing"])
-            },
-
-            managed: db.managed.clone(),
+    async fn snapshot(
+        &self,
+        _: &Shared,
+        card: &Card,
+        _: Option<&Authority>,
+    ) -> Result<grant::Snapshot, IpcError> {
+        let mut db = lock(&self.0);
+        if db.lost && db.applied.contains(&card.id) {
+            db.lost = false;
+            return Err(IpcError::internal("read interrupted"));
+        }
+        let expected = match card.role {
+            Role::Chair => Expected::Chair(senate_core::ChairState {
+                chair: if db.ended { None } else { db.chair.clone() },
+                latest: None,
+            }),
+            Role::Secretary => {
+                let id = db.generation.get_or_insert_with(EventId::new).clone();
+                Expected::Secretary(senate_core::api::ScopeState {
+                    change: Some(id.clone()),
+                    appointments: db.managed.iter().map(|c| (c.clone(), id.clone())).collect(),
+                })
+            }
+        };
+        Ok(grant::Snapshot {
+            expected,
+            recorded: db.applied.contains(&card.id),
+            pending: vec![],
         })
     }
-    async fn snapshot(&self, card: &Card) -> Result<Expected, IpcError> {
-        let db = lock(&self.0);
-        Ok(Expected {
-            last: db.changes.last().map(|(id, _)| id.clone()),
-            ended: db.ended,
-            chair: if card.role == Role::Chair && !db.ended {
-                db.changes.last().and_then(|(_, c)| c.senator.clone())
-            } else {
-                None
-            },
-            managed: db.managed.clone(),
-        })
-    }
-    async fn begin(&self, _: &Shared, r: &Record) -> Result<Box<dyn Attempt>, IpcError> {
+    async fn write(
+        &self,
+        _: &Shared,
+        r: &Record,
+        _: ChairDecision,
+    ) -> Result<Vec<CommitteeId>, IpcError> {
         let disconnect = lock(&self.0).drop_reply.take();
         if let Some((stop, release)) = disconnect {
             stop.send(true).unwrap();
             release.notified().await;
-            return Err(IpcError::internal("interrupted"));
+            return Err(IpcError::new(codes::SERVER, "interrupted"));
         }
-        let db = lock(&self.0);
+        let mut db = lock(&self.0);
+        if db.stale {
+            return Err(IpcError::new(
+                senate_core::api::code::STATE_CHANGED,
+                "fixture",
+            ));
+        }
         if db.interrupted {
-            return Err(IpcError::internal("interrupted"));
+            return Err(IpcError::new(codes::SERVER, "interrupted"));
         }
-        let start = r
-            .before
-            .as_ref()
-            .unwrap()
-            .last
-            .as_ref()
-            .map_or(0, |before| {
-                db.changes.iter().position(|(id, _)| id == before).unwrap() + 1
-            });
-        let changes = db.changes[start..]
-            .iter()
-            .map(|(_, change)| change.clone())
-            .collect();
-        Ok(Box::new(FakeAttempt(self.clone(), changes)))
-    }
-}
-
-struct FakeAttempt(Fake, Vec<Change>);
-#[async_trait::async_trait]
-impl Attempt for FakeAttempt {
-    fn changes(&self) -> &[Change] {
-        &self.1
-    }
-    async fn append(&mut self, r: &Record) -> Result<bool, IpcError> {
-        let mut db = lock(&(self.0).0);
         assert!(!db.applied.contains(&r.card.id));
         db.applied.push(r.card.id.clone());
-        let by = if db.ai { "judge" } else { "alice" }.parse().unwrap();
-        db.changes.push((
-            EventId::new(),
-            Change {
-                senator: Some(r.card.senator.clone()),
-                by,
-                committees: r.approved_committees(),
-            },
-        ));
-        if db.lost {
-            return Err(IpcError::internal("reply lost"));
+        if r.card.role == Role::Chair {
+            db.chair = Some(r.card.senator.clone())
+        } else {
+            db.managed = r.approved_committees();
+            db.generation = Some(r.card.id.clone())
         }
-        Ok(true)
+        if db.lost {
+            return Err(IpcError::new(codes::SERVER, "reply lost"));
+        }
+        Ok(vec![])
     }
 }
 
@@ -187,7 +182,7 @@ pub(in crate::daemon) fn ask() -> Action {
         note: None,
     }
 }
-fn chair() -> Action {
+pub(in crate::daemon) fn chair() -> Action {
     Action::Request {
         role: Role::Chair,
         committees: names(&["senate"]),
@@ -370,14 +365,10 @@ async fn restart_before_apply_and_after_unknown_result_never_restores_a_removed_
             );
             drop(s);
             if lost {
-                lock(&fake.0).changes.push((
-                    EventId::new(),
-                    Change {
-                        senator: None,
-                        by: "alice".parse().unwrap(),
-                        committees: vec![],
-                    },
-                ))
+                let mut db = lock(&fake.0);
+                db.chair = None;
+                db.managed.clear();
+                db.generation = Some(EventId::new());
             }
             lock(&fake.0).interrupted = false;
             let (s, _) = setup(&dir, fake.clone()).await;
@@ -397,14 +388,7 @@ async fn an_intervening_change_supersedes_the_unapplied_request() {
     let c = one(&s, &who, chair()).await;
     lock(&fake.0).interrupted = true;
     one(&s, &local_person(false), answer(&c, true)).await;
-    lock(&fake.0).changes.push((
-        EventId::new(),
-        Change {
-            senator: Some("another".parse().unwrap()),
-            by: "alice".parse().unwrap(),
-            committees: c.committees,
-        },
-    ));
+    lock(&fake.0).chair = Some("another".parse().unwrap());
     lock(&fake.0).interrupted = false;
     s.recover_appointments().await.unwrap();
     assert_eq!(s.record(&c.id).unwrap().card.state, State::Superseded);
@@ -484,9 +468,9 @@ async fn feature_off_keeps_old_messages_and_stores_usable() {
     let front = Arc::new(test_front_with(dir.path(), "studio", None).await);
     let shared = front.primary();
     let who = session(shared, "run", "worker");
-    assert!(!shared.appointments.enabled());
+    assert!(!shared.appointments_enabled());
     let reply = shared.appointment_call(who, ask()).await;
-    assert!(reply.error.unwrap().message.contains("not available"));
+    assert!(reply.error.unwrap().message.contains("turned off"));
     let old: Request =
         serde_json::from_str(r#"{"op":"desk_item","committee":"senate","seq":1}"#).unwrap();
     assert!(matches!(old, Request::DeskItem { .. }));
@@ -552,14 +536,7 @@ async fn removal_without_a_new_appointment_id_also_supersedes_a_pending_write() 
         let fake = Fake::default();
         let (s, who) = setup(&dir, fake.clone()).await;
         lock(&fake.0).managed = names(&["sins"]);
-        lock(&fake.0).changes.push((
-            EventId::new(),
-            Change {
-                senator: Some("previous".parse().unwrap()),
-                by: "alice".parse().unwrap(),
-                committees: names(&["sins"]),
-            },
-        ));
+        lock(&fake.0).chair = Some("previous".parse().unwrap());
         let card = one(&s, &who, action).await;
         lock(&fake.0).interrupted = true;
         one(&s, &local_person(true), answer(&card, true)).await;
@@ -633,14 +610,7 @@ async fn chair_change_since_display_invalidates_approval() {
     let fake = Fake::default();
     let (s, who) = setup(&dir, fake.clone()).await;
     let replace = |name: &str| {
-        lock(&fake.0).changes.push((
-            EventId::new(),
-            Change {
-                senator: Some(name.parse().unwrap()),
-                by: "alice".parse().unwrap(),
-                committees: names(&["senate"]),
-            },
-        ))
+        lock(&fake.0).chair = Some(name.parse().unwrap());
     };
     replace("previous");
     let c = one(&s, &who, chair()).await;
@@ -865,4 +835,228 @@ async fn reregistration_before_the_sweep_keeps_the_same_conversation() {
     let resumed = session(&s, "run", "worker");
     s.recover_appointments().await.unwrap();
     assert_eq!(one(&s, &resumed, ask()).await, c);
+}
+
+mod real;
+
+#[tokio::test]
+async fn typed_state_changed_closes_even_if_the_snapshot_looks_unchanged() {
+    let dir = tempfile::tempdir().unwrap();
+    let fake = Fake::default();
+    let (s, who) = setup(&dir, fake.clone()).await;
+    lock(&fake.0).stale = true;
+    for action in [ask(), chair()] {
+        let card = one(&s, &who, action).await;
+        let stopped = one(&s, &local_person(true), answer(&card, true)).await;
+        assert_eq!(stopped.state, State::Superseded);
+        assert!(stopped.reason.is_some());
+        assert!(stopped.decided_by.is_some());
+    }
+    assert!(s.store.active_appointments().unwrap().is_empty());
+}
+
+#[test]
+fn older_wire_card_has_no_removals_or_progress() {
+    let mut wire = serde_json::to_value(blank_card(
+        "worker".parse().unwrap(),
+        Role::Secretary,
+        names(&["senate"]),
+    ))
+    .unwrap();
+    for k in ["retained", "completed", "pending", "removal", "reason"] {
+        wire.as_object_mut().unwrap().remove(k);
+    }
+    let old: Card = serde_json::from_value(wire).unwrap();
+    assert!(!old.removal);
+    assert!(old.retained.is_empty() && old.completed.is_empty() && old.pending.is_empty());
+    assert!(old.reason.is_none());
+}
+
+#[tokio::test]
+async fn removal_reviews_reuse_the_open_target_and_retire_stale_states() {
+    let dir = tempfile::tempdir().unwrap();
+    let fake = Fake::default();
+    let (s, _) = setup(&dir, fake.clone()).await;
+    lock(&fake.0).managed = names(&["senate"]);
+    assert!(!s.store.has_appointment_table());
+    let person = local_person(true);
+    let review = |committee| Action::Desk {
+        decision: Decision::ReviewRemoval {
+            senator: "worker".parse().unwrap(),
+            committee,
+        },
+    };
+    let (a, b) = tokio::join!(
+        one(&s, &person, review(None)),
+        one(&s, &person, review(None))
+    );
+    assert_eq!(a.id, b.id);
+    let single = one(&s, &person, review(Some("senate".parse().unwrap()))).await;
+    assert_ne!(single.id, a.id);
+    lock(&fake.0).generation = Some(EventId::new());
+    let fresh = one(&s, &person, review(None)).await;
+    assert_ne!(fresh.id, a.id);
+    assert_eq!(s.store.active_appointments().unwrap().len(), 1);
+    for id in [&a.id, &single.id] {
+        assert_eq!(s.record(id).unwrap().card.state, State::Superseded);
+    }
+    lock(&fake.0).managed.clear();
+    s.recover_appointments().await.unwrap();
+    assert_eq!(s.record(&fresh.id).unwrap().card.state, State::Superseded);
+}
+
+pub(in crate::daemon) async fn fixture_request(s: &Arc<Shared>, id: &str) -> Card {
+    one(s, &session(s, id, "worker"), chair()).await
+}
+
+#[tokio::test]
+async fn only_an_unsent_approval_expires() {
+    for lost in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let fake = Fake::default();
+        let (s, who) = setup(&dir, fake.clone()).await;
+        let c = one(&s, &who, chair()).await;
+        lock(&fake.0).lost = lost;
+        lock(&fake.0).interrupted = !lost;
+        assert_eq!(
+            one(&s, &local_person(true), answer(&c, true)).await.state,
+            State::Approved
+        );
+        let mut r = s.record(&c.id).unwrap();
+        assert!(r.sent);
+        // The crash before dispatch left the approved card without a sent marker.
+        r.sent = lost;
+        r.card.expires_at = Utc::now();
+        s.save_card(&r).unwrap();
+        lock(&fake.0).interrupted = false;
+        s.recover_appointments().await.unwrap();
+        let result = s.record(&c.id).unwrap().card;
+        assert_eq!(
+            result.state,
+            if lost { State::Applied } else { State::Expired }
+        );
+        assert!(result.reason.is_some());
+        assert_eq!(lock(&fake.0).applied.len(), usize::from(lost));
+    }
+}
+
+#[tokio::test]
+async fn review_lost_write_then_vacant_office() {
+    for action in [chair(), ask()] {
+        let dir = tempfile::tempdir().unwrap();
+        let fake = Fake::default();
+        let (s, who) = setup(&dir, fake.clone()).await;
+        let c = one(&s, &who, action).await;
+        lock(&fake.0).lost = true;
+        assert_eq!(
+            one(&s, &local_person(true), answer(&c, true)).await.state,
+            State::Approved
+        );
+        assert_eq!(lock(&fake.0).applied, vec![c.id.clone()]);
+        lock(&fake.0).vacant = true;
+        s.recover_appointments().await.unwrap();
+        let waiting = s.record(&c.id).unwrap();
+        assert!(waiting.sent);
+        if c.role == Role::Secretary {
+            assert_eq!(waiting.card.state, State::Approved);
+            assert!(waiting.card.reason.is_some());
+        } else {
+            assert_eq!(waiting.card.state, State::Applied);
+        }
+        lock(&fake.0).vacant = false;
+        s.recover_appointments().await.unwrap();
+        assert_eq!(s.record(&c.id).unwrap().card.state, State::Applied);
+        assert_eq!(lock(&fake.0).applied, vec![c.id]);
+    }
+}
+
+#[tokio::test]
+async fn review_sweep_inflight_chair() {
+    let dir = tempfile::tempdir().unwrap();
+    let fake = Fake::default();
+    let (s, who) = setup(&dir, fake.clone()).await;
+    let c = one(&s, &who, chair()).await;
+    lock(&fake.0).interrupted = true;
+    assert_eq!(
+        one(&s, &local_person(true), answer(&c, true)).await.state,
+        State::Approved
+    );
+    let mut r = s.record(&c.id).unwrap();
+    r.sent = false;
+    s.save_card(&r).unwrap();
+    let (tx, rx) = tokio::sync::watch::channel(false);
+    let release = Arc::new(tokio::sync::Notify::new());
+    lock(&fake.0).drop_reply = Some((tx, release.clone()));
+    tokio::time::pause();
+    s.recover_appointments().await.unwrap();
+    assert!(*rx.borrow() && s.record(&c.id).unwrap().sent);
+    s.store
+        .set_session_state("run", SessionState::Ended)
+        .unwrap();
+    s.recover_appointments().await.unwrap();
+    let during = s.record(&c.id).unwrap().card.state;
+    let busy = s
+        .appointment_call(local_person(true), answer(&c, true))
+        .await;
+    assert_eq!(busy.error.unwrap().code, codes::APPOINTMENT_UNKNOWN);
+    assert!(
+        tokio::time::timeout(Duration::from_secs(1), s.chair_change(&c.committees[0]))
+            .await
+            .is_err()
+    );
+    // Simulate the queued change committing after both waits expired.
+    {
+        let mut db = lock(&fake.0);
+        db.applied.push(c.id.clone());
+        db.chair = Some(c.senator.clone());
+    }
+    release.notify_one();
+    drop(s.appointments.writer.lock().await);
+    assert_eq!(
+        (during, s.record(&c.id).unwrap().card.state),
+        (State::Approved, State::Applied)
+    );
+}
+
+#[tokio::test]
+async fn review_sent_vacancy_and_return() {
+    for action in [chair(), ask()] {
+        for change in 0..3 {
+            let dir = tempfile::tempdir().unwrap();
+            let fake = Fake::default();
+            let (s, who) = setup(&dir, fake.clone()).await;
+            let c = one(&s, &who, action.clone()).await;
+            lock(&fake.0).interrupted = true;
+            let _ = one(&s, &local_person(true), answer(&c, true)).await;
+            let mut r = s.record(&c.id).unwrap();
+            assert!(r.sent && !r.recorded);
+            r.card.expires_at = Utc::now() - chrono::Duration::days(2);
+            s.save_card(&r).unwrap();
+            lock(&fake.0).interrupted = false;
+            lock(&fake.0).vacant = change == 0;
+            lock(&fake.0).ai = change == 1;
+            s.recover_appointments().await.unwrap();
+            let result = s.record(&c.id).unwrap().card;
+
+            assert_eq!(
+                result.state,
+                match (change, c.role) {
+                    (0, Role::Secretary) => State::Approved,
+                    _ => State::Expired,
+                }
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_coordinating_chair_can_still_request_an_appointment() {
+    let dir = tempfile::tempdir().unwrap();
+    let fake = Fake::default();
+    let (s, who) = setup(&dir, fake.clone()).await;
+    let Caller::Session(worker) = &who else {
+        unreachable!()
+    };
+    lock(&fake.0).chair = Some(worker.senator.clone());
+    assert_eq!(one(&s, &who, chair()).await.state, State::Open);
 }

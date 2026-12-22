@@ -1,40 +1,9 @@
-//! Omit the entire subcommand, including completions and direct parsing,
-//! until the appointment writer is available.
+//! Appointment requests and Speaker decisions. The daemon enforces the runtime switch.
 use super::*;
 use ipc::{AppointmentAction as Action, AppointmentDecision as Decision, AppointmentRole as Role};
 
-pub(super) struct Available(Commands);
-
-impl FromArgMatches for Available {
-    fn from_arg_matches(matches: &clap::ArgMatches) -> Result<Self, clap::Error> {
-        Commands::from_arg_matches(matches).map(Self)
-    }
-    fn update_from_arg_matches(&mut self, matches: &clap::ArgMatches) -> Result<(), clap::Error> {
-        self.0.update_from_arg_matches(matches)
-    }
-}
-impl Subcommand for Available {
-    fn augment_subcommands(cmd: clap::Command) -> clap::Command {
-        if ipc::APPOINTMENTS_ENABLED {
-            Commands::augment_subcommands(cmd)
-        } else {
-            cmd
-        }
-    }
-    fn augment_subcommands_for_update(cmd: clap::Command) -> clap::Command {
-        if ipc::APPOINTMENTS_ENABLED {
-            Commands::augment_subcommands_for_update(cmd)
-        } else {
-            cmd
-        }
-    }
-    fn has_subcommand(name: &str) -> bool {
-        ipc::APPOINTMENTS_ENABLED && Commands::has_subcommand(name)
-    }
-}
-
 #[derive(Subcommand)]
-enum Commands {
+pub(super) enum Commands {
     #[command(about = cli_help::locale().pick("申请或审阅任命。", "Request or review appointments."))]
     Appointment {
         #[command(subcommand)]
@@ -43,7 +12,7 @@ enum Commands {
 }
 
 #[derive(Subcommand)]
-enum Operation {
+pub(super) enum Operation {
     #[command(about = cli_help::locale().pick("申请管理委员会或担任主席。", "Manage committees or chair one."))]
     Request {
         #[arg(long, help = cli_help::locale().pick("申请担任一个委员会的主席。", "Request the chair of one committee."))]
@@ -57,6 +26,15 @@ enum Operation {
     Status {
         #[arg(help = cli_help::locale().pick("申请 ID。", "Request ID."))]
         id: EventId,
+    },
+    #[command(about=cli_help::locale().pick("撤销一个或全部委员会的秘书任命。","Remove a secretary from one committee or all committees."))]
+    Remove {
+        #[arg(help = cli_help::locale().pick("秘书的成员名。", "Senator serving as secretary."))]
+        senator: senate_core::SenatorName,
+        #[arg(required_unless_present = "all", conflicts_with = "all", help = cli_help::locale().pick("撤任的委员会。", "Committee to remove from the scope."))]
+        committee: Option<CommitteeId>,
+        #[arg(long, help = cli_help::locale().pick("撤销全部秘书任命。", "Remove this secretary from every committee."))]
+        all: bool,
     },
     #[command(about = cli_help::locale().pick("列出待处理的申请。", "List pending requests."))]
     List,
@@ -85,6 +63,11 @@ enum Operation {
 impl Operation {
     fn request(self, session: SessionSelector) -> Request {
         let action = match self {
+            Self::Remove {
+                senator, committee, ..
+            } => Action::Desk {
+                decision: Decision::ReviewRemoval { senator, committee },
+            },
             Self::Request {
                 chair,
                 committees,
@@ -120,12 +103,28 @@ impl Operation {
     }
 }
 
-pub(super) fn run(Available(Commands::Appointment { action }): Available) -> anyhow::Result<()> {
+pub(super) fn run(Commands::Appointment { action }: Commands) -> anyhow::Result<()> {
     let paths = Paths::from_env()?;
     runtime(false)?.block_on(async {
         let session = ipc::caller_selector(&paths.socket()).await?;
+        let removal = matches!(action, Operation::Remove { .. });
         let cards: Vec<ipc::AppointmentCard> =
-            daemon_call(&paths, &action.request(session)).await?;
+            daemon_call(&paths, &action.request(session.clone())).await?;
+        if removal
+            && let [card] = cards.as_slice()
+            && card.removal
+        {
+            eprintln!("{}", card.question);
+            let result: Vec<ipc::AppointmentCard> = daemon_call(
+                &paths,
+                &Operation::Approve {
+                    id: card.id.clone(),
+                }
+                .request(session),
+            )
+            .await?;
+            return print_json(&result);
+        }
         print_json(&cards)
     })
 }
@@ -134,8 +133,14 @@ pub(super) fn run(Available(Commands::Appointment { action }): Available) -> any
 mod tests {
     use super::*;
     #[test]
-    fn appointment_is_absent_and_the_future_command_preserves_session_identity() {
-        assert!(Cli::try_parse_from(["senate", "appointment", "list"]).is_err());
+    fn appointment_preserves_session_identity_and_requires_an_explicit_removal_target() {
+        assert!(Cli::try_parse_from(["senate", "appointment", "list"]).is_ok());
+        assert!(Cli::try_parse_from(["senate", "appointment", "remove", "worker"]).is_err());
+        for target in ["--all", "senate"] {
+            assert!(
+                Cli::try_parse_from(["senate", "appointment", "remove", "worker", target]).is_ok()
+            );
+        }
         let command = Commands::augment_subcommands(clap::Command::new("senate"));
         let matches = command
             .try_get_matches_from([

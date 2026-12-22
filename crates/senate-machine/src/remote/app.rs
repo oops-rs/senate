@@ -282,6 +282,7 @@ pub(crate) fn admit_with_presence(
                     decision,
                     crate::ipc::AppointmentDecision::List
                         | crate::ipc::AppointmentDecision::Show { .. }
+                        | crate::ipc::AppointmentDecision::ReviewRemoval { .. }
                 )
         }
         _ => true,

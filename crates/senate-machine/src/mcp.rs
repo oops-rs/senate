@@ -2368,14 +2368,7 @@ impl SenateMcp {
             locale: Locale::default(),
             runtime: Runtime::Claude,
             legacy_discovery: false,
-            tool_router: {
-                let mut router = Self::tool_router();
-                if !ipc::APPOINTMENTS_ENABLED {
-                    router.remove_route("request_appointment");
-                    router.remove_route("appointment");
-                }
-                router
-            },
+            tool_router: Self::tool_router(),
         }
     }
 
@@ -2642,7 +2635,7 @@ impl SenateMcp {
 
     #[tool(
         name = "request_appointment",
-        description = "Ask the Speaker to appoint this session as secretary for committees or chair for one committee. Use role secretary or chair. 申请担任所列委员会的秘书，或一个委员会的主席。"
+        description = "Ask the Speaker to add committees to this session’s secretary scope or appoint it chair of one committee. Use role secretary or chair. 申请增管委员会或担任一个委员会的主席。"
     )]
     async fn request_appointment(
         &self,
@@ -6031,9 +6024,9 @@ mod tests {
             Parameters(serde_json::from_value(value).unwrap())
         }
         assert!(
-            !mcp.tools()
+            mcp.tools()
                 .iter()
-                .any(|t| matches!(t.name.as_ref(), "appointment" | "request_appointment"))
+                .any(|t| t.name.as_ref() == "request_appointment")
         );
         let _ = mcp
             .request_appointment(p(
@@ -7638,6 +7631,7 @@ mod tests {
             [
                 "agenda",
                 "answer",
+                "appointment",
                 "ask",
                 "card",
                 "catch_up",
@@ -7661,6 +7655,7 @@ mod tests {
                 "proposal",
                 "propose_decision",
                 "receipt",
+                "request_appointment",
                 "search",
                 "secretary",
                 "secretary_cover",

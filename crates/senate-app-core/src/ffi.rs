@@ -803,29 +803,26 @@ impl AppCore {
         user_verified: bool,
     ) -> Result<Vec<reads::AppointmentView>, CoreError> {
         use reads::AppointmentChoice as C;
-        use senate_machine::ipc::{
-            APPOINTMENTS_ENABLED, AppointmentCard, AppointmentDecision as D,
-        };
-        if !APPOINTMENTS_ENABLED {
-            if matches!(choice, C::List) {
-                return Ok(vec![]);
-            }
-            return Err(CoreError::Invalid {
-                message: self
-                    .locale()
-                    .pick(
-                        "此版本暂不支持申请任命。",
-                        "Appointment requests are not available in this version.",
-                    )
-                    .into(),
-            });
-        }
+        use senate_machine::ipc::{AppointmentCard, AppointmentDecision as D};
         let parse = |id: String| {
             id.parse::<EventId>().map_err(|e| CoreError::Invalid {
                 message: e.to_string(),
             })
         };
         let decision = match choice {
+            C::ReviewRemoval { senator, committee } => D::ReviewRemoval {
+                senator: senator.parse::<senate_core::SenatorName>().map_err(|e| {
+                    CoreError::Invalid {
+                        message: e.to_string(),
+                    }
+                })?,
+                committee: committee
+                    .map(|s| s.parse::<senate_core::CommitteeId>())
+                    .transpose()
+                    .map_err(|e| CoreError::Invalid {
+                        message: e.to_string(),
+                    })?,
+            },
             C::List => D::List,
             C::Show { id } => D::Show { id: parse(id)? },
             C::Approve { id } => D::Approve { id: parse(id)? },
@@ -2294,14 +2291,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn appointment_list_stays_empty_without_contacting_a_daemon_when_disabled() {
+    fn appointment_list_requires_a_running_desk() {
         let dir = tempfile::tempdir().unwrap();
         let core = AppCore::new(Some(dir.path().display().to_string()), None).unwrap();
-        let cards = core
-            .handle
-            .block_on(core.appointment_desk(reads::AppointmentChoice::List, false))
-            .unwrap();
-        assert!(cards.is_empty());
+        assert!(
+            core.handle
+                .block_on(core.appointment_desk(reads::AppointmentChoice::List, false))
+                .is_err()
+        );
     }
 
     #[test]
