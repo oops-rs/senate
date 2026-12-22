@@ -152,7 +152,7 @@ async fn hibernation_case(handover: bool) -> anyhow::Result<()> {
     };
     desk.issue(GrantBatch {
         sources: if handover {
-            vec![source.clone()]
+            vec![source.machine.clone()]
         } else {
             vec![]
         },

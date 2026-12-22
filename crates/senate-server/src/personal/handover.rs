@@ -258,7 +258,7 @@ impl Personal {
                 && required.is_none_or(|id| id == &line.batch)
                 && line.line == LineState::Issued
                 && let Some(batch) = self.batch(&line.batch).await?
-                && batch.sources.contains(&h.source)
+                && batch.sources.contains(&h.source.machine)
                 && batch.lines.contains(grant)
                 && !self.chair_changed(grant, &mut line).await?
             {
@@ -337,7 +337,7 @@ impl Personal {
     ) -> Result<Option<SecretaryGrant>, PersonalError> {
         let id = choice.batch.as_ref().ok_or_else(denied)?;
         let batch = self.batch(id).await?.ok_or_else(denied)?;
-        if !batch.sources.contains(&choice.handover.source) {
+        if !batch.sources.contains(&choice.handover.source.machine) {
             return Err(denied());
         }
         let now = Utc::now();
@@ -675,7 +675,7 @@ impl Personal {
             || !self
                 .batch(batch)
                 .await?
-                .is_some_and(|b| b.sources.contains(&choice.handover.source))
+                .is_some_and(|b| b.sources.contains(&choice.handover.source.machine))
             || self.verify_root(&choice.review, actor).await? != choice
             || !self.accepted_answer(&choice).await?
         {

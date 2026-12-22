@@ -1775,7 +1775,7 @@ pub enum PersonalRequest {
     Issue {
         lines: Vec<PersonalLine>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
-        sources: Vec<senate_core::handover::HandoverSource>,
+        sources: Vec<String>,
     },
     Resume {
         batch: EventId,

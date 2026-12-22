@@ -1743,7 +1743,7 @@ async fn handover_is_one_question_with_a_durable_receipt() {
     let c = at("alpha");
     rig.seat(&c, "codex-backup").await;
     let mut terms = batch([line("beta", 1, 0)]);
-    terms.sources.push(outside());
+    terms.sources.push(outside().machine);
     rig.desk.issue(terms).await.unwrap();
     let send = |goal| rig.desk.handover(outside(), c.clone(), goal);
     let first = send(goal()).await.unwrap();
@@ -1775,10 +1775,10 @@ async fn handover_sources_are_immutable_and_absent_in_legacy_receipts() {
     let legacy = serde_json::to_value(&terms).unwrap();
     assert!(legacy.get("sources").is_none());
     assert_eq!(serde_json::from_value::<GrantBatch>(legacy).unwrap(), terms);
-    terms.sources.push(outside());
+    terms.sources.push(outside().machine);
     rig.desk.issue(terms.clone()).await.unwrap();
     assert_eq!(rig.desk.receipts().await.unwrap()[0].sources, terms.sources);
-    terms.sources[0].machine = "studio".into();
+    terms.sources[0] = "studio".into();
     assert!(matches!(
         rig.desk.issue(terms).await,
         Err(PersonalError::Conflict(_))
@@ -1791,7 +1791,7 @@ async fn requested(rig: &Rig) -> (SecretaryGrant, Review) {
     rig.seat(&at("alpha"), "codex-backup").await;
     let grant = line("beta", 3, 0);
     let mut terms = batch([grant.clone()]);
-    terms.sources.push(outside());
+    terms.sources.push(outside().machine);
     rig.desk.issue(terms).await.unwrap();
     let receipt = rig
         .desk
@@ -2241,7 +2241,7 @@ async fn handover_expiry_and_revocation_refuse_new_decisions() {
 async fn replacement(rig: &Rig) -> SecretaryGrant {
     let grant = line("beta", 3, 0);
     let mut terms = batch([grant.clone()]);
-    terms.sources.push(outside());
+    terms.sources.push(outside().machine);
     rig.desk.issue(terms).await.unwrap();
     grant
 }
@@ -2533,7 +2533,7 @@ async fn handover_any_revoked_line_blocks_evidence_before_and_after_expiry() {
     rig.seat(&at("alpha"), "codex-backup").await;
     let other = line("alpha", 2, 0);
     let mut terms = batch([line("beta", 3, 0), other.clone()]);
-    terms.sources.push(outside());
+    terms.sources.push(outside().machine);
     rig.desk.issue(terms).await.unwrap();
     let receipt = rig
         .desk

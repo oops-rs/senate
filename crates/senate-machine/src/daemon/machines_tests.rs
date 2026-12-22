@@ -3981,10 +3981,7 @@ async fn personal_reader_gate_rechecks_pairings_and_replaced_tunnels() {
         max_children: 0,
     };
     desk.issue(GrantBatch {
-        sources: vec![senate_core::handover::HandoverSource {
-            machine: "laptop".into(),
-            session: external.clone(),
-        }],
+        sources: vec!["laptop".into()],
         id: EventId::new(),
         confirmed_at: chrono::Utc::now(),
         lines: vec![grant.clone()],

@@ -288,13 +288,9 @@ impl Personal {
             return invalid("a confirmation covers 1 to 20 grants");
         }
         if batch.sources.iter().enumerate().any(|(i, s)| {
-            s.machine.trim().is_empty()
-                || s.machine.chars().any(char::is_control)
-                || !s.session.is_session_name()
-                || batch.sources[..i].contains(s)
-                || batch.lines.iter().any(|g| g.secretary == s.session)
+            s.trim().is_empty() || s.chars().any(char::is_control) || batch.sources[..i].contains(s)
         }) {
-            return invalid("Invalid or duplicate outside session / 外部会话无效或重复");
+            return invalid("Invalid or duplicate machine / 机器无效或重复");
         }
         let owner = self.person()?.into_name();
         let now = Utc::now();

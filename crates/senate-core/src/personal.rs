@@ -23,7 +23,7 @@ pub const MAX_LINES: usize = 20;
 #[serde(deny_unknown_fields)]
 pub struct GrantBatch {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub sources: Vec<crate::handover::HandoverSource>,
+    pub sources: Vec<String>,
     pub id: EventId,
     pub confirmed_at: DateTime<Utc>,
     pub lines: Vec<SecretaryGrant>,
@@ -118,7 +118,7 @@ pub enum Standing {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GrantReceipt {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub sources: Vec<crate::handover::HandoverSource>,
+    pub sources: Vec<String>,
     pub batch: EventId,
     pub grant: SecretaryGrant,
     pub line: LineState,

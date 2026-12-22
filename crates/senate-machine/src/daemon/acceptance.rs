@@ -6,8 +6,8 @@ use senate_core::{
     RosterConfig, SeatedAgent,
     conference::{InviteDelivery, KeyedConference, KeyedOutcome},
     handover::{
-        self, Decision, Goal, HandoverReceipt, HandoverSource, HandoverState, HandoverStatus,
-        Progress, Review, ReviewReceipt,
+        self, Decision, Goal, HandoverReceipt, HandoverState, HandoverStatus, Progress, Review,
+        ReviewReceipt,
     },
     personal::{DispatchIntent, DispatchReceipt, PersonalPolicy},
     secretary_work::{
@@ -545,16 +545,11 @@ async fn scenario(faults: bool) -> anyhow::Result<(Duration, Vec<Counts>)> {
         )
         .await?;
     metrics.mark("appointment");
-    let allowed = HandoverSource {
-        machine: "laptop".into(),
-        session: outside(A),
-    };
+    let allowed = "laptop".to_owned();
     let (plan, table) = front
         .plan_personal(&lines, std::slice::from_ref(&allowed), "rehearsal")
         .await?;
-    assert!(
-        table.contains(&allowed.session.to_string()) && !table.contains(&outside(B).to_string())
-    );
+    assert!(table.contains(&allowed));
     let grants = front.issue_personal(plan).await?;
     assert_eq!(grants.len(), 3);
     let desk = shared.personal.as_ref().unwrap();

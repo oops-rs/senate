@@ -230,7 +230,7 @@ impl Front {
     pub(super) async fn plan_personal(
         &self,
         lines: &[PersonalLine],
-        sources: &[senate_core::handover::HandoverSource],
+        sources: &[String],
         requester: &str,
     ) -> Result<(Plan, String), IpcError> {
         self.personal_desk()?;
@@ -288,43 +288,18 @@ impl Front {
         }
         let machine = crate::remote::local_machine_name(&Paths::new(&shared.home));
         let mut context = requester.to_string();
-        if !sources.is_empty() {
-            let mut sessions = shared.session_rows(false, None).await?;
-            self.merge_node_sessions(&mut sessions, false);
-            for (index, source) in sources.iter().enumerate() {
-                if !source.session.is_session_name()
-                    || sources[..index].contains(source)
-                    || sessions
-                        .rows
-                        .iter()
-                        .any(|row| row.primary == source.session)
-                    || batch.lines.iter().any(|g| g.secretary == source.session)
-                {
-                    return Err(invalid(
-                        "Expected a unique outside session / 请指定唯一的外部会话",
-                    ));
-                }
-                let mut matches = sessions
-                    .local_rows
-                    .iter()
-                    .filter(|r| r.primary == source.session);
-                let row = matches
-                    .next()
-                    .filter(|r| {
-                        matches.next().is_none()
-                            && r.machine.as_deref().unwrap_or(self.machines.local())
-                                == source.machine
-                            && agent::session_name(r.runtime, &r.session_id) == source.session
-                    })
-                    .ok_or_else(|| {
-                        invalid("Unknown or ambiguous outside session / 未知或不唯一的外部会话")
-                    })?;
-                context.push_str(&format!(
-                    "\n{} {:?} / {} / {:?}",
-                    shared.locale.pick("交办来源", "Handover source"),
-                    source.machine,
-                    source.session,
-                    row.dir
+        for (i, source) in sources.iter().enumerate() {
+            if sources[..i].contains(source)
+                || (source != self.machines.local()
+                    && !self.machines.machines().iter().any(|m| &m.name == source))
+            {
+                return Err(invalid("Unknown or duplicate machine / 机器未知或重复"));
+            }
+            for line in &batch.lines {
+                let secretary = &line.secretary;
+                context.push_str(&shared.locale.pick(
+                    format!("\n{source} 上以你的账户运行的程序可以向 {secretary} 交办目标并读取结果。"),
+                    format!("\nPrograms on {source} under your account may hand goals to {secretary} and read the results."),
                 ));
             }
         }
@@ -708,22 +683,13 @@ mod tests {
             &ops,
         )
         .unwrap();
-        let outside = senate_core::handover::HandoverSource {
-            machine: front.machines.local().to_owned(),
-            session: "codex-external".parse().unwrap(),
-        };
+        let outside = front.machines.local().to_owned();
         assert!(
             front
-                .plan_personal(&[line()], std::slice::from_ref(&outside), "fixture")
+                .plan_personal(&[line()], &["missing".into()], "fixture")
                 .await
                 .is_err()
         );
-        let external = SessionUpsert {
-            session_id: "external".into(),
-            agent: outside.session.clone(),
-            ..native.clone()
-        };
-        store.upsert_session(&external).unwrap();
         let (plan, table) = front
             .plan_personal(&[line()], std::slice::from_ref(&outside), "fixture")
             .await
@@ -733,9 +699,8 @@ mod tests {
             std::slice::from_ref(&outside)
         );
         assert!(
-            table.contains("codex-external")
-                && table.contains(&outside.machine)
-                && table.contains(&home.path().display().to_string())
+            table.contains(&outside)
+                && (table.contains("under your account") || table.contains("你的账户"))
         );
         for mode in [1, 2, 3, 0] {
             let lines = vec![line()];
