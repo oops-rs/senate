@@ -2317,13 +2317,39 @@ async fn session_approve_never_answers_another_claude_request() {
         .unwrap_err();
     assert!(error.to_string().contains("Nothing was typed"), "{error}");
     let next = session_prompt(&h, &launch.session_id).await.unwrap();
-    approve_prompt(&h, &launch, Decision::Deny, next.notice_id)
+    approve_prompt(&h, &launch, Decision::Deny, next.notice_id.clone())
         .await
         .unwrap();
     eventually("only the new one was answered", WAIT, || {
         (keys() == "13").then_some(())
     })
     .await;
+    let error = approve_prompt(&h, &launch, Decision::Allow, next.notice_id)
+        .await
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("no permission prompt"),
+        "{error}"
+    );
+
+    // A request saved before Senate kept all that are open. It may still be
+    // the one on the screen when the next one comes.
+    hook("PermissionRequest", "echo before-upgrade").await;
+    let db = rusqlite::Connection::open(h.paths.state_db()).unwrap();
+    db.busy_timeout(WAIT).unwrap();
+    let changed = db
+        .execute(
+            "UPDATE hosted_approvals SET state = json_remove(state, '$.claude_open')",
+            [],
+        )
+        .unwrap();
+    assert_eq!(changed, 1);
+    hook("PermissionRequest", "echo after-upgrade").await;
+    let error = approve_session(&h, &launch, Decision::Allow)
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("Nothing was typed"), "{error}");
+    assert_eq!(keys(), "13");
     terminal.stop();
     h.stop().await;
 }

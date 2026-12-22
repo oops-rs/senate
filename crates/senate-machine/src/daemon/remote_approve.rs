@@ -224,7 +224,8 @@ impl Shared {
                 else {
                     // No hook told of a prompt: only the folder trust
                     // dialog at startup, which the host recognizes itself.
-                    if expected.is_some() {
+                    // Never what a person shown a permission prompt answers.
+                    if expected.is_some() || notice.is_some() {
                         return Err(self.nothing_pending(&host_id, &session));
                     }
                     self.answer_trust(&host_id, &session, decision).await?;
