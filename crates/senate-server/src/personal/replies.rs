@@ -34,6 +34,13 @@ struct RootState {
 
 impl RootState {
     fn change(&mut self, event: &Event) -> Option<ReplyChange> {
+        // What the secretary itself wrote is no news to it, but its status
+        // is still what a later one is compared with.
+        let own = event.from == Address::senator(&self.reminder.to);
+        self.changed(event).filter(|_| !own)
+    }
+
+    fn changed(&mut self, event: &Event) -> Option<ReplyChange> {
         if event.kind == Kind::Answer {
             return Some(ReplyChange::Answer);
         }
@@ -200,7 +207,8 @@ impl Replies {
         desk: &Personal,
         agents: &[SenatorName],
     ) -> Result<Vec<PersonalReply>, PersonalError> {
-        if !desk.policy.enabled || agents.is_empty() {
+        // Not tied to the switch: work already sent is still answered.
+        if agents.is_empty() {
             return Ok(vec![]);
         }
         let mut cache = self.index.lock().await;

@@ -1094,3 +1094,40 @@ async fn personal_replies_find_uncertain_dispatch_and_retry_only_the_failed_writ
     assert!(rig.desk.replies(&agents).await.unwrap().is_empty());
     assert!(rig.desk.claim_reply(&reply, None).await.unwrap().is_none());
 }
+
+#[tokio::test]
+async fn personal_replies_skip_the_secretarys_own_words_and_outlive_the_switch() {
+    let inner: Arc<dyn LogStore> = Arc::new(MemoryStore::new());
+    let agents = [path(SECRETARY)];
+    let root = {
+        let rig = open(inner.clone(), on()).await;
+        rig.prepare().await;
+        let grant = line("alpha", 1, 0);
+        rig.desk.issue(batch([grant.clone()])).await.unwrap();
+        let root = rig
+            .desk
+            .dispatch(&agents[0], intent(&grant, "review"))
+            .await
+            .unwrap();
+        let own = NewEvent::new(
+            root.committee.clone(),
+            Kind::Answer,
+            agent_addr(SECRETARY),
+            "one more detail",
+        )
+        .in_thread(root.root);
+        rig.running.admin().unwrap().append(own).await.unwrap();
+        assert!(rig.desk.replies(&agents).await.unwrap().is_empty());
+        rig.running.shutdown().await.unwrap();
+        root
+    };
+    // Work already sent is still answered after new dispatches are off.
+    let rig = open(inner, PersonalPolicy::default()).await;
+    rig.change(&root, Kind::Answer, None).await;
+    tokio::task::yield_now().await;
+    let found = rig.desk.replies(&agents).await.unwrap();
+    assert_eq!(
+        found.iter().map(|r| r.change).collect::<Vec<_>>(),
+        [ReplyChange::Answer]
+    );
+}
