@@ -588,7 +588,10 @@ async fn revoking_ends_unused_and_outstanding_work_and_tells_the_log() {
         .unwrap();
     let ended = rig.desk.revoke(&used.id).await.unwrap();
     assert_eq!(ended.standing, Standing::Revoked);
-    assert_eq!(ended.root_events, [sent.event.clone()]);
+    assert_eq!(
+        ended.root_events.as_slice(),
+        std::slice::from_ref(&sent.event)
+    );
     let mut old = serde_json::to_value(&ended).unwrap();
     old.as_object_mut().unwrap().remove("root_events");
     let legacy: senate_core::personal::GrantReceipt = serde_json::from_value(old).unwrap();
