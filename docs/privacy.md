@@ -211,8 +211,10 @@ A delegated launch also sends the parent, grant, chair and prompt to the
 control plane for later filing. The launch machine keeps the launch order
 and receives the parent and grant references. The node and control plane
 advertise worker admission support during node registration and machine
-listing. Poll replies include unfiled attempt IDs and worker names for
-that node so it can report retired workers. Queue notices use the existing
+listing. The control plane binds each machine's counts and waiting work
+to the authenticated pairing ID. Poll replies include unfiled attempt IDs,
+worker names and session IDs for that node so it can report retirement of
+the specific session. Queue notices use the existing
 committee log. See [worker limits](setup.md#committee-worker-limits).
 
 

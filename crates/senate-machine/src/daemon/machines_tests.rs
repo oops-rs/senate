@@ -4949,6 +4949,145 @@ async fn review_limit_reuse() -> anyhow::Result<()> {
     Ok(())
 }
 
+#[cfg(unix)]
+async fn review_limit_restore(offline: bool) -> anyhow::Result<()> {
+    let automatic = true;
+    let dir = crate::testenv::short_tempdir()?;
+    let (front, _) = receiving_front_with_chair(&dir, "claude-lead").await?;
+    let shared = front.primary();
+    let c: CommitteeId = "west".parse()?;
+    let chair: SenatorName = "claude-lead".parse()?;
+    let register =
+        |shared: &Shared, id: &str, chair: SenatorName| -> anyhow::Result<SessionSelector> {
+            shared.store.upsert_session(&SessionUpsert {
+                session_id: id.into(),
+                cwd: dir.path().into(),
+                git_root: None,
+                branch: None,
+                inferred_committee: None,
+                socket: None,
+                token: None,
+                claude_pid: None,
+                transcript_path: None,
+                ancestor_pids: vec![],
+                runtime: Runtime::Claude,
+                agent: chair.clone(),
+                agent_source: if id == "worker" {
+                    AgentSource::Session
+                } else {
+                    AgentSource::Harness
+                },
+            })?;
+            shared.store.join_session(id, &c)?;
+            Ok(SessionSelector {
+                session_id: Some(id.into()),
+                claude_pid: None,
+            })
+        };
+
+    let original = register(shared, "original", chair.clone())?;
+    let worker: SenatorName = "claude-worker".parse()?;
+    register(shared, "worker", worker.clone())?;
+    shared
+        .store
+        .mark_paused(&worker, &c, chrono::Utc::now(), None)?;
+    let mut held = Vec::new();
+    for i in 0..8 {
+        held.push(
+            shared
+                .reserve_worker(&c, &i.to_string(), "lead".into(), workers::Source::Agent)
+                .await?,
+        );
+    }
+    if offline {
+        senate_keystore::keychain::use_fake();
+        let hub = Hub::start().await;
+        let (_, client) = hub.device(
+            "node",
+            Scopes {
+                node: true,
+                ..Default::default()
+            },
+        );
+        let link = Arc::new(node_mode::HubLink::new("hub".into(), client));
+        assert!(shared.workers.hub.set(link.clone()).is_ok());
+        Box::pin(shared.auto_resume_on_start()).await;
+        let first = shared.store.auto_resume(&worker)?;
+        link.connected.store(true, Ordering::SeqCst);
+        drop(held);
+        shared.drain_workers().await?;
+        let resumed = shared
+            .store
+            .session_host("worker")?
+            .expect("reconnect alone resumes the worker");
+        Box::pin(shared.auto_resume_on_start()).await;
+        shared.drain_workers().await?;
+        assert_eq!(shared.store.session_host("worker")?, Some(resumed));
+        assert!(
+            shared.store.session_host("worker")?.is_some(),
+            "{first:?} then {:?}",
+            shared.store.auto_resume(&worker)?
+        );
+        return Ok(());
+    }
+    if automatic {
+        Box::pin(shared.auto_resume_on_start()).await;
+        Box::pin(shared.auto_resume_on_start()).await;
+        let record = shared.store.auto_resume(&worker)?.unwrap();
+        assert_eq!(record.detail.as_deref(), Some("Waiting for a worker place"));
+    } else {
+        let error = Box::pin(shared.restore_inner(
+            &original,
+            &AliasName::bare(worker.clone()),
+            Default::default(),
+            None,
+            workers::RestoreCause::Direct,
+        ))
+        .await
+        .err()
+        .unwrap();
+        assert_eq!(error.code, "worker_waiting", "{error:?}");
+    }
+    let queue = shared
+        .worker_queue(&original, Some(c.clone()), None, None)
+        .await?;
+    let waiting = queue["waiting"].as_array().unwrap();
+    assert_eq!(waiting.len(), 1);
+    let id = waiting[0]["id"].as_str().unwrap();
+    shared
+        .store
+        .set_session_state("original", SessionState::Ended)?;
+    register(shared, "replacement", chair)?;
+    drop(held);
+    drop(front);
+    let (front, _) = receiving_front_with_chair(&dir, "claude-lead").await?;
+    let shared = front.primary();
+    Box::pin(shared.auto_resume_on_start()).await;
+    Box::pin(shared.drain_workers()).await?;
+    assert_eq!(shared.store.spawn_attempt(id)?.as_deref(), Some("null"));
+    if automatic {
+        let record = shared.store.auto_resume(&worker)?.unwrap();
+        assert_eq!(
+            record.outcome,
+            ipc::AutoResumeOutcome::Resumed,
+            "{record:?}"
+        );
+    }
+    assert!(shared.store.session_host("worker")?.is_some());
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn review_limit_boot() -> anyhow::Result<()> {
+    review_limit_restore(false).await
+}
+#[cfg(unix)]
+#[tokio::test]
+async fn review_limit_offline() -> anyhow::Result<()> {
+    review_limit_restore(true).await
+}
+
 #[tokio::test]
 async fn review_limit_reconnect_to_old_control_plane() -> anyhow::Result<()> {
     senate_keystore::keychain::use_fake();

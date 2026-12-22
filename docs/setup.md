@@ -566,7 +566,14 @@ and control plane restarts. A disconnected node cannot grant agent starts
 or message wakes. A person's own start or wake counts locally and appears
 in the next report. To release a permanently retired machine's places,
 stop its hosts and revoke its pairing. This also removes its waiting work
-and saved delegated tasks.
+and saved delegated tasks. Pairing another device under the same name
+starts with an empty queue and count. Each time a node reconnects, it
+checks whether the control plane supports worker limits.
+
+If a node starts before the control plane is reachable, automatic resume
+waits for the connection. It retries only sessions that still have their
+original startup pause. A worker going to sleep counts while its host
+is still running.
 
 New agent starts, restores, automatic resumes and message wakes share one
 line in arrival order. A waiting reply includes the attempt ID, position,

@@ -54,6 +54,8 @@ pub(super) struct Workers {
     pub(super) legacy_fixture: std::sync::atomic::AtomicBool,
     pub(super) hub: std::sync::OnceLock<Arc<node_mode::HubLink>>,
     serial: tokio::sync::Mutex<Connection>,
+    // Only pauses observed during startup are eligible on reconnect.
+    deferred: Mutex<BTreeMap<SenatorName, crate::state::Paused>>,
     starting: Mutex<Counts>,
     ledger: Mutex<Option<Ledger>>,
 }
@@ -65,6 +67,10 @@ struct Connection {
 }
 
 impl Workers {
+    pub(super) fn defer_resume(&self, pause: &crate::state::Paused) {
+        lock(&self.deferred).insert(pause.agent.clone(), pause.clone());
+    }
+
     pub(super) async fn reconnect(&self) {
         // Serialize with in-flight probes so a late answer from the old
         // tunnel cannot set the capability for its successor.
@@ -1042,7 +1048,17 @@ impl Shared {
                 "Automatic resume disabled or pause changed / 自动恢复已关闭或暂停记录已变更",
             ));
         }
-        let id = retry.map_or_else(|| format!("restore-{}", EventId::new()), |r| r.id.clone());
+        // A lost reply may have queued the pause already. Reuse the
+        // same ID on reconnect and after a restart.
+        let id = match (retry, automatic_pause) {
+            (Some(saved), _) => saved.id.clone(),
+            (None, Some(at)) => format!("restore-auto-{}-{at}", session.agent),
+            _ => format!("restore-{}", EventId::new()),
+        };
+        let mut claim = retry
+            .map(serde_json::to_string)
+            .transpose()
+            .map_err(IpcError::internal)?;
         if !person && retry.is_none() {
             let intent = Restore {
                 id: id.clone(),
@@ -1062,6 +1078,11 @@ impl Shared {
                     chrono::Utc::now().timestamp_millis() + 7 * 86_400_000,
                 )
                 .map_err(internal)?;
+            // A lost queue reply may race a poll for this same pause.
+            // Both paths must consume the same saved intent before launch.
+            if automatic_pause.is_some() {
+                claim = Some(record);
+            }
         }
         let permit = self
             .reserve_worker(
@@ -1077,17 +1098,15 @@ impl Shared {
                 },
             )
             .await?;
-        if let Some(intent) = retry {
-            let record = serde_json::to_string(intent).map_err(IpcError::internal)?;
-            if !self
+        if let Some(record) = claim
+            && !self
                 .store
                 .advance_spawn_attempt(&id, &record, "null")
                 .map_err(internal)?
-            {
-                return Err(IpcError::bad_request(
-                    "Restore already claimed / 恢复请求已处理",
-                ));
-            }
+        {
+            return Err(IpcError::bad_request(
+                "Restore already claimed / 恢复请求已处理",
+            ));
         }
         Ok(permit)
     }
@@ -1150,6 +1169,12 @@ impl Shared {
 
     pub(super) async fn drain_workers(&self) -> Result<(), IpcError> {
         let poll = self.admission(Action::Poll).await?;
+        let deferred = std::mem::take(&mut *lock(&self.workers.deferred));
+        for pause in deferred.into_values() {
+            if self.store.paused(&pause.agent).map_err(internal)?.as_ref() == Some(&pause) {
+                on_heap(|| self.resume_startup_pause(&pause)).await;
+            }
+        }
         if !poll.unfiled.is_empty() {
             // Only the worker's own machine can confirm retirement.
             // A stopped session with a resumable record still owns its task.

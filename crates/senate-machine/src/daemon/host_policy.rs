@@ -891,6 +891,26 @@ impl Shared {
                 .await?,
             )
         };
+        // Admission and authority checks may need a node connection.
+        // Claim only when they succeeded, while the pause gate is held.
+        if let workers::RestoreCause::AutoResume(at) = cause {
+            let pause = self
+                .store
+                .paused(&target.session.agent)
+                .map_err(internal)?
+                .filter(|p| p.phase.is_none() && p.paused_at.timestamp_millis() == at)
+                .ok_or_else(|| IpcError::bad_request("Pause changed / 暂停记录已变更"))?;
+            if self
+                .store
+                .claim_auto_resume(&pause, chrono::Utc::now())
+                .map_err(internal)?
+                .is_some()
+            {
+                return Err(IpcError::bad_request(
+                    "Resume already claimed / 恢复请求已处理",
+                ));
+            }
+        }
         let launch_senator = target.session.agent.clone();
         // So a refusal can name the session by its alias.
         self.refresh_display_aliases().await;
