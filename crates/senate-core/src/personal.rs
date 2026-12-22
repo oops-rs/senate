@@ -112,6 +112,10 @@ pub struct GrantReceipt {
     pub bound: u32,
     /// Bound slots whose request is known to be in the log.
     pub submitted: u32,
+    /// Known request ids for invalidating outstanding delivery permits.
+    /// Older receipts lack this history. Never use it as authorization.
+    #[serde(default)]
+    pub root_events: Vec<EventId>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

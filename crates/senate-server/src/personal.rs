@@ -307,7 +307,13 @@ impl Personal {
             .await
             .map_err(stored)?
             .len();
-        let submitted = self.roots(&grant.id).await?.len();
+        let mut root_events: Vec<_> = self
+            .roots(&grant.id)
+            .await?
+            .into_iter()
+            .map(|r| r.event)
+            .collect();
+        root_events.sort();
         let standing = match line.line {
             LineState::Issued if grant.expires_at <= Utc::now() => Standing::Expired,
             LineState::Issued => {
@@ -331,7 +337,8 @@ impl Personal {
             line: line.line,
             standing,
             bound: u32::try_from(bound).unwrap_or(u32::MAX),
-            submitted: u32::try_from(submitted).unwrap_or(u32::MAX),
+            submitted: u32::try_from(root_events.len()).unwrap_or(u32::MAX),
+            root_events,
         })
     }
 

@@ -588,6 +588,12 @@ async fn revoking_ends_unused_and_outstanding_work_and_tells_the_log() {
         .unwrap();
     let ended = rig.desk.revoke(&used.id).await.unwrap();
     assert_eq!(ended.standing, Standing::Revoked);
+    assert_eq!(ended.root_events, [sent.event.clone()]);
+    let mut old = serde_json::to_value(&ended).unwrap();
+    old.as_object_mut().unwrap().remove("root_events");
+    let legacy: senate_core::personal::GrantReceipt = serde_json::from_value(old).unwrap();
+    assert!(legacy.root_events.is_empty());
+    assert_eq!(legacy.submitted, 1);
     assert!(!rig.live(&at("alpha"), sent.root).await);
     // Every machine following the committee sees this event.
     let thread = rig.store.thread(&at("alpha"), sent.root).await.unwrap();
