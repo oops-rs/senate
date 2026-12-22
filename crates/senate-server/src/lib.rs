@@ -31,9 +31,13 @@ mod http;
 #[cfg(feature = "http")]
 mod observe;
 #[cfg(feature = "http")]
+mod personal;
+#[cfg(feature = "http")]
 mod server;
 #[cfg(not(feature = "http"))]
 pub use config::Server;
+#[cfg(feature = "http")]
+pub use personal::Personal;
 #[cfg(feature = "http")]
 pub use server::{LocalBridge, Running, Server, ServerBuilder};
 #[cfg(not(feature = "http"))]

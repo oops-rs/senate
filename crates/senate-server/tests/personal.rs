@@ -1,0 +1,641 @@
+//! Personal grants through the control plane's desk: partial issue, lost
+//! replies, restarts, revocation, and a chair that leaves and comes back.
+#![allow(clippy::unwrap_used)]
+
+#[path = "support/common.rs"]
+mod common;
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use chrono::{DateTime, TimeDelta, Utc};
+use common::*;
+use senate_core::api::Heartbeat;
+use senate_core::personal::{
+    DispatchIntent, GrantBatch, LineState, PersonalDesk, PersonalError, PersonalPolicy, Standing,
+};
+use senate_core::secretary_work::{SecretaryGrant, SetSecretarySession};
+use senate_core::{
+    CommitteeId, Event, EventId, ExecutionAuthMode, ExecutionAuthPayload, Kind, NewEvent,
+    SenatorName, Seq,
+};
+use senate_server::{Personal, Running, Server, ServerConfig};
+use sins::hub::{Appended, MirrorRef};
+use sins::storage::{CursorOwner, EngineLease, HeartbeatRecord, LogError, LogStore, MemoryStore};
+
+const SECRETARY: &str = "codex-secretary";
+const AGENTS: [&str; 5] = [SECRETARY, "lead", "deputy", "second-lead", "worker"];
+
+/// Fails one chosen write at a time, before or after it takes effect.
+struct Faulty {
+    inner: Arc<dyn LogStore>,
+    /// Fail the next write of a kernel grant list, its id already reserved.
+    lists: AtomicBool,
+    /// Store the next personal request, then report a failure.
+    replies: AtomicBool,
+}
+
+fn take(flag: &AtomicBool) -> bool {
+    flag.swap(false, Ordering::SeqCst)
+}
+
+fn down() -> LogError {
+    LogError::Corrupt("injected".into())
+}
+
+#[async_trait::async_trait]
+impl LogStore for Faulty {
+    fn supports_organization_id(&self) -> bool {
+        self.inner.supports_organization_id()
+    }
+    async fn acquire_engine(&self) -> Result<Option<EngineLease>, LogError> {
+        // The engine must keep writing through this wrapper.
+        Ok(None)
+    }
+    async fn append(&self, event: NewEvent) -> Result<Appended, LogError> {
+        let personal = ExecutionAuthPayload::of_new(&event)
+            .is_some_and(|a| matches!(a.mode, ExecutionAuthMode::PersonalSecretary { .. }));
+        let done = self.inner.append(event).await?;
+        if personal && take(&self.replies) {
+            return Err(down());
+        }
+        Ok(done)
+    }
+    async fn append_bound(
+        &self,
+        event: NewEvent,
+        bindings: &[(String, serde_json::Value)],
+    ) -> Result<Option<Appended>, LogError> {
+        self.inner.append_bound(event, bindings).await
+    }
+    async fn read(&self, c: &CommitteeId, after: Seq, n: usize) -> Result<Vec<Event>, LogError> {
+        self.inner.read(c, after, n).await
+    }
+    async fn get(&self, c: &CommitteeId, seq: Seq) -> Result<Option<Event>, LogError> {
+        self.inner.get(c, seq).await
+    }
+    async fn head(&self, c: &CommitteeId) -> Result<Seq, LogError> {
+        self.inner.head(c).await
+    }
+    async fn committees(&self) -> Result<Vec<CommitteeId>, LogError> {
+        self.inner.committees().await
+    }
+    async fn cursor(
+        &self,
+        c: &CommitteeId,
+        owner: &CursorOwner,
+        name: &str,
+    ) -> Result<Option<Seq>, LogError> {
+        self.inner.cursor(c, owner, name).await
+    }
+    async fn set_cursor(
+        &self,
+        c: &CommitteeId,
+        owner: &CursorOwner,
+        name: &str,
+        seq: Seq,
+    ) -> Result<(), LogError> {
+        self.inner.set_cursor(c, owner, name, seq).await
+    }
+    async fn epoch(&self) -> Result<String, LogError> {
+        self.inner.epoch().await
+    }
+    async fn thread(&self, c: &CommitteeId, root: Seq) -> Result<Vec<Event>, LogError> {
+        self.inner.thread(c, root).await
+    }
+    async fn bindings(&self) -> Result<Vec<Event>, LogError> {
+        self.inner.bindings().await
+    }
+    async fn search(&self, c: &CommitteeId, q: &str, n: usize) -> Result<Vec<Event>, LogError> {
+        self.inner.search(c, q, n).await
+    }
+    async fn put_mirror(&self, mirror: MirrorRef) -> Result<(), LogError> {
+        self.inner.put_mirror(mirror).await
+    }
+    async fn mirrors_of_seq(
+        &self,
+        c: &CommitteeId,
+        seq: Seq,
+        platform: &str,
+    ) -> Result<Vec<MirrorRef>, LogError> {
+        self.inner.mirrors_of_seq(c, seq, platform).await
+    }
+    async fn mirror_of_message(
+        &self,
+        platform: &str,
+        message: &str,
+    ) -> Result<Option<MirrorRef>, LogError> {
+        self.inner.mirror_of_message(platform, message).await
+    }
+    async fn record_heartbeat(
+        &self,
+        c: &CommitteeId,
+        beat: Heartbeat,
+        at: DateTime<Utc>,
+    ) -> Result<(), LogError> {
+        self.inner.record_heartbeat(c, beat, at).await
+    }
+    async fn heartbeats(&self, c: &CommitteeId) -> Result<Vec<HeartbeatRecord>, LogError> {
+        self.inner.heartbeats(c).await
+    }
+    async fn last_heartbeat(
+        &self,
+        c: &CommitteeId,
+        agent: &SenatorName,
+    ) -> Result<Option<HeartbeatRecord>, LogError> {
+        self.inner.last_heartbeat(c, agent).await
+    }
+    async fn registry(&self, prefix: &str) -> Result<Vec<(String, serde_json::Value)>, LogError> {
+        self.inner.registry(prefix).await
+    }
+    async fn registry_value(&self, key: &str) -> Result<Option<serde_json::Value>, LogError> {
+        self.inner.registry_value(key).await
+    }
+    async fn insert_registry(&self, key: &str, v: serde_json::Value) -> Result<bool, LogError> {
+        self.inner.insert_registry(key, v).await
+    }
+    async fn bind_registry(
+        &self,
+        entries: &[(String, serde_json::Value)],
+    ) -> Result<bool, LogError> {
+        self.inner.bind_registry(entries).await
+    }
+    async fn put_registry(&self, key: &str, v: Option<serde_json::Value>) -> Result<(), LogError> {
+        if key.starts_with("personal-grants:") && take(&self.lists) {
+            return Err(down());
+        }
+        self.inner.put_registry(key, v).await
+    }
+}
+
+struct Rig {
+    running: Running,
+    desk: Personal,
+    store: Arc<Faulty>,
+}
+
+fn on() -> PersonalPolicy {
+    PersonalPolicy {
+        enabled: true,
+        ..PersonalPolicy::default()
+    }
+}
+
+async fn open(inner: Arc<dyn LogStore>, policy: PersonalPolicy) -> Rig {
+    let store = Arc::new(Faulty {
+        inner,
+        lists: AtomicBool::new(false),
+        replies: AtomicBool::new(false),
+    });
+    let mut r = roster();
+    r.agents = AGENTS.map(|a| seated(a, "alice")).into();
+    let running = Server::builder(ServerConfig::new(r, tokens()), store.clone())
+        .with_administration(sins::Administration::ServicesAndGovernance)
+        .local_person(name("alice"))
+        .personal_policy(policy)
+        .start()
+        .await
+        .unwrap();
+    let desk = running.personal.clone().unwrap();
+    Rig {
+        running,
+        desk,
+        store,
+    }
+}
+
+fn at(name: &str) -> CommitteeId {
+    name.parse().unwrap()
+}
+
+impl Rig {
+    async fn seat(&self, committee: &CommitteeId, agent: &str) {
+        let admin = self.running.admin().unwrap();
+        admin
+            .append(NewEvent::new(
+                committee.clone(),
+                Kind::Note,
+                agent_addr(agent),
+                "ready",
+            ))
+            .await
+            .unwrap();
+    }
+
+    async fn chair(&self, committee: &CommitteeId, agent: &str) {
+        self.running
+            .admin()
+            .unwrap()
+            .set_chair(committee, path(agent))
+            .await
+            .unwrap();
+    }
+
+    /// Two project committees led by one agent, and an appointed secretary.
+    async fn prepare(&self) {
+        for c in ["alpha", "beta"].map(at) {
+            for agent in ["lead", "deputy", "worker"] {
+                self.seat(&c, agent).await;
+            }
+            self.chair(&c, "lead").await;
+        }
+        self.appoint(true).await;
+    }
+
+    async fn appoint(&self, appointed: bool) {
+        let bridge = self.running.local_bridge.clone().unwrap();
+        let request = reqwest::Client::new()
+            .put(format!(
+                "{}{}",
+                self.running.base_url(),
+                senate_core::api::secretary_session_path(&path("alice"))
+            ))
+            .json(&SetSecretarySession {
+                senator: path(SECRETARY),
+                appointed,
+            })
+            .build()
+            .unwrap();
+        let reply = bridge.send(request).await.unwrap();
+        assert!(reply.status().is_success(), "{:?}", reply.text().await);
+    }
+
+    async fn roots(&self, committee: &CommitteeId) -> Vec<Event> {
+        self.store
+            .read(committee, Seq::ZERO, 1000)
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|e| {
+                ExecutionAuthPayload::of(e)
+                    .is_some_and(|a| matches!(a.mode, ExecutionAuthMode::PersonalSecretary { .. }))
+            })
+            .collect()
+    }
+
+    /// Whether the request may still be worked on, as a machine about to
+    /// start it would ask.
+    async fn live(&self, committee: &CommitteeId, root: Seq) -> bool {
+        let reply = self
+            .running
+            .local_bridge
+            .clone()
+            .unwrap()
+            .send(
+                reqwest::Client::new()
+                    .get(format!(
+                        "{}{}",
+                        self.running.base_url(),
+                        senate_core::api::delegation_path(committee, root)
+                    ))
+                    .build()
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert!(reply.status().is_success());
+        !reply.json::<serde_json::Value>().await.unwrap().is_null()
+    }
+}
+
+fn line(committee: &str, requests: u32, children: u8) -> SecretaryGrant {
+    SecretaryGrant {
+        id: EventId::new(),
+        principal: name("alice"),
+        secretary: path(SECRETARY),
+        committee: at(committee),
+        chair: path("lead"),
+        expires_at: Utc::now() + TimeDelta::hours(1),
+        max_requests: requests,
+        max_children: children,
+    }
+}
+
+fn batch(lines: impl Into<Vec<SecretaryGrant>>) -> GrantBatch {
+    GrantBatch {
+        id: EventId::new(),
+        confirmed_at: Utc::now(),
+        lines: lines.into(),
+    }
+}
+
+fn intent(grant: &SecretaryGrant, body: &str) -> DispatchIntent {
+    DispatchIntent {
+        operation: EventId::new(),
+        item: EventId::new(),
+        grant: grant.id.clone(),
+        body: body.into(),
+    }
+}
+
+#[tokio::test]
+async fn personal_dispatch_is_off_unless_the_host_turns_it_on() {
+    let rig = open(Arc::new(MemoryStore::new()), PersonalPolicy::default()).await;
+    rig.prepare().await;
+    let grant = line("alpha", 1, 0);
+    assert_eq!(
+        rig.desk.issue(batch([grant.clone()])).await,
+        Err(PersonalError::Disabled)
+    );
+    assert_eq!(
+        rig.desk
+            .dispatch(&path(SECRETARY), intent(&grant, "review"))
+            .await,
+        Err(PersonalError::Disabled)
+    );
+    assert!(rig.desk.receipts().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn one_confirmation_issues_several_grants_and_each_dispatches_only_in_its_scope() {
+    let rig = open(Arc::new(MemoryStore::new()), on()).await;
+    rig.prepare().await;
+    let (alpha, beta) = (line("alpha", 1, 1), line("beta", 2, 0));
+    let done = rig
+        .desk
+        .issue(batch([alpha.clone(), beta.clone()]))
+        .await
+        .unwrap();
+    assert!(done.lines.iter().all(|l| l.line == LineState::Issued));
+    // Issued is history. Only the kernel says whether it still holds.
+    assert!(
+        done.lines
+            .iter()
+            .all(|l| l.standing == Standing::Unverified)
+    );
+
+    let me = path(SECRETARY);
+    let first = rig
+        .desk
+        .dispatch(&me, intent(&alpha, "review"))
+        .await
+        .unwrap();
+    assert_eq!(first.committee, at("alpha"));
+    assert!(rig.live(&at("alpha"), first.root).await);
+    assert!(matches!(
+        rig.desk.dispatch(&me, intent(&alpha, "review")).await,
+        Err(PersonalError::Refused(_))
+    ));
+    // Another session with the grant's id learns nothing and spends nothing.
+    assert!(matches!(
+        rig.desk
+            .dispatch(&path("worker"), intent(&beta, "review"))
+            .await,
+        Err(PersonalError::Refused(_))
+    ));
+    assert!(rig.roots(&at("beta")).await.is_empty());
+    let kept = rig.desk.receipts().await.unwrap();
+    assert_eq!(
+        kept.iter()
+            .map(|r| (r.bound, r.submitted))
+            .collect::<Vec<_>>(),
+        [(1, 1), (0, 0)]
+    );
+}
+
+#[tokio::test]
+async fn terms_outside_the_hosts_limits_or_that_overlap_are_never_recorded() {
+    let rig = open(Arc::new(MemoryStore::new()), on()).await;
+    rig.prepare().await;
+    let bad = |change: fn(&mut SecretaryGrant)| {
+        let mut g = line("alpha", 1, 0);
+        change(&mut g);
+        g
+    };
+    let twice = line("alpha", 1, 0);
+    for lines in [
+        vec![],
+        vec![bad(|g| g.principal = name("bob"))],
+        vec![bad(|g| g.expires_at = Utc::now() - TimeDelta::seconds(1))],
+        vec![bad(|g| g.expires_at = Utc::now() + TimeDelta::days(31))],
+        vec![bad(|g| g.max_requests = 0)],
+        vec![bad(|g| g.max_requests = 51)],
+        vec![bad(|g| g.max_children = 9)],
+        vec![line("alpha", 1, 0), line("alpha", 2, 0)],
+        vec![twice.clone(), twice],
+    ] {
+        assert!(matches!(
+            rig.desk.issue(batch(lines)).await,
+            Err(PersonalError::Invalid(_))
+        ));
+    }
+    assert!(rig.desk.receipts().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_refused_line_stops_the_batch_and_the_receipt_says_how_far_it_got() {
+    let rig = open(Arc::new(MemoryStore::new()), on()).await;
+    rig.prepare().await;
+    let mut wrong = line("beta", 1, 0);
+    wrong.chair = path("deputy");
+    let lines = [line("alpha", 1, 0), wrong, line("beta", 1, 0)];
+    let confirmed = batch(lines.clone());
+    let done = rig.desk.issue(confirmed.clone()).await.unwrap();
+    assert_eq!(done.lines[0].line, LineState::Issued);
+    assert!(matches!(done.lines[1].line, LineState::Refused { .. }));
+    assert_eq!(done.lines[2].line, LineState::NotTried);
+    // Repeating it neither retries the refusal nor skips past it.
+    assert_eq!(rig.desk.issue(confirmed.clone()).await.unwrap(), done);
+    let mut widened = confirmed;
+    widened.lines[0].max_requests = 5;
+    assert!(matches!(
+        rig.desk.issue(widened).await,
+        Err(PersonalError::Conflict(_))
+    ));
+}
+
+#[tokio::test]
+async fn an_issue_cut_off_after_its_reservation_stays_unknown_and_is_never_reissued() {
+    let rig = open(Arc::new(MemoryStore::new()), on()).await;
+    rig.prepare().await;
+    let (cut, later) = (line("alpha", 1, 0), line("beta", 1, 0));
+    let confirmed = batch([cut.clone(), later]);
+    rig.store.lists.store(true, Ordering::SeqCst);
+    let done = rig.desk.issue(confirmed.clone()).await.unwrap();
+    assert_eq!(done.lines[0].line, LineState::Unknown);
+    assert_eq!(done.lines[1].line, LineState::NotTried);
+    assert!(matches!(
+        rig.desk
+            .dispatch(&path(SECRETARY), intent(&cut, "review"))
+            .await,
+        Err(PersonalError::Refused(_))
+    ));
+    // The kernel keeps the id reserved, so the same confirmation settles it
+    // as refused rather than under a new id.
+    let settled = rig.desk.issue(confirmed).await.unwrap();
+    assert!(matches!(settled.lines[0].line, LineState::Refused { .. }));
+    assert_eq!(settled.lines[1].line, LineState::NotTried);
+}
+
+#[tokio::test]
+async fn a_lost_reply_is_settled_on_the_same_slot_and_equal_words_can_be_two_tasks() {
+    let rig = open(Arc::new(MemoryStore::new()), on()).await;
+    rig.prepare().await;
+    let grant = line("alpha", 3, 0);
+    rig.desk.issue(batch([grant.clone()])).await.unwrap();
+    let me = path(SECRETARY);
+    let lost = intent(&grant, "run the checks");
+    rig.store.replies.store(true, Ordering::SeqCst);
+    assert!(matches!(
+        rig.desk.dispatch(&me, lost.clone()).await,
+        Err(PersonalError::Unknown(_))
+    ));
+    let mut altered = lost.clone();
+    altered.body = "run the checks twice".into();
+    assert!(matches!(
+        rig.desk.dispatch(&me, altered).await,
+        Err(PersonalError::Conflict(_))
+    ));
+    let found = rig.desk.dispatch(&me, lost.clone()).await.unwrap();
+    assert!(found.replayed);
+    assert_eq!(found.slot, 0);
+    assert_eq!(rig.roots(&at("alpha")).await.len(), 1);
+    let other = rig
+        .desk
+        .dispatch(&me, intent(&grant, "run the checks"))
+        .await
+        .unwrap();
+    assert_eq!(other.slot, 1);
+    assert_ne!(other.root, found.root);
+    // A repeat after the grant ended still names the request it became.
+    rig.desk.revoke(&grant.id).await.unwrap();
+    assert_eq!(rig.desk.dispatch(&me, lost).await.unwrap(), found);
+}
+
+#[tokio::test]
+async fn concurrent_operations_take_one_slot_each_and_one_operation_takes_one() {
+    let rig = open(Arc::new(MemoryStore::new()), on()).await;
+    rig.prepare().await;
+    let grant = line("alpha", 5, 0);
+    rig.desk.issue(batch([grant.clone()])).await.unwrap();
+    let same = intent(&grant, "same");
+    let sends = (0..8).map(|n| {
+        let desk = rig.desk.clone();
+        let what = if n < 4 {
+            same.clone()
+        } else {
+            intent(&grant, "same")
+        };
+        tokio::spawn(async move { desk.dispatch(&path(SECRETARY), what).await })
+    });
+    let mut roots = std::collections::BTreeSet::new();
+    for sent in futures::future::join_all(sends).await {
+        roots.insert(sent.unwrap().unwrap().root);
+    }
+    assert_eq!(roots.len(), 5);
+    assert_eq!(rig.roots(&at("alpha")).await.len(), 5);
+}
+
+#[tokio::test]
+async fn revoking_ends_unused_and_outstanding_work_and_tells_the_log() {
+    let rig = open(Arc::new(MemoryStore::new()), on()).await;
+    rig.prepare().await;
+    let (used, kept) = (line("alpha", 2, 1), line("beta", 1, 0));
+    rig.desk
+        .issue(batch([used.clone(), kept.clone()]))
+        .await
+        .unwrap();
+    let me = path(SECRETARY);
+    let sent = rig
+        .desk
+        .dispatch(&me, intent(&used, "review"))
+        .await
+        .unwrap();
+    let ended = rig.desk.revoke(&used.id).await.unwrap();
+    assert_eq!(ended.standing, Standing::Revoked);
+    assert!(!rig.live(&at("alpha"), sent.root).await);
+    // Every machine following the committee sees this event.
+    let thread = rig.store.thread(&at("alpha"), sent.root).await.unwrap();
+    let ends = || {
+        thread
+            .iter()
+            .filter(|e| e.meta.contains_key(sins::meta::DELEGATION_REVOKED))
+            .count()
+    };
+    assert_eq!(ends(), 1);
+    assert_eq!(rig.desk.revoke(&used.id).await.unwrap(), ended);
+    assert_eq!(
+        rig.store.thread(&at("alpha"), sent.root).await.unwrap(),
+        thread
+    );
+    assert!(matches!(
+        rig.desk.dispatch(&me, intent(&used, "again")).await,
+        Err(PersonalError::Refused(_))
+    ));
+    // The other line of the same confirmation stands.
+    assert!(
+        rig.desk
+            .dispatch(&me, intent(&kept, "review"))
+            .await
+            .is_ok()
+    );
+}
+
+#[tokio::test]
+async fn a_chair_who_leaves_and_returns_finds_the_old_grants_closed_after_a_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let url = format!("sqlite:{}", dir.path().join("log.db").display());
+    let (partly, unused) = (line("alpha", 3, 0), line("beta", 3, 0));
+    let me = path(SECRETARY);
+    let before = {
+        let rig = open(sins::storage::connect(&url).await.unwrap(), on()).await;
+        rig.prepare().await;
+        rig.desk
+            .issue(batch([partly.clone(), unused.clone()]))
+            .await
+            .unwrap();
+        let sent = rig
+            .desk
+            .dispatch(&me, intent(&partly, "review"))
+            .await
+            .unwrap();
+        for c in ["alpha", "beta"].map(at) {
+            rig.chair(&c, "deputy").await;
+            rig.chair(&c, "lead").await;
+        }
+        rig.running.shutdown().await.unwrap();
+        rig.store.inner.close().await.unwrap();
+        sent
+    };
+    let rig = open(sins::storage::connect(&url).await.unwrap(), on()).await;
+    // The person can still find and end a grant nobody ever used.
+    let kept = rig.desk.receipts().await.unwrap();
+    assert_eq!(kept.len(), 2);
+    assert!(kept.iter().all(|r| r.standing == Standing::ChairChanged));
+    for grant in [&partly, &unused] {
+        assert!(matches!(
+            rig.desk.dispatch(&me, intent(grant, "after")).await,
+            Err(PersonalError::Refused(_))
+        ));
+    }
+    assert_eq!(rig.roots(&at("alpha")).await.len(), 1);
+    assert!(rig.roots(&at("beta")).await.is_empty());
+    assert!(!rig.live(&at("alpha"), before.root).await);
+    // The refusal also ended them in the kernel.
+    assert!(
+        rig.desk
+            .receipts()
+            .await
+            .unwrap()
+            .iter()
+            .all(|r| r.standing == Standing::Revoked)
+    );
+}
+
+#[tokio::test]
+async fn a_dismissed_secretary_cannot_dispatch_even_when_appointed_again() {
+    let rig = open(Arc::new(MemoryStore::new()), on()).await;
+    rig.prepare().await;
+    let grant = line("alpha", 1, 0);
+    rig.desk.issue(batch([grant.clone()])).await.unwrap();
+    rig.appoint(false).await;
+    rig.appoint(true).await;
+    let kept = rig.desk.receipts().await.unwrap();
+    assert_eq!(kept[0].standing, Standing::Unverified);
+    let tried = intent(&grant, "review");
+    assert!(matches!(
+        rig.desk.dispatch(&path(SECRETARY), tried).await,
+        Err(PersonalError::Refused(_))
+    ));
+    assert!(rig.roots(&at("alpha")).await.is_empty());
+}

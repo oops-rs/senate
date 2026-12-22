@@ -1,0 +1,169 @@
+//! Bounded personal dispatch: what a person confirms once, what the control
+//! plane remembers of it, and what a secretary asks for under it.
+//!
+//! The kernel's [`SecretaryGrant`] is the only authority. A receipt here is
+//! history: it never shows that a grant is still in force.
+
+use async_trait::async_trait;
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+use crate::secretary_work::SecretaryGrant;
+use crate::{EventId, SenatorName, Seq};
+
+/// Most lines one confirmation can cover.
+pub const MAX_LINES: usize = 20;
+
+/// Everything one confirmation covers, exactly as the person saw it. The
+/// batch and grant ids are fixed before the person is asked.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GrantBatch {
+    pub id: EventId,
+    pub confirmed_at: DateTime<Utc>,
+    pub lines: Vec<SecretaryGrant>,
+}
+
+/// Limits the host applies on top of the kernel's, which has no longest
+/// term and no largest count. Off unless the host turns it on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct PersonalPolicy {
+    pub enabled: bool,
+    pub max_days: u16,
+    pub max_requests: u32,
+    pub max_children: u8,
+}
+
+impl Default for PersonalPolicy {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            max_days: 30,
+            max_requests: 50,
+            max_children: 8,
+        }
+    }
+}
+
+/// How far one line got. Lines take effect one by one.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum LineState {
+    /// An earlier line failed, so this one was not attempted.
+    NotTried,
+    /// An attempt started and its result is not known.
+    Unknown,
+    Issued,
+    /// The kernel refused it.
+    Refused {
+        reason: String,
+    },
+    /// A revocation started. Nothing is dispatched under the grant.
+    Revoking,
+    Revoked {
+        at: DateTime<Utc>,
+    },
+}
+
+/// Why a grant can no longer be used, as far as the host can tell.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "standing", rename_all = "snake_case")]
+pub enum Standing {
+    /// Never issued, or not known to be.
+    NotIssued,
+    Revoked,
+    Expired,
+    /// The committee's chair changed after the grant was confirmed.
+    ChairChanged,
+    /// Nothing recorded here ended it. The kernel may still have retired
+    /// it: it alone decides, at each dispatch.
+    Unverified,
+}
+
+/// One line's receipt.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GrantReceipt {
+    pub batch: EventId,
+    pub grant: SecretaryGrant,
+    pub line: LineState,
+    pub standing: Standing,
+    /// Slots bound to an operation, submitted or not. Never given back.
+    pub bound: u32,
+    /// Bound slots whose request is known to be in the log.
+    pub submitted: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BatchReceipt {
+    pub id: EventId,
+    pub confirmed_at: DateTime<Utc>,
+    pub lines: Vec<GrantReceipt>,
+}
+
+/// One piece of work a secretary sends under a grant. `operation` names the
+/// intent and stays the same over every retry, whatever the outcome.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DispatchIntent {
+    pub operation: EventId,
+    /// The team work item this belongs to.
+    pub item: EventId,
+    pub grant: EventId,
+    pub body: String,
+}
+
+impl DispatchIntent {
+    pub fn digest(&self) -> String {
+        hex::encode(Sha256::digest(self.body.as_bytes()))
+    }
+}
+
+/// The request an operation became. A receipt, not a permit.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DispatchReceipt {
+    pub operation: EventId,
+    pub grant: EventId,
+    pub slot: u32,
+    pub committee: crate::CommitteeId,
+    pub root: Seq,
+    pub event: EventId,
+    /// Found from an earlier attempt instead of submitted now.
+    pub replayed: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]
+#[serde(tag = "code", content = "message", rename_all = "snake_case")]
+pub enum PersonalError {
+    #[error("personal dispatch is turned off on this Senate")]
+    Disabled,
+    #[error("{0}")]
+    Invalid(String),
+    #[error("{0}")]
+    Refused(String),
+    /// The same id was used before with different terms.
+    #[error("{0}")]
+    Conflict(String),
+    /// The outcome is not known. Retry only with the same ids.
+    #[error("{0}")]
+    Unknown(String),
+}
+
+/// The control plane's in-process personal desk. It is a handle, never a
+/// route: a compute node's API calls run with this machine's own identity,
+/// so a route here would answer to every node.
+#[async_trait]
+pub trait PersonalDesk: Send + Sync {
+    /// Issue the lines the person just confirmed, in order, stopping at the
+    /// first that fails. Repeating a batch resumes it with the same ids.
+    async fn issue(&self, batch: GrantBatch) -> Result<BatchReceipt, PersonalError>;
+    async fn receipts(&self) -> Result<Vec<GrantReceipt>, PersonalError>;
+    async fn revoke(&self, grant: &EventId) -> Result<GrantReceipt, PersonalError>;
+    /// `actor` is the session the host verified, never a name from a message.
+    async fn dispatch(
+        &self,
+        actor: &SenatorName,
+        intent: DispatchIntent,
+    ) -> Result<DispatchReceipt, PersonalError>;
+}

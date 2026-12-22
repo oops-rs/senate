@@ -169,6 +169,10 @@ name = "model"
 required-features = ["http"]
 
 [[test]]
+name = "personal"
+required-features = ["http"]
+
+[[test]]
 name = "private_committee"
 required-features = ["http"]
 

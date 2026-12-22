@@ -68,6 +68,7 @@ struct HttpOptions {
     observe: Option<Arc<senate_observe::Registry>>,
     local_person: Option<sins::Name>,
     managed_owners: std::collections::BTreeSet<sins::Name>,
+    personal: senate_core::personal::PersonalPolicy,
 }
 
 impl ServerBuilder {
@@ -86,6 +87,11 @@ impl ServerBuilder {
     /// Permit this persona on the in-memory router only.
     pub fn local_person(mut self, person: sins::Name) -> Self {
         self.http.local_person = Some(person);
+        self
+    }
+    /// The limits of the local person's personal grants. Off by default.
+    pub fn personal_policy(mut self, policy: senate_core::personal::PersonalPolicy) -> Self {
+        self.http.personal = policy;
         self
     }
     /// Mount the machine-owned observer on its embedded loopback listener.
@@ -192,7 +198,9 @@ impl ServerBuilder {
             observe,
             local_person,
             managed_owners,
+            personal,
         } = std::mem::take(&mut self.http);
+        let store = self.store.clone();
         let embedded = listener.is_some();
         let listen = self.config.listen.clone();
         let bind = async move {
@@ -249,6 +257,9 @@ impl ServerBuilder {
             epoch: epoch_header,
             bound: (listener, local_addr),
         } = hosted;
+        let personal = local
+            .clone()
+            .map(|identity| crate::Personal::new(ops.clone(), identity, store, personal));
         let observe = observe.filter(|registry| embedded && registry.address() == local_addr);
         let mut app = http::router(AppState {
             ops,
@@ -301,6 +312,7 @@ impl ServerBuilder {
             managed,
             seat_transports,
             local_bridge,
+            personal,
             admin,
             local_addr,
             stop_http: Some(stop_http),
@@ -408,6 +420,8 @@ pub struct Running {
     pub managed: sins::managed::Health,
     pub seat_transports: std::collections::BTreeMap<sins::Name, LocalBridge>,
     pub local_bridge: Option<LocalBridge>,
+    /// The local person's personal desk. In process only: it is not a route.
+    pub personal: Option<crate::Personal>,
     admin: Option<Arc<Admin>>,
     pub local_addr: SocketAddr,
 
