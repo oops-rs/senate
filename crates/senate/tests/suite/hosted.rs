@@ -3,7 +3,6 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 mod joint_replies;
-
 use crate::common;
 
 use std::os::unix::fs::PermissionsExt;

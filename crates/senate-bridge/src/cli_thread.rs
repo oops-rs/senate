@@ -83,7 +83,7 @@ pub(super) enum ThreadCmd {
         #[arg(long, add = ArgValueCandidates::new(completion::recipients))]
         to: Option<String>,
     },
-    /// Approve or refuse execution. Approving your chair may allow bounded local delegation.
+    /// Approve or refuse execution of this task only.
     Authorize {
         #[command(flatten)]
         at: ThreadAt,
@@ -307,14 +307,15 @@ fn mutate(at: ThreadAt, operation: ThreadOperation, output: Output) -> anyhow::R
     let closes = matches!(operation, ThreadOperation::Close { hold: false, .. });
     let verb = match &operation {
         ThreadOperation::Forward { .. } => locale.pick("已转发至", "Forwarded to"),
-        ThreadOperation::Delegate { .. } => locale.pick("已提交子任务", "Submitted child request"),
+        ThreadOperation::Delegate { .. } => {
+            anyhow::bail!("Delegation budgets have been retired / 已取消委派额度")
+        }
         ThreadOperation::RevokeDelegation => locale.pick("已撤销委派", "Revoked delegation for"),
         ThreadOperation::Assign { .. } => locale.pick("已分派", "Assigned"),
         ThreadOperation::Authorize { refuse: true } => {
             locale.pick("已拒绝授权", "Refused execution of")
         }
-        ThreadOperation::Authorize { refuse: false }
-        | ThreadOperation::ConfirmAuthorization { .. } => {
+        ThreadOperation::Authorize { refuse: false } => {
             locale.pick("已授权", "Authorized execution of")
         }
         ThreadOperation::Close { hold: true, .. } => locale.pick("已暂挂", "Held"),
@@ -329,10 +330,37 @@ fn mutate(at: ThreadAt, operation: ThreadOperation, output: Output) -> anyhow::R
                 .or_else(|| caller.as_ref()?.committee.clone()),
         )
         .await?;
+        let session = caller.map(|caller| caller.selector()).unwrap_or_default();
+        let reviewed = if matches!(operation, ThreadOperation::Authorize { refuse: false }) {
+            let reply: ipc::ThreadReply = daemon_call(
+                &paths,
+                &Request::Thread {
+                    session: session.clone(),
+                    committee: Some(committee.clone()),
+                    thread: Seq(at.seq),
+                    mark_seen: false,
+                },
+            )
+            .await?;
+            let root = reply
+                .events
+                .iter()
+                .find(|e| e.seq == Seq(at.seq) && e.thread.is_none())
+                .ok_or_else(|| anyhow::anyhow!("Review the thread root / 请核对原始请求"))?;
+            eprintln!(
+                "{committee} #{} {}",
+                root.seq,
+                ipc::review_summary(root, locale)
+            );
+            Some(ipc::ReviewedTask::of(root))
+        } else {
+            None
+        };
         daemon_call(
             &paths,
             &Request::ThreadMutate {
-                session: caller.map(|caller| caller.selector()).unwrap_or_default(),
+                reviewed,
+                session,
                 committee,
                 thread: Seq(at.seq),
                 id: EventId::new(),

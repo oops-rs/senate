@@ -453,10 +453,10 @@ final class CoreStore {
     /// here), as the person. A failure goes to the banner, a request
     /// decided elsewhere meanwhile saying so; the caller reads the thread
     /// again either way.
-    func decideExecution(committee: String, root: UInt64, refuse: Bool) async {
+    func decideExecution(committee: String, root: UInt64, refuse: Bool, reviewed: ExecutionReview?) async {
         let decisions = executionDecisions
         await speaker("execution:\(committee):\(root)", reason: L("execution.verify", Int64(root))) { core in
-            _ = try await decisions.decide(core, committee: committee, root: root, refuse: refuse, userVerified: true)
+            _ = try await decisions.decide(core, committee: committee, root: root, refuse: refuse, reviewed: reviewed, userVerified: true)
         }
     }
 

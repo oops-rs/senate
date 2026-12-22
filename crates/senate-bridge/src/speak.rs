@@ -410,22 +410,6 @@ pub fn render_thread_with(
                 ),
             ));
         }
-        if let Some(budget) = e
-            .meta
-            .get(senate_core::meta::DELEGATION_BUDGET)
-            .and_then(|v| serde_json::from_value::<senate_core::DelegationBudget>(v.clone()).ok())
-        {
-            head.push_str(&locale.pick(
-                format!(
-                    " · 初始委派额度 {} · 到期 {}",
-                    budget.limit, budget.expires_at
-                ),
-                format!(
-                    " · initial delegation budget {} · expires {}",
-                    budget.limit, budget.expires_at
-                ),
-            ));
-        }
         out.push_str(&head);
         let body = e.body.trim_end();
         let text = if body.is_empty() {
@@ -1017,7 +1001,6 @@ fn a_message_sent_to_another_committee_names_it_in_the_commands_it_suggests() {
         intended: None,
         notes: Vec::new(),
         unseen_escalation: None,
-        delegation: None,
     };
     let sent = |elsewhere| Sent {
         kind: SayKind::Question,

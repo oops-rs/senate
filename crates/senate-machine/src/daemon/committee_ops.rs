@@ -387,7 +387,6 @@ impl Shared {
             thread: r.event.thread,
             duplicate: r.duplicate,
             unseen_escalation: None,
-            delegation: None,
         }
     }
 
@@ -489,7 +488,7 @@ impl Shared {
             .map_err(IpcError::bad_request)?;
         let me = Address::senator(&session.agent);
         // The one exception: the chair files a single request to itself,
-        // the mandate its person authorizes before it delegates. The server
+        // for its person to approve this one task. The server
         // checks the chair again, and only that person can release it.
         let mandate = request
             && thread.is_none()
@@ -498,11 +497,11 @@ impl Shared {
         if to.contains(&me) && !mandate {
             return Err(IpcError::bad_request(match self.locale {
                 Locale::Zh => format!(
-                    "{} 就是这个会话自己；请问队友的 agent（只有 chair 可以给自己发一条 request=true 的新请求，向本人申请委派授权）",
+                    "{} 就是这个会话自己；请问队友的 agent（只有 chair 可以给自己发一条 request=true 的新请求，请本人批准这一项任务）",
                     me.in_text()
                 ),
                 Locale::En => format!(
-                    "{} is this session's own agent; ask a teammate's agent instead (only the chair may send itself one new request=true request, to ask its person for a delegation mandate)",
+                    "{} is this session's own agent; ask a teammate's agent instead (only the chair may send itself one new request=true request, to ask its person to approve that task)",
                     me.in_text()
                 ),
             }));
@@ -1093,63 +1092,64 @@ impl Shared {
             .await
     }
 
+    pub(super) async fn checked_task(
+        &self,
+        committee: &CommitteeId,
+        thread: Seq,
+        reviewed: Option<&ipc::ReviewedTask>,
+    ) -> Result<Event, IpcError> {
+        let stale = || {
+            IpcError::new(
+                codes::CONFIRMATION_STALE,
+                "Review the task and recipient again / 请重新核对任务与接收方",
+            )
+        };
+        let reviewed = reviewed.ok_or_else(stale)?;
+        let task = self.fetch_event(committee, thread).await?;
+        if task.thread.is_some()
+            || &ipc::ReviewedTask::of(&task) != reviewed
+            || (reviewed.chair.is_some()
+                && self.verified_chair_info(committee).await?.chair != reviewed.chair)
+        {
+            return Err(stale());
+        }
+        Ok(task)
+    }
+
     pub(super) async fn on_thread_mutate(
         &self,
         selector: &SessionSelector,
         committee: CommitteeId,
         thread: Seq,
         id: EventId,
+        reviewed: Option<ipc::ReviewedTask>,
         operation: api::ThreadOperation,
     ) -> Result<Posted, IpcError> {
+        if matches!(operation, api::ThreadOperation::Delegate { .. }) {
+            return Err(IpcError::bad_request(
+                "Delegation budgets have been retired / 已取消委派额度",
+            ));
+        }
         let from = if selector == &SessionSelector::default() {
             self.person()
         } else {
             let session = self.resolve(selector)?;
-            let secretary = if operation.requires_execution_authority() {
-                self.holds_execution_proxy(&session.agent).await
-            } else {
-                false
-            };
-            if operation.requires_execution_authority() && !secretary {
+            if operation.requires_execution_authority() {
                 return Err(IpcError::new(
                     codes::NOT_A_PERSON,
-                    "execution authority requires a person or an active Desk Secretary proxy",
+                    "execution authority requires a person",
                 ));
             }
-            if !secretary && self.bound(&session)? != committee {
+            if self.bound(&session)? != committee {
                 return Err(IpcError::bad_request(
                     "operate on a thread in your bound committee",
                 ));
             }
             Address::senator(&session.agent)
         };
-        if let (api::ThreadOperation::Delegate { worker, .. }, Address::Senator(chair)) =
-            (&operation, &from)
-        {
-            // A hosted launch can publish locally before its first stream.
-            // Confirm that exact local binding through normal seat admission
-            // before submitting the child. Never claim an arbitrary address.
-            for local in self.store.sessions().map_err(internal)? {
-                if local.agent == *worker
-                    && local.is_live()
-                    && self.bound(&local).as_ref().ok() == Some(&committee)
-                    && self
-                        .store
-                        .session_host(&local.session_id)
-                        .map_err(internal)?
-                        .is_some()
-                {
-                    self.api
-                        .cursor(&committee, api::CURSOR_DELIVERED, Some(worker))
-                        .await
-                        .map_err(server_error)?;
-                    break;
-                }
-            }
-            let chair = chair.clone();
-            return self
-                .delegate(committee, &chair, thread, id, operation)
-                .await;
+        if matches!(operation, api::ThreadOperation::Authorize { refuse: false }) {
+            self.checked_task(&committee, thread, reviewed.as_ref())
+                .await?;
         }
         self.post(operation.append_command(committee, from, thread, id))
             .await
@@ -1716,7 +1716,6 @@ impl Shared {
             thread: r.event.thread,
             duplicate: r.duplicate,
             unseen_escalation: None,
-            delegation: None,
         })
     }
 

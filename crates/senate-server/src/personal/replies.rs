@@ -16,7 +16,6 @@ pub(super) struct Replies {
 
 #[derive(Default)]
 struct Index {
-    open_handovers: bool,
     changes: Option<broadcast::Receiver<()>>,
     projects: BTreeMap<CommitteeId, Project>,
     pending: BTreeMap<(CommitteeId, Seq, EventId), PersonalReply>,
@@ -64,9 +63,6 @@ impl RootState {
 }
 
 fn key(reply: &PersonalReply) -> String {
-    if reply.handover.is_some() {
-        return format!("{PREFIX}ack-handover:{}", reply.reminder.id);
-    }
     format!("{PREFIX}ack:{}:{}", reply.committee, reply.seq)
 }
 
@@ -112,28 +108,7 @@ impl Index {
             index.changes = Some(observer.changes(Some(&index.projects.keys().cloned().collect())));
             index.refresh(desk, true).await?;
         }
-        index.refresh_handovers(desk).await?;
         Ok(index)
-    }
-
-    async fn refresh_handovers(&mut self, desk: &Personal) -> Result<(), PersonalError> {
-        // Delivery acknowledges a reminder, not the decision. Keep checking
-        // open goals even after delivery or while the secretary is asleep.
-        let open = desk.pending_handovers().await?;
-        self.open_handovers = !open.is_empty();
-        self.pending
-            .retain(|_, r| r.change != ReplyChange::Handover);
-        for reply in open {
-            self.pending.insert(
-                (
-                    reply.committee.clone(),
-                    reply.seq,
-                    reply.reminder.id.clone(),
-                ),
-                reply,
-            );
-        }
-        Ok(())
     }
 
     async fn refresh(&mut self, desk: &Personal, replay: bool) -> Result<(), PersonalError> {
@@ -177,7 +152,6 @@ impl Index {
                 let mut reminder = state.reminder.clone();
                 reminder.id = event.id;
                 let reply = PersonalReply {
-                    handover: None,
                     reminder,
                     committee: committee.clone(),
                     root,
@@ -211,10 +185,6 @@ impl Replies {
         }
     }
 
-    pub(super) async fn invalidate(&self) {
-        *self.index.lock().await = None;
-    }
-
     async fn appointed(
         desk: &Personal,
         reminder: &SecretaryReminder,
@@ -242,9 +212,6 @@ impl Replies {
         let index = match cache.take() {
             None => Index::load(desk, &self.observer).await?,
             Some(mut index) => {
-                if index.open_handovers {
-                    index.refresh_handovers(desk).await?;
-                }
                 if let Some(rx) = &mut index.changes
                     && !matches!(rx.try_recv(), Err(broadcast::error::TryRecvError::Empty))
                 {
@@ -277,9 +244,6 @@ impl Replies {
                 .is_some()
             {
                 done.push(id.clone());
-                continue;
-            }
-            if reply.change == ReplyChange::Handover && !desk.handover_pending(reply).await? {
                 continue;
             }
             found.insert(to);
@@ -322,9 +286,7 @@ impl Replies {
         {
             return Ok(None);
         }
-        let readable = if reply.handover.is_some() {
-            desk.handover_pending(reply).await?
-        } else {
+        let readable = {
             // Same person's committee access as the bridge's thread reader.
             let query = sins::api::EventsQuery {
                 after: Seq(reply.root.0 - 1),
@@ -346,12 +308,7 @@ impl Replies {
         if !Self::appointed(desk, &reply.reminder).await? {
             return Ok(None);
         }
-        if reply.change == ReplyChange::Handover && !readable {
-            return Ok(None);
-        }
         Ok(Some(Box::new(Delivery {
-            handover: (reply.change == ReplyChange::Handover)
-                .then(|| (desk.clone(), reply.clone())),
             readable,
             key,
             accepted,
@@ -361,7 +318,6 @@ impl Replies {
 }
 
 struct Delivery {
-    handover: Option<(Personal, PersonalReply)>,
     readable: bool,
     key: String,
     accepted: OwnedMutexGuard<Option<String>>,
@@ -389,9 +345,6 @@ impl ReplyDelivery for Delivery {
         self.readable
     }
     async fn acknowledge(mut self: Box<Self>) -> Result<(), PersonalError> {
-        if let Some((desk, reply)) = self.handover {
-            desk.delivered(&reply).await?;
-        }
         *self.accepted = Some(self.key);
         flush(&self.store, &mut self.accepted).await
     }

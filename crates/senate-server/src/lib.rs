@@ -20,9 +20,8 @@ pub use sins::engine::host::{BROADCAST_CAPACITY, NewIntelligentTask, STREAM_BUFF
 use sins::engine::host::{auth, ops};
 pub use sins::engine::{
     ApiFailure, Authenticate, Credentials, DEFAULT_BUILT_IN_NAME, DEFAULT_PRESENCE_GRACE_SECS,
-    DelegationPolicy, Embedded, EmbeddedClient, Frame, SeatPolicyConfig, ServerError, StaticTokens,
-    Subscription, TokenConfig, WatchdogConfig, bearer_token, default_built_in_name, embedded,
-    redact_url,
+    Embedded, EmbeddedClient, Frame, SeatPolicyConfig, ServerError, StaticTokens, Subscription,
+    TokenConfig, WatchdogConfig, bearer_token, default_built_in_name, embedded, redact_url,
 };
 #[cfg(feature = "http")]
 pub use sins::{Admin, Administration, Client, Kernel, Observer};

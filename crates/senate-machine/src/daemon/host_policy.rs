@@ -894,7 +894,7 @@ impl Shared {
     }
 
     /// Whether the chair's spawn prompt was parked on a person: a new
-    /// request with no person-approved parent. Only for the reply's hint;
+    /// request awaiting a decision. Only for the reply's hint;
     /// a read that fails or is slow says no.
     async fn chair_prompt_parked(
         &self,
@@ -1623,13 +1623,8 @@ fn settings_from_profile(
     ))
 }
 
-/// One line on a chair's spawn whose prompt waits for its person: the
-/// route that needs one approval for the whole batch.
 fn chair_route_hint(locale: Locale) -> String {
-    locale
-        .pick(
-            "这条 prompt 是没有获批父请求的新请求，在等本人批准。要让一批 worker 只需一次批准：在本人批准的根请求下用 spawn/ask 的 delegation={committee, parent} 委派；任务只在终端给出时，先用 ask(to=<你自己的 senator>, request=true) 发一条涵盖整批的请求，请本人运行 `senate thread authorize --committee <c> <seq>`。",
-            "This prompt is a new request with no approved parent and waits for the person. For one approval per batch, spawn or ask with delegation={committee, parent} under a person-approved root request; if the task came only in your terminal, first send one request covering the batch with ask(to=<your own senator>, request=true) and ask the person to run `senate thread authorize --committee <c> <seq>`.",
+    locale.pick("首项任务等待本人批准。请本人用 senate desk chairs --enable 审核主席名单并启用新规则。","The first task waits for the person. Ask them to review the chair list and enable chair authority with senate desk chairs --enable.",
         )
         .to_owned()
 }

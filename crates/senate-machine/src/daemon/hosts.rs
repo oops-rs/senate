@@ -1904,7 +1904,6 @@ impl Shared {
             session_id: session_id.clone(),
             committee: committee.clone(),
             request: None,
-            child: None,
         };
         let facts = session::gather_git_facts(&cwd, Duration::from_secs(2)).await;
         let inferred = session::infer_committee(

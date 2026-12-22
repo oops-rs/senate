@@ -562,13 +562,11 @@ async fn recorded_partial_scope_outlives_both_sessions() {
 }
 
 #[tokio::test]
-#[ignore = "SINS 7cb5c44 outstanding reappoints an ended retained secretary during recovery (7850)"]
 async fn retained_appointment_ended_during_partial_write_stays_ended() {
     retained_probe(false).await;
 }
 
 #[tokio::test]
-#[ignore = "SINS 7cb5c44 outstanding reappoints an ended retained secretary during recovery (7850)"]
 async fn retained_appointment_stays_ended_at_sins_startup() {
     retained_probe(true).await;
 }

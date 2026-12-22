@@ -16,14 +16,14 @@ final class ExecutionDecisions {
     /// elsewhere), the id is dropped; any other failure keeps it for the
     /// retry.
     func decide(
-        _ core: any AppCoreProtocol, committee: String, root: UInt64, refuse: Bool, userVerified: Bool
+        _ core: any AppCoreProtocol, committee: String, root: UInt64, refuse: Bool, reviewed: ExecutionReview?, userVerified: Bool
     ) async throws -> ExecutionOutcome {
         let key = "\(committee):\(root):\(refuse)"
         let id = ids[key] ?? core.newDeskActionId()
         ids[key] = id
         do {
             let outcome = try await core.decideExecution(
-                committee: committee, root: root, id: id, refuse: refuse, userVerified: userVerified)
+                committee: committee, root: root, id: id, refuse: refuse, reviewed: reviewed, userVerified: userVerified)
             ids[key] = nil
             return outcome
         } catch CoreError.Stale(let message) {
@@ -108,18 +108,12 @@ struct ExecutionRequestCard: View {
                     note(L("execution.over_budget"), tint: Theme.attention)
                 }
             }
-            if let budget = request.budget {
-                budgetLines(budget)
-            }
             if let decided = request.decided {
                 Text(verbatim: decided)
                     .font(Theme.Fonts.meta)
                     .foregroundStyle(Theme.onSurfaceVariant)
             }
             if request.state == .pending {
-                if request.delegates {
-                    note(L("execution.delegates_hint"), tint: Theme.onSurfaceVariant)
-                }
                 choices
             }
         }
@@ -144,22 +138,6 @@ struct ExecutionRequestCard: View {
         if let slot = parent.slot { text += " · " + L("execution.slot", Int64(slot) + 1) }
         return link(text, seq: parent.seq, symbol: "arrow.turn.left.up")
             .accessibilityIdentifier("execution.parent")
-    }
-
-    /// What the authorization let the chair delegate, in the past tense:
-    /// expiry, revocation or a new chair may have ended it since.
-    @ViewBuilder private func budgetLines(_ budget: ExecutionBudget) -> some View {
-        let until = budget.expiresAt.formatted(date: .abbreviated, time: .shortened)
-        note(L("execution.budget", Int64(budget.limit), until, Int64(budget.used), Int64(budget.remaining)),
-             tint: Theme.onSurfaceVariant)
-            .accessibilityIdentifier("execution.budget")
-        if budget.revoked {
-            note(L("execution.budget_revoked"), tint: Theme.danger)
-        }
-        ForEach(budget.children, id: \.seq) { child in
-            let place = child.slot.map { L("execution.slot", Int64($0) + 1) } ?? L("execution.child_over_budget")
-            link("#\(child.seq) → \(child.worker) · \(place)", seq: child.seq, symbol: "arrow.turn.down.right")
-        }
     }
 
     private func note(_ text: String, tint: Color) -> some View {

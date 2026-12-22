@@ -13,7 +13,7 @@ use senate_core::api::{
     self, AppendResponse, CommitteeArchiveInfo, CommitteeVisibilityInfo, ExecutionProxyGrant,
     ExternalBotSeatInfo, ThreadOperation,
 };
-use senate_core::{Address, EventId, ExternalBotSeatChange, Kind, NewEvent, Seq, meta};
+use senate_core::{EventId, ExternalBotSeatChange, Kind, NewEvent, Seq};
 use senate_log::MemoryStore;
 use serde_json::{Value, json};
 
@@ -39,34 +39,25 @@ async fn conflict(response: Response) {
 }
 
 #[tokio::test]
-async fn an_active_summoned_proxy_can_replay_its_office_signed_grant_until_revoked() {
+async fn legacy_proxy_can_be_removed_but_cannot_authorize() {
     const DESK: &str = "claude-desk-summon";
-    let server = start().await;
-    let hub = server.running.admin().expect("test host administration");
-    let office = "office".parse().unwrap();
-    let response = server
-        .request(Method::POST, &api::heartbeat_path(&office), ALICE)
-        .json(&json!({"agent": DESK, "sessions":1, "cursor":0}))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::NO_CONTENT);
-    let alias = put(
-        &server,
-        ALICE,
-        &format!("/v1/aliases/{DESK}"),
-        json!({"alias":"secretary","committee":office}),
-    )
+    let server = TestServer::start_configured(Arc::new(MemoryStore::new()), |config| {
+        config.roster.speaker = Some("senator::alice".parse().unwrap());
+        config.roster.agents.push(seated(DESK, "alice"));
+        config
+            .roster
+            .secretaries
+            .insert(path("alice"), vec![path(DESK)]);
+        config.roster.execution_proxies.insert(
+            path("alice"),
+            vec![ExecutionProxyGrant {
+                secretary: path(DESK),
+                expires_at: None,
+            }],
+        );
+    })
     .await;
-    assert_eq!(alias.status(), StatusCode::OK);
-    let proxy =
-        |grants| hub.set_secretaries_with_proxies(path("alice"), vec![path(DESK)], Some(grants));
-    proxy(vec![ExecutionProxyGrant {
-        secretary: path(DESK),
-        expires_at: None,
-    }])
-    .await
-    .unwrap();
+    let hub = server.running.admin().unwrap();
 
     let request = NewEvent::new(committee(), Kind::Request, person_addr("alice"), "review")
         .to(agent_addr(DESK));
@@ -83,25 +74,21 @@ async fn an_active_summoned_proxy_can_replay_its_office_signed_grant_until_revok
         root.seq,
         EventId::new(),
     );
-    let first = server
-        .post_event(ALICE, &authorize)
-        .await
-        .json::<AppendResponse>()
-        .await
-        .unwrap();
-    assert_eq!(first.event.from, Address::Speaker);
-    assert_eq!(first.event.meta[meta::ACTED_BY], json!(DESK));
-    let retry = server.post_event(ALICE, &authorize).await;
-    assert_eq!(retry.status(), StatusCode::OK);
-    let retry = retry.json::<AppendResponse>().await.unwrap();
-    assert!(retry.duplicate);
-    assert_eq!(retry.event, first.event);
-    proxy(vec![]).await.unwrap();
+    let before = hub.head(&committee()).await.unwrap();
     assert_eq!(
         server.post_event(ALICE, &authorize).await.status(),
         StatusCode::FORBIDDEN
     );
-    assert_eq!(hub.head(&committee()).await.unwrap(), first.event.seq);
+    assert!(!hub.office().unwrap().execution_proxies.is_empty());
+    hub.set_secretaries_with_proxies(path("alice"), vec![path(DESK)], Some(vec![]))
+        .await
+        .unwrap();
+    assert!(hub.office().unwrap().execution_proxies.is_empty());
+    assert_eq!(
+        server.post_event(ALICE, &authorize).await.status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(hub.head(&committee()).await.unwrap(), before);
     server.running.shutdown().await.unwrap();
 }
 

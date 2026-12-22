@@ -2561,6 +2561,22 @@ async fn the_person_authorizes_or_refuses_a_pending_request_once() {
     assert_eq!(request.scope, "Write the CSV exporter");
     assert_eq!(request.requester, "[senator::lead]");
     assert_eq!(request.destination, "[senator::codex]");
+    assert_eq!(
+        request.reviewed.event,
+        world.lock().unwrap().execution[&300][0].id.to_string()
+    );
+    assert_eq!(request.reviewed.chair, None);
+    let missing = core
+        .decide_execution(
+            committee.clone(),
+            300,
+            core.new_desk_action_id(),
+            false,
+            None,
+            false,
+        )
+        .await;
+    assert!(matches!(missing, Err(CoreError::Stale { .. })));
     let parent = request.parent.expect("its typed parent record");
     assert_eq!(parent.seq, 280);
     assert_eq!(parent.scope, "refund-export/csv");
@@ -2575,13 +2591,27 @@ async fn the_person_authorizes_or_refuses_a_pending_request_once() {
     // Authorize, then the same decision retried with the same id.
     let id = core.new_desk_action_id();
     let first = core
-        .decide_execution(committee.clone(), 300, id.clone(), false, false)
+        .decide_execution(
+            committee.clone(),
+            300,
+            id.clone(),
+            false,
+            Some(request.reviewed.clone()),
+            false,
+        )
         .await
         .unwrap();
     assert_eq!(first.state, ExecutionState::Authorized);
     assert!(!first.duplicate);
     let again = core
-        .decide_execution(committee.clone(), 300, id.clone(), false, false)
+        .decide_execution(
+            committee.clone(),
+            300,
+            id.clone(),
+            false,
+            Some(request.reviewed.clone()),
+            false,
+        )
         .await
         .unwrap();
     assert_eq!(again.seq, first.seq, "a retry is the same decision");
@@ -2621,6 +2651,7 @@ async fn the_person_authorizes_or_refuses_a_pending_request_once() {
             300,
             core.new_desk_action_id(),
             true,
+            None,
             false,
         )
         .await
@@ -2638,6 +2669,14 @@ async fn the_person_authorizes_or_refuses_a_pending_request_once() {
             340,
             core.new_desk_action_id(),
             false,
+            Some(
+                core.thread(committee.clone(), 340)
+                    .await
+                    .unwrap()
+                    .execution
+                    .unwrap()
+                    .reviewed,
+            ),
             false,
         )
         .await
@@ -2652,7 +2691,7 @@ async fn the_person_authorizes_or_refuses_a_pending_request_once() {
     daemon.stop();
     let id = core.new_desk_action_id();
     let offline = core
-        .decide_execution(committee.clone(), 310, id.clone(), true, false)
+        .decide_execution(committee.clone(), 310, id.clone(), true, None, false)
         .await
         .unwrap_err();
     assert!(matches!(offline, CoreError::Failed { .. }), "{offline:?}");
@@ -2660,7 +2699,7 @@ async fn the_person_authorizes_or_refuses_a_pending_request_once() {
     let refused = tokio::time::timeout(Duration::from_secs(10), async {
         loop {
             match core
-                .decide_execution(committee.clone(), 310, id.clone(), true, false)
+                .decide_execution(committee.clone(), 310, id.clone(), true, None, false)
                 .await
             {
                 Ok(outcome) => break outcome,
@@ -2703,79 +2742,9 @@ async fn a_delegated_child_reads_as_authorized_or_revoked_never_pending() {
     let slotted = core.thread("refund-v2".into(), 300).await.unwrap();
     assert_eq!(slotted.execution.unwrap().parent.unwrap().slot, Some(0));
 
-    // The parent shows what it let its chair delegate, and what was.
-    let parent = core.thread("refund-v2".into(), 280).await.unwrap();
-    let budget = parent.execution.unwrap().budget.expect("its budget");
-    assert_eq!((budget.limit, budget.used, budget.remaining), (2, 1, 1));
-    assert!(budget.revoked);
-    let children: Vec<_> = budget
-        .children
-        .iter()
-        .map(|c| (c.seq, c.worker.as_str(), c.slot))
-        .collect();
-    assert_eq!(
-        children,
-        [
-            (300, "[senator::codex]", Some(0)),
-            (360, "[senator::codex]", None)
-        ]
-    );
-    assert_eq!(
-        core.thread("refund-v2".into(), 310)
-            .await
-            .unwrap()
-            .execution
-            .unwrap()
-            .budget,
-        None,
-        "an old record has none"
-    );
-
     // Before the revocation it reads as authorized.
     world.lock().unwrap().execution.get_mut(&280).unwrap().pop();
     let child = core.thread_peek("refund-v2".into(), 320).await.unwrap();
     assert_eq!(child.execution.unwrap().state, ExecutionState::Authorized);
-    let parent = core.thread_peek("refund-v2".into(), 280).await.unwrap();
-    assert!(!parent.execution.unwrap().budget.unwrap().revoked);
-    daemon.stop();
-}
-
-/// A pending request to the committee's chair says that an Authorize also
-/// lets the chair delegate, within the server's policy; one to anyone
-/// else, or once decided, says nothing of it.
-#[tokio::test]
-async fn authorizing_a_request_to_the_chair_says_it_lets_the_chair_delegate() {
-    let (dir, socket, world) = setup();
-    {
-        let mut w = world.lock().unwrap();
-        common::execution_fixture(&mut w);
-        w.status.roles = Some(common::roles());
-    }
-    let daemon = FakeDaemon::start(&socket, Arc::clone(&world));
-    let core = AppCore::new(Some(dir.path().display().to_string()), Some("en".into())).unwrap();
-    let listener = Arc::new(Listener::default());
-    core.start(listener.clone()).unwrap();
-    until(&listener, "the chairs", |s| {
-        s.senates
-            .iter()
-            .any(|s| s.chairs.iter().any(|c| c.chair.is_some()))
-    })
-    .await;
-
-    let to_chair = core.thread("refund-v2".into(), 350).await.unwrap();
-    assert!(to_chair.execution.unwrap().delegates);
-    let to_worker = core.thread("refund-v2".into(), 310).await.unwrap();
-    assert!(!to_worker.execution.unwrap().delegates);
-    core.decide_execution(
-        "refund-v2".into(),
-        350,
-        core.new_desk_action_id(),
-        false,
-        false,
-    )
-    .await
-    .unwrap();
-    let decided = core.thread("refund-v2".into(), 350).await.unwrap();
-    assert!(!decided.execution.unwrap().delegates);
     daemon.stop();
 }

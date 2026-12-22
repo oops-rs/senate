@@ -149,12 +149,6 @@ impl HubLink {
                     .message
                     .push_str(" · Decision not sent. / 答复未发送。");
             }
-            if matches!(request, Request::OutsideHandover { .. }) {
-                error.message = format!(
-                    "{} · Handover not sent. Retry with the same key when connected / 控制面离线，交办未发送。重新连接后请用原键重试。",
-                    error.message
-                );
-            }
             return Reply::err(error);
         }
         // A person's own request on this socket was confirmed here.
@@ -165,9 +159,6 @@ impl HubLink {
         } else {
             HUB_CALL_TIMEOUT
         };
-        #[cfg(all(test, target_os = "macos", debug_assertions))]
-        super::machines::tests::acceptance::NODE_CALLS
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         match self
             .client
             .node_call(request, user_verified, caller_is_agent, timeout)
@@ -176,12 +167,6 @@ impl HubLink {
             Ok(reply) => reply,
             Err(error) => match error.downcast_ref::<crate::remote::Refused>() {
                 Some(refused) => Reply::err(IpcError::bad_request(refused.0.clone())),
-                None if matches!(request, Request::OutsideHandover { .. }) => {
-                    Reply::err(IpcError::new(
-                        codes::HANDOVER_UNKNOWN,
-                        "Control plane did not answer. Outcome unknown. Retry with the same key and goal / 控制面未响应，结果未知。请用原键和目标核对。",
-                    ))
-                }
                 None => {
                     tracing::debug!(error = %format!("{error:#}"), "the control plane did not answer");
                     Reply::err(

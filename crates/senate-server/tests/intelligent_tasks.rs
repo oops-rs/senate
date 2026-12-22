@@ -532,7 +532,7 @@ async fn scoped_memory_grant_confers_no_speaker_or_cross_committee_authority_and
     let error = denied.json::<senate_core::api::ApiError>().await.unwrap();
     assert_eq!(error.code, "forbidden");
     assert!(
-        error.message.contains("SetIntelligentGrant"),
+        error.message.contains("check this worker"),
         "{}",
         error.message
     );
@@ -553,25 +553,22 @@ async fn scoped_memory_grant_confers_no_speaker_or_cross_committee_authority_and
     .await;
     assert_eq!(self_grant.status(), StatusCode::FORBIDDEN);
 
-    // Human person alice grants MEM_BOT ONLY {MemoryDigest, BriefTop} on `orchard`.
-    let granted = work_call(
-        &server,
-        ALICE,
-        "alice",
-        SecretaryWorkOp::SetIntelligentGrant {
-            worker: path(MEM_BOT),
-            grant: Some(IntelligentTaskGrant {
-                kinds: BTreeSet::from([
-                    IntelligentTaskKind::MemoryDigest,
-                    IntelligentTaskKind::BriefTop,
-                ]),
-                committees: Some(BTreeSet::from([orchard.clone()])),
-            }),
-        },
+    // Reopen a store containing a pre-upgrade grant.
+    server.running.shutdown().await.unwrap();
+    sins::storage::LogStore::insert_registry(
+        store.as_ref(),
+        &format!("intelligent-grant:{MEM_BOT}"),
+        serde_json::json!(IntelligentTaskGrant {
+            kinds: BTreeSet::from([
+                IntelligentTaskKind::MemoryDigest,
+                IntelligentTaskKind::BriefTop
+            ]),
+            committees: Some(BTreeSet::from([orchard.clone()])),
+        }),
     )
-    .await;
-    assert_eq!(granted.status(), StatusCode::OK);
-
+    .await
+    .unwrap();
+    let server = TestServer::start_configured(store.clone(), configure_without_builtin).await;
     // Listing tasks as MEM_BOT shows ONLY `top_orchard` (neither `top_vault` nor `triage_orchard`!).
     let list_resp = work_call(
         &server,

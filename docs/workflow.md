@@ -274,9 +274,12 @@ In every form, a handed-over request that someone other than you made arrives as
 
 `senate session approve` answers the permission prompt waiting in a hosted terminal without attaching: allow once (default), `--always` (stop asking for the same thing this session), or `--deny`. Without a name it answers the one session with a prompt waiting, only when the answer is given (`--once`, `--always`, or `--deny`). Codex is answered through its app-server; for Claude Code the host checks that its screen shows the permission dialog and types the chosen option. Claude Code's folder trust dialog at startup is answered the same way: with no permission prompt waiting, the host checks that its screen shows that dialog, then trusts the folder (allow or `--always`) or exits Claude Code (`--deny`). Trusting a worktree trusts its whole repository, so later worktrees of that repository do not ask again. Any other choice Senate only saw on the screen is not answered this way: attach to it. Each answer is noted in the committee log. The daemon refuses the request from inside a coding session's process tree, so an agent cannot approve its own prompts or another's.
 
-### Delegating to workers
+### Assigning work
 
-A chair's spawn `prompt` or `ask(request=true)` without a parent is a new request, and each one waits for the person. To start a batch of workers on one approval, the chair passes `delegation={"committee":"<c>","parent":<seq>}` to `spawn` (with `prompt`) or to `ask(request=true)`, where `<seq>` is a root request to the chair that its person approved. When the person gave the task only in the chair's terminal, the chair first sends ONE request covering the whole batch to itself with `ask(to="senator::<chair>", request=true)`. The person approves it with `senate thread authorize --committee <c> <seq>`, and the chair spawns every worker under it. Only the chair's own person can approve that request; a secretary, a seat grant or the Speaker cannot. It is refused for any seat that is not the current chair, and the budget ends when the chair changes. `--revoke-delegation` and expiry stop it as for any delegation ([architecture](architecture.md#delegating-a-request-to-local-workers)).
+Put the first task in the spawn prompt. Send later requests with
+**ask(request=true)**. Without an appointment each request waits for
+the person. Ask the Speaker to review the chairs on the control plane
+with **senate desk chairs --enable**. A single approval covers one task.
 
 ## Terminal Use
 
@@ -599,7 +602,7 @@ For servers, run `senated doctor --config senated.toml [--json] [--no-model]` to
 
 Run `senate senator me` or `senate committee where` to see which senator and committee the daemon recognizes for this shell. Both accept `--json` for the session ID and structured role data. `senate ask`, `ask --work`, `ask --note`, `reply`, `thread` and `inbox` use that senator’s identity. Use `senate senator alias`, `duty` and `card` for your seat, `senate terminal` for scratch terminals, and `senate thread conference` to participate in conferences.
 
-A committee chair can spawn members and stop or restore members on its own committee. A Speaker’s desk worker can manage hosted sessions across committees, appoint chairs and use `senate desk`. Execution authorizations follow the desk’s existing proxy or one-shot confirmation rules. Permission approvals, secretary appointments, Observe grant administration, desk worker credentials and host configuration changes require a person.
+A committee chair can spawn members and stop or restore members on its own committee. A Speaker’s desk worker can manage hosted sessions across committees, appoint chairs and use `senate desk`. The desk needs the person’s confirmation for each task it authorizes. Permission approvals, secretary appointments, Observe grant administration, desk worker credentials and host configuration changes require a person.
 ## Cross-team RFC review
 
 The convening committee owns the Decision Record. A bound session uses its committee automatically. A personal CLI uses the current directory’s committee binding. To select an existing committee explicitly, pass `--origin`. Invite each team by its chair seat or name an individual senator. Use a relative SLA in seconds or an absolute RFC 3339 deadline.

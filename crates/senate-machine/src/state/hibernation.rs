@@ -55,10 +55,22 @@ impl Store {
             .transpose()
     }
 
+    pub(crate) fn has_spawn_followup(&self, sid: &str) -> Result<bool, StoreError> {
+        Ok(self.conn().prepare_cached("SELECT 1 FROM spawn_followups JOIN spawn_attempts USING(id) WHERE coalesce(json_extract(record,'$.phase.Bound.session_id'),json_extract(record,'$.phase.Created.session_id'))=?1")?.exists([sid])?)
+    }
+    #[cfg(test)]
     pub(crate) fn begin_hibernation(
         &self,
         s: &Session,
         host: &EventId,
+    ) -> Result<bool, StoreError> {
+        self.claim_hibernation(s, host, false)
+    }
+    pub(crate) fn claim_hibernation(
+        &self,
+        s: &Session,
+        host: &EventId,
+        automatic: bool,
     ) -> Result<bool, StoreError> {
         let Some(c) = s.committee() else {
             return Ok(false);
@@ -69,6 +81,7 @@ impl Store {
              SELECT agent, ?2, ?3, session_id, host_id, 'hibernating' FROM sessions
              WHERE agent=?1 AND session_id=?4 AND host_id=?5 AND incarnation=?6 AND state='live'
                AND COALESCE(joined_committee,inferred_committee)=?2
+               AND (NOT ?7 OR NOT EXISTS (SELECT 1 FROM spawn_followups JOIN spawn_attempts USING(id) WHERE coalesce(json_extract(record,'$.phase.Bound.session_id'),json_extract(record,'$.phase.Created.session_id'))=?4))
                AND NOT EXISTS (SELECT 1 FROM hosted_stopped WHERE agent=?1)
                AND NOT EXISTS (SELECT 1 FROM queue WHERE agent=?1 AND
                  (status IN ('pending','queued','inflight') OR recovering<>0))",
@@ -78,7 +91,7 @@ impl Store {
                 Utc::now().timestamp_millis(),
                 s.session_id,
                 host.to_string(),
-                s.incarnation.cast_signed()
+                s.incarnation.cast_signed(), automatic
             ],
         )? == 1)
     }

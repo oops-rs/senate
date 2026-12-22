@@ -197,10 +197,6 @@ pub(crate) fn router(state: AppState) -> Router {
         .route("/v1/committees/{committee}/seat-grants", get(seat_grants))
         .route("/v1/committees/{committee}/delegation", get(delegation))
         .route(
-            "/v1/committees/{committee}/delegation/preview",
-            get(delegation_preview),
-        )
-        .route(
             "/v1/committees/{committee}/checkpoints/latest",
             get(latest_checkpoint),
         )
@@ -420,24 +416,6 @@ async fn batch_context(
     params: Result<Query<sins::BatchContextQuery>, QueryRejection>,
 ) -> Result<Json<sins::BatchContext>, ApiFailure> {
     let value = crate::ops::common::batch_context(
-        state.ops,
-        person,
-        caller.0,
-        decode_path(path),
-        query(params).map_err(Into::into),
-    )
-    .await?;
-    Ok(Json(value))
-}
-
-async fn delegation_preview(
-    State(state): State<AppState>,
-    person: Person,
-    caller: CallerCommittee,
-    path: Result<Path<String>, PathRejection>,
-    params: Result<Query<DelegationQuery>, QueryRejection>,
-) -> Result<Json<sins::delegation::AuthorizationPreview>, ApiFailure> {
-    let value = crate::ops::common::delegation_preview(
         state.ops,
         person,
         caller.0,
@@ -885,6 +863,17 @@ async fn append(
 ) -> Result<Json<AppendResponse>, ApiFailure> {
     let committee = committee_path(path)?;
     let event = json_body(body)?;
+    if event
+        .meta
+        .get(senate_core::api::ThreadOperation::META_KEY)
+        .and_then(|op| op.get("action"))
+        .and_then(|v| v.as_str())
+        == Some("delegate")
+    {
+        return Err(ApiFailure::forbidden(
+            "Delegation budgets have been retired / 已取消委派额度",
+        ));
+    }
     procedure::invoke(
         &state,
         &person,

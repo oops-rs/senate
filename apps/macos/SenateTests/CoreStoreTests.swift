@@ -629,14 +629,14 @@ import SenateCore
         core.push(online())
         try await until(store) { $0.state.online }
         core.failNext = .Failed(message: "the daemon did not answer in time")
-        await store.decideExecution(committee: "refund-v2", root: 300, refuse: false)
+        await store.decideExecution(committee: "refund-v2", root: 300, refuse: false, reviewed: ExecutionReview(event: "fixture", chair: nil))
         #expect(store.actionError == "the daemon did not answer in time")
-        await store.decideExecution(committee: "refund-v2", root: 300, refuse: false)
+        await store.decideExecution(committee: "refund-v2", root: 300, refuse: false, reviewed: ExecutionReview(event: "fixture", chair: nil))
         #expect(store.actionError == nil)
         core.failNext = .Stale(message: "Request #310 was already authorized.")
-        await store.decideExecution(committee: "refund-v2", root: 310, refuse: true)
+        await store.decideExecution(committee: "refund-v2", root: 310, refuse: true, reviewed: ExecutionReview(event: "fixture", chair: nil))
         #expect(store.actionError == "Request #310 was already authorized.")
-        await store.decideExecution(committee: "refund-v2", root: 310, refuse: true)
+        await store.decideExecution(committee: "refund-v2", root: 310, refuse: true, reviewed: ExecutionReview(event: "fixture", chair: nil))
         #expect(core.calls.filter { $0.hasPrefix("decide-execution") } == [
             "decide-execution refund-v2 300 desk-test-action authorize",
             "decide-execution refund-v2 300 desk-test-action authorize",

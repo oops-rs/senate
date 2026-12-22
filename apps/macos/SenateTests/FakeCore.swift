@@ -123,7 +123,7 @@ nonisolated final class FakeCore: AppCoreProtocol, @unchecked Sendable {
             return actionIds == 1 ? "desk-test-action" : "desk-test-action-\(actionIds)"
         }
     }
-    func decideExecution(committee: String, root: UInt64, id: String, refuse: Bool, userVerified: Bool) async throws -> ExecutionOutcome {
+    func decideExecution(committee: String, root: UInt64, id: String, refuse: Bool, reviewed: ExecutionReview?, userVerified: Bool) async throws -> ExecutionOutcome {
         try record("decide-execution \(committee) \(root) \(id) \(refuse ? "refuse" : "authorize")")
         return ExecutionOutcome(state: refuse ? .refused : .authorized, seq: root + 1, duplicate: false)
     }

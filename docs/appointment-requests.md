@@ -188,5 +188,4 @@ Once SINS records the change, the card follows SINS progress even if
 either session ends.
 Pending cards show the command for stopping the operation and removing
 the entire scope. They also report retained appointments that have ended
-since approval. SINS 7cb5c44 can still restore such an appointment during
-recovery. The two ignored recovery tests track that upstream issue.
+since approval. Recovery preserves those removals, including after a restart.

@@ -19,7 +19,23 @@ use senate_log::SqliteStore;
 use std::sync::Arc;
 
 async fn start(db: &std::path::Path) -> TestServer {
-    TestServer::start_configured(Arc::new(SqliteStore::open(db).await.unwrap()), |config| {
+    start_legacy(db, None).await
+}
+async fn start_legacy(db: &std::path::Path, kind: Option<Task>) -> TestServer {
+    let store = Arc::new(SqliteStore::open(db).await.unwrap());
+    if let Some(kind) = kind {
+        sins::storage::LogStore::insert_registry(
+            store.as_ref(),
+            "intelligent-grant:worker",
+            serde_json::json!(IntelligentTaskGrant {
+                kinds: [kind].into(),
+                committees: Some([committee()].into())
+            }),
+        )
+        .await
+        .unwrap();
+    }
+    TestServer::start_configured(store, |config| {
         config.roster.speaker = Some("senator::alice".parse().unwrap());
         config
             .roster
@@ -259,7 +275,7 @@ async fn desk_discovers_four_kinds_and_replays_effects_after_restart() {
 #[tokio::test]
 async fn scope_revoke_settlement_and_return_fence_poll_and_submit() {
     let dir = tempfile::tempdir().unwrap();
-    let server = start(&dir.path().join("scope.db")).await;
+    let server = start_legacy(&dir.path().join("scope.db"), Some(Task::SemanticTriage)).await;
     let hub = server.running.admin().expect("test host administration");
     let root = hub
         .append(question("bob", agent_addr("away")))
@@ -291,10 +307,6 @@ async fn scope_revoke_settlement_and_return_fence_poll_and_submit() {
             committees: Some([committee()].into()),
         }),
     };
-    call(&server, "alice", grant(true))
-        .await
-        .error_for_status()
-        .unwrap();
     let Reply::IntelligentTasks { tasks } = ok(
         &server,
         "worker",
@@ -349,10 +361,10 @@ async fn scope_revoke_settlement_and_return_fence_poll_and_submit() {
         .status(),
         StatusCode::CONFLICT
     );
-    call(&server, "alice", grant(true))
-        .await
-        .error_for_status()
-        .unwrap();
+    assert_eq!(
+        call(&server, "alice", grant(true)).await.status(),
+        StatusCode::FORBIDDEN
+    );
     hub.append(
         NewEvent::new(committee(), Kind::Answer, agent_addr("away"), "Done").in_thread(root),
     )
@@ -360,7 +372,7 @@ async fn scope_revoke_settlement_and_return_fence_poll_and_submit() {
     .unwrap();
     assert_eq!(
         call(&server, "worker", op).await.status(),
-        StatusCode::CONFLICT
+        StatusCode::FORBIDDEN
     );
     assert!(list(&server, "desk", None).await.is_empty());
     drop(stream);
@@ -677,7 +689,7 @@ fn task_snapshot(db: &rusqlite::Connection, id: &EventId) -> serde_json::Value {
 async fn check_scoped_poll(granted: Task, filter: Option<Task>) {
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("desk.db");
-    let server = start(&db).await;
+    let server = start_legacy(&db, Some(granted)).await;
     let conn = rusqlite::Connection::open(&db).unwrap();
     add_activity(&server, 12).await;
     let digest = Some(Task::MemoryDigest);
@@ -686,18 +698,6 @@ async fn check_scoped_poll(granted: Task, filter: Option<Task>) {
     let before = task_snapshot(&conn, &task.id);
     assert!(before["item"]["claim"].is_object());
     add_activity(&server, 1).await;
-    ok(
-        &server,
-        "alice",
-        Op::SetIntelligentGrant {
-            worker: path("worker"),
-            grant: Some(IntelligentTaskGrant {
-                kinds: [granted].into(),
-                committees: Some([committee()].into()),
-            }),
-        },
-    )
-    .await;
     assert!(list(&server, "worker", filter).await.is_empty());
     assert_eq!(task_snapshot(&conn, &task.id), before);
 

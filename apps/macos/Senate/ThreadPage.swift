@@ -260,7 +260,7 @@ struct ExecutionRequestSection: View {
                 busy: store.isBusy("\(committee):\(root)"),
                 enabled: store.state.online,
                 decide: { refuse in
-                    Task { await store.decideExecution(committee: committee, root: root, refuse: refuse) }
+                    Task { await store.decideExecution(committee: committee, root: root, refuse: refuse, reviewed: request.reviewed) }
                 },
                 open: { store.openThreadFocus(committee: committee, seq: $0) }
             )

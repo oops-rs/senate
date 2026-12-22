@@ -174,10 +174,7 @@ impl Shared {
                 on_heap(|| self.on_set_secretary_session(target_session, senator, principal, appointed)).await,
             ),
             Request::Desk { set } => wrap(on_heap(|| self.on_desk(set)).await),
-            Request::OutsideHandover { .. } | Request::HandoverResult { .. }
-            | Request::PersonalDispatch { .. }
-            | Request::PersonalHandover { .. }
-            | Request::PersonalGrants { .. } =>
+            Request::OutsideHandover { .. } | Request::HandoverResult { .. } =>
                 Reply::err(IpcError::bad_request("personal work requires a local hosted process")),
             Request::SecretaryWork {
                 session,
@@ -185,7 +182,7 @@ impl Shared {
                 operation,
             } => wrap(on_heap(|| self.on_secretary_work(&session, principal, operation)).await),
             Request::WorkerAdmission { .. } => Reply::err(IpcError::bad_request("node link required")),
-            Request::WorkerQueue {session,committee,cancel,file} => wrap(on_heap(||self.worker_queue(&session, committee, cancel,file)).await),
+            Request::WorkerQueue {session,committee,cancel} => wrap(on_heap(||self.worker_queue(&session, committee, cancel)).await),
             Request::Ping => Reply::ok(&Pong {
                 protocol: ipc::PROTOCOL_VERSION,
                 pid: std::process::id(),
@@ -590,9 +587,8 @@ impl Shared {
                 action,
                 for_,
                 secretary,
-                expires_at,
             } => wrap(
-                on_heap(|| self.on_secretaries(&session, action, for_, secretary, expires_at)).await,
+                on_heap(|| self.on_secretaries(&session, action, for_, secretary)).await,
             ),
             Request::SetUnsafeMode { enabled } => wrap(self.on_set_unsafe_mode(enabled)),
             Request::SetReviewMode { scope, mode } => wrap(self.on_set_review_mode(&scope, mode)),
@@ -876,8 +872,8 @@ impl Shared {
                 reason,
                 id,
             } => wrap(on_heap(|| self.on_escalate(&session, thread, to, reason, id)).await),
-            Request::ThreadMutate { session, committee, thread, id, operation } => {
-                wrap(on_heap(|| self.on_thread_mutate(&session, committee, thread, id, operation)).await)
+            Request::ThreadMutate { session, committee, thread, id, reviewed, operation } => {
+                wrap(on_heap(|| self.on_thread_mutate(&session, committee, thread, id, reviewed, operation)).await)
             }
             Request::Take {
                 session,
@@ -996,17 +992,6 @@ impl Shared {
                 message_ref,
             } => wrap(
                 on_heap(|| self.on_chat_thread(&session, committee, &message_ref)).await,
-            ),
-            Request::DelegationPreview{committee,thread} =>
-                wrap(on_heap(||self.api.delegation_preview(&committee,thread)).await.map_err(server_error)),
-            Request::DelegationCheck { session, committee, parent,launch } => wrap(
-                on_heap(||async {
-                    let standing=self.on_delegation_check(&session,committee,parent).await?;
-                    if let Some((id,prompt))=launch{
-                        self.stage_worker(&session,&standing,id,prompt).await?;
-                    }
-                    Ok(standing)
-                }).await,
             ),
             Request::Thread {
                 session,
@@ -1166,9 +1151,6 @@ pub(super) async fn serve_connection(
         let (reply, last) = match ipc::read_line(&mut reader).await {
             Ok(None) => return,
             Ok(Some(line)) => {
-                #[cfg(all(test, target_os = "macos", debug_assertions))]
-                super::machines::tests::acceptance::LOCAL_CALLS
-                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 let fixture = shared.scope_fixture
                     || (cfg!(debug_assertions) && peer == Some(std::process::id()));
                 #[cfg(target_os = "macos")]
@@ -1303,9 +1285,6 @@ pub(super) async fn serve_connection(
                         decoded,
                         Ok(Request::OutsideHandover { .. }
                             | Request::HandoverResult { .. }
-                            | Request::PersonalDispatch { .. }
-                            | Request::PersonalHandover { .. }
-                            | Request::PersonalGrants { .. }
                             | Request::AcpVerify { .. }
                             | Request::SessionContext { .. }
                             | Request::Whoami { .. }
@@ -1373,10 +1352,6 @@ pub(super) async fn serve_connection(
                     Ok(_) if counted && shared.update.restarting() => {
                         (Reply::err(super::update::restarting_refusal()), false)
                     }
-                    // Never route personal work through generic dispatch, even from
-                    // an authorized relay. The socket peer must still own the host.
-                    Ok(request @ (Request::PersonalDispatch { .. } | Request::PersonalHandover { .. } | Request::PersonalGrants { .. })) =>
-                        (wrap(on_heap(|| shared.personal_work(session_peer, request)).await), false),
                     Ok(_) if let Some(error) = identity_refusal => (Reply::err(error), false),
                     Ok(Request::Appointment { session, action }) =>
                         (Box::pin(shared.appointment_session(session_peer, session, action)).await,false),

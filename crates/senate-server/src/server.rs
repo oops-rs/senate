@@ -68,7 +68,6 @@ struct HttpOptions {
     observe: Option<Arc<senate_observe::Registry>>,
     local_person: Option<sins::Name>,
     managed_owners: std::collections::BTreeSet<sins::Name>,
-    personal: senate_core::personal::PersonalPolicy,
 }
 
 impl ServerBuilder {
@@ -87,11 +86,6 @@ impl ServerBuilder {
     /// Permit this persona on the in-memory router only.
     pub fn local_person(mut self, person: sins::Name) -> Self {
         self.http.local_person = Some(person);
-        self
-    }
-    /// The limits of the local person's personal grants. Off by default.
-    pub fn personal_policy(mut self, policy: senate_core::personal::PersonalPolicy) -> Self {
-        self.http.personal = policy;
         self
     }
     /// Mount the machine-owned observer on its embedded loopback listener.
@@ -198,7 +192,6 @@ impl ServerBuilder {
             observe,
             local_person,
             managed_owners,
-            personal,
         } = std::mem::take(&mut self.http);
         let store = self.store.clone();
         let embedded = listener.is_some();
@@ -274,7 +267,6 @@ impl ServerBuilder {
                 ops.clone(),
                 identity,
                 store.clone(),
-                personal,
                 reader_blocker,
                 observer.clone(),
             );

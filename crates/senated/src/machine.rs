@@ -501,11 +501,7 @@ impl Machine {
             };
             if carries {
                 assembly = assembly
-                    .local_machine(
-                        bridge.person.clone(),
-                        bridge.personal_dispatch,
-                        local_link.clone(),
-                    )
+                    .local_machine(bridge.person.clone(), local_link.clone())
                     .component_arc(side.clone());
                 if let Some(registry) = &observe {
                     assembly = assembly.observe(registry.clone());
@@ -1299,15 +1295,13 @@ mod tests {
         anyhow::bail!("observation stream closed before the committed event")
     }
 
-    /// The person's desk follows `[personal_dispatch]`, off by default, and
-    /// a managed seat's or a stranger's HTTP call finds no route to it.
     #[tokio::test]
-    async fn personal_dispatch_follows_its_setting_and_is_not_a_route() -> anyhow::Result<()> {
-        use senate_core::personal::{GrantBatch, PersonalDesk as _, PersonalError};
-        for (config, enabled) in [
+    async fn old_personal_settings_load_without_exposing_a_route() -> anyhow::Result<()> {
+        use senate_core::personal::PersonalDesk as _;
+        for (config, _) in [
             ("person = \"alice\"\n", false),
             (
-                "person = \"alice\"\n[personal_dispatch]\nenabled = true\n",
+                "person = \"alice\"\n[personal_dispatch]\nenabled = true\n[delegation]\nlimit = 8\n",
                 true,
             ),
         ] {
@@ -1329,20 +1323,6 @@ mod tests {
             let desk = link
                 .personal()
                 .ok_or_else(|| anyhow::anyhow!("missing personal desk"))?;
-            let empty = desk
-                .issue(GrantBatch {
-                    sources: vec![],
-                    id: senate_core::EventId::new(),
-                    confirmed_at: chrono::Utc::now(),
-                    lines: Vec::new(),
-                    seen: Default::default(),
-                })
-                .await;
-            if enabled {
-                assert!(matches!(empty, Err(PersonalError::Invalid(_))), "{empty:?}");
-            } else {
-                assert_eq!(empty, Err(PersonalError::Disabled));
-            }
             assert!(desk.receipts().await?.is_empty());
             let http = reqwest::Client::builder().no_proxy().build()?;
             for path in [

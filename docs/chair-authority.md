@@ -103,7 +103,6 @@ The separate live permit determines whether an appointed worker may start.
 | machine/format.rs 679, 880, 887, 896, 1162, 1165 | Use accepted payloads for instructions and provenance. Display unknown modes without a positive execution instruction. Appointed work cannot be delegated further. |
 | machine/daemon/batch.rs 164, 194, 227, 250–257, 336, 338, 404 | Classify through accepted stamps. Validate delegated and appointed permits before delivery. Keep optional expiry and use a parent only for a delegated task. |
 | machine/daemon/delivery.rs 181, 208, 209, 251, 602 | Route accepted grants and requests. Resolve revocation by grant ID. |
-| machine/daemon/delegation.rs 204, 212, 329, 684 | Preserve parent, child and replay checks specific to delegated work. |
 | machine/daemon/desk_decision.rs 312, 538, 548 | Check delivered authorization and compare the stored stamp to the intended one. |
 | machine/daemon/execution_auth.rs 544, 553, 558, 586, 587, 599 | Detect existing authorization using accepted payloads, preserve deterministic grant ID, write and replay checks. |
 | machine/daemon/personal_replies.rs 177 and roles.rs 1378, 1434, 1481 | Keep personal-mode checks, forwarding and the uplink refusal. |
@@ -113,4 +112,4 @@ The separate live permit determines whether an appointed worker may start.
 | app-core/model.rs 1171, 1674, execution.rs 507, 527, 615, 643, reads.rs 1050, 1101 | Model and event fixtures. Test unknown display separately from pending execution. |
 | machine/person.rs 1212, inbox_section/tests.rs 299, 307, 362, 371 and speaker/render.rs 4276 | Summary fixtures and legacy wire omissions. Round-trip unknown modes. |
 | machine/format.rs 3574, 3591, 3592, 3619, 3650, 3654, 3692, 3713, 3724, 3730, 4121 | Rendering tests, forward-only control and explicit local bypass warning. |
-| machine/daemon/acceptance.rs 194, delegation.rs 811, 893, 1227, intake.rs 3374, 3461, 3469, 3610, 3711, 4284, 4316, 4326, 4327, intake/tests/personal_replies.rs 524, 620 and a2a/seat.rs 2586, 2672, 2695, 2826 | Permit, grant, refusal and delivery fixtures. Keep known modes and negative assertions. |
+| Legacy delivery tests | Verify old child and proxy decisions and recheck permits before delivery. |

@@ -1,7 +1,7 @@
 //! Scoped execution authorization for cross-committee requests.
 //!
 //! Two narrow ways for a person's authorization to reach a forwarded
-//! request when the desk secretary working it holds no execution proxy:
+//! request when a desk secretary asks the person to approve it:
 //!
 //! - a secretary's `speaker_forward(authorize)` becomes a one-shot
 //!   confirmation by the person of that one forward, of that one desk item,
@@ -305,7 +305,6 @@ fn posted_of(event: &Event, duplicate: bool) -> Posted {
         intended: None,
         notes: Vec::new(),
         unseen_escalation: None,
-        delegation: None,
     }
 }
 
@@ -317,19 +316,6 @@ fn stale(what: &str) -> IpcError {
 }
 
 impl Shared {
-    /// Whether `secretary` holds an active execution proxy, as the server
-    /// says now. The server checks it again on the write.
-    pub(super) async fn holds_execution_proxy(&self, secretary: &SenatorName) -> bool {
-        self.refresh_me().await;
-        let now = chrono::Utc::now();
-        self.office().is_some_and(|office| {
-            office
-                .execution_proxies
-                .iter()
-                .any(|grant| &grant.secretary == secretary && grant.is_active(now))
-        })
-    }
-
     /// The person at this desk who can authorize in person: the Speaker
     /// themself, or the human owner of the agent serving as Speaker (as for
     /// the desk card's in-person decisions), and who acts for the office
@@ -611,41 +597,6 @@ impl Shared {
             mode: auth.mode_wire().to_owned(),
             posted,
         })
-    }
-
-    /// A desk secretary's grant under its active execution proxy (the
-    /// server refuses it without one).
-    pub(super) async fn on_authorize(
-        &self,
-        acted_by: &SenatorName,
-        committee: CommitteeId,
-        seq: Seq,
-        note: Option<String>,
-    ) -> Result<Authorized, IpcError> {
-        let (root, existing) = self.grant_target(&committee, seq).await?;
-        if let Some(existing) = existing {
-            return Ok(Self::authorized(&existing, true));
-        }
-        self.refresh_me().await;
-        let owner = self
-            .office()
-            .and_then(|o| o.desk_owner().cloned())
-            .filter(|owner| self.people().is_person(owner))
-            .ok_or_else(|| {
-                IpcError::new(
-                    codes::NOT_A_PERSON,
-                    "execution proxy requires the Speaker to be a human principal",
-                )
-            })?;
-        let auth = ExecutionAuthPayload {
-            authorized_by: owner.name().clone(),
-            mode: ExecutionAuthMode::SecretaryProxy {
-                secretary: acted_by.clone(),
-            },
-            note: clean_note(note),
-            target_event_id: Some(root.id.clone()),
-        };
-        self.post_grant(&root, &auth, acted_by, None, None).await
     }
 
     /// Check everything a grant needs before the person is asked. An

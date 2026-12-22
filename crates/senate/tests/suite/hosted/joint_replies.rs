@@ -6,28 +6,12 @@ use senate_bridge::{
     client::{ApiClient, LocalTransport},
     ipc::{HookEvent, HookReply},
 };
-use senate_core::personal::{
-    DispatchCheck, DispatchIntent, GrantBatch, PersonalDesk, PersonalError, PersonalPolicy,
-};
+#[path = "../../../../senate-server/tests/support/legacy_work.rs"]
+mod legacy_work;
 use senate_core::secretary_work::{SecretaryGrant, SetSecretarySession};
-use senate_core::{Address, EventId, Kind, NewEvent, Principal, RosterConfig, SeatedAgent, Seq};
+use senate_core::{Address, EventId, Kind, NewEvent, Principal, RosterConfig, SeatedAgent};
 use senate_server::{Administration, Server, ServerConfig, TokenConfig};
 use std::sync::Arc;
-
-struct Allow;
-impl DispatchCheck for Allow {
-    fn before_send<'a, 'b, 'f>(
-        &'a self,
-        _: &'b SecretaryGrant,
-    ) -> futures::future::BoxFuture<'f, Result<(), PersonalError>>
-    where
-        'a: 'f,
-        'b: 'f,
-        Self: 'f,
-    {
-        async { Ok(()) }.boxed()
-    }
-}
 
 #[tokio::test]
 async fn answer_wakes_original_conversation() -> anyhow::Result<()> {
@@ -59,28 +43,28 @@ async fn run() -> anyhow::Result<()> {
     let alice = h.config.person.clone();
     let chair = path("lead");
     let target: senate_core::CommitteeId = "other".parse()?;
-    let roster = RosterConfig {
-        speaker: None,
-        secretaries: Default::default(),
-        execution_proxies: Default::default(),
-        principals: vec![Principal::new(alice.clone())],
-        agents: vec![SeatedAgent::new(chair.clone(), alice.clone())],
+
+    let store = Arc::new(senate_log::MemoryStore::new());
+    let start = || {
+        let roster = RosterConfig {
+            speaker: None,
+            secretaries: Default::default(),
+            execution_proxies: Default::default(),
+            principals: vec![Principal::new(alice.clone())],
+            agents: vec![SeatedAgent::new(chair.clone(), alice.clone())],
+        };
+        Server::builder(
+            ServerConfig::new(
+                roster,
+                vec![TokenConfig::with_token(alice.clone(), "fixture")],
+            ),
+            store.clone(),
+        )
+        .with_administration(Administration::ServicesAndGovernance)
+        .local_person(alice.clone())
+        .start()
     };
-    let server = Server::builder(
-        ServerConfig::new(
-            roster,
-            vec![TokenConfig::with_token(alice.clone(), "fixture")],
-        ),
-        Arc::new(senate_log::MemoryStore::new()),
-    )
-    .with_administration(Administration::ServicesAndGovernance)
-    .local_person(alice.clone())
-    .personal_policy(PersonalPolicy {
-        enabled: true,
-        ..Default::default()
-    })
-    .start()
-    .await?;
+    let server = start().await?;
     let admin = server.admin().unwrap();
     for c in [committee(), target.clone()] {
         admin
@@ -93,30 +77,39 @@ async fn run() -> anyhow::Result<()> {
             .await?;
     }
     admin.set_chair(&target, chair.clone()).await?;
-    let bridge = server.local_bridge.clone().unwrap();
-    let desk = Arc::new(bridge.personal().unwrap().clone());
-    let local: LocalTransport = Arc::new(move |req| {
-        let bridge = bridge.clone();
-        async move { bridge.send(req).await }.boxed()
-    });
-    let api = ApiClient::with_local_transport(&server.base_url(), local.clone())?;
-    h.config.server_url = server.base_url();
-    h.config.hibernation.wake_on_message = true;
-    h.daemon = Some(
-        senate_bridge::daemon::start_in_process_fixture(
-            DaemonOptions {
-                paths: h.paths.clone(),
-                config: h.config.clone(),
-                timing: fast_timing(),
-                desktop: None,
-            },
-            None,
-            None,
-            local,
-            Some(desk.clone()),
-        )
-        .await?,
-    );
+
+    async fn connect(
+        h: &mut Harness,
+        server: &senate_server::Running,
+    ) -> anyhow::Result<ApiClient> {
+        let bridge = server.local_bridge.clone().unwrap();
+        let desk = Arc::new(bridge.personal().unwrap().clone());
+        let local: LocalTransport = Arc::new(move |req| {
+            let bridge = bridge.clone();
+            async move { bridge.send(req).await }.boxed()
+        });
+        let api = ApiClient::with_local_transport(&server.base_url(), local.clone())?;
+        h.config.server_url = server.base_url();
+        h.config.hibernation.wake_on_message = true;
+        h.daemon = Some(
+            senate_bridge::daemon::start_in_process_fixture(
+                DaemonOptions {
+                    paths: h.paths.clone(),
+                    config: h.config.clone(),
+                    timing: fast_timing(),
+                    desktop: None,
+                },
+                None,
+                None,
+                local,
+                Some(desk),
+            )
+            .await?,
+        );
+
+        Ok(api)
+    }
+    connect(&mut h, &server).await?;
     let seat = HostedClaude::spawn(&h, &project, "seat-fixture", HostedModel::default()).await;
     let terminal = call(&h, &HostedClaude::attach_request()).await;
     let mut f = HostedClaude {
@@ -126,6 +119,26 @@ async fn run() -> anyhow::Result<()> {
         terminal,
     };
     let actor = f.seat.senator.clone();
+
+    let (sid, old, _) = f.sleep().await;
+    f.h.stop().await;
+    server.shutdown().await?;
+    let grant = SecretaryGrant {
+        id: EventId::new(),
+        principal: alice.clone(),
+        secretary: actor.clone(),
+        committee: target.clone(),
+        chair: chair.clone(),
+        expires_at: chrono::Utc::now() + chrono::TimeDelta::hours(1),
+        max_requests: 1,
+        max_children: 0,
+    };
+
+    let item = EventId::new();
+    let root = legacy_work::seed(store.as_ref(), &grant, &item).await?;
+    let server = start().await?;
+    let admin = server.admin().unwrap();
+    let api = connect(&mut f.h, &server).await?;
     api.set_secretary_session(
         &path("alice"),
         &SetSecretarySession {
@@ -134,40 +147,6 @@ async fn run() -> anyhow::Result<()> {
         },
     )
     .await?;
-    let grant = SecretaryGrant {
-        id: EventId::new(),
-        principal: alice,
-        secretary: actor.clone(),
-        committee: target.clone(),
-        chair: chair.clone(),
-        expires_at: chrono::Utc::now() + chrono::TimeDelta::hours(1),
-        max_requests: 1,
-        max_children: 0,
-    };
-    desk.issue(GrantBatch {
-        sources: vec![],
-        id: EventId::new(),
-        confirmed_at: chrono::Utc::now(),
-        lines: vec![grant.clone()],
-        seen: [(target.clone(), Seq::ZERO)].into(),
-    })
-    .await?;
-    let item = EventId::new();
-    let receipt = desk
-        .dispatch(
-            &actor,
-            DispatchIntent {
-                operation: EventId::new(),
-                item: item.clone(),
-                grant: grant.id,
-                body: "review".into(),
-                repeat_of: None,
-            },
-            Arc::new(Allow),
-        )
-        .await?;
-    assert!(desk.replies(std::slice::from_ref(&actor)).await?.is_empty());
-    let (sid, old, _) = f.sleep().await;
     admin
         .append(
             NewEvent::new(
@@ -176,7 +155,7 @@ async fn run() -> anyhow::Result<()> {
                 Address::senator(&chair),
                 "private wake answer",
             )
-            .in_thread(receipt.root),
+            .in_thread(root.seq),
         )
         .await?;
     let h = &f.h;
@@ -215,7 +194,7 @@ async fn run() -> anyhow::Result<()> {
         .filter(|m| m.contains(&item.to_string()))
         .collect();
     assert_eq!(pointers.len(), 1);
-    assert!(pointers[0].contains(&format!("other #{}", receipt.root)));
+    assert!(pointers[0].contains(&format!("other #{}", root.seq)));
     assert!(!pointers[0].contains("private wake answer"));
     println!("same secretary resumed, different PID, one pointer without answer text");
     f.h.stop().await;

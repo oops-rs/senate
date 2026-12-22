@@ -112,7 +112,6 @@ async fn handoff_restart_and_repeated_accept() {
     let s = front.primary();
     let posted = s.on_send(&caller("lead"), ask("abc")).await.unwrap().posted;
     assert!(posted.handoff.as_ref().unwrap().delivered);
-    assert!(posted.delegation.is_none());
     let root = received(s).await;
     let sent = s
         .on_inbox(&caller("lead"), None, None, false)
@@ -772,6 +771,7 @@ async fn handoff_comment_then_normal_close_is_not_a_refusal() {
         there(),
         root,
         EventId::new(),
+        None,
         api::ThreadOperation::Close {
             hold: false,
             decision: None,
@@ -865,6 +865,7 @@ async fn handoff_review_assigned_waiting() {
         there(),
         root,
         EventId::new(),
+        None,
         api::ThreadOperation::Assign {
             to: "senator::worker".parse().unwrap(),
         },
@@ -940,4 +941,48 @@ async fn handoff_role_request_from_041_replays_across_enablement() {
         assert!(again.handoff.is_none());
     }
     server.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn handoff_person_approval_and_chair_acceptance_are_independent() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (server, front) = rig(dir.path(), Arc::new(senate_log::MemoryStore::new())).await;
+    chairs(&front, dir.path()).await;
+    cover(&server, vec![here(), there()]).await;
+    let s = front.primary();
+    s.on_send(&caller("lead"), ask("review")).await?;
+    let root = received(s).await;
+    let person = SessionSelector::default();
+    let shown = s.fetch_event(&there(), root).await?;
+    let approve = || {
+        s.on_thread_mutate(
+            &person,
+            there(),
+            root,
+            EventId::new(),
+            Some(ipc::ReviewedTask::of(&shown)),
+            senate_core::api::ThreadOperation::Authorize { refuse: false },
+        )
+    };
+    let approval = approve().await?;
+    let decision = s.fetch_event(&there(), approval.seq).await?;
+    let request = s.fetch_event(&there(), root).await?;
+    assert_eq!(
+        senate_core::ExecutionAuthPayload::grant_of(&decision)
+            .unwrap()
+            .target_event_id,
+        Some(request.id)
+    );
+    assert_eq!(received(s).await, root);
+    let accepted = s.on_chair_handoff(&caller("next"), root, None).await?;
+    assert_ne!(accepted.seq, approval.seq);
+    assert_eq!(approve().await?.seq, approval.seq);
+    assert_eq!(
+        s.on_chair_handoff(&caller("next"), root, None).await?.seq,
+        accepted.seq
+    );
+    let inbox = s.on_inbox(&caller("next"), None, None, false).await?;
+    assert!(inbox.handoffs.is_empty());
+    server.shutdown().await?;
+    Ok(())
 }

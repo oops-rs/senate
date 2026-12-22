@@ -3945,11 +3945,7 @@ async fn local_ipc_and_shutdown_do_not_wait_for_remote_key_access() -> anyhow::R
 async fn personal_reader_gate_rechecks_pairings_and_replaced_tunnels() {
     senate_keystore::keychain::use_fake();
     let dir = tempfile::tempdir().unwrap();
-    use senate_core::{
-        Administration, Principal, RosterConfig, SeatedAgent,
-        personal::{DispatchIntent, GrantBatch, PersonalPolicy},
-        secretary_work::{SecretaryGrant, SetSecretarySession},
-    };
+    use senate_core::{Administration, Principal, RosterConfig, SeatedAgent};
     let person: senate_core::Name = "alice".parse().unwrap();
     let secretary: SenatorName = "codex-secretary".parse().unwrap();
     let chair: SenatorName = "lead".parse().unwrap();
@@ -3968,10 +3964,6 @@ async fn personal_reader_gate_rechecks_pairings_and_replaced_tunnels() {
     )
     .local_person(person.clone())
     .with_administration(Administration::ServicesAndGovernance)
-    .personal_policy(PersonalPolicy {
-        enabled: true,
-        ..Default::default()
-    })
     .start()
     .await
     .unwrap();
@@ -4004,7 +3996,6 @@ async fn personal_reader_gate_rechecks_pairings_and_replaced_tunnels() {
         Some(local),
         |common, config| {
             config.token.clear();
-            config.personal_dispatch.enabled = true;
             common.personal = Some(Arc::new(desk.clone()));
         },
     )
@@ -4027,64 +4018,6 @@ async fn personal_reader_gate_rechecks_pairings_and_replaced_tunnels() {
     roster(People::new([alice]));
     check().unwrap();
 
-    shared
-        .api
-        .set_secretary_session(
-            &"alice".parse().unwrap(),
-            &SetSecretarySession {
-                senator: secretary.clone(),
-                appointed: true,
-            },
-        )
-        .await
-        .unwrap();
-    let grant = SecretaryGrant {
-        id: EventId::new(),
-        principal: person,
-        secretary: secretary.clone(),
-        committee,
-        chair,
-        expires_at: chrono::Utc::now() + chrono::TimeDelta::hours(1),
-        max_requests: 2,
-        max_children: 0,
-    };
-    desk.issue(GrantBatch {
-        sources: vec!["laptop".into()],
-        id: EventId::new(),
-        confirmed_at: chrono::Utc::now(),
-        lines: vec![grant.clone()],
-        seen: [(grant.committee.clone(), Seq::ZERO)].into(),
-    })
-    .await
-    .unwrap();
-    struct Readers(Arc<Shared>);
-    #[async_trait::async_trait]
-    impl senate_core::personal::DispatchCheck for Readers {
-        async fn before_send(
-            &self,
-            _: &SecretaryGrant,
-        ) -> Result<(), senate_core::personal::PersonalError> {
-            self.0
-                .personal_readers_ready()
-                .map_err(|error| senate_core::personal::PersonalError::Refused(error.message))
-        }
-    }
-    let dispatch = async || {
-        desk.dispatch(
-            &secretary,
-            DispatchIntent {
-                operation: EventId::new(),
-                item: EventId::new(),
-                grant: grant.id.clone(),
-                body: "review".into(),
-                repeat_of: None,
-            },
-            Arc::new(Readers(shared.clone())),
-        )
-        .await
-        .map_err(|e| IpcError::bad_request(e.to_string()))?;
-        Ok::<_, IpcError>(())
-    };
     let (device, credentials) = service
         .grant_for_test(
             "laptop",
@@ -4116,15 +4049,6 @@ async fn personal_reader_gate_rechecks_pairings_and_replaced_tunnels() {
         },
     };
     let client = Client::from_credentials(&credentials).unwrap();
-    let offline = super::super::node_mode::HubLink::new(
-        "studio".into(),
-        Client::from_credentials(&credentials).unwrap(),
-    );
-    let unavailable = offline.call(&request, true).await;
-    assert!(!unavailable.ok && unavailable.result.is_none());
-    let error = unavailable.error.unwrap();
-    assert_eq!(error.code, crate::ipc::codes::MACHINE_OFFLINE);
-    assert!(error.message.contains("not sent"));
     assert!(
         desk.replies(std::slice::from_ref(&secretary))
             .await
@@ -4132,49 +4056,9 @@ async fn personal_reader_gate_rechecks_pairings_and_replaced_tunnels() {
             .is_empty()
     );
     let reply = client.node_call(&request, false, true, WAIT).await.unwrap();
-    assert!(reply.ok, "{:?}", reply.error);
-    let saved: senate_core::handover::HandoverReceipt =
-        serde_json::from_value(reply.result.unwrap()).unwrap();
-    let lookup = Request::HandoverResult {
-        name: "claim".into(),
-        key: "paired".into(),
-    };
-    let read = client.node_call(&lookup, false, true, WAIT).await.unwrap();
-    let result: senate_core::handover::HandoverResult =
-        serde_json::from_value(read.result.unwrap()).unwrap();
-    assert_eq!(saved, result.receipt);
-    assert_eq!(
-        desk.intake().await.unwrap()[0].handover.source.machine,
-        "laptop"
-    );
-    assert!(
-        !front
-            .node_up_call("other", lookup, false, true)
-            .await
-            .unwrap()
-            .ok
-    );
+    assert!(!reply.ok);
     assert!(!front.outside(request.clone(), true, true).await.ok);
-    assert!(
-        !front
-            .node_up_call("other", request.clone(), false, true)
-            .await
-            .unwrap()
-            .ok
-    );
-    assert!(
-        front
-            .node_up_call("studio", request.clone(), false, true)
-            .await
-            .is_err()
-    );
-    assert!(
-        front
-            .node_up_call("laptop", request.clone(), false, false)
-            .await
-            .is_err()
-    );
-    dispatch().await.unwrap();
+    check().unwrap();
     // A new tunnel for the same device replaces the first. Its legacy
     // hello omits the bit. A late disconnect cannot restore the old value.
     let (second, ..) = registry
@@ -4182,15 +4066,7 @@ async fn personal_reader_gate_rechecks_pairings_and_replaced_tunnels() {
         .unwrap();
     registry.unregister(&device.name, first);
     assert!(registry.online(&device.name));
-    assert!(
-        dispatch()
-            .await
-            .unwrap_err()
-            .message
-            .contains("node laptop")
-    );
-    assert_eq!(desk.dispatched().await.unwrap().len(), 1);
-    desk.revoke(&grant.id).await.unwrap();
+    assert!(reason().contains("node laptop"));
     registry.unregister(&device.name, second);
     assert!(reason().contains("previously unsupported"));
     let (third, ..) = registry
@@ -4231,16 +4107,6 @@ async fn personal_reader_gate_rechecks_pairings_and_replaced_tunnels() {
     service.revoke_for_test(&device.id);
     drop(_stop);
     within(serve).await.unwrap().unwrap();
-    // A stale online observation cannot establish whether a write reached
-    // the control plane. Reconcile with the same key after reconnecting.
-    offline
-        .connected
-        .store(true, std::sync::atomic::Ordering::SeqCst);
-    let uncertain = within(offline.call(&request, true)).await;
-    assert!(uncertain.result.is_none());
-    let error = uncertain.error.unwrap();
-    assert_eq!(error.code, "handover_unknown");
-    assert!(error.message.contains("same key"));
     server.shutdown().await.unwrap();
 }
 
@@ -4257,10 +4123,6 @@ async fn personal_reader_gate_blocks_a_configured_token() {
             .contains("bearer token")
     );
 }
-
-#[cfg(all(target_os = "macos", debug_assertions))]
-#[path = "acceptance.rs"]
-pub(in crate::daemon) mod acceptance;
 
 #[tokio::test]
 async fn worker_limit_twenty_on_two_loopback_nodes() -> anyhow::Result<()> {
@@ -4479,144 +4341,6 @@ async fn worker_limit_release_restarts_fifo_and_replays_receipt() -> anyhow::Res
         let replay = Box::pin(shared.dispatch(request)).await;
         assert!(replay.ok, "{replay:?}, log {:?}", *lock(&audits));
         assert_eq!(lock(&audits).len(), 1);
-    }
-    Ok(())
-}
-
-#[cfg(unix)]
-#[tokio::test]
-async fn worker_limit_delegated_launch_follows_chair_restart_and_rechecks_parent()
--> anyhow::Result<()> {
-    use senate_core::{DelegationBudget, ExecutionAuthMode, ExecutionAuthPayload};
-    let c: CommitteeId = "west".parse()?;
-    let chair: SenatorName = "claude-lead".parse()?;
-    for expired in [false, true] {
-        let dir = crate::testenv::short_tempdir()?;
-        let now = chrono::Utc::now();
-        let alice = Address::senior(&"alice".parse()?);
-        let root = NewEvent::new(c.clone(), Kind::Request, alice.clone(), "split")
-            .to(Address::senator(&chair))
-            .into_event(Seq(10), now - chrono::Duration::hours(2));
-        let auth = ExecutionAuthPayload {
-            authorized_by: "alice".parse()?,
-            mode: ExecutionAuthMode::Direct,
-            note: None,
-            target_event_id: Some(root.id.clone()),
-        };
-        let history = |expires_at| {
-            let grant = NewEvent::new(c.clone(), Kind::Note, alice.clone(), "approved")
-                .in_thread(root.seq)
-                .to(Address::senator(&chair))
-                .with_meta(meta::EXECUTION_AUTH, auth.value())
-                .with_meta(
-                    meta::DELEGATION_BUDGET,
-                    serde_json::json!(DelegationBudget {
-                        limit: 1,
-                        expires_at
-                    }),
-                )
-                .into_event(Seq(11), now - chrono::Duration::hours(1));
-            Some(Arc::new(vec![root.clone(), grant]))
-        };
-        let register = |shared: &Shared, id: &str| -> anyhow::Result<SessionSelector> {
-            shared.store.upsert_session(&SessionUpsert {
-                session_id: id.into(),
-                cwd: dir.path().into(),
-                git_root: None,
-                branch: None,
-                inferred_committee: None,
-                socket: None,
-                token: None,
-                claude_pid: None,
-                transcript_path: None,
-                ancestor_pids: vec![],
-                runtime: Runtime::Claude,
-                agent: chair.clone(),
-                agent_source: AgentSource::Harness,
-            })?;
-            shared.store.join_session(id, &c)?;
-            Ok(SessionSelector {
-                session_id: Some(id.into()),
-                claude_pid: None,
-            })
-        };
-        let (front, _) = receiving_front_with_parent(
-            &dir,
-            "claude-lead",
-            history(now + chrono::Duration::hours(1)),
-        )
-        .await?;
-        let shared = front.primary();
-        let session = register(shared, "original")?;
-        let mut permits = vec![];
-        for i in 0..8 {
-            permits.push(
-                shared
-                    .reserve_worker(&c, &i.to_string(), "lead".into(), workers::Source::Agent)
-                    .await?,
-            );
-        }
-        let id = ipc::new_spawn_attempt_id();
-        let check = Box::pin(shared.dispatch(Request::DelegationCheck {
-            session: session.clone(),
-            committee: c.clone(),
-            parent: Some(root.seq),
-            launch: Some((id.clone(), "check release".into())),
-        }))
-        .await;
-        assert!(check.ok, "{check:?}");
-        let mut req = spawn(None, session);
-        if let Request::Spawn {
-            attempt_id, cwd, ..
-        } = &mut req
-        {
-            *attempt_id = Some(id.clone());
-            *cwd = dir.path().to_path_buf().into();
-        }
-        let queued = Box::pin(shared.dispatch(req)).await;
-        assert_eq!(queued.error.unwrap().code, "worker_waiting");
-        shared
-            .store
-            .set_session_state("original", SessionState::Ended)?;
-        drop(permits);
-        drop(front);
-        let expires = if expired {
-            now - chrono::Duration::minutes(1)
-        } else {
-            now + chrono::Duration::hours(1)
-        };
-        let (front, log) =
-            receiving_front_with_parent(&dir, "claude-lead", history(expires)).await?;
-        let shared = front.primary();
-        let session = register(shared, "restarted")?;
-        Box::pin(shared.drain_workers()).await?;
-        let notices = lock(&log).clone();
-        let note = notices
-            .iter()
-            .find(|e| e.thread == Some(root.seq) && e.body.contains(&id))
-            .unwrap_or_else(|| panic!("{notices:?}"));
-        assert_eq!(note.to, [Address::senator(&chair)]);
-        if expired {
-            assert!(note.body.contains("expired"), "{note:?}");
-            assert_eq!(notices.len(), 1);
-            continue;
-        }
-        assert!(note.body.contains("Task not filed"), "{note:?}");
-        let list = shared
-            .worker_queue(&session, Some(c.clone()), None, None)
-            .await?;
-        assert_eq!(list["briefs"][&id]["prompt"], "check release");
-        assert_eq!(list["briefs"][&id]["status"], "started, task not filed");
-        for duplicate in [false, true] {
-            let receipt = shared
-                .worker_queue(&session, None, None, Some(id.clone()))
-                .await?;
-            assert_eq!(receipt["duplicate"], duplicate);
-        }
-        // The fake writer records the command before SINS expands it
-        // into a child request. Its stable command ID is the attempt UUID.
-        let command = EventId::from_bytes(*uuid::Uuid::parse_str(&id)?.as_bytes());
-        assert_eq!(lock(&log).iter().filter(|e| e.id == command).count(), 1);
     }
     Ok(())
 }
@@ -4865,7 +4589,7 @@ async fn queued_restore(automatic: bool) -> anyhow::Result<()> {
         assert_eq!(error.code, "worker_waiting", "{error:?}");
     }
     let queue = shared
-        .worker_queue(&original, Some(c.clone()), None, None)
+        .worker_queue(&original, Some(c.clone()), None)
         .await?;
     let waiting = queue["waiting"].as_array().unwrap();
     assert_eq!(waiting.len(), 1);
@@ -5077,7 +4801,7 @@ async fn review_limit_restore(offline: bool) -> anyhow::Result<()> {
         assert_eq!(error.code, "worker_waiting", "{error:?}");
     }
     let queue = shared
-        .worker_queue(&original, Some(c.clone()), None, None)
+        .worker_queue(&original, Some(c.clone()), None)
         .await?;
     let waiting = queue["waiting"].as_array().unwrap();
     assert_eq!(waiting.len(), 1);

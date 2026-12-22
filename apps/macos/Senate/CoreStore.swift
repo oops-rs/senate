@@ -1190,11 +1190,11 @@ final class CoreStore {
     /// person (a paired Mac: Touch ID here first). Then the thread and its
     /// committee's list are read again, whatever came of it, so a request
     /// decided elsewhere meanwhile shows as it now is.
-    func decideExecution(committee: String, root: UInt64, refuse: Bool) async {
+    func decideExecution(committee: String, root: UInt64, refuse: Bool, reviewed: ExecutionReview?) async {
         let decisions = executionDecisions
         _ = await run("\(committee):\(root)") { core in
             _ = try await decisions.decide(
-                core, committee: committee, root: root, refuse: refuse,
+                core, committee: committee, root: root, refuse: refuse, reviewed: reviewed,
                 userVerified: self.app.verifyUser(L("remote.verify.execution")))
         }
         await threads.refresh(committee)

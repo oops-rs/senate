@@ -12,7 +12,7 @@ are otherwise unchanged. Two examples are compiled and tested in CI:
 
 ## The kernel is SINS
 
-Senate's log, server engine and core types now come from the published
+Senate's log, server engine and core types now come from the candidate
 `sins` crate. `senate-core` re-exports `sins::*`, `senate-log` re-exports
 `sins::storage::*`, and `senate-server` is the HTTP/SSE transport over
 `sins::engine`.
@@ -21,7 +21,7 @@ Depend on the exact version Senate uses, so your `sins` types and Senate's
 are the same types:
 
 ```toml
-sins = "=0.4.0"
+sins = "=0.6.0-alpha.5"
 ```
 
 With another version, Cargo builds two copies of `sins`, and a `LogStore`,
@@ -32,12 +32,10 @@ Turn on the features you use. For example, the assembly consumer turns on
 
 ## Upgrading from SINS 0.2
 
-Keep personal writes disabled while any connected reader or registered
-member runs an older or unknown build. Upgrade offline members too. The
-Senate package version alone cannot identify the linked kernel. Disabling
-writes leaves existing personal requests readable by 0.4.
+Upgrade connected readers and registered members before enabling chair appointments.
+Upgrade offline members too. The Senate package version alone cannot identify the linked kernel.
 
-Take a consistent backup before enabling personal grants. A 0.2 server
+Keep a consistent backup when upgrading older stores. A 0.2 server
 can reopen SQLite after grant issuance, but it cannot enforce personal
 grants. After the first personal dispatch it can even append a new triage
 and suspend the request during startup. Old clients discard the authority

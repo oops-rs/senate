@@ -2081,21 +2081,14 @@ impl AppCore {
         let execution = parent.as_deref().map(|parent| {
             crate::execution::request(&reply.events, reply.root, Some(parent), locale)
         });
-        let (person, chair) = {
+        let person = {
             let model = self.driver()?.model();
             let senate = model.senates().next();
-            let chair = senate
-                .and_then(|s| s.roles.as_ref())
-                .and_then(|r| r.chairs.iter().find(|c| &c.committee == committee))
-                .and_then(|c| c.chair.clone());
-            (senate.map(|s| s.person.clone()), chair)
+            senate.map(|s| s.person.clone())
         };
         let mut view = reads::thread_view(reply, person.as_ref(), locale);
         if let Some(execution) = execution {
             view.execution = execution;
-        }
-        if let Some(request) = view.execution.as_mut() {
-            crate::execution::note_chair(request, chair.as_ref());
         }
         Ok(view)
     }

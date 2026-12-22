@@ -185,9 +185,7 @@ pub(crate) fn request_effect(request: &Request) -> RequestEffect {
         Request::Personal(ipc::PersonalRequest::EnableChairs { reviewed }) if reviewed.pending => {
             Operator
         }
-        Request::Personal(
-            ipc::PersonalRequest::Issue { .. } | ipc::PersonalRequest::EnableChairs { .. },
-        )
+        Request::Personal(ipc::PersonalRequest::EnableChairs { .. })
         | Request::BatchGrant { .. } => Presence,
         Request::Personal(_) | Request::BatchRevoke { .. } => Operator,
 
@@ -317,9 +315,7 @@ pub(crate) fn request_effect(request: &Request) -> RequestEffect {
         },
         Request::Secretaries { action, .. } => match action {
             ipc::SecretaryOp::List => SessionOrRead,
-            ipc::SecretaryOp::Add
-            | ipc::SecretaryOp::GrantProxy
-            | ipc::SecretaryOp::RevokeProxy => Presence,
+            ipc::SecretaryOp::Add | ipc::SecretaryOp::RevokeProxy => Presence,
             // Removal only shrinks the list and never appoints a successor.
             ipc::SecretaryOp::Remove => Operator,
         },
@@ -414,7 +410,6 @@ pub(crate) fn request_effect(request: &Request) -> RequestEffect {
                 }
             }
         },
-        Request::DelegationPreview { .. } | Request::DelegationCheck { .. } => SessionOrRead,
         Request::Thread {
             mark_seen,
             session,
@@ -580,9 +575,6 @@ pub(crate) fn request_effect(request: &Request) -> RequestEffect {
         | Request::ChairEscalate { .. }
         | Request::OutsideHandover { .. }
         | Request::HandoverResult { .. }
-        | Request::PersonalDispatch { .. }
-        | Request::PersonalHandover { .. }
-        | Request::PersonalGrants { .. }
         | Request::SecretaryWork { .. }
         | Request::Approvals
         | Request::SeatGrants { .. }
@@ -810,7 +802,7 @@ pub(super) fn person_only_in(request: &Request, locale: Locale) -> Option<&'stat
             "Cleaning up the Senate is the person's to do: run `senate cleanup` from your own terminal"
         }
         Request::Secretaries {
-            action: ipc::SecretaryOp::GrantProxy | ipc::SecretaryOp::RevokeProxy,
+            action: ipc::SecretaryOp::RevokeProxy,
             ..
         } => {
             "Execution proxy grants must be managed in person from your own terminal or the Senate app"
@@ -905,10 +897,7 @@ pub(crate) fn operator_only(request: &Request) -> bool {
 pub(super) fn missing_session_code(request: &Request) -> &'static str {
     if matches!(
         request,
-        Request::PersonalHandover { .. }
-            | Request::PersonalGrants { .. }
-            | Request::PersonalDispatch { .. }
-            | Request::Spawn { .. }
+        Request::Spawn { .. }
             | Request::Restore { .. }
             | Request::Stop { .. }
             | Request::DeskOpenCommittee { .. }
@@ -960,7 +949,7 @@ pub(crate) fn session_id_claim(request: &Request) -> Option<&str> {
 }
 
 /// Whether `request` is a desk worker's request for an execution
-/// authorization: served under its execution proxy, or else only on the
+/// authorization, served only on the
 /// person's one-shot confirmation ([`Front::agent_initiated_dispatch`]).
 pub(crate) fn person_confirmed_for_agent(request: &Request) -> bool {
     match request {
@@ -993,13 +982,13 @@ pub(crate) fn always_requires_touch(request: &Request) -> bool {
             decision: ipc::DeskDecision::ForwardAndAuthorize { .. },
             ..
         } | Request::DeskApproveBatch { .. }
-            | Request::Personal(ipc::PersonalRequest::Issue { .. } | ipc::PersonalRequest::EnableChairs { .. })
+            | Request::Personal(ipc::PersonalRequest::EnableChairs { .. })
             | Request::BatchGrant { .. }
             | Request::SeatGrant { .. }
             | Request::Authorize { .. }
             | Request::Joint(ipc::JointRequest::Open { .. } | ipc::JointRequest::Dissolve { .. })
             | Request::Secretaries {
-                action: ipc::SecretaryOp::GrantProxy | ipc::SecretaryOp::RevokeProxy,
+                action: ipc::SecretaryOp::RevokeProxy,
                 ..
             }
             | Request::SetUnsafeMode { enabled: true }
@@ -1206,7 +1195,9 @@ impl Front {
                         .await,
                     )
                 }
-                Request::Personal(ipc::PersonalRequest::View) => wrap(self.personal_view().await),
+                Request::Personal(ipc::PersonalRequest::View) => {
+                    wrap(self.personal(ipc::PersonalRequest::View).await)
+                }
                 Request::Personal(action) => wrap(self.personal(action).await),
                 _ => self.dispatch(request).await,
             },
@@ -1251,13 +1242,6 @@ impl Front {
             }
             peer.operator
         };
-        let personal_issue = matches!(
-            request,
-            Request::Personal(ipc::PersonalRequest::Issue { .. })
-        );
-        if personal_issue && (!self.user_presence_auth || pin_change.is_some()) {
-            return Reply::err(refusal(APP_CONFIRMATION));
-        }
         if !self.user_presence_auth {
             if session_action
                 && let Some(selector) = session_selector(&request)
@@ -1329,44 +1313,6 @@ impl Front {
             },
         );
         let locale = self.primary().locale;
-        // Seal the terms to the request the app actually authenticates.
-        // Never silently add a budget after showing a single-task approval.
-        let mut request = request;
-        if let Request::ThreadMutate {
-            session,
-            committee,
-            thread,
-            operation,
-            ..
-        } = &mut request
-            && *session == SessionSelector::default()
-            && matches!(
-                operation,
-                senate_core::api::ThreadOperation::Authorize { refuse: false }
-            )
-        {
-            let preview = match self
-                .primary()
-                .api
-                .delegation_preview(committee, *thread)
-                .await
-            {
-                Ok(preview) => preview,
-                Err(error) => return Reply::err(server_error(error)),
-            };
-            *operation = senate_core::api::ThreadOperation::ConfirmAuthorization { preview };
-        }
-        if self.requires_appointed_reader()
-            && matches!(&request, Request::ThreadMutate{operation:senate_core::api::ThreadOperation::ConfirmAuthorization{preview},..} if preview.budget.is_some())
-        {
-            return Reply::err(IpcError::new(
-                senate_core::api::code::STATE_CHANGED,
-                locale.pick(
-                    "权限规则已变更，请重新查看授权。",
-                    "Authorization rules changed. Review the new approval.",
-                ),
-            ));
-        }
         let mut reason = crate::app_confirmation::request_reason(&request, &requester, locale);
         if let Request::AppointmentDesk { decision } = &request {
             reason = match self.appointment_reason(decision).await {
@@ -1465,6 +1411,36 @@ impl Front {
         // The person's own grant is shown, and sealed, as exactly what it
         // authorizes.
         let mut grant_detail: Option<String> = None;
+        // The confirmation ticket owns the complete original request. Also
+        // pin the log event in case the server changes while the sheet is open.
+        let reviewed_task = if let Request::ThreadMutate {
+            reviewed,
+            committee,
+            thread,
+            operation: senate_core::api::ThreadOperation::Authorize { refuse: false },
+            ..
+        } = &request
+        {
+            let task = match self
+                .primary()
+                .checked_task(committee, *thread, reviewed.as_ref())
+                .await
+            {
+                Ok(task) => task,
+                Err(error) => return Reply::err(error),
+            };
+            reason = format!(
+                "{reason} {}",
+                ipc::review_summary(&task, self.primary().locale)
+            );
+            grant_detail = Some(format!(
+                "{committee} #{thread} · {} → {:?}\n{}",
+                task.from, task.to, task.body
+            ));
+            Some(task)
+        } else {
+            None
+        };
         let grant_plan = match &request {
             Request::Authorize {
                 session,
@@ -1492,22 +1468,8 @@ impl Front {
         if let Some(notice) = crate::app_confirmation::macos::change_notice(home, locale) {
             reason = format!("{notice}\n{reason}");
         }
-        let personal_plan =
-            if let Request::Personal(ipc::PersonalRequest::Issue { lines, sources }) = &request {
-                match self.plan_personal(lines, sources, &requester).await {
-                    Ok((plan, table)) => {
-                        reason = table;
-                        Some(plan)
-                    }
-                    Err(error) => return Reply::err(error),
-                }
-            } else {
-                None
-            };
         let authorization = async {
-            // The app can reuse an earlier authentication without displaying
-            // this prompt. Only the signed helper reviews every grant.
-            if personal_issue || pin_change.is_some() {
+            if pin_change.is_some() {
                 return Ok(self
                     .app_confirmations
                     .authenticate_helper(home, request, &reason)
@@ -1559,15 +1521,6 @@ impl Front {
         {
             return Reply::err(IpcError::bad_request(error.to_string()));
         }
-        if let Some(plan) = personal_plan {
-            if let Err(error) = self
-                .refuse_agent_caller(peer.operator, "personal", APP_CONFIRMATION)
-                .await
-            {
-                return Reply::err(error);
-            }
-            return wrap(self.issue_personal(plan).await);
-        }
         if let Some(expected) = relay_prompt {
             let Request::Approve { id, decision } = approved.into_request() else {
                 unreachable!("presence request is sealed to its original payload");
@@ -1577,6 +1530,18 @@ impl Front {
                     .answer_desktop_approval(&id, decision, Some(expected))
                     .await,
             );
+        }
+        if let Some(task) = reviewed_task {
+            match self.primary().fetch_event(&task.committee, task.seq).await {
+                Ok(current) if current == task => {}
+                Ok(_) => {
+                    return Reply::err(IpcError::new(
+                        codes::CONFIRMATION_STALE,
+                        "Task changed. Review it again / 任务已变更，请重新确认。",
+                    ));
+                }
+                Err(error) => return Reply::err(error),
+            }
         }
         if let Some(plan) = grant_plan {
             return wrap(self.primary().grant_confirmed(&plan).await);
@@ -1631,8 +1596,7 @@ impl Front {
     }
 
     /// A desk worker's request for an execution authorization it cannot
-    /// issue itself ([`person_confirmed_for_agent`]): under its active
-    /// execution proxy it is served as before; without one, the person is
+    /// issue itself. The person is
     /// asked once, in person, to confirm exactly this act, and only then is
     /// it posted as the person's own direct authorization. The session's
     /// verified process is the requester; nothing about it stands in for
@@ -1667,11 +1631,6 @@ impl Front {
             Ok(found) => found,
             Err(error) => return Reply::err(error),
         };
-        if seat.holds_execution_proxy(&secretary).await {
-            return VERIFIED_ORIGIN
-                .scope("session", self.dispatch(request))
-                .await;
-        }
         let planned = if forward {
             seat.plan_forward_auth(&secretary, committee.clone(), seq, note.clone())
                 .await
@@ -2807,7 +2766,6 @@ mod tests {
                 action: ipc::SecretaryOp::Add,
                 for_: None,
                 secretary: Some(senator.clone()),
-                expires_at: None,
             },
             Request::SetSecretarySession {
                 target_session: Some("s".into()),
@@ -3049,7 +3007,6 @@ mod tests {
                 action: ipc::SecretaryOp::Remove,
                 for_: None,
                 secretary: Some(senator.clone()),
-                expires_at: None,
             },
         ];
 
@@ -3126,7 +3083,6 @@ mod tests {
                 action: ipc::SecretaryOp::List,
                 for_: None,
                 secretary: None,
-                expires_at: None,
             },
             Request::CleanupPlan {
                 scope: crate::cleanup::Scope::default(),
@@ -3324,19 +3280,11 @@ mod tests {
     fn phase_a_touch_and_guard_classification() {
         let committee = senate_core::CommitteeId::new("refund").unwrap();
         let senator: senate_core::SenatorName = "claude".parse().unwrap();
-        let grant_proxy = Request::Secretaries {
-            session: SessionSelector::default(),
-            action: ipc::SecretaryOp::GrantProxy,
-            for_: None,
-            secretary: Some(senator.clone()),
-            expires_at: None,
-        };
         let revoke_proxy = Request::Secretaries {
             session: SessionSelector::default(),
             action: ipc::SecretaryOp::RevokeProxy,
             for_: None,
             secretary: Some(senator),
-            expires_at: None,
         };
         let enable_unsafe = Request::SetUnsafeMode { enabled: true };
         let disable_unsafe = Request::SetUnsafeMode { enabled: false };
@@ -3358,18 +3306,15 @@ mod tests {
         };
 
         assert!(always_requires_touch(&forward_authorize));
-        assert!(always_requires_touch(&grant_proxy));
         assert!(always_requires_touch(&revoke_proxy));
         assert!(always_requires_touch(&enable_unsafe));
         assert!(!always_requires_touch(&forward_only));
         assert!(!always_requires_touch(&disable_unsafe));
 
-        assert_eq!(request_effect(&grant_proxy), RequestEffect::Presence);
         assert_eq!(request_effect(&revoke_proxy), RequestEffect::Presence);
         assert_eq!(request_effect(&enable_unsafe), RequestEffect::Presence);
         assert_eq!(request_effect(&disable_unsafe), RequestEffect::Operator);
 
-        assert!(person_only(&grant_proxy).is_some());
         assert!(person_only(&revoke_proxy).is_some());
         assert!(person_only(&enable_unsafe).is_some());
         assert!(person_only(&disable_unsafe).is_some());
@@ -3529,6 +3474,7 @@ mod tests {
         use senate_core::api::ThreadOperation;
 
         let forward = |session, authorize| Request::ThreadMutate {
+            reviewed: None,
             session,
             committee: CommitteeId::new("office").unwrap(),
             thread: Seq(1),
@@ -3541,6 +3487,7 @@ mod tests {
         };
 
         let revoke = Request::ThreadMutate {
+            reviewed: None,
             session: SessionSelector::default(),
             committee: CommitteeId::new("office").unwrap(),
             thread: Seq(1),
@@ -3587,7 +3534,7 @@ mod tests {
             seq: Seq(267),
             note: None,
         };
-        // A secretary's authorizing forward or grant: proxy or the person.
+        // A secretary's authorizing forward or grant: only the person.
         assert!(person_confirmed_for_agent(&forward(session.clone(), true)));
         assert!(person_confirmed_for_agent(&grant(session.clone())));
         // A forward-only stays the session's, prompt-free.

@@ -226,136 +226,22 @@ list, claim, submit, and fail delegated Senate intelligent tasks
 (`SemanticTriage`, `RouteSelection`, `MemoryDigest`, `BriefTop`,
 `AgreementCheck`, `OfflineCover`).
 
-Personal dispatch is off by default. Only a verified native secretary hosted
-on the control plane can use `secretary_work(action="list_grants")` or
-`action="dispatch"`. The list shows the caller's grant and operation history.
-Only the kernel can confirm current authority. Dispatch takes a readable team
-item, a grant ID and the full request text. The grant fixes the committee
-and chair. The local socket passes the verified actor to an in-process desk.
-No personal dispatch API exists on the node or HTTP transports.
+#### Older grants and outside goals
 
-A grant can only be confirmed for a secretary and a chair that this machine
-hosts, the same condition a dispatch must meet. Both are checked when the
-confirmation is prepared, again before the grant is issued, and when a saved
-batch is resumed. The confirmation names the machine. Viewing and revoking
-have no such condition, so grants stay visible and revocable after a session
-moves or ends.
+Use **senate personal view** on the control plane to list earlier grants
+and **senate personal revoke ID** to end one. The local desk reads older
+registry entries, including interrupted decisions. It cannot issue or
+resume grants. Existing requests keep their original limits until they
+expire, lapse or are revoked. A worker already running continues.
 
-Keep the same `id`, item, grant and exact text across retries. If the first
-call omitted `id`, omitting it again derives the same operation. Check
-`list_grants` after losing a reply. An operation with no recorded root may
-already have sent its request. A second ID cannot take another slot for the
-same unsettled work, under this grant or another for the same committee. To
-deliberately repeat a settled task, set `repeat_of` to its latest operation
-ID. A retry repairs a missing thread note on the work item.
-
-A dispatched request cannot start until its operation is settled: found in
-the log, with no change of chair since the person confirmed the grant. Until
-then the control plane answers a permit check with a temporary error, and the
-chair's daemon holds the request and asks again. After a crash or a lost
-reply, repeating the operation settles it. "Refused" means that no request
-reached the log. A receipt marked `ended` means that one did, but its grant
-is over and nothing new will start from it.
-
-Asked for off the person's own link, a permit first shows that its decision
-is not a personal one. That costs a read only on a committee where a personal
-dispatch was tried, or on a server without a desk whose log holds any.
-
-A personal request or its delegated child confers no action approval.
-The hosting daemon remembers handover provenance across queue pruning and
-restarts. It refuses checkpoint pushes for personal work or unverifiable
-parentage. Ordinary checkpoints remain available. This check covers Senate's
-Git handoff only. External shells, Git credentials and deployment tools need
-independent enforcement before use outside isolated fixtures.
-
-#### Handing a goal to a personal secretary
-
-Outside intake defaults to off. On the control plane use `senate personal issue`
-with the usual grant lines and one `--outside MACHINE` per allowed machine.
-This includes the local machine only when explicitly named. Check the machine
-and secretary in the confirmation. The grant lines still specify the project
-committees, chairs, quotas and expiry. Intake has no committee.
-
-Any program under your account on an allowed machine can submit under
-any claimed name and look up results using that name and key. Senate refuses
-known hosted callers to keep its own workers and secretaries from feeding
-themselves goals, but allows unknown scopes and does not protect against
-other programs on the account. A name conveys no identity or authority.
-A local program can impersonate a caller, preempt a key, read a guessed
-result, or fill the 16 open places per machine and secretary. An accepted
-goal can consume work within confirmed limits. Use distinct keys and keep
-confidential data out of externally readable results.
-
-```sh
-senate handover --name editor --secretary codex-secretary --key ticket-42 'Review the patch'
-senate handover-result --name editor --key ticket-42
-```
-
-A plain `senate mcp` client can call
-`handover(name="editor", secretary="codex-secretary", key="ticket-42", goal="Review the patch")`
-and `handover_result(name="editor", key="ticket-42")` without joining a committee.
-The goal can contain up to 8192 UTF-8 bytes. The key and claimed name use
-1–128 Unicode scalar values, excluding controls and all-blank strings.
-Two callers on one machine using the same name and key share one operation.
-Identical submissions return the original creation receipt. Changing the
-secretary or goal conflicts. Keep the name and key across restarts.
-An offline node queues nothing. After a lost reply the outcome is unknown
-(CLI exit 6). Look up the operation or repeat the same inputs on that machine.
-Older peers refuse unsupported requests without sending an ordinary question.
-
-The desk stores the operation, goal, digest and original batch in its registry.
-`senate personal view` includes open and refused goals. No committee message or
-seat is created. A private reminder presents the claimed name, machine and
-untrusted goal. The secretary reviews it and calls `secretary_work` with
-`action="accept_handover"` or `action="refuse_handover"`, the `operation` and
-`digest`, and a refusal reason in `text` when declining. The original grant
-batch must still cover this machine and secretary. The reminder pass ends
-undecided work once that coverage ends. A later batch cannot revive it.
-
-Acceptance creates one team item under the secretary's name with the
-operation ID. Stable note IDs let an interrupted acceptance finish on retry.
-If the original batch ends while acceptance is incomplete, the desk closes
-the goal and tries once to annotate and archive any partial item as the same
-secretary. Dismissal or a failed write can leave the item visible, but only
-the desk determines acceptance and the item cannot be dispatched.
-
-Acceptance uses no slot. Each dispatch requires a current grant whose batch
-names the machine, a free slot and an execution permit. Existing person-only
-approvals still apply. A later matching batch may fund an accepted item.
-
-To share results, use `action="report_handover"` with the operation and digest,
-a stable ULID in `id`, `state` of `progress`, `blocked` or `answered`, and
-`text` of up to 8192 UTF-8 bytes. Reuse an ID only for identical content.
-The secretary writes the report to the item. The desk returns only the receipt
-and typed status history, including published evidence. Prior results stay
-readable after expiry or revocation. Any revoked line in the original batch
-blocks reports. Before expiry the original batch needs a live grant. After
-natural expiry the same currently appointed acceptor may report, even after
-dismissal and reappointment. Reporting grants no execution rights.
-
-#### 外部程序交办
-
-默认关闭。在控制面用 `senate personal issue` 时可重复指定 `--outside 机器名`。
-确认时核对机器、秘书和各项授权。该机器上同一账户下的程序都能用任意自称发起交办，
-按自称和键查询结果，或占满每台机器对每位秘书的 16 个待处理名额。
-为防托管秘书和工作人员自行交办，系统拒绝已知托管范围的调用，范围未知时允许，
-不能防范同一账户下的其他程序。无需加入委员会或提供客户端元数据。
-
-用 `handover` 发送目标，用 `handover_result` 查询。目标最多 8192 字节。
-自称和键各最多 128 个 Unicode 标量值，不含控制字符且不能全为空白。
-同一机器、自称和键对应同一操作，改变目标或秘书会冲突。结果未知时用原参数核对。
-交办不创建公开问题。本人可用 `senate personal view` 查看待处理和已拒绝的目标。
-秘书核对目标后用 `secretary_work` 的 `accept_handover` 或 `refuse_handover` 操作，
-提供 `operation` 和 `digest`，拒绝时在 `text` 说明原因。接手后创建团队事项。
-若接手中断且原批次已结束，系统先结束交办，再以原秘书身份尝试一次备注和归档。
-秘书被免职或写入失败时，事项可能保留，但交办仍未接手，不能派单。
-用 `report_handover` 记录可对外分享的结果，普通团队笔记不对外提供。
-接手不占额度，派单另验当前授权和执行许可。原批次自然到期后，当前在任的原接手秘书
-即使曾被免职再任命也可回报。撤销其中任何一项都会阻止回报，已有结果仍可查询。
+New outside goals are refused. For an earlier submission, use
+**senate handover-result --name NAME --key KEY** on the original machine
+or the **handover_result** tool. The lookup returns the saved receipt
+and public updates. The name is a claim. No team notes are returned.
 
 #### Replies to personal dispatches
 
-With personal dispatch enabled, the local bridge follows the original
+For pre-upgrade work the local bridge follows the original
 secretary's work item and target root through the dispatch record. It
 subscribes before replaying the recorded threads and reads only the new
 committee suffix on change. No roots means no subscription. The private
@@ -593,108 +479,25 @@ question routing (`senate_core::triage`, [Built-in session decoupling](builtin-s
   bridges hold unruled `question`s briefly for a verdict (falling back to
   `unsure` on timeout).
 
-### Delegating a request to local workers
+### Approving a single task
 
-A person approving a request to their current committee chair also
-authorizes bounded delegation. Use the ordinary Authorize control or run
-`senate thread authorize 42 --committee ledger`. A direct approval of a
-non-chair request, a proxy approval and an approval recorded before the
-upgrade carry no delegation budget. Retrying a decision preserves its
-original terms. The macOS confirmation shows the exact limit and
-deadline. The server checks both again against the current policy and
-root before issuing the grant. If the terms have changed, a fresh
-confirmation may be required. On other platforms the daemon does not
-show a preview before approval. The same ordinary approval still grants
-a budget for an eligible chair. Read the authorization note on the parent
-thread to see the terms.
+**senate thread authorize SEQ --committee NAME** approves only the
+request shown. A person can also approve it in the app. The Mac binds
+its confirmation to the request and rechecks the log entry. The decision
+cannot create child permissions. Unused slots in older budgets lapse.
+The old settings tables for delegation and personal dispatch are ignored.
 
-The server stamps the limit and deadline on the authorization note in
-`meta.delegation_budget`. The defaults allow eight local child requests
-over 24 hours. To change the defaults for future approvals, configure the
-server's policy. `max_children` caps the total number of delegated requests
-per approval (maximum 255). Finishing a request never returns its slot.
-`ttl_seconds` sets the lifetime from approval (maximum 4,294,967,295
-seconds). Zero for either setting disables new budgets.
+A chair can start workers before the switch is enabled. Each initial
+request waits for the person. Review the list with **senate desk chairs**
+and confirm with **senate desk chairs --enable** on the control plane.
+See [chair authority](chair-authority.md) for term and retry rules.
 
-```toml
-[delegation]
-max_children = 8
-ttl_seconds = 86400
-```
-
-The chair can decide how to split the work after approval. Use MCP `ask`
-with `request=true` for a named worker or `spawn` with a prompt for a new
-one. Pass `delegation={"committee":"ledger","parent":42}` to either tool.
-Use the worker's primary seat name. A spawn still requires ordinary launch
-authority.
-
-The parent is always named. Senate never picks one from recency, a sole
-open thread or a displayed link. Without `parent`, the reply lists the
-open requests to the chair and what each needs. Before anything is filed
-or launched, the daemon reads the parent thread and the server's permit
-for its grant. If the check fails, `spawn` starts nothing. A refusal is
-`delegation_denied` with a reason: `missing`, `expired`, `revoked`,
-`out_of_scope`, `exhausted` or `parent_required`. For an eligible root
-with no grant, the refusal names the command the person runs. A refused
-filing never becomes an ordinary request.
-
-Each reply carries an `attempt_id` and a `filing` state. `filed` gives
-the child and its `delegation` outcome. That outcome is either `assigned`
-(the slot, limit, remaining and expiry) or `awaiting_approval` (for
-example `exhausted`). `denied` means nothing was filed. `unknown` means
-the reply was lost. Retry with the same `attempt_id` and arguments: the
-server matches the command ID and returns the stored child. After launch,
-`spawn` succeeds even if the prompt was not filed. Its `child` field then
-says `denied` or `unknown`, and `request` is set only for a filed child. The daemon checks the binding of
-a newly hosted local session through normal cursor admission. An owned
-worker without a confirmed committee seat requires a human decision.
-Secretaries, active execution proxies and workers who can act for the
-Speaker's office also need separate human approval and consume no slot.
-A worker who gains one of these privileges cannot receive an outstanding
-delegated request while privileged. A worker explicitly removed from the
-committee cannot be assigned work.
-
-The committee writer checks the direct grant, the current chair and its
-term, both seats, human ownership, scope and expiry. Each accepted child
-uses one permanent, zero-based slot. A concurrent retry with the same
-command ID takes the same slot.
-The next request after exhaustion waits for a separate human decision,
-even when a seat grant would otherwise apply. A revoked or expired grant
-cannot submit more children. A child has no authority to delegate again,
-cross committees, appoint roles or dispatch privileged actions. The scope
-limits which requests Senate can deliver. The chair is responsible for
-keeping the work within the approved goal. Senate does not interpret the
-prompt or restrict a worker's operating system or development tools.
-
-A chair whose task came only from its terminal has no request to approve.
-It files one with MCP `ask(to="senator::<chair>", request=true)` covering
-the whole batch. This is the only request a seat may address to itself.
-The server admits it only as a new root from the current chair, triage
-always parks it on the chair's owner, and only that person, acting as
-themselves on the committee, can approve or refuse it. A Desk Secretary
-proxy, a forward, a seat grant and the Speaker cannot. Approval also
-requires the sender to still chair the committee. The root itself is
-never pushed back to the chair. The chair receives the approval note,
-which states the budget.
-
-Read the parent with `senate thread 42 --committee ledger`. Each child has
-a linked usage note with its worker, child sequence, used and remaining
-slots at submission. These notes and the child's `meta.delegation` label
-are for display. Authorization relies on the direct parent decision and
-a separate server-issued `execution_auth` in mode `delegated`, binding the
-grant ID, parent, command ID, slot and worker. The writer reconstructs
-the used slots from those roots on restart. A submission that lost its
-reply can be retried with the original ID to recover its usage note.
-
-Run `senate thread authorize 42 --committee ledger --revoke-delegation`
-from an operator terminal to revoke the budget. The direct approval of
-the parent remains in effect. A takeover, archive or subsequent suspension
-by the human owner, chair or Speaker also stops pending handoffs. A chair
-change, unseating a participant or a recorded change of ownership ends
-the budget even if the previous seat or ownership is restored. Retries pass the
-same checks, including after restart. The machine checks before automatic
-wake and before push or hook handoff. A2A checks again after writing
-processing status. Revocation cannot recall work already handed over.
+Older assignments retain their original permit checks at wake and
+delivery. To withdraw a parent's authorization for pending work, use
+**senate thread authorize SEQ --committee NAME --revoke-delegation**.
+A secretary can ask the person to confirm one forward or approval.
+An old execution proxy cannot approve, refuse or forward a new request.
+Use **senate desk secretary desk revoke-proxy NAME** to remove it.
 
 ## Escalation
 

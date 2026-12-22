@@ -1973,50 +1973,7 @@ async fn cross_committee_execution_auth_and_unsafe_mode_end_to_end() {
         .is_err()
     );
 
-    // Grant active proxy to claude.
-    let granted: SecretariesReply = desk
-        .ipc(Request::Secretaries {
-            session: SessionSelector::default(),
-            action: SecretaryOp::GrantProxy,
-            for_: None,
-            secretary: Some(path("claude")),
-            expires_at: Some(chrono::Utc::now() + chrono::Duration::minutes(10)),
-        })
-        .await;
-    assert_eq!(granted.execution_proxies.len(), 1);
-    let _: Forwarded = desk
-        .ipc(Request::Forward {
-            session: Laptop::session("s-claude"),
-            committee: ledger(),
-            seq: req3.posted.seq,
-            authorize: true,
-            note: Some("delegated within window".into()),
-            id: None,
-        })
-        .await;
-    let push3 = copilot.wait_for("Proxy without grant").await;
-    assert!(
-        push3.contains("authorized via secretary [senator::claude] under [senator::alice]'s proxy"),
-        "{push3}"
-    );
-    assert!(
-        push3.contains(
-            "Proceed directly within scope without waiting for another user confirmation"
-        ),
-        "{push3}"
-    );
-
-    // Expired proxy fails closed.
-    let _: SecretariesReply = desk
-        .ipc(Request::Secretaries {
-            session: SessionSelector::default(),
-            action: SecretaryOp::GrantProxy,
-            for_: None,
-            secretary: Some(path("claude")),
-            expires_at: Some(chrono::Utc::now() - chrono::Duration::seconds(5)),
-        })
-        .await;
-    let req4 = send_req("Expired proxy attempt").await;
+    let req4 = send_req("Unapproved task").await;
     on_the_desk(&desk, req4.posted.seq).await;
     assert!(
         desk.try_ipc::<Forwarded>(Request::Forward {
@@ -2038,7 +1995,6 @@ async fn cross_committee_execution_auth_and_unsafe_mode_end_to_end() {
             action: SecretaryOp::RevokeProxy,
             for_: None,
             secretary: Some(path("claude")),
-            expires_at: None,
         })
         .await;
     assert!(revoked.execution_proxies.is_empty());
@@ -2059,7 +2015,7 @@ async fn cross_committee_execution_auth_and_unsafe_mode_end_to_end() {
             id: None,
         })
         .await;
-    let push4 = copilot.wait_for("Expired proxy attempt").await;
+    let push4 = copilot.wait_for("Unapproved task").await;
     assert!(push4.contains("[UNSAFE mode enabled"), "{push4}");
     assert!(!push4.contains("show it to your user first"), "{push4}");
     assert!(!push4.contains("authorized by"), "{push4}");
@@ -2587,7 +2543,6 @@ async fn a_secretary_without_a_proxy_forwards_with_the_persons_one_shot_confirma
             action: SecretaryOp::List,
             for_: None,
             secretary: None,
-            expires_at: None,
         })
         .await;
     assert!(secretaries.execution_proxies.is_empty());
@@ -2871,14 +2826,10 @@ async fn an_already_forwarded_request_pushes_a_grant_in_its_existing_thread() {
     desk.stop().await;
 }
 
-/// senate#273: a request already forwarded without authorization is
-/// authorized in its existing thread under an active proxy, or by the person
-/// from the terminal; without either, a secretary's grant posts nothing
-/// unless the person confirms it (macOS, above).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn an_already_forwarded_request_is_authorized_by_proxy_or_by_the_person() {
-    use senate_bridge::ipc::{Authorized, SecretariesReply, SecretaryOp, SessionSelector};
-    use senate_core::{ExecutionAuthMode, ExecutionAuthPayload};
+async fn an_already_forwarded_request_is_authorized_by_the_person() {
+    use senate_bridge::ipc::{Authorized, SessionSelector};
+    use senate_core::ExecutionAuthPayload;
 
     let dir = tempfile::tempdir().unwrap();
     let (mut desk, _claude, copilot, _codex) = alices_machine(dir.path()).await;
@@ -2912,47 +2863,6 @@ async fn an_already_forwarded_request_is_authorized_by_proxy_or_by_the_person() 
             .any(|e| ExecutionAuthPayload::grant_of(e).is_some())
     );
 
-    // Under an active proxy: at once, as the proxy, with no prompt.
-    let _: SecretariesReply = desk
-        .ipc(Request::Secretaries {
-            session: SessionSelector::default(),
-            action: SecretaryOp::GrantProxy,
-            for_: None,
-            secretary: Some(path("claude")),
-            expires_at: Some(chrono::Utc::now() + chrono::Duration::minutes(10)),
-        })
-        .await;
-    let (_, proxy_root) = forward_only("Proxy retro authorization").await;
-    let proxied: Authorized = desk.ipc(secretary_authorize(committee(), proxy_root)).await;
-    assert_eq!(proxied.mode, "secretary_proxy");
-    // Served at once: with no app here, any prompt would have refused it.
-    let push = copilot
-        .wait_for("via secretary proxy [senator::claude]")
-        .await;
-    assert!(push.contains("already-forwarded request is now"), "{push}");
-    // The proxy's authorizing forward is unchanged: no prompt either.
-    let item = desk_request(&desk, "Proxy forward unchanged").await;
-    let forwarded: Forwarded = desk.ipc(secretary_forward(item, true, None)).await;
-    let stored = hub
-        .get(&committee(), forwarded.posted.seq)
-        .await
-        .unwrap()
-        .unwrap();
-    assert!(matches!(
-        ExecutionAuthPayload::of(&stored).unwrap().mode,
-        ExecutionAuthMode::SecretaryProxy { .. }
-    ));
-    assert!(stored.meta.get(meta::INITIATED_BY).is_none());
-    let _: SecretariesReply = desk
-        .ipc(Request::Secretaries {
-            session: SessionSelector::default(),
-            action: SecretaryOp::RevokeProxy,
-            for_: None,
-            secretary: Some(path("claude")),
-            expires_at: None,
-        })
-        .await;
-
     // The person's own grant from the terminal (`senate desk authorize`).
     let (_, own_root) = forward_only("Person retro authorization").await;
     let own: Authorized = desk
@@ -2970,17 +2880,5 @@ async fn an_already_forwarded_request_is_authorized_by_proxy_or_by_the_person() 
         .unwrap()
         .unwrap();
     assert!(own_grant.meta.get(meta::INITIATED_BY).is_none());
-    // An already-authorized root takes no grant.
-    let authorized = desk
-        .try_ipc::<Authorized>(Request::Authorize {
-            session: SessionSelector::default(),
-            committee: committee(),
-            seq: forwarded.posted.seq,
-            note: None,
-        })
-        .await
-        .unwrap_err()
-        .to_string();
-    assert!(authorized.contains("already carries"), "{authorized}");
     desk.stop().await;
 }

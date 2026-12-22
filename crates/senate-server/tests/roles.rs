@@ -1764,7 +1764,7 @@ async fn ordinary_senator_forging_execution_auth_is_forbidden() {
 }
 
 #[tokio::test]
-async fn secretary_proxy_grants_enforce_active_and_ttl() {
+async fn proxy_issuance_and_authorizing_forward_are_refused() {
     let server = start(None, office_of_alice).await;
     let route = senate_core::api::secretaries_of_path(&path("alice"));
     let origin = Origin {
@@ -1778,7 +1778,7 @@ async fn secretary_proxy_grants_enforce_active_and_ttl() {
         ]
     });
     let resp = put(&server, ALICE, &route, &expired_body).await;
-    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
     let proxy_req = with_acted_by(
         from_speaker(committee(), Kind::Request, "publish v0.14.4")
             .to(Address::senator(&path("bob")))
@@ -2420,7 +2420,7 @@ async fn ordinary_secretary_cannot_forge_direct_execution_auth_and_non_person_ca
     });
     assert_eq!(
         put(&server, ALICE, &route, &active_grant).await.status(),
-        StatusCode::OK
+        StatusCode::FORBIDDEN
     );
 
     // Secretary attempting to issue Direct mode instead of SecretaryProxy is forbidden.
@@ -2457,7 +2457,6 @@ async fn ordinary_secretary_cannot_forge_direct_execution_auth_and_non_person_ca
     )
     .await;
 
-    // Active SecretaryProxy works...
     let proxy_req = with_acted_by(
         from_speaker(committee(), Kind::Request, "Run")
             .to(Address::senator(&path("bob")))
@@ -2473,10 +2472,9 @@ async fn ordinary_secretary_cannot_forge_direct_execution_auth_and_non_person_ca
     );
     assert_eq!(
         server.post_event(ALICE, &proxy_req).await.status(),
-        StatusCode::OK
+        StatusCode::FORBIDDEN
     );
 
-    // ...and once human revokes proxy directly, SecretaryProxy fails with 403.
     let revoke = json!({
         "secretaries": ["claude"],
         "execution_proxies": []
@@ -2677,7 +2675,7 @@ async fn an_already_forwarded_request_is_authorized_once_in_its_thread() {
 }
 
 #[tokio::test]
-async fn a_grant_needs_an_unauthorized_root_and_a_proxy_grant_an_active_proxy() {
+async fn a_grant_needs_an_unauthorized_root_and_a_proxy_cannot_authorize() {
     let server = start(None, office_of_alice).await;
     // A root that carries its own authorization takes no grant.
     let origin = Origin {
@@ -2727,7 +2725,7 @@ async fn a_grant_needs_an_unauthorized_root_and_a_proxy_grant_an_active_proxy() 
     )
     .await;
 
-    // Under an active proxy, the secretary's grant stands.
+    // A person cannot issue a new proxy. A secretary cannot approve.
     let route = senate_core::api::secretaries_of_path(&path("alice"));
     let active = json!({
         "secretaries": ["claude"],
@@ -2735,7 +2733,7 @@ async fn a_grant_needs_an_unauthorized_root_and_a_proxy_grant_an_active_proxy() 
     });
     assert_eq!(
         put(&server, ALICE, &route, &active).await.status(),
-        StatusCode::OK
+        StatusCode::FORBIDDEN
     );
     let root = forwarded_root(&server, "Proxy-authorized later").await;
     let proxy = with_acted_by(
@@ -2746,13 +2744,10 @@ async fn a_grant_needs_an_unauthorized_root_and_a_proxy_grant_an_active_proxy() 
         ),
         "claude",
     );
-    let stored_grant = stored(&server, ALICE, &proxy).await;
-    assert!(matches!(
-        senate_core::ExecutionAuthPayload::grant_of(&stored_grant)
-            .unwrap()
-            .mode,
-        senate_core::ExecutionAuthMode::SecretaryProxy { .. }
-    ));
+    assert_eq!(
+        server.post_event(ALICE, &proxy).await.status(),
+        StatusCode::FORBIDDEN
+    );
     // `initiated_by` is for the person's direct authorization only.
     let root2 = forwarded_root(&server, "Proxy with initiator").await;
     let proxy2 = with_acted_by(
@@ -2875,7 +2870,7 @@ async fn mailbox_forward_links_a_non_desk_thread_and_retries_its_receipt_once() 
 }
 
 #[tokio::test]
-async fn mailbox_forward_checks_the_actual_actor_and_rechecks_proxy_expiry() {
+async fn mailbox_forward_checks_the_actual_actor_and_refuses_proxy_authority() {
     use senate_core::{EventId, ExecutionAuthMode, ExecutionAuthPayload, api::ThreadOperation};
 
     let server = start(None, office_of_alice).await;
@@ -2946,24 +2941,14 @@ async fn mailbox_forward_checks_the_actual_actor_and_rechecks_proxy_expiry() {
     };
     assert_eq!(
         put(&server, ALICE, &route, &grant(&expires)).await.status(),
-        StatusCode::OK
+        StatusCode::FORBIDDEN
     );
     let command = forward("claude");
-    let proxy = stored(&server, ALICE, &command).await;
-    let auth = ExecutionAuthPayload::of(&proxy).unwrap();
-    assert_eq!(auth.authorized_by, name("alice"));
-    assert_eq!(
-        auth.mode,
-        ExecutionAuthMode::SecretaryProxy {
-            secretary: path("claude")
-        }
-    );
-
     assert_eq!(
         put(&server, ALICE, &route, &grant("2020-01-01T00:00:00Z"))
             .await
             .status(),
-        StatusCode::OK
+        StatusCode::FORBIDDEN
     );
     for command in [command, forward("claude")] {
         api_error(

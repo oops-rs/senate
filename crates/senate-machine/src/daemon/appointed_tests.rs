@@ -2272,7 +2272,7 @@ async fn review_cf_queue(case: u8) -> anyhow::Result<()> {
         Box::pin(appoint(s, "lead")).await;
     }
     let db = rusqlite::Connection::open(Paths::new(dir.path()).state_db())?;
-    if matches!(case, 5 | 10) {
+    if matches!(case, 5 | 10..=13) {
         db.execute_batch("CREATE TRIGGER stop_before_created BEFORE UPDATE ON spawn_attempts WHEN NEW.record LIKE '%Created%' BEGIN SELECT RAISE(ABORT,'interrupted'); END;")?;
     }
     drop(held);
@@ -2310,6 +2310,35 @@ async fn review_cf_queue(case: u8) -> anyhow::Result<()> {
         Box::pin(appoint(s, "next")).await;
         Box::pin(appoint(s, "lead")).await;
     }
+    if matches!(case, 11 | 13) {
+        db.execute_batch("DROP TRIGGER stop_before_created;")?;
+        let (session, host) = s.store.hosted_sessions()?.pop().unwrap();
+        assert!(s.store.has_spawn_followup(&session.session_id)?);
+        assert!(!s.store.claim_hibernation(&session, &host, true)?);
+        assert!(s.store.claim_hibernation(&session, &host, false)?);
+        let pause = s.store.paused(&session.agent)?.unwrap();
+        s.store.mark_host_gone(&session.session_id, &host)?;
+        assert!(s.store.transition_sleep(
+            &pause,
+            Some(if case == 13 {
+                ipc::Hibernation::Failed
+            } else {
+                ipc::Hibernation::Hibernated
+            })
+        )?);
+        Box::pin(s.resume_followups()).await?;
+    }
+    if case == 12 {
+        db.execute("UPDATE spawn_attempts SET expires=1 WHERE id=?1", [&id])?;
+        assert!(s.store.due_followups()?.contains(&id));
+        s.store.settle_followup(&id, true)?;
+        assert!(!s.store.due_followups()?.contains(&id));
+        assert!(s.store.due_followup(&id)?.is_none());
+        s.store.settle_followup(&id, false)?;
+        assert!(s.store.due_followup(&id)?.is_none());
+        server.shutdown().await?;
+        return Ok(());
+    }
     if case == 10 {
         db.execute_batch("DROP TRIGGER stop_before_created;")?;
         let (_, host) = s.store.hosted_sessions()?.pop().unwrap();
@@ -2345,12 +2374,18 @@ async fn review_cf_queue(case: u8) -> anyhow::Result<()> {
         .iter()
         .filter_map(|v| v["body"].as_str())
         .collect();
-    if case == 5 {
-        assert!(
+    if matches!(case, 5 | 13) {
+        assert_eq!(
             bodies
                 .iter()
-                .any(|b| b.contains("stopped before its first task"))
+                .filter(|b| b.contains("stopped before its first task"))
+                .count(),
+            1
         );
+        if case == 13 {
+            assert!(s.store.worker_hosts()?.is_empty());
+            assert!(s.store.due_followup(&id)?.is_none());
+        }
         assert!(!bodies.contains(&"plain-task"));
         let retry =
             Box::pin(s.on_spawn_attempt(&selector, Some(&caller), input.clone(), &id)).await?;
@@ -2364,7 +2399,7 @@ async fn review_cf_queue(case: u8) -> anyhow::Result<()> {
     }
     server.shutdown().await?;
     match case {
-        10 => {
+        10 | 11 => {
             assert_eq!(bodies.iter().filter(|b| **b == "plain-task").count(), 1);
             assert!(
                 !bodies
@@ -2427,4 +2462,178 @@ async fn review_cf_off_refusals() -> anyhow::Result<()> {
 #[tokio::test]
 async fn review_cf_publication_pending() -> anyhow::Result<()> {
     Box::pin(review_cf_queue(10)).await
+}
+
+#[tokio::test]
+async fn review_cf_sleep_during_followup() -> anyhow::Result<()> {
+    Box::pin(review_cf_queue(11)).await
+}
+#[tokio::test]
+async fn review_cf_expired_followup_respects_backoff() -> anyhow::Result<()> {
+    Box::pin(review_cf_queue(12)).await
+}
+
+#[tokio::test]
+async fn one_person_decision_covers_only_one_request_in_both_modes() -> anyhow::Result<()> {
+    let dir = crate::testenv::short_tempdir()?;
+    let (server, front) = rig(dir.path(), Arc::new(senate_log::MemoryStore::new())).await;
+    let shared = front.primary();
+    for enabled in [false, true] {
+        if enabled {
+            enable(&front).await;
+        }
+        let root = shared.api.append(&assignment()).await?.event;
+        let posted = shared
+            .on_thread_mutate(
+                &SessionSelector::default(),
+                project(),
+                root.seq,
+                EventId::new(),
+                Some(ipc::ReviewedTask::of(&root)),
+                senate_core::api::ThreadOperation::Authorize { refuse: false },
+            )
+            .await?;
+        let decision = shared.fetch_event(&project(), posted.seq).await?;
+        let auth = ExecutionAuthPayload::grant_of(&decision).unwrap();
+        assert_eq!(auth.target_event_id, Some(root.id));
+        assert!(!decision.meta.contains_key("delegation_budget"));
+        let next = shared.api.append(&assignment()).await?.event;
+        assert!(ExecutionAuthPayload::of(&next).is_none());
+    }
+    server.shutdown().await?;
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn off_chair_starts_worker_with_a_pending_task_and_switch_guidance() -> anyhow::Result<()> {
+    let dir = crate::testenv::short_tempdir()?;
+    let (server, front) = rig(dir.path(), Arc::new(senate_log::MemoryStore::new())).await;
+    let shared = front.primary();
+    let selector = SessionSelector::default();
+    shared
+        .on_set_chair(&selector, Some(project()), agent("lead"), None)
+        .await?;
+    let caller = ipc::RemoteSpawnCaller::Session {
+        senator: agent("lead"),
+        committee: Some(project()),
+        managed_acp: false,
+    };
+    let mut input = first_task_input(dir.path())?;
+    input.prompt = Some("compile".into());
+    let reply = Box::pin(shared.on_spawn_attempt(
+        &selector,
+        Some(&caller),
+        input,
+        &ipc::new_spawn_attempt_id(),
+    ))
+    .await?;
+    let task = shared
+        .fetch_event(&project(), reply.request.unwrap())
+        .await?;
+    assert!(ExecutionAuthPayload::of(&task).is_none());
+    assert!(
+        reply
+            .warnings
+            .iter()
+            .any(|w| w.contains("senate desk chairs --enable")),
+        "{:?}",
+        reply.warnings
+    );
+    server.shutdown().await?;
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn single_task_approval_from_mac_paired_app_and_compute_node() -> anyhow::Result<()> {
+    for enabled in [false, true] {
+        let dir = crate::testenv::short_tempdir()?;
+        let (server, front) = rig(dir.path(), Arc::new(senate_log::MemoryStore::new())).await;
+        if enabled {
+            enable(&front).await;
+        }
+        let hub = Arc::new(front);
+        let (node, _stop) = paired(&server, hub.clone(), dir.path()).await?;
+        let s = hub.primary();
+        server
+            .admin()
+            .unwrap()
+            .set_chair(&project(), agent("lead"))
+            .await?;
+        let mandate = s
+            .api
+            .append(
+                &NewEvent::new(
+                    project(),
+                    Kind::Request,
+                    Address::senator(&agent("lead")),
+                    "review",
+                )
+                .to(Address::senator(&agent("lead"))),
+            )
+            .await?
+            .event;
+        let shown = ipc::ReviewedTask::of(&mandate);
+        assert_eq!(shown.chair, Some(agent("lead")));
+        server
+            .admin()
+            .unwrap()
+            .set_chair(&project(), agent("next"))
+            .await?;
+        for (machine, remote, cli) in [
+            (&hub, false, false),
+            (&hub, true, false),
+            (&node, false, false),
+            (&hub, false, true),
+        ] {
+            let root = hub.primary().api.append(&assignment()).await?.event;
+            let request = |thread, reviewed| Request::ThreadMutate {
+                reviewed,
+                session: SessionSelector::default(),
+                committee: project(),
+                thread,
+                id: EventId::new(),
+                operation: senate_core::api::ThreadOperation::Authorize { refuse: false },
+            };
+            let send = |request| async move {
+                if cli {
+                    Box::pin(machine.dispatch_authorized(request)).await
+                } else if remote {
+                    Box::pin(machine.remote_app_call(request, true, "paired")).await
+                } else {
+                    let confirmed = machine.app_confirmations.accept_signed_app(request);
+                    Box::pin(machine.dispatch_app_confirmation(confirmed, None, true)).await
+                }
+            };
+            let mut changed = ipc::ReviewedTask::of(&root);
+            changed.event = EventId::new();
+            for (seq, review) in [
+                (root.seq, None),
+                (root.seq, Some(changed)),
+                (mandate.seq, Some(shown.clone())),
+            ] {
+                let stale = send(request(seq, review)).await;
+                assert_eq!(stale.error.unwrap().code, codes::CONFIRMATION_STALE);
+            }
+            let reply = send(request(root.seq, Some(ipc::ReviewedTask::of(&root)))).await;
+            assert!(reply.ok, "{:?}", reply.error);
+            let posted: ipc::Posted = serde_json::from_value(reply.result.unwrap())?;
+            let event = hub.primary().fetch_event(&project(), posted.seq).await?;
+            assert_eq!(
+                ExecutionAuthPayload::grant_of(&event)
+                    .unwrap()
+                    .target_event_id,
+                Some(root.id)
+            );
+            assert!(!event.meta.contains_key("delegation_budget"));
+        }
+        server.shutdown().await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn failed_sleep_stops_followup_and_notifies_once() -> anyhow::Result<()> {
+    Box::pin(review_cf_queue(13)).await
 }
