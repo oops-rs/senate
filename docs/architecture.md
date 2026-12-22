@@ -321,6 +321,12 @@ stable ULID in `id`, `state` of `progress`, `blocked` or `answered`, and
 records and grant receipts private. Reuse the change ID only for identical text
 and state. Revocation keeps the existing thread and ends new work under the grant.
 
+After natural expiry of the original batch, the same currently appointed
+secretary can still report on a completed acceptance, including after
+dismissal and reappointment. Until expiry, a live grant in that batch is
+required. Revoking any line of the batch blocks reports, even after expiry.
+Reporting adds no team entry, grant slot or dispatch root.
+
 On a paired machine the node daemon verifies the session. The control plane
 authenticates the node and trusts it for the session and committee on that
 machine. It checks the exact machine and session against the person's grants.
@@ -353,6 +359,8 @@ Codex 配置，仅保留一个 Senate MCP 入口并重启对话。
 `secretary_work` 的 `accept_handover`、`refuse_handover` 或
 `report_handover` 操作。接手不消耗额度，派单另验本人授权和执行许可。
 消息本身不能批准敏感操作。撤权后保留原记录。
+原批次自然到期后，已接手的秘书只要当前在任，即使曾被免职再任命，也可回报结果。
+批次中任何一项被撤销都不可再回报。回报不授予派单权限。
 
 #### Replies to personal dispatches
 

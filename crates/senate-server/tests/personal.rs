@@ -2417,3 +2417,139 @@ async fn handover_full_inbox_reclaims_ended_batch_before_admission() {
         1
     );
 }
+
+fn report(review: &Review) -> Review {
+    Review {
+        action: Decision::Report {
+            id: EventId::new(),
+            progress: senate_core::handover::Progress::Answered,
+            text: "Evidence in the original thread".into(),
+        },
+        ..review.clone()
+    }
+}
+
+async fn item_history(rig: &Rig, id: &EventId) -> senate_core::secretary_work::SecretaryWorkReply {
+    use senate_core::secretary_work::{SecretaryWorkOp, SecretaryWorkRequest};
+    let request = reqwest::Client::new()
+        .post(format!(
+            "{}{}",
+            rig.running.base_url(),
+            senate_core::api::SECRETARY_WORK_PATH
+        ))
+        .json(&SecretaryWorkRequest {
+            actor: path(SECRETARY),
+            principal: Some(path("alice")),
+            operation: SecretaryWorkOp::Read {
+                item: id.clone(),
+                offset: 0,
+            },
+        })
+        .build()
+        .unwrap();
+    rig.running
+        .local_bridge
+        .as_ref()
+        .unwrap()
+        .send(request)
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn handover_expired_batch_allows_only_a_report_by_the_appointed_acceptor() {
+    let rig = open(Arc::new(MemoryStore::new()), on()).await;
+    let (grant, review) = requested(&rig).await;
+    let actor = path(SECRETARY);
+    let decide = |r| rig.desk.review(&actor, r, Arc::new(Allow));
+    let item = decide(review.clone()).await.unwrap().item.unwrap();
+    let history = item_history(&rig, &item).await;
+    rig.store.expired.store(true, Ordering::SeqCst);
+    let update = report(&review);
+    assert!(
+        rig.desk
+            .review(&actor, update.clone(), Arc::new(Deny))
+            .await
+            .is_err()
+    );
+    let saved = decide(update.clone()).await.unwrap();
+    assert_eq!(saved, decide(update.clone()).await.unwrap());
+    assert!(
+        rig.desk
+            .review(&path("codex-backup"), update, Arc::new(Allow))
+            .await
+            .is_err()
+    );
+    let op = DispatchIntent {
+        item: item.clone(),
+        ..intent(&grant, "review")
+    };
+    assert!(
+        rig.desk
+            .dispatch(&actor, op, Arc::new(Allow))
+            .await
+            .is_err()
+    );
+    assert_eq!(history, item_history(&rig, &item).await);
+    assert_eq!(rig.desk.receipts().await.unwrap()[0].bound, 0);
+    assert!(rig.roots(&at("beta")).await.is_empty());
+    rig.appoint(false).await;
+    assert!(decide(report(&review)).await.is_err());
+    // Current reappointment is sufficient for public evidence after expiry.
+    rig.appoint(true).await;
+    decide(report(&review)).await.unwrap();
+    rig.desk.revoke(&grant.id).await.unwrap();
+    assert!(decide(report(&review)).await.is_err());
+}
+
+#[tokio::test]
+async fn handover_report_needs_live_grant_until_expiry_and_a_completed_accept() {
+    let rig = open(Arc::new(MemoryStore::new()), on()).await;
+    let (_, review) = requested(&rig).await;
+    let actor = path(SECRETARY);
+    let decide = |r| rig.desk.review(&actor, r, Arc::new(Allow));
+    rig.store.before_append.store(true, Ordering::SeqCst);
+    assert!(decide(review.clone()).await.is_err());
+    rig.store.expired.store(true, Ordering::SeqCst);
+    assert!(decide(report(&review)).await.is_err());
+    rig.store.expired.store(false, Ordering::SeqCst);
+    decide(review.clone()).await.unwrap();
+    rig.appoint(false).await;
+    rig.appoint(true).await;
+    assert!(decide(report(&review)).await.is_err());
+    rig.store.expired.store(true, Ordering::SeqCst);
+    decide(report(&review)).await.unwrap();
+}
+
+#[tokio::test]
+async fn handover_any_revoked_line_blocks_evidence_before_and_after_expiry() {
+    let rig = open(Arc::new(MemoryStore::new()), on()).await;
+    rig.prepare().await;
+    rig.seat(&at("alpha"), "codex-backup").await;
+    let other = line("alpha", 2, 0);
+    let mut terms = batch([line("beta", 3, 0), other.clone()]);
+    terms.sources.push(outside());
+    rig.desk.issue(terms).await.unwrap();
+    let receipt = rig
+        .desk
+        .handover(outside(), at("alpha"), goal())
+        .await
+        .unwrap();
+    let review = Review {
+        committee: receipt.committee,
+        thread: receipt.thread,
+        digest: receipt.digest,
+        action: Decision::Accept,
+    };
+    let actor = path(SECRETARY);
+    let decide = |r| rig.desk.review(&actor, r, Arc::new(Allow));
+    decide(review.clone()).await.unwrap();
+    decide(report(&review)).await.unwrap();
+    rig.desk.revoke(&other.id).await.unwrap();
+    assert!(decide(report(&review)).await.is_err());
+    rig.store.expired.store(true, Ordering::SeqCst);
+    assert!(decide(report(&review)).await.is_err());
+}

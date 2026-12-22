@@ -267,6 +267,17 @@ struct LocalDispatch {
 
 #[async_trait::async_trait]
 impl DispatchCheck for LocalDispatch {
+    async fn before_expired_report(&self, grant: &SecretaryGrant) -> Result<(), PersonalError> {
+        // Returning evidence does not depend on an old chair still being online.
+        let this = self.clone();
+        let actor = grant.secretary.clone();
+        tokio::task::spawn_blocking(move || this.verify_actor(&actor))
+            .await
+            .map_err(|_| {
+                PersonalError::Refused("Could not verify secretary / 无法核实秘书".into())
+            })?
+    }
+
     async fn before_send(&self, grant: &SecretaryGrant) -> Result<(), PersonalError> {
         // Reader and process inspection can block on local OS resources.
         // Let the desk timeout release its turn even if a read stalls.
@@ -290,13 +301,17 @@ impl LocalDispatch {
             .primary()
             .personal_chair_is_local(&grant.committee, &grant.chair)
             .map_err(|error| PersonalError::Refused(error.message))?;
+        self.verify_actor(&grant.secretary)
+    }
+
+    fn verify_actor(&self, actor: &SenatorName) -> Result<(), PersonalError> {
         if !self.peer.live()
             || self
                 .front
                 .personal_actor(Some(self.peer.pid), &self.selector)
                 .as_ref()
                 .ok()
-                != Some(&grant.secretary)
+                != Some(actor)
         {
             return Err(PersonalError::Refused(
                 "the hosted secretary process changed".into(),

@@ -229,6 +229,11 @@ pub trait ReplyDelivery: Send + Sync {
 #[async_trait]
 pub trait DispatchCheck: Send + Sync {
     async fn before_send(&self, grant: &SecretaryGrant) -> Result<(), PersonalError>;
+
+    /// Recheck the hosted caller for evidence only. No dispatch follows.
+    async fn before_expired_report(&self, grant: &SecretaryGrant) -> Result<(), PersonalError> {
+        self.before_send(grant).await
+    }
 }
 
 /// The control plane's in-process personal desk. It is a handle, never a

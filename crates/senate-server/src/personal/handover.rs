@@ -330,6 +330,76 @@ impl Personal {
         })
     }
 
+    // Only the original batch can explain a natural expiry. Any line
+    // being revoked closes reporting for the whole batch.
+    async fn expired_report(
+        &self,
+        choice: &Choice,
+    ) -> Result<Option<SecretaryGrant>, PersonalError> {
+        let id = choice.batch.as_ref().ok_or_else(denied)?;
+        let batch = self.batch(id).await?.ok_or_else(denied)?;
+        if !batch.sources.contains(&choice.handover.source) {
+            return Err(denied());
+        }
+        let now = Utc::now();
+        let mut expired = None;
+        let mut all_expired = true;
+        for grant in batch.lines {
+            let line = self.line(&grant.id).await?.ok_or_else(denied)?;
+            if &line.batch != id
+                || matches!(line.line, LineState::Revoking | LineState::Revoked { .. })
+            {
+                return Err(denied());
+            }
+            all_expired &= grant.expires_at <= now;
+            if grant.secretary == choice.handover.secretary && line.line == LineState::Issued {
+                expired = Some(grant);
+            }
+        }
+        if all_expired {
+            expired.map(Some).ok_or_else(denied)
+        } else {
+            Ok(None)
+        }
+    }
+
+    async fn check_review(
+        &self,
+        choice: &Choice,
+        check: &dyn DispatchCheck,
+    ) -> Result<(), PersonalError> {
+        if !self.policy.enabled {
+            return Err(PersonalError::Disabled);
+        }
+        let timeout = std::time::Duration::from_secs(2);
+        if matches!(choice.review.action, Decision::Report { .. })
+            && let Some(expired) = self.expired_report(choice).await?
+        {
+            return tokio::time::timeout(timeout, check.before_expired_report(&expired))
+                .await
+                .map_err(|_| denied())?;
+        }
+        let (grant, _) = self
+            .authorized(
+                &choice.handover,
+                Some(choice.batch.as_ref().ok_or_else(denied)?),
+            )
+            .await?;
+        tokio::time::timeout(timeout, check.before_send(&grant))
+            .await
+            .map_err(|_| denied())??;
+        // The process check may have yielded across a dismissal.
+        if grant.expires_at <= Utc::now()
+            || !ops::secretary_work::list_grants(&self.ops, &self.person()?)
+                .await
+                .map_err(failed)?
+                .contains(&grant)
+        {
+            return Err(denied());
+        }
+        Ok(())
+    }
+
     pub(super) async fn review_now(
         self,
         actor: SenatorName,
@@ -339,25 +409,7 @@ impl Personal {
         let writing = self.handovers.lock().await;
         let turn = self.turn.lock().await;
         let choice = self.verify_root(&review, &actor).await?;
-        let (grant, _) = self
-            .authorized(
-                &choice.handover,
-                Some(choice.batch.as_ref().ok_or_else(denied)?),
-            )
-            .await?;
-        tokio::time::timeout(std::time::Duration::from_secs(2), check.before_send(&grant))
-            .await
-            .map_err(|_| denied())??;
-        // The process check may have yielded across a dismissal. Re-read
-        // registration before binding the decision.
-        if grant.expires_at <= Utc::now()
-            || !ops::secretary_work::list_grants(&self.ops, &self.person()?)
-                .await
-                .map_err(failed)?
-                .contains(&grant)
-        {
-            return Err(denied());
-        }
+        self.check_review(&choice, check.as_ref()).await?;
         let id = choice.item();
         if let Decision::Report {
             id: change,
@@ -377,9 +429,37 @@ impl Personal {
                 return Err(denied());
             };
             let accepted: Choice = decode(raw)?;
-            if accepted.review.action != Decision::Accept
+            let mut expected = choice.review.clone();
+            expected.action = Decision::Accept;
+            if accepted.review != expected
                 || accepted.root != choice.root
+                || accepted.batch != choice.batch
+                || accepted.handover != choice.handover
                 || !self.accepted_answer(&choice).await?
+            {
+                return Err(denied());
+            }
+            // Read verifies current appointment under the kernel team gate.
+            // After natural expiry a reappointed acceptor may report again.
+            let SecretaryWorkReply::History { item, .. } = self
+                .team(
+                    &actor,
+                    SecretaryWorkOp::Read {
+                        item: id.clone(),
+                        offset: 0,
+                    },
+                )
+                .await?
+            else {
+                return Err(denied());
+            };
+            if item.id != id
+                || item.created_by != actor
+                || item.thread
+                    != Some(WorkThread {
+                        committee: review.committee.clone(),
+                        root: review.thread,
+                    })
             {
                 return Err(denied());
             }
