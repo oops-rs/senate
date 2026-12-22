@@ -209,7 +209,10 @@ attempt ID, requester and operation. A wake uses the sleeping session ID.
 The control plane keeps the queue and last counts in its local state database.
 A delegated launch also sends the parent, grant, chair and prompt to the
 control plane for later filing. The launch machine keeps the launch order
-and receives the parent and grant references. Queue notices use the existing
+and receives the parent and grant references. The node and control plane
+advertise worker admission support during node registration and machine
+listing. Poll replies include unfiled attempt IDs and worker names for
+that node so it can report retired workers. Queue notices use the existing
 committee log. See [worker limits](setup.md#committee-worker-limits).
 
 
