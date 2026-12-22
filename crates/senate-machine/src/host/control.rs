@@ -81,6 +81,7 @@ pub(crate) const ANSWERED: u8 = 7;
 const NO_DIALOG: u8 = 8;
 const NO_OPTION: u8 = 9;
 const UNCHANGED: u8 = 10;
+pub(crate) const STALE: u8 = 11;
 /// How long the TUI has to redraw after the key that answers its dialog.
 const ANSWER_SETTLE: Duration = Duration::from_secs(3);
 
@@ -89,6 +90,10 @@ const ANSWER_SETTLE: Duration = Duration::from_secs(3);
 #[derive(Serialize, Deserialize)]
 struct AnswerRequest {
     answer: PermissionChoice,
+    /// When the asker checked which request is on the screen. Type nothing
+    /// if anyone typed or answered since, or if that was long ago.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    checked: Option<u64>,
 }
 
 /// Type the keys that answer Claude Code's folder trust dialog on the
@@ -110,6 +115,8 @@ pub(crate) enum Answer {
     NoOption,
     /// The key was typed, but the screen did not change.
     Unchanged,
+    /// Someone typed or answered since the asker looked. Nothing was typed.
+    Stale,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -259,14 +266,18 @@ pub(super) async fn next_stop(
             .await;
             continue;
         }
-        if let Ok(AnswerRequest { answer }) = serde_json::from_str::<AnswerRequest>(&line) {
-            answer_once(&mut stream, tty, answer).await;
+        if let Ok(AnswerRequest { answer, checked }) = serde_json::from_str::<AnswerRequest>(&line)
+        {
+            answer_once(&mut stream, viewer, tty, answer, checked).await;
             continue;
         }
         if let Ok(TrustRequest { answer_trust }) = serde_json::from_str::<TrustRequest>(&line) {
             let before = tty.screen.rows();
             match prompt::trust_keys(&before, answer_trust) {
-                Ok(keys) => type_answer(&mut stream, tty, &before, &keys).await,
+                Ok(keys) => {
+                    let write = tty.write.lock().await;
+                    type_answer(&mut stream, viewer, tty, write, &before, &keys).await;
+                }
                 Err(_) => {
                     let _ = stream.write_u8(NO_DIALOG).await;
                 }
@@ -596,7 +607,29 @@ async fn type_line_once(
 /// Type the key that makes `choice` in the permission dialog on screen, as
 /// a person at the terminal would, and wait for the TUI to redraw. Never
 /// types when the screen shows no such dialog or option.
-async fn answer_once(stream: &mut UnixStream, tty: &Tty, choice: PermissionChoice) {
+async fn answer_once(
+    stream: &mut UnixStream,
+    viewer: &Mutex<Viewer>,
+    tty: &Tty,
+    choice: PermissionChoice,
+    checked: Option<u64>,
+) {
+    // A viewer's keys are timed and written under this lock too, so nothing
+    // comes between the check below and the key.
+    let write = tty.write.lock().await;
+    if let Some(checked) = checked {
+        let last = {
+            let viewer = Viewer::lock(viewer);
+            viewer.activity.input_at.max(viewer.answered_at)
+        };
+        let old = observed_at().saturating_sub(checked)
+            > u64::try_from(HANDSHAKE.as_nanos()).unwrap_or(u64::MAX);
+        if old || last >= checked {
+            drop(write);
+            let _ = stream.write_u8(STALE).await;
+            return;
+        }
+    }
     let before = tty.screen.rows();
     let key = match prompt::permission_key(&before, choice) {
         Ok(key) => key,
@@ -610,13 +643,23 @@ async fn answer_once(stream: &mut UnixStream, tty: &Tty, choice: PermissionChoic
         }
     };
     let mut buf = [0; 4];
-    type_answer(stream, tty, &before, key.encode_utf8(&mut buf).as_bytes()).await;
+    let keys = key.encode_utf8(&mut buf).as_bytes();
+    type_answer(stream, viewer, tty, write, &before, keys).await;
 }
 
 /// Type `keys` as a person at the terminal would, and wait for the TUI to
 /// redraw from `before`.
-async fn type_answer(stream: &mut UnixStream, tty: &Tty, before: &[String], keys: &[u8]) {
-    let typed = tty.write.lock().await.write_all(keys).await;
+async fn type_answer(
+    stream: &mut UnixStream,
+    viewer: &Mutex<Viewer>,
+    tty: &Tty,
+    mut write: tokio::sync::MutexGuard<'_, agentamer::pty::PtyWriter>,
+    before: &[String],
+    keys: &[u8],
+) {
+    Viewer::lock(viewer).answered_at = observed_at();
+    let typed = write.write_all(keys).await;
+    drop(write);
     if let Err(error) = typed {
         tracing::warn!(%error, "typing an answer into the coding TUI");
         let _ = stream.write_u8(FAILED).await;
@@ -660,8 +703,13 @@ pub(crate) async fn answer(
     paths: &Paths,
     id: &EventId,
     choice: PermissionChoice,
+    checked: Option<u64>,
 ) -> Result<Answer, IpcError> {
-    send_answer(paths, id, &AnswerRequest { answer: choice }).await
+    let request = AnswerRequest {
+        answer: choice,
+        checked,
+    };
+    send_answer(paths, id, &request).await
 }
 
 /// Ask host `id` to answer the Claude Code folder trust dialog on its
@@ -701,6 +749,7 @@ async fn send_answer(
             Ok(NO_DIALOG) => Ok(Answer::NoDialog),
             Ok(NO_OPTION) => Ok(Answer::NoOption),
             Ok(UNCHANGED) => Ok(Answer::Unchanged),
+            Ok(STALE) => Ok(Answer::Stale),
             Ok(_) => Err(IpcError::internal("the host could not type the answer")),
             Err(error) => Err(IpcError::internal(format!(
                 "the host did not answer: {error}"
@@ -1003,6 +1052,7 @@ mod tests {
             activity: ViewerActivity::default(),
             dirty: false,
             draft: input::Draft::default(),
+            answered_at: 0,
         });
         let (mut server, mut client) = UnixStream::pair()?;
         let quiet = Duration::from_secs(10);
@@ -1036,6 +1086,59 @@ mod tests {
         Ok(())
     }
 
+    #[tokio::test]
+    async fn an_answer_is_not_typed_after_another_key_or_answer() -> anyhow::Result<()> {
+        let (pty, pts) = pty_process::open()?;
+        let mut slave = std::fs::File::from(rustix::io::dup(&pts)?);
+        let mut raw = rustix::termios::tcgetattr(&slave)?;
+        raw.make_raw();
+        rustix::termios::tcsetattr(&slave, rustix::termios::OptionalActions::Now, &raw)?;
+        let flags = rustix::fs::fcntl_getfl(&slave)?;
+        rustix::fs::fcntl_setfl(&slave, flags | rustix::fs::OFlags::NONBLOCK)?;
+        let (_, write) = pty.into_split();
+        let tty = Tty::new(write, Scheme::Light, 24, 80);
+        let viewer = Mutex::new(Viewer {
+            path: PathBuf::new(),
+            activity: ViewerActivity::default(),
+            dirty: false,
+            draft: input::Draft::default(),
+            answered_at: 0,
+        });
+        let (mut server, mut client) = UnixStream::pair()?;
+        let mut typed = || {
+            let mut bytes = [0; 64];
+            slave.read(&mut bytes).unwrap_or(0)
+        };
+        tty.screen.output(
+            " Bash command\r\n\r\n   echo one\r\n\r\n Do you want to proceed?\r\n \u{276f} 1. Yes\r\n   2. Yes, and do not ask again for echo commands\r\n   3. No, and tell Claude what to do differently (esc)\r\n"
+                .as_bytes(),
+        );
+        let once = PermissionChoice::Once;
+
+        // A key pressed since the check may have answered the dialog.
+        let checked = observed_at();
+        Viewer::lock(&viewer).activity.input_at = observed_at();
+        answer_once(&mut server, &viewer, &tty, once, Some(checked)).await;
+        assert_eq!(client.read_u8().await?, STALE);
+        assert_eq!(typed(), 0);
+
+        // An asker held up for long knows too little about the screen.
+        let long_ago = observed_at() - 3_000_000_000;
+        Viewer::lock(&viewer).activity.input_at = 0;
+        answer_once(&mut server, &viewer, &tty, once, Some(long_ago)).await;
+        assert_eq!(client.read_u8().await?, STALE);
+        assert_eq!(typed(), 0);
+
+        // Of two answers checked against the same screen, one is typed.
+        let checked = observed_at();
+        for code in [UNCHANGED, STALE] {
+            answer_once(&mut server, &viewer, &tty, once, Some(checked)).await;
+            assert_eq!(client.read_u8().await?, code);
+            assert_eq!(typed(), usize::from(code == UNCHANGED));
+        }
+        Ok(())
+    }
+
     #[tokio::test(start_paused = true)]
     async fn a_wake_is_not_typed_into_a_question_with_spread_out_options() -> anyhow::Result<()> {
         let (pty, pts) = pty_process::open()?;
@@ -1049,6 +1152,7 @@ mod tests {
             activity: ViewerActivity::default(),
             dirty: false,
             draft: input::Draft::default(),
+            answered_at: 0,
         });
         let (mut server, mut client) = UnixStream::pair()?;
         let now = 100_000_000_000;
@@ -1086,6 +1190,7 @@ mod tests {
             activity: ViewerActivity::default(),
             dirty: false,
             draft: input::Draft::default(),
+            answered_at: 0,
         });
         let (mut server, mut client) = UnixStream::pair()?;
         let mut nudge = std::pin::pin!(wake_once(
@@ -1137,6 +1242,7 @@ mod tests {
             },
             dirty: false,
             draft: input::Draft::default(),
+            answered_at: 0,
         });
         let (mut server, mut client) = UnixStream::pair()?;
         let quiet = Duration::from_secs(2);
@@ -1171,6 +1277,7 @@ mod tests {
             activity: ViewerActivity::default(),
             dirty: false,
             draft: input::Draft::default(),
+            answered_at: 0,
         });
         let (mut server, mut client) = UnixStream::pair()?;
         let mut nudge = std::pin::pin!(wake_once(
@@ -1223,6 +1330,7 @@ mod tests {
             activity: ViewerActivity::default(),
             dirty: false,
             draft: input::Draft::default(),
+            answered_at: 0,
         });
         let cursor = Mutex::new(input::CursorQueries::default());
         let mut classify = input::Input::default();
@@ -1264,6 +1372,7 @@ mod tests {
             activity: ViewerActivity::default(),
             dirty: false,
             draft: input::Draft::default(),
+            answered_at: 0,
         });
         let (mut server, mut client) = UnixStream::pair()?;
         let now = 100_000_000_000;
@@ -1306,6 +1415,7 @@ mod tests {
             activity: ViewerActivity::default(),
             dirty: false,
             draft: input::Draft::default(),
+            answered_at: 0,
         });
         let (mut server, mut client) = UnixStream::pair()?;
         let now = 100_000_000_000;
@@ -1445,6 +1555,7 @@ mod tests {
             },
             dirty: false,
             draft,
+            answered_at: 0,
         });
         let (mut server, mut client) = UnixStream::pair()?;
         let quiet = Duration::from_secs(10);

@@ -40,7 +40,13 @@ const TRUST: &str = "Claude Code folder trust";
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 enum PendingPrompt {
     Codex(String),
-    Claude { fingerprint: String, at: u64 },
+    Claude {
+        fingerprint: String,
+        at: u64,
+        /// Answer only while no other request can be on the screen, and only
+        /// if nothing was typed since that was checked.
+        sole: bool,
+    },
 }
 
 #[cfg(target_os = "macos")]
@@ -235,24 +241,12 @@ impl Shared {
         }
         let prompt = match worker.runtime {
             Runtime::Codex | Runtime::Acp => PendingPrompt::Codex(notice.prompt.clone()),
-            Runtime::Claude => match &state.claude {
-                Some(open)
-                    if !open.crowded
-                        && open.fingerprint == notice.prompt
-                        && Some(open.at) == notice.request_at =>
-                {
-                    PendingPrompt::Claude {
-                        fingerprint: open.fingerprint.clone(),
-                        at: open.at,
-                    }
-                }
-                _ => {
-                    return Err(IpcError::bad_request(self.locale.pick(
-                        "无法确定终端当前显示的是这个请求。未输入任何内容，请由本人在终端处理。",
-                        "This may not be the request on the worker's screen. Nothing was typed. Your person has to answer it in the terminal.",
-                    )));
-                }
+            Runtime::Claude if state.answerable(notice) => PendingPrompt::Claude {
+                fingerprint: notice.prompt.clone(),
+                at: notice.request_at.ok_or_else(denied)?,
+                sole: true,
             },
+            Runtime::Claude => return Err(self.not_on_screen()),
             Runtime::Agy => return Err(denied()),
         };
         // Match launch ordering: chair lock before session bindings.
@@ -268,6 +262,13 @@ impl Shared {
             },
         )
         .await
+    }
+
+    fn not_on_screen(&self) -> IpcError {
+        IpcError::bad_request(self.locale.pick(
+            "无法确定终端当前显示的是这个请求。未输入任何内容，请由本人在终端处理。",
+            "This may not be the request on the worker's screen. Nothing was typed. Your person has to answer it in the terminal.",
+        ))
     }
 
     pub(super) async fn on_approve_session(
@@ -325,6 +326,7 @@ impl Shared {
                     PendingPrompt::Claude {
                         fingerprint: candidate.fingerprint,
                         at: candidate.at,
+                        sole: false,
                     },
                     candidate.confirmation_label.unwrap_or(candidate.tool),
                 )
@@ -445,6 +447,8 @@ impl Shared {
                     }
                 };
                 let _answering = self.hosted_approvals.claude_answer.read().await;
+                let sole = matches!(expected, Some(PendingPrompt::Claude { sole: true, .. }));
+                let checked = crate::host_approval::observed_at();
                 let Some(candidate) = self
                     .claude_candidate(&host_id, &session.session_id)
                     .map_err(internal)?
@@ -459,13 +463,23 @@ impl Shared {
                         .audit_answer(auth, session, committee, who, Some(TRUST.into()), decision)
                         .await;
                 };
-                if expected.is_some_and(|prompt| !matches!(prompt, PendingPrompt::Claude { fingerprint, at } if fingerprint == &candidate.fingerprint && *at == candidate.at)) {
+                if expected.is_some_and(|prompt| !matches!(prompt, PendingPrompt::Claude { fingerprint, at, .. } if fingerprint == &candidate.fingerprint && *at == candidate.at)) {
                     return Err(IpcError::bad_request("The permission prompt changed while awaiting confirmation"));
+                }
+                if sole
+                    && !self
+                        .sole_claude_request(&host_id, &session.session_id, candidate.at)
+                        .map_err(internal)?
+                {
+                    return Err(self.not_on_screen());
                 }
                 let paths = Paths::new(&self.home);
                 let attach = format!("senate attach {}", session.agent);
                 let check_started = crate::host_approval::observed_at();
-                match host::control::answer(&paths, &host_id, choice).await? {
+                match host::control::answer(&paths, &host_id, choice, sole.then_some(checked))
+                    .await?
+                {
+                    Answer::Stale => return Err(self.not_on_screen()),
                     Answer::Answered => {}
                     Answer::NoDialog => {
                         self.dismiss_claude(&host_id, &session.session_id, check_started)
@@ -585,7 +599,9 @@ impl Shared {
         let trust = decision != Decision::Deny;
         match host::control::answer_trust(&paths, host_id, trust).await? {
             Answer::Answered => Ok(()),
-            Answer::NoDialog | Answer::NoOption => Err(self.nothing_pending(host_id, session)),
+            Answer::NoDialog | Answer::NoOption | Answer::Stale => {
+                Err(self.nothing_pending(host_id, session))
+            }
             Answer::Unchanged => {
                 let who = Address::senator(&session.agent).in_text();
                 let attach = format!("senate attach {}", session.agent);

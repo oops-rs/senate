@@ -3647,12 +3647,12 @@ async fn machines_session_terminals_reach_a_session_wherever_it_runs() {
         .unwrap();
     assert!(refused.to_string().contains("no node grant"), "{refused:#}");
 
-    // Every one audited on the control plane.
-    let audit = std::fs::read_to_string(hub.dir.path().join("remote/audit-app.jsonl")).unwrap();
-    assert!(
-        audit.contains("node_attach") && audit.contains("node_watch"),
-        "{audit}"
-    );
+    // Every one audited on the control plane, by a writer of its own.
+    hub.until("the audit of every terminal", |hub| {
+        std::fs::read_to_string(hub.dir.path().join("remote/audit-app.jsonl"))
+            .is_ok_and(|audit| audit.contains("node_attach") && audit.contains("node_watch"))
+    })
+    .await;
 }
 
 /// On the local socket: the person's (proven) request streams the

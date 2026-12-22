@@ -37,6 +37,10 @@ pub(crate) enum CodexApprovalOutcome {
 pub(crate) struct HostApprovalState {
     pub session_id: String,
     pub claude: Option<ClaudeCandidate>,
+    /// Every request of this turn not known to be settled, in arrival order.
+    /// Typing in the terminal settles none: it does not say which it met.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub claude_open: Vec<OpenClaude>,
     /// Stop fences off hook and screen observations from the ended turn.
     #[serde(default)]
     pub claude_stop_at: u64,
@@ -50,10 +54,38 @@ pub(crate) struct HostApprovalState {
 impl HostApprovalState {
     pub fn is_empty(&self) -> bool {
         self.claude.is_none()
+            && self.claude_open.is_empty()
             && self.claude_stop_at == 0
             && self.claude_request_at == 0
             && self.notices.is_empty()
     }
+
+    /// The candidate, when no other request can be the one on the screen.
+    /// Claude Code's notification does not say which it is about.
+    pub fn sole_claude(&self) -> Option<&ClaudeCandidate> {
+        let [open] = self.claude_open.as_slice() else {
+            return None;
+        };
+        self.claude
+            .as_ref()
+            .filter(|c| c.at == open.at && c.fingerprint == open.fingerprint)
+    }
+
+    /// Whether a chair may answer `notice`: a Claude one only while its
+    /// request is the sole one open.
+    pub fn answerable(&self, notice: &ApprovalNotice) -> bool {
+        !notice.screen
+            && (notice.runtime != crate::session::Runtime::Claude
+                || self.sole_claude().is_some_and(|c| {
+                    Some(c.at) == notice.request_at && c.fingerprint == notice.prompt
+                }))
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+pub(crate) struct OpenClaude {
+    pub fingerprint: String,
+    pub at: u64,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -61,10 +93,6 @@ pub(crate) struct ClaudeCandidate {
     pub tool: String,
     pub fingerprint: String,
     pub at: u64,
-    /// Another request was open beside it. Claude Code's notification does
-    /// not say which of them is on the screen.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub crowded: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub confirmation_label: Option<String>,
 }

@@ -5,7 +5,7 @@ use super::*;
 use crate::host;
 use crate::host_approval::{
     ApprovalNotice, ClaudeCandidate, CloseCause, CodexApprovalOutcome, CodexApprovalSignal,
-    HostApprovalState, PromptDecision, observed_at, tool_label,
+    HostApprovalState, OpenClaude, PromptDecision, observed_at, tool_label,
 };
 use crate::ipc::{ClaudeApprovalSignal, HostedPrompt};
 use senate_core::StatusState;
@@ -127,20 +127,19 @@ impl Shared {
                     } => {
                         let newer = at > last_request;
                         state.claude_request_at = last_request.max(at);
-                        let crowded = state.claude.is_some();
-                        if let Some(open) = &mut state.claude {
-                            open.crowded = true;
-                        }
+                        state.claude_open.push(OpenClaude {
+                            fingerprint: fingerprint.clone(),
+                            at,
+                        });
                         if newer && at > input_at {
                             state.claude = Some(ClaudeCandidate {
                                 tool,
                                 fingerprint,
                                 at,
-                                crowded,
                                 confirmation_label,
                             });
                         }
-                        newer || crowded
+                        true
                     }
                     ClaudeApprovalSignal::Pending => {
                         // Notification carries no tool or turn ID. Once Stop
@@ -148,8 +147,10 @@ impl Shared {
                         let from_current_turn = state.claude_stop_at == 0
                             || (last_request > state.claude_stop_at && last_request <= at);
                         let candidate = state.claude.as_ref().filter(|pending| pending.at <= at);
-                        let request_at =
-                            candidate.and_then(|pending| (!pending.crowded).then_some(pending.at));
+                        let request_at = state
+                            .sole_claude()
+                            .filter(|c| c.at <= at)
+                            .map(|pending| pending.at);
                         let (prompt, tool) = candidate.map_or_else(
                             || ("claude:unspecified".into(), None),
                             |candidate| {
@@ -171,9 +172,16 @@ impl Shared {
                         if completed {
                             state.claude = None;
                         }
+                        let settled = state
+                            .claude_open
+                            .iter()
+                            .position(|open| open.fingerprint == fingerprint && open.at <= at)
+                            .map(|i| state.claude_open.remove(i))
+                            .is_some();
                         close_notices(state, CloseCause::ToolRan, |notice| {
                             notice.prompt == fingerprint && notice.at <= at
                         }) || completed
+                            || settled
                     }
                 };
                 contextualized || attended || observed
@@ -233,7 +241,7 @@ impl Shared {
             let before = open_prompts(state);
             let changed = edit(state);
             opened_or_closed = open_prompts(state) != before;
-            if state.claude.is_some() {
+            if state.claude.is_some() || !state.claude_open.is_empty() {
                 if !marker.exists() {
                     let _ = std::fs::write(&marker, []);
                 }
@@ -266,6 +274,22 @@ impl Shared {
             .and_then(|(_, state)| state.claude))
     }
 
+    /// Whether the request made at `at` is the only one that can be on the
+    /// screen now.
+    pub(super) fn sole_claude_request(
+        &self,
+        host_id: &EventId,
+        session_id: &str,
+        at: u64,
+    ) -> Result<bool, StoreError> {
+        Ok(self
+            .store
+            .hosted_approval_states()?
+            .into_iter()
+            .find(|(id, state)| id == host_id && state.session_id == session_id)
+            .is_some_and(|(_, state)| state.sole_claude().is_some_and(|c| c.at == at)))
+    }
+
     /// A person answered the prompt from outside the terminal
     /// ([`super::remote_approve`]): close its notice now, and forget the
     /// Claude request answered, since a denial brings no result hook.
@@ -283,6 +307,11 @@ impl Shared {
                     candidate.at == answered.at && candidate.fingerprint == answered.fingerprint
                 })
                 .is_some();
+            // With several open, the answer went to whichever was on the
+            // screen. Only what follows can tell.
+            if state.claude_open.len() == 1 {
+                state.claude_open.retain(|open| open.at != answered.at);
+            }
             let next_request = state.claude.as_ref().map(|candidate| candidate.at);
             let applies = |n: &ApprovalNotice| {
                 !n.screen
@@ -315,9 +344,12 @@ impl Shared {
                 return false;
             }
             let candidate = state.claude.take_if(|c| c.at <= through).is_some();
+            let open = state.claude_open.len();
+            state.claude_open.retain(|c| c.at > through);
             dismiss_notices(state, CloseCause::PromptGone, |n| {
                 !n.screen && n.at <= through
             }) || candidate
+                || state.claude_open.len() != open
         })
     }
 
@@ -337,6 +369,7 @@ impl Shared {
             let advanced = at > state.claude_stop_at;
             state.claude_stop_at = state.claude_stop_at.max(at);
             let candidate = state.claude.take_if(|c| c.at <= at).is_some();
+            state.claude_open.retain(|c| c.at > at);
             // Fence the old screen marker in the same state change that
             // makes these notices ineligible for the Sessions projection.
             dismiss_notices(state, CloseCause::TurnEnded, |n| n.at <= at)
@@ -381,6 +414,7 @@ impl Shared {
         for (id, state) in self.store.hosted_approval_states()? {
             let through = observed_at().saturating_sub(CLAUDE_DIALOG_GRACE_NS);
             let check_claude = state.claude.as_ref().is_some_and(|c| c.at <= through)
+                || state.claude_open.iter().any(|c| c.at <= through)
                 || state.notices.iter().any(|n| {
                     n.runtime == Runtime::Claude
                         && !n.screen
@@ -410,7 +444,8 @@ impl Shared {
                         .is_some_and(|viewer| observe_input(state, viewer.input_at));
                     return moved || attended;
                 }
-                let had_candidate = state.claude.take().is_some();
+                let had_candidate = state.claude.take().is_some()
+                    | !std::mem::take(&mut state.claude_open).is_empty();
                 let had_stop = std::mem::take(&mut state.claude_stop_at) != 0;
                 let had_request = std::mem::take(&mut state.claude_request_at) != 0;
                 dismiss_notices(state, CloseCause::SessionEnded, |_| true)
@@ -815,7 +850,9 @@ impl Shared {
                 if !self.can_append_approval(host_id, native, notice) {
                     return Ok(());
                 }
+                let mut answerable = false;
                 let started = self.store.edit_hosted_approvals(host_id, |state| {
+                    answerable = state.answerable(notice);
                     let Some(current) = state.notices.iter_mut().find(|n| n.id == notice.id) else {
                         return false;
                     };
@@ -835,8 +872,7 @@ impl Shared {
                 }
                 let mut body = approval_body(notice, self.locale);
                 if recipient == Address::Chair
-                    && !notice.screen
-                    && (notice.runtime != Runtime::Claude || notice.request_at.is_some())
+                    && answerable
                     && self.machines.require_appointed.load(Ordering::SeqCst)
                 {
                     body.push_str(self.locale.pick("\n现任获任命主席可用 chair 和本提示的序号选择 allow_once 或 deny。","\nThe current appointed chair can use chair with this notice’s seq and allow_once or deny."));
@@ -978,6 +1014,7 @@ fn set_context(state: &mut HostApprovalState, session_id: &str) -> bool {
     }
     state.session_id = session_id.to_owned();
     state.claude = None;
+    state.claude_open.clear();
     state.claude_stop_at = 0;
     state.claude_request_at = 0;
     dismiss_notices(state, CloseCause::ConversationChanged, |_| true);

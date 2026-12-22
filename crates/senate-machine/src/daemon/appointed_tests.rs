@@ -1265,6 +1265,57 @@ async fn chair_answers_the_claude_request_its_notice_was_opened_for() -> anyhow:
     refused(seq, "the notice may name the wrong one").await;
     end().await;
 
+    // Two overlap and the later one finishes first: the earlier one is still
+    // open, whatever is asked next.
+    signal(request("slow")).await;
+    signal(request("quick")).await;
+    signal(ClaudeApprovalSignal::Finished {
+        fingerprint: "quick".into(),
+        failed: false,
+        interrupted: false,
+    })
+    .await;
+    signal(request("next")).await;
+    signal(ClaudeApprovalSignal::Pending).await;
+    let seq = post().await;
+    refused(seq, "an earlier request never finished").await;
+    // Its notice was written while two were open: finishing the other one
+    // does not make it certain.
+    signal(ClaudeApprovalSignal::Finished {
+        fingerprint: "slow".into(),
+        failed: false,
+        interrupted: false,
+    })
+    .await;
+    refused(seq, "the notice was written while two were open").await;
+    end().await;
+
+    // The terminal has the last word: someone typed since the check.
+    let state = || {
+        let states = shared.store.hosted_approval_states().unwrap();
+        states.into_iter().find(|(host, _)| host == &id).unwrap().1
+    };
+    assert!(state().claude_open.is_empty());
+    signal(request("typed")).await;
+    signal(ClaudeApprovalSignal::Pending).await;
+    let seq = post().await;
+    let stale = async {
+        let (stream, _) = terminal.accept().await.unwrap();
+        let mut stream = tokio::io::BufReader::new(stream);
+        let line = ipc::read_line(&mut stream).await.unwrap().unwrap();
+        let stream = stream.get_mut();
+        stream.write_u8(crate::host::control::STALE).await.unwrap();
+        line
+    };
+    let (reply, line) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(answer(seq, true), stale)
+    })
+    .await?;
+    assert!(!reply.ok);
+    assert!(line.contains("checked"), "{line}");
+    assert!(state().claude.is_some(), "still open for the person");
+    end().await;
+
     // An older request whose hook arrives late.
     let older = observed_at();
     signal(request("shown")).await;

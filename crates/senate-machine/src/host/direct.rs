@@ -186,6 +186,7 @@ mod tests {
             activity: ViewerActivity::default(),
             dirty: false,
             draft: input::Draft::default(),
+            answered_at: 0,
         });
         for expected in ["not ready", "already has a draft"] {
             let (host, client) = crate::local::Stream::pair()?;
