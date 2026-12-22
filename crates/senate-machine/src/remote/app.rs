@@ -539,6 +539,28 @@ mod tests {
 
     #[test]
     fn personal_desk_stays_local_even_with_all_scopes() {
+        use senate_core::EventId;
+        let session = SessionSelector {
+            session_id: Some("secretary".into()),
+            claude_pid: None,
+        };
+        for request in [
+            Request::PersonalGrants {
+                session: session.clone(),
+            },
+            Request::PersonalDispatch {
+                session,
+                intent: senate_core::personal::DispatchIntent {
+                    operation: EventId::new(),
+                    item: EventId::new(),
+                    grant: EventId::new(),
+                    body: "review".into(),
+                    repeat_of: None,
+                },
+            },
+        ] {
+            assert_eq!(admit(&request, &all(), true), Err(Refusal::NotRemote));
+        }
         for action in [
             crate::ipc::PersonalRequest::View,
             crate::ipc::PersonalRequest::Issue { lines: vec![] },

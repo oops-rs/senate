@@ -589,22 +589,23 @@ mod tests {
             .await?;
         }
         let host = EventId::new();
+        let native = crate::state::SessionUpsert {
+            session_id: "secretary".into(),
+            cwd: home.into(),
+            git_root: None,
+            branch: None,
+            inferred_committee: None,
+            socket: None,
+            token: None,
+            claude_pid: None,
+            transcript_path: None,
+            ancestor_pids: vec![],
+            runtime: Runtime::Codex,
+            agent: actor.clone(),
+            agent_source: AgentSource::Session,
+        };
         shared.store.register_hosted_session(
-            &crate::state::SessionUpsert {
-                session_id: "secretary".into(),
-                cwd: home.into(),
-                git_root: None,
-                branch: None,
-                inferred_committee: None,
-                socket: None,
-                token: None,
-                claude_pid: None,
-                transcript_path: None,
-                ancestor_pids: vec![],
-                runtime: Runtime::Codex,
-                agent: actor.clone(),
-                agent_source: AgentSource::Session,
-            },
+            &native,
             &host,
             &committee,
             crate::state::HostedRegistration {
@@ -744,6 +745,112 @@ mod tests {
             .unwrap_err();
         assert!(blocked.message.contains("chair"), "{blocked:?}");
         let (_, _, chair_lock) = intake::tests::hosted_session(home, shared, &chair, &committee)?;
+        // A real, otherwise dispatchable item. Refusals must leave the
+        // receipt, slot count, operation list and project head untouched.
+        let before = desk.receipts().await?;
+        let head = desk.position(&committee).await?;
+        let unchanged = || async {
+            assert_eq!(desk.receipts().await.unwrap(), before);
+            assert!(desk.dispatched().await.unwrap().is_empty());
+            assert_eq!(desk.position(&committee).await.unwrap(), head);
+        };
+        // The daemon's own PID represents an internal client in
+        // refuse_agent_caller. Use a separate fixture process under it.
+        #[cfg(unix)]
+        let mut caller = tokio::process::Command::new("/bin/cat")
+            .stdin(std::process::Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()?;
+        for action in [
+            ipc::PersonalRequest::View,
+            ipc::PersonalRequest::Issue {
+                lines: vec![ipc::PersonalLine {
+                    secretary: actor.clone(),
+                    committee: committee.clone(),
+                    expires_at: grant.expires_at,
+                    max_requests: 1,
+                    max_children: 0,
+                }],
+            },
+            ipc::PersonalRequest::Resume {
+                batch: before[0].batch.clone(),
+            },
+            ipc::PersonalRequest::Revoke {
+                grant: grant.id.clone(),
+            },
+        ] {
+            let request = Request::Personal(action);
+            assert!(approval_guard::request_effect(&request).requires_operator());
+            assert!(
+                approval_guard::refused_behind_ssh(&request)
+                    || approval_guard::always_requires_touch(&request)
+            );
+            assert!(managed_acp::refusal(&request).is_some());
+            assert!(
+                front
+                    .node_up_call("node", request.clone(), false, true)
+                    .await
+                    .is_err()
+            );
+            assert!(!shared.dispatch(request.clone()).await.ok);
+            #[cfg(unix)]
+            assert!(
+                !front
+                    .guarded_dispatch(caller.id(), "test", request)
+                    .await
+                    .ok
+            );
+            unchanged().await;
+        }
+        #[cfg(unix)]
+        {
+            drop(caller.stdin.take());
+            assert!(caller.wait().await?.success());
+        }
+        let mut duplicate = native;
+        duplicate.session_id = "second".into();
+        shared.store.upsert_session(&duplicate)?;
+        assert!(
+            front
+                .personal_work(peer, send(intent.clone()))
+                .await
+                .is_err()
+        );
+        unchanged().await;
+        shared
+            .store
+            .set_session_state("second", SessionState::Ended)?;
+        for denied in [
+            SessionSelector {
+                session_id: Some("conference-session".into()),
+                claude_pid: None,
+            },
+            crate::a2a_secretary::selector(&actor),
+            SessionSelector {
+                session_id: Some(managed_acp::new_session_id()),
+                claude_pid: None,
+            },
+        ] {
+            let request = Request::PersonalDispatch {
+                session: denied,
+                intent: intent.clone(),
+            };
+            assert!(front.personal_work(peer, request).await.is_err());
+            unchanged().await;
+        }
+        // Model a previously captured process instance after PID reuse.
+        let mut prior = kernel_process::inspect(pid).unwrap().identity;
+        prior.birth = prior.birth.wrapping_sub(1);
+        let old = LocalDispatch {
+            front: front.clone(),
+            selector: session.clone(),
+            peer: kernel_process::BoundProcess::capture(prior)?,
+        };
+        assert!(matches!(
+            old.before_send(&grant).await,
+            Err(PersonalError::Refused(_))
+        ));
+        unchanged().await;
         let guard = LocalDispatch {
             front: front.clone(),
             selector: session.clone(),
@@ -759,6 +866,7 @@ mod tests {
         shared
             .store
             .set_session_state("secretary", SessionState::Live)?;
+        unchanged().await;
         let people = lock(&shared.senate).take();
         let blocked = front
             .personal_work(peer, send(intent.clone()))
