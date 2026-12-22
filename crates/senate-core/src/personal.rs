@@ -4,6 +4,8 @@
 //! The kernel's [`SecretaryGrant`] is the only authority. A receipt here is
 //! history: it never shows that a grant is still in force.
 
+use std::collections::BTreeMap;
+
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -23,6 +25,10 @@ pub struct GrantBatch {
     pub id: EventId,
     pub confirmed_at: DateTime<Utc>,
     pub lines: Vec<SecretaryGrant>,
+    /// Where each committee's log stood when its chair was read for the
+    /// confirmation. A chair change after it, even one undone since, is one
+    /// the person did not see.
+    pub seen: BTreeMap<CommitteeId, Seq>,
 }
 
 /// One operation that took a slot: who asked, for which work item, and the
@@ -220,6 +226,9 @@ pub trait DispatchCheck: Send + Sync {
 /// so a route here would answer to every node.
 #[async_trait]
 pub trait PersonalDesk: Send + Sync {
+    /// Where the committee's log stands, for [`GrantBatch::seen`]. Read it
+    /// before the chair.
+    async fn position(&self, committee: &CommitteeId) -> Result<Seq, PersonalError>;
     /// Static reader paths the machine cannot infer from its own configuration.
     /// A host must positively attest to having checked its server configuration.
     fn reader_blocker(&self) -> Option<&'static str> {

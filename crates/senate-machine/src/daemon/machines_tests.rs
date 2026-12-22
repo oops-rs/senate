@@ -3982,6 +3982,7 @@ async fn personal_reader_gate_rechecks_pairings_and_replaced_tunnels() {
         id: EventId::new(),
         confirmed_at: chrono::Utc::now(),
         lines: vec![grant.clone()],
+        seen: [(grant.committee.clone(), Seq::ZERO)].into(),
     })
     .await
     .unwrap();

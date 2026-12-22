@@ -1334,6 +1334,7 @@ mod tests {
                     id: senate_core::EventId::new(),
                     confirmed_at: chrono::Utc::now(),
                     lines: Vec::new(),
+                    seen: Default::default(),
                 })
                 .await;
             if enabled {

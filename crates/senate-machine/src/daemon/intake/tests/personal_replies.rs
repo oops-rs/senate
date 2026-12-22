@@ -142,6 +142,7 @@ async fn personal_replies_survive_hibernation_push_restart_hook_and_revocation()
         id: EventId::new(),
         confirmed_at: chrono::Utc::now(),
         lines: vec![grant.clone()],
+        seen: [(grant.committee.clone(), Seq::ZERO)].into(),
     })
     .await?;
     let receipt = desk

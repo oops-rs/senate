@@ -240,6 +240,7 @@ impl Front {
             id: EventId::new(),
             confirmed_at: now,
             lines: vec![],
+            seen: BTreeMap::new(),
         };
         let mut scopes = BTreeSet::new();
         if lines.is_empty() {
@@ -256,6 +257,11 @@ impl Front {
                 return Err(invalid(
                     "Check grant expiry, quotas and duplicate secretary/committee pairs",
                 ));
+            }
+            if !batch.seen.contains_key(&line.committee) {
+                let at = self.personal_desk()?.position(&line.committee).await;
+                let at = at.map_err(|e| invalid(e.to_string()))?;
+                batch.seen.insert(line.committee.clone(), at);
             }
             let chair = shared
                 .api
@@ -354,6 +360,9 @@ mod tests {
 
     #[async_trait::async_trait]
     impl PersonalDesk for Desk {
+        async fn position(&self, _: &CommitteeId) -> Result<senate_core::Seq, PersonalError> {
+            Ok(senate_core::Seq(7))
+        }
         fn reader_blocker(&self) -> Option<&'static str> {
             None
         }
@@ -419,6 +428,7 @@ mod tests {
             id: EventId::new(),
             confirmed_at: Utc::now(),
             lines: vec![],
+            seen: BTreeMap::new(),
         };
         for committee in ["ops", "dev"] {
             batch.lines.push(SecretaryGrant {
@@ -499,6 +509,7 @@ mod tests {
             id: EventId::new(),
             confirmed_at: Utc::now(),
             lines: vec![grant],
+            seen: BTreeMap::new(),
         }])));
         let front =
             machines::tests::test_front_configured(home.path(), "studio", None, |common, _| {
@@ -645,6 +656,7 @@ mod tests {
                 let attempts = lock(&desk.0);
                 assert_eq!(attempts.len(), 2);
                 assert_eq!(attempts[0].lines, terms);
+                assert_eq!(attempts[0].seen[&line().committee], senate_core::Seq(7));
                 assert_eq!(attempts[0], attempts[1]);
             }
         }

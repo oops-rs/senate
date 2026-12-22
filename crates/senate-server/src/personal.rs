@@ -29,8 +29,8 @@ use sins::engine::host::{LocalIdentity, ops, procedure};
 use sins::engine::procedure::TaskCommand;
 use sins::storage::{LogError, LogStore};
 use sins::{
-    Address, ChairPayload, CommitteeId, Event, EventId, ExecutionAuthMode, ExecutionAuthPayload,
-    SenatorName, Seq,
+    Address, ChairPayload, ChairSource, CommitteeId, Event, EventId, ExecutionAuthMode,
+    ExecutionAuthPayload, SenatorName, Seq,
 };
 use tokio::sync::Mutex;
 
@@ -42,8 +42,8 @@ const PAGE: usize = 500;
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct Line {
     batch: EventId,
-    /// The committee's head before the first attempt: a chair change after
-    /// it ends the grant.
+    /// Where the log stood when the person was shown the chair: a chair
+    /// change after it ends the grant.
     since: Seq,
     line: LineState,
 }
@@ -371,6 +371,28 @@ impl Personal {
         })
     }
 
+    /// Why the chair the person was shown cannot be granted work now. Only an
+    /// explicit appointment leaves an event for every way it can end.
+    async fn unsuitable_chair(
+        &self,
+        grant: &SecretaryGrant,
+        since: Seq,
+    ) -> Result<Option<String>, PersonalError> {
+        let committee = Ok(grant.committee.to_string());
+        let info = ops::roles::get_chair(self.ops.clone(), self.person()?, None, committee)
+            .await
+            .map_err(|e| PersonalError::Unknown(e.message().to_owned()))?;
+        if info.chair.as_ref() != Some(&grant.chair) || info.source != Some(ChairSource::Set) {
+            return Ok(Some(
+                "the committee needs this chair, explicitly appointed".into(),
+            ));
+        }
+        let changed = self
+            .chair_changed(&grant.committee, &grant.chair, since)
+            .await?;
+        Ok(changed.then(|| "the committee's chair changed since the confirmation".into()))
+    }
+
     /// Issue one line. `false` stops the rest of the batch.
     async fn issue_line(
         &self,
@@ -391,11 +413,22 @@ impl Personal {
                 }
                 LineState::NotTried | LineState::Unknown => line,
             },
-            None => Line {
-                batch: batch.id.clone(),
-                since: self.store.head(&grant.committee).await.map_err(stored)?,
-                line: LineState::Unknown,
-            },
+            None => {
+                let since = *batch.seen.get(&grant.committee).ok_or_else(|| {
+                    PersonalError::Invalid("the confirmation names no log position".into())
+                })?;
+                let mut line = Line {
+                    batch: batch.id.clone(),
+                    since,
+                    line: LineState::Unknown,
+                };
+                if let Some(reason) = self.unsuitable_chair(grant, since).await? {
+                    line.line = LineState::Refused { reason };
+                    self.put_line(&grant.id, &line).await?;
+                    return Ok(false);
+                }
+                line
+            }
         };
         line.line = LineState::Unknown;
         self.put_line(&grant.id, &line).await?;
@@ -802,6 +835,10 @@ async fn finish<T: Send + 'static>(
 
 #[async_trait]
 impl PersonalDesk for Personal {
+    async fn position(&self, committee: &CommitteeId) -> Result<Seq, PersonalError> {
+        self.store.head(committee).await.map_err(stored)
+    }
+
     fn reader_blocker(&self) -> Option<&'static str> {
         self.reader_blocker
     }

@@ -583,6 +583,7 @@ mod tests {
             desk.issue(GrantBatch {
                 id: EventId::new(),
                 confirmed_at: chrono::Utc::now(),
+                seen: [(line.committee.clone(), Seq::ZERO)].into(),
                 lines: vec![line],
             })
             .await?;

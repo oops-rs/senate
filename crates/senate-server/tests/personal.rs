@@ -389,10 +389,15 @@ fn line(committee: &str, requests: u32, children: u8) -> SecretaryGrant {
 }
 
 fn batch(lines: impl Into<Vec<SecretaryGrant>>) -> GrantBatch {
+    let lines = lines.into();
     GrantBatch {
         id: EventId::new(),
         confirmed_at: Utc::now(),
-        lines: lines.into(),
+        seen: lines
+            .iter()
+            .map(|g| (g.committee.clone(), Seq::ZERO))
+            .collect(),
+        lines,
     }
 }
 
@@ -1538,4 +1543,49 @@ async fn an_attempt_that_never_reached_the_log_blocks_only_while_its_grant_can_s
     rig.desk.revoke(&first.id).await.unwrap();
     assert!(send().await.is_ok());
     assert_eq!(rig.roots(&at("alpha")).await.len(), 1);
+}
+
+#[tokio::test]
+async fn a_chair_change_while_the_person_reads_refuses_the_line_even_when_undone() {
+    let rig = open(Arc::new(MemoryStore::new()), on()).await;
+    rig.prepare().await;
+    let shown = |grant: &SecretaryGrant, at| {
+        let mut batch = batch([grant.clone()]);
+        batch.seen.insert(grant.committee.clone(), at);
+        batch
+    };
+    let [read, fresh] = [line("alpha", 1, 0), line("alpha", 1, 0)];
+    let before = rig.desk.position(&read.committee).await.unwrap();
+    for agent in ["deputy", "lead"] {
+        rig.chair(&read.committee, agent).await;
+    }
+    let refused = rig.desk.issue(shown(&read, before)).await.unwrap();
+    assert!(matches!(refused.lines[0].line, LineState::Refused { .. }));
+    assert!(matches!(
+        rig.desk
+            .dispatch(&path(SECRETARY), intent(&read, "review"), Arc::new(Allow))
+            .await,
+        Err(PersonalError::Refused(_))
+    ));
+    // Read again after the change, the same chair can be granted work.
+    let now = rig.desk.position(&fresh.committee).await.unwrap();
+    let issued = rig.desk.issue(shown(&fresh, now)).await.unwrap();
+    assert_eq!(issued.lines[0].line, LineState::Issued);
+}
+
+#[tokio::test]
+async fn a_chair_nobody_appointed_cannot_be_granted_work() {
+    let rig = open(Arc::new(MemoryStore::new()), on()).await;
+    rig.appoint(true).await;
+    // The first agent on a committee leads it until someone is appointed.
+    let grant = line("alpha", 1, 0);
+    rig.seat(&grant.committee, "lead").await;
+    let refused = rig.desk.issue(batch([grant.clone()])).await.unwrap();
+    assert!(
+        matches!(&refused.lines[0].line, LineState::Refused { reason } if reason.contains("explicitly")),
+        "{refused:?}"
+    );
+    rig.chair(&grant.committee, "lead").await;
+    let issued = rig.desk.issue(batch([line("alpha", 1, 0)])).await.unwrap();
+    assert_eq!(issued.lines[0].line, LineState::Issued);
 }
