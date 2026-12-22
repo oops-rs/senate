@@ -376,10 +376,7 @@ impl Shared {
                         self.on_spawn_attempt(&session, remote_caller.as_ref(), input, &ipc::new_spawn_attempt_id()).await
                     }).await,
                     None => match self.resolve_spawn_order(input) {
-                        Ok(order) => on_heap(|| async {
-                            let auth = self.authorize_spawn(&session, remote_caller.as_ref()).await?;
-                            self.spawn_authorized(&auth, order, None).await
-                        }).await,
+                        Ok(order) => on_heap(|| self.on_hosted_spawn(&session,order)).await,
                         Err(error) => return Reply::err(error),
                     },
                 };

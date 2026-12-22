@@ -394,9 +394,15 @@ impl Shared {
                     &order.committee,
                     &attempt.id,
                     auth.actor(),
-                    false,
-                    person,
-                    retry,
+                    if person {
+                        workers::Source::Person
+                    } else if retry && remote.is_some() {
+                        workers::Source::RemoteQueued
+                    } else if retry {
+                        workers::Source::Queued
+                    } else {
+                        workers::Source::Agent
+                    },
                 )
                 .await
             {

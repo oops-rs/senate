@@ -476,9 +476,11 @@ impl Shared {
                     &target.committee,
                     &format!("wake-{sid}"),
                     s.agent.to_string(),
-                    true,
-                    !automatic,
-                    false,
+                    if automatic {
+                        workers::Source::Message
+                    } else {
+                        workers::Source::ManualWake
+                    },
                 )
                 .await?,
             )
@@ -516,6 +518,7 @@ impl Shared {
                 &AliasName::bare(s.agent.clone()),
                 HostedModel::default(),
                 Some(sid),
+                workers::RestoreCause::Direct,
             )
             .await
         }

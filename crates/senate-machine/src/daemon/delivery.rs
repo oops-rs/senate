@@ -613,6 +613,7 @@ impl Shared {
             let name = AliasName::bare(agent.clone());
             if let Err(error) =
                 on_heap(|| self.wake(&name, hibernation::Trigger::Message(&sid))).await
+                && error.code != "worker_waiting"
             {
                 tracing::warn!(%error, %agent, "message left pending after wake failed");
             }

@@ -7,10 +7,39 @@ use serde_json::Value;
 
 type Counts = BTreeMap<CommitteeId, usize>;
 
+#[derive(Clone, Copy, Serialize, Deserialize)]
+pub(super) enum Source {
+    Person,
+    ManualWake,
+    Message,
+    Agent,
+    Queued,
+    RemoteQueued,
+    Automatic,
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum RestoreCause<'a> {
+    Direct,
+    AutoResume,
+    Queued(&'a Restore),
+}
+
+#[derive(Serialize, Deserialize)]
+pub(super) struct Restore {
+    id: String,
+    selector: SessionSelector,
+    term: Option<(SenatorName, Option<EventId>)>,
+    agent: SenatorName,
+    session: String,
+    incarnation: u64,
+    model: ipc::HostedModel,
+}
+
 #[derive(Default)]
 pub(super) struct Workers {
     pub(super) hub: std::sync::OnceLock<Arc<node_mode::HubLink>>,
-    serial: tokio::sync::Mutex<()>,
+    serial: tokio::sync::Mutex<Option<EventId>>,
     starting: Mutex<Counts>,
     ledger: Mutex<Option<Ledger>>,
 }
@@ -64,6 +93,11 @@ pub(super) struct Entry {
 #[derive(Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 struct Ledger {
     nodes: BTreeMap<String, Counts>,
+    #[serde(default)]
+    unreported: BTreeSet<String>,
+    /// A delayed snapshot must never release a newer grant.
+    #[serde(default)]
+    versions: BTreeMap<String, EventId>,
     line: Vec<Entry>,
     /// The target may lose the grant response. Keep the head recoverable
     /// until it acknowledges launch or the attempt journal is terminal.
@@ -84,9 +118,7 @@ enum Action {
         id: String,
         committee: CommitteeId,
         actor: String,
-        wake: bool,
-        person: bool,
-        retry: bool,
+        source: Source,
     },
     Inspect {
         committee: CommitteeId,
@@ -99,8 +131,13 @@ enum Action {
 
 #[derive(Default, Serialize, Deserialize)]
 struct Outcome {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    version: Option<EventId>,
+    #[serde(default)]
+    resync: bool,
     waiting: Vec<Entry>,
     held: BTreeMap<String, usize>,
+    unreported: BTreeSet<String>,
     briefs: BTreeMap<String, Brief>,
     link: Option<Link>,
 }
@@ -124,11 +161,12 @@ impl Ledger {
                     .sum::<usize>()
         };
         let free = |committee: &CommitteeId| {
-            count(committee)
-                < config
-                    .worker_limits
-                    .get(committee.as_str())
-                    .map_or(8, |v| v.get())
+            self.unreported.is_empty()
+                && count(committee)
+                    < config
+                        .worker_limits
+                        .get(committee.as_str())
+                        .map_or(8, |v| v.get())
         };
         let missing = || IpcError::bad_request("No matching waiting worker / 没有相符的排队任务");
         self.briefs
@@ -173,10 +211,11 @@ impl Ledger {
                 id,
                 committee,
                 actor,
-                wake,
-                person,
-                retry,
+                source,
             } => {
+                let wake = matches!(source, Source::ManualWake | Source::Message);
+                let person = matches!(source, Source::Person | Source::ManualWake);
+                let retry = matches!(source, Source::Queued | Source::RemoteQueued);
                 if self.cancelled.iter().any(|e| e.id == id) {
                     return Err(missing());
                 }
@@ -209,6 +248,11 @@ impl Ledger {
                 };
                 let first = self.line.iter().position(|e| e.committee == committee);
                 if !person && (!free(&committee) || first != found) {
+                    if matches!(source, Source::Automatic) {
+                        return Err(IpcError::bad_request(
+                            "No worker place available / 暂无执行者名额",
+                        ));
+                    }
                     let i = found.unwrap_or_else(|| {
                         self.line.push(Entry {
                             id,
@@ -277,6 +321,7 @@ impl Ledger {
                         reply.briefs.insert(id.clone(), b.clone());
                     }
                 }
+                reply.unreported.clone_from(&self.unreported);
                 for (name, counts) in &self.nodes {
                     if let Some(n) = counts.get(&committee) {
                         reply.held.insert(name.clone(), *n);
@@ -343,9 +388,22 @@ impl Shared {
     fn decide(
         &self,
         node: &str,
-        report: Option<Counts>,
+        report: Option<(Option<EventId>, Counts)>,
         action: Action,
     ) -> Result<Outcome, IpcError> {
+        if matches!(
+            action,
+            Action::Start {
+                source: Source::RemoteQueued,
+                ..
+            }
+        ) && !crate::remote::agent_spawn_allowed(&Paths::new(&self.home), node)
+        {
+            return Err(IpcError::new(
+                codes::NOT_A_PERSON,
+                "Remote launch no longer allowed / 远程启动权限已撤回",
+            ));
+        }
         let mut guard = lock(&self.workers.ledger);
         if guard.is_none() {
             *guard = Some(
@@ -362,6 +420,7 @@ impl Shared {
         let mut next = current.clone();
         for retired in &self.config.retired_worker_nodes {
             next.nodes.remove(retired);
+            next.versions.remove(retired);
             next.line.retain(|e| &e.node != retired);
             next.cancelled.retain(|e| &e.node != retired);
             next.claimed
@@ -371,8 +430,27 @@ impl Shared {
             }
         }
         let remote = report.is_some();
-        if let Some(snapshot) = report {
+        if let Some((previous, snapshot)) = report {
+            if previous.as_ref() != current.versions.get(node) {
+                return Ok(Outcome {
+                    resync: true,
+                    version: current.versions.get(node).cloned(),
+                    ..Default::default()
+                });
+            }
             next.nodes.insert(node.into(), snapshot);
+        }
+        // Before its first report an already paired node might still
+        // have live hosts from before the control plane was upgraded.
+        if let Some(service) = self.remote.get() {
+            next.unreported = service
+                .node_devices()
+                .into_iter()
+                .map(|d| d.name)
+                .filter(|n| {
+                    !next.nodes.contains_key(n) && !self.config.retired_worker_nodes.contains(n)
+                })
+                .collect();
         }
         let start = match &action {
             Action::Start { committee, .. } => Some(committee.clone()),
@@ -383,13 +461,19 @@ impl Shared {
         } else {
             Counts::new()
         };
-        let reply = next.apply(
+        let mut reply = next.apply(
             node,
             action,
             &local,
             &self.config,
             chrono::Utc::now().timestamp_millis(),
         )?;
+        if remote {
+            if &next != current || (start.is_some() && reply.waiting.is_empty()) {
+                next.versions.insert(node.into(), EventId::new());
+            }
+            reply.version = next.versions.get(node).cloned();
+        }
         if &next != current {
             self.store
                 .save_worker_queue(&serde_json::to_string(&next).map_err(IpcError::internal)?)
@@ -409,7 +493,7 @@ impl Shared {
         wrap(
             serde_json::from_value(operation)
                 .map_err(|e| IpcError::bad_request(e.to_string()))
-                .and_then(|(report, action): (Counts, Action)| {
+                .and_then(|(report, action): ((Option<EventId>, Counts), Action)| {
                     self.decide(node, Some(report), action)
                 }),
         )
@@ -419,17 +503,33 @@ impl Shared {
         let Some(hub) = self.workers.hub.get() else {
             return self.decide(self.machines.local(), None, action);
         };
-        let _guard = self.workers.serial.lock().await;
-        let operation =
-            serde_json::to_value((self.occupancy()?, &action)).map_err(IpcError::internal)?;
-        let reply = hub
-            .call(&Request::WorkerAdmission { operation }, true)
-            .await;
-        if let Some(error) = reply.error {
-            return Err(error);
-        }
-        let outcome: Outcome =
-            serde_json::from_value(reply.result.unwrap_or_default()).map_err(IpcError::internal)?;
+        let mut version = self.workers.serial.lock().await;
+        // A new daemon, or a lost response, can leave our last version
+        // behind. A mismatch never applies the action. Resample once.
+        let mut refreshed = false;
+        let outcome = loop {
+            let operation = serde_json::to_value(((&*version, self.occupancy()?), &action))
+                .map_err(IpcError::internal)?;
+            let reply = hub
+                .call(&Request::WorkerAdmission { operation }, true)
+                .await;
+            if let Some(error) = reply.error {
+                return Err(error);
+            }
+            let outcome: Outcome = serde_json::from_value(reply.result.unwrap_or_default())
+                .map_err(IpcError::internal)?;
+            version.clone_from(&outcome.version);
+            if !outcome.resync {
+                break outcome;
+            }
+            if refreshed {
+                return Err(IpcError::new(
+                    codes::SERVER,
+                    "Worker count changed / 执行者数量已变更",
+                ));
+            }
+            refreshed = true;
+        };
         if outcome.waiting.is_empty()
             && let Action::Start { committee, .. } = action
         {
@@ -443,22 +543,19 @@ impl Shared {
         c: &CommitteeId,
         id: &str,
         actor: String,
-        wake: bool,
-        person: bool,
-        retry: bool,
+        source: Source,
     ) -> Result<Permit<'_>, IpcError> {
         let outcome = self
             .admission(Action::Start {
                 id: id.into(),
                 committee: c.clone(),
                 actor,
-                wake,
-                person,
-                retry,
+                source,
             })
             .await?;
         if let Some(entry) = outcome.waiting.first() {
             let mut value = serde_json::to_value(entry).map_err(IpcError::internal)?;
+            value["state"] = Value::String("waiting".into());
             value["message"] = Value::String(self.locale.pick(
                 format!("正在排队，第 {} 位。", entry.position),
                 format!("Waiting in position {}.", entry.position),
@@ -524,7 +621,7 @@ impl Shared {
         };
         let auth = self.authorize_spawn(session, None).await?;
         auth.check_target(&committee, false)?;
-        let outcome = self
+        let mut outcome = self
             .admission(Action::Inspect {
                 committee: committee.clone(),
                 actor: auth.actor(),
@@ -561,6 +658,22 @@ impl Shared {
                 .await?;
             return serde_json::to_value(posted).map_err(IpcError::internal);
         }
+        // The original spawn retry can file the same command directly.
+        // Reconcile lost filing receipts against the server's usage log.
+        for (id, b) in &mut outcome.briefs {
+            if b.worker.is_some()
+                && b.filed.is_none()
+                && let Ok(uuid) = uuid::Uuid::parse_str(id)
+                && let Ok(grant) = self.fetch_event(&committee, b.link.grant).await
+                && let Ok(Some(child)) = self
+                    .delegated_child(&committee, &grant, &EventId::from_bytes(*uuid.as_bytes()))
+                    .await
+            {
+                b.filed = Some(child.seq);
+                self.admission(Action::Filed(id.clone(), b.link.chair.clone(), child.seq))
+                    .await?;
+            }
+        }
         let mut value = serde_json::to_value(&outcome).map_err(IpcError::internal)?;
         for (id, b) in outcome.briefs {
             if b.worker.is_some() && b.filed.is_none() {
@@ -579,6 +692,124 @@ impl Shared {
 }
 
 impl Shared {
+    pub(super) async fn reserve_restore(
+        &self,
+        selector: &SessionSelector,
+        auth: &host_policy::HostAuthority,
+        session: &Session,
+        committee: &CommitteeId,
+        model: &ipc::HostedModel,
+        cause: RestoreCause<'_>,
+    ) -> Result<Permit<'_>, IpcError> {
+        if matches!(cause, RestoreCause::AutoResume) {
+            return self
+                .reserve_worker(
+                    committee,
+                    &ipc::new_spawn_attempt_id(),
+                    auth.actor(),
+                    Source::Automatic,
+                )
+                .await;
+        }
+        let retry = if let RestoreCause::Queued(saved) = cause {
+            Some(saved)
+        } else {
+            None
+        };
+        if let Some(saved) = retry
+            && (saved.term != auth.term
+                || session.session_id != saved.session
+                || session.incarnation != saved.incarnation)
+        {
+            return Err(IpcError::bad_request(
+                "Restore target or chair changed / 恢复目标或主席已变更",
+            ));
+        }
+        let person = *selector == SessionSelector::default() && retry.is_none();
+        let id = retry.map_or_else(|| format!("restore-{}", EventId::new()), |r| r.id.clone());
+        if !person && retry.is_none() {
+            let intent = Restore {
+                id: id.clone(),
+                selector: selector.clone(),
+                term: auth.term.clone(),
+                agent: session.agent.clone(),
+                session: session.session_id.clone(),
+                incarnation: session.incarnation,
+                model: model.clone(),
+            };
+            let record = serde_json::to_string(&intent).map_err(IpcError::internal)?;
+            self.store
+                .insert_spawn_attempt(
+                    &id,
+                    &record,
+                    chrono::Utc::now().timestamp_millis() + 7 * 86_400_000,
+                )
+                .map_err(internal)?;
+        }
+        let permit = self
+            .reserve_worker(
+                committee,
+                &id,
+                auth.actor(),
+                if person {
+                    Source::Person
+                } else if retry.is_some() {
+                    Source::Queued
+                } else {
+                    Source::Agent
+                },
+            )
+            .await?;
+        if let Some(intent) = retry {
+            let record = serde_json::to_string(intent).map_err(IpcError::internal)?;
+            if !self
+                .store
+                .advance_spawn_attempt(&id, &record, "null")
+                .map_err(internal)?
+            {
+                return Err(IpcError::bad_request(
+                    "Restore already claimed / 恢复请求已处理",
+                ));
+            }
+        }
+        Ok(permit)
+    }
+
+    async fn retry_restore(&self, entry: Entry) -> Result<(), IpcError> {
+        let saved = self.store.spawn_attempt(&entry.id).map_err(internal)?;
+        if let Some(intent) = saved.and_then(|s| serde_json::from_str::<Restore>(&s).ok()) {
+            let name = AliasName::bare(intent.agent.clone());
+            let result = self
+                .restore_inner(
+                    &intent.selector,
+                    &name,
+                    intent.model.clone(),
+                    None,
+                    RestoreCause::Queued(&intent),
+                )
+                .await;
+            if let Err(error) = result {
+                if matches!(
+                    error.code.as_str(),
+                    "worker_waiting" | codes::MACHINE_OFFLINE | codes::SERVER
+                ) {
+                    return Ok(());
+                }
+                let note = NewEvent::new(
+                    entry.committee,
+                    Kind::Note,
+                    self.person(),
+                    self.locale.pick(
+                        format!("恢复 {} 失败。{}", intent.agent, error.message),
+                        format!("Could not restore {}. {}", intent.agent, error.message),
+                    ),
+                );
+                self.store.queue_host_notice(&note).map_err(internal)?;
+            }
+        }
+        self.remove_waiter(entry.id).await
+    }
+
     pub(super) async fn drain_workers(&self) -> Result<(), IpcError> {
         for entry in self.admission(Action::Poll).await?.waiting {
             if entry.wake {
@@ -604,6 +835,8 @@ impl Shared {
                     self.remove_waiter(entry.id).await?;
                 }
                 self.work.notify_one();
+            } else if entry.id.starts_with("restore-") {
+                on_heap(|| self.retry_restore(entry)).await?;
             } else {
                 on_heap(|| self.retry_worker(entry)).await;
             }
@@ -635,9 +868,15 @@ mod tests {
             id: id.into(),
             committee: "west".parse().unwrap(),
             actor: "chair".into(),
-            wake,
-            person,
-            retry,
+            source: if person {
+                Source::Person
+            } else if wake {
+                Source::Message
+            } else if retry {
+                Source::Queued
+            } else {
+                Source::Agent
+            },
         }
     }
 
@@ -700,7 +939,7 @@ mod tests {
         let mut permits = Vec::new();
         for i in 0..8 {
             permits.push(
-                s.reserve_worker(&c, &i.to_string(), "chair".into(), false, false, false)
+                s.reserve_worker(&c, &i.to_string(), "chair".into(), Source::Agent)
                     .await?,
             );
         }
@@ -720,10 +959,84 @@ mod tests {
                 .is_err()
         );
         let next = s
-            .reserve_worker(&c, "new", "chair".into(), false, false, false)
+            .reserve_worker(&c, "new", "chair".into(), Source::Agent)
             .await?;
         drop(next);
         assert_eq!(s.occupancy()?[&c], 7);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn worker_limit_delayed_node_report_cannot_release_a_new_grant() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let c: CommitteeId = "west".parse()?;
+        let front = machines::tests::test_front_with(dir.path(), "studio", None).await;
+        let granted = front.primary().decide(
+            "east",
+            Some((None, Counts::new())),
+            start("job", false, false, false),
+        )?;
+        assert!(granted.version.is_some());
+        drop(front);
+        let front = machines::tests::test_front_with(dir.path(), "studio", None).await;
+        let s = front.primary();
+        let stale = s.decide("east", Some((None, Counts::new())), Action::Poll)?;
+        assert!(stale.resync);
+        assert_eq!(stale.version, granted.version);
+        let list = || Action::Inspect {
+            committee: c.clone(),
+            actor: "lead".into(),
+            cancel: None,
+        };
+        assert_eq!(s.admission(list()).await?.held["east"], 1);
+        drop(front);
+        let retired =
+            machines::tests::test_front_configured(dir.path(), "studio", None, |_, cfg| {
+                cfg.retired_worker_nodes.push("east".into())
+            })
+            .await;
+        assert!(retired.primary().admission(list()).await?.held.is_empty());
+        assert!(
+            retired
+                .primary()
+                .decide("east", Some((granted.version, Counts::new())), Action::Poll)
+                .is_err()
+        );
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn worker_limit_twenty_local_starts_share_one_reservation_boundary() -> anyhow::Result<()>
+    {
+        let dir = tempfile::tempdir()?;
+        let front = machines::tests::test_front_with(dir.path(), "studio", None).await;
+        let ready = Arc::new(tokio::sync::Barrier::new(20));
+        let admitted = Arc::new(tokio::sync::Barrier::new(20));
+        let mut jobs = tokio::task::JoinSet::new();
+        for i in 0..20 {
+            let shared = front.primary().clone();
+            let ready = ready.clone();
+            let admitted = admitted.clone();
+            jobs.spawn(async move {
+                let c = "west".parse().unwrap();
+                ready.wait().await;
+                let result = shared
+                    .reserve_worker(&c, &i.to_string(), "lead".into(), Source::Agent)
+                    .await;
+                admitted.wait().await;
+                if let Err(error) = result {
+                    assert_eq!(error.code, "worker_waiting");
+                    false
+                } else {
+                    true
+                }
+            });
+        }
+        let mut n = 0;
+        while let Some(job) = jobs.join_next().await {
+            n += usize::from(job?);
+        }
+        assert_eq!(n, 8);
         Ok(())
     }
 

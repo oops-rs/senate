@@ -691,6 +691,7 @@ enum SpawnParams {
         attempt_id: String,
     },
     /// List waiting workers and reservations. Set cancel to your waiting attempt ID to withdraw it.
+    #[serde(alias = "list")]
     Queue {
         committee: String,
         #[serde(default)]

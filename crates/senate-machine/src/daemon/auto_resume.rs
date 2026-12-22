@@ -240,7 +240,10 @@ impl Shared {
             ),
             _ => (HostedModel::default(), Vec::new()),
         };
-        match self.resume_with(&name, model).await {
+        match self
+            .resume_with(&name, model, workers::RestoreCause::AutoResume)
+            .await
+        {
             Ok(_) => Some(record(AutoResumeOutcome::Resumed, None, dropped)),
             Err(error) => Some(record(
                 AutoResumeOutcome::Failed,

@@ -476,6 +476,21 @@ impl Shared {
         order: SpawnOrder,
     ) -> Result<SpawnReply, IpcError> {
         let auth = self.authorize_host_action(selector).await?;
+        // Direct starts bypass the line, but must occupy a place even
+        // before their host registers.
+        let _direct = if !order.chair && !order.secretary {
+            Some(
+                self.reserve_worker(
+                    &order.committee,
+                    &ipc::new_spawn_attempt_id(),
+                    auth.actor(),
+                    workers::Source::Person,
+                )
+                .await?,
+            )
+        } else {
+            None
+        };
         self.spawn_authorized(&auth, order, None).await
     }
 
@@ -485,23 +500,6 @@ impl Shared {
         order: SpawnOrder,
         mut attempt: Option<&mut SpawnAttempt>,
     ) -> Result<SpawnReply, IpcError> {
-        // Direct starts bypass the line, but must occupy a place even
-        // before their host registers.
-        let _direct = if attempt.is_none() && !order.chair && !order.secretary {
-            Some(
-                self.reserve_worker(
-                    &order.committee,
-                    &ipc::new_spawn_attempt_id(),
-                    auth.actor(),
-                    false,
-                    true,
-                    false,
-                )
-                .await?,
-            )
-        } else {
-            None
-        };
         let SpawnOrder {
             runtime,
             committee,
@@ -805,7 +803,14 @@ impl Shared {
         senator: &AliasName,
         model: HostedModel,
     ) -> Result<SpawnReply, IpcError> {
-        self.restore_inner(selector, senator, model, None).await
+        self.restore_inner(
+            selector,
+            senator,
+            model,
+            None,
+            workers::RestoreCause::Direct,
+        )
+        .await
     }
 
     pub(super) async fn restore_inner(
@@ -814,6 +819,7 @@ impl Shared {
         senator: &AliasName,
         model: HostedModel,
         waking: Option<&str>,
+        cause: workers::RestoreCause<'_>,
     ) -> Result<SpawnReply, IpcError> {
         let auth = self.authorize_host_action(selector).await?;
         let target = self
@@ -861,6 +867,24 @@ impl Shared {
         auth.check_target(&target.committee, false)?;
         self.check_restore_seat(&target.committee, &target.session.agent)
             .await?;
+        let _permit = if waking.is_some()
+            || (!matches!(cause, workers::RestoreCause::Queued(_))
+                && self.worker_exempt(&target.committee, &target.session.agent))
+        {
+            None
+        } else {
+            Some(
+                self.reserve_restore(
+                    selector,
+                    &auth,
+                    &target.session,
+                    &target.committee,
+                    &model,
+                    cause,
+                )
+                .await?,
+            )
+        };
         let launch_senator = target.session.agent.clone();
         // So a refusal can name the session by its alias.
         self.refresh_display_aliases().await;

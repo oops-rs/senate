@@ -4242,6 +4242,7 @@ async fn worker_limit_twenty_on_two_loopback_nodes() -> anyhow::Result<()> {
         link.connected.store(true, Ordering::SeqCst);
         let front = test_front_with(&hub.dir.path().join(name), name, None).await;
         assert!(front.primary().workers.hub.set(link).is_ok());
+        front.primary().drain_workers().await?;
         nodes.push(front);
     }
     let c: CommitteeId = "west".parse()?;
@@ -4254,9 +4255,7 @@ async fn worker_limit_twenty_on_two_loopback_nodes() -> anyhow::Result<()> {
                     committee,
                     &format!("job-{i}"),
                     "lead".into(),
-                    false,
-                    false,
-                    false,
+                    workers::Source::Agent,
                 )
                 .await
         }
@@ -4355,6 +4354,20 @@ async fn worker_limit_release_restarts_fifo_and_replays_receipt() -> anyhow::Res
             *attempt_id = Some(id.clone());
             *cwd = repo.clone().into();
         }
+        // The directory check happens after admission. Failure must
+        // release the permit without waiting for the next sweep.
+        let mut bad = spawn(None, SessionSelector::default());
+        if let Request::Spawn { cwd, .. } = &mut bad {
+            *cwd = dir.path().join("missing").into();
+        }
+        assert!(!Box::pin(shared.dispatch(bad)).await.ok);
+        // A person can still start a ninth session directly.
+        let mut direct = spawn(None, SessionSelector::default());
+        if let Request::Spawn { cwd, .. } = &mut direct {
+            *cwd = repo.clone().into();
+        }
+        let reply = Box::pin(shared.dispatch(direct)).await;
+        assert!(reply.ok, "{reply:?}");
         let first = Box::pin(shared.dispatch(request.clone()))
             .await
             .error
@@ -4378,7 +4391,9 @@ async fn worker_limit_release_restarts_fifo_and_replays_receipt() -> anyhow::Res
         let original = std::fs::read_to_string(&config)?;
         std::fs::write(
             config,
-            format!("{original}\n[worktrees]\ntrusted_repos = [{repo:?}]\n"),
+            format!(
+                "{original}allow_agent_spawn_from = [\"studio\"]\n[worktrees]\ntrusted_repos = [{repo:?}]\n"
+            ),
         )?;
         let again = Box::pin(shared.dispatch(request.clone()))
             .await
@@ -4496,7 +4511,7 @@ async fn worker_limit_delegated_launch_follows_chair_restart_and_rechecks_parent
         for i in 0..8 {
             permits.push(
                 shared
-                    .reserve_worker(&c, &i.to_string(), "lead".into(), false, false, false)
+                    .reserve_worker(&c, &i.to_string(), "lead".into(), workers::Source::Agent)
                     .await?,
             );
         }

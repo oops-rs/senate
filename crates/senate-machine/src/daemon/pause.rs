@@ -349,7 +349,12 @@ impl Shared {
     /// `senate session resume <senator>` ([`Request::Resume`]): one paused
     /// by a graceful stop, or one stopped outright, alike.
     pub(super) async fn on_resume(&self, senator: &AliasName) -> Result<ResumeReply, IpcError> {
-        self.resume_with(senator, HostedModel::default()).await
+        self.resume_with(
+            senator,
+            HostedModel::default(),
+            workers::RestoreCause::Direct,
+        )
+        .await
     }
 
     /// [`Self::on_resume`], with `model` set over the launch record (an
@@ -358,6 +363,7 @@ impl Shared {
         &self,
         senator: &AliasName,
         model: HostedModel,
+        cause: workers::RestoreCause<'_>,
     ) -> Result<ResumeReply, IpcError> {
         let target = self.resolve_restore(senator, None).await?;
         let primary = target.session.agent.clone();
@@ -369,7 +375,13 @@ impl Shared {
         }
         let selector = SessionSelector::default();
         let reply = self
-            .on_hosted_restore(&selector, &AliasName::bare(primary.clone()), model)
+            .restore_inner(
+                &selector,
+                &AliasName::bare(primary.clone()),
+                model,
+                None,
+                cause,
+            )
             .await?;
         let checkpoint = match paused.as_ref().and_then(|p| p.checkpoint) {
             Some(seq) => Some(seq),
