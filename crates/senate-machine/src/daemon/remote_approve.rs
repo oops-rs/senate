@@ -237,7 +237,7 @@ impl Shared {
             Runtime::Codex | Runtime::Acp => PendingPrompt::Codex(notice.prompt.clone()),
             Runtime::Claude => PendingPrompt::Claude {
                 fingerprint: notice.prompt.clone(),
-                at: notice.at,
+                at: notice.request_at.ok_or_else(denied)?,
             },
             Runtime::Agy => return Err(denied()),
         };

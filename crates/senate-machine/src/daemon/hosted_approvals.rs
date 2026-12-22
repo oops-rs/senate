@@ -143,15 +143,20 @@ impl Shared {
                         let from_current_turn = state.claude_stop_at == 0
                             || (last_request > state.claude_stop_at && last_request <= at);
                         let candidate = state.claude.as_ref().filter(|pending| pending.at <= at);
+                        let request_at = candidate.map(|pending| pending.at);
                         let (prompt, tool) = candidate.map_or_else(
                             || ("claude:unspecified".into(), None),
                             |candidate| {
                                 (candidate.fingerprint.clone(), Some(candidate.tool.clone()))
                             },
                         );
-                        from_current_turn
+                        let opened = from_current_turn
                             && at > input_at
-                            && open_notice(state, &session, at, prompt, tool)
+                            && open_notice(state, &session, at, prompt, tool);
+                        if opened && let Some(notice) = state.notices.last_mut() {
+                            notice.request_at = request_at;
+                        }
+                        opened
                     }
                     ClaudeApprovalSignal::Finished { fingerprint, .. } => {
                         let completed = state.claude.as_ref().is_some_and(|candidate| {
@@ -996,6 +1001,7 @@ fn typing_keeps_a_relayed_codex_wait_open_for_its_native_outcome() -> anyhow::Re
         id: EventId::new(),
         prompt: "ordinary".into(),
         at: 100,
+        request_at: None,
         tool: None,
         runtime: Runtime::Codex,
         agent: "codex-test".parse()?,
@@ -1070,6 +1076,7 @@ pub(super) fn open_notice(
         id: EventId::new(),
         prompt,
         at,
+        request_at: None,
         tool,
         runtime: session.runtime,
         agent: session.agent.clone(),
