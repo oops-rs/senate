@@ -3193,6 +3193,63 @@ pub fn conference_unknown(
     }
 }
 
+/// Keep the original summary fields at the top level for CLI and MCP readers.
+#[derive(Serialize)]
+pub struct ConferenceReceipt<'a> {
+    #[serde(flatten)]
+    pub summary: &'a senate_core::ConferenceSummary,
+    idempotency_key: &'a senate_core::conference::ConferenceCreateKey,
+    outcome: senate_core::conference::KeyedOutcome,
+    pub outcome_label: &'static str,
+    pub delivery: Vec<Invitation<'a>>,
+}
+
+#[derive(Serialize)]
+pub struct Invitation<'a> {
+    #[serde(flatten)]
+    pub seat: &'a senate_core::conference::SeatDelivery,
+    pub invite_label: &'static str,
+}
+
+impl<'a> ConferenceReceipt<'a> {
+    pub fn new(
+        room: &'a senate_core::conference::KeyedConference,
+        key: &'a senate_core::conference::ConferenceCreateKey,
+        locale: Locale,
+    ) -> Self {
+        use senate_core::conference::{InviteDelivery, KeyedOutcome};
+        let unknown = locale.pick("未知", "Unknown");
+        Self {
+            summary: &room.summary,
+            idempotency_key: key,
+            outcome: room.outcome,
+            outcome_label: match room.outcome {
+                KeyedOutcome::Created => locale.pick("已创建会议", "Room created"),
+                KeyedOutcome::Replayed => locale.pick("已找到原会议", "Existing room recovered"),
+                _ => unknown,
+            },
+            delivery: room
+                .delivery
+                .iter()
+                .map(|seat| Invitation {
+                    seat,
+                    invite_label: match seat.invite {
+                        InviteDelivery::NotSent => locale.pick("未发送邀请", "Invitation not sent"),
+                        InviteDelivery::Written => locale.pick(
+                            "邀请已写入委员会日志",
+                            "Invitation written to the committee log",
+                        ),
+                        InviteDelivery::AwaitingPresence => {
+                            locale.pick("等待席位上线", "Waiting for the seat to come online")
+                        }
+                        _ => unknown,
+                    },
+                })
+                .collect(),
+        }
+    }
+}
+
 /// Conference operations routed through [`Request::Conference`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "do", rename_all = "snake_case")]

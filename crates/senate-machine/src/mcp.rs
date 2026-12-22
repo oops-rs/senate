@@ -4608,7 +4608,12 @@ impl SenateMcp {
                         }
                         _ => describe(e, self.locale),
                     })?;
-                serde_json::to_string_pretty(&reply.summary).map_err(|e| e.to_string())
+                serde_json::to_string_pretty(&ipc::ConferenceReceipt::new(
+                    &reply,
+                    &key,
+                    self.locale,
+                ))
+                .map_err(|e| e.to_string())
             }
             "rsvp" => {
                 let id = req_id(p.id, "rsvp")?;

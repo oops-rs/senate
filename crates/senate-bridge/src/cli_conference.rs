@@ -243,9 +243,10 @@ pub(super) fn run(args: Conference) -> anyhow::Result<()> {
                         anyhow::anyhow!(ipc::conference_unknown(&key, locale)),
                     _ => error,
                 })?;
-                let summary = reply.summary;
+                let receipt = ipc::ConferenceReceipt::new(&reply, &key, locale);
+                let summary = receipt.summary;
                 if json {
-                    return print_json(&summary);
+                    return print_json(&receipt);
                 }
                 println!(
                     "{} ({}) — {}",
@@ -253,6 +254,10 @@ pub(super) fn run(args: Conference) -> anyhow::Result<()> {
                     conference_state_label(summary.state, locale),
                     summary.topic
                 );
+                println!("{}", receipt.outcome_label);
+                for invitation in receipt.delivery {
+                    println!("  {} — {}", invitation.seat.target, invitation.invite_label);
+                }
                 Ok(())
             }
             Action::List { json } => {

@@ -223,9 +223,19 @@ async fn cli_reuses_the_key_announced_before_creation() {
     let first: ConferenceSummary = serde_json::from_slice(&output.stdout).unwrap();
     let mut retry = args.to_vec();
     retry.extend(["--idempotency-key", key]);
-    let again: ConferenceSummary =
+    let created: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(created["outcome"], "created");
+    assert_eq!(created["idempotency_key"], key);
+    let again: serde_json::Value =
         serde_json::from_str(&run_conference(&alice, &retry).await).unwrap();
-    assert_eq!(first.id, again.id);
+    assert_eq!(again["id"], first.id.as_str());
+    assert_eq!(again["outcome"], "replayed");
+    let seat = &again["delivery"][0];
+    assert_eq!(seat["target"], "senator::bob");
+    assert_eq!(seat["invite"], "not_sent");
+    retry.retain(|arg| *arg != "--json");
+    let text = run_conference(&alice, &retry).await;
+    assert!(text.contains(seat["invite_label"].as_str().unwrap()));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -351,6 +361,8 @@ async fn review_from_cli_and_stdio_mcp_reaches_committee_memory() {
     let text = reply["result"]["content"][0]["text"].as_str().unwrap();
     let review: Value = serde_json::from_str(text).unwrap_or_else(|_| panic!("{reply}"));
     assert_eq!(review["profile"], "reviewer");
+    assert_eq!(review["outcome"], "created");
+    assert_eq!(review["delivery"][0]["invite"], "not_sent");
     // `read` with `after` returns only newer events and where to go on.
     let mut next_after = 0;
     for (rpc, after) in [(4, None), (5, Some(()))] {
