@@ -485,13 +485,14 @@ async fn w4_s3_offline_chair_marked_absent_start_without_absent_and_refresh_on_c
     assert!(matches!(second.seats[0].status, SeatStatus::Absent));
 
     // Connect audit-bot's SSE stream on `audit`.
-    let _audit_stream = server
+    let audit_stream = server
         .request(Method::GET, &senate_core::api::stream_path(&audit), CAROL)
         .query(&[("senator", "audit-bot")])
         .send()
         .await
         .unwrap();
-    // Wait briefly until presence registers connected stream and poll GET /conferences/{id}.
+    let mut stream = common::Sse(Box::pin(audit_stream.bytes_stream().eventsource()));
+    stream.invitation(Some(&second.id)).await;
     let refreshed: ConferenceDetail = server
         .request(Method::GET, &conference_path(&second.id), ALICE)
         .send()

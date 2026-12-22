@@ -20,6 +20,10 @@ use senate_core::{
 use senate_log::{CursorOwner, HeartbeatRecord, LogError, LogStore, MemoryStore};
 use tokio::sync::broadcast::error::TryRecvError;
 
+#[path = "support/conference_recovery.rs"]
+mod conference_recovery;
+
+const CRASH_BEFORE_COMMIT: u8 = 4;
 const NO_FAULT: u8 = 0;
 const HOLD_IN_STORE: u8 = 3;
 /// The next append commits, then the writer panics: the worst moment for it
@@ -34,6 +38,7 @@ const LOSE_ACK_AFTER_COMMIT: u8 = 2;
 struct Faulty {
     inner: MemoryStore,
     fault: AtomicU8,
+    skip: AtomicU8,
     entered: tokio::sync::Notify,
     release: tokio::sync::Notify,
 }
@@ -47,7 +52,17 @@ impl Faulty {
 #[async_trait]
 impl LogStore for Faulty {
     async fn append(&self, event: NewEvent) -> Result<Appended, LogError> {
+        if self
+            .skip
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+            .is_ok()
+        {
+            return self.inner.append(event).await;
+        }
         let fault = self.fault.swap(NO_FAULT, Ordering::SeqCst);
+        if fault == CRASH_BEFORE_COMMIT {
+            panic!("injected writer crash before commit");
+        }
         if fault == HOLD_IN_STORE {
             self.entered.notify_one();
             self.release.notified().await;

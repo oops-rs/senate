@@ -274,6 +274,27 @@ pub enum Frame {
 }
 
 impl Sse {
+    /// Observe delivery itself before asserting state. A GET must never
+    /// be the operation that causes an invitation.
+    pub async fn invitation(&mut self, room: Option<&senate_core::ConferenceId>) -> Event {
+        tokio::time::timeout(WAIT, async {
+            loop {
+                let event = self.event().await.expect("stream closed before invitation");
+                if event
+                    .meta
+                    .contains_key(senate_core::meta::CONFERENCE_INVITE)
+                    && room.is_none_or(|id| {
+                        event.meta[senate_core::meta::CONFERENCE_ID] == id.as_str()
+                    })
+                {
+                    return event;
+                }
+            }
+        })
+        .await
+        .expect("late seat got no invitation on its committee stream")
+    }
+
     /// The next frame; `None` once the server ended the response.
     pub async fn frame(&mut self) -> Option<Frame> {
         let next = tokio::time::timeout(WAIT, self.0.next())

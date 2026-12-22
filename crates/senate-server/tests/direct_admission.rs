@@ -53,6 +53,7 @@ impl Fixture {
         let store = Arc::new(MemoryStore::new());
         let mut roster = common::roster();
         roster.agents.push(common::seated("agent", "alice"));
+        roster.agents.push(common::seated("away", "bob"));
         let running = Server::builder(ServerConfig::new(roster, common::tokens()), store.clone())
             .with_administration(sins::Administration::ServicesAndGovernance)
             .auth(auth.clone())
@@ -89,7 +90,7 @@ impl Fixture {
             .id
     }
 
-    // Read storage directly. GET /conferences may itself refresh absent seats.
+    // Check that a rejected write has no effect on either the room or its log.
     async fn reject_then_admit(&self, id: &ConferenceId, request: RequestBuilder) -> Response {
         let key = format!("conference:{id}");
         let before = self.store.registry_value(&key).await.unwrap().unwrap();
@@ -296,36 +297,58 @@ async fn conference_message_checks_the_writer_before_saving_the_floor() {
 }
 
 #[tokio::test]
-async fn an_admitted_invite_completes_the_seat_refresh_once() {
+async fn a_revoked_connection_cannot_deliver_an_invite_on_appointment() {
     let f = Fixture::start().await;
-    let id = f.convene(ALICE, "refund-v2::senator::agent").await;
-    let stream = f
-        .server
-        .running
-        .admin()
-        .expect("test host administration")
-        .open_stream(&committee(), Some(&path("agent")), Some(&name("alice")))
-        .await
-        .unwrap();
-    let head = f.store.head(&committee()).await.unwrap();
-    let get = f
-        .server
-        .request(Method::GET, &conference_path(&id), EXPIRING);
-    f.reject_then_admit(&id, get).await;
-    assert_eq!(f.store.head(&committee()).await.unwrap(), head.next());
-    // Reopening the room must not send a duplicate invitation.
-    let room: ConferenceDetail = f
-        .server
-        .request(Method::GET, &conference_path(&id), ALICE)
+    let admin = f.server.running.admin().unwrap();
+    // The agent is already connected when it becomes chair.
+    admin.set_chair(&committee(), path("agent")).await.unwrap();
+    let id = f.convene(BOB, "refund-v2::chair").await;
+    let request = f.server.request(Method::GET, &conference_path(&id), ALICE);
+    let before: ConferenceDetail = request
+        .try_clone()
+        .unwrap()
         .send()
         .await
         .unwrap()
         .json()
         .await
         .unwrap();
-    assert_eq!(room.summary.seats[0].status, SeatStatus::Pending);
-    assert_eq!(f.store.head(&committee()).await.unwrap(), head.next());
-    drop(stream);
+    assert_eq!(before.summary.seats[0].status, SeatStatus::Absent);
+    // Reading never sends an invitation, even with an online holder.
+    let held = admin
+        .open_stream(&committee(), Some(&path("agent")), Some(&name("alice")))
+        .await
+        .unwrap();
+    let head = f.store.head(&committee()).await.unwrap();
+    let read: ConferenceDetail = request.send().await.unwrap().json().await.unwrap();
+    assert_eq!(read.summary.seats[0].status, SeatStatus::Absent);
+    assert_eq!(f.store.head(&committee()).await.unwrap(), head);
+    drop(held);
+    // Until appointment, the existing holder is a different, offline agent.
+    admin.set_chair(&committee(), path("away")).await.unwrap();
+    f.auth.remaining.store(isize::MAX, Ordering::SeqCst);
+    let mut stream = f
+        .server
+        .stream_as(EXPIRING, Some("agent"), None, None)
+        .await;
+    stream.office().await;
+    f.auth.remaining.store(0, Ordering::SeqCst);
+    admin.set_chair(&committee(), path("agent")).await.unwrap();
+    while stream.event().await.is_some() {}
+    let invites = || async {
+        f.store
+            .read(&committee(), Seq::ZERO, 100)
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|e| e.meta.contains_key(senate_core::meta::CONFERENCE_INVITE))
+            .count()
+    };
+    assert_eq!(invites().await, 0);
+    let mut resumed = f.server.stream_as(ALICE, Some("agent"), None, None).await;
+    resumed.invitation(Some(&id)).await;
+    assert_eq!(invites().await, 1);
+    drop(resumed);
     f.server.running.shutdown().await.unwrap();
 }
 
