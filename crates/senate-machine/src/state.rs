@@ -627,6 +627,10 @@ pub struct Store {
 
 fn prune_delivery(tx: &rusqlite::Transaction<'_>, cutoff: i64) -> Result<(), StoreError> {
     tx.execute(
+        "DELETE FROM appointed_workers WHERE session_id NOT IN (SELECT session_id FROM sessions)",
+        [],
+    )?;
+    tx.execute(
         "DELETE FROM hosted_projects WHERE session_id NOT IN (SELECT session_id FROM sessions)",
         [],
     )?;
@@ -1125,8 +1129,7 @@ fn retire_hosted(
         "UPDATE hosted_projects SET session_id = ?2 WHERE session_id = ?1",
         params![first.session_id, next],
     )?;
-    // Carry the original authority across native ID changes. A repair
-    // that changes senator cannot transfer this worker's authority.
+    // Carry the worker's provenance across native ID changes on the same seat.
     if !same_seat
         && tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM appointed_workers WHERE session_id=?1)",
@@ -3248,6 +3251,7 @@ impl Store {
                 "DELETE FROM hosted_native_seats WHERE session_id = ?1",
                 [id],
             )?;
+            tx.execute("DELETE FROM appointed_workers WHERE session_id = ?1", [id])?;
             tx.execute("DELETE FROM hosted_models WHERE session_id = ?1", [id])?;
         }
         tx.commit()?;
@@ -3295,6 +3299,7 @@ impl Store {
             "session_ancestors",
             "native_process_claims",
             "legacy_sessions",
+            "appointed_workers",
             "hosted_codex_backends",
         ] {
             tx.execute(&format!("DELETE FROM {table} WHERE session_id = ?1"), [id])?;
@@ -5596,7 +5601,15 @@ mod tests {
                 },
             )
             .unwrap();
-        let notice = NewEvent::new(committee, Kind::Note, Address::Committee, "changed context");
+        store
+            .record_worker("old", &committee, &old.agent, &EventId::new())
+            .unwrap();
+        let notice = NewEvent::new(
+            committee.clone(),
+            Kind::Note,
+            Address::Committee,
+            "changed context",
+        );
         store
             .switch_hosted_session(&old, &upsert("current"), &host, &notice)
             .unwrap();
@@ -5608,7 +5621,22 @@ mod tests {
             )
             .unwrap();
 
+        store
+            .record_worker("orphan", &committee, &old.agent, &EventId::new())
+            .unwrap();
         store.prune(Duration::from_secs(60), &paths).unwrap();
+        assert!(
+            store
+                .worker_term("orphan", &committee, &old.agent)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            store
+                .worker_term("current", &committee, &old.agent)
+                .unwrap()
+                .is_some()
+        );
         assert!(store.session("old").unwrap().is_none());
         assert_eq!(store.hosted_native_retired("old").unwrap(), None);
         assert!(store.hosted_model("old").unwrap().is_default());
@@ -5620,6 +5648,12 @@ mod tests {
         );
         assert_eq!(store.hosted_native_retired("current").unwrap(), None);
         assert!(store.hosted_model("current").unwrap().is_default());
+        assert!(
+            store
+                .worker_term("current", &committee, &old.agent)
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[test]
