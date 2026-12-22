@@ -629,6 +629,7 @@ pub(crate) enum ClaimDecision {
 
 pub struct Store {
     conn: Mutex<Connection>,
+    appointment_schema: std::sync::OnceLock<()>,
     has_host_id: bool,
     has_incarnation: bool,
 }
@@ -1208,6 +1209,7 @@ impl Store {
             .exists([])?;
         Ok(Self {
             conn: Mutex::new(conn),
+            appointment_schema: Default::default(),
             has_incarnation,
             has_host_id,
         })
@@ -1373,6 +1375,7 @@ impl Store {
         delivery_progress::install(&conn)?;
         Ok(Self {
             conn: Mutex::new(conn),
+            appointment_schema: Default::default(),
             has_host_id: true,
             has_incarnation: true,
         })
