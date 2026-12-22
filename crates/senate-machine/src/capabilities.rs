@@ -414,6 +414,16 @@ pub const CAPABILITIES: &[CapabilityEntry] = &[
         guide_topic: Some("conferences"),
         card_highlight: true,
     },
+    CapabilityEntry {
+        name: "handover",
+        tool: "handover",
+        roles: ALL_ROLES,
+        trigger_en: "your user asks you to hand a goal to their appointed secretary -> handover",
+        trigger_zh: "用户要求把目标交给已任命的秘书 -> handover",
+        mode: CapabilityMode::Silent,
+        guide_topic: Some("secretary"),
+        card_highlight: false,
+    },
     // --- Chair capabilities (per-action) ---
     CapabilityEntry {
         name: "chair(docket)",

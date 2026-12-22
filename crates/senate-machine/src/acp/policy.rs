@@ -27,6 +27,7 @@ pub const SENATE_MCP_TOOLS: &[&str] = &[
     "directory",
     "duty",
     "escalate",
+    "handover",
     "inbox",
     "join",
     "joint",
@@ -56,6 +57,7 @@ pub const SENATE_MCP_TOOLS: &[&str] = &[
 /// refuses for managed ACP seats; excluded from automatic approval when `managed_only` is set.
 pub const MANAGED_EXCLUDED_MCP_TOOLS: &[&str] = &[
     "chair",
+    "handover",
     "join",
     "open_committee",
     "secretary",
@@ -211,7 +213,7 @@ mod tests {
             .copied()
             .map(str::to_owned)
             .collect();
-        assert_eq!(registered.len(), 34);
+        assert_eq!(registered.len(), 35);
         assert_eq!(catalog, registered);
     }
 
