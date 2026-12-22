@@ -3867,6 +3867,26 @@ impl SecretaryProblems {
     }
 }
 
+/// Existing room reply or just the published decision fields. Never
+/// serialize a ConferenceSummary for an unrelated reader: it names seats.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum ConferenceView<T> {
+    Room(T),
+    Published(PublishedDecision),
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct PublishedDecision {
+    pub id: senate_core::ConferenceId,
+    pub topic: String,
+    pub origin: CommitteeId,
+    pub state: senate_core::ConferenceState,
+    pub adjourned_at: DateTime<Utc>,
+    pub summary: String,
+    pub decisions: Vec<String>,
+}
+
 /// A conference room caught up from `after` ([`ConferenceRequest::Read`]):
 /// its summary (seats, floor, sign-offs) and only the events after `after`,
 /// oldest first. A superset of [`senate_core::ConferenceDetail`].

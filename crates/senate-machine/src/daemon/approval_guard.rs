@@ -398,13 +398,29 @@ pub(crate) fn request_effect(request: &Request) -> RequestEffect {
                     SessionOrRead
                 }
             }
-            ipc::ConferenceRequest::List { .. }
-            | ipc::ConferenceRequest::Get { .. }
-            | ipc::ConferenceRequest::Read { .. } => SessionOrRead,
+            ipc::ConferenceRequest::List { session }
+            | ipc::ConferenceRequest::Get { session, .. }
+            | ipc::ConferenceRequest::Read { session, .. } => {
+                if session == &SessionSelector::default() {
+                    Operator
+                } else {
+                    SessionOrRead
+                }
+            }
         },
         Request::DelegationPreview { .. } | Request::DelegationCheck { .. } => SessionOrRead,
-        Request::Thread { mark_seen, .. } => {
-            if *mark_seen {
+        Request::Thread {
+            mark_seen,
+            session,
+            committee,
+            ..
+        } => {
+            if *mark_seen
+                || (session == &SessionSelector::default()
+                    && committee
+                        .as_ref()
+                        .is_some_and(senate_core::is_conference_stream))
+            {
                 Operator
             } else {
                 SessionOrRead

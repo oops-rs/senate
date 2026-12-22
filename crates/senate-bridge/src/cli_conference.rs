@@ -55,7 +55,7 @@ enum Action {
         #[arg(long)]
         json: bool,
     },
-    /// Show a conference's seats, state, and transcript.
+    #[command(about=cli_help::locale().pick("按当前会话权限查看发言、会议信息或公开决策。","Show posts, room metadata or a published decision according to session access."))]
     Show {
         /// Conference identifier (`conf-<ulid>`).
         #[arg(add = ArgValueCandidates::new(completion::conferences))]
@@ -351,7 +351,7 @@ pub(super) fn run(args: Conference) -> anyhow::Result<()> {
                     )
                     .await?;
                 }
-                let detail: ConferenceCatchUp = daemon_call(
+                let detail: crate::ipc::ConferenceView<ConferenceCatchUp> = daemon_call(
                     &paths,
                     &Request::Conference(crate::ipc::ConferenceRequest::Read {
                         session,
@@ -363,6 +363,14 @@ pub(super) fn run(args: Conference) -> anyhow::Result<()> {
                 if json {
                     return print_json(&detail);
                 }
+                let detail=match detail {
+                    crate::ipc::ConferenceView::Room(detail)=>detail,
+                    crate::ipc::ConferenceView::Published(decision)=>{
+                        println!("{} [{}] {}\n{}",decision.id,conference_state_label(decision.state,locale),decision.topic,decision.summary);
+                        for item in decision.decisions {println!("- {item}");}
+                        return Ok(());
+                    }
+                };
                 let s = &detail.summary;
                 println!(
                     "{} [{}] {}",

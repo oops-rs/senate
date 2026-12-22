@@ -1290,3 +1290,18 @@ their codes and can add a `reason`. MCP renders these errors as JSON text.
 | `permission_denied` | Ask an authorized caller to act in their own name. | 请有权限者以自己的身份操作。 |
 
 An unverifiable selector gets the same guidance as a missing registration.
+
+### Reading conferences
+
+The daemon applies session visibility to list, detail, paged reads and
+conference threads. The convener and seated sessions can read posts.
+Sessions bound to the origin or an invited committee get room metadata.
+A private origin excludes other committees unless the session participates.
+Other sessions see no listing. By ID they can read a recorded public outcome
+only after adjournment. It contains the room ID, topic, origin, state,
+adjournment time, published summary and decisions. Unavailable rooms look
+absent. Convening from a session requires its actual bound committee.
+
+本人以自己的身份读取时保留原有视图。召集人和已入席会话可读发言，来源和受邀
+委员会的其他会话只能看会议信息。私密来源只允许该委员会或参会者查看。无关会话
+看不到列表项，只能凭编号查看休会后已记录的公开决策。会话召集会议须绑定来源委员会。

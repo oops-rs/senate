@@ -1,5 +1,24 @@
 use super::*;
-use crate::ipc::{ConferenceCatchUp, ConferencePosted};
+use crate::ipc::{ConferenceCatchUp, ConferencePosted, ConferenceView, PublishedDecision};
+use senate_core::{ConferenceDetail, ConferenceId, ConferenceState, ConferenceSummary};
+
+#[derive(PartialEq, Eq)]
+enum RoomAccess {
+    Full,
+    Metadata,
+    Published,
+    Hidden,
+}
+
+fn hidden_room(id: &ConferenceId) -> IpcError {
+    server_error(ApiClientError::Api {
+        status: 404,
+        code: "not_found".into(),
+        message: format!("no such conference {id}"),
+        epoch: None,
+        candidates: vec![],
+    })
+}
 
 /// The most events one conference read returns (SINS reads a room's
 /// detail up to the same count).
@@ -774,21 +793,23 @@ impl Shared {
                 Ok(session) => session,
                 Err(error) => return Reply::err(error),
             };
-            if let Some(bound) = session.committee() {
-                if body
-                    .review
-                    .origin
-                    .as_ref()
-                    .is_some_and(|origin| origin != bound)
-                {
-                    return Reply::err(IpcError::bad_request(self.locale.pick(
-                        "召集委员会必须与会话所属委员会一致",
-                        "Origin must match the session committee",
-                    )));
-                }
-                api = api.for_committee(bound.clone());
-                body.review.origin = Some(bound.clone());
+            let bound = match self.bound(&session) {
+                Ok(bound) => bound,
+                Err(error) => return Reply::err(error),
+            };
+            if body
+                .review
+                .origin
+                .as_ref()
+                .is_some_and(|origin| origin != &bound)
+            {
+                return Reply::err(IpcError::bad_request(self.locale.pick(
+                    "召集委员会必须与会话所属委员会一致",
+                    "Origin must match the session committee",
+                )));
             }
+            api = api.for_committee(bound.clone());
+            body.review.origin = Some(bound);
             Address::senator(&session.agent)
         });
         body.profile = body
@@ -825,38 +846,159 @@ impl Shared {
         reply
     }
 
+    // The API authenticates the person. Narrow that ceiling before returning
+    // any room data to a verified session, including the detail fallback.
+    async fn room_access(
+        &self,
+        session: &Session,
+        room: &ConferenceSummary,
+        listing: bool,
+    ) -> Result<RoomAccess, IpcError> {
+        let actor = Address::senator(&session.agent);
+        if room.convener==actor || room.seats.iter().any(|seat| matches!(&seat.status, senate_core::SeatStatus::Seated{participant,..} if participant==&actor)){
+            return Ok(RoomAccess::Full);
+        }
+        let bound = session.committee();
+        if room.origin.is_some() && bound == room.origin.as_ref() {
+            return Ok(RoomAccess::Metadata);
+        }
+        let invited = bound.is_some_and(|c| {
+            room.seats
+                .iter()
+                .any(|seat| seat.committee.as_ref() == Some(c))
+        });
+        let published =
+            !listing && room.state == ConferenceState::Adjourned && room.decision_record.is_some();
+        if !invited && !published {
+            return Ok(RoomAccess::Hidden);
+        }
+        if let Some(origin) = &room.origin {
+            match self.api.committee_visibility(origin).await {
+                Ok(info) if !info.private => (),
+                Ok(_)
+                | Err(ApiClientError::Api {
+                    status: 403 | 404, ..
+                }) => return Ok(RoomAccess::Hidden),
+                Err(e) => return Err(server_error(e)),
+            }
+        }
+        Ok(if invited {
+            RoomAccess::Metadata
+        } else {
+            RoomAccess::Published
+        })
+    }
+
     pub(super) async fn on_conference_list(
         &self,
         selector: &SessionSelector,
     ) -> Result<senate_core::ConferenceList, IpcError> {
-        let _ = self.conference_actor(selector)?;
-        self.api.list_conferences().await.map_err(server_error)
+        let session = (selector != &SessionSelector::default())
+            .then(|| self.resolve(selector))
+            .transpose()?;
+        let mut list = self.api.list_conferences().await.map_err(server_error)?;
+        if let Some(session) = session {
+            let mut visible = Vec::new();
+            for room in list.conferences {
+                if matches!(
+                    self.room_access(&session, &room, true).await?,
+                    RoomAccess::Full | RoomAccess::Metadata
+                ) {
+                    visible.push(room);
+                }
+            }
+            list.conferences = visible;
+        }
+        Ok(list)
+    }
+
+    async fn published_decision(
+        &self,
+        room: ConferenceSummary,
+    ) -> Result<PublishedDecision, IpcError> {
+        let hidden = || hidden_room(&room.id);
+        let reference = room.decision_record.ok_or_else(hidden)?;
+        let origin = room
+            .origin
+            .filter(|o| *o == reference.committee)
+            .ok_or_else(hidden)?;
+        // The convener can publish a different summary from the internal report.
+        let event = self
+            .fetch_event_via(&self.api, &origin, reference.record_seq)
+            .await
+            .map_err(|_| hidden())?;
+        let decision = event
+            .meta
+            .get(senate_core::meta::CONFERENCE_DECISION)
+            .ok_or_else(hidden)?;
+        if decision["conference_id"].as_str() != Some(room.id.as_str()) {
+            return Err(hidden());
+        }
+        let summary = decision["summary"].as_str().ok_or_else(hidden)?.to_owned();
+        let adjourned_at = room.adjourned_at.ok_or_else(hidden)?;
+        let decisions = room.report.ok_or_else(hidden)?.decisions;
+        Ok(PublishedDecision {
+            id: room.id,
+            topic: room.topic,
+            origin,
+            state: room.state,
+            adjourned_at,
+            summary,
+            decisions,
+        })
+    }
+
+    async fn room_for(
+        &self,
+        selector: &SessionSelector,
+        id: &ConferenceId,
+    ) -> Result<(ConferenceView<ConferenceDetail>, Option<SenatorName>), IpcError> {
+        let session = (selector != &SessionSelector::default())
+            .then(|| self.resolve(selector))
+            .transpose()?;
+        let mut detail = self.api.get_conference(id).await.map_err(|e| match e {
+            ApiClientError::Api {
+                status: 403 | 404, ..
+            } if session.is_some() => hidden_room(id),
+            e => server_error(e),
+        })?;
+        let Some(session) = session else {
+            return Ok((ConferenceView::Room(detail), None));
+        };
+        match self.room_access(&session, &detail.summary, false).await? {
+            RoomAccess::Full => Ok((ConferenceView::Room(detail), Some(session.agent))),
+            RoomAccess::Metadata => {
+                detail.events.clear();
+                Ok((ConferenceView::Room(detail), None))
+            }
+            RoomAccess::Published => Ok((
+                ConferenceView::Published(self.published_decision(detail.summary).await?),
+                None,
+            )),
+            RoomAccess::Hidden => Err(hidden_room(id)),
+        }
     }
 
     pub(super) async fn on_conference_get(
         &self,
         selector: &SessionSelector,
-        id: senate_core::ConferenceId,
-    ) -> Result<senate_core::ConferenceDetail, IpcError> {
-        let _ = self.conference_actor(selector)?;
-        self.api.get_conference(&id).await.map_err(server_error)
+        id: ConferenceId,
+    ) -> Result<ConferenceView<ConferenceDetail>, IpcError> {
+        self.room_for(selector, &id).await.map(|(view, _)| view)
     }
 
-    /// Room `id`'s summary and only its events after `after`, as the
-    /// caller may read them: the server's room events route for a seated
-    /// reader; for one it refuses there (an invited seat not yet taken, the
-    /// person behind a seat) the room's detail, whose access the server
-    /// checks the same way as `read` without `after`. A non-attendee is
-    /// refused by the server either way.
     pub(super) async fn on_conference_read(
         &self,
         selector: &SessionSelector,
-        id: senate_core::ConferenceId,
+        id: ConferenceId,
         after: Seq,
-    ) -> Result<ConferenceCatchUp, IpcError> {
-        let reader = self.conference_actor(selector)?;
-        let detail = self.api.get_conference(&id).await.map_err(server_error)?;
-        let (events, has_more) = match reader.as_senator() {
+    ) -> Result<ConferenceView<ConferenceCatchUp>, IpcError> {
+        let (view, reader) = self.room_for(selector, &id).await?;
+        let detail = match view {
+            ConferenceView::Room(detail) => detail,
+            ConferenceView::Published(decision) => return Ok(ConferenceView::Published(decision)),
+        };
+        let (events, has_more) = match reader.as_ref() {
             Some(reader) => {
                 self.room_events(&id, reader, after, None, CONFERENCE_READ_CAP)
                     .await?
@@ -874,13 +1016,13 @@ impl Shared {
             let more = detail.events.iter().filter(|e| e.seq > after).count() > events.len();
             (events, more)
         });
-        Ok(ConferenceCatchUp {
+        Ok(ConferenceView::Room(ConferenceCatchUp {
             summary: detail.summary,
             next_after: events.last().map_or(after, |e| e.seq),
             events,
             after,
             has_more,
-        })
+        }))
     }
 
     /// Up to `cap` events of room `id` after `after` (and before `until`)
@@ -943,9 +1085,12 @@ impl Shared {
             .as_str()
             .parse::<senate_core::ConferenceId>()
             .map_err(|e| IpcError::bad_request(e.to_string()))?;
-        let read = self
-            .on_conference_read(selector, id, Seq(seq.0.saturating_sub(1)))
-            .await?;
+        let ConferenceView::Room(read) = self
+            .on_conference_read(selector, id.clone(), Seq(seq.0.saturating_sub(1)))
+            .await?
+        else {
+            return Err(hidden_room(&id));
+        };
         if read.events.first().is_none_or(|e| e.seq != seq) {
             return Err(IpcError::bad_request(format!(
                 "no event at seq {seq} in conference {room}"
