@@ -12,7 +12,7 @@ are otherwise unchanged. Two examples are compiled and tested in CI:
 
 ## The kernel is SINS
 
-Senate's log, server engine and core types now come from the candidate
+Senate's log, server engine and core types now come from the published
 `sins` crate. `senate-core` re-exports `sins::*`, `senate-log` re-exports
 `sins::storage::*`, and `senate-server` is the HTTP/SSE transport over
 `sins::engine`.
