@@ -58,3 +58,20 @@ fn keyed_work_scope_and_boundaries() {
         assert_ne!(base, different);
     }
 }
+
+/// Shared limit for caller-supplied operation keys. Count Unicode scalar
+/// values, not UTF-8 bytes. Never trim or normalize a key before hashing it.
+pub fn valid_operation_key(key: &str) -> bool {
+    key.chars().take(129).count() <= 128
+        && !key.trim().is_empty()
+        && !key.chars().any(char::is_control)
+}
+
+#[test]
+fn operation_key_limits() {
+    assert!(valid_operation_key("a"));
+    assert!(valid_operation_key(&"界".repeat(128)));
+    for bad in ["", " ", "a\n", "\u{7f}", "a\u{85}", &"界".repeat(129)] {
+        assert!(!valid_operation_key(bad));
+    }
+}
