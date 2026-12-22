@@ -54,6 +54,14 @@ grant, it also reads the preview. A retry of a lapsed delegation reads the
 committee log after the grant. All of these go to the configured Senate
 server. It contacts no additional service.
 
+For a personal secretary request and its delegated children, only the
+control plane’s in-process link for the person can receive a permit.
+HTTP clients, managed seats and compute nodes receive no permit, even
+if a session moves after dispatch. The control plane replaces any
+`X-Senate-Node-Relay` values on a forwarded node request with `1` before
+sending it to the configured Senate server. This marker carries no
+identity. Ordinary direct approvals remain available on those routes.
+
 ## Local session context
 
 [Context observation](context.md) is on by default. Senate reads metadata

@@ -3369,7 +3369,7 @@ mod tests {
                 },
             )
             .await;
-        let err = result.err().expect("unhosted worker");
+        let err = result.expect_err("unhosted worker");
         assert!(
             err.message.contains("hosted") || err.message.contains("本机"),
             "{err:?}"
