@@ -1620,3 +1620,6 @@ async fn a_chair_nobody_appointed_cannot_be_granted_work() {
     let issued = rig.desk.issue(batch([line("alpha", 1, 0)])).await.unwrap();
     assert_eq!(issued.lines[0].line, LineState::Issued);
 }
+
+#[path = "personal/joint.rs"]
+mod joint;
