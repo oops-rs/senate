@@ -1892,6 +1892,7 @@ mod tests {
         events: Mutex<Vec<Event>>,
         cursors: Mutex<Vec<Seq>>,
         batch_ctx: Mutex<Option<senate_core::BatchContext>>,
+        permit_read: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
         delegation: Mutex<Option<senate_core::DelegationPermit>>,
         seat_grants: Mutex<senate_core::SeatGrantsPage>,
         stream_rx: Mutex<Option<mpsc::UnboundedReceiver<StreamItem>>>,
@@ -1925,6 +1926,7 @@ mod tests {
                     events: Mutex::new(Vec::new()),
                     cursors: Mutex::new(Vec::new()),
                     batch_ctx: Mutex::new(None),
+                    permit_read: Mutex::new(None),
                     delegation: Mutex::new(None),
                     seat_grants: Mutex::new(page),
                     stream_rx: Mutex::new(Some(rx)),
@@ -2033,7 +2035,13 @@ mod tests {
             _: &CommitteeId,
             _: Seq,
         ) -> anyhow::Result<Option<senate_core::DelegationPermit>> {
-            Ok(lock(&self.delegation).clone())
+            let permit = lock(&self.delegation).clone();
+            let gate = lock(&self.permit_read).take();
+            if let Some(read) = gate {
+                read.send(()).unwrap();
+                self.resume.notified().await;
+            }
+            Ok(permit)
         }
 
         async fn seat_grants(
@@ -2711,7 +2719,16 @@ mod tests {
     }
 
     #[derive(Clone, Copy)]
+    enum Moment {
+        Live,
+        Queued,
+        Processing,
+        FinalRead,
+    }
+
+    #[derive(Clone, Copy)]
     enum Delivery {
+        Personal,
         Delegated,
         SeatGrant,
         ProxyRoot,
@@ -2720,7 +2737,14 @@ mod tests {
 
     #[tokio::test]
     async fn delegation_during_processing_status() {
-        check_status_race(Delivery::Delegated).await;
+        for case in [Delivery::Personal, Delivery::Delegated] {
+            check_status_race(case).await;
+            for moment in [Moment::Queued, Moment::FinalRead] {
+                tokio::time::timeout(Duration::from_secs(2), run_status_race(case, moment))
+                    .await
+                    .unwrap();
+            }
+        }
     }
 
     #[tokio::test]
@@ -2739,14 +2763,14 @@ mod tests {
     }
 
     async fn check_status_race(case: Delivery) {
-        for revoke in [false, true] {
-            tokio::time::timeout(Duration::from_secs(2), run_status_race(case, revoke))
+        for moment in [Moment::Live, Moment::Processing] {
+            tokio::time::timeout(Duration::from_secs(2), run_status_race(case, moment))
                 .await
                 .unwrap();
         }
     }
 
-    async fn run_status_race(case: Delivery, revoke: bool) {
+    async fn run_status_race(case: Delivery, moment: Moment) {
         let committee: CommitteeId = "refund-v2".parse().unwrap();
         let seat: SenatorName = "a2a-runner".parse().unwrap();
         let (api, tx) = MockSenate::new(false);
@@ -2769,20 +2793,34 @@ mod tests {
         let [collab, triage, proxy, prior, note, marker] = delivery_events(&committee, &seat);
         let send = |event| tx.send(StreamItem::Event(Box::new(event))).unwrap();
         let event = match case {
-            Delivery::Delegated => {
-                let grant_id = senate_core::EventId::new();
+            Delivery::Personal | Delivery::Delegated => {
                 let mut event = collab;
+                let personal = matches!(case, Delivery::Personal);
+                let grant_id = if personal {
+                    event.meta.insert(meta::DELEGATION_BUDGET.into(), json!({"limit":1,"expires_at":chrono::Utc::now()+chrono::Duration::hours(1)}));
+                    event.id.clone()
+                } else {
+                    senate_core::EventId::new()
+                };
                 event.from = Address::senator(&"lead".parse().unwrap());
                 let auth = senate_core::ExecutionAuthPayload {
                     authorized_by: "alice".parse().unwrap(),
                     target_event_id: None,
                     note: None,
-                    mode: senate_core::ExecutionAuthMode::Delegated {
-                        parent: Seq(1),
-                        grant_id: grant_id.clone(),
-                        command_id: senate_core::EventId::new(),
-                        slot: 0,
-                        worker: seat.clone(),
+                    mode: if personal {
+                        senate_core::ExecutionAuthMode::PersonalSecretary {
+                            secretary: "lead".parse().unwrap(),
+                            grant_id: senate_core::EventId::new(),
+                            slot: 0,
+                        }
+                    } else {
+                        senate_core::ExecutionAuthMode::Delegated {
+                            parent: Seq(1),
+                            grant_id: grant_id.clone(),
+                            command_id: senate_core::EventId::new(),
+                            slot: 0,
+                            worker: seat.clone(),
+                        }
                     },
                 };
                 event.meta.insert(meta::EXECUTION_AUTH.into(), auth.value());
@@ -2804,26 +2842,40 @@ mod tests {
         };
         let root = event.thread.unwrap_or(event.seq);
         let expected = event.body.clone();
+        if matches!(moment, Moment::Queued) {
+            *lock(&api.delegation) = None;
+        }
         send(event);
         if matches!(case, Delivery::SeatGrant) {
             send(triage);
         }
-        assert_eq!(entered.recv().await, Some(root));
-        if revoke {
-            if matches!(case, Delivery::Delegated) {
+        if !matches!(moment, Moment::Queued) {
+            assert_eq!(entered.recv().await, Some(root));
+            if matches!(moment, Moment::FinalRead) {
+                // Independent client. Withhold the last response until revoke
+                // completes. This documents why this path must stay gated.
+                let (read, wait) = tokio::sync::oneshot::channel();
+                *lock(&api.permit_read) = Some(read);
+                api.resume.notify_one();
+                wait.await.unwrap();
                 *lock(&api.delegation) = None;
-            } else if matches!(case, Delivery::SeatGrant) {
-                lock(&api.seat_grants).grants.clear();
-            } else {
-                lock(&api.me)
-                    .office
-                    .as_mut()
-                    .unwrap()
-                    .execution_proxies
-                    .clear();
             }
+            if matches!(moment, Moment::Processing) {
+                if matches!(case, Delivery::Personal | Delivery::Delegated) {
+                    *lock(&api.delegation) = None;
+                } else if matches!(case, Delivery::SeatGrant) {
+                    lock(&api.seat_grants).grants.clear();
+                } else {
+                    lock(&api.me)
+                        .office
+                        .as_mut()
+                        .unwrap()
+                        .execution_proxies
+                        .clear();
+                }
+            }
+            api.resume.notify_one();
         }
-        api.resume.notify_one();
         // With one permit, the marker cannot enter until the tested turn returns.
         let marker_seq = marker.seq;
         send(marker);
@@ -2834,10 +2886,14 @@ mod tests {
         handle.await.unwrap().unwrap();
         assert_eq!(
             prompts,
-            if revoke { vec![] } else { vec![expected] },
+            if matches!(moment, Moment::Queued | Moment::Processing) {
+                vec![]
+            } else {
+                vec![expected]
+            },
             "root {root:?}"
         );
-        if revoke {
+        if matches!(moment, Moment::Processing) {
             assert!(lock(&api.events).iter().any(|event| {
                 event.thread == Some(root)
                     && StatusPayload::of(event).is_some_and(|s| s.state == StatusState::Active)
