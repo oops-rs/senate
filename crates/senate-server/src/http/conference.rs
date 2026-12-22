@@ -37,6 +37,26 @@ pub(super) async fn create(
     Ok((StatusCode::CREATED, Json(value)))
 }
 
+pub(super) async fn create_by_key(
+    State(state): State<AppState>,
+    person: Person,
+    caller: CallerCommittee,
+    key: Result<Path<String>, PathRejection>,
+    body: Result<Json<CreateConferenceRequest>, JsonRejection>,
+) -> Result<(StatusCode, Json<sins::conference::KeyedConference>), ApiFailure> {
+    use sins::conference::{ConferenceCreateKey, KeyedOutcome};
+    let key = ConferenceCreateKey::new(super::decode_path(key)?)
+        .map_err(|e| ApiFailure::bad_request(e.to_string()))?;
+    let reply =
+        crate::ops::conference::create_by_key(state.ops, person, caller.0, key, json_body(body)?)
+            .await?;
+    let status = match reply.outcome {
+        KeyedOutcome::Created => StatusCode::CREATED,
+        _ => StatusCode::OK,
+    };
+    Ok((status, Json(reply)))
+}
+
 pub(super) async fn list(
     State(state): State<AppState>,
     person: Person,

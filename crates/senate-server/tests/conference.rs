@@ -1491,3 +1491,73 @@ async fn second_chair_of_one_person_keeps_to_its_seat_only_with_a_target() {
     assert_eq!(participant_of(&after, &alpha), chair_b, "SINS upstream gap");
     assert_eq!(participant_of(&after, &beta), None);
 }
+
+#[tokio::test]
+async fn keyed_route_replays_and_refuses_changed_content_and_private_callers() {
+    use senate_core::api::{self, SetCommitteeVisibility};
+    use senate_core::conference::{KeyedConference, KeyedOutcome};
+    let server = TestServer::start().await;
+    let seat = cid("senate");
+    setup_committee_with_chair(&server, &seat, BOB, "bob", "bob").await;
+    let route = "/v1/conferences/by-key/df4b3d30-2350-4f96-ad29-60ea31b87068";
+    let body = json!({"topic":"review","seats":[{"target":"senate::chair"}]});
+    let create = || server.request(Method::PUT, route, ALICE).json(&body);
+    let first = create().send().await.unwrap();
+    assert_eq!(first.status(), StatusCode::CREATED);
+    let first: KeyedConference = first.json().await.unwrap();
+    assert_eq!(first.outcome, KeyedOutcome::Created);
+    let again = create().send().await.unwrap();
+    assert_eq!(again.status(), StatusCode::OK);
+    let again: KeyedConference = again.json().await.unwrap();
+    assert_eq!(again.outcome, KeyedOutcome::Replayed);
+    assert_eq!(first.summary.id, again.summary.id);
+    let mut changed = body.clone();
+    changed["topic"] = json!("different");
+    let conflict = server
+        .request(Method::PUT, route, ALICE)
+        .json(&changed)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(conflict.status(), StatusCode::CONFLICT);
+    let message = conflict.text().await.unwrap();
+    assert!(!message.contains(first.summary.id.as_str()) && !message.contains("review"));
+    let private = cid("private");
+    server
+        .request(
+            Method::PUT,
+            &api::committee_visibility_path(&private),
+            ALICE,
+        )
+        .json(&SetCommitteeVisibility {
+            private: true,
+            members: None,
+            id: senate_core::EventId::new(),
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    assert_eq!(
+        create()
+            .header(api::CALLER_COMMITTEE_HEADER, private.as_str())
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    let mut private_body = body.clone();
+    private_body["origin"] = json!(private);
+    assert_eq!(
+        server
+            .request(Method::PUT, route, ALICE)
+            .json(&private_body)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+}

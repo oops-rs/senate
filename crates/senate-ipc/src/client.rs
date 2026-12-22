@@ -1416,6 +1416,34 @@ impl ApiClient {
         Ok(checked(resp).await?.json().await?)
     }
 
+    /// Never fall back to POST. An older server would create another room.
+    pub async fn convene_conference_by_key(
+        &self,
+        key: &senate_core::conference::ConferenceCreateKey,
+        request: &senate_core::CreateConferenceRequest,
+    ) -> Result<senate_core::conference::KeyedConference, ApiClientError> {
+        let _permit = self.short_request().await;
+        let url = self.url(&format!(
+            "{}/by-key/{}",
+            senate_core::conferences_path(),
+            key.as_str()
+        ));
+        let resp = self.authed(self.http.put(url).json(request)).send().await?;
+        if matches!(
+            resp.status(),
+            StatusCode::NOT_FOUND | StatusCode::METHOD_NOT_ALLOWED
+        ) {
+            return Err(ApiClientError::Api {
+                status: resp.status().as_u16(),
+                code: "conference_key_unsupported".into(),
+                message: "Keyed conference creation is not supported by this server".into(),
+                epoch: epoch_of(resp.headers()),
+                candidates: Vec::new(),
+            });
+        }
+        Ok(checked(resp).await?.json().await?)
+    }
+
     pub async fn list_conferences(&self) -> Result<senate_core::ConferenceList, ApiClientError> {
         let _permit = self.short_request().await;
         let url = self.url(senate_core::conferences_path());
@@ -1897,6 +1925,33 @@ mod tests {
         };
         assert_eq!(e.ambiguous_candidates(), Some(&candidates[..]));
         assert!(!e.is_cursor_ahead());
+    }
+
+    #[tokio::test]
+    async fn keyed_conference_stops_at_an_old_server() {
+        let body =
+            serde_json::from_value(json!({"topic":"review","seats":[{"target":"audit::chair"}]}))
+                .unwrap();
+        let key = "32d8f869-105f-4520-a2aa-276ab75dc91a".parse().unwrap();
+        for status in [404, 405, 503] {
+            let (url, seen) = gzip::serve_with(status, vec![], String::new()).await;
+            let api = ApiClient::new(&url, "test").unwrap();
+            let error = api
+                .convene_conference_by_key(&key, &body)
+                .await
+                .unwrap_err();
+            assert_eq!(error.status(), Some(status));
+            assert_eq!(
+                error.to_string().contains("not supported by this server"),
+                status != 503
+            );
+            assert_eq!(error.definitive_rejection(), status != 503);
+            let requests = seen.lock().unwrap();
+            assert_eq!(requests.len(), 1);
+            assert!(
+                requests[0].starts_with(&format!("put /v1/conferences/by-key/{} ", key.as_str()))
+            );
+        }
     }
 
     mod gzip {

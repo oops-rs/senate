@@ -219,6 +219,10 @@ pub(crate) fn router(state: AppState) -> Router {
             "/v1/conferences",
             get(conference::list).post(conference::create),
         )
+        .route(
+            "/v1/conferences/by-key/{key}",
+            put(conference::create_by_key),
+        )
         .route("/v1/conferences/{id}", get(conference::get))
         .route("/v1/conferences/{id}/signoff", post(conference::signoff))
         .route(
