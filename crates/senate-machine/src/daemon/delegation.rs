@@ -199,7 +199,7 @@ fn ends(e: &Event, grant: &Event, owner: &Name, chair: &SenatorName) -> bool {
 /// The decision a parent's delegation stands on: the person's follow-up
 /// authorization, or a personal secretary's root, which carries its own.
 /// Read the way the server's `Mandate::read` does.
-fn decision(history: &[Event]) -> Option<(&Event, ExecutionAuthPayload)> {
+pub(super) fn decision(history: &[Event]) -> Option<(&Event, ExecutionAuthPayload)> {
     let root = history.first()?;
     if let Some(auth) = ExecutionAuthPayload::of(root)
         && let ExecutionAuthMode::PersonalSecretary { secretary, .. } = &auth.mode
@@ -900,6 +900,156 @@ mod tests {
             )
             .into_event(Seq(10), now()),
         ]
+    }
+
+    #[tokio::test]
+    async fn personal_handoff_requires_a_readable_direct_origin_even_after_restart()
+    -> anyhow::Result<()> {
+        use crate::state::SessionUpsert;
+        use std::process::Command;
+        for case in [
+            "ordinary",
+            "direct",
+            "root",
+            "child",
+            "unreadable",
+            "changed",
+        ] {
+            let home = tempfile::tempdir()?;
+            let repo = home.path().join("work");
+            let bare = home.path().join("remote.git");
+            std::fs::create_dir(&repo)?;
+            let git = |args: &[&str]| {
+                let output = Command::new("git")
+                    .current_dir(&repo)
+                    .args(args)
+                    .output()
+                    .unwrap();
+                assert!(
+                    output.status.success(),
+                    "{args:?}: {}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
+                output.stdout
+            };
+            git(&["init", "--bare", "../remote.git"]);
+            git(&["init", "-b", "topic"]);
+            git(&["remote", "add", "origin", "../remote.git"]);
+            git(&[
+                "-c",
+                "user.name=Fixture",
+                "-c",
+                "user.email=test@example.invalid",
+                "commit",
+                "--allow-empty",
+                "-m",
+                "fixture",
+            ]);
+            let actor = lead();
+            let mut history = if matches!(case, "direct" | "changed") {
+                parent(1, later())
+            } else {
+                personal(1, later())
+            };
+            let id = if case == "changed" {
+                EventId::new()
+            } else {
+                history.last().unwrap().id.clone()
+            };
+            history.push(
+                NewEvent::new(committee(), Kind::Status, alice(), "archived")
+                    .in_thread(Seq(10))
+                    .with_meta(meta::STATUS, json!({"state":"archived"}))
+                    .into_event(Seq(12), now()),
+            );
+            if case == "unreadable" {
+                history.clear();
+            }
+            let local: crate::client::LocalTransport = Arc::new(move |request| {
+                let after = request
+                    .url()
+                    .query_pairs()
+                    .find(|(k, _)| k == "after")
+                    .and_then(|(_, s)| s.parse::<u64>().ok())
+                    .unwrap_or(0);
+                let events: Vec<_> = history.iter().filter(|e| e.seq.0 > after).collect();
+                let body = if request.method() == reqwest::Method::POST {
+                    let event: NewEvent =
+                        serde_json::from_slice(request.body().unwrap().as_bytes().unwrap())
+                            .unwrap();
+                    json!({"event":event.into_event(Seq(13),now()),"duplicate":false})
+                } else {
+                    json!({"events":events,"has_more":false})
+                };
+                Box::pin(async move {
+                    Ok(http::Response::builder()
+                        .status(200)
+                        .body(body.to_string())
+                        .unwrap()
+                        .into())
+                })
+            });
+            let open = || {
+                machines::tests::test_front_configured(
+                    home.path(),
+                    "studio",
+                    Some(local.clone()),
+                    |common, _| common.scope_fixture = true,
+                )
+            };
+            let front = open().await;
+            let shared = front.primary();
+            shared.store.upsert_session(&SessionUpsert {
+                session_id: "host".into(),
+                cwd: repo.clone(),
+                git_root: Some(repo.clone()),
+                branch: Some("topic".into()),
+                inferred_committee: None,
+                socket: None,
+                token: None,
+                claude_pid: None,
+                transcript_path: None,
+                ancestor_pids: vec![],
+                runtime: Runtime::Claude,
+                agent: actor.clone(),
+                agent_source: AgentSource::Session,
+            })?;
+            shared.store.join_session("host", &committee())?;
+            if case != "ordinary" {
+                shared
+                    .store
+                    .remember_handoff(&actor, &committee(), Seq(10), &id)?;
+            }
+            drop(front);
+            let front = open().await;
+            let shared = front.primary();
+            assert!(!shared.config.personal_dispatch.enabled);
+            let selector = SessionSelector {
+                session_id: Some("host".into()),
+                claude_pid: None,
+            };
+            let bound = shared.on_bound(&selector).await.unwrap();
+            let allowed = matches!(case, "ordinary" | "direct");
+            assert_eq!(bound.push_allowed, allowed, "{case}");
+            assert_eq!(bound.cwd.is_some(), allowed);
+            let result = crate::mcp::push_handoff(bound).await;
+            assert_eq!(matches!(&result, Ok(Ok(_))), allowed, "{case}: {result:?}");
+            assert_eq!(bare.join("refs/heads/topic").exists(), allowed);
+            let files = senate_core::CheckpointFiles {
+                progress: Some("test".into()),
+                ..Default::default()
+            };
+            let checkpoint = shared
+                .on_checkpoint(&selector, None, files.clone(), true, None)
+                .await;
+            assert_eq!(checkpoint.is_ok(), allowed, "{case}: {checkpoint:?}");
+            assert_eq!(repo.join(".senate/PROGRESS.md").exists(), allowed);
+            shared
+                .on_checkpoint(&selector, None, files, false, None)
+                .await
+                .unwrap();
+        }
+        Ok(())
     }
 
     #[test]

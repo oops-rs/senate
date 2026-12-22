@@ -17,8 +17,8 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use chrono::{TimeDelta, Utc};
 use senate_core::personal::{
-    BatchReceipt, DispatchIntent, DispatchReceipt, DispatchRecord, GrantBatch, GrantReceipt,
-    LineState, MAX_LINES, PersonalDesk, PersonalError, PersonalPolicy, Standing,
+    BatchReceipt, DispatchCheck, DispatchIntent, DispatchReceipt, DispatchRecord, GrantBatch,
+    GrantReceipt, LineState, MAX_LINES, PersonalDesk, PersonalError, PersonalPolicy, Standing,
 };
 use senate_core::secretary_work::SecretaryGrant;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -559,50 +559,60 @@ impl Personal {
             .transpose()
     }
 
-    /// The operation's slot: the one it was first bound to, else the first
-    /// free one, bound in one write from both sides before anything is sent.
-    async fn bind(
+    /// Choose a free slot without reserving it until the host check passes.
+    async fn free_slot(
         &self,
-        actor: &SenatorName,
         grant: &SecretaryGrant,
-        intent: &DispatchIntent,
-    ) -> Result<Binding, PersonalError> {
-        let mut wanted = Binding {
-            operation: intent.operation.clone(),
-            actor: actor.clone(),
-            item: intent.item.clone(),
-            grant: intent.grant.clone(),
-            slot: 0,
-            digest: intent.digest(),
-        };
-        if let Some(before) = self.binding(&intent.operation).await? {
-            wanted.slot = before.slot;
-            return if before == wanted {
-                Ok(before)
-            } else {
-                Err(PersonalError::Conflict(
-                    "this operation was sent before with other content".into(),
-                ))
-            };
-        }
+        wanted: &Binding,
+    ) -> Result<u32, PersonalError> {
         let prefix = slot_prefix(&grant.id);
-        let taken: std::collections::BTreeSet<u32> = self
+        // Check under the same turn as allocation. After a lost reply even
+        // the caller may no longer know which operation took the slot.
+        let roots = root_prefix(&grant.id);
+        let settled: std::collections::BTreeSet<_> = self
             .store
-            .registry(&prefix)
+            .registry(&roots)
             .await
             .map_err(stored)?
             .into_iter()
-            .filter_map(|(key, _)| key.strip_prefix(&prefix)?.parse().ok())
+            .map(|(key, _)| key)
             .collect();
-        wanted.slot = (0..grant.max_requests)
+        let mut taken = std::collections::BTreeSet::new();
+        for (key, value) in self.store.registry(&prefix).await.map_err(stored)? {
+            let slot: u32 = key
+                .strip_prefix(&prefix)
+                .and_then(|s| s.parse().ok())
+                .ok_or_else(|| PersonalError::Unknown("invalid personal slot".into()))?;
+            taken.insert(slot);
+            if settled.contains(&format!("{roots}{slot}")) {
+                continue;
+            }
+            let operation = decode(value)?;
+            let pending = self
+                .binding(&operation)
+                .await?
+                .ok_or_else(|| PersonalError::Unknown("missing personal operation".into()))?;
+            if pending.item == wanted.item && pending.digest == wanted.digest {
+                return Err(PersonalError::Conflict(format!(
+                    "unsettled dispatch: repeat only operation {operation} with the identical item, grant and text"
+                )));
+            }
+        }
+        (0..grant.max_requests)
             .find(|slot| !taken.contains(slot))
-            .ok_or_else(|| PersonalError::Refused("the grant's requests are used up".into()))?;
+            .ok_or_else(|| PersonalError::Refused("the grant's requests are used up".into()))
+    }
+
+    async fn bind(&self, wanted: &Binding) -> Result<(), PersonalError> {
         let entries = [
-            (operation_key(&wanted.operation), encode(&wanted)?),
-            (slot_key(&grant.id, wanted.slot), encode(&wanted.operation)?),
+            (operation_key(&wanted.operation), encode(wanted)?),
+            (
+                slot_key(&wanted.grant, wanted.slot),
+                encode(&wanted.operation)?,
+            ),
         ];
         if self.store.bind_registry(&entries).await.map_err(stored)? {
-            Ok(wanted)
+            Ok(())
         } else {
             Err(PersonalError::Conflict(
                 "another operation took the slot, repeat the same one".into(),
@@ -634,6 +644,7 @@ impl Personal {
         self,
         actor: SenatorName,
         intent: DispatchIntent,
+        check: Arc<dyn DispatchCheck>,
     ) -> Result<DispatchReceipt, PersonalError> {
         if intent.body.trim().is_empty() {
             return Err(PersonalError::Invalid("the request is empty".into()));
@@ -647,14 +658,26 @@ impl Personal {
             return Err(PersonalError::Refused("no such personal grant".into()));
         }
         let before = self.binding(&intent.operation).await?;
+        let mut binding = Binding {
+            operation: intent.operation.clone(),
+            actor: actor.clone(),
+            item: intent.item.clone(),
+            grant: intent.grant.clone(),
+            slot: 0,
+            digest: intent.digest(),
+        };
         if let Some(before) = &before {
             // Settle a repeated operation from the log first: its request
             // may stand even though the grant has ended since.
-            let same = self.bind(&actor, &grant, &intent).await?;
-            debug_assert_eq!(&same, before);
-            if let Some(event) = self.find_root(&grant, same.slot, line.since).await? {
-                let root = self.record_root(&same, &event).await?;
-                return Ok(receipt(&grant, &same, root, true));
+            binding.slot = before.slot;
+            if &binding != before {
+                return Err(PersonalError::Conflict(
+                    "this operation was sent before with other content".into(),
+                ));
+            }
+            if let Some(event) = self.find_root(&grant, binding.slot, line.since).await? {
+                let root = self.record_root(&binding, &event).await?;
+                return Ok(receipt(&grant, &binding, root, true));
             }
         }
         if line.line != LineState::Issued {
@@ -672,7 +695,19 @@ impl Personal {
                 "the committee's chair changed, so the grant ended".into(),
             ));
         }
-        let binding = self.bind(&actor, &grant, &intent).await?;
+        if before.is_none() {
+            binding.slot = self.free_slot(&grant, &binding).await?;
+        }
+        tokio::time::timeout(std::time::Duration::from_secs(2), check.before_send(&grant))
+            .await
+            .map_err(|_| PersonalError::Refused("personal dispatch checks timed out".into()))?
+            .map_err(|e| PersonalError::Refused(e.to_string()))?;
+        if grant.expires_at <= Utc::now() {
+            return Err(PersonalError::Refused("the grant has expired".into()));
+        }
+        if before.is_none() {
+            self.bind(&binding).await?;
+        }
         let person = self.person()?;
         let event = ops::secretary_work::dispatch(
             &self.ops,
@@ -790,6 +825,7 @@ impl PersonalDesk for Personal {
                 .transpose()?;
             all.push(DispatchRecord {
                 actor: binding.actor,
+                digest: binding.digest,
                 item: binding.item,
                 operation: binding.operation,
                 grant: binding.grant,
@@ -817,6 +853,7 @@ impl PersonalDesk for Personal {
         &self,
         actor: &SenatorName,
         intent: DispatchIntent,
+        check: Arc<dyn DispatchCheck>,
     ) -> Result<DispatchReceipt, PersonalError> {
         if !self.policy.enabled {
             return Err(PersonalError::Disabled);
@@ -824,7 +861,7 @@ impl PersonalDesk for Personal {
         let desk = self.clone();
         let actor = actor.clone();
         finish(async move {
-            let result = desk.clone().dispatch_now(actor, intent).await;
+            let result = desk.clone().dispatch_now(actor, intent, check).await;
             // Even an unknown outcome may have appended a root.
             desk.replies.invalidate().await;
             result

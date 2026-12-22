@@ -103,6 +103,16 @@ impl SeatChecks {
         if keys.len() != offered {
             shared.batch_recheck_due(Instant::now());
         }
+        // Commit provenance before the push, wake or hook can expose work.
+        // A failed handover may leave a conservative restriction.
+        for key in &keys {
+            if let Some(parent) = self.parents.get(key) {
+                let (grant, _) = &self.grants[key];
+                shared
+                    .store
+                    .remember_handoff(&key.0, &key.1, *parent, grant)?;
+            }
+        }
         claim(&keys)
     }
 }

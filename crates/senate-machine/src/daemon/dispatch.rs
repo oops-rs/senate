@@ -174,6 +174,8 @@ impl Shared {
                 on_heap(|| self.on_set_secretary_session(target_session, senator, principal, appointed)).await,
             ),
             Request::Desk { set } => wrap(on_heap(|| self.on_desk(set)).await),
+            Request::PersonalDispatch { .. } | Request::PersonalGrants { .. } =>
+                Reply::err(IpcError::bad_request("personal work requires a local hosted process")),
             Request::SecretaryWork {
                 session,
                 principal,
@@ -819,7 +821,7 @@ impl Shared {
                 on_heap(|| self.on_duty(&session, committee, senator, duty, as_person, id)).await,
             ),
             Request::Brief { session, committee } => wrap(on_heap(|| self.on_brief(&session, committee)).await),
-            Request::Bound { session } => wrap(self.on_bound(&session)),
+            Request::Bound { session } => wrap(on_heap(|| self.on_bound(&session)).await),
             Request::Task {
                 session,
                 thread,
@@ -1286,7 +1288,9 @@ pub(super) async fn serve_connection(
                 } else if fixture
                     || matches!(
                         decoded,
-                        Ok(Request::AcpVerify { .. }
+                        Ok(Request::PersonalDispatch { .. }
+                            | Request::PersonalGrants { .. }
+                            | Request::AcpVerify { .. }
                             | Request::SessionContext { .. }
                             | Request::AcpUsage { .. })
                     )
@@ -1352,6 +1356,10 @@ pub(super) async fn serve_connection(
                     Ok(_) if counted && shared.update.restarting() => {
                         (Reply::err(super::update::restarting_refusal()), false)
                     }
+                    // Never route personal work through generic dispatch, even from
+                    // an authorized relay. The socket peer must still own the host.
+                    Ok(request @ (Request::PersonalDispatch { .. } | Request::PersonalGrants { .. })) =>
+                        (wrap(on_heap(|| shared.personal_work(session_peer, request)).await), false),
                     Ok(_) if let Some(error) = identity_refusal => (Reply::err(error), false),
                     Ok(Request::Personal(_)) if remote_operator || !same_owner => (Reply::err(approval_guard::behind_ssh_refusal()), false),
                     Ok(request)

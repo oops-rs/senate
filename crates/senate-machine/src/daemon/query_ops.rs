@@ -1205,12 +1205,19 @@ impl Shared {
         Ok(res)
     }
 
-    pub(super) fn on_bound(&self, selector: &SessionSelector) -> Result<BoundReply, IpcError> {
+    pub(super) async fn on_bound(
+        &self,
+        selector: &SessionSelector,
+    ) -> Result<BoundReply, IpcError> {
         let session = self.resolve(selector)?;
+        // A legacy MCP pushes before it records the checkpoint. Withhold
+        // its working directory unless this host also approves the push.
+        let push_allowed = self.check_handoff(&session.agent).await.is_ok();
         Ok(BoundReply {
+            push_allowed,
             committee: session.committee().cloned(),
             session_id: session.session_id,
-            cwd: Some(session.cwd),
+            cwd: push_allowed.then_some(session.cwd),
         })
     }
 }

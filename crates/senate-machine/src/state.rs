@@ -77,6 +77,13 @@ mod hibernation;
 mod hosted_approvals;
 
 const SCHEMA: &str = "
+CREATE TABLE IF NOT EXISTS handoff_origins (
+    agent TEXT NOT NULL,
+    committee TEXT NOT NULL,
+    parent INTEGER NOT NULL,
+    grant_id TEXT NOT NULL,
+    PRIMARY KEY (agent, committee, parent, grant_id)
+);
 CREATE TABLE IF NOT EXISTS cursors (
     agent     TEXT NOT NULL,
     committee TEXT NOT NULL,
@@ -1362,6 +1369,34 @@ impl Store {
                 reported: seq_from(r),
             },
         ))
+    }
+
+    // Keep the provenance even when queue rows are pruned, the thread is
+    // archived, or a new log epoch reuses a sequence number.
+    pub(crate) fn remember_handoff(
+        &self,
+        agent: &SenatorName,
+        committee: &CommitteeId,
+        parent: Seq,
+        grant: &EventId,
+    ) -> Result<(), StoreError> {
+        self.conn().execute(
+            "INSERT OR IGNORE INTO handoff_origins (agent, committee, parent, grant_id) VALUES (?1, ?2, ?3, ?4)",
+            params![agent_text(agent), committee.as_str(), seq_sql(parent), grant.to_string()],
+        )?;
+        Ok(())
+    }
+
+    pub(crate) fn handoff_origins(
+        &self,
+        agent: &SenatorName,
+    ) -> Result<Vec<(CommitteeId, Seq, String)>, StoreError> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare("SELECT committee, parent, grant_id FROM handoff_origins WHERE agent = ?1 ORDER BY committee, parent, grant_id")?;
+        let rows = stmt.query_map([agent_text(agent)], |r| {
+            Ok((committee_col(r, 0)?, seq_from(r.get(1)?), r.get(2)?))
+        })?;
+        Ok(rows.collect::<Result<_, _>>()?)
     }
 
     pub fn delivered_cursor(

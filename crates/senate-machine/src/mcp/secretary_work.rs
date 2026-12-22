@@ -8,7 +8,7 @@ use serde::Deserialize;
 
 use super::{Request, SessionSelector, StepParam, parse_senator};
 
-pub(super) const HELP: &str = "Read or record work shared by this session's secretary team, or claim and submit delegated Senate intelligent tasks. Actions are members, list, read, create, claim, assign, progress, note, handoff, list_tasks, claim_task, submit_task and fail_task. Use principal when this session belongs to several teams. For delegated tasks, use list_tasks (optional committee, task_kind, include_closed), claim_task (item, optional lease_secs), submit_task (item, attempt, submission JSON), or fail_task (item, attempt, text).";
+pub(super) const HELP: &str = "Read or record work shared by this session's secretary team, or claim and submit delegated Senate intelligent tasks. list_grants shows your personal grant history and operation IDs, never proof of authority. dispatch takes item, grant (ID), text (full request), optional id. Only a verified native session hosted on the control plane can use these. The grant chooses the committee. Retry with exactly the same id, item, grant and text. Omit id for a stable first ID. Use repeat_of with the previous settled operation ID for another identical task. Actions are members, list, read, create, claim, assign, progress, note, handoff, list_tasks, claim_task, submit_task and fail_task. Use principal when this session belongs to several teams. For delegated tasks, use list_tasks (optional committee, task_kind, include_closed), claim_task (item, optional lease_secs), submit_task (item, attempt, submission JSON), or fail_task (item, attempt, text).";
 
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 #[schemars(crate = "rmcp::schemars")]
@@ -18,6 +18,7 @@ pub struct SecretaryWorkParams {
     pub item: Option<String>,
     /// An operation ID to reuse when retrying the same change.
     pub id: Option<String>,
+    pub repeat_of: Option<String>,
     pub title: Option<String>,
     pub committee: Option<String>,
     pub thread: Option<u64>,
@@ -65,6 +66,58 @@ impl SecretaryWorkParams {
             )
         };
         let operation = match self.action.as_str() {
+            "list_grants" | "dispatch" => {
+                if self.committee.is_some()
+                    || self.to.is_some()
+                    || self.thread.is_some()
+                    || principal.is_some()
+                {
+                    return Err("personal grants fix the principal, committee and chair".into());
+                }
+                if self.action == "list_grants" {
+                    return Ok(Request::PersonalGrants { session });
+                }
+                let item = item()?;
+                let grant = parse_id(
+                    self.grant
+                        .as_ref()
+                        .and_then(|v| v.as_str())
+                        .ok_or("provide a grant ID")?,
+                )?;
+                let body = self
+                    .text
+                    .filter(|s| !s.trim().is_empty())
+                    .ok_or("provide the full request text")?;
+                let repeat_of = self.repeat_of.as_deref().map(parse_id).transpose()?;
+                let operation = match self.id {
+                    Some(value) => parse_id(&value)?,
+                    None => {
+                        use sha2::{Digest, Sha256};
+                        let earlier = repeat_of
+                            .as_ref()
+                            .map(ToString::to_string)
+                            .unwrap_or_default();
+                        let key = format!("personal-dispatch/{item}/{grant}/{earlier}/");
+                        let digest = Sha256::new()
+                            .chain_update(key)
+                            .chain_update(&body)
+                            .finalize();
+                        let mut bytes = [0; 16];
+                        bytes.copy_from_slice(&digest[..16]);
+                        EventId::from_bytes(bytes)
+                    }
+                };
+                return Ok(Request::PersonalDispatch {
+                    session,
+                    intent: senate_core::personal::DispatchIntent {
+                        operation,
+                        item,
+                        grant,
+                        body,
+                    },
+                    repeat_of,
+                });
+            }
             "members" => SecretaryWorkOp::Members,
             "list" => SecretaryWorkOp::List {
                 after: self.after.as_deref().map(parse_id).transpose()?,
@@ -158,7 +211,7 @@ impl SecretaryWorkParams {
                         text: self.text.ok_or("provide the handoff note")?,
                     },
                     _ => return Err(
-                        "action is members, list, read, create, claim, assign, progress, note, handoff, list_tasks, claim_task, submit_task or fail_task"
+                        "action is list_grants, dispatch, members, list, read, create, claim, assign, progress, note, handoff, list_tasks, claim_task, submit_task or fail_task"
                             .into(),
                     ),
                 };
@@ -243,5 +296,37 @@ mod tests {
                 ..
             } if task == task_id
         ));
+    }
+
+    #[test]
+    fn personal_dispatch_recovers_a_lost_id_and_repeats_only_explicitly() {
+        let session = SessionSelector {
+            session_id: Some("secretary".into()),
+            claude_pid: None,
+        };
+        let mut args = serde_json::json!({"action":"dispatch","item":EventId::new(),"grant":EventId::new(),"text":" task "});
+        let request = |args: &serde_json::Value| {
+            serde_json::from_value::<SecretaryWorkParams>(args.clone())
+                .unwrap()
+                .request(session.clone())
+        };
+        let first = request(&args).unwrap();
+        let Request::PersonalDispatch { intent, .. } = &first else {
+            panic!()
+        };
+        assert_eq!(intent.body, " task ");
+        assert_eq!(request(&args).unwrap(), first);
+        assert_eq!(
+            serde_json::from_value::<Request>(serde_json::to_value(&first).unwrap()).unwrap(),
+            first
+        );
+        args["repeat_of"] = serde_json::json!(intent.operation);
+        let second = request(&args).unwrap();
+        assert!(
+            matches!(&second, Request::PersonalDispatch {intent: next,..} if next.operation != intent.operation)
+        );
+        assert_eq!(request(&args).unwrap(), second);
+        args["committee"] = serde_json::json!("different");
+        assert!(request(&args).is_err());
     }
 }

@@ -30,6 +30,9 @@ pub struct GrantBatch {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DispatchRecord {
     pub actor: SenatorName,
+    /// Match a lost operation without exposing the request body.
+    #[serde(default)]
+    pub digest: String,
     pub item: EventId,
     pub operation: EventId,
     pub grant: EventId,
@@ -199,6 +202,13 @@ pub trait ReplyDelivery: Send + Sync {
     async fn acknowledge(self: Box<Self>) -> Result<(), PersonalError>;
 }
 
+/// The local host's final checks for a new send. Runs under the desk's
+/// turn lock and must never call back into the desk.
+#[async_trait]
+pub trait DispatchCheck: Send + Sync {
+    async fn before_send(&self, grant: &SecretaryGrant) -> Result<(), PersonalError>;
+}
+
 /// The control plane's in-process personal desk. It is a handle, never a
 /// route: a compute node's API calls run with this machine's own identity,
 /// so a route here would answer to every node.
@@ -233,5 +243,6 @@ pub trait PersonalDesk: Send + Sync {
         &self,
         actor: &SenatorName,
         intent: DispatchIntent,
+        check: std::sync::Arc<dyn DispatchCheck>,
     ) -> Result<DispatchReceipt, PersonalError>;
 }

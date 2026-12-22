@@ -1587,6 +1587,41 @@ impl Shared {
         Ok(serde_json::json!({}))
     }
 
+    // Approval to execute a personal request never includes Git handoff.
+    // Compare the decision ID too: after a log reset the same seq can be
+    // a completely unrelated person's direct request.
+    pub(super) async fn check_handoff(&self, agent: &SenatorName) -> Result<(), IpcError> {
+        let denied = || {
+            IpcError::bad_request(
+                "Personal work or unverified delegation. Ask the person to push or use a session with no personal work.",
+            )
+        };
+        let origins = self.store.handoff_origins(agent).map_err(internal)?;
+        for (committee, parent, grant) in &origins {
+            let root = self
+                .fetch_event(committee, *parent)
+                .await
+                .map_err(|_| denied())?;
+            if root.id.to_string() == *grant || root.thread.is_some() || root.kind != Kind::Request
+            {
+                return Err(denied());
+            }
+            let (_, history) = self
+                .thread_events(committee, root)
+                .await
+                .map_err(|_| denied())?;
+            if !matches!(delegation::decision(&history), Some((event, auth))
+                if event.id.to_string() == *grant && auth.mode == senate_core::ExecutionAuthMode::Direct)
+            {
+                return Err(denied());
+            }
+        }
+        if !origins.is_empty() && self.store.handoff_origins(agent).map_err(internal)? != origins {
+            return Err(denied());
+        }
+        Ok(())
+    }
+
     // ---- checkpoints -------------------------------------------------------
 
     /// Refresh the session's branch and binding without running the branch
@@ -1701,6 +1736,9 @@ impl Shared {
         id: Option<EventId>,
     ) -> Result<CheckpointReply, IpcError> {
         let session = self.resolve(selector)?;
+        if push {
+            self.check_handoff(&session.agent).await?;
+        }
         let Some(root) = self.checkpoint_cwd(&session) else {
             return Err(IpcError::bad_request(format!(
                 "{} is not in a git worktree; a checkpoint records a branch and a commit",

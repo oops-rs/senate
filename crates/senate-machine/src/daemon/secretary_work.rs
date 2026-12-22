@@ -1,4 +1,6 @@
 use senate_core::api::Secretaries;
+use senate_core::personal::{DispatchCheck, PersonalError};
+use senate_core::secretary_work::SecretaryGrant;
 use senate_core::secretary_work::{
     SecretaryReminder, SecretaryWorkOp, SecretaryWorkReply, SecretaryWorkRequest,
     SetSecretarySession,
@@ -250,6 +252,610 @@ impl Shared {
             )
             .await;
         }
+        Ok(())
+    }
+}
+
+#[derive(Clone)]
+struct LocalDispatch {
+    front: Arc<Front>,
+    selector: SessionSelector,
+    peer: kernel_process::BoundProcess,
+}
+
+#[async_trait::async_trait]
+impl DispatchCheck for LocalDispatch {
+    async fn before_send(&self, grant: &SecretaryGrant) -> Result<(), PersonalError> {
+        // Reader and process inspection can block on local OS resources.
+        // Let the desk timeout release its turn even if a read stalls.
+        let this = self.clone();
+        let grant = grant.clone();
+        tokio::task::spawn_blocking(move || this.verify(&grant))
+            .await
+            .map_err(|_| {
+                PersonalError::Refused("could not complete local dispatch checks".into())
+            })?
+    }
+}
+
+impl LocalDispatch {
+    fn verify(&self, grant: &SecretaryGrant) -> Result<(), PersonalError> {
+        self.front
+            .primary()
+            .personal_readers_ready()
+            .map_err(|error| PersonalError::Refused(error.message))?;
+        self.front
+            .primary()
+            .personal_chair_is_local(&grant.committee, &grant.chair)
+            .map_err(|error| PersonalError::Refused(error.message))?;
+        if !self.peer.live()
+            || self
+                .front
+                .personal_actor(Some(self.peer.pid), &self.selector)
+                .as_ref()
+                .ok()
+                != Some(&grant.secretary)
+        {
+            return Err(PersonalError::Refused(
+                "the hosted secretary process changed".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+impl Front {
+    // A stored native owner alone can revive a stale session on other paths.
+    // Here require the running host's own process tree, even in fixture mode.
+    fn personal_actor(
+        &self,
+        peer: Option<u32>,
+        selector: &SessionSelector,
+    ) -> Result<SenatorName, IpcError> {
+        let denied = || {
+            IpcError::bad_request(
+                "personal work requires a verified live native session hosted on the control plane",
+            )
+        };
+        if crate::a2a_secretary::is_claimed(selector) {
+            return Err(denied());
+        }
+        let peer = peer.ok_or_else(denied)?;
+        let shared = self.primary();
+        let session = shared.resolve_with_activity(selector, false)?;
+        if !session.is_live()
+            || session.runtime == Runtime::Acp
+            || Shared::is_managed_acp(&session)
+            || !shared.native_session(&session)
+            || self.caller_session(Some(peer))?.is_none_or(|caller| {
+                caller.session_id != session.session_id || caller.senator != session.agent
+            })
+            || !self
+                .hosted_actor(&session.session_id, session.runtime)?
+                .is_some_and(|owner| owner.contains(peer, 64))
+        {
+            return Err(denied());
+        }
+        Ok(session.agent)
+    }
+
+    pub(super) async fn personal_work(
+        self: &Arc<Self>,
+        peer: Option<u32>,
+        request: Request,
+    ) -> Result<serde_json::Value, IpcError> {
+        use senate_core::personal::{LineState, Standing};
+        use senate_core::secretary_work::SecretaryWorkUpdate;
+        use serde_json::json;
+        let shared = self.primary();
+        if !shared.config.personal_dispatch.enabled {
+            return Err(IpcError::bad_request(
+                "personal dispatch is turned off on this Senate",
+            ));
+        }
+        let desk = shared
+            .personal
+            .as_ref()
+            .ok_or_else(|| IpcError::bad_request("personal work is local to the control plane"))?;
+        if let Some(error) = shared.order_run_refusal(&request) {
+            return Err(error);
+        }
+        let selector = approval_guard::session_selector(&request)
+            .filter(|_| approval_guard::requires_role_proof(&request))
+            .ok_or_else(|| IpcError::bad_request("personal work requires a session"))?;
+        let _binding = shared.session_bindings.read().await;
+        let process = peer
+            .and_then(|pid| kernel_process::inspect(pid).ok())
+            .and_then(|p| kernel_process::BoundProcess::capture(p.identity).ok())
+            .ok_or_else(|| IpcError::bad_request("cannot verify the dispatch caller"))?;
+        let actor = self.personal_actor(peer, selector)?;
+        let principal = shared.person_senator()?;
+        let work = |operation| SecretaryWorkRequest {
+            actor: actor.clone(),
+            principal: Some(principal.clone()),
+            operation,
+        };
+        let check = || {
+            if !process.live() || self.personal_actor(peer, selector)? != actor {
+                return Err(IpcError::bad_request("the hosted session changed"));
+            }
+            Ok(())
+        };
+        match &request {
+            Request::PersonalGrants { .. } => {
+                let mut grants = desk
+                    .receipts()
+                    .await
+                    .map_err(|_| IpcError::internal("cannot load personal receipts"))?;
+                grants.retain(|r| {
+                    r.grant.secretary == actor
+                        && r.line == LineState::Issued
+                        && r.standing == Standing::Unverified
+                        && r.bound < r.grant.max_requests
+                });
+                let mut operations = desk
+                    .dispatched()
+                    .await
+                    .map_err(|_| IpcError::internal("cannot load personal operations"))?;
+                operations.retain(|r| r.actor == actor);
+                let members = shared
+                    .api
+                    .secretary_work(&work(SecretaryWorkOp::Members))
+                    .await
+                    .map_err(server_error)?;
+                if !matches!(members, SecretaryWorkReply::Members { members, .. } if members.contains(&actor))
+                {
+                    return Err(IpcError::bad_request(
+                        "this session is not an appointed secretary",
+                    ));
+                }
+                check()?;
+                Ok(
+                    json!({"grants":grants,"operations":operations,"notice":"History only. These grants may have unused slots. Only dispatch checks current authority. A missing root means unknown. Retry only the recorded operation with identical inputs."}),
+                )
+            }
+            Request::PersonalDispatch {
+                intent, repeat_of, ..
+            } => {
+                let item = intent.item.clone();
+                let read = shared
+                    .api
+                    .secretary_work(&work(SecretaryWorkOp::Read {
+                        item: item.clone(),
+                        offset: 0,
+                    }))
+                    .await
+                    .map_err(server_error)?;
+                if !matches!(read,SecretaryWorkReply::History { item: found, .. } if found.id == item)
+                {
+                    return Err(IpcError::bad_request("cannot read this team item"));
+                }
+                let digest = intent.digest();
+                if let Some(previous) = repeat_of
+                    && !desk
+                        .dispatched()
+                        .await
+                        .map_err(|_| IpcError::internal("cannot load personal operations"))?
+                        .iter()
+                        .any(|r| {
+                            r.actor == actor
+                                && r.item == item
+                                && r.grant == intent.grant
+                                && r.digest == digest
+                                && r.operation == *previous
+                                && r.root.is_some()
+                                && *previous != intent.operation
+                        })
+                {
+                    return Err(IpcError::bad_request(
+                        "repeat_of must name a settled operation for this item, grant and text",
+                    ));
+                }
+                check()?;
+                let guard = LocalDispatch {
+                    front: self.clone(),
+                    selector: selector.clone(),
+                    peer: process.clone(),
+                };
+                let sent = match desk.dispatch(&actor, intent.clone(), Arc::new(guard)).await {
+                    Ok(sent) => sent,
+                    Err(PersonalError::Unknown(reason)) => {
+                        return Ok(json!({
+                            "operation": intent.operation, "result": "unknown", "reason": reason,
+                            "notice": "Retry only this operation ID with identical item, grant and text."
+                        }));
+                    }
+                    Err(e) => return Err(IpcError::bad_request(e.to_string())),
+                };
+                // A work item's source thread is immutable. Add a stable note so
+                // retries repair a missing link without duplicating the entry.
+                let link = SecretaryWorkOp::Change {
+                    item,
+                    id: sent.event.clone(),
+                    update: SecretaryWorkUpdate::Note {
+                        text: format!(
+                            "Dispatched {} to {} #{}",
+                            sent.operation, sent.committee, sent.root
+                        ),
+                    },
+                };
+                let linked = check().is_ok()
+                    && matches!(
+                        shared.api.secretary_work(&work(link)).await,
+                        Ok(SecretaryWorkReply::Saved { .. })
+                    );
+                Ok(
+                    json!({"operation":sent.operation,"receipt":sent,"linked":linked,"notice": if linked { "Dispatched and linked" } else { "Dispatch stands. Work item thread note missing or unconfirmed. Retry only this operation to repair." }}),
+                )
+            }
+            _ => Err(IpcError::bad_request("invalid personal operation")),
+        }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+    use senate_core::personal::{DispatchIntent, GrantBatch, PersonalPolicy};
+    use senate_core::{Principal, RosterConfig, SeatedAgent};
+    use senate_server::{Administration, Server, ServerConfig};
+
+    #[tokio::test]
+    async fn personal_dispatch_only_from_verified_host_to_own_team_item() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let home = dir.path();
+        senate_keystore::keychain::use_fake();
+        let alice: senate_core::Name = "alice".parse()?;
+        let actor = agent::session_name(Runtime::Codex, "secretary");
+        let other = agent::session_name(Runtime::Codex, "other");
+        let chair: SenatorName = "lead".parse()?;
+        let committee: CommitteeId = "alpha".parse()?;
+        let roster = RosterConfig {
+            speaker: None,
+            secretaries: Default::default(),
+            execution_proxies: Default::default(),
+            principals: vec![Principal::new(alice.clone())],
+            agents: [actor.clone(), other.clone(), chair.clone()]
+                .map(|s| SeatedAgent::new(s, alice.clone()))
+                .into(),
+        };
+        let server = Server::builder(
+            ServerConfig::new(roster, vec![]),
+            Arc::new(senate_log::MemoryStore::new()),
+        )
+        .with_administration(Administration::ServicesAndGovernance)
+        .local_person(alice.clone())
+        .personal_policy(PersonalPolicy {
+            enabled: true,
+            ..Default::default()
+        })
+        .start()
+        .await?;
+        let admin = server.admin().unwrap();
+        admin
+            .append(NewEvent::new(
+                committee.clone(),
+                Kind::Note,
+                Address::senator(&chair),
+                "ready",
+            ))
+            .await?;
+        admin.set_chair(&committee, chair.clone()).await?;
+        let routes = server.local_bridge.clone().unwrap();
+        let desk = routes.personal().unwrap().clone();
+        // Lose the first work-item note only. The dispatch must stand and
+        // an identical retry must repair exactly one link.
+        let fail_note = std::sync::atomic::AtomicBool::new(true);
+        let local: crate::client::LocalTransport = Arc::new(move |r| {
+            if let Some(body) = r.body().and_then(|b| b.as_bytes())
+                && let Ok(SecretaryWorkRequest {
+                    operation: SecretaryWorkOp::Change { .. },
+                    ..
+                }) = serde_json::from_slice(body)
+                && fail_note.swap(false, std::sync::atomic::Ordering::SeqCst)
+            {
+                return Box::pin(async {
+                    Ok(http::Response::builder()
+                        .status(503)
+                        .body(String::new())
+                        .unwrap()
+                        .into())
+                });
+            }
+            let routes = routes.clone();
+            Box::pin(async move { routes.send(r).await })
+        });
+        let front = Arc::new(
+            machines::tests::test_front_configured(home, "studio", Some(local), |c, config| {
+                config.token.clear();
+                config.personal_dispatch.enabled = true;
+                c.personal = Some(Arc::new(desk.clone()))
+            })
+            .await,
+        );
+        let (service, _listener) = crate::remote::Service::for_test(&home.join("remote")).await?;
+        front.publish_remote(service);
+        let shared = front.primary();
+        *lock(&shared.senate) = Some((
+            SenatePath::top("studio".parse()?)?,
+            People::new([alice.clone()]),
+        ));
+        for senator in [actor.clone(), other.clone()] {
+            shared
+                .api
+                .set_secretary_session(
+                    &"alice".parse()?,
+                    &SetSecretarySession {
+                        senator,
+                        appointed: true,
+                    },
+                )
+                .await
+                .unwrap();
+        }
+        let [grant, foreign] = [actor.clone(), other].map(|secretary| SecretaryGrant {
+            id: EventId::new(),
+            principal: alice.clone(),
+            secretary,
+            committee: committee.clone(),
+            chair: chair.clone(),
+            expires_at: chrono::Utc::now() + chrono::TimeDelta::hours(1),
+            max_requests: 3,
+            max_children: 0,
+        });
+        let foreign_id = foreign.id.clone();
+        for line in [grant.clone(), foreign] {
+            desk.issue(GrantBatch {
+                id: EventId::new(),
+                confirmed_at: chrono::Utc::now(),
+                lines: vec![line],
+            })
+            .await?;
+        }
+        let host = EventId::new();
+        shared.store.register_hosted_session(
+            &crate::state::SessionUpsert {
+                session_id: "secretary".into(),
+                cwd: home.into(),
+                git_root: None,
+                branch: None,
+                inferred_committee: None,
+                socket: None,
+                token: None,
+                claude_pid: None,
+                transcript_path: None,
+                ancestor_pids: vec![],
+                runtime: Runtime::Codex,
+                agent: actor.clone(),
+                agent_source: AgentSource::Session,
+            },
+            &host,
+            &committee,
+            crate::state::HostedRegistration {
+                review_mode: None,
+                cursor: None,
+                model: &Default::default(),
+                private_codex: true,
+                project: Default::default(),
+            },
+        )?;
+        let session = SessionSelector {
+            session_id: Some("secretary".into()),
+            claude_pid: None,
+        };
+        let list = Request::PersonalGrants {
+            session: session.clone(),
+        };
+        let pid = std::process::id();
+        let peer = Some(pid);
+        assert!(front.personal_work(peer, list.clone()).await.is_err());
+        let owner =
+            kernel_process::BoundProcess::capture(kernel_process::inspect(pid).unwrap().identity)
+                .unwrap();
+        shared
+            .store
+            .claim_native_process("secretary", &owner, false)?;
+        assert!(front.caller_session(peer).unwrap().is_some());
+        assert!(front.personal_work(peer, list.clone()).await.is_err());
+        let cx = home.join("cx").join(host.to_string());
+        std::fs::create_dir_all(&cx)?;
+        std::fs::write(cx.join("owner"), serde_json::to_vec(&owner)?)?;
+        let item = EventId::new();
+        let intent = DispatchIntent {
+            operation: EventId::new(),
+            item: item.clone(),
+            grant: grant.id.clone(),
+            body: "review for beta".into(),
+        };
+        let send = |intent| Request::PersonalDispatch {
+            session: session.clone(),
+            intent,
+            repeat_of: None,
+        };
+        for request in [list.clone(), send(intent.clone())] {
+            assert!(approval_guard::requires_role_proof(&request));
+            assert!(managed_acp::refusal(&request).is_some());
+            #[cfg(target_os = "macos")]
+            assert!(matches!(
+                ipc::proof_kind(&request),
+                Some((crate::mac_scope::ProofKind::Session, true))
+            ));
+            assert!(
+                front
+                    .node_up_call("node", request.clone(), true, false)
+                    .await
+                    .is_err()
+            );
+            assert!(!shared.dispatch(request.clone()).await.ok);
+            assert!(front.personal_work(None, request.clone()).await.is_err());
+            assert!(
+                front
+                    .personal_work(Some(u32::MAX), request.clone())
+                    .await
+                    .is_err()
+            );
+            shared
+                .store
+                .set_session_state("secretary", SessionState::Stale)?;
+            assert!(front.personal_work(peer, request).await.is_err());
+            shared
+                .store
+                .set_session_state("secretary", SessionState::Live)?;
+        }
+        assert!(!approval_guard::requires_role_proof(
+            &Request::SecretaryWork {
+                session: session.clone(),
+                principal: None,
+                operation: SecretaryWorkOp::Members
+            }
+        ));
+        for denied in [
+            SessionSelector::default(),
+            crate::a2a_secretary::selector(&actor),
+            SessionSelector {
+                session_id: Some(managed_acp::new_session_id()),
+                claude_pid: None,
+            },
+            SessionSelector {
+                session_id: Some(format!("{}test", companion::SESSION_PREFIX)),
+                claude_pid: None,
+            },
+        ] {
+            assert!(
+                front
+                    .personal_work(peer, Request::PersonalGrants { session: denied })
+                    .await
+                    .is_err()
+            );
+        }
+        let history = front.personal_work(peer, list.clone()).await.unwrap();
+        assert_eq!(history["grants"].as_array().unwrap().len(), 1);
+        assert!(!history.to_string().contains(&foreign_id.to_string()));
+        assert!(
+            front
+                .personal_work(peer, send(intent.clone()))
+                .await
+                .is_err()
+        );
+        assert!(desk.dispatched().await?.is_empty());
+        shared
+            .on_secretary_work(
+                &session,
+                None,
+                SecretaryWorkOp::Create {
+                    id: item.clone(),
+                    title: "review".into(),
+                    thread: None,
+                },
+            )
+            .await
+            .unwrap();
+        assert!(
+            front
+                .personal_work(
+                    peer,
+                    send(DispatchIntent {
+                        grant: foreign_id,
+                        ..intent.clone()
+                    })
+                )
+                .await
+                .is_err()
+        );
+        let blocked = front
+            .personal_work(peer, send(intent.clone()))
+            .await
+            .unwrap_err();
+        assert!(blocked.message.contains("chair"), "{blocked:?}");
+        let (_, _, chair_lock) = intake::tests::hosted_session(home, shared, &chair, &committee)?;
+        let guard = LocalDispatch {
+            front: front.clone(),
+            selector: session.clone(),
+            peer: owner.clone(),
+        };
+        guard.before_send(&grant).await?;
+        shared
+            .store
+            .set_session_state("secretary", SessionState::Stale)?;
+        assert!(
+            matches!(guard.before_send(&grant).await,Err(PersonalError::Refused(reason)) if reason.contains("process changed"))
+        );
+        shared
+            .store
+            .set_session_state("secretary", SessionState::Live)?;
+        let people = lock(&shared.senate).take();
+        let blocked = front
+            .personal_work(peer, send(intent.clone()))
+            .await
+            .unwrap_err();
+        assert!(blocked.message.contains("roster"), "{blocked:?}");
+        assert!(desk.dispatched().await?.is_empty());
+        *lock(&shared.senate) = people;
+        let missing = DispatchIntent {
+            item: EventId::new(),
+            ..intent.clone()
+        };
+        assert!(front.personal_work(peer, send(missing)).await.is_err());
+        assert!(desk.dispatched().await?.is_empty());
+        for (replay, linked) in [(false, false), (true, true), (true, true)] {
+            let response = front
+                .personal_work(peer, send(intent.clone()))
+                .await
+                .unwrap();
+            assert_eq!(response["receipt"]["replayed"], replay);
+            assert_eq!(response["receipt"]["committee"], "alpha");
+            assert_eq!(response["linked"], linked);
+            if !linked {
+                chair_lock.unlock()?;
+                assert!(
+                    response["notice"]
+                        .as_str()
+                        .unwrap()
+                        .contains("Dispatch stands")
+                );
+            }
+        }
+        chair_lock.lock()?;
+        let again = |body: String| Request::PersonalDispatch {
+            session: session.clone(),
+            repeat_of: Some(intent.operation.clone()),
+            intent: DispatchIntent {
+                operation: EventId::new(),
+                body,
+                ..intent.clone()
+            },
+        };
+        assert!(
+            front
+                .personal_work(peer, again("different".into()))
+                .await
+                .is_err()
+        );
+        let read = shared
+            .on_secretary_work(&session, None, SecretaryWorkOp::Read { item, offset: 0 })
+            .await
+            .unwrap();
+        assert!(matches!(read,SecretaryWorkReply::History { entries,.. } if entries.len()==1));
+        front
+            .personal_work(peer, again(intent.body.clone()))
+            .await
+            .unwrap();
+        assert_eq!(desk.dispatched().await?.len(), 2);
+        shared
+            .api
+            .set_secretary_session(
+                &"alice".parse()?,
+                &SetSecretarySession {
+                    senator: actor,
+                    appointed: false,
+                },
+            )
+            .await
+            .unwrap();
+        assert!(front.personal_work(peer, list).await.is_err());
+        assert!(front.personal_work(peer, send(intent)).await.is_err());
+        server.shutdown().await?;
         Ok(())
     }
 }

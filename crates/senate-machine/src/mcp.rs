@@ -1262,6 +1262,21 @@ pub struct CheckpointParams {
     pub push: bool,
 }
 
+/// Require the hosting daemon's explicit preflight before running Git.
+/// The push precedes the snapshot so the log records its actual result.
+pub(crate) async fn push_handoff(bound: BoundReply) -> Result<Result<String, String>, String> {
+    if bound.committee.is_none() {
+        return Err("Join a committee before pushing a handoff".into());
+    }
+    if !bound.push_allowed {
+        return Err("Handoff unavailable for personal work or unverified provenance. Ask the person to push or use a session with no personal work.".into());
+    }
+    let cwd = bound
+        .cwd
+        .ok_or("The daemon did not report the session's working directory")?;
+    Ok(crate::checkpoint::push(&cwd).await)
+}
+
 fn render_checkpoint(reply: &CheckpointReply, push: bool, locale: Locale) -> String {
     let short = senate_core::continuity::short_commit(&reply.commit);
     let seq = reply.posted.seq;
@@ -4261,8 +4276,16 @@ impl SenateMcp {
         params: Parameters<secretary_work::SecretaryWorkParams>,
     ) -> Result<String, String> {
         let request = params.0.request(self.selector.clone())?;
-        let reply: senate_core::secretary_work::SecretaryWorkReply =
-            self.call_appending(&request).await?;
+        if matches!(request, Request::SecretaryWork { .. }) {
+            let reply: senate_core::secretary_work::SecretaryWorkReply =
+                self.call_appending(&request).await?;
+            return serde_json::to_string_pretty(&reply).map_err(|e| e.to_string());
+        }
+        let reply: serde_json::Value = self.call_appending(&request).await.map_err(|error| {
+            if let Request::PersonalDispatch { intent, .. } = &request {
+                format!("Attempted operation {}: {error}. If the result is unknown, retry only this ID with the identical item, grant and text.", intent.operation)
+            } else { error }
+        })?;
         serde_json::to_string_pretty(&reply).map_err(|e| e.to_string())
     }
 
@@ -4279,13 +4302,7 @@ impl SenateMcp {
                 })
                 .await
                 .map_err(|error| describe(error, self.locale))?;
-            if bound.committee.is_none() {
-                return Err("Join a committee before pushing a handoff".into());
-            }
-            Some(match bound.cwd {
-                Some(cwd) => crate::checkpoint::push(&cwd).await,
-                None => Err("The daemon did not report the session's working directory".into()),
-            })
+            Some(push_handoff(bound).await?)
         } else {
             None
         };

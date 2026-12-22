@@ -226,6 +226,28 @@ list, claim, submit, and fail delegated Senate intelligent tasks
 (`SemanticTriage`, `RouteSelection`, `MemoryDigest`, `BriefTop`,
 `AgreementCheck`, `OfflineCover`).
 
+Personal dispatch is off by default. Only a verified native secretary hosted
+on the control plane can use `secretary_work(action="list_grants")` or
+`action="dispatch"`. The list shows the caller's grant and operation history.
+Only the kernel can confirm current authority. Dispatch takes a readable team
+item, a grant ID and the full request text. The grant fixes the committee
+and chair. The local socket passes the verified actor to an in-process desk.
+No personal dispatch API exists on the node or HTTP transports.
+
+Keep the same `id`, item, grant and exact text across retries. If the first
+call omitted `id`, omitting it again derives the same operation. Check
+`list_grants` after losing a reply. An operation with no recorded root may
+already have sent its request. A second ID cannot take another slot for the
+same unsettled work. To deliberately repeat a settled task, set `repeat_of`
+to its operation ID. A retry repairs a missing thread note on the work item.
+
+A personal request or its delegated child confers no action approval.
+The hosting daemon remembers handover provenance across queue pruning and
+restarts. It refuses checkpoint pushes for personal work or unverifiable
+parentage. Ordinary checkpoints remain available. This check covers Senate's
+Git handoff only. External shells, Git credentials and deployment tools need
+independent enforcement before use outside isolated fixtures.
+
 #### Replies to personal dispatches
 
 With personal dispatch enabled, the local bridge follows the original

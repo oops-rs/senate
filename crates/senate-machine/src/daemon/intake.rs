@@ -1571,7 +1571,7 @@ impl Shared {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     mod personal_replies;
     use super::super::delivery::{DIALOGUE_HOLD_CAP, DIALOGUE_QUIET, DIALOGUE_TYPING};
     use super::*;
@@ -2623,7 +2623,7 @@ mod tests {
         Ok(())
     }
 
-    fn hosted_session(
+    pub(in crate::daemon) fn hosted_session(
         home: &Path,
         shared: &Shared,
         agent: &SenatorName,
@@ -3539,6 +3539,14 @@ mod tests {
                         "{moment} hook={hook} child={child}"
                     );
                     if moment == "live" {
+                        assert_eq!(
+                            shared.store.handoff_origins(&agent)?,
+                            vec![(
+                                c.clone(),
+                                if child { Seq(1) } else { event.seq },
+                                root.to_string()
+                            )]
+                        );
                         // One handoff already happened. Revoke cannot retract it.
                         revoke();
                         assert_eq!(

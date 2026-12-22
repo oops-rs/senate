@@ -3985,8 +3985,19 @@ async fn personal_reader_gate_rechecks_pairings_and_replaced_tunnels() {
     })
     .await
     .unwrap();
+    struct Readers(Arc<Shared>);
+    #[async_trait::async_trait]
+    impl senate_core::personal::DispatchCheck for Readers {
+        async fn before_send(
+            &self,
+            _: &SecretaryGrant,
+        ) -> Result<(), senate_core::personal::PersonalError> {
+            self.0
+                .personal_readers_ready()
+                .map_err(|error| senate_core::personal::PersonalError::Refused(error.message))
+        }
+    }
     let dispatch = async || {
-        check()?;
         desk.dispatch(
             &secretary,
             DispatchIntent {
@@ -3995,9 +4006,10 @@ async fn personal_reader_gate_rechecks_pairings_and_replaced_tunnels() {
                 grant: grant.id.clone(),
                 body: "review".into(),
             },
+            Arc::new(Readers(shared.clone())),
         )
         .await
-        .unwrap();
+        .map_err(|e| IpcError::bad_request(e.to_string()))?;
         Ok::<_, IpcError>(())
     };
     let (device, _) = service

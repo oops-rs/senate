@@ -2950,6 +2950,16 @@ pub enum Request {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         set: Option<Vec<SenatorName>>,
     },
+    /// Local socket only. The session supplies neither an actor nor a destination.
+    PersonalGrants {
+        session: SessionSelector,
+    },
+    PersonalDispatch {
+        session: SessionSelector,
+        intent: senate_core::personal::DispatchIntent,
+        #[serde(default)]
+        repeat_of: Option<EventId>,
+    },
     /// Explicit team work as this session, or as the person without a selector.
     SecretaryWork {
         session: SessionSelector,
@@ -4587,6 +4597,9 @@ pub struct OpenCommitteeReply {
 /// The committee a session is bound to, if any.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BoundReply {
+    /// Older daemons cannot prove a handoff is safe.
+    #[serde(default)]
+    pub push_allowed: bool,
     pub session_id: String,
     #[serde(default)]
     pub committee: Option<CommitteeId>,
@@ -5043,6 +5056,12 @@ pub enum ClientError {
 #[cfg(target_os = "macos")]
 pub(crate) fn proof_kind(request: &Request) -> Option<(crate::mac_scope::ProofKind, bool)> {
     use crate::mac_scope::ProofKind;
+    if matches!(
+        request,
+        Request::PersonalDispatch { .. } | Request::PersonalGrants { .. }
+    ) {
+        return Some((ProofKind::Session, true));
+    }
     if crate::daemon::approval_guard::request_effect(request).requires_operator()
         || crate::daemon::approval_guard::person_only(request).is_some()
         || crate::daemon::approval_guard::operator_only(request)

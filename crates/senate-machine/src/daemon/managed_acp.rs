@@ -391,7 +391,7 @@ pub(super) fn refusal(request: &Request) -> Option<IpcError> {
         | Request::SpeakerUnseat { .. }
         | Request::SetChair { .. }
         | Request::Secretaries { .. }
-        | Request::SecretaryWork { .. }
+        | Request::PersonalDispatch { .. } | Request::PersonalGrants { .. } | Request::SecretaryWork { .. }
         | Request::SecretaryCover { .. }
         | Request::DeskOpenCommittee { .. }
         | Request::DeskSessionItem { .. }

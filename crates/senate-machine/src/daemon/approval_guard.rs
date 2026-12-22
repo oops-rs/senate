@@ -553,6 +553,8 @@ pub(crate) fn request_effect(request: &Request) -> RequestEffect {
         | Request::ChairCover { .. }
         | Request::SecretaryCover { .. }
         | Request::ChairEscalate { .. }
+        | Request::PersonalDispatch { .. }
+        | Request::PersonalGrants { .. }
         | Request::SecretaryWork { .. }
         | Request::Approvals
         | Request::SeatGrants { .. }
@@ -873,7 +875,9 @@ pub(crate) fn operator_only(request: &Request) -> bool {
 pub(super) fn requires_role_proof(request: &Request) -> bool {
     matches!(
         request,
-        Request::Spawn { .. }
+        Request::PersonalGrants { .. }
+            | Request::PersonalDispatch { .. }
+            | Request::Spawn { .. }
             | Request::Restore { .. }
             | Request::Stop { .. }
             | Request::DeskOpenCommittee { .. }

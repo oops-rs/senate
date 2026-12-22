@@ -153,6 +153,7 @@ async fn personal_replies_survive_hibernation_push_restart_hook_and_revocation()
                 grant: grant.id.clone(),
                 body: "review".into(),
             },
+            Arc::new(Allow),
         )
         .await?;
     assert!(shared.store.begin_hibernation(&session, &host)?);
@@ -286,4 +287,16 @@ async fn personal_replies_survive_hibernation_push_restart_hook_and_revocation()
     );
     server.shutdown().await?;
     Ok(())
+}
+
+struct Allow;
+
+#[async_trait::async_trait]
+impl senate_core::personal::DispatchCheck for Allow {
+    async fn before_send(
+        &self,
+        _: &SecretaryGrant,
+    ) -> Result<(), senate_core::personal::PersonalError> {
+        Ok(())
+    }
 }

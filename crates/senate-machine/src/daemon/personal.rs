@@ -392,6 +392,7 @@ mod tests {
             &self,
             _: &SenatorName,
             _: DispatchIntent,
+            _: Arc<dyn senate_core::personal::DispatchCheck>,
         ) -> Result<DispatchReceipt, PersonalError> {
             unreachable!()
         }
