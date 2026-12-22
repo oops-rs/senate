@@ -205,11 +205,18 @@ impl Front {
             return shared.resume_chair_rollout(&scope).await;
         }
         if current.joints != reviewed.joints
+            || current.chairs.len() != reviewed.chairs.len()
             || current
                 .chairs
                 .iter()
-                .map(|c| &c.committee)
-                .ne(reviewed.chairs.iter().map(|c| &c.committee))
+                .zip(&reviewed.chairs)
+                .any(|(now, shown)| {
+                    now.committee != shown.committee
+                        || (!current.pending
+                            && (now.state() != shown.state()
+                                || now.source != shown.source
+                                || now.secretaries != shown.secretaries))
+                })
         {
             return Err(IpcError::bad_request(
                 "Chair list changed. Review again / 主席清单有变，请重新确认",

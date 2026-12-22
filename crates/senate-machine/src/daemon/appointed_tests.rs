@@ -689,7 +689,7 @@ async fn appointed_queue_posts_the_first_task_once() -> anyhow::Result<()> {
 }
 
 #[tokio::test]
-async fn appointed_review_blocks_old_clients_and_skips_changed_chairs() {
+async fn appointed_review_blocks_old_clients_and_requires_a_fresh_list_for_changed_chairs() {
     let dir = tempfile::tempdir().unwrap();
     let (server, front) = rig(dir.path(), Arc::new(senate_log::MemoryStore::new())).await;
     let shared = front.primary();
@@ -723,8 +723,9 @@ async fn appointed_review_blocks_old_clients_and_skips_changed_chairs() {
     drop(legacy);
     set("next").await;
     let reply = front.confirmed_chair_action(true, &request).await.unwrap();
-    assert!(reply.ok, "{:?}", reply.error);
-    assert_eq!(reply.result, Some(serde_json::json!(["studio"])));
+    assert!(!reply.ok);
+    assert!(reply.error.unwrap().message.contains("Chair list changed"));
+    assert!(!front.requires_appointed_reader());
     let info = shared.verified_chair_info(&project()).await.unwrap();
     assert_eq!(info.chair, Some(agent("next")));
     assert!(info.appointment().is_none());
@@ -734,6 +735,17 @@ async fn appointed_review_blocks_old_clients_and_skips_changed_chairs() {
             .await
             .unwrap()
             .ok
+    );
+    enable(&front).await;
+    assert_eq!(
+        shared
+            .verified_chair_info(&project())
+            .await
+            .unwrap()
+            .appointment()
+            .unwrap()
+            .chair,
+        agent("next")
     );
     server.shutdown().await.unwrap();
 }
@@ -1768,5 +1780,50 @@ async fn appointed_new_committee_records_the_check() -> anyhow::Result<()> {
         check_presence(shared, &committee, verified).await?;
         server.shutdown().await?;
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn appointed_review_detects_a_new_term_for_the_same_name_and_an_added_secretary()
+-> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (server, front) = rig(dir.path(), Arc::new(senate_log::MemoryStore::new())).await;
+    let shared = front.primary();
+    server
+        .admin()
+        .unwrap()
+        .set_appointed_authority(true)
+        .await?;
+    shared.verified_me().await?;
+    let first = appoint(shared, "lead").await;
+    let reviewed = front.chair_review().await?;
+    appoint(shared, "next").await;
+    assert_ne!(appoint(shared, "lead").await, first);
+    let stale = |reviewed| Request::Personal(ipc::PersonalRequest::EnableChairs { reviewed });
+    let reply = front
+        .confirmed_chair_action(true, &stale(reviewed))
+        .await
+        .unwrap();
+    assert!(reply.error.unwrap().message.contains("Chair list changed"));
+    let reviewed = front.chair_review().await?;
+    shared
+        .personal
+        .as_ref()
+        .unwrap()
+        .set_secretary_scope(senate_core::api::SetSecretaryScope {
+            id: EventId::new(),
+            secretary: agent("worker"),
+            committees: vec![project()],
+            expected: Some(Default::default()),
+            acted_by: None,
+            unverified: false,
+        })
+        .await?;
+    let reply = front
+        .confirmed_chair_action(true, &stale(reviewed))
+        .await
+        .unwrap();
+    assert!(reply.error.unwrap().message.contains("Chair list changed"));
+    server.shutdown().await?;
     Ok(())
 }
