@@ -103,7 +103,6 @@ pub struct ConfigSettings {
     pub profiles: Vec<ProfileSettings>,
     // `[security]`. `None`: the platform's default (on, on macOS).
     pub user_presence_auth: Option<bool>,
-    pub trusted_terminals: Vec<TrustedTerminalSettings>,
     // `[local]`: this machine hosts its own Senate.
     pub local_enabled: bool,
     pub local_name: Option<String>,
@@ -152,13 +151,6 @@ pub struct ProfileSettings {
     /// `ask`, `auto_edits`, `allow_all` or `read_only`.
     pub permission_mode: Option<String>,
     pub trust_senate_tools: bool,
-}
-
-/// `[[security.trusted_terminals]]`.
-#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
-pub struct TrustedTerminalSettings {
-    pub identifier: String,
-    pub team: Option<String>,
 }
 
 /// `senate.toml` of the Senate home `home`.
@@ -364,15 +356,6 @@ fn settings(config: &BridgeConfig, hosted: &Hosted, extras: &Extras) -> ConfigSe
             .map(|(name, p)| profile(name, p))
             .collect(),
         user_presence_auth: config.security.user_presence_auth,
-        trusted_terminals: config
-            .security
-            .trusted_terminals
-            .iter()
-            .map(|t| TrustedTerminalSettings {
-                identifier: t.identifier.clone(),
-                team: t.team.clone(),
-            })
-            .collect(),
         local_enabled: local.is_some(),
         local_name: local
             .as_ref()
@@ -452,22 +435,6 @@ fn list(items: &[String]) -> Option<toml::Value> {
 
 /// Every key Settings edits outside `[profiles.*]` and `[local]`.
 fn entries(s: &ConfigSettings) -> Vec<Entry> {
-    let terminals = s
-        .trusted_terminals
-        .iter()
-        .filter(|t| !t.identifier.trim().is_empty())
-        .map(|t| {
-            let mut table = toml::Table::new();
-            table.insert(
-                "identifier".into(),
-                toml::Value::String(t.identifier.trim().into()),
-            );
-            if let Some(team) = opt_text(&t.team) {
-                table.insert("team".into(), team);
-            }
-            toml::Value::Table(table)
-        })
-        .collect();
     vec![
         key(&["server_url"], text(&s.server_url)),
         key(&["token"], text(&s.token)),
@@ -512,10 +479,6 @@ fn entries(s: &ConfigSettings) -> Vec<Entry> {
         key(
             &["security", "user_presence_auth"],
             s.user_presence_auth.and_then(flag),
-        ),
-        key(
-            &["security", "trusted_terminals"],
-            Some(toml::Value::Array(terminals)),
         ),
         key(&["remote", "machine_name"], opt_text(&s.machine_name)),
         key(&["chair", "orchestrator"], flag(s.chair_orchestrator)),
@@ -701,7 +664,6 @@ fn empty() -> ConfigSettings {
         review_mode_agy: None,
         profiles: Vec::new(),
         user_presence_auth: None,
-        trusted_terminals: Vec::new(),
         local_enabled: false,
         local_name: None,
         local_speaker: None,
@@ -1087,10 +1049,6 @@ note = "Independent diff review."
         let mut s = doc.settings.clone().unwrap();
         s.brief_chars = 4_000;
         s.user_presence_auth = Some(true);
-        s.trusted_terminals = vec![TrustedTerminalSettings {
-            identifier: "com.vandyke.SecureCRT".into(),
-            team: None,
-        }];
         save_bridge_config(home.clone(), doc.revision, s).unwrap();
         let text = on_disk(&home);
         assert!(
@@ -1100,13 +1058,11 @@ note = "Independent diff review."
         let config = BridgeConfig::load(&Path::new(&home).join("senate.toml")).unwrap();
         assert!(config.security.unsafe_allow_mixed_app);
         assert_eq!(config.security.user_presence_auth, Some(true));
-        assert_eq!(config.security.trusted_terminals.len(), 1);
         assert_eq!(config.brief_chars, 4_000);
 
         let doc = load_bridge_config(home.clone()).unwrap();
         let mut s = doc.settings.clone().unwrap();
         s.user_presence_auth = None;
-        s.trusted_terminals.clear();
         save_bridge_config(home.clone(), doc.revision, s).unwrap();
         let config = BridgeConfig::load(&Path::new(&home).join("senate.toml")).unwrap();
         assert!(config.security.unsafe_allow_mixed_app, "{}", on_disk(&home));

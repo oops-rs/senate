@@ -10,8 +10,9 @@ this threat model.
 
 ## Routine commands
 
-Keep the routine CLI flow for Ghostty, Terminal, iTerm, tmux, SSH, and the
-terminal attach viewer for routine operations. The viewer sends input to the host. Commands executed
+Keep the routine CLI flow for every terminal app, tmux, SSH and the terminal
+attach viewer. Senate keeps no list of terminals and does not check which app or
+signature a terminal has. The viewer sends input to the host. Commands executed
 inside the terminal still have the host's lineage. The paired-machine transport
 keeps its own authentication and operation allowlist.
 
@@ -45,11 +46,13 @@ keeps its own authentication and operation allowlist.
 
 Lineage covers processes born in the hosted scope. An independent system
 scheduler or a person-owned server can start a process in its own scope. On
-macOS, operator receipts additionally require a known signed terminal,
-verified system SSH process, or the pinned Senate app. This removes generic
-launch jobs from the eligible set. An eligible terminal or multiplexer may
-still act on input from another process. Native agents and shared app servers
-are also advisory at this layer. The signed user-presence path is the control
+macOS the daemon also refuses a request when an AI agent app (ChatGPT and its
+Codex, Claude for desktop) is responsible for it, also after the process has
+left that app's tree. Any other origin on this Mac counts as the person's for
+routine commands: a terminal app of any make, a multiplexer, and also a launch
+job. An agent that starts a launch job, or types into the person's terminal,
+therefore passes this layer. Native agents and shared app servers are also
+advisory at this layer. The signed user-presence path is the control
 for Speaker-level operations. User-writable transcript files
 retain their filesystem access policy. Routine IPC reads and routine person
 commands—including timelines, history, search, committee threads, session
@@ -75,7 +78,7 @@ and toggleable via `senate desk unsafe`); and `senated` startup logs,
 
 | Policy target | Hosted lineage | Routine caller checks | Speaker-level requests | Hooks |
 | --- | --- | --- | --- | --- |
-| macOS GUI login (`user_presence_auth = true`) | Inherited across reparenting | Signed origin plus ancestry. Person-owned deputies remain possible. | LocalAuthentication or explicit action by the pinned app | Verified process binding and native role reauthorization |
+| macOS GUI login (`user_presence_auth = true`) | Inherited across reparenting | Hosted coalition, agent app and ancestry checks. Person-owned deputies remain possible. | LocalAuthentication or explicit action by the pinned app | Verified process binding and native role reauthorization |
 | macOS SSH or headless (`user_presence_auth = true`) | Inherited across reparenting | Known system SSH remains eligible for reads | Refused without an interactive local path | Verified process binding and native role reauthorization |
 | Headless / `[security] user_presence_auth = false` (macOS, Linux, Windows) | Platform scope (`mac_scope`, cgroup v2, or Windows Job Object) | Platform scope plus `refuse_agent_caller` ancestry (including SSH outside agent trees) | Permitted outside coding-agent trees without OS prompt (warned) | Verified process binding and native role reauthorization |
 | Linux/WSL with protected scope (`user_presence_auth = true`) | Inherited inside cgroup | Scoped process handle plus advisory ancestry | Refused | Privileged claims require a verified process |
@@ -92,9 +95,8 @@ under a root sshd. macOS withholds their process details from the user
 (EPERM), so the user's verified chain ends below them, as it does at a
 reparenting. The SSH check also looks at the process just above that chain.
 
-When the daemon refuses a proof it answers with the stage (hosted agent, no
-trusted origin with the responsible app's path, identifier and team,
-unreadable process) and logs it at WARN. The CLI names the stage (no signing
+When the daemon refuses a proof it answers with the stage (hosted agent,
+agent app with its path, identifier and team, unreadable process) and logs it at WARN. The CLI names the stage (no signing
 team, service lookup, the daemon's code requirement, timeout, refusal) and
 does not send a request that needs a proof without one.
 
@@ -145,8 +147,8 @@ the existing thread before publishing it.
 
 ## Speaker-level requests
 
-A command from the person's own terminal (a shell under Terminal, Ghostty or
-iTerm2 outside any Senate-hosted coalition) needs no authentication prompt and
+A command from the person's own terminal (a shell in any terminal app,
+outside any Senate-hosted coalition) needs no authentication prompt and
 no in-app confirmation unless it is Speaker-level.
 
 Speaker-level operations keep the local authentication prompt: acting with the
@@ -434,9 +436,8 @@ the proposal once, and rechecks the process before committing it.
 
 - Without a protected lifetime label, reparenting removes the ancestry signal.
   Writable migration controls or clearing labels on host exit defeat it again.
-- Remove the signed-origin check and separate launch jobs can qualify for
-  routine receipts. Remove OS authentication and any eligible terminal acting
-  for another process can request sensitive powers. Remove the code pin and an
+- Separate launch jobs qualify for routine receipts. Remove OS authentication
+  and any process outside the agent checks can request sensitive powers. Remove the code pin and an
   alternative binary signed with the same key can respond to the queue. Remove
   exact one-time binding and an approval can authorize a different action.
 - Without process-generation ownership, session IDs and aliases become usable

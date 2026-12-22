@@ -554,8 +554,6 @@ struct GovernanceSettings: View {
     @State private var requireApprovalTouch = false
     @State private var updatingSecurity = false
     @State private var securityNotice: String?
-    @State private var terminalID = ""
-    @State private var terminalTeam = ""
 
     var body: some View {
         Form {
@@ -598,40 +596,10 @@ struct GovernanceSettings: View {
                         Text(verbatim: L("config.presence"))
                         Text(verbatim: L("config.presence_help"))
                     }
-                    ForEach(Array((editor.draft?.trustedTerminals ?? []).enumerated()), id: \.offset) { index, terminal in
-                        HStack {
-                            Image(systemName: "terminal").foregroundStyle(.secondary)
-                            Text(verbatim: terminal.identifier)
-                            if let team = terminal.team {
-                                Text(verbatim: team).foregroundStyle(.secondary)
-                            }
-                            Spacer()
-                            Button {
-                                editor.draft?.trustedTerminals.remove(at: index)
-                            } label: {
-                                Image(systemName: "minus.circle.fill")
-                                    .foregroundStyle(.secondary)
-                                    .frame(width: 24, height: 24)
-                                    .contentShape(Rectangle())
-                            }
-                            .buttonStyle(.borderless)
-                            .help(L("config.remove"))
-                            .accessibilityLabel(L("config.remove"))
-                        }
-                    }
-                    HStack {
-                        TextField(L("config.terminal_id"), text: $terminalID, prompt: Text(verbatim: "com.vandyke.SecureCRT"))
-                            .labelsHidden()
-                        TextField(L("config.terminal_team"), text: $terminalTeam, prompt: Text(verbatim: L("config.terminal_team")))
-                            .labelsHidden()
-                            .frame(width: 140)
-                        Button(L("config.add")) { addTerminal() }
-                            .disabled(terminalID.trimmingCharacters(in: .whitespaces).isEmpty)
-                    }
                 } header: {
                     Text(verbatim: L("config.presence_section"))
                 } footer: {
-                    Text(verbatim: "\(L("config.terminals_help")) \(LFallback("config.saved_with_save", "Saved to senate.toml when you click Save."))")
+                    Text(verbatim: LFallback("config.saved_with_save", "Saved to senate.toml when you click Save."))
                 }
                 Section {
                     Toggle(isOn: editor.binding(\.localEnabled, default: false)) {
@@ -681,15 +649,6 @@ struct GovernanceSettings: View {
                 securityNotice = security.notice
             }
         }
-    }
-
-    private func addTerminal() {
-        let id = terminalID.trimmingCharacters(in: .whitespaces)
-        let team = terminalTeam.trimmingCharacters(in: .whitespaces)
-        guard !id.isEmpty else { return }
-        editor.draft?.trustedTerminals.append(TrustedTerminalSettings(identifier: id, team: team.isEmpty ? nil : team))
-        terminalID = ""
-        terminalTeam = ""
     }
 
     /// Turning in-person confirmation off is itself confirmed in person.

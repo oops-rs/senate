@@ -1518,10 +1518,6 @@ pub mod macos {
         })
     }
 
-    pub(crate) fn signed_app(pid: u32) -> bool {
-        requirement(APP_IDENTIFIER).is_some_and(|rule| guest_hash(None, pid, &rule).is_some())
-    }
-
     pub(crate) fn signed_daemon(pid: u32) -> bool {
         requirement(DAEMON_IDENTIFIER).is_some_and(|rule| guest_hash(None, pid, &rule).is_some())
     }

@@ -282,7 +282,7 @@ the live log. Everything in `senate.toml` is edited there too, saved with
 Save (⌘S) and Revert so a half-typed address never reaches the file:
 General (connection, language, committees, `senate watch`), Sessions
 (lifecycle, branches, worktrees, agent defaults), Profiles (launch
-profiles), Governance (in-person confirmation, trusted terminals, the
+profiles), Governance (in-person confirmation, the
 Speaker's desk) and Advanced (risky switches, this Mac's own Senate, and the
 file as text). The core (`config_edit.rs`) checks a save the way the daemon
 reads the file, writes only the keys that changed (comments, seats and

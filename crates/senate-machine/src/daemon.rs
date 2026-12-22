@@ -1410,7 +1410,7 @@ async fn start_bridge(
     }
     #[cfg(target_os = "macos")]
     let scope = crate::app_confirmation::code_identity().then(|| {
-        crate::mac_scope::Scope::start(paths.home(), &config.security)
+        crate::mac_scope::Scope::start(paths.home())
             .map_err(|error| {
                 tracing::warn!(%error, "macOS person requests and protected hosting are unavailable");
             })

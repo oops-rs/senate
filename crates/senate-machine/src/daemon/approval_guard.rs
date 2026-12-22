@@ -1,13 +1,13 @@
 //! Caller checks for person-only IPC and app-confirmed operations.
 //!
 //! On macOS, operator IPC requires a per-request Mach proof of process
-//! generation, an eligible signed origin, and an unblocked coalition.
+//! generation, an unblocked coalition, and no agent app responsible for it.
 //! Linux/WSL with provisioned cgroups check membership using a stable socket
 //! peer handle. Inherited membership survives reparenting.
 //!
 //! A kernel ancestry walk additionally rejects recorded runtimes, hosts,
 //! the daemon and named coding runtimes. Native detached agents, shared
-//! Codex backends outside protected scopes, and eligible terminal deputies
+//! Codex backends outside protected scopes, launch jobs and terminal deputies
 //! can pass routine checks. Linux and WSL advertise an
 //! advisory guard when protected scopes are unavailable.
 //!
@@ -1276,21 +1276,13 @@ impl Front {
         let requester = requester_pid.map_or_else(
             || "unidentified process".to_owned(),
             |pid| {
-                let program = kernel_process::ancestors(pid, DEPTH)
-                    .unwrap_or_default()
+                // The app it comes from, for the person to recognize.
+                let program = [crate::mac_scope::responsible_for(pid), Some(pid)]
                     .into_iter()
-                    .filter_map(|process| kernel_process::executable(process.pid).ok())
-                    .find_map(|path| {
-                        let name = path.file_name()?.to_str()?;
-                        matches!(name, "tmux" | "screen" | "Terminal" | "iTerm2" | "ghostty")
-                            .then(|| name.to_owned())
-                    })
-                    .or_else(|| {
-                        kernel_process::executable(pid)
-                            .ok()?
-                            .file_name()?
-                            .to_str()
-                            .map(str::to_owned)
+                    .flatten()
+                    .find_map(|pid| {
+                        let path = kernel_process::executable(pid).ok()?;
+                        Some(path.file_name()?.to_str()?.to_owned())
                     })
                     .unwrap_or_else(|| "process".to_owned());
                 let program: String = program

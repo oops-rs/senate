@@ -542,19 +542,6 @@ impl HooksConfig {
     }
 }
 
-/// An extra macOS terminal application allowed under `[security].trusted_terminals`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TrustedTerminal {
-    /// macOS code-signing bundle identifier (e.g. `"com.vandyke.SecureCRT"`).
-    pub identifier: String,
-    /// Optional Apple Developer Team ID (`subject.OU`). When set, the app must
-    /// satisfy a Developer ID code signature for both `identifier` and `team`.
-    /// When omitted, any app with the matching signing `identifier` is accepted
-    /// (for ad-hoc or unsigned terminals such as Alacritty).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub team: Option<String>,
-}
-
 /// `[update] mode`: how far this machine goes on its own with a new
 /// Senate release. Ordered `Off < Notify < Auto`.
 #[derive(
@@ -671,10 +658,6 @@ pub struct SecurityConfig {
     /// Windows.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub user_presence_auth: Option<bool>,
-    /// Additional macOS terminal applications trusted as operator shell origins
-    /// alongside the built-in signed terminals.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub trusted_terminals: Vec<TrustedTerminal>,
     /// UNSAFE, macOS, for developing Senate: let official (Developer ID)
     /// and `self-built` binaries talk to each other, so a locally built
     /// `senated` or `senate` can be tried with the installed `Senate.app`
@@ -691,9 +674,7 @@ pub struct SecurityConfig {
 
 impl SecurityConfig {
     pub fn is_empty(&self) -> bool {
-        self.user_presence_auth.is_none()
-            && self.trusted_terminals.is_empty()
-            && !self.unsafe_allow_mixed_app
+        self.user_presence_auth.is_none() && !self.unsafe_allow_mixed_app
     }
 
     /// Effective `user_presence_auth` setting on the current OS (`true` on
@@ -2577,8 +2558,10 @@ note = "Use for diagnosis."
         assert!(!BridgeConfig::unsafe_allow_mixed_app_at(&file));
     }
 
+    /// Releases up to 0.40 had a list of allowed terminals. A file that still
+    /// has one loads, and the list does nothing.
     #[test]
-    fn security_trusted_terminals_round_trip() {
+    fn a_leftover_trusted_terminals_list_is_ignored() {
         let cfg: BridgeConfig = toml::from_str(
             r#"
 server_url = "http://x"
@@ -2586,27 +2569,16 @@ token = "t"
 person = "a"
 
 [security]
-trusted_terminals = [
-  { identifier = "com.vandyke.SecureCRT" },
-  { identifier = "com.github.wez.wezterm", team = "TEAM123456" },
-]
+user_presence_auth = true
+trusted_terminals = [{ identifier = "com.example.Terminal", team = "TEAM123456" }]
 "#,
         )
         .unwrap();
-        assert!(!cfg.security.is_empty());
-        assert_eq!(cfg.security.trusted_terminals.len(), 2);
         assert_eq!(
-            cfg.security.trusted_terminals[0],
-            TrustedTerminal {
-                identifier: "com.vandyke.SecureCRT".into(),
-                team: None,
-            }
-        );
-        assert_eq!(
-            cfg.security.trusted_terminals[1],
-            TrustedTerminal {
-                identifier: "com.github.wez.wezterm".into(),
-                team: Some("TEAM123456".into()),
+            cfg.security,
+            SecurityConfig {
+                user_presence_auth: Some(true),
+                ..SecurityConfig::default()
             }
         );
     }

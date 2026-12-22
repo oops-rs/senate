@@ -15736,57 +15736,6 @@
         }
       }
     },
-    "config.terminals_help": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Extra terminal apps trusted as you, by bundle ID and optional team ID."
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "额外被视为你本人的终端 App，填写 bundle ID，可选 team ID。"
-          }
-        }
-      }
-    },
-    "config.terminal_id": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Bundle ID"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Bundle ID"
-          }
-        }
-      }
-    },
-    "config.terminal_team": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Team ID"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Team ID"
-          }
-        }
-      }
-    },
     "config.desk": {
       "extractionState": "manual",
       "localizations": {
