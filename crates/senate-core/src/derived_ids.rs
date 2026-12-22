@@ -20,3 +20,19 @@ fn card_hash_preserves_the_gateway_wire_digest() {
     };
     assert_eq!(card_hash(&card), "74800eb0fc5d12ce");
 }
+
+/// Stable across retries. Keep the destination and payload in the append
+/// receipt so changing either conflicts. Qualify principals by actor kind.
+pub fn operation_event_id(
+    senate: &str,
+    epoch: &str,
+    principal: &str,
+    session: Option<&str>,
+    source: &crate::CommitteeId,
+    operation: &str,
+    key: &str,
+) -> crate::EventId {
+    let scope = serde_json::to_string(&(senate, epoch, principal, session, source, operation, key))
+        .expect("operation scope consists of strings");
+    derived_event_id(&["senate-operation-v1", &scope])
+}
