@@ -541,6 +541,10 @@ mod tests {
     fn personal_desk_stays_local_even_with_all_scopes() {
         for action in [
             crate::ipc::PersonalRequest::View,
+            crate::ipc::PersonalRequest::Issue { lines: vec![] },
+            crate::ipc::PersonalRequest::Resume {
+                batch: senate_core::EventId::new(),
+            },
             crate::ipc::PersonalRequest::Revoke {
                 grant: senate_core::EventId::new(),
             },

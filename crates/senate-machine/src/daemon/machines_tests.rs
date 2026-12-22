@@ -31,7 +31,7 @@ pub(in crate::daemon) async fn test_front_with(
     test_front_configured(home, name, local, |_, _| {}).await
 }
 
-async fn test_front_configured(
+pub(in crate::daemon) async fn test_front_configured(
     home: &std::path::Path,
     name: &str,
     local: Option<crate::client::LocalTransport>,

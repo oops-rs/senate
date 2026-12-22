@@ -7,6 +7,8 @@ use std::time::Duration;
 use crate::Paths;
 
 pub const LIFETIME: Duration = Duration::from_secs(60);
+#[cfg(target_os = "macos")]
+pub(crate) const HELPER_LIMIT: usize = 4096;
 
 #[derive(Serialize, Deserialize)]
 pub struct Prompt {
@@ -93,9 +95,16 @@ mod queue {
             reason: &str,
         ) -> Option<ConfirmedRequest> {
             let _exclusive = self.helper.try_lock().ok()?;
-            macos::authenticate_helper(home, reason)
-                .await
-                .then_some(ConfirmedRequest(request))
+            macos::authenticate_helper(
+                home,
+                reason,
+                matches!(
+                    request,
+                    Request::Personal(crate::ipc::PersonalRequest::Issue { .. })
+                ),
+            )
+            .await
+            .then_some(ConfirmedRequest(request))
         }
 
         #[cfg(test)]
@@ -1154,6 +1163,7 @@ pub mod macos {
     unsafe extern "C" {
         fn senate_accessibility_trusted() -> bool;
         fn senate_device_owner_authenticated(reason: *const c_char) -> bool;
+        fn senate_review_personal_grants(table: *const c_char) -> bool;
         fn senate_guest_team(pid: i32, text: *mut c_char, size: usize) -> bool;
         pub(crate) fn senate_xpc_listen(
             name: *const c_char,
@@ -1690,7 +1700,7 @@ pub mod macos {
         })
     }
 
-    pub(super) async fn authenticate_helper(home: &Path, reason: &str) -> bool {
+    pub(super) async fn authenticate_helper(home: &Path, reason: &str, personal: bool) -> bool {
         use std::process::Stdio;
         use tokio::io::AsyncWriteExt as _;
 
@@ -1699,6 +1709,7 @@ pub mod macos {
         };
         let Ok(mut child) = tokio::process::Command::new(executable)
             .arg("--person-presence-helper")
+            .args(personal.then_some("--personal-review"))
             .env_clear()
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
@@ -1745,16 +1756,33 @@ pub mod macos {
             "The presence helper requires its signed daemon parent"
         );
         let mut reason = Vec::new();
-        std::io::stdin().take(4097).read_to_end(&mut reason)?;
+        std::io::stdin()
+            .take(super::HELPER_LIMIT as u64 + 1)
+            .read_to_end(&mut reason)?;
         anyhow::ensure!(
-            (1..=4096).contains(&reason.len()),
+            (1..=super::HELPER_LIMIT).contains(&reason.len()),
             "Invalid authentication request"
         );
+        let personal = std::env::args_os().nth(2).as_deref()
+            == Some(std::ffi::OsStr::new("--personal-review"));
         let reason = CString::new(reason)?;
+        let auth = if !personal {
+            reason.as_c_str()
+        } else if reason.as_bytes().starts_with("确认".as_bytes()) {
+            c"查看个人派单授权"
+        } else {
+            c"Review personal dispatch grants"
+        };
         anyhow::ensure!(
-            unsafe { senate_device_owner_authenticated(reason.as_ptr()) },
+            unsafe { senate_device_owner_authenticated(auth.as_ptr()) },
             "Authentication declined or unavailable"
         );
+        if personal {
+            anyhow::ensure!(
+                unsafe { senate_review_personal_grants(reason.as_ptr()) },
+                "Personal grant review declined or unavailable"
+            );
+        }
         Ok(())
     }
 
@@ -2743,6 +2771,12 @@ pub fn required(request: &crate::ipc::Request) -> bool {
 /// operational handlers directly. Keep prior signed-consent tests gated.
 pub(crate) fn fixture_requires_confirmation(request: &crate::ipc::Request) -> bool {
     use crate::ipc::Request;
+    if matches!(
+        request,
+        Request::Personal(crate::ipc::PersonalRequest::Issue { .. })
+    ) {
+        return true;
+    }
     matches!(
         request,
         Request::ObserveAdmin {

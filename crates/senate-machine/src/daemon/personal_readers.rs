@@ -3,8 +3,6 @@
 use super::*;
 
 impl Shared {
-    // Called by the issue and dispatch paths when integrated.
-    #[allow(dead_code)]
     pub(crate) fn personal_readers_ready(&self) -> Result<(), IpcError> {
         let blocked = |reason: &str| {
             IpcError::new(

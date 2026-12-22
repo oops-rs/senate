@@ -699,6 +699,7 @@ mod tests {
         let bridge = BridgeContext::for_shared(Arc::clone(&shared));
         let mut child = tokio::process::Command::new("/bin/sleep")
             .arg("30")
+            .kill_on_drop(true)
             .spawn()
             .unwrap();
         let child_pid = child.id().unwrap();
@@ -714,6 +715,10 @@ mod tests {
 
         for action in [
             crate::ipc::PersonalRequest::View,
+            crate::ipc::PersonalRequest::Issue { lines: vec![] },
+            crate::ipc::PersonalRequest::Resume {
+                batch: senate_core::EventId::new(),
+            },
             crate::ipc::PersonalRequest::Revoke {
                 grant: senate_core::EventId::new(),
             },

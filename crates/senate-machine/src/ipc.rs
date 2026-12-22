@@ -1755,8 +1755,21 @@ pub enum CardTarget {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PersonalLine {
+    pub committee: CommitteeId,
+    pub secretary: SenatorName,
+    pub expires_at: DateTime<Utc>,
+    pub max_requests: u32,
+    #[serde(default)]
+    pub max_children: u8,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub enum PersonalRequest {
+    Issue { lines: Vec<PersonalLine> },
+    Resume { batch: EventId },
     View,
     Revoke { grant: EventId },
 }

@@ -1,4 +1,4 @@
-use super::{BridgeConfig, daemon_call, runtime};
+use super::{BridgeConfig, cli_help, daemon_call, runtime};
 use crate::Paths;
 use crate::ipc::{PersonalRequest, Request};
 use clap::Subcommand;
@@ -9,22 +9,73 @@ use senate_core::{
 
 #[derive(Subcommand)]
 pub(super) enum PersonalCmd {
-    /// List every line of each confirmation, including unused grants.
+    #[command(about=cli_help::locale().pick("一次确认多份授权。","Confirm several personal grants once."))]
+    Issue {
+        #[arg(long="line",required=true,value_parser=parse_line,help=cli_help::locale().pick(
+            "可重复：委员会,秘书主名,RFC3339 到期时间,根额度[,每根子额度]。子额度默认 0。",
+            "Repeat COMMITTEE,SECRETARY,RFC3339,ROOTS[,CHILDREN]. Use the secretary's primary name. Children per root default to zero."))]
+        lines: Vec<crate::ipc::PersonalLine>,
+    },
+    #[command(about=cli_help::locale().pick("用原授权 ID 恢复中断的批次。","Resume an interrupted batch with its original grant ids."))]
+    Resume {
+        #[arg(help=cli_help::locale().pick("原批次 ID。","The original batch id."))]
+        batch: EventId,
+    },
+    #[command(about=cli_help::locale().pick("查看所有回执，包括未使用的授权。","List every receipt, including unused grants."))]
     View,
-    /// End one grant by its grant id.
-    Revoke { grant: EventId },
+    #[command(about=cli_help::locale().pick("撤销一份授权。","End one grant."))]
+    Revoke {
+        #[arg(help=cli_help::locale().pick("授权 ID。","The grant id."))]
+        grant: EventId,
+    },
+}
+
+fn parse_line(value: &str) -> Result<crate::ipc::PersonalLine, String> {
+    let fields: Vec<_> = value.split(',').collect();
+    let [committee, secretary, expiry, roots, rest @ ..] = fields.as_slice() else {
+        return Err("expected COMMITTEE,SECRETARY,RFC3339,ROOTS[,CHILDREN]".into());
+    };
+    let children = match rest {
+        [] => 0,
+        [n] => n.parse().map_err(|_| "invalid child quota")?,
+        _ => return Err("unexpected grant fields".into()),
+    };
+    Ok(crate::ipc::PersonalLine {
+        committee: committee.parse().map_err(|_| "invalid committee")?,
+        secretary: secretary.parse().map_err(|_| "invalid secretary")?,
+        expires_at: chrono::DateTime::parse_from_rfc3339(expiry)
+            .map_err(|_| "expiry requires RFC3339 with a time zone")?
+            .to_utc(),
+        max_requests: roots.parse().map_err(|_| "invalid root quota")?,
+        max_children: children,
+    })
 }
 
 pub(super) fn run(cmd: PersonalCmd) -> anyhow::Result<()> {
     let paths = Paths::from_env()?;
     let locale = BridgeConfig::locale_at(&paths.config());
     let action = match cmd {
+        PersonalCmd::Issue { lines } => PersonalRequest::Issue { lines },
+        PersonalCmd::Resume { batch } => PersonalRequest::Resume { batch },
         PersonalCmd::View => PersonalRequest::View,
         PersonalCmd::Revoke { grant } => PersonalRequest::Revoke { grant },
     };
+    let issuing = matches!(
+        action,
+        PersonalRequest::Issue { .. } | PersonalRequest::Resume { .. }
+    );
     let lines: Vec<GrantReceipt> =
         runtime(false)?.block_on(daemon_call(&paths, &Request::Personal(action)))?;
     print!("{}", history(&lines, locale));
+    if issuing && lines.iter().any(|r| r.line != LineState::Issued) {
+        anyhow::bail!(
+            "{}",
+            locale.pick(
+                "部分或全部未签发。结果未知时只能用原批次 ID 恢复。",
+                "Issue incomplete. For unknown outcomes resume only by the original batch id."
+            )
+        );
+    }
     Ok(())
 }
 
@@ -160,4 +211,12 @@ mod tests {
             }
         }
     }
+}
+
+#[test]
+fn personal_child_quota_is_explicit_per_line() {
+    let text = "ops,codex-local,2030-01-01T08:00:00+08:00,3";
+    assert_eq!(parse_line(text).unwrap().max_children, 0);
+    assert_eq!(parse_line(&format!("{text},2")).unwrap().max_children, 2);
+    assert!(parse_line("ops,codex-local,2030-01-01T08:00:00,3").is_err());
 }

@@ -315,7 +315,7 @@ enum Cmd {
     /// in person (or the owner of the agent serving as Speaker), from your
     /// own terminal.
     Desk(cli_desk::Desk),
-    /// Manage private personal dispatch grants on the control plane.
+    /// Manage personal dispatch grants on the control plane.
     Personal {
         #[command(subcommand)]
         action: cli_personal::PersonalCmd,

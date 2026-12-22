@@ -164,7 +164,7 @@ impl Front {
         Ok(status)
     }
 
-    fn hosted_actor(
+    pub(super) fn hosted_actor(
         &self,
         session_id: &str,
         runtime: Runtime,

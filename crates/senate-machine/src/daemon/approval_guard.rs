@@ -185,7 +185,9 @@ pub(crate) fn request_effect(request: &Request) -> RequestEffect {
 
         // A person's batch plan grants agents execution authority: on the
         // person's own confirmation only. Revoking one only takes it away.
-        Request::BatchGrant { .. } => Presence,
+        Request::Personal(ipc::PersonalRequest::Issue { .. }) | Request::BatchGrant { .. } => {
+            Presence
+        }
         Request::Personal(_) | Request::BatchRevoke { .. } => Operator,
 
         // A person's seat grant lets a collaborator (and optionally their
@@ -950,6 +952,7 @@ pub(crate) fn always_requires_touch(request: &Request) -> bool {
             decision: ipc::DeskDecision::ForwardAndAuthorize { .. },
             ..
         } | Request::DeskApproveBatch { .. }
+            | Request::Personal(ipc::PersonalRequest::Issue { .. })
             | Request::BatchGrant { .. }
             | Request::SeatGrant { .. }
             | Request::Authorize { .. }
@@ -1184,6 +1187,13 @@ impl Front {
             }
             peer.operator
         };
+        let personal_issue = matches!(
+            request,
+            Request::Personal(ipc::PersonalRequest::Issue { .. })
+        );
+        if personal_issue && (!self.user_presence_auth || pin_change.is_some()) {
+            return Reply::err(refusal(APP_CONFIRMATION));
+        }
         if !self.user_presence_auth {
             if session_action
                 && let Some(selector) = session_selector(&request)
@@ -1406,8 +1416,22 @@ impl Front {
         if let Some(notice) = crate::app_confirmation::macos::change_notice(home, locale) {
             reason = format!("{notice}\n{reason}");
         }
+        let personal_plan =
+            if let Request::Personal(ipc::PersonalRequest::Issue { lines }) = &request {
+                match self.plan_personal(lines, &requester).await {
+                    Ok((plan, table)) => {
+                        reason = table;
+                        Some(plan)
+                    }
+                    Err(error) => return Reply::err(error),
+                }
+            } else {
+                None
+            };
         let authorization = async {
-            if pin_change.is_some() {
+            // The app can reuse an earlier authentication without displaying
+            // this prompt. Only the signed helper reviews every grant.
+            if personal_issue || pin_change.is_some() {
                 return Ok(self
                     .app_confirmations
                     .authenticate_helper(home, request, &reason)
@@ -1458,6 +1482,15 @@ impl Front {
             && let Err(error) = crate::app_confirmation::macos::accept_change(home, change)
         {
             return Reply::err(IpcError::bad_request(error.to_string()));
+        }
+        if let Some(plan) = personal_plan {
+            if let Err(error) = self
+                .refuse_agent_caller(peer.operator, "personal", APP_CONFIRMATION)
+                .await
+            {
+                return Reply::err(error);
+            }
+            return wrap(self.issue_personal(plan).await);
         }
         if let Some(expected) = relay_prompt {
             let Request::Approve { id, decision } = approved.into_request() else {
