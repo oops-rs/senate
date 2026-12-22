@@ -21,7 +21,7 @@ Depend on the exact version Senate uses, so your `sins` types and Senate's
 are the same types:
 
 ```toml
-sins = "=0.2.0"
+sins = "=0.4.0"
 ```
 
 With another version, Cargo builds two copies of `sins`, and a `LogStore`,
@@ -29,6 +29,25 @@ With another version, Cargo builds two copies of `sins`, and a `LogStore`,
 
 Turn on the features you use. For example, the assembly consumer turns on
 `log` for `sins::storage::connect`.
+
+## Upgrading from SINS 0.2
+
+Keep personal writes disabled while any connected reader or registered
+member runs an older or unknown build. Upgrade offline members too. The
+Senate package version alone cannot identify the linked kernel. Disabling
+writes leaves existing personal requests readable by 0.4.
+
+Take a consistent backup before enabling personal grants. A 0.2 server
+can reopen SQLite after grant issuance, but it cannot enforce personal
+grants. After the first personal dispatch it can even append a new triage
+and suspend the request during startup. Old clients discard the authority
+when interpreting raw events and reject thread pages carrying the new mode.
+Keep the upgraded reader for recovery. Turning writes off or revoking a
+grant leaves the historical events in place.
+
+Review intelligent task workers separately. Team membership no longer
+confers task authority. Downgrading can restore that implicit access even
+before any personal grants exist. See [worker grants](agents.md#secretary-work--delegated-intelligent-tasks).
 
 ## Renames
 

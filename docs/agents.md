@@ -106,11 +106,13 @@ The `secretary_work` MCP tool serves two authorization-checked workflows over on
    - `action="list"` (`after?`) / `action="read"` (`item`, `offset?`): inspect team items and paginated change history.
    - `action="create"` (`title`, optional `committee` + `thread`, optional idempotency `id`).
    - `action="claim" | "assign" | "progress" | "note" | "handoff"` (`item`, plus `to`, `state`/`steps`, or `text`, and optional `id`).
-2. **Delegated Senate intelligent tasks** (requires a live published coding session acting for the Speaker's office or the human Speaker's `secretary_work` team, or holding a scoped `IntelligentTaskGrant`):
+2. **Delegated Senate intelligent tasks** (requires a live published coding session acting for the Speaker's office or holding a scoped `IntelligentTaskGrant`):
    - `action="list_tasks"` (optional `committee`, `task_kind`, `include_closed`): lists authorized open tasks (`semantic_triage`, `route_selection`, `memory_digest`, `brief_top`, `agreement_check`, `offline_cover`), sweeps expired leases back to `pending`, and discovers eligible work across all six kinds when no built-in session is running. Polling does not grant execution rights. See [discovery and recovery](builtin-session-decoupling.md#discovery-without-built-in).
    - `action="claim_task"` (`item`, optional `lease_secs` clamped to `1..=900`, default `120`, optional `id`): atomically claims a `pending` task (or renews the caller's active lease) and returns the fenced `attempt` number and `input_refs`.
    - `action="submit_task"` (`item`, `attempt`, `submission` JSON tagged with `kind`, optional `id`): submits a structured result for server verification. `ServerHub` re-checks current worker authorization, active lease, matching `attempt`, `input_revision` (such as `MemoryFold::last_human_edit`), and grounded `input_refs` before committing the domain event.
    - `action="fail_task"` (`item`, `attempt`, `text`, optional `id`): records a recoverable execution error and releases the task back to `pending`.
+
+Since SINS 0.4, even membership in the human Speaker’s personal team gives no task authority on its own. Upgrading creates no grants. Review each worker and grant only the required kinds and committees.
 
 A human principal answering for the Speaker's office (or for a committee's Chair on that committee) can also issue or revoke a least-privilege **`IntelligentTaskGrant`** (`kinds`, optional `committees`) for an owned external agent (`SecretaryWorkOp::SetIntelligentGrant`, person-only — refused from agent sessions). Only the Speaker's office may delegate `semantic_triage`, `offline_cover`, or unscoped grants; a committee Chair's human owner may delegate `memory_digest`, `brief_top`, `route_selection`, or `agreement_check` on that committee. Grant authority is re-verified dynamically at claim and submit time, and confers **zero** Speaker-desk presiding rights, cross-committee access, or execution proxy authority.
 
