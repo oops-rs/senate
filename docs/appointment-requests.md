@@ -22,16 +22,22 @@ The request lives in the control plane's SQLite store. It has no committee
 event or sequence number. Ordinary desk workers cannot see or close it.
 Repeating the same role, committees and note returns the original card. A second scope must wait. A secretary sees only additions.
 The control plane rechecks the current roster, office, committee coverage
-and private flags. A request expires after 24 hours. An ended, replaced or
-deleted session loses its request. A disconnected or stale session cannot
-receive an appointment until verified again. Disconnection alone does not
-end a session.
+and private flags. A request expires after 24 hours. The session ID,
+senator and device identify the requester across process restarts, including
+for refusal blocks. A live call also requires the current process generation.
+The Speaker can approve and apply while the requester sleeps, pauses or
+restarts. A reported end, explicit stop, deleted session or lost seat closes
+the request. Disconnection alone leaves it pending until the node answers
+again or the request expires.
 
 Poll `senate appointment status ID` or `appointment(action="status", id=…)`
 as the originating session. The current AI Speaker uses `appointment` with
 `list`, `show`, `approve`, `refuse` or `allow_retry`. The person uses
 `senate appointment list`, `show ID`, `approve ID`, `refuse ID` or
-`allow-retry ID` on the control plane. Approval and refusal are final.
+`allow-retry ID` on the control plane or a paired compute node. The node
+fetches the confirmation question from the control plane and forwards the
+person's decision and presence flag over the authenticated link. Both
+machines enforce their presence settings. Approval and refusal are final.
 Allowing another request explicitly releases the block on that refusal ID.
 A new session or hosted child can ask independently. A card flags overlapping
 requests refused for the same person in the preceding 24 hours.
@@ -41,14 +47,19 @@ requests refused for the same person in the preceding 24 hours.
 The private list sits beside the ordinary docket. Use
 `AppCore::appointment_desk(AppointmentChoice, user_verified)` on the existing
 link. A paired device needs the Speaker scope even to list. `List` returns
-the open and approved-but-unapplied cards. Refresh on desk changes
+open and approved-but-unapplied cards from the journal. The recovery
+sweep checks liveness independently of polling. Refresh on desk changes
 (`WatchEvent::Roles`), reconnect and foreground. `Show { id }` and each
 mutation return a one-element list with the authoritative `AppointmentView`.
 If a visible card leaves the list, dismiss the prompt and use Show to
 display the recorded outcome. Never infer a win from the button tapped.
 
-Render `question` verbatim in plain text. Display `quoted_note` separately
-as plain text without interpreting Markdown, escapes or links. Show
+Render `question` verbatim in plain text. A chair question shows the
+incumbent or vacancy. If the appointment changed since display, approval
+returns `Superseded` with the new chair or vacancy in the question and no
+decision. Display `quoted_alias` and `quoted_note` separately as plain text
+without interpreting Markdown, escapes or links. Both include localized
+labels identifying the session as the author. Show
 `recent_refusal` as a warning. Only `Open` has approve and refuse buttons.
 Show the recorded actor and decision time, including whether presence was
 checked for a person. A session decision always names the agent, session,
@@ -76,8 +87,10 @@ Implement `AppointmentGrant` in `senate-machine/src/daemon/appointments.rs`.
 Supply the live scope and continuous Speaker tenure in `scope`. The daemon
 uses `verified_me` for identity, public committees and office. `snapshot`
 reads the last appointment ID, its ended flag, current coordinating chair
-and the secretary's existing sorted scope as applicable. The winning answer
-and this expected state are committed together before any write.
+and the secretary's existing sorted scope as applicable. A chair request
+saves the displayed state at creation and checks it again before approval.
+A secretary request saves the expected scope with the winning answer.
+Both are durable before application.
 
 `apply(shared, record)` runs inside the adapter. In `begin`, acquire the
 same committee writer used for direct chair changes, wait for any uncertain

@@ -32,7 +32,7 @@ impl AppointmentGrant for Fake {
                 "kind":if ai{"agent"}else{"person"}
             },
             "agents":if ledger.unseated{vec![]}else{vec!["claude","judge","worker","child","secretary"]},
-            "committees":["senate","sins","agentamer","elsewhere","private"],
+            "committees":["senate","sins","agentamer","extra","elsewhere","private"],
             "private":[{"committee":"private","private":true}]
         }))
         .unwrap())
@@ -44,7 +44,7 @@ impl AppointmentGrant for Fake {
             held: if db.removed {
                 vec![]
             } else {
-                names(&["senate", "sins", "agentamer", "private", "missing"])
+                names(&["senate", "sins", "agentamer", "extra", "private", "missing"])
             },
 
             managed: db.managed.clone(),
@@ -673,5 +673,122 @@ async fn sleeping_host_can_receive_an_appointment_and_wake_with_the_same_request
             State::Applied
         );
         assert_eq!(lock(&fake.0).applied, [card.id]);
+    }
+}
+
+#[tokio::test]
+async fn appointment_alias_count_and_note_survive_a_locale_change() {
+    use senate_core::alias::{CommitteeAliases, KnownAliases};
+    let dir = tempfile::tempdir().unwrap();
+    let (s, who) = setup(&dir, Fake::default()).await;
+    let committee = "senate".parse().unwrap();
+    s.store.join_session("run", &committee).unwrap();
+    let mut aliases = CommitteeAliases::new();
+    aliases
+        .set(
+            &committee,
+            "reviewer".parse().unwrap(),
+            "worker".parse().unwrap(),
+        )
+        .unwrap();
+    *lock(&s.display_aliases) = Some((Instant::now(), KnownAliases::Scoped(aliases)));
+    let note = "Hi, yes! (ok)? 可以，好的。！？：；";
+    let action = Action::Request {
+        role: Role::Secretary,
+        committees: names(&["senate", "agentamer", "sins", "extra"]),
+        note: Some(note.into()),
+    };
+    let c = one(&s, &who, action.clone()).await;
+    assert!(c.question.contains("manage 4 committees: "));
+    assert_eq!(
+        c.quoted_alias.as_deref(),
+        Some("Session’s chosen name “reviewer”")
+    );
+    assert!(c.quoted_note.unwrap().contains(note));
+    let stored = s.record(&c.id).unwrap();
+    assert!(stored.card.quoted_note.is_none());
+    assert_eq!(stored.note.as_deref(), Some(note));
+    drop(s);
+    let front = machines::tests::test_front_configured(dir.path(), "studio", None, |_, config| {
+        config.locale = Locale::Zh
+    })
+    .await;
+    enable_fake(&front);
+    let again = one(front.primary(), &who, action).await;
+    assert_eq!(again.id, c.id);
+    assert_eq!(again.quoted_note, Some(format!("申请者说明「{note}」")));
+    assert_eq!(
+        again.quoted_alias.as_deref(),
+        Some("会话自取名「reviewer」")
+    );
+}
+
+#[tokio::test]
+async fn appointment_listing_does_not_probe_and_sweep_only_reads_active_work() {
+    let dir = tempfile::tempdir().unwrap();
+    let (s, who) = setup(&dir, Fake::default()).await;
+    let c = one(&s, &who, chair()).await;
+    assert!(c.question.contains("no chair now"));
+    s.store
+        .set_session_state("run", SessionState::Ended)
+        .unwrap();
+    let person = Caller::Person(true);
+    assert_eq!(
+        one(
+            &s,
+            &person,
+            Action::Desk {
+                decision: Decision::List
+            }
+        )
+        .await,
+        c
+    );
+    s.recover_appointments().await.unwrap();
+    assert_eq!(s.record(&c.id).unwrap().card.state, State::SessionEnded);
+    let who = session(&s, "run", "worker");
+    let card = one(&s, &who, ask()).await;
+    one(&s, &person, answer(&card, false)).await;
+    let mut old = s.record(&card.id).unwrap();
+    old.card.decided_at = Some(Utc::now() - LIFETIME - LIFETIME);
+    s.save_card(&old).unwrap();
+    assert!(s.store.active_appointments().unwrap().is_empty());
+    assert!(!s.appointment_call(who, ask()).await.ok);
+    let child = session(&s, "other", "child");
+    assert!(!one(&s, &child, ask()).await.recent_refusal);
+}
+
+#[tokio::test]
+async fn an_explicit_stop_or_removed_seat_ends_an_open_appointment() {
+    for stopped in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let fake = Fake::default();
+        let (s, _) = setup(&dir, fake.clone()).await;
+        let row = s
+            .store
+            .register_hosted_session(
+                &registration(&s, "hosted", "child"),
+                &EventId::new(),
+                &"senate".parse().unwrap(),
+                crate::state::HostedRegistration {
+                    cursor: None,
+                    model: &ipc::HostedModel::default(),
+                    review_mode: None,
+                    private_codex: false,
+                    project: Default::default(),
+                },
+            )
+            .unwrap();
+        let card = one(&s, &identity(&s, row), ask()).await;
+        if stopped {
+            s.store
+                .set_session_state("hosted", SessionState::Stale)
+                .unwrap();
+            s.store.mark_stopped(&card.senator, Utc::now()).unwrap();
+        } else {
+            lock(&fake.0).unseated = true
+        }
+        s.recover_appointments().await.unwrap();
+        assert_eq!(s.record(&card.id).unwrap().card.state, State::SessionEnded);
     }
 }

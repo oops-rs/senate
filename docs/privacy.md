@@ -9,9 +9,10 @@ This page lists every network endpoint Senate itself can contact. Each one happe
 The [appointment request interface](appointment-requests.md) is off in this
 version. When enabled, paired compute nodes would send the verified session
 reference, requested role, committees and optional note over their existing
-authenticated connection. The control plane checks session identity and
-liveness on the same node and stores the request, decision and result in its
-local database. The Speaker and paired apps with Speaker access can read
+authenticated connection. The control plane checks the session identity,
+committee and status on that node and stores the request, alias, decision
+and result in its local database. A person using a compute node can read
+the desk and send a decision with its presence-check result over that link. The Speaker and paired apps with Speaker access can read
 the card. The requesting session can read its result. No new endpoint,
 notification provider or telemetry is involved.
 

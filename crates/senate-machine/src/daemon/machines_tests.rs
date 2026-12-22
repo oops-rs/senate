@@ -4231,14 +4231,7 @@ async fn appointment_on_a_node_uses_its_own_authenticated_session_and_only_the_h
     assert_eq!(card.machine, "laptop");
     assert_eq!(card.senator.to_string(), "claude");
     let shared = hub.front.primary();
-    let read = || {
-        shared
-            .store
-            .appointment_records(Some(&card.id), 0)
-            .unwrap()
-            .remove(0)
-            .card
-    };
+    let read = || shared.store.appointment(&card.id).unwrap().unwrap().card;
     assert_eq!(read(), card);
     local_session(&laptop, "second");
     let ended = link.call(&request("second"), true).await;
@@ -4255,8 +4248,9 @@ async fn appointment_on_a_node_uses_its_own_authenticated_session_and_only_the_h
     assert_eq!(
         shared
             .store
-            .appointment_records(Some(&second.id), 0)
-            .unwrap()[0]
+            .appointment(&second.id)
+            .unwrap()
+            .unwrap()
             .card
             .state,
         ipc::AppointmentState::SessionEnded

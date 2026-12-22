@@ -75,6 +75,7 @@ pub struct AppointmentCard {
     pub committees: Vec<CommitteeId>,
     /// Plain text. Never concatenate a note into this prompt.
     pub question: String,
+    pub quoted_alias: Option<String>,
     pub quoted_note: Option<String>,
     pub recent_refusal: bool,
     pub expires_at: DateTime<Utc>,

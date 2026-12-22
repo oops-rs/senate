@@ -77,6 +77,24 @@ impl Identity {
 }
 
 impl Record {
+    fn display(mut self, l: Locale) -> Card {
+        self.card.quoted_alias = self.alias.map(|s| {
+            let text = quote(&s);
+            l.pick(
+                format!("会话自取名「{text}」"),
+                format!("Session’s chosen name “{text}”"),
+            )
+        });
+        if let Some(note) = self.note {
+            let text = quote(&note);
+            self.card.quoted_note = Some(l.pick(
+                format!("申请者说明「{text}」"),
+                format!("Requester’s note “{text}”"),
+            ));
+        }
+        self.card
+    }
+
     /// The Speaker sees only additions. The writer receives the full
     /// approved set, conditional on the existing scope staying unchanged.
     fn approved_committees(&self) -> Vec<CommitteeId> {
@@ -252,6 +270,7 @@ pub(super) struct Probe {
     senator: SenatorName,
     incarnation: u64,
     live: bool,
+    committee: Option<CommitteeId>,
 }
 
 #[derive(Clone)]
@@ -290,9 +309,13 @@ impl Front {
             .filter(|c| &c.id == id)
             .ok_or_else(|| shared.appointment_denied())?
         } else {
-            shared.record(id)?.card
+            shared.record(id)?.display(shared.locale)
         };
-        Ok(format!("{verb} · {} · {id}", card.question))
+        let alias = card
+            .quoted_alias
+            .map(|name| format!(" · {name}"))
+            .unwrap_or_default();
+        Ok(format!("{verb} · {}{alias} · {id}", card.question))
     }
 
     pub(super) async fn appointment_session(
@@ -385,7 +408,10 @@ impl Shared {
         let Some(s) = self.store.session(id).map_err(internal)? else {
             return Ok(None);
         };
-        if Self::is_managed_acp(&s) {
+        if Self::is_managed_acp(&s)
+            || (self.store.session_host(id).map_err(internal)?.is_some()
+                && self.store.stopped_on_purpose(&s.agent).map_err(internal)?)
+        {
             return Ok(None);
         }
         // Pause and restart record a pause before stopping the process.
@@ -401,6 +427,7 @@ impl Shared {
         }
         Ok(Some(Probe {
             live: s.is_live(),
+            committee: s.committee().cloned(),
             senator: s.agent,
             incarnation: s.incarnation,
         }))
@@ -520,8 +547,7 @@ impl Shared {
 
     fn record(&self, id: &EventId) -> Result<Record, IpcError> {
         self.store
-            .appointment_records(Some(id), 0)?
-            .pop()
+            .appointment(id)?
             .ok_or_else(|| self.appointment_denied())
     }
 
@@ -553,7 +579,7 @@ impl Shared {
 
     pub(super) async fn recover_appointments(&self) -> Result<(), IpcError> {
         let _guard = self.appointments.writer.lock().await;
-        for mut r in self.store.appointment_records(None, i64::MAX)? {
+        for mut r in self.store.active_appointments()? {
             let result = match r.card.state {
                 State::Approved => self.apply_card(&mut r).await,
                 State::Open => self.refresh_card(&mut r).await,
@@ -602,11 +628,11 @@ impl Shared {
             }
             Action::Status { id } => {
                 let mut r = self.record(&id)?;
-                if !matches!(caller,Caller::Session(ref who) if who.same_session(&r.requester)) {
+                if !matches!(caller, Caller::Session(ref who) if who.same_session(&r.requester)) {
                     return Err(self.appointment_denied());
                 }
                 self.refresh_card(&mut r).await?;
-                return Ok(vec![r.card]);
+                return Ok(vec![r.display(self.locale)]);
             }
             Action::Desk { decision } => decision,
         };
@@ -617,19 +643,14 @@ impl Shared {
             .ok_or_else(|| self.appointment_denied())?;
         let id = match &decision {
             Decision::List => {
-                let mut cards = Vec::new();
-                for mut r in self.store.appointment_records(None, i64::MAX)? {
-                    if r.card.state == State::Open {
-                        match self.refresh_card(&mut r).await {
-                            Err(e) if e.code == codes::MACHINE_OFFLINE => (),
-                            result => result?,
-                        }
-                    }
-                    if matches!(r.card.state, State::Open | State::Approved) {
-                        cards.push(r.card)
-                    }
-                }
-                return Ok(cards);
+                // Polls read the journal. Only the sweep and explicit
+                // actions need to contact the requester's machine.
+                return Ok(self
+                    .store
+                    .active_appointments()?
+                    .into_iter()
+                    .map(|r| r.display(self.locale))
+                    .collect());
             }
             Decision::Approve { id }
             | Decision::Refuse { id }
@@ -648,14 +669,14 @@ impl Shared {
         {
             r.card.retry_allowed_by = Some(actor);
             self.save_card(&r)?;
-            return Ok(vec![r.card]);
+            return Ok(vec![r.display(self.locale)]);
         }
         if r.card.state != State::Open {
-            return Ok(vec![r.card]);
+            return Ok(vec![r.display(self.locale)]);
         }
         self.refresh_card(&mut r).await?;
         if r.card.state != State::Open {
-            return Ok(vec![r.card]);
+            return Ok(vec![r.display(self.locale)]);
         }
         let approve = matches!(decision, Decision::Approve { .. });
         if approve {
@@ -665,14 +686,14 @@ impl Shared {
                     r.card.state = State::Superseded;
                     r.card.question = chair_question(self.locale, &r.card, &now);
                     self.save_card(&r)?;
-                    return Ok(vec![r.card]);
+                    return Ok(vec![r.display(self.locale)]);
                 }
             } else {
                 r.before = Some(now)
             }
         }
         if !matches!(decision, Decision::Approve { .. } | Decision::Refuse { .. }) {
-            return Ok(vec![r.card]);
+            return Ok(vec![r.display(self.locale)]);
         }
         let facts = grant.authority(self, Some(&r.requester.senator)).await?;
         if !facts.valid(&r) || facts.actor(&caller).as_ref() != Some(&actor) {
@@ -684,13 +705,13 @@ impl Shared {
             }
             self.refresh_card(&mut r).await?;
             if r.card.state != State::Open {
-                return Ok(vec![r.card]);
+                return Ok(vec![r.display(self.locale)]);
             }
             let now = Utc::now();
             if now >= r.card.expires_at {
                 r.card.state = State::Expired;
                 self.save_card(&r)?;
-                return Ok(vec![r.card]);
+                return Ok(vec![r.display(self.locale)]);
             }
             r.card.state = if approve {
                 State::Approved
@@ -705,9 +726,9 @@ impl Shared {
             && let Err(e) = self.apply_card(&mut r).await
         {
             tracing::warn!(code=%e.code,"appointment application pending recovery");
-            return Ok(vec![self.record(&id)?.card]);
+            return Ok(vec![self.record(&id)?.display(self.locale)]);
         }
-        Ok(vec![r.card])
+        Ok(vec![r.display(self.locale)])
     }
 
     async fn request_card(
@@ -752,37 +773,30 @@ impl Shared {
                 l.pick("已管理这些委员会。", "Already managing these committees."),
             ));
         }
-        let quoted_note = note.map(|s| {
-            let text = quote(&s);
-            l.pick(
-                format!("申请者说明「{text}」"),
-                format!("Requester’s note “{text}”"),
-            )
-        });
         let mut recent = false;
         let since = Utc::now() - LIFETIME;
-        for mut r in self.store.appointment_records(None, since.timestamp())? {
-            if r.card.state == State::Refused {
-                if r.requester.same_session(&who) && r.card.retry_allowed_by.is_none() {
-                    return Err(IpcError::bad_request(l.pick(
-                        "Speaker 已拒绝。须由 Speaker 允许再次申请。",
-                        "Refused. The Speaker must allow another request.",
-                    )));
-                }
-                recent |= r.owner == facts.owner
-                    && r.card.decided_at.is_some_and(|t| t >= since)
-                    && committees.iter().any(|c| r.card.committees.contains(c));
+        for r in self
+            .store
+            .appointment_refusals(&who.id, since.timestamp())?
+        {
+            if r.requester.same_session(&who) && r.card.retry_allowed_by.is_none() {
+                return Err(IpcError::bad_request(l.pick(
+                    "Speaker 已拒绝。须由 Speaker 允许再次申请。",
+                    "Refused. The Speaker must allow another request.",
+                )));
             }
+            recent |= r.owner == facts.owner
+                && r.card.decided_at.is_some_and(|t| t >= since)
+                && committees.iter().any(|c| r.card.committees.contains(c));
+        }
+        for mut r in self.store.active_appointments()? {
             if !r.requester.same_session(&who) {
                 continue;
             }
             self.refresh_card(&mut r).await?;
             if matches!(r.card.state, State::Open | State::Approved) {
-                if r.card.role == role
-                    && r.card.committees == committees
-                    && r.card.quoted_note == quoted_note
-                {
-                    return Ok(r.card);
+                if r.card.role == role && r.card.committees == committees && r.note == note {
+                    return Ok(r.display(l));
                 }
                 return Err(IpcError::bad_request(l.pick(
                     "此会话已有待处理的任命申请。",
@@ -790,7 +804,15 @@ impl Shared {
                 )));
             }
         }
-        self.live_caller(&who).await?;
+        let probe = self.live_caller(&who).await?;
+        let alias = if let Some(committee) = probe.committee {
+            self.session_aliases().await.and_then(|a| {
+                a.alias_of(&committee, &who.senator)
+                    .map(ToString::to_string)
+            })
+        } else {
+            None
+        };
         let session_id = quote(&who.id);
         let machine = quote(&who.machine);
         let subject = format!("{} ({session_id} @ {machine})", who.senator);
@@ -800,6 +822,13 @@ impl Shared {
             .collect::<Vec<_>>()
             .join(l.pick("、", ", "));
         let question = match role {
+            Role::Secretary if committees.len() > 3 => {
+                let n = committees.len();
+                l.pick(
+                    format!("允许 {subject} 管理 {n} 个委员会（{names}）吗？"),
+                    format!("Allow {subject} to manage {n} committees: {names}?"),
+                )
+            }
             Role::Secretary => l.pick(
                 format!("允许 {subject} 管理 {names} 吗？"),
                 format!("Allow {subject} to manage {names}?"),
@@ -814,7 +843,8 @@ impl Shared {
             role,
             committees,
             question,
-            quoted_note,
+            quoted_alias: None,
+            quoted_note: None,
             recent_refusal: recent,
             expires_at: Utc::now() + LIFETIME,
             state: State::Open,
@@ -829,15 +859,18 @@ impl Shared {
         } else {
             None
         };
-        self.save_card(&Record {
-            card: card.clone(),
+        let record = Record {
+            card,
+            note,
+            alias,
             requester: who,
             owner: facts.owner,
             term: facts.term,
             before,
             approving_session: None,
-        })?;
-        Ok(card)
+        };
+        self.save_card(&record)?;
+        Ok(record.display(l))
     }
 }
 
@@ -892,7 +925,8 @@ fn quote(s: &str) -> String {
     use std::fmt::Write;
     let mut out = String::new();
     for c in s.chars() {
-        if c.is_alphanumeric() || " ._-,".contains(c) {
+        if c.is_alphanumeric() || " ._-,;:!?()[]/@+%&=，。、；：！？（）【】《》…—".contains(c)
+        {
             out.push(c)
         } else {
             let _ = write!(out, "{}", c.escape_unicode());
