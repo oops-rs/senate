@@ -36,6 +36,10 @@ const AGENTS: [&str; 6] = [
 
 /// Fails one chosen write at a time, before or after it takes effect.
 struct Faulty {
+    pause: settle::Pause,
+    by_id: AtomicUsize,
+    /// Let one grant's receipt read as past its deadline.
+    expired_grant: std::sync::Mutex<Option<EventId>>,
     inner: Arc<dyn LogStore>,
     /// Fail the next write of a kernel grant list, its id already reserved.
     lists: AtomicBool,
@@ -74,6 +78,9 @@ impl LogStore for Faulty {
         if personal && take(&self.before_append) {
             return Err(down());
         }
+        if personal {
+            self.pause.at("append").await;
+        }
         let done = self.inner.append(event).await?;
         if personal && take(&self.replies) {
             return Err(down());
@@ -95,6 +102,7 @@ impl LogStore for Faulty {
         self.inner.get(c, seq).await
     }
     async fn get_by_id(&self, c: &CommitteeId, id: &EventId) -> Result<Option<Event>, LogError> {
+        self.by_id.fetch_add(1, Ordering::SeqCst);
         if take(&self.unreadable_decision) {
             return Err(down());
         }
@@ -182,7 +190,21 @@ impl LogStore for Faulty {
         self.inner.registry(prefix).await
     }
     async fn registry_value(&self, key: &str) -> Result<Option<serde_json::Value>, LogError> {
+        if key.starts_with("personal-grants:") {
+            self.pause.at("kernel").await;
+        }
+        if key.starts_with("senate-personal:v1:root:") {
+            self.pause.at("settle").await;
+        }
         let value = self.inner.registry_value(key).await?;
+        let late = self.expired_grant.lock().unwrap().clone();
+        if let (Some(id), Some(raw)) = (late, &value)
+            && let Ok(mut batch) = serde_json::from_value::<GrantBatch>(raw.clone())
+            && let Some(line) = batch.lines.iter_mut().find(|g| g.id == id)
+        {
+            line.expires_at = Utc::now() - TimeDelta::hours(1);
+            return Ok(Some(serde_json::to_value(batch).unwrap()));
+        }
         if self.expired.load(Ordering::SeqCst)
             && let Some(raw) = &value
             && let Ok(mut batch) = serde_json::from_value::<GrantBatch>(raw.clone())
@@ -241,6 +263,9 @@ async fn open_scoped(
     scope: Option<Vec<CommitteeId>>,
 ) -> Rig {
     let store = Arc::new(Faulty {
+        pause: Default::default(),
+        by_id: AtomicUsize::new(0),
+        expired_grant: Default::default(),
         inner,
         lists: AtomicBool::new(false),
         unreadable_decision: AtomicBool::new(false),
@@ -633,7 +658,10 @@ async fn a_lost_reply_is_settled_on_the_same_slot_and_equal_words_can_be_two_tas
     rig.desk.revoke(&grant.id).await.unwrap();
     assert_eq!(
         rig.desk.dispatch(&me, lost, Arc::new(Allow)).await.unwrap(),
-        found
+        DispatchReceipt {
+            ended: true,
+            ..found
+        }
     );
 }
 
@@ -1419,7 +1447,7 @@ async fn expired_receipt_and_unsubmitted_retry_fail_closed_before_send() {
     ));
     assert!(matches!(
         send(Arc::new(Deny)).await,
-        Err(PersonalError::Refused(_))
+        Err(PersonalError::Unknown(_))
     ));
     assert!(rig.roots(&grant.committee).await.is_empty());
     let records = rig.desk.dispatched().await.unwrap();
@@ -1623,3 +1651,6 @@ async fn a_chair_nobody_appointed_cannot_be_granted_work() {
 
 #[path = "personal/joint.rs"]
 mod joint;
+
+#[path = "personal/settle.rs"]
+mod settle;

@@ -459,7 +459,7 @@ impl Front {
                         Ok(SecretaryWorkReply::Saved { .. })
                     );
                 Ok(
-                    json!({"operation":sent.operation,"receipt":sent,"linked":linked,"notice": if linked { "Dispatched and linked" } else { "Dispatch stands. Work item thread note missing or unconfirmed. Retry only this operation to repair." }}),
+                    json!({"operation":sent.operation,"receipt":sent,"linked":linked,"notice": if sent.ended { "The request stands, but its grant has ended. It will not start unless it already did. Do not send it again before reading its thread." } else if linked { "Dispatched and linked" } else { "Dispatch stands. Work item thread note missing or unconfirmed. Retry only this operation to repair." }}),
                 )
             }
             _ => Err(IpcError::bad_request("invalid personal operation")),

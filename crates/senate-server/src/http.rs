@@ -46,6 +46,7 @@ use failure::HttpFailure as ApiFailure;
 pub(crate) struct AppState {
     pub(crate) store: Arc<dyn sins::storage::LogStore>,
     pub(crate) ops: Context,
+    pub(crate) dispatched: crate::personal::Known,
     pub(crate) cards: Option<Arc<senate_observe::Registry>>,
 
     pub(crate) bound: std::net::SocketAddr,
@@ -426,8 +427,9 @@ async fn delegation_preview(
     Ok(Json(value))
 }
 
-#[derive(Clone, Copy)]
-pub(crate) struct PersonalLink;
+/// The person's own in-process link, with the desk that settles dispatches.
+#[derive(Clone)]
+pub(crate) struct PersonalLink(pub(crate) crate::Personal);
 
 async fn delegation(
     local: Option<axum::Extension<PersonalLink>>,
@@ -446,8 +448,23 @@ async fn delegation(
         query(params).map_err(Into::into),
     )
     .await?;
+    if let Some(axum::Extension(PersonalLink(desk))) = &local
+        && let Some(permit) = &value
+        && !desk
+            .settled(&committee_id(&path)?, &permit.grant_id)
+            .await
+            .unwrap_or(false)
+    {
+        // An error, not a missing permit: the caller must hold and ask again.
+        return Err(ApiFailure::new(
+            503u16,
+            "unavailable",
+            "this personal request is not settled yet",
+        ));
+    }
     if local.is_none()
         && let Some(permit) = &value
+        && state.dispatched.may_be_personal(&committee_id(&path)?)
     {
         // The kernel binds both a child and its parent permit to the
         // stored decision. For a personal grant that decision IS the root.

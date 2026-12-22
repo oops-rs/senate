@@ -279,10 +279,15 @@ impl ServerBuilder {
                 observer.clone(),
             )
         });
+        let dispatched = match &personal {
+            Some(desk) => desk.load_known().await,
+            None => crate::personal::Known::without_desk(store.as_ref()).await,
+        };
         let observe = observe.filter(|registry| embedded && registry.address() == local_addr);
         let mut app = http::router(AppState {
             store,
             ops,
+            dispatched,
             cards: observe.clone(),
             bound: local_addr,
             epoch_header,
@@ -494,12 +499,14 @@ impl LocalBridge {
             .remove(axum::http::header::AUTHORIZATION);
         // Only the person's own bridge has a desk. Managed seats also
         // have a LocalIdentity, so that extension alone is insufficient.
-        if self.personal.is_some()
+        if let Some(desk) = &self.personal
             && !local
                 .headers()
                 .contains_key(senate_core::api::NODE_RELAY_HEADER)
         {
-            local.extensions_mut().insert(http::PersonalLink);
+            local
+                .extensions_mut()
+                .insert(http::PersonalLink(desk.clone()));
         }
         let response = match self.app.clone().oneshot(local).await {
             Ok(response) => response,

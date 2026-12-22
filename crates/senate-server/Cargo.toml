@@ -49,7 +49,7 @@ senate-log = { workspace = true }
 hex.workspace = true
 ring.workspace = true
 rusqlite.workspace = true
-tokio = { workspace = true, features = ["macros", "rt-multi-thread", "net", "sync", "time"] }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "net", "sync", "test-util", "time"] }
 tempfile = { workspace = true }
 eventsource-stream = { workspace = true }
 

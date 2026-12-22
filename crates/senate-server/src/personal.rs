@@ -28,6 +28,8 @@ use sins::engine::ApiFailure;
 use sins::engine::host::{LocalIdentity, ops, procedure};
 use sins::engine::procedure::TaskCommand;
 use sins::storage::{LogError, LogStore};
+use std::collections::{BTreeMap, BTreeSet};
+
 use sins::{
     Address, ChairPayload, ChairSource, CommitteeId, Event, EventId, ExecutionAuthMode,
     ExecutionAuthPayload, SenatorName, Seq,
@@ -46,6 +48,9 @@ struct Line {
     /// change after it ends the grant.
     since: Seq,
     line: LineState,
+    /// How far this copy was already searched for one, within one call.
+    #[serde(skip)]
+    searched: Seq,
 }
 
 /// What an operation was bound to, once and for good.
@@ -61,7 +66,9 @@ struct Binding {
     repeat_of: Option<EventId>,
 }
 
-/// Where a bound slot's request was found.
+/// Where a bound slot's request was found. Recording it settles the
+/// operation: no chair change came before the request, and the kernel
+/// itself ends a request whose chair changes later.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct Root {
     seq: Seq,
@@ -87,6 +94,10 @@ fn root_prefix(grant: &EventId) -> String {
     format!("{PREFIX}root:{grant}:")
 }
 
+fn root_key(grant: &EventId, slot: u32) -> String {
+    format!("{}{slot}", root_prefix(grant))
+}
+
 fn stored(error: LogError) -> PersonalError {
     PersonalError::Unknown(format!("the control plane's store did not answer: {error}"))
 }
@@ -100,10 +111,49 @@ fn decode<T: DeserializeOwned>(value: serde_json::Value) -> Result<T, PersonalEr
         .map_err(|e| PersonalError::Unknown(format!("a personal receipt cannot be read: {e}")))
 }
 
-/// A kernel answer that is certainly a refusal. Anything else may have
-/// taken effect.
+/// This call certainly had no effect. An earlier submission of the same
+/// operation can still wait in the committee's writer.
 fn refused(failure: &ApiFailure) -> bool {
     (400..500).contains(&failure.status())
+}
+
+/// What this process knows of dispatches, so that a permit nobody
+/// dispatched personally costs no read. `None` when the records could not
+/// be read: then every permit is checked against the log.
+#[derive(Clone, Default)]
+pub(crate) struct Known(Arc<std::sync::Mutex<Option<Operations>>>);
+
+#[derive(Default)]
+struct Operations {
+    /// Bound to a slot without a recorded request, with their grant.
+    unsettled: BTreeMap<EventId, SecretaryGrant>,
+    /// Where any personal request can stand. Each is bound before it is sent.
+    committees: BTreeSet<CommitteeId>,
+}
+
+impl Known {
+    /// For a server without a desk, which can add no operation.
+    pub(crate) async fn without_desk(store: &dyn LogStore) -> Self {
+        let known = Self::default();
+        let held = store.registry(&format!("{PREFIX}operation:")).await;
+        if held.is_ok_and(|held| held.is_empty()) {
+            *known.lock() = Some(Operations::default());
+        }
+        known
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, Option<Operations>> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Whether a decision on `committee` can be a personal request.
+    pub(crate) fn may_be_personal(&self, committee: &CommitteeId) -> bool {
+        self.lock()
+            .as_ref()
+            .is_none_or(|known| known.committees.contains(committee))
+    }
 }
 
 pub struct Personal {
@@ -116,6 +166,7 @@ pub struct Personal {
     /// Issuing, revoking and dispatching take turns: once a revocation
     /// returns, no dispatch that was under way can still submit.
     turn: Arc<Mutex<()>>,
+    known: Known,
 }
 
 impl Clone for Personal {
@@ -128,6 +179,7 @@ impl Clone for Personal {
             policy: self.policy,
             reader_blocker: self.reader_blocker,
             turn: self.turn.clone(),
+            known: self.known.clone(),
         }
     }
 }
@@ -149,7 +201,73 @@ impl Personal {
             policy,
             reader_blocker,
             turn: Arc::default(),
+            known: Known::default(),
         }
+    }
+
+    /// Learn at startup what earlier runs dispatched.
+    pub(crate) async fn load_known(&self) -> Known {
+        let read = async {
+            let mut found = Operations::default();
+            for record in self.dispatched().await? {
+                if record.root.is_none() {
+                    let (grant, _) = self.grant(&record.grant).await?;
+                    found.unsettled.insert(record.operation, grant);
+                }
+                found.committees.insert(record.committee);
+            }
+            Ok::<_, PersonalError>(found)
+        };
+        match read.await {
+            Ok(found) => *self.known.lock() = Some(found),
+            Err(error) => tracing::warn!(%error, "checking every permit against personal records"),
+        }
+        self.known.clone()
+    }
+
+    /// Whether the kernel's permit may be handed out. One for a personal
+    /// request waits until its operation is settled. The caller must report
+    /// `false` as "ask again": a missing permit cancels the delivery.
+    pub(crate) async fn settled(
+        &self,
+        committee: &CommitteeId,
+        decision: &EventId,
+    ) -> Result<bool, PersonalError> {
+        let now = Utc::now();
+        if self.known.lock().as_ref().is_some_and(|known| {
+            !known
+                .unsettled
+                .values()
+                .any(|grant| &grant.committee == committee && grant.expires_at > now)
+        }) {
+            return Ok(true);
+        }
+        let event = self.store.get_by_id(committee, decision).await;
+        let Some(event) = event.map_err(stored)? else {
+            return Ok(false);
+        };
+        let Some(ExecutionAuthMode::PersonalSecretary { grant_id, slot, .. }) =
+            ExecutionAuthPayload::of(&event).map(|auth| auth.mode)
+        else {
+            return Ok(true);
+        };
+        if self.recorded(&grant_id, slot).await?.is_some() {
+            return Ok(true);
+        }
+        // Usually the dispatch is about to record it. Spare the caller a
+        // whole recheck interval, without hanging on a stalled writer.
+        let wait = std::time::Duration::from_secs(1);
+        drop(tokio::time::timeout(wait, self.turn.lock()).await);
+        Ok(self.recorded(&grant_id, slot).await?.is_some())
+    }
+
+    async fn recorded(&self, grant: &EventId, slot: u32) -> Result<Option<Root>, PersonalError> {
+        self.store
+            .registry_value(&root_key(grant, slot))
+            .await
+            .map_err(stored)?
+            .map(decode)
+            .transpose()
     }
 
     fn person(&self) -> Result<ops::Person, PersonalError> {
@@ -166,10 +284,7 @@ impl Personal {
         let owner = self.person()?.into_name();
         let now = Utc::now();
         let longest = now + TimeDelta::days(self.policy.max_days.into());
-        let (mut ids, mut scopes) = (
-            std::collections::BTreeSet::new(),
-            std::collections::BTreeSet::new(),
-        );
+        let (mut ids, mut scopes) = (BTreeSet::new(), BTreeSet::new());
         for line in &batch.lines {
             if line.principal != owner {
                 return invalid("every grant is the confirming person's own");
@@ -235,30 +350,30 @@ impl Personal {
         Ok((grant, line))
     }
 
-    /// Whether another senator took, or this one left, the chair after
-    /// `since`. The kernel only compares names, so a chair who leaves and
+    /// Whether another senator took, or this one left, the chair since the
+    /// person was shown it. The kernel only compares names, so a chair who leaves and
     /// returns would find the old grant's unused slots open again.
     async fn chair_changed(
         &self,
-        committee: &CommitteeId,
-        chair: &SenatorName,
-        since: Seq,
+        grant: &SecretaryGrant,
+        line: &mut Line,
     ) -> Result<bool, PersonalError> {
-        let mut after = since;
+        let mut after = line.since.max(line.searched);
         loop {
             let page = self
                 .store
-                .read(committee, after, PAGE)
+                .read(&grant.committee, after, PAGE)
                 .await
                 .map_err(stored)?;
             let Some(last) = page.last() else {
+                line.searched = after;
                 return Ok(false);
             };
             after = last.seq;
             if page.iter().any(|event| {
-                ChairPayload::of(event).is_some_and(|set| &set.senator != chair)
+                ChairPayload::of(event).is_some_and(|set| set.senator != grant.chair)
                     || CommitteeSeatChange::of(event).is_some_and(|seat| {
-                        &seat.senator == chair && seat.action == CommitteeSeatAction::Unseat
+                        seat.senator == grant.chair && seat.action == CommitteeSeatAction::Unseat
                     })
             }) {
                 return Ok(true);
@@ -311,7 +426,7 @@ impl Personal {
     async fn receipt(
         &self,
         grant: SecretaryGrant,
-        line: Line,
+        mut line: Line,
     ) -> Result<GrantReceipt, PersonalError> {
         let bound = self
             .store
@@ -329,10 +444,7 @@ impl Personal {
         let standing = match line.line {
             LineState::Issued if grant.expires_at <= Utc::now() => Standing::Expired,
             LineState::Issued => {
-                if self
-                    .chair_changed(&grant.committee, &grant.chair, line.since)
-                    .await?
-                {
+                if self.chair_changed(&grant, &mut line).await? {
                     Standing::ChairChanged
                 } else {
                     Standing::Unverified
@@ -363,6 +475,7 @@ impl Personal {
                 batch: batch.id.clone(),
                 since: Seq::ZERO,
                 line: LineState::NotTried,
+                searched: Seq::ZERO,
             });
             lines.push(self.receipt(grant.clone(), line).await?);
         }
@@ -378,7 +491,7 @@ impl Personal {
     async fn unsuitable_chair(
         &self,
         grant: &SecretaryGrant,
-        since: Seq,
+        line: &mut Line,
     ) -> Result<Option<String>, PersonalError> {
         let committee = Ok(grant.committee.to_string());
         let info = ops::roles::get_chair(self.ops.clone(), self.person()?, None, committee)
@@ -389,9 +502,7 @@ impl Personal {
                 "the committee needs this chair, explicitly appointed".into(),
             ));
         }
-        let changed = self
-            .chair_changed(&grant.committee, &grant.chair, since)
-            .await?;
+        let changed = self.chair_changed(grant, line).await?;
         Ok(changed.then(|| "the committee's chair changed since the confirmation".into()))
     }
 
@@ -423,8 +534,9 @@ impl Personal {
                     batch: batch.id.clone(),
                     since,
                     line: LineState::Unknown,
+                    searched: Seq::ZERO,
                 };
-                if let Some(reason) = self.unsuitable_chair(grant, since).await? {
+                if let Some(reason) = self.unsuitable_chair(grant, &mut line).await? {
                     line.line = LineState::Refused { reason };
                     self.put_line(&grant.id, &line).await?;
                     return Ok(false);
@@ -516,6 +628,10 @@ impl Personal {
         if !matches!(line.line, LineState::Revoked { .. }) {
             line.line = LineState::Revoked { at: Utc::now() };
             self.put_line(&grant.id, line).await?;
+        }
+        // The kernel permits nothing under this grant any more.
+        if let Some(known) = self.known.lock().as_mut() {
+            known.unsettled.retain(|_, held| held.id != grant.id);
         }
         Ok(())
     }
@@ -612,22 +728,27 @@ impl Personal {
             if earlier.item != wanted.item || earlier.digest != wanted.digest {
                 continue;
             }
-            let (held, line) = self.grant(&earlier.grant).await?;
+            let (held, mut line) = self.grant(&earlier.grant).await?;
             if held.committee != grant.committee {
                 continue;
             }
-            let root = format!("{}{}", root_prefix(&held.id), earlier.slot);
-            let settled = self.store.registry_value(&root).await.map_err(stored)?;
-            if settled.is_none() {
-                // An ended grant cannot send any more, so the log has the answer.
-                let ended = line.line != LineState::Issued || held.expires_at <= Utc::now();
-                let found = self.find_root(&held, earlier.slot, line.since);
-                if ended && found.await?.is_none() {
+            if self.recorded(&held.id, earlier.slot).await?.is_none() {
+                // Only a confirmed revocation waits for a submission still in
+                // the committee's writer. After it, the log has the answer.
+                if line.line == LineState::Revoking || held.expires_at <= Utc::now() {
+                    Box::pin(self.end(&held, &mut line)).await?;
+                }
+                if matches!(line.line, LineState::Revoked { .. })
+                    && self
+                        .find_root(&held, earlier.slot, line.since)
+                        .await?
+                        .is_none()
+                {
                     continue;
                 }
                 return Err(PersonalError::Conflict(format!(
-                    "unsettled dispatch: {} must repeat operation {} with the identical item, grant and text",
-                    earlier.actor, earlier.operation
+                    "unsettled dispatch: {} must repeat operation {} with the identical item, grant and text, or the person must revoke grant {}",
+                    earlier.actor, earlier.operation, held.id
                 )));
             }
             sent.push(earlier);
@@ -650,7 +771,7 @@ impl Personal {
     /// Choose a free slot without reserving it until the host check passes.
     async fn free_slot(&self, grant: &SecretaryGrant) -> Result<u32, PersonalError> {
         let prefix = slot_prefix(&grant.id);
-        let mut taken = std::collections::BTreeSet::new();
+        let mut taken = BTreeSet::new();
         for (key, _) in self.store.registry(&prefix).await.map_err(stored)? {
             let slot: u32 = key
                 .strip_prefix(&prefix)
@@ -685,10 +806,9 @@ impl Personal {
             seq: event.seq,
             event: event.id.clone(),
         };
-        let key = format!("{}{}", root_prefix(&binding.grant), binding.slot);
         if self
             .store
-            .bind_registry(&[(key, encode(&root)?)])
+            .bind_registry(&[(root_key(&binding.grant, binding.slot), encode(&root)?)])
             .await
             .map_err(stored)?
         {
@@ -740,41 +860,59 @@ impl Personal {
                 ));
             }
             if let Some(event) = self.find_root(&grant, binding.slot, line.since).await? {
-                let root = self.record_root(&binding, &event).await?;
-                return Ok(receipt(&grant, &binding, root, true));
+                return self.settle(&grant, &mut line, &binding, &event, true).await;
             }
         }
-        if line.line != LineState::Issued {
-            return Err(PersonalError::Refused("the grant is not in force".into()));
+        let over = if line.line != LineState::Issued {
+            Some("the grant is not in force")
+        } else if grant.expires_at <= Utc::now() {
+            Some("the grant has expired")
+        } else {
+            self.ended_by_chair(&grant, &mut line).await?
+        };
+        if let Some(reason) = over {
+            return self
+                .refuse(&grant, &mut line, &binding, before.is_some(), reason)
+                .await;
         }
-        if grant.expires_at <= Utc::now() {
-            return Err(PersonalError::Refused("the grant has expired".into()));
-        }
-        if self
-            .chair_changed(&grant.committee, &grant.chair, line.since)
-            .await?
-        {
-            self.end(&grant, &mut line).await?;
-            return Err(PersonalError::Refused(
-                "the committee's chair changed, so the grant ended".into(),
-            ));
-        }
+        // Declining this attempt cannot recall an earlier one.
+        let declined = |reason: String| {
+            if before.is_some() {
+                PersonalError::Unknown(format!(
+                    "an earlier attempt may still reach the log, repeat the same operation: {reason}"
+                ))
+            } else {
+                PersonalError::Refused(reason)
+            }
+        };
         if before.is_none() {
             self.refuse_duplicate(&grant, &binding).await?;
             binding.slot = self.free_slot(&grant).await?;
         }
         tokio::time::timeout(std::time::Duration::from_secs(2), check.before_send(&grant))
             .await
-            .map_err(|_| PersonalError::Refused("personal dispatch checks timed out".into()))?
-            .map_err(|e| PersonalError::Refused(e.to_string()))?;
+            .map_err(|_| declined("personal dispatch checks timed out".into()))?
+            .map_err(|e| declined(e.to_string()))?;
         if grant.expires_at <= Utc::now() {
-            return Err(PersonalError::Refused("the grant has expired".into()));
+            return Err(declined("the grant has expired".into()));
+        }
+        // Hold its permit back before the request can exist.
+        if let Some(known) = self.known.lock().as_mut() {
+            let operation = binding.operation.clone();
+            known.unsettled.insert(operation, grant.clone());
+            known.committees.insert(grant.committee.clone());
         }
         if before.is_none() {
             self.bind(&binding).await?;
         }
-        let person = self.person()?;
-        let event = ops::secretary_work::dispatch(
+        // The chair may have changed and changed back during the check.
+        if let Some(reason) = self.ended_by_chair(&grant, &mut line).await? {
+            return self
+                .refuse(&grant, &mut line, &binding, before.is_some(), reason)
+                .await;
+        }
+        let person = self.person().map_err(|e| declined(e.to_string()))?;
+        let sent = ops::secretary_work::dispatch(
             &self.ops,
             &person,
             &actor,
@@ -782,46 +920,91 @@ impl Personal {
             binding.slot,
             intent.body,
         )
-        .await
-        .map_err(|failure| {
-            if refused(&failure) {
-                PersonalError::Refused(failure.message().to_owned())
-            } else {
-                PersonalError::Unknown(format!(
+        .await;
+        let (event, replayed) = match sent {
+            Ok(event) => (event, before.is_some()),
+            // The earlier attempt may have been written while this one was
+            // refused, for example by a dismissal in between.
+            Err(failure) if refused(&failure) => {
+                match self.find_root(&grant, binding.slot, line.since).await? {
+                    Some(event) => (event, true),
+                    None => return Err(declined(failure.message().to_owned())),
+                }
+            }
+            Err(failure) => {
+                return Err(PersonalError::Unknown(format!(
                     "the request may be in the log, repeat the same operation: {}",
                     failure.message()
-                ))
+                )));
             }
-        })?;
-        let root = self.record_root(&binding, &event).await?;
-        // The chair may have changed and changed back since the check above.
-        if self
-            .chair_changed(&grant.committee, &grant.chair, line.since)
-            .await?
-        {
-            self.end(&grant, &mut line).await?;
-            return Err(PersonalError::Refused(
-                "the committee's chair changed, so the grant and this request ended".into(),
-            ));
-        }
-        Ok(receipt(&grant, &binding, root, before.is_some()))
+        };
+        self.settle(&grant, &mut line, &binding, &event, replayed)
+            .await
     }
-}
 
-fn receipt(
-    grant: &SecretaryGrant,
-    binding: &Binding,
-    root: Root,
-    replayed: bool,
-) -> DispatchReceipt {
-    DispatchReceipt {
-        operation: binding.operation.clone(),
-        grant: grant.id.clone(),
-        slot: binding.slot,
-        committee: grant.committee.clone(),
-        root: root.seq,
-        event: root.event,
-        replayed,
+    /// End a grant whose chair changed since the person was shown it.
+    async fn ended_by_chair(
+        &self,
+        grant: &SecretaryGrant,
+        line: &mut Line,
+    ) -> Result<Option<&'static str>, PersonalError> {
+        if !self.chair_changed(grant, line).await? {
+            return Ok(None);
+        }
+        Box::pin(self.end(grant, line)).await?;
+        Ok(Some("the committee's chair changed, so the grant ended"))
+    }
+
+    /// Refuse under a grant that is over. If an earlier attempt was made, end
+    /// the grant first: that waits for the writer, so the log then says for
+    /// certain whether a request stands.
+    async fn refuse(
+        &self,
+        grant: &SecretaryGrant,
+        line: &mut Line,
+        binding: &Binding,
+        attempted: bool,
+        reason: &str,
+    ) -> Result<DispatchReceipt, PersonalError> {
+        if attempted {
+            Box::pin(self.end(grant, line)).await?;
+            if let Some(event) = self.find_root(grant, binding.slot, line.since).await? {
+                return self.settle(grant, line, binding, &event, true).await;
+            }
+        }
+        Err(PersonalError::Refused(reason.to_owned()))
+    }
+
+    /// Record a request found in the log, which releases its permit. A chair
+    /// change before it, or a grant already over, ends the grant first.
+    async fn settle(
+        &self,
+        grant: &SecretaryGrant,
+        line: &mut Line,
+        binding: &Binding,
+        event: &Event,
+        replayed: bool,
+    ) -> Result<DispatchReceipt, PersonalError> {
+        let over = |line: &Line| line.line != LineState::Issued || grant.expires_at <= Utc::now();
+        if self.recorded(&grant.id, binding.slot).await?.is_none()
+            && (over(line) || self.chair_changed(grant, line).await?)
+        {
+            Box::pin(self.end(grant, line)).await?;
+        }
+        let root = self.record_root(binding, event).await?;
+        if let Some(known) = self.known.lock().as_mut() {
+            known.unsettled.remove(&binding.operation);
+        }
+        Ok(DispatchReceipt {
+            operation: binding.operation.clone(),
+            grant: grant.id.clone(),
+            slot: binding.slot,
+            committee: grant.committee.clone(),
+            root: root.seq,
+            event: root.event,
+            replayed,
+            ended: over(line),
+        })
     }
 }
 
@@ -884,14 +1067,7 @@ impl PersonalDesk for Personal {
         {
             let binding: Binding = decode(value)?;
             let (grant, _) = self.grant(&binding.grant).await?;
-            let key = format!("{}{}", root_prefix(&binding.grant), binding.slot);
-            let root = self
-                .store
-                .registry_value(&key)
-                .await
-                .map_err(stored)?
-                .map(decode::<Root>)
-                .transpose()?;
+            let root = self.recorded(&binding.grant, binding.slot).await?;
             all.push(DispatchRecord {
                 actor: binding.actor,
                 digest: binding.digest,

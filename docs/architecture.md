@@ -242,6 +242,14 @@ same unsettled work, under this grant or another for the same committee. To
 deliberately repeat a settled task, set `repeat_of` to its latest operation
 ID. A retry repairs a missing thread note on the work item.
 
+A dispatched request cannot start until its operation is settled: found in
+the log, with no change of chair since the person confirmed the grant. Until
+then the control plane answers a permit check with a temporary error, and the
+chair's daemon holds the request and asks again. After a crash or a lost
+reply, repeating the operation settles it. "Refused" means that no request
+reached the log. A receipt marked `ended` means that one did, but its grant
+is over and nothing new will start from it.
+
 A personal request or its delegated child confers no action approval.
 The hosting daemon remembers handover provenance across queue pruning and
 restarts. It refuses checkpoint pushes for personal work or unverifiable

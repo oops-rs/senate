@@ -3175,6 +3175,13 @@ pub(super) mod tests {
                     }
                     "/v1/committees/project/delegation" => {
                         let snapshot = lock(&mock.delegation).to_string();
+                        if snapshot == "\"unsettled\"" {
+                            let mut reply = axum::http::Response::new(
+                                r#"{"error":{"code":"unavailable","message":"unsettled"}}"#,
+                            );
+                            *reply.status_mut() = axum::http::StatusCode::SERVICE_UNAVAILABLE;
+                            return Ok(reply.into());
+                        }
                         let gate = lock(&mock.permit_read).take();
                         if let Some(gate) = gate {
                             gate.notified().await;
@@ -3593,6 +3600,20 @@ pub(super) mod tests {
         let item = shared.store.item(&worker, &project, event.seq)?.unwrap();
         *lock(&mock.delegation) = serde_json::json!({"event_id":event.id,"grant_id":grant_id,"seat":worker,
             "owner":"alice","expires_at":now+chrono::Duration::hours(1)});
+        // A dispatch that is not settled yet holds the request. Losing it
+        // here would lose work the control plane is about to permit.
+        let permit = lock(&mock.delegation).clone();
+        *lock(&mock.delegation) = serde_json::json!("unsettled");
+        assert!(
+            shared
+                .recheck_batches(vec![item.clone()])
+                .await?
+                .0
+                .is_empty()
+        );
+        let held = shared.store.item(&worker, &project, event.seq)?.unwrap();
+        assert_eq!(held.status, item.status);
+        *lock(&mock.delegation) = permit;
         // The stream can advance after a successful lookup, before the
         // synchronous handoff. A lookup alone cannot close this window.
         for change in [

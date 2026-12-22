@@ -169,6 +169,10 @@ pub struct DispatchReceipt {
     pub event: EventId,
     /// Found from an earlier attempt instead of submitted now.
     pub replayed: bool,
+    /// The request stands in the log, but its grant is over: work that has
+    /// not started will not start.
+    #[serde(default)]
+    pub ended: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]
