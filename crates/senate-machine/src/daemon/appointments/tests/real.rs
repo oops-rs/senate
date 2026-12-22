@@ -560,3 +560,91 @@ async fn recorded_partial_scope_outlives_both_sessions() {
         server.shutdown().await.unwrap();
     }
 }
+
+#[tokio::test]
+#[ignore = "SINS 7cb5c44 outstanding reappoints an ended retained secretary during recovery (7850)"]
+async fn retained_appointment_ended_during_partial_write_stays_ended() {
+    retained_probe(false).await;
+}
+
+#[tokio::test]
+#[ignore = "SINS 7cb5c44 outstanding reappoints an ended retained secretary during recovery (7850)"]
+async fn retained_appointment_stays_ended_at_sins_startup() {
+    retained_probe(true).await;
+}
+
+async fn retained_probe(restart: bool) {
+    let dir = tempfile::tempdir().unwrap();
+    let log = Arc::new(MemoryStore::new());
+    let (server, front) = start(dir.path(), log.clone(), "alice").await;
+    let s = front.primary();
+    heartbeat(s, &["middle"]).await;
+    let worker = session(s, "run", "worker");
+    let speaker = local_person(true);
+    let c = one(s, &worker, request(Role::Secretary, &["studio"])).await;
+    assert_eq!(
+        one(s, &speaker, answer(&c, true)).await.state,
+        State::Applied
+    );
+    seat(s, "middle", CommitteeSeatAction::Unseat).await;
+    let more = one(s, &worker, request(Role::Secretary, &["middle"])).await;
+    assert_eq!(more.retained, names(&["studio"]));
+    assert_eq!(
+        one(s, &speaker, answer(&more, true)).await.pending,
+        names(&["middle"])
+    );
+    seat(s, "studio", CommitteeSeatAction::Unseat).await;
+    seat(s, "studio", CommitteeSeatAction::Join).await;
+    seat(s, "middle", CommitteeSeatAction::Join).await;
+    let studio = "studio".parse().unwrap();
+    assert!(
+        s.verified_chair_info(&studio)
+            .await
+            .unwrap()
+            .secretary(&c.senator)
+            .is_none()
+    );
+    let (server, front) = if restart {
+        drop(front);
+        server.shutdown().await.unwrap();
+        start(dir.path(), log, "alice").await
+    } else {
+        s.recover_appointments().await.unwrap();
+        (server, front)
+    };
+    let s = front.primary();
+    let info = s.verified_chair_info(&studio).await.unwrap();
+    assert!(
+        info.secretary(&c.senator).is_none(),
+        "added by {:?}, request was {:?}",
+        info.secretary(&c.senator),
+        more
+    );
+    server.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn pending_card_reports_ended_retained_appointment() {
+    let dir = tempfile::tempdir().unwrap();
+    let (server, front) = start(dir.path(), Arc::new(MemoryStore::new()), "alice").await;
+    let s = front.primary();
+    heartbeat(s, &["middle"]).await;
+    let worker = session(s, "run", "worker");
+    let speaker = local_person(true);
+    let c = one(s, &worker, request(Role::Secretary, &["studio"])).await;
+    one(s, &speaker, answer(&c, true)).await;
+    seat(s, "middle", CommitteeSeatAction::Unseat).await;
+    let more = one(s, &worker, request(Role::Secretary, &["middle"])).await;
+    one(s, &speaker, answer(&more, true)).await;
+    seat(s, "studio", CommitteeSeatAction::Unseat).await;
+    s.recover_appointments().await.unwrap();
+    let pending = s.record(&more.id).unwrap().card;
+    assert_eq!(pending.state, State::Approved);
+    assert!(
+        pending
+            .reason
+            .unwrap()
+            .contains("Ended since approval: studio")
+    );
+    server.shutdown().await.unwrap();
+}

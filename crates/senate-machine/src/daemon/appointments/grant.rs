@@ -170,7 +170,7 @@ impl Record {
         );
     }
 
-    fn progress(&mut self, l: Locale, pending: Vec<CommitteeId>) {
+    fn progress(&mut self, l: Locale, pending: Vec<CommitteeId>, current: &Expected) {
         self.recorded = true;
         self.card.completed = self
             .card
@@ -185,10 +185,27 @@ impl Record {
         } else {
             self.card.state = State::Approved;
             let stop = format!("senate appointment remove {} --all", self.card.senator);
-            self.card.reason = Some(l.pick(
+            let mut reason = l.pick(
                 format!("变更已记录，仍有委员会待写入。停止并全部撤任请运行 {stop}。"),
                 format!("Change recorded. Some committees are pending. To stop and remove all, run {stop}."),
-            ));
+            );
+            if let Expected::Secretary(scope) = current {
+                let ended: Vec<_> = self
+                    .card
+                    .retained
+                    .iter()
+                    .filter(|c| !scope.appointments.contains_key(*c))
+                    .cloned()
+                    .collect();
+                if !ended.is_empty() {
+                    let names = joined(l, &ended);
+                    reason.push_str(&l.pick(
+                        format!(" 批准后已结束：{names}。"),
+                        format!(" Ended since approval: {names}."),
+                    ));
+                }
+            }
+            self.card.reason = Some(reason);
         }
     }
 
@@ -251,7 +268,7 @@ impl Shared {
         };
         let now = grant.snapshot(self, &r.card, &facts).await?;
         if now.recorded {
-            r.progress(self.locale, now.pending);
+            r.progress(self.locale, now.pending, &now.expected);
             if r.card.state == State::Applied {
                 return self.save_card(r);
             }
@@ -304,11 +321,11 @@ impl Shared {
             (facts, decision)
         };
         match grant.write(self, r, decision).await {
-            Ok(pending) => r.progress(self.locale, pending),
+            Ok(pending) => r.progress(self.locale, pending, &now.expected),
             Err(error) => {
                 let after = grant.snapshot(self, &r.card, &facts).await?;
                 if after.recorded {
-                    r.progress(self.locale, after.pending);
+                    r.progress(self.locale, after.pending, &after.expected);
                 } else if error.code == code::STATE_CHANGED || after.expected != r.before {
                     r.supersede(self.locale, &after.expected);
                 } else if matches!(
