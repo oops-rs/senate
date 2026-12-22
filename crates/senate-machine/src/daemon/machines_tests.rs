@@ -4183,3 +4183,181 @@ async fn personal_reader_gate_blocks_a_configured_token() {
 #[cfg(all(target_os = "macos", debug_assertions))]
 #[path = "acceptance.rs"]
 pub(in crate::daemon) mod acceptance;
+
+#[tokio::test]
+async fn worker_limit_twenty_on_two_loopback_nodes() -> anyhow::Result<()> {
+    senate_keystore::keychain::use_fake();
+    let hub = Hub::start().await;
+    let mut nodes = Vec::new();
+    for name in ["east", "west"] {
+        let (_, client) = hub.device(
+            name,
+            Scopes {
+                node: true,
+                ..Default::default()
+            },
+        );
+        let link = Arc::new(node_mode::HubLink::new("studio".into(), client));
+        link.connected.store(true, Ordering::SeqCst);
+        let front = test_front_with(&hub.dir.path().join(name), name, None).await;
+        assert!(front.primary().workers.hub.set(link).is_ok());
+        nodes.push(front);
+    }
+    let c: CommitteeId = "west".parse()?;
+    let results = within(futures::future::join_all((0..20).map(|i| {
+        let machine = nodes[i % 2].primary();
+        let committee = &c;
+        async move {
+            machine
+                .reserve_worker(
+                    committee,
+                    &format!("job-{i}"),
+                    "lead".into(),
+                    false,
+                    false,
+                    false,
+                )
+                .await
+        }
+    })))
+    .await;
+    let mut held = Vec::new();
+    let mut positions = Vec::new();
+    for result in results {
+        match result {
+            Ok(permit) => held.push(permit),
+            Err(e) => {
+                assert_eq!(e.code, "worker_waiting", "{e:?}");
+                positions.push(
+                    serde_json::from_str::<serde_json::Value>(&e.message)?["position"]
+                        .as_u64()
+                        .unwrap(),
+                );
+            }
+        }
+    }
+    positions.sort();
+    assert_eq!(positions, (1..=12).collect::<Vec<_>>());
+    assert_eq!(held.len(), 8);
+    drop(held);
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn worker_limit_release_restarts_fifo_and_replays_receipt() -> anyhow::Result<()> {
+    use crate::state::{HostedRegistration, SessionUpsert};
+    for sleep in [false, true] {
+        let dir = crate::testenv::short_tempdir()?;
+        let (front, _) = receiving_front(&dir).await?;
+        let shared = front.primary();
+        let c: CommitteeId = "west".parse()?;
+        let mut hosts = Vec::new();
+        for i in 0..8 {
+            let id = EventId::new();
+            let path = crate::host::directory(&Paths::new(dir.path()), &id);
+            std::fs::create_dir_all(&path)?;
+            crate::fsmode::set_mode(path.parent().unwrap(), 0o700)?;
+            crate::fsmode::set_mode(&path, 0o700)?;
+            let owner = std::fs::File::create_new(path.join("owner"))?;
+            owner.lock()?;
+            let s = shared.store.register_hosted_session(
+                &SessionUpsert {
+                    session_id: format!("worker-{i}"),
+                    cwd: dir.path().into(),
+                    git_root: None,
+                    branch: None,
+                    inferred_committee: None,
+                    socket: None,
+                    token: None,
+                    claude_pid: None,
+                    transcript_path: None,
+                    ancestor_pids: vec![],
+                    runtime: Runtime::Claude,
+                    agent: format!("claude-worker-{i}").parse()?,
+                    agent_source: AgentSource::Harness,
+                },
+                &id,
+                &c,
+                HostedRegistration {
+                    cursor: None,
+                    model: &Default::default(),
+                    review_mode: None,
+                    private_codex: false,
+                    project: Default::default(),
+                },
+            )?;
+            hosts.push((owner, id, s));
+        }
+        let repo = dir.path().join("repo");
+        assert!(
+            std::process::Command::new("git")
+                .args(["init", "-q"])
+                .arg(&repo)
+                .status()?
+                .success()
+        );
+        let mut request = spawn(None, SessionSelector::default());
+        let id = ipc::new_spawn_attempt_id();
+        if let Request::Spawn {
+            remote_caller,
+            attempt_id,
+            cwd,
+            ..
+        } = &mut request
+        {
+            *remote_caller = Some(ipc::RemoteSpawnCaller::Session {
+                senator: "claude-lead".parse()?,
+                committee: Some(c),
+                managed_acp: false,
+            });
+            *attempt_id = Some(id.clone());
+            *cwd = repo.clone().into();
+        }
+        let first = Box::pin(shared.dispatch(request.clone()))
+            .await
+            .error
+            .unwrap();
+        assert_eq!(first.code, "worker_waiting", "{first:?}");
+        let entry: serde_json::Value = serde_json::from_str(&first.message)?;
+        assert_eq!(entry["id"], id);
+        assert_eq!(entry["position"], 1);
+        drop(front);
+        let (front, audits) = receiving_front(&dir).await?;
+        let shared = front.primary();
+        let config = Paths::new(dir.path()).senate_toml();
+        let original = std::fs::read_to_string(&config)?;
+        std::fs::write(
+            config,
+            format!("{original}\n[worktrees]\ntrusted_repos = [{repo:?}]\n"),
+        )?;
+        let again = Box::pin(shared.dispatch(request.clone()))
+            .await
+            .error
+            .unwrap();
+        assert_eq!(again.message, first.message);
+        let (owner, host, s) = hosts.pop().unwrap();
+        if sleep {
+            assert!(shared.store.begin_hibernation(&s, &host)?);
+            let intent = shared.store.paused(&s.agent)?.unwrap();
+            drop(owner);
+            shared.store.mark_host_gone(&s.session_id, &host)?;
+            assert!(
+                shared
+                    .store
+                    .transition_sleep(&intent, Some(ipc::Hibernation::Hibernated))?
+            );
+        } else {
+            drop(owner);
+            shared
+                .store
+                .set_session_state(&s.session_id, SessionState::Ended)?;
+        }
+        Box::pin(shared.drain_workers()).await?;
+        assert_eq!(lock(&audits).len(), 1);
+        let replay = Box::pin(shared.dispatch(request)).await;
+        assert!(replay.ok, "{replay:?}, log {:?}", *lock(&audits));
+        assert_eq!(lock(&audits).len(), 1);
+    }
+    Ok(())
+}

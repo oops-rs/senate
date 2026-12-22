@@ -1821,6 +1821,15 @@ pub enum Request {
     Hook(HookReport),
     /// Native coding session. Its immutable senator ID is derived on the daemon.
     SessionHook(HookReport),
+    /// Only served on authenticated compute node links.
+    WorkerAdmission {
+        operation: Value,
+    },
+    WorkerQueue {
+        session: SessionSelector,
+        committee: CommitteeId,
+        cancel: Option<String>,
+    },
     Spawn {
         /// Authenticated node links only. Never supplied by an app or CLI.
         #[serde(default, skip_serializing_if = "Option::is_none")]

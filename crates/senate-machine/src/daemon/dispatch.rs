@@ -184,6 +184,8 @@ impl Shared {
                 principal,
                 operation,
             } => wrap(on_heap(|| self.on_secretary_work(&session, principal, operation)).await),
+            Request::WorkerAdmission { .. } => Reply::err(IpcError::bad_request("node link required")),
+            Request::WorkerQueue {session,committee,cancel} => wrap(on_heap(||self.worker_queue(&session, committee, cancel)).await),
             Request::Ping => Reply::ok(&Pong {
                 protocol: ipc::PROTOCOL_VERSION,
                 pid: std::process::id(),
@@ -370,6 +372,9 @@ impl Shared {
                 };
                 let result = match attempt_id {
                     Some(id) => on_heap(|| self.on_spawn_attempt(&session, remote_caller.as_ref(), input, &id)).await,
+                    None if remote_caller.is_some() || session != SessionSelector::default() => on_heap(|| async {
+                        self.on_spawn_attempt(&session, remote_caller.as_ref(), input, &ipc::new_spawn_attempt_id()).await
+                    }).await,
                     None => match self.resolve_spawn_order(input) {
                         Ok(order) => on_heap(|| async {
                             let auth = self.authorize_spawn(&session, remote_caller.as_ref()).await?;

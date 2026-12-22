@@ -409,7 +409,9 @@ pub(super) fn refusal(request: &Request) -> Option<IpcError> {
         | Request::ChairEscalate { .. } => Some(desk_denied()),
 
         // Process-spawning and host/session lifecycle control: always refused.
-        Request::Spawn { .. }
+        Request::WorkerQueue { .. }
+        | Request::WorkerAdmission { .. }
+        | Request::Spawn { .. }
         | Request::Restore { .. }
         | Request::Stop { .. }
         | Request::Replace { .. }

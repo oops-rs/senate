@@ -685,6 +685,12 @@ pub struct SpeakerParams {
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 #[schemars(crate = "rmcp::schemars", extend("type" = "object"))]
 enum SpawnParams {
+    /// List waiting workers and reservations. Set cancel to your waiting attempt ID to withdraw it.
+    Queue {
+        committee: String,
+        #[serde(default)]
+        cancel: Option<String>,
+    },
     Spawn(Box<SpawnLaunchParams>),
     Restore {
         /// Primary senator name or alias of a previously recorded local session
@@ -4041,6 +4047,17 @@ impl SenateMcp {
         // admission before returning a child request.
         let mut child = None;
         let request = match params.0 {
+            SpawnParams::Queue { committee, cancel } => {
+                let result: serde_json::Value = client
+                    .call(&Request::WorkerQueue {
+                        session,
+                        committee: committee.parse().map_err(|_| "invalid committee")?,
+                        cancel,
+                    })
+                    .await
+                    .map_err(|error| describe(error, self.locale))?;
+                return Ok(result.to_string());
+            }
             SpawnParams::Spawn(mut args) => {
                 if let Some(delegation) = args.delegation.take() {
                     if delegation.committee.trim() != args.committee.trim()
@@ -4112,7 +4129,12 @@ impl SenateMcp {
             }
         };
         let mut reply: SpawnReply = if matches!(request, Request::Spawn { .. }) {
-            ipc::request_spawn(&client.daemon_socket, &request, client.call_timeout).await
+            match ipc::request_spawn(&client.daemon_socket, &request, client.call_timeout).await {
+                Err(ClientError::Remote(error)) if error.code == "worker_waiting" => {
+                    return Ok(error.message);
+                }
+                result => result,
+            }
         } else {
             client.call(&request).await
         }

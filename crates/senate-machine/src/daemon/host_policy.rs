@@ -21,6 +21,7 @@ enum CallerSession {
 
 pub(super) struct HostAuthority {
     caller_session: Option<CallerSession>,
+    pub(super) term: Option<(SenatorName, Option<EventId>)>,
     pub(super) sender: Address,
     pub(super) acted_by: Option<SenatorName>,
     committee_scope: Option<CommitteeId>,
@@ -205,6 +206,16 @@ impl Shared {
         self.authorize_spawn(selector, None).await
     }
 
+    async fn chair_term(
+        &self,
+        committee: &CommitteeId,
+    ) -> Result<Option<(SenatorName, Option<EventId>)>, IpcError> {
+        Ok(self
+            .verified_chair(committee)
+            .await?
+            .map(|name| (name, None)))
+    }
+
     pub(super) async fn authorize_spawn(
         &self,
         selector: &SessionSelector,
@@ -220,6 +231,7 @@ impl Shared {
                     && !matches!(office.kind, SenatorKind::Agent | SenatorKind::BuiltIn)
             });
             return Ok(HostAuthority {
+                term: None,
                 caller_session: None,
                 sender: Address::senior(&me.person),
                 acted_by: None,
@@ -251,6 +263,7 @@ impl Shared {
                 self.locale,
             )?;
             return Ok(HostAuthority {
+                term: None,
                 caller_session: Some(if remote.is_some() {
                     CallerSession::Remote
                 } else {
@@ -303,6 +316,7 @@ impl Shared {
                 .is_some_and(|office| office.agent_workers().any(|worker| worker == &senator))
         {
             return Ok(HostAuthority {
+                term: None,
                 caller_session: Some(caller),
                 sender: Address::Speaker,
                 acted_by: Some(senator),
@@ -318,11 +332,13 @@ impl Shared {
         let committee = committee
             .as_ref()
             .ok_or_else(|| not_hosting(self.locale, None, desk.as_ref()))?;
-        let chair = self.verified_chair(committee).await?;
+        let term = self.chair_term(committee).await?;
+        let chair = term.as_ref().map(|(name, _)| name.clone());
         if chair.as_ref() != Some(&senator) {
             return Err(not_hosting(self.locale, chair.as_ref(), desk.as_ref()));
         }
         Ok(HostAuthority {
+            term,
             caller_session: Some(caller),
             sender: Address::senator(&senator),
             acted_by: None,
@@ -453,6 +469,23 @@ impl Shared {
         order: SpawnOrder,
         mut attempt: Option<&mut SpawnAttempt>,
     ) -> Result<SpawnReply, IpcError> {
+        // Direct starts bypass the line, but must occupy a place even
+        // before their host registers.
+        let _direct = if attempt.is_none() && !order.chair && !order.secretary {
+            Some(
+                self.reserve_worker(
+                    &order.committee,
+                    &ipc::new_spawn_attempt_id(),
+                    auth.actor(),
+                    false,
+                    true,
+                    false,
+                )
+                .await?,
+            )
+        } else {
+            None
+        };
         let SpawnOrder {
             runtime,
             committee,
@@ -1439,6 +1472,7 @@ note="review"
     fn authority(a2a_allowed: Option<&[&str]>, locale: Locale) -> HostAuthority {
         let a2a = a2a_allowed.is_some();
         HostAuthority {
+            term: None,
             caller_session: a2a.then(|| CallerSession::Local("a2a:secretary-orca".to_owned())),
             sender: Address::Speaker,
             acted_by: Some("orca".parse().unwrap()),

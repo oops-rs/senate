@@ -236,6 +236,7 @@ use crate::host::evidence::{self, Hook};
 mod spawn_attempt;
 mod terminal_use;
 pub(crate) mod update;
+mod workers;
 
 pub(crate) use dispatch::on_heap;
 use dispatch::{send_ipc_line, serve_ipc, serve_watch};
@@ -746,6 +747,7 @@ pub(crate) struct Shared {
     spawn_aliases: tokio::sync::Mutex<()>,
     /// One default-secretary ensure at a time, so two never start two.
     secretary_ensure: tokio::sync::Mutex<()>,
+    workers: workers::Workers,
     /// Serializes the attempt lookup, launch, and durable receipt.
     spawn_attempts: tokio::sync::Mutex<()>,
     escalations: Mutex<BTreeMap<CommitteeId, session_attention::Escalations>>,
@@ -1468,6 +1470,9 @@ async fn start_bridge(
     front.scope_fixture = fixture;
     front.observe = observe;
     front.hub = hub.map(Arc::new);
+    if let Some(link) = &front.hub {
+        let _ = shared.workers.hub.set(link.clone());
+    }
     let front = Arc::new(front);
 
     let listener =
@@ -1480,6 +1485,7 @@ async fn start_bridge(
 
     let (shutdown, rx) = watch::channel(false);
     let mut tasks = vec![
+        tokio::spawn(workers::schedule(shared.clone(), rx.clone())),
         tokio::spawn(serve_ipc(front.clone(), listener, rx.clone())),
         tokio::spawn(update::schedule(front.clone(), rx.clone())),
         tokio::spawn(delivery_check::recover(
@@ -1743,6 +1749,7 @@ impl Shared {
             worktree_lifecycle: RwLock::new(()),
             spawn_aliases: tokio::sync::Mutex::new(()),
             secretary_ensure: tokio::sync::Mutex::new(()),
+            workers: Default::default(),
             spawn_attempts: tokio::sync::Mutex::new(()),
             display_aliases: Mutex::new(None),
             escalations: Mutex::new(BTreeMap::new()),

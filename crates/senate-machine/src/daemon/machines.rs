@@ -1050,6 +1050,12 @@ impl Front {
         user_verified: bool,
         caller_is_agent: bool,
     ) -> Result<Reply, String> {
+        if let Request::WorkerAdmission { operation } = request {
+            if node == self.machines.local() || !caller_is_agent {
+                return Err("invalid worker admission origin".into());
+            }
+            return Ok(self.primary().node_admission(node, operation));
+        }
         if matches!(
             request,
             Request::OutsideHandover { .. } | Request::HandoverResult { .. }
