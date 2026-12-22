@@ -6,7 +6,7 @@ use senate_core::{
     RosterConfig, SeatedAgent,
     conference::{InviteDelivery, KeyedConference, KeyedOutcome},
     handover::{
-        self, Decision, Goal, HandoverReceipt, HandoverState, HandoverStatus, Progress, Review,
+        Decision, Goal, HandoverReceipt, HandoverResult, HandoverState, Progress, Review,
         ReviewReceipt,
     },
     personal::{DispatchIntent, DispatchReceipt, PersonalPolicy},
@@ -36,7 +36,7 @@ async fn start(store: Arc<dyn LogStore>, chairs: &[SenatorName]) -> anyhow::Resu
         agents: chairs
             .iter()
             .cloned()
-            .chain([secretary(), outside(A), outside(B)])
+            .chain([secretary()])
             .map(|id| SeatedAgent::new(id, person.clone()))
             .collect(),
         ..Default::default()
@@ -157,14 +157,11 @@ impl History {
         expected: Counts,
     ) -> anyhow::Result<()> {
         let clock = std::time::Instant::now();
-        let intake = store.read(&"intake".parse()?, Seq::ZERO, 1000).await?;
-        assert!(intake.len() < 1000);
-        assert_eq!(
-            intake
-                .iter()
-                .filter(|e| e.meta.contains_key(handover::ROOT))
-                .count(),
-            1
+        assert!(
+            store
+                .read(&"intake".parse()?, Seq::ZERO, 1)
+                .await?
+                .is_empty()
         );
         let SecretaryWorkReply::List { items, next: None } = shared
             .api
@@ -283,26 +280,11 @@ fn serve_local(front: Arc<Front>) -> anyhow::Result<DaemonHandle> {
 }
 
 const A: &str = "outside-a";
-const B: &str = "outside-b";
-
-fn outside(id: &str) -> SenatorName {
-    agent::session_name(Runtime::Codex, id)
-}
 fn selector(id: &str) -> SessionSelector {
     SessionSelector {
         session_id: Some(id.to_owned()),
         claude_pid: None,
     }
-}
-
-// A live child stands in for each MCP helper. The test process is their
-// common app-server. Neither helper is given access to a real profile.
-fn helper() -> anyhow::Result<tokio::process::Child> {
-    Ok(tokio::process::Command::new("/bin/cat")
-        .env_clear()
-        .stdin(std::process::Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()?)
 }
 
 fn connect(node: &Arc<Front>, link: &crate::daemon::node_mode::HubLink) -> watch::Sender<bool> {
@@ -319,16 +301,29 @@ fn connect(node: &Arc<Front>, link: &crate::daemon::node_mode::HubLink) -> watch
     stop
 }
 
-async fn submit(node: &Front, peer: u32, id: &str, key: &str, text: &str) -> Reply {
-    node.send_handover(
-        Some(peer),
-        selector(id),
-        true,
-        Goal {
-            secretary: secretary(),
-            key: key.into(),
-            goal: text.into(),
+async fn submit(node: &Front, key: &str, text: &str) -> Reply {
+    node.outside(
+        Request::OutsideHandover {
+            name: A.into(),
+            goal: Goal {
+                secretary: secretary(),
+                key: key.into(),
+                goal: text.into(),
+            },
         },
+        true,
+        false,
+    )
+    .await
+}
+async fn lookup(node: &Front, name: &str, key: &str) -> Reply {
+    node.outside(
+        Request::HandoverResult {
+            name: name.into(),
+            key: key.into(),
+        },
+        true,
+        false,
     )
     .await
 }
@@ -346,8 +341,7 @@ async fn review(
     let req = Request::PersonalHandover {
         session: selector("secretary"),
         review: Review {
-            committee: receipt.committee.clone(),
-            thread: receipt.thread,
+            operation: receipt.operation.clone(),
             digest: receipt.digest.clone(),
             action,
         },
@@ -384,7 +378,7 @@ pub(in crate::daemon) static NODE_CALLS: AtomicUsize = AtomicUsize::new(0);
 
 #[tokio::test]
 #[ignore = "isolated acceptance run via scripts/acceptance/run.sh"]
-async fn channel_rehearsal() -> anyhow::Result<()> {
+async fn handover_rehearsal() -> anyhow::Result<()> {
     senate_keystore::keychain::use_fake();
     let mut times = vec![];
     let (elapsed, control) = Box::pin(scenario(false)).await?;
@@ -484,54 +478,11 @@ async fn scenario(faults: bool) -> anyhow::Result<(Duration, Vec<Counts>)> {
     ));
     laptop.hub = Some(link.clone());
     let node = Arc::new(laptop);
-    let mut source = helper()?;
-    let mut other = helper()?;
-    let intake: CommitteeId = "intake".parse()?;
-    let owner = kernel_process::BoundProcess::capture(
-        kernel_process::inspect(std::process::id())
-            .unwrap()
-            .identity,
-    )
-    .unwrap();
     let mut metrics = Metrics::default();
     metrics.mark("");
-    for id in [A, B] {
-        let store = &node.primary().store;
-        store.upsert_session(&SessionUpsert {
-            session_id: id.into(),
-            cwd: laptop_home.path().into(),
-            git_root: None,
-            branch: None,
-            inferred_committee: None,
-            socket: None,
-            token: None,
-            claude_pid: None,
-            transcript_path: None,
-            ancestor_pids: vec![],
-            runtime: Runtime::Codex,
-            agent: outside(id),
-            agent_source: AgentSource::Session,
-        })?;
-        store.claim_native_process(id, &owner, false)?;
-    }
-    metrics.mark("registration");
-    for (id, peer) in [(A, source.id()), (B, other.id())] {
-        let registered = node.primary().store.join_session(id, &intake)?;
-        node.verify_session_instance(peer, &registered)?;
-        admin
-            .append(NewEvent::new(
-                intake.clone(),
-                Kind::Note,
-                Address::senator(&outside(id)),
-                "ready",
-            ))
-            .await?;
-    }
     let mut stop = connect(&node, &link);
-    hub.until("outside sessions", |h| {
-        h.front.machines().sessions().1.len() == 2
-    })
-    .await;
+    hub.until("paired node", |h| h.front.machines().online("laptop"))
+        .await;
     until_linked(&link, true).await;
     metrics.mark("binding");
     shared
@@ -561,35 +512,16 @@ async fn scenario(faults: bool) -> anyhow::Result<(Duration, Vec<Counts>)> {
     let start_time = std::time::Instant::now();
     let key = "goal-1";
     let goal = "Review three projects and follow up";
-    let created: HandoverReceipt = result(submit(&node, source.id().unwrap(), A, key, goal).await);
+    let created: HandoverReceipt = result(submit(&node, key, goal).await);
     history.check("created", shared, &*store, [0; 6]).await?;
     if faults {
         let empty = [0; 6];
-        let denied = submit(&node, other.id().unwrap(), B, key, goal)
-            .await
-            .error
-            .unwrap();
-        assert!(
-            denied.message.contains("unauthorized handover"),
-            "{denied:?}"
-        );
-        history
-            .check("other-thread", shared, &*store, empty)
-            .await?;
-        let conflict = submit(&node, source.id().unwrap(), A, key, "changed")
-            .await
-            .error
-            .unwrap();
+        assert!(!lookup(&node, "other", key).await.ok);
+        history.check("other-name", shared, &*store, empty).await?;
+        let conflict = submit(&node, key, "changed").await.error.unwrap();
         assert_eq!(conflict.code, "handover_conflict");
         history.check("conflict", shared, &*store, empty).await?;
-        source.kill().await?;
-        history.check("client-stop", shared, &*store, empty).await?;
-        source = helper()?;
-        let pid = source.id().unwrap();
-        let (one, two) = tokio::join!(
-            submit(&node, pid, A, key, goal),
-            submit(&node, pid, A, key, goal)
-        );
+        let (one, two) = tokio::join!(submit(&node, key, goal), submit(&node, key, goal));
         for retry in [one, two] {
             assert_eq!(result::<HandoverReceipt>(retry), created);
         }
@@ -601,7 +533,7 @@ async fn scenario(faults: bool) -> anyhow::Result<(Duration, Vec<Counts>)> {
     let [reminder] = pending.as_slice() else {
         bail!("expected one handover")
     };
-    assert_eq!(reminder.handover_digest.as_ref(), Some(&created.digest));
+    assert_eq!(reminder.handover.as_ref().unwrap().digest, created.digest);
     desk.claim_reply(reminder, Some(&"office".parse()?))
         .await?
         .unwrap()
@@ -613,7 +545,7 @@ async fn scenario(faults: bool) -> anyhow::Result<(Duration, Vec<Counts>)> {
         .await?;
     if faults {
         assert_eq!(
-            result::<HandoverReceipt>(submit(&node, source.id().unwrap(), A, key, goal).await),
+            result::<HandoverReceipt>(submit(&node, key, goal).await),
             created
         );
         assert_eq!(review(&daemon, &created, Decision::Accept).await?, accepted);
@@ -848,27 +780,9 @@ async fn scenario(faults: bool) -> anyhow::Result<(Duration, Vec<Counts>)> {
     if faults {
         assert_eq!(review(&daemon, &created, report).await?, reported);
     }
-    let thread = node
-        .primary()
-        .on_thread(
-            &SessionSelector {
-                session_id: Some(A.into()),
-                claude_pid: None,
-            },
-            Some(intake.clone()),
-            created.thread,
-            false,
-        )
-        .await?;
+    let read: HandoverResult = result(lookup(&node, A, key).await);
     let elapsed = start_time.elapsed() - history.audit_time;
-    assert_eq!(
-        thread
-            .events
-            .iter()
-            .filter(|e| e.meta.contains_key(handover::ROOT))
-            .count(),
-        1
-    );
+    assert_eq!(read.receipt, created);
     let mut expected_states = vec![HandoverState::Delivered, HandoverState::Accepted];
     expected_states.extend(
         sent.iter()
@@ -882,22 +796,17 @@ async fn scenario(faults: bool) -> anyhow::Result<(Duration, Vec<Counts>)> {
         progress: Progress::Answered,
     });
     let mut states = vec![];
-    for event in &thread.events {
-        if let Some(raw) = event.meta.get(handover::STATUS) {
-            let status: HandoverStatus = serde_json::from_value(raw.clone())?;
-            assert_eq!(status.root, created.event);
-            assert_eq!(event.to, [Address::senator(&outside(A))]);
-            if matches!(status.state, HandoverState::Report { .. }) {
-                assert_eq!(event.seq, reported.answer);
-                assert_eq!(event.body, evidence);
-            }
-            states.push(status.state);
+    for status in &read.statuses {
+        if matches!(status.state, HandoverState::Report { .. }) {
+            assert_eq!(status.id, reported.answer);
+            assert_eq!(status.text, evidence);
         }
+        states.push(status.state.clone());
     }
     assert_eq!(states, expected_states);
     println!(
         "source #{} states {states:?} evidence {evidence}",
-        created.thread
+        created.operation
     );
     metrics.mark("later-goal");
     history.check("answered", shared, &*store, expected).await?;
@@ -931,10 +840,7 @@ async fn scenario(faults: bool) -> anyhow::Result<(Duration, Vec<Counts>)> {
             .all(|g| matches!(g.line, senate_core::personal::LineState::Revoked { .. }))
     );
     history.check("revoked", shared, &*store, expected).await?;
-    let refused = submit(&node, source.id().unwrap(), A, "fresh", "after revoke")
-        .await
-        .error
-        .unwrap();
+    let refused = submit(&node, "fresh", "after revoke").await.error.unwrap();
     assert!(
         refused.message.contains("unauthorized handover"),
         "{refused:?}"
@@ -943,8 +849,7 @@ async fn scenario(faults: bool) -> anyhow::Result<(Duration, Vec<Counts>)> {
         .check("revoked-source", shared, &*store, expected)
         .await?;
     metrics.mark("cleanup");
-    source.kill().await?;
-    other.kill().await?;
+    assert_eq!(result::<HandoverResult>(lookup(&node, A, key).await), read);
     drop(stop);
     within(daemon.shutdown()).await;
     drop(hub);

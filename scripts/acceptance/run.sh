@@ -9,7 +9,7 @@ check_quiet() {
 check_quiet
 git rev-parse HEAD
 shasum -a 256 Cargo.lock
-export CARGO_BUILD_JOBS=4
+export CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS:-4}
 binary=$(cargo test --locked -p senate-machine --lib --no-run --message-format=json-render-diagnostics |
     python3 -c 'import json,sys
 for line in sys.stdin:
@@ -22,7 +22,7 @@ python3 - "$binary" <<'PY'
 import resource, subprocess, sys, tempfile
 with tempfile.TemporaryDirectory(dir="/private/tmp") as home:
     env = dict(HOME=home, TMPDIR=home, PATH="/usr/bin:/bin", RUST_TEST_THREADS="1")
-    cmd = [sys.argv[1], "channel_rehearsal", "--ignored", "--nocapture"]
+    cmd = [sys.argv[1], "handover_rehearsal", "--ignored", "--nocapture"]
     print(cmd, flush=True)
     result = subprocess.run(cmd, env=env, stdout=subprocess.PIPE, text=True)
     print(result.stdout)
