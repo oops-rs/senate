@@ -45,6 +45,8 @@ use failure::HttpFailure as ApiFailure;
 /// dereferences to), and what only the HTTP routes use.
 #[derive(Clone)]
 pub(crate) struct AppState {
+    // All transports of this control plane share the decision order.
+    pub(crate) handoff_decision: Arc<tokio::sync::Mutex<()>>,
     pub(crate) invitations: invitations::Invitations,
     pub(crate) store: Arc<dyn sins::storage::LogStore>,
     pub(crate) ops: Context,
@@ -173,6 +175,11 @@ pub(crate) fn router(state: AppState) -> Router {
         .route("/v1/committees/{committee}/search", get(search))
         .route("/v1/committees/{committee}/brief", get(brief))
         .route("/v1/committees/{committee}/memory", get(memory))
+        .route("/v1/committees/{committee}/handoffs", post(handoffs))
+        .route(
+            "/v1/committees/{committee}/handoffs/decide",
+            post(decide_handoff),
+        )
         .route("/v1/committees/{committee}/threads", get(threads))
         .route("/v1/committees/{committee}/presence", get(presence))
         .route(
@@ -511,6 +518,175 @@ async fn me(
     let me = crate::ops::me(&state, &person, caller.0.as_ref()).await?;
     let kind = senate_core::api::person_kind_header(me.person_kind);
     Ok(([(senate_core::api::PERSON_KIND_HEADER, kind)], Json(me)))
+}
+
+async fn handoffs(
+    State(state): State<AppState>,
+    person: Person,
+    caller: CallerCommittee,
+    path: Result<Path<String>, PathRejection>,
+    body: Result<Json<Vec<Seq>>, JsonRejection>,
+) -> Result<Json<Vec<(Seq, senate_core::api::HandoffView)>>, ApiFailure> {
+    let committee = committee_path(path)?;
+    let roots = json_body(body)?;
+    if roots.len() > 128 {
+        return Err(ApiFailure::bad_request("too many handoff roots"));
+    }
+    let mut found = Vec::new();
+    for root in roots {
+        if let Some(info) = procedure::invoke(
+            &state,
+            &person,
+            caller.0.as_ref(),
+            sins::engine::procedure::ReadHandoff(committee.clone(), root),
+        )
+        .await?
+        {
+            // Read only the same committee after ReadHandoff checked access.
+            let mut refusal = None;
+            if info.accepted.is_none() && info.lapsed.is_some() {
+                let events = state
+                    .store
+                    .thread(&committee, root)
+                    .await
+                    .map_err(|e| ApiFailure::new(500u16, "store", e.to_string()))?;
+                let id = decision_id(&committee, root, "refuse");
+                for event in events {
+                    if event.id == id
+                        && event.from.as_senator() == Some(&info.chair)
+                        && let Some(status) = sins::StatusPayload::of(&event)
+                        && status.state == sins::StatusState::Archived
+                    {
+                        refusal = status.reason;
+                        break;
+                    }
+                    if event.kind == sins::Kind::Answer
+                        && event.is_chair_discussion()
+                        && event.from == sins::Address::Committee
+                        && event
+                            .on_behalf_of
+                            .as_ref()
+                            .and_then(sins::Address::as_senator)
+                            == Some(&info.chair)
+                        && let Some(reason) = event.body.strip_prefix(REFUSAL)
+                    {
+                        refusal = Some(reason.to_owned());
+                    }
+                }
+            }
+            found.push((root, senate_core::api::HandoffView { info, refusal }));
+        }
+    }
+    Ok(Json(found))
+}
+
+const REFUSAL: &str = "Request refused / 已拒绝 · ";
+
+fn decision_id(c: &CommitteeId, root: Seq, step: &str) -> sins::EventId {
+    sins::EventId::derived(0, &format!("handoff-{step}:{c}:{root}"))
+}
+
+async fn decide_handoff(
+    State(state): State<AppState>,
+    person: Person,
+    caller: CallerCommittee,
+    path: Result<Path<String>, PathRejection>,
+    body: Result<Json<(Seq, SenatorName, Option<String>)>, JsonRejection>,
+) -> Result<Json<AppendResponse>, ApiFailure> {
+    let committee = committee_path(path)?;
+    let (root, chair, refusal) = json_body(body)?;
+    let _turn = state.handoff_decision.lock().await;
+    if let Some(reason) = refusal {
+        let reason = reason.trim();
+        if reason.is_empty() {
+            return Err(ApiFailure::bad_request("refusal reason required"));
+        }
+        let caller = caller.0.as_ref();
+        let info = procedure::invoke(
+            &state,
+            &person,
+            caller,
+            sins::engine::procedure::ReadHandoff(committee.clone(), root),
+        )
+        .await?
+        .ok_or_else(|| ApiFailure::bad_request("no handoff here"))?;
+        if info.chair != chair
+            || info.accepted.is_some()
+            || !info.delivered
+            || !matches!(info.lapsed, None | Some(sins::HandoffLapse::Closed))
+        {
+            return Err(ApiFailure::new(
+                409u16,
+                "handoff_conflict",
+                "request is not waiting for this chair",
+            ));
+        }
+        let id = decision_id(&committee, root, "refuse");
+        let event = state
+            .store
+            .get(&committee, root)
+            .await
+            .map_err(|e| ApiFailure::new(500u16, "store", e.to_string()))?
+            .ok_or_else(|| ApiFailure::bad_request("missing root"))?;
+        let from = sins::Address::senator(&chair);
+        if event.to != [from.clone()]
+            || (info.lapsed.is_some()
+                && state
+                    .store
+                    .get_by_id(&committee, &id)
+                    .await
+                    .map_err(|e| ApiFailure::new(500u16, "store", e.to_string()))?
+                    .is_none())
+        {
+            return Err(ApiFailure::new(
+                409u16,
+                "handoff_conflict",
+                "request is not awaiting acceptance here",
+            ));
+        }
+        let close = sins::api::ThreadOperation::Close {
+            hold: false,
+            decision: None,
+            reason: Some(reason.to_owned()),
+        };
+        let result = procedure::invoke(
+            &state,
+            &person,
+            caller,
+            procedure::Write(
+                committee.clone(),
+                close.append_command(committee.clone(), from.clone(), root, id),
+            ),
+        )
+        .await?;
+        // Replaying the same close repairs an interrupted return message.
+        if let Some(recipient) = event.on_behalf_of.filter(|_| info.handoff.source.is_some()) {
+            let answer = NewEvent::new(
+                committee.clone(),
+                sins::Kind::Answer,
+                from,
+                format!("{REFUSAL}{reason}"),
+            )
+            .with_id(decision_id(&committee, root, "answer"))
+            .in_thread(root)
+            .to(recipient);
+            procedure::invoke(&state, &person, caller, procedure::Write(committee, answer)).await?;
+        }
+        return Ok(Json(result));
+    }
+    procedure::invoke(
+        &state,
+        &person,
+        caller.0.as_ref(),
+        sins::engine::procedure::AcceptHandoff {
+            committee,
+            root,
+            chair,
+        },
+    )
+    .await
+    .map(Json)
+    .map_err(Into::into)
 }
 
 async fn append(
