@@ -4562,14 +4562,17 @@ async fn spawn_attempt_stays_unknown_if_the_session_receipt_was_not_saved() {
     db.busy_timeout(TIMEOUT).unwrap();
     db.execute_batch(
         "CREATE TRIGGER fail_spawn_receipt BEFORE UPDATE ON spawn_attempts
-         WHEN json_type(NEW.record, '$.phase.Created') IS NOT NULL
+         WHEN json_type(NEW.record, '$.phase.Bound') IS NOT NULL
          BEGIN SELECT RAISE(ABORT, 'injected receipt failure'); END;",
     )
     .unwrap();
 
     expect_spawn_outcome_unknown(&h, &request).await;
     let sessions = h.store().all_sessions().unwrap();
-    assert_eq!(sessions.len(), 1);
+    assert!(
+        sessions.is_empty(),
+        "failed binding must roll back publication"
+    );
     db.execute_batch("DROP TRIGGER fail_spawn_receipt").unwrap();
     h.stop().await;
     start(&mut h).await;
@@ -4601,8 +4604,52 @@ async fn spawn_attempt_stays_unknown_if_the_session_receipt_was_not_saved() {
         "{output}"
     );
     let remaining = h.store().all_sessions().unwrap();
-    assert_eq!(remaining.len(), 1);
-    assert_eq!(remaining[0].session_id, sessions[0].session_id);
+    assert!(remaining.is_empty());
+    h.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn spawn_attempt_recovers_a_published_binding_after_restart() {
+    let (mut h, project, _) = fixture_daemon(2).await;
+    let request = tracked_spawn(project, Some("recover the original task"));
+    let db = rusqlite::Connection::open(h.paths.state_db()).unwrap();
+    db.busy_timeout(TIMEOUT).unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER fail_spawn_receipt BEFORE UPDATE ON spawn_attempts
+         WHEN json_type(NEW.record, '$.phase.Created') IS NOT NULL
+         BEGIN SELECT RAISE(ABORT, 'injected receipt failure'); END;",
+    )
+    .unwrap();
+
+    let error = ipc::request::<SpawnReply>(&h.socket(), &request, TIMEOUT, TIMEOUT)
+        .await
+        .unwrap_err();
+    let Request::Spawn {
+        attempt_id: Some(id),
+        ..
+    } = &request
+    else {
+        unreachable!()
+    };
+    assert!(error.to_string().contains(id), "{error}");
+    let sessions = h.store().all_sessions().unwrap();
+    assert_eq!(sessions.len(), 1);
+    db.execute_batch("DROP TRIGGER fail_spawn_receipt").unwrap();
+    h.stop().await;
+    start(&mut h).await;
+    let receipt: SpawnReply = call(&h, &request).await;
+    assert_eq!(receipt.session_id, sessions[0].session_id);
+    assert!(receipt.request.is_some());
+    assert_eq!(call::<SpawnReply>(&h, &request).await, receipt);
+    assert_eq!(h.store().all_sessions().unwrap().len(), 1);
+    assert_eq!(
+        h.server
+            .events(committee().as_str())
+            .iter()
+            .filter(|e| e.body == "recover the original task")
+            .count(),
+        1
+    );
     h.stop().await;
 }
 

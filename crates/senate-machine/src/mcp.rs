@@ -793,7 +793,9 @@ fn launch_request(
         .transpose()?;
     let request = Request::Spawn {
         remote_caller: None,
-        attempt_id: Some(attempt_id.unwrap_or_else(ipc::new_spawn_attempt_id)),
+        attempt_id: Some(ipc::canonical_spawn_id(
+            attempt_id.unwrap_or_else(ipc::new_spawn_attempt_id),
+        )),
         session,
         runtime,
         profile,
@@ -4253,13 +4255,16 @@ impl SenateMcp {
         .map_err(|error| describe(error, self.locale))?;
         if let Some((delegation, body, attempt)) = child {
             if reply.committee.as_str() != delegation.committee.trim() {
-                return Err("spawn returned another committee, no prompt sent".into());
+                return Err(format!(
+                    "spawn returned another committee, no prompt sent (attempt_id: {attempt})"
+                ));
             }
             // The session runs whatever becomes of its brief: the reply
             // says so rather than failing the launch.
             let filing = self
                 .file_delegated(&delegation, reply.senator.clone(), body, &attempt)
-                .await?;
+                .await
+                .map_err(|message| format!("{message} (attempt_id: {attempt})"))?;
             if let ipc::FilingResult::Filed { request, .. } = &filing.result {
                 reply.request = Some(*request);
             }
@@ -7217,6 +7222,27 @@ mod tests {
     /// Mock daemon. Today's reproduction: a chair spawns with delegation
     /// before the person authorized the parent. Nothing launches, and the
     /// chair is told the command its person runs.
+    #[tokio::test]
+    async fn review_chair_mcp_returns_generated_id_on_remote_error() {
+        use serde_json::json;
+        let dir = crate::testenv::short_tempdir().unwrap();
+        let (path, seen) = scripted_daemon(
+            dir.path(),
+            |_, _| json!({"ok":false,"error":{"code":"server","message":"worker started, prompt not acknowledged"}}),
+        );
+        let server = chair_mcp(path);
+        let spawn = serde_json::from_value(json!({"action":"spawn","committee":"refund-v2",
+            "cwd":dir.path(),"runtime":"claude","prompt":"brief"}))
+        .unwrap();
+        let error = server.spawn(Parameters(spawn)).await.unwrap_err();
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 1);
+        assert!(
+            error.contains(seen[0]["attempt_id"].as_str().unwrap()),
+            "{error}"
+        );
+    }
+
     #[tokio::test]
     async fn spawn_before_the_grant_launches_nothing_and_offers_the_grant() {
         if crate::testenv::code_identity() {

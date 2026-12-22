@@ -1178,7 +1178,13 @@ impl Shared {
         self.remove_waiter(entry.id).await
     }
 
+    #[cfg(test)]
     pub(super) async fn drain_workers(&self) -> Result<(), IpcError> {
+        self.resume_followups().await?;
+        self.drain_queue().await
+    }
+
+    async fn drain_queue(&self) -> Result<(), IpcError> {
         let poll = self.admission(Action::Poll).await?;
         let deferred = std::mem::take(&mut *lock(&self.workers.deferred));
         for pause in deferred.into_values() {
@@ -1234,16 +1240,28 @@ impl Shared {
 }
 
 pub(super) async fn schedule(shared: Arc<Shared>, mut shutdown: watch::Receiver<bool>) {
-    let mut tick = tokio::time::interval(Duration::from_secs(2));
-    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    loop {
-        tokio::select! {
-            _=shutdown.changed()=>return,
-            _=tick.tick()=>{}
+    let followups = async {
+        loop {
+            if let Err(error) = shared.resume_followups().await {
+                tracing::warn!(%error,"reading worker follow-ups");
+            }
+            tokio::time::sleep(Duration::from_secs(1)).await;
         }
-        if let Err(error) = shared.drain_workers().await {
-            tracing::debug!(%error,"worker queue unavailable");
+    };
+    let queue = async {
+        let mut tick = tokio::time::interval(Duration::from_secs(2));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            tick.tick().await;
+            if let Err(error) = shared.drain_queue().await {
+                tracing::debug!(%error,"worker queue unavailable");
+            }
         }
+    };
+    tokio::select! {
+        _=shutdown.changed()=>(),
+        _=followups=>(),
+        _=queue=>(),
     }
 }
 

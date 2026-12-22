@@ -728,22 +728,15 @@ impl Shared {
         };
         drop(_lifecycle);
         let mut reply = launch.finish();
+        if !appoint_chair && !appoint_secretary && attempt.is_some() {
+            return Ok(reply);
+        }
         reply.warnings.extend(duty_reminder);
         if let Some(attempt) = attempt.as_deref_mut() {
             attempt.record_created(&self.store, &reply)?;
         }
         drop(alias_guard);
-        if reply.display_name.is_some() {
-            *lock(&self.display_aliases) = None;
-            self.refresh_display_aliases().await;
-            if let Some((_, aliases)) = lock(&self.display_aliases).as_ref() {
-                reply.display_name = Some(senate_core::alias::display_name(
-                    Some(aliases),
-                    Some(&reply.committee),
-                    &reply.senator,
-                ));
-            }
-        }
+        self.refresh_spawn_display(&mut reply).await;
         if appoint_chair {
             self.appoint_hosted_chair(auth, &reply).await?;
             if auth.caller_session.is_some()
@@ -763,37 +756,8 @@ impl Shared {
             self.appoint_hosted_secretary(auth, &reply, desk).await?;
         }
         if let Some(duty) = duty {
-            let payload = senate_core::DutyPayload {
-                senator: reply.senator.clone(),
-                duty,
-            };
-            payload.check().map_err(IpcError::bad_request)?;
-            let mut event = payload.note(reply.committee.clone(), auth.sender.clone());
-            if let Some(actor) = &auth.acted_by {
-                event = event.with_meta(meta::ACTED_BY, serde_json::json!(actor));
-            }
-            tokio::time::timeout(AUDIT_TIMEOUT, self.post(event))
-                .await
-                .map_err(|_| {
-                    IpcError::new(
-                        codes::SERVER,
-                        format!(
-                            "{} started, but its duty was not acknowledged",
-                            Address::senator(&reply.senator).in_text()
-                        ),
-                    )
-                })?
-                .map_err(|e| {
-                    IpcError::new(
-                        &e.code,
-                        format!(
-                            "{} started, but its duty was not set: {}",
-                            Address::senator(&reply.senator).in_text(),
-                            e.message
-                        ),
-                    )
-                })?;
-            self.seat_duty_declared(&reply.senator, &reply.committee);
+            self.post_spawn_duty(auth, &reply, duty, EventId::new())
+                .await?;
         }
         if let Some(prompt) = prompt {
             self.post_spawn_task(
@@ -808,6 +772,73 @@ impl Shared {
             attempt.record_created(&self.store, &reply)?;
         }
         Ok(reply)
+    }
+
+    pub(super) async fn refresh_spawn_display(&self, reply: &mut SpawnReply) {
+        if reply.display_name.is_some() {
+            *lock(&self.display_aliases) = None;
+            self.refresh_display_aliases().await;
+            if let Some((_, aliases)) = lock(&self.display_aliases).as_ref() {
+                reply.display_name = Some(senate_core::alias::display_name(
+                    Some(aliases),
+                    Some(&reply.committee),
+                    &reply.senator,
+                ));
+            }
+        }
+    }
+
+    // Keep a definitive refusal separate from an unknown append result.
+    async fn append_spawn_step(&self, event: NewEvent) -> Result<ipc::Posted, IpcError> {
+        match self.append_raw(event).await? {
+            Ok(response) => Ok(self.posted(response).await),
+            Err(error) if matches!(error.status(), Some(code) if (400..500).contains(&code) && !matches!(code,401|408|429)) => {
+                Err(IpcError::bad_request(error.to_string()))
+            }
+            Err(error) => Err(server_error(error)),
+        }
+    }
+
+    pub(super) async fn post_spawn_duty(
+        &self,
+        auth: &HostAuthority,
+        reply: &SpawnReply,
+        duty: String,
+        id: EventId,
+    ) -> Result<(), IpcError> {
+        let payload = senate_core::DutyPayload {
+            senator: reply.senator.clone(),
+            duty,
+        };
+        payload.check().map_err(IpcError::bad_request)?;
+        let mut event = payload.note(reply.committee.clone(), auth.sender.clone());
+        if let Some(actor) = &auth.acted_by {
+            event = event.with_meta(meta::ACTED_BY, serde_json::json!(actor));
+        }
+        tokio::time::timeout(AUDIT_TIMEOUT, self.append_spawn_step(event.with_id(id)))
+            .await
+            .map_err(|_| {
+                IpcError::new(
+                    codes::SERVER,
+                    format!(
+                        "{} started, but its duty was not acknowledged",
+                        Address::senator(&reply.senator).in_text()
+                    ),
+                )
+            })?
+            .map_err(|e| {
+                IpcError::new(
+                    &e.code,
+                    format!(
+                        "{} started, but its duty was not set: {}",
+                        Address::senator(&reply.senator).in_text(),
+                        e.message
+                    ),
+                )
+            })?;
+        self.seat_duty_declared(&reply.senator, &reply.committee);
+
+        Ok(())
     }
 
     pub(super) async fn post_spawn_task(
@@ -830,7 +861,7 @@ impl Shared {
         if let Some(id) = task {
             event = event.with_id(id);
         }
-        let posted = tokio::time::timeout(AUDIT_TIMEOUT, self.post(event))
+        let posted = tokio::time::timeout(AUDIT_TIMEOUT, self.append_spawn_step(event))
             .await
             .map_err(|_| {
                 IpcError::new(

@@ -5538,36 +5538,12 @@ pub(crate) const READER_FIELD: &str = ",\"reads_appointed_requests\":true}";
 /// A request the daemon only serves with a proof of its caller is not sent
 /// without one: the error says at which stage the proof failed.
 pub async fn request_line(socket: &Path, request: &Request) -> Result<Vec<u8>, ClientError> {
-    // Older personal requests use a strict, flattened schema.
-    request_line_with_reader(
-        socket,
-        request,
-        !matches!(
-            request,
-            Request::Personal(
-                PersonalRequest::View
-                    | PersonalRequest::Issue { .. }
-                    | PersonalRequest::Resume { .. }
-                    | PersonalRequest::Revoke { .. }
-            )
-        ),
-    )
-    .await
-}
-
-async fn request_line_with_reader(
-    socket: &Path,
-    request: &Request,
-    mark: bool,
-) -> Result<Vec<u8>, ClientError> {
     let mut body = serde_json::to_vec(request).map_err(|e| ClientError::Protocol(e.to_string()))?;
     // The proof covers the capability as well as the operation. Personal's
     // strict inner schema is decoded after removing this transport field.
     debug_assert_eq!(body.last(), Some(&b'}'));
-    if mark {
-        body.pop();
-        body.extend_from_slice(READER_FIELD.as_bytes());
-    }
+    body.pop();
+    body.extend_from_slice(READER_FIELD.as_bytes());
     let mut frame = Vec::new();
     #[cfg(feature = "fake-proofs")]
     if fake_proofs::on() {
@@ -5654,7 +5630,6 @@ pub mod fake_proofs {
 
 /// One connection to the daemon.
 pub struct IpcClient {
-    reader_required: bool,
     socket: PathBuf,
     reader: BufReader<OwnedReadHalf>,
     writer: OwnedWriteHalf,
@@ -5679,7 +5654,6 @@ impl IpcClient {
     pub(crate) fn from_stream(path: &Path, stream: crate::local::Stream) -> Self {
         let (r, w) = stream.into_split();
         Self {
-            reader_required: false,
             socket: path.to_path_buf(),
             reader: BufReader::new(r),
             writer: w,
@@ -5702,31 +5676,10 @@ impl IpcClient {
         written: &mut bool,
     ) -> Result<T, ClientError> {
         let exchange = async {
-            // Ordinary calls keep their original frame until this daemon
-            // asks for the reader capability. Enabling checks its own readers.
-            let marked = self.reader_required
-                || matches!(
-                    request,
-                    Request::Personal(PersonalRequest::EnableChairs { .. })
-                        | Request::Join { .. }
-                        | Request::JoinAs { .. }
-                );
-            let line = request_line_with_reader(&self.socket, request, marked).await?;
+            let line = request_line(&self.socket, request).await?;
             self.writer.write_all(&line).await?;
             *written = true;
-            let result = self.read_reply().await;
-            // Only the reader gate's pre-dispatch refusal is safe to retry.
-            if !marked
-                && matches!(&result,Err(ClientError::Remote(e)) if e.code==codes::BAD_REQUEST && e.message==OLD_CHAIR_READER)
-            {
-                *written = false;
-                self.reader_required = true;
-                let marked = request_line_with_reader(&self.socket, request, true).await?;
-                self.writer.write_all(&marked).await?;
-                *written = true;
-                return self.read_reply().await;
-            }
-            result
+            self.read_reply().await
         };
         let result = tokio::time::timeout(timeout, exchange)
             .await
@@ -6106,6 +6059,31 @@ pub fn new_spawn_attempt_id() -> String {
     uuid::Uuid::now_v7().to_string()
 }
 
+pub fn canonical_spawn_id(id: String) -> String {
+    uuid::Uuid::parse_str(&id)
+        .map(|v| v.to_string())
+        .unwrap_or(id)
+}
+
+impl IpcError {
+    pub(crate) fn with_spawn_attempt(mut self, id: &str) -> Self {
+        if self.code == "worker_waiting"
+            || matches!(
+                self.message.trim_start().as_bytes().first(),
+                Some(b'{' | b'[')
+            ) && serde_json::from_str::<serde_json::Value>(&self.message).is_ok()
+        {
+            return self;
+        }
+        if let Ok(id) = uuid::Uuid::parse_str(id)
+            && !self.message.contains(&id.to_string())
+        {
+            self.message.push_str(&format!(" (attempt_id: {id})"));
+        }
+        self
+    }
+}
+
 pub(crate) fn spawn_outcome_unknown(attempt_id: &str, detail: impl std::fmt::Display) -> IpcError {
     IpcError::new(
         codes::SPAWN_OUTCOME_UNKNOWN,
@@ -6125,6 +6103,14 @@ pub async fn request_spawn(
 ) -> Result<SpawnReply, ClientError> {
     let mut client = IpcClient::connect(path, Duration::from_secs(1)).await?;
     match client.call(request, timeout).await {
+        Err(ClientError::Remote(error))
+            if let Request::Spawn {
+                attempt_id: Some(id),
+                ..
+            } = request =>
+        {
+            Err(ClientError::Remote(error.with_spawn_attempt(id)))
+        }
         Err(error @ (ClientError::Timeout | ClientError::Io(_) | ClientError::Protocol(_)))
             if let Request::Spawn {
                 attempt_id: Some(id),

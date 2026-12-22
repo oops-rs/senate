@@ -255,6 +255,12 @@ CREATE TABLE IF NOT EXISTS spawn_attempts (
     expires INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS spawn_attempts_expiry ON spawn_attempts (expires);
+CREATE TABLE IF NOT EXISTS spawn_followups (
+    id TEXT PRIMARY KEY,
+    committee TEXT NOT NULL,
+    due INTEGER NOT NULL DEFAULT 0,
+    delay INTEGER NOT NULL DEFAULT 1
+);
 CREATE TABLE IF NOT EXISTS replacements (
     old     TEXT PRIMARY KEY,
     record  TEXT NOT NULL,
@@ -664,7 +670,7 @@ fn prune_delivery(tx: &rusqlite::Transaction<'_>, cutoff: i64) -> Result<(), Sto
                AND COALESCE(delivered_at, enqueued_at) < ?1",
         [cutoff],
     )?;
-    tx.execute("DELETE FROM spawn_attempts WHERE expires <= ?1", [now_ms()])?;
+    tx.execute("DELETE FROM spawn_attempts WHERE expires <= ?1 AND id NOT IN (SELECT id FROM spawn_followups)", [now_ms()])?;
     tx.execute(
         "DELETE FROM history_names WHERE session_id NOT IN (SELECT session_id FROM sessions)",
         [],
@@ -4449,6 +4455,49 @@ impl Store {
              ON CONFLICT(id) DO NOTHING",
             params![id, record, expires],
         )? == 1)
+    }
+
+    pub(crate) fn due_followups(&self) -> Result<Vec<(String, String, i64)>, StoreError> {
+        let conn = self.conn();
+        let mut stmt=conn.prepare("SELECT f.id, f.committee, a.expires FROM spawn_followups f JOIN spawn_attempts a USING(id) WHERE f.due<=?1 OR a.expires<=?1 ORDER BY f.due")?;
+        stmt.query_map([now_ms()], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            .collect::<Result<_, _>>()
+            .map_err(Into::into)
+    }
+    pub(crate) fn settle_followup(&self, id: &str, retry: bool) -> Result<(), StoreError> {
+        if retry {
+            self.conn().execute(
+                "UPDATE spawn_followups SET due=?2+delay*1000, delay=min(delay*2,60) WHERE id=?1",
+                params![id, now_ms()],
+            )?;
+        } else {
+            self.conn()
+                .execute("DELETE FROM spawn_followups WHERE id=?1", [id])?;
+        }
+        Ok(())
+    }
+    pub(crate) fn bind_spawn_attempt(
+        &self,
+        id: &str,
+        expected: &str,
+        record: &str,
+        committee: &CommitteeId,
+    ) -> Result<bool, StoreError> {
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        if tx.execute(
+            "UPDATE spawn_attempts SET record=?3 WHERE id=?1 AND record=?2",
+            params![id, expected, record],
+        )? != 1
+        {
+            return Ok(false);
+        }
+        tx.execute(
+            "INSERT INTO spawn_followups(id,committee) VALUES(?1,?2)",
+            params![id, committee.as_str()],
+        )?;
+        tx.commit()?;
+        Ok(true)
     }
 
     pub(crate) fn advance_spawn_attempt(

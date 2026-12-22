@@ -4,6 +4,11 @@ The switch starts off, including after an upgrade. Use `senate desk chairs`
 to review chairs and active Joint agreements. The desk is where the Speaker
 makes decisions that affect a running Senate. Setup does not change roles.
 
+Even with the switch off, chairs queue at the worker limit. A person can
+start a worker immediately and that worker counts toward the limit. Once
+a worker starts, it leaves the queue. Unfinished steps resume separately.
+A refused duty no longer blocks the first task.
+
 1. Upgrade and reconnect paired apps and compute nodes. Close older clients.
    The daemon checks the same readers and external access as a personal
    write. Offline paired apps and unverifiable readers block the change.
@@ -45,7 +50,10 @@ no chair who can approve work. A returning chair starts a new term.
 Old assignments lose their permits. The current chair decides new tasks.
 To retry a follow-up, use the same `idempotency_key` on the first call and
 each retry. For a missing first task, repeat the original spawn attempt
-with the same attempt ID. The daemon reuses the worker and task ID.
+with the same `attempt_id` shown in the error. Once the worker is registered,
+the daemon resumes unfinished steps on that session. A refused duty appears
+in `warnings` and does not prevent sending the task. If the launch outcome
+is unknown, check `senate session list` before starting another worker.
 
 With authority enabled, a Joint request waits for the receiving appointed
 chair to accept it. The agreement itself grants no execution rights.
@@ -55,6 +63,9 @@ chair to accept it. The agreement itself grants no execution rights.
 新装和升级后默认关闭。议长可用 `senate desk chairs` 查看各委员会主席和有效的
 Joint 协议。请先升级并重新连接配对应用和计算节点，关闭旧客户端。无法核实的
 读取方或离线的配对应用会阻止启用。
+
+开关关闭时主席也要在执行者名额满时排队。本人可直接启动，启动后计入名额。
+执行者一旦启动就离开队列，其余步骤单独恢复。职责被拒绝不影响首项任务。
 
 在控制面运行 `senate desk chairs --enable`，核对所有标为「待确认」的主席。
 仅在同意全部任命时输入 `yes`。关闭系统现场验证也会检查操作者身份。
@@ -72,7 +83,9 @@ Joint 协议。请先升级并重新连接配对应用和计算节点，关闭�
 使用 `chair(action="allow_once", seq=…)` 或 `deny`。仅在屏幕上出现的选择仍由本人处理。
 撤任或换任即终止权限，原主席回任会开启新任期。旧派工失效，新任务由现任主席决定。
 后续派工从首次调用到每次重试都要使用相同的 `idempotency_key`。首项任务未送达时，
-用原启动编号重试，守护进程会复用执行者和任务编号。启用后，Joint 请求须由接收方
+用错误中显示的原 `attempt_id` 重试。执行者登记后，守护进程会在原会话上继续未完成的步骤。
+职责被拒绝会写入 `warnings`，首项任务仍会发送。启动结果未知时，先用
+`senate session list` 核对会话。启用后，Joint 请求须由接收方
 获任命主席接受，协议本身不授权执行。
 
 ## Execution authorization audit
