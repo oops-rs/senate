@@ -11,7 +11,6 @@ use clap::{Command, CommandFactory, FromArgMatches, error::ErrorKind};
 
 use super::Cli;
 
-// The last command is absent until appointment requests ship.
 const RESOURCES: &[&str] = &[
     "committee",
     "directory",
@@ -40,20 +39,13 @@ const GROUPS: &[(&str, &str, &[&str])] = &[
             "handover-result",
             "ask",
             "reply",
+            "chair",
             "spawn",
             "attach",
             "join",
         ],
     ),
-    (
-        "资源",
-        "Resources",
-        if crate::ipc::APPOINTMENTS_ENABLED {
-            RESOURCES
-        } else {
-            RESOURCES.split_at(RESOURCES.len() - 1).0
-        },
-    ),
+    ("资源", "Resources", RESOURCES),
     (
         "治理",
         "Governance",
@@ -163,6 +155,7 @@ fn command(terminal: Option<Terminal>) -> Command {
             ("status", "查看守护进程、委员会、会话与消息投递状态。"),
             ("inbox", "查看或持续关注待办事项。"),
             ("ask", "提问、分派工作或留言。"),
+            ("chair", "以获任主席身份接手请求。"),
             ("reply", "回复已有讨论串。"),
             ("spawn", "在后台启动编程智能体。"),
             ("attach", "连接托管终端，需要时启动它。"),

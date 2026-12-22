@@ -116,19 +116,22 @@ pub(super) async fn inbox(
     } else {
         drop_idle_seats(&mut docket)
     };
-    let appointments = if ipc::APPOINTMENTS_ENABLED
-        && matches!(
-            filter,
-            person::InboxViewFilter::All | person::InboxViewFilter::Approvals
-        ) {
-        daemon_call::<Vec<ipc::AppointmentCard>>(
+    let appointments = if matches!(
+        filter,
+        person::InboxViewFilter::All | person::InboxViewFilter::Approvals
+    ) {
+        match daemon_call::<Vec<ipc::AppointmentCard>>(
             paths,
             &Request::AppointmentDesk {
                 decision: ipc::AppointmentDecision::List,
             },
         )
         .await
-        .ok()
+        {
+            Ok(cards) => Some(cards),
+            Err(e) if appointments_unavailable(&e) => Some(Vec::new()),
+            Err(_) => None,
+        }
     } else {
         Some(Vec::new())
     };
@@ -361,6 +364,10 @@ pub(super) fn speak_new(
                 for status in ["delivered", "taken_up", "accepted_by_requester"] {
                     receipt[status] = "unknown".into();
                 }
+                if let Some(info) = &sent.posted.handoff {
+                    receipt["delivered"] = info.delivered.into();
+                    receipt["taken_up"] = info.accepted.is_some().into();
+                }
                 if wait.is_none() {
                     return print_json(&receipt);
                 }
@@ -546,6 +553,48 @@ pub(super) fn run_reply(
     })
 }
 
+#[derive(Subcommand)]
+pub(super) enum ChairAction {
+    /// Refuse a waiting request and tell the sender why.
+    Refuse {
+        /// The receiving committee's request number.
+        seq: u64,
+        /// Why you cannot accept.
+        reason: String,
+    },
+    /// Accept a delivered request by its local thread number.
+    Accept {
+        /// The receiving committee's request number.
+        seq: u64,
+    },
+}
+
+pub(super) fn run_chair_handoff(action: ChairAction, output: Output) -> anyhow::Result<()> {
+    let (seq, refusal) = match action {
+        ChairAction::Accept { seq } => (Seq(seq), None),
+        ChairAction::Refuse { seq, reason } => (Seq(seq), Some(reason)),
+    };
+    let refused = refusal.is_some();
+    let paths = Paths::from_env()?;
+    let locale = cli_locale();
+    runtime(false)?.block_on(async {
+        let caller = ipc::caller_session(&paths.socket()).await?.ok_or_else(|| {
+            anyhow::anyhow!(locale.pick("请使用主席会话。", "Use the chair session."))
+        })?;
+        let posted: Posted = daemon_call(
+            &paths,
+            &Request::ChairHandoff {
+                refusal,
+                session: caller.selector(),
+                seq,
+            },
+        )
+        .await?;
+        output.print(&ipc::decided(&posted, seq, refused, locale));
+        Ok(())
+    })
+}
+
 #[cfg(test)]
 #[test]
 fn inbox_supports_unified_filters_and_close_subcommand() {
@@ -621,4 +670,33 @@ fn inbox_supports_unified_filters_and_close_subcommand() {
             ..
         })
     ));
+}
+
+fn appointments_unavailable(error: &anyhow::Error) -> bool {
+    matches!(error.downcast_ref::<ipc::ClientError>(), Some(ipc::ClientError::Remote(err))
+        if err.code == ipc::APPOINTMENTS_OFF
+            || (err.code == ipc::codes::BAD_REQUEST
+                && err.message.starts_with("unreadable request: unknown variant `appointment_desk`")))
+}
+
+#[test]
+fn appointment_inbox_omits_only_disabled_or_unknown_operations() {
+    let remote = |msg: &str| {
+        anyhow::Error::new(ipc::ClientError::Remote(ipc::IpcError::bad_request(
+            msg.to_owned(),
+        )))
+    };
+    let op = Request::AppointmentDesk {
+        decision: ipc::AppointmentDecision::List,
+    }
+    .op();
+    assert!(appointments_unavailable(&remote(&format!(
+        "unreadable request: unknown variant `{op}`, expected one of `ping`"
+    ))));
+    assert!(!appointments_unavailable(&remote(
+        "unreadable request: unknown variant `list`"
+    )));
+    assert!(!appointments_unavailable(&anyhow::Error::new(
+        ipc::ClientError::Timeout
+    )));
 }

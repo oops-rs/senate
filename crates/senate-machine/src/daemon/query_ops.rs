@@ -130,6 +130,15 @@ impl Shared {
             Some(seq) if seq != thread => self.fetch_event_via(&api, &committee, seq).await?,
             _ => event,
         };
+        let handoff = if senate_core::Handoff::of(&root).is_some() {
+            api.handoffs(&committee, &[root.seq])
+                .await
+                .map_err(server_error)?
+                .pop()
+                .map(|(_, info)| info)
+        } else {
+            None
+        };
         let (roots, mut events) = self.thread_events_via(&api, &committee, root).await?;
         events.sort_by_key(|e| e.seq);
         if mark_seen
@@ -141,6 +150,7 @@ impl Shared {
             self.mark_seen_all(&committee, &roots, last.seq)?;
         }
         Ok(ThreadReply {
+            handoff,
             committee,
             root: roots[0],
             events,
@@ -174,7 +184,21 @@ impl Shared {
             }
             (None, None) => self.agents_on(&committee),
         };
-        let page = api.threads(&committee, None).await.map_err(server_error)?;
+        let page = if self.machines.require_appointed.load(Ordering::SeqCst) {
+            let since = (chrono::Utc::now() - chrono::TimeDelta::hours(24)).timestamp();
+            api.inbox_page(&committee, since)
+                .await
+                .map_err(server_error)?
+        } else {
+            senate_core::api::InboxPage {
+                threads: api
+                    .threads(&committee, None)
+                    .await
+                    .map_err(server_error)?
+                    .threads,
+                handoffs: Vec::new(),
+            }
+        };
         let person = &self.config.person;
         let chairs = for_person
             && self
@@ -192,6 +216,8 @@ impl Shared {
             Vec::new()
         };
         let mut reply = InboxReply {
+            awaiting_chair: Vec::new(),
+            handoffs: Vec::new(),
             committee,
             agents,
             person: person.clone(),
@@ -200,6 +226,28 @@ impl Shared {
             seen,
             at_desk: Vec::new(),
         };
+        let mut states: std::collections::BTreeMap<_, _> = page.handoffs.into_iter().collect();
+        let mut assigned = std::collections::BTreeSet::new();
+        let mut suppressed = std::collections::BTreeSet::new();
+        for t in &page.threads {
+            if let Some(info) = states.remove(&t.root) {
+                let waiting = info.accepted.is_none() && info.lapsed.is_none();
+                if for_person
+                    || reply
+                        .agents
+                        .iter()
+                        .any(|a| t.from.as_senator() == Some(a) || waiting && a == &info.chair)
+                {
+                    reply.handoffs.push((t.root, info));
+                } else if waiting && reply.agents.iter().any(|a| t.is_for(a)) {
+                    assigned.insert(t.root);
+                } else if !waiting && info.accepted.is_none() {
+                    suppressed.insert(t.root);
+                }
+            }
+        }
+        let roots: std::collections::BTreeSet<_> = reply.handoffs.iter().map(|(r, _)| *r).collect();
+        let handed = |t: &senate_core::ThreadSummary| roots.contains(&t.root);
         // An agent's inbox also holds what waits on its acceptance: the
         // threads it opened (or chairs) whose work was delivered to it.
         let chair = (!for_person)
@@ -208,9 +256,13 @@ impl Shared {
         let mut threads: Vec<_> = page
             .threads
             .into_iter()
-            .filter(|t| t.state != senate_core::StatusState::Archived)
             .filter(|t| {
-                reply.agents.iter().any(|a| t.is_for(a))
+                !suppressed.contains(&t.root)
+                    && (handed(t) || t.state != senate_core::StatusState::Archived)
+            })
+            .filter(|t| {
+                handed(t)
+                    || reply.agents.iter().any(|a| t.is_for(a))
                     || !for_person && awaits_acceptance_of(t, &reply.agents, chair.as_ref())
                     || t.escalated_to.as_ref() == Some(person)
                     || for_person && t.directed_to(person).is_some()
@@ -225,7 +277,8 @@ impl Shared {
         let mut settled = 0;
         if !all {
             threads.retain(|t| {
-                let waits = t.waits().is_some()
+                let waits = handed(t)
+                    || t.waits().is_some()
                     || for_person && reply.waits_on_person(t).is_some()
                     || (for_person
                         && t.is_sponsored_by(person)
@@ -235,6 +288,12 @@ impl Shared {
                 waits
             });
         }
+        // Assignment changes ordinary visibility, never the acceptance decision.
+        reply.awaiting_chair = threads
+            .iter()
+            .map(|t| t.root)
+            .filter(|root| assigned.contains(root))
+            .collect();
         reply.threads = threads;
         reply.settled = settled;
         if !for_person {
@@ -1106,6 +1165,7 @@ impl Shared {
             )));
         }
         Ok(ThreadReply {
+            handoff: None,
             committee: room.clone(),
             root: seq,
             events: read.events,

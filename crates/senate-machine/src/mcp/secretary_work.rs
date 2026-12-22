@@ -8,7 +8,7 @@ use serde::Deserialize;
 
 use super::{Request, SessionSelector, StepParam, parse_senator};
 
-pub(super) const HELP: &str = "Read or record work shared by this session's secretary team, or claim and submit delegated Senate intelligent tasks. Actions are members, list, read, create, claim, assign, progress, note, handoff, list_tasks, claim_task, submit_task and fail_task. Use principal when this session belongs to several teams. For delegated tasks, use list_tasks (optional committee, task_kind, include_closed), claim_task (item, optional lease_secs), submit_task (item, attempt, submission JSON), or fail_task (item, attempt, text).";
+pub(super) const HELP: &str = "Read or record work shared by this session's secretary team, or claim and submit delegated Senate intelligent tasks. Actions are members, list, read, create, claim, assign, progress, note, handoff, list_tasks, claim_task, submit_task and fail_task. Use principal when this session belongs to several teams. When enabled, appointed secretaries may handle route selection, summaries, briefs and agreement checks in their committees. Triage and offline cover stay with the Speaker’s office. For delegated tasks, use list_tasks (optional committee, task_kind, include_closed), claim_task (item, optional lease_secs), submit_task (item, attempt, submission JSON), or fail_task (item, attempt, text).";
 
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 #[schemars(crate = "rmcp::schemars")]

@@ -21,10 +21,17 @@ pub(super) struct SayMessage {
     pub(super) id: Option<ipc::MessageId>,
 }
 
+// Preserve the caller's choice of role even when the log needs a concrete recipient.
+pub(super) const CHAIR_TARGET: &str = "senate_chair_target";
+
 fn work_difference(a: &NewEvent, b: &Event, l: Locale) -> Option<&'static str> {
     if a.kind != b.kind || a.from != b.from || a.committee != b.committee || a.id != b.id {
         Some(l.pick("操作", "operation"))
-    } else if a.to != b.to || a.meta.get(meta::INTENDED) != b.meta.get(meta::INTENDED) {
+    } else if (a.to != b.to
+        && !(a.to == [Address::Speaker] && b.to.is_empty() && b.is_chair_discussion()))
+        || a.meta.get(meta::INTENDED) != b.meta.get(meta::INTENDED)
+        || a.meta.get(CHAIR_TARGET) != b.meta.get(CHAIR_TARGET)
+    {
         Some(l.pick("目标", "target"))
     } else if a.body != b.body {
         Some(l.pick("正文", "text"))
@@ -70,6 +77,10 @@ impl Shared {
                 );
             }
         }
+        if event.meta.contains_key(CHAIR_TARGET) && !matches!(id, Some(ipc::MessageId::Work { .. }))
+        {
+            self.resolve_chair_target(&mut event, None).await?;
+        }
         let (key, source) = match id {
             None => return self.post_receipt(event).await,
             Some(ipc::MessageId::Event(id)) => return self.post_receipt(event.with_id(id)).await,
@@ -101,11 +112,16 @@ impl Shared {
             "ask-work",
             &key,
         );
-        let event = event.with_id(id);
+        let mut event = event.with_id(id);
+        if event.meta.contains_key(CHAIR_TARGET) {
+            self.resolve_chair_target(&mut event, Some(&me.epoch))
+                .await?;
+        }
         let response = match self.append_raw(event.clone()).await? {
             Ok(r) => r,
             Err(ApiClientError::Api { ref message, .. })
-                if message.contains("event id already used for a different operation") =>
+                if message.contains("event id already used for a different operation")
+                    || message.contains("event id was already used outside this discussion") =>
             {
                 return Err(self.work_conflict(&event, self.previous_work(&event).await.as_ref()));
             }
@@ -124,6 +140,64 @@ impl Shared {
         let joint = senate_core::joint::JointProvenance::of(&response.event);
         // The append is durable. Do not delay its seq for presence lookups.
         Ok((self.append_receipt(response, false).await, joint))
+    }
+
+    async fn resolve_chair_target(
+        &self,
+        event: &mut NewEvent,
+        epoch: Option<&str>,
+    ) -> Result<(), IpcError> {
+        if let Some(epoch) = epoch
+            && let Some(root) = self
+                .api
+                .resolve_task_root(&event.committee, epoch, &event.id)
+                .await
+                .map_err(|err| match err {
+                    // ResolveTask returns None for a free key. A discussion
+                    // receipt under that key is outside the local task board.
+                    ApiClientError::Api {
+                        status: 404,
+                        ref message,
+                        ..
+                    } if message == "task unavailable" => self.work_conflict(event, None),
+                    other => server_error(other),
+                })?
+        {
+            let prior = self.fetch_event(&event.committee, root).await?;
+            if prior.meta.contains_key(CHAIR_TARGET) {
+                event.to = prior.to.clone();
+            } else {
+                event.meta.remove(CHAIR_TARGET);
+            }
+            if work_difference(event, &prior, self.locale).is_some() {
+                return Err(self.work_conflict(event, Some(&prior)));
+            }
+            return Ok(());
+        }
+        let info = self.verified_chair_info(&event.committee).await?;
+        let mut recipients = event.to.clone();
+        if let Some(holder) = info.chair.as_ref() {
+            recipients = vec![Address::senator(holder)];
+            if info.appointment().is_some()
+                && event
+                    .from
+                    .as_senator()
+                    .is_some_and(|actor| info.secretary(actor).is_some())
+            {
+                event.to = recipients.clone();
+            }
+        }
+        if event.to == [Address::Chair] {
+            event.meta.remove(CHAIR_TARGET);
+        }
+        routing::check_ask_recipients(&recipients, &self.people(), self.locale)
+            .map_err(IpcError::bad_request)?;
+        if event.to.contains(&event.from) {
+            return Err(IpcError::bad_request(
+                super::roles::roles_text::not_yourself(&event.from, self.locale),
+            ));
+        }
+        Ok(())
     }
 
     // Only on a conflict, through the caller's ordinary log read permission.
@@ -291,6 +365,16 @@ impl Shared {
             );
         }
         Posted {
+            handoff: if senate_core::Handoff::of(&r.event).is_some() {
+                self.api
+                    .handoffs(&r.event.committee, &[r.event.seq])
+                    .await
+                    .ok()
+                    .and_then(|mut v| v.pop())
+                    .map(|(_, info)| Box::new(info))
+            } else {
+                None
+            },
             intended: senate_core::locator::intended(&r.event),
             notes: if include_notes {
                 self.recipient_notes(&r.event).await
@@ -1594,6 +1678,7 @@ impl Shared {
         }
         let r = above.append(&event).await.map_err(server_error)?;
         Ok(Posted {
+            handoff: None,
             intended: None,
             notes: Vec::new(),
             committee: r.event.committee,

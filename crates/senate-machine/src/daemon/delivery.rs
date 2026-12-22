@@ -1245,6 +1245,16 @@ impl Shared {
                 ("joint(propose)", session)
             }
             Request::ChairPrompt { session, .. } => ("chair(prompt)", session),
+            Request::ChairHandoff {
+                session, refusal, ..
+            } => (
+                if refusal.is_some() {
+                    "chair(refuse)"
+                } else {
+                    "chair(accept)"
+                },
+                session,
+            ),
             Request::ChairRoute { session, .. } => ("chair(route)", session),
             Request::ChairCover { session, .. } => ("chair(cover)", session),
             Request::SecretaryCover { session, .. } => ("secretary_cover", session),

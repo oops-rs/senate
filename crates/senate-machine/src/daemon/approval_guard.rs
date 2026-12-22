@@ -147,7 +147,10 @@ pub(crate) fn request_effect(request: &Request) -> RequestEffect {
 
     match request {
         Request::AppointmentDesk {
-            decision: ipc::AppointmentDecision::List | ipc::AppointmentDecision::Show { .. },
+            decision:
+                ipc::AppointmentDecision::List
+                | ipc::AppointmentDecision::Show { .. }
+                | ipc::AppointmentDecision::ReviewRemoval { .. },
         } => Operator,
         Request::AppointmentDesk { .. } => Presence,
         Request::Appointment { .. }
@@ -565,6 +568,7 @@ pub(crate) fn request_effect(request: &Request) -> RequestEffect {
         | Request::ChairDocket { .. }
         | Request::ChairLedger { .. }
         | Request::ChairPrompt { .. }
+        | Request::ChairHandoff { .. }
         | Request::ChairRoute { .. }
         | Request::ChairCover { .. }
         | Request::SecretaryCover { .. }
@@ -913,6 +917,7 @@ pub(super) fn missing_session_code(request: &Request) -> &'static str {
             | Request::ChairDocket { .. }
             | Request::ChairLedger { .. }
             | Request::ChairPrompt { .. }
+            | Request::ChairHandoff { .. }
             | Request::ChairRoute { .. }
             | Request::ChairCover { .. }
             | Request::ChairEscalate { .. }

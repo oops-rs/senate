@@ -279,6 +279,7 @@ impl ServerBuilder {
         };
         let observe = observe.filter(|registry| embedded && registry.address() == local_addr);
         let mut app = http::router(AppState {
+            handoff_decision: Default::default(),
             invitations: Default::default(),
             store,
             ops,

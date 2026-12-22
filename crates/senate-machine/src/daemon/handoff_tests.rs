@@ -1,0 +1,984 @@
+use super::appointed_tests::{enable, rig};
+use super::*;
+use senate_core::{HandoffBasis, HandoffLapse};
+use senate_server::Running;
+
+fn here() -> CommitteeId {
+    "studio".parse().unwrap()
+}
+fn there() -> CommitteeId {
+    "web".parse().unwrap()
+}
+fn seat(id: &str) -> SenatorName {
+    id.parse().unwrap()
+}
+fn caller(name: &str) -> SessionSelector {
+    SessionSelector {
+        session_id: Some(name.into()),
+        claude_pid: None,
+    }
+}
+fn join(s: &Shared, name: &str, c: &CommitteeId, home: &std::path::Path) {
+    s.store
+        .upsert_session(&crate::state::SessionUpsert {
+            session_id: name.into(),
+            cwd: home.into(),
+            git_root: None,
+            branch: None,
+            inferred_committee: None,
+            socket: None,
+            token: None,
+            claude_pid: None,
+            transcript_path: None,
+            ancestor_pids: vec![],
+            runtime: Runtime::Claude,
+            agent: seat(name),
+            agent_source: crate::agent::AgentSource::Session,
+        })
+        .unwrap();
+    s.store.join_session(name, c).unwrap();
+}
+async fn cover(server: &Running, committees: Vec<CommitteeId>) {
+    set_scope(server, "worker", committees).await;
+}
+async fn set_scope(server: &Running, secretary: &str, committees: Vec<CommitteeId>) {
+    server
+        .local_bridge
+        .as_ref()
+        .unwrap()
+        .personal()
+        .unwrap()
+        .fixture_secretary_scope(senate_core::api::SetSecretaryScope {
+            id: EventId::new(),
+            secretary: seat(secretary),
+            committees,
+            acted_by: None,
+            expected: None,
+            unverified: false,
+        })
+        .await
+        .unwrap();
+}
+async fn chairs(front: &Front, home: &std::path::Path) {
+    enable(front).await;
+    let s = front.primary();
+    for (name, c) in [("lead", here()), ("next", there())] {
+        join(s, name, &c, home);
+        s.api
+            .heartbeat(
+                &c,
+                &senate_core::api::Heartbeat {
+                    dir: None,
+                    branch: None,
+                    hosted: None,
+                    paused: false,
+                    agent: seat(name),
+                    sessions: 1,
+                    cursor: Seq::ZERO,
+                    left: false,
+                },
+            )
+            .await
+            .unwrap();
+        s.appoint_current(&c, &seat(name), ChairDecision::Person { verified: true })
+            .await
+            .unwrap();
+    }
+    join(s, "worker", &here(), home);
+}
+fn ask(key: &str) -> super::roles::SendMessage {
+    super::roles::SendMessage {
+        kind: ipc::SayKind::Request,
+        to: vec![],
+        at: Some("web::chair".parse().unwrap()),
+        body: "please check".into(),
+        refs: None,
+        id: Some(ipc::MessageId::new_work(Some(key.into()), None)),
+    }
+}
+async fn received(s: &Shared) -> Seq {
+    let inbox = s.on_inbox(&caller("next"), None, None, true).await.unwrap();
+    assert_eq!(inbox.handoffs.len(), 1, "{inbox:?}");
+    inbox.handoffs[0].0
+}
+
+#[tokio::test]
+async fn handoff_restart_and_repeated_accept() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(senate_log::MemoryStore::new());
+    let (server, front) = rig(dir.path(), store.clone()).await;
+    chairs(&front, dir.path()).await;
+    cover(&server, vec![here(), there()]).await;
+    let s = front.primary();
+    let posted = s.on_send(&caller("lead"), ask("abc")).await.unwrap().posted;
+    assert!(posted.handoff.as_ref().unwrap().delivered);
+    let root = received(s).await;
+    let sent = s
+        .on_inbox(&caller("lead"), None, None, false)
+        .await
+        .unwrap();
+    assert_eq!(sent.handoffs.len(), 1);
+    assert_eq!(sent.handoffs[0].0, posted.seq);
+    assert!(
+        crate::mcp::render_inbox(&sent, Locale::En, crate::mcp::ShowAll::Param)
+            .contains("waiting for the chair")
+    );
+    let thread = s
+        .on_thread(&caller("next"), None, root, false)
+        .await
+        .unwrap();
+    assert!(senate_core::ExecutionAuthPayload::of(&thread.events[0]).is_none());
+    drop(front);
+    server.shutdown().await.unwrap();
+    let (server, front) = rig(dir.path(), store).await;
+    let s = front.primary();
+    let retry = s.on_send(&caller("lead"), ask("abc")).await.unwrap().posted;
+    assert!(retry.duplicate);
+    assert_eq!(retry.seq, posted.seq);
+    assert_eq!(received(s).await, root);
+    let local = super::roles::SendMessage {
+        to: vec![Address::Chair],
+        at: None,
+        ..ask("abc")
+    };
+    assert_eq!(
+        s.on_send(&caller("lead"), local).await.unwrap_err().code,
+        "work_conflict"
+    );
+    let mut other = ask("abc");
+    other.body = "changed".into();
+    assert!(s.on_send(&caller("lead"), other).await.is_err());
+    assert!(
+        s.on_chair_handoff(&caller("worker"), root, None)
+            .await
+            .is_err()
+    );
+    let accepted = s
+        .on_chair_handoff(&caller("next"), root, None)
+        .await
+        .unwrap();
+    let again = s
+        .on_chair_handoff(&caller("next"), root, None)
+        .await
+        .unwrap();
+    assert_eq!(accepted.seq, again.seq);
+    let received = s
+        .on_inbox(&caller("next"), None, None, false)
+        .await
+        .unwrap();
+    assert!(received.handoffs.is_empty());
+    assert!(received.threads.iter().any(|t| t.root == root));
+    let inbox = s
+        .on_inbox(&caller("lead"), None, None, false)
+        .await
+        .unwrap();
+    assert!(
+        inbox
+            .handoffs
+            .iter()
+            .any(|(r, h)| *r == posted.seq && h.accepted.is_some())
+    );
+    let later = (chrono::Utc::now() + chrono::TimeDelta::hours(1)).timestamp();
+    let expired = s.api.inbox_page(&here(), later).await.unwrap();
+    assert!(expired.handoffs.is_empty());
+    assert!(
+        s.on_chair_handoff(&caller("next"), root, Some("late"))
+            .await
+            .is_err()
+    );
+    for (who, seq) in [("next", root), ("lead", posted.seq)] {
+        let thread = s.on_thread(&caller(who), None, seq, false).await.unwrap();
+        assert!(thread.handoff.unwrap().accepted.is_some());
+    }
+    let actor = ipc::RemoteSpawnCaller::Session {
+        senator: seat("next"),
+        committee: Some(there()),
+        managed_acp: false,
+    };
+    let permit = s
+        .authorize_spawn(&SessionSelector::default(), Some(&actor))
+        .await
+        .unwrap();
+    assert_eq!(
+        permit.appointment.as_ref(),
+        Some(&posted.handoff.unwrap().handoff.term)
+    );
+    server.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn handoff_secretary_removal_and_joint() {
+    let dir = tempfile::tempdir().unwrap();
+    let (server, front) = rig(dir.path(), Arc::new(senate_log::MemoryStore::new())).await;
+    chairs(&front, dir.path()).await;
+    let s = front.primary();
+    cover(&server, vec![here()]).await;
+    set_scope(&server, "lead", vec![there()]).await;
+    let sent = s.on_send(&caller("lead"), ask("desk")).await.unwrap();
+    assert!(sent.on_the_desk());
+    set_scope(&server, "lead", vec![]).await;
+    assert!(s.chair_relay(&caller("worker")).await.is_err());
+    let actor = ipc::RemoteSpawnCaller::Session {
+        senator: seat("worker"),
+        committee: Some(here()),
+        managed_acp: false,
+    };
+    assert!(
+        s.authorize_spawn(&SessionSelector::default(), Some(&actor))
+            .await
+            .is_err()
+    );
+    cover(&server, vec![here(), there()]).await;
+    let sent = s.on_send(&caller("worker"), ask("direct")).await.unwrap();
+    assert!(matches!(
+        sent.posted.handoff.unwrap().handoff.basis,
+        HandoffBasis::Secretary { .. }
+    ));
+    let root = received(s).await;
+    cover(&server, vec![here()]).await;
+    assert!(
+        s.on_chair_handoff(&caller("next"), root, None)
+            .await
+            .is_err()
+    );
+    for (who, seq) in [("next", root), ("worker", sent.posted.seq)] {
+        let thread = s.on_thread(&caller(who), None, seq, false).await.unwrap();
+        assert_eq!(
+            thread.handoff.unwrap().lapsed,
+            Some(HandoffLapse::SecretaryRemoved)
+        );
+    }
+    let name: CommitteeId = "together".parse().unwrap();
+    s.api
+        .open_joint(&senate_core::joint::JointMandate {
+            name: name.clone(),
+            committees: vec![here(), there()],
+            participants: Default::default(),
+            scope: Default::default(),
+            ttl_secs: None,
+            goal: None,
+        })
+        .await
+        .unwrap();
+    let sent = s.on_send(&caller("lead"), ask("joint")).await.unwrap();
+    assert!(matches!(
+        sent.posted.handoff.unwrap().handoff.basis,
+        HandoffBasis::Joint { .. }
+    ));
+    s.api.dissolve_joint(&name, None).await.unwrap();
+    let state = s
+        .on_thread(&caller("lead"), None, sent.posted.seq, false)
+        .await
+        .unwrap();
+    assert_eq!(
+        state.handoff.unwrap().lapsed,
+        Some(HandoffLapse::JointEnded)
+    );
+    server.shutdown().await.unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn handoff_node_sender() -> anyhow::Result<()> {
+    let dir = crate::testenv::short_tempdir()?;
+    let (server, front) = rig(dir.path(), Arc::new(senate_log::MemoryStore::new())).await;
+    chairs(&front, dir.path()).await;
+    cover(&server, vec![here(), there()]).await;
+    let front = Arc::new(front);
+    let (node, stop) = super::appointed_tests::paired(&server, front.clone(), dir.path()).await?;
+    join(node.primary(), "lead", &here(), dir.path());
+    let sent = node
+        .primary()
+        .on_send(&caller("lead"), ask("remote"))
+        .await?;
+    assert!(sent.posted.handoff.unwrap().delivered);
+    let root = received(front.primary()).await;
+    front
+        .primary()
+        .on_chair_handoff(&caller("next"), root, None)
+        .await?;
+    let state = node
+        .primary()
+        .on_thread(&caller("lead"), None, sent.posted.seq, false)
+        .await?;
+    assert!(state.handoff.unwrap().accepted.is_some());
+    stop.send(true)?;
+    server.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn handoff_secretary_automatic_tasks_are_term_bound() {
+    use senate_core::secretary_work::{
+        IntelligentTaskKind as Task, IntelligentTaskSubmission as Submission,
+        SecretaryWorkOp as Op, SecretaryWorkReply as Reply,
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let (server, front) = rig(dir.path(), Arc::new(senate_log::MemoryStore::new())).await;
+    chairs(&front, dir.path()).await;
+    cover(&server, vec![here()]).await;
+    let s = front.primary();
+    let worker = caller("worker");
+    let mut claimed = None;
+    for c in [here(), there()] {
+        let root = s
+            .api
+            .append(
+                &NewEvent::new(
+                    c.clone(),
+                    Kind::Question,
+                    Address::senator(&seat("worker")),
+                    "which?",
+                )
+                .to(Address::Committee),
+            )
+            .await
+            .unwrap()
+            .event
+            .seq;
+        for kind in [
+            Task::RouteSelection,
+            Task::MemoryDigest,
+            Task::AgreementCheck,
+            Task::BriefTop,
+            Task::SemanticTriage,
+            Task::OfflineCover,
+        ] {
+            let (task, _) = server
+                .admin()
+                .unwrap()
+                .enqueue_intelligent_task(senate_server::NewIntelligentTask {
+                    id: EventId::new(),
+                    dedup_key: None,
+                    supersede_prefix: None,
+                    kind,
+                    committee: c.clone(),
+                    thread: Some(root),
+                    input_revision: Seq::ZERO,
+                    from_seq: root,
+                    through_seq: root,
+                    input_refs: vec![root],
+                    payload: serde_json::Value::Null,
+                })
+                .await
+                .unwrap();
+            let result = s
+                .on_secretary_work(
+                    &worker,
+                    None,
+                    Op::ClaimIntelligentTask {
+                        task: task.id,
+                        id: EventId::new(),
+                        lease_secs: None,
+                    },
+                )
+                .await;
+            assert_eq!(
+                result.is_ok(),
+                c == here() && !matches!(kind, Task::SemanticTriage | Task::OfflineCover),
+                "{c} {kind:?}: {result:?}"
+            );
+            if kind == Task::BriefTop
+                && let Ok(Reply::IntelligentTaskSaved { task, .. }) = result
+            {
+                claimed = Some(task);
+            }
+        }
+    }
+    let task = claimed.unwrap();
+    cover(&server, vec![]).await;
+    cover(&server, vec![here()]).await;
+    assert!(
+        s.on_secretary_work(
+            &worker,
+            None,
+            Op::SubmitIntelligentTask {
+                task: task.id,
+                id: EventId::new(),
+                attempt: task.attempts,
+                submission: Submission::BriefTop {
+                    text: "brief".into()
+                }
+            }
+        )
+        .await
+        .is_err()
+    );
+    server.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn handoff_replay_sender_only_then_finish_once_and_refuse() {
+    use senate_log::LogStore;
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(senate_log::MemoryStore::new());
+    let (server, front) = rig(dir.path(), store.clone()).await;
+    chairs(&front, dir.path()).await;
+    cover(&server, vec![here(), there()]).await;
+    let sent = front
+        .primary()
+        .on_send(&caller("lead"), ask("template"))
+        .await
+        .unwrap();
+    let template = store.get(&here(), sent.posted.seq).await.unwrap().unwrap();
+    drop(front);
+    server.shutdown().await.unwrap();
+    // Recreate a crash immediately after persisting the sending side. The
+    // second receipt has a distinct ID and no corresponding receiving copy.
+    let id = EventId::new();
+    let mut receipt =
+        NewEvent::new(here(), Kind::Request, template.from, template.body).with_id(id.clone());
+    receipt.meta = template.meta;
+    let seq = store.append(receipt).await.unwrap().event.seq;
+    let (server, front) = rig(dir.path(), store).await;
+    let s = front.primary();
+    let before = s
+        .on_thread(&caller("lead"), None, seq, false)
+        .await
+        .unwrap();
+    assert!(!before.handoff.unwrap().delivered);
+    let old = received(s).await;
+    for _ in 0..2 {
+        let mut request = ask("unused");
+        request.id = Some(id.clone().into());
+        let posted = s.on_send(&caller("lead"), request).await.unwrap().posted;
+        assert_eq!(posted.seq, seq);
+        assert!(posted.handoff.unwrap().delivered);
+    }
+    let inbox = s.on_inbox(&caller("next"), None, None, true).await.unwrap();
+    assert_eq!(inbox.handoffs.len(), 2);
+    let root = inbox.handoffs.iter().find(|(r, _)| *r != old).unwrap().0;
+    s.on_answer(
+        &caller("next"),
+        root,
+        "cannot take this".into(),
+        None,
+        Acting::default(),
+    )
+    .await
+    .unwrap();
+    let answered = s
+        .on_thread(&caller("lead"), None, seq, false)
+        .await
+        .unwrap();
+    assert!(
+        answered
+            .events
+            .iter()
+            .any(|e| e.kind == Kind::Answer && e.body == "cannot take this")
+    );
+    assert!(answered.handoff.unwrap().lapsed.is_none());
+    let pending = s
+        .on_inbox(&caller("lead"), None, None, false)
+        .await
+        .unwrap();
+    assert!(
+        pending
+            .handoffs
+            .iter()
+            .any(|(r, h)| *r == seq && h.accepted.is_none() && h.refusal.is_none())
+    );
+    for _ in 0..2 {
+        s.on_chair_handoff(&caller("next"), root, Some("too busy"))
+            .await
+            .unwrap();
+    }
+    assert!(
+        s.api
+            .decide_handoff(&there(), root, &seat("next"), None)
+            .await
+            .is_err()
+    );
+    for (who, n) in [("lead", seq), ("next", root)] {
+        let closed = s.on_thread(&caller(who), None, n, false).await.unwrap();
+        let info = closed.handoff.unwrap();
+        assert_eq!(info.lapsed, Some(HandoffLapse::Closed));
+        assert_eq!(info.refusal.as_deref(), Some("too busy"));
+        let inbox = s.on_inbox(&caller(who), None, None, false).await.unwrap();
+        assert_eq!(
+            inbox
+                .handoffs
+                .iter()
+                .any(|(r, h)| *r == n && h.refusal.is_some()),
+            who == "lead"
+        );
+    }
+    server.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn handoff_local_secretary_and_replaced_chair() {
+    let dir = tempfile::tempdir().unwrap();
+    let (server, front) = rig(dir.path(), Arc::new(senate_log::MemoryStore::new())).await;
+    let s = front.primary();
+    join(s, "lead", &here(), dir.path());
+    assert!(
+        s.on_chair_handoff(&caller("lead"), Seq(1), None)
+            .await
+            .is_err()
+    );
+    chairs(&front, dir.path()).await;
+    cover(&server, vec![here()]).await;
+    let request = super::roles::SendMessage {
+        to: vec![Address::Chair],
+        at: None,
+        ..ask("local")
+    };
+    let sent = s.on_send(&caller("worker"), request).await.unwrap();
+    assert_eq!(sent.posted.handoff.unwrap().chair, seat("lead"));
+    let root = sent.posted.seq;
+    s.appoint_current(
+        &here(),
+        &seat("next"),
+        ChairDecision::Person { verified: true },
+    )
+    .await
+    .unwrap();
+    let outcomes = s
+        .on_inbox(&caller("worker"), None, None, false)
+        .await
+        .unwrap();
+    assert!(
+        outcomes
+            .handoffs
+            .iter()
+            .any(|(seq, h)| *seq == root && h.lapsed.is_some())
+    );
+    let state = s
+        .on_thread(&caller("worker"), None, root, false)
+        .await
+        .unwrap();
+    assert_eq!(
+        state.handoff.unwrap().lapsed,
+        Some(HandoffLapse::ChairReplaced)
+    );
+    assert!(
+        s.api
+            .decide_handoff(&here(), root, &seat("next"), None)
+            .await
+            .is_err()
+    );
+    server.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn handoff_simultaneous_accept_and_refuse() {
+    let dir = tempfile::tempdir().unwrap();
+    let (server, front) = rig(dir.path(), Arc::new(senate_log::MemoryStore::new())).await;
+    chairs(&front, dir.path()).await;
+    cover(&server, vec![here(), there()]).await;
+    let s = front.primary();
+    let sent = s.on_send(&caller("lead"), ask("race")).await.unwrap();
+    let root = received(s).await;
+    let chair = caller("next");
+    assert!(s.on_chair_handoff(&chair, root, Some(" ")).await.is_err());
+    let (accepted, refused) = tokio::join!(
+        s.on_chair_handoff(&chair, root, None),
+        s.on_chair_handoff(&chair, root, Some("busy"))
+    );
+    assert_ne!(
+        accepted.is_ok(),
+        refused.is_ok(),
+        "{accepted:?} {refused:?}"
+    );
+    for (who, seq) in [("lead", sent.posted.seq), ("next", root)] {
+        let info = s
+            .on_thread(&caller(who), None, seq, false)
+            .await
+            .unwrap()
+            .handoff
+            .unwrap();
+        assert_eq!(info.accepted.is_some(), accepted.is_ok());
+        assert_eq!(info.refusal.is_some(), refused.is_ok());
+    }
+    server.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn handoff_disabled_stays_on_desk() {
+    let dir = tempfile::tempdir().unwrap();
+    let (server, front) = rig(dir.path(), Arc::new(senate_log::MemoryStore::new())).await;
+    let s = front.primary();
+    for (name, c) in [("lead", here()), ("next", there())] {
+        join(s, name, &c, dir.path());
+        s.on_set_chair(&SessionSelector::default(), Some(c), seat(name), None)
+            .await
+            .unwrap();
+    }
+    assert!(!s.verified_me().await.unwrap().appointed_authority);
+    let sent = s.on_send(&caller("lead"), ask("off")).await.unwrap();
+    assert!(sent.on_the_desk());
+    assert!(sent.posted.handoff.is_none());
+    assert!(
+        s.on_chair_handoff(&caller("next"), sent.posted.seq, None)
+            .await
+            .is_err()
+    );
+    assert!(
+        s.on_inbox(&caller("lead"), None, None, true)
+            .await
+            .unwrap()
+            .handoffs
+            .is_empty()
+    );
+    server.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn handoff_refusal_distinguishes_a_failed_return_from_a_failed_close() {
+    let dir = tempfile::tempdir().unwrap();
+    let (server, front) = rig(dir.path(), Arc::new(senate_log::MemoryStore::new())).await;
+    chairs(&front, dir.path()).await;
+    cover(&server, vec![here(), there()]).await;
+    let s = front.primary();
+    s.on_send(&caller("lead"), ask("blocked-answer"))
+        .await
+        .unwrap();
+    let root = received(s).await;
+    // Force only the second append to fail, without racing the close.
+    let id = EventId::derived(0, &format!("handoff-answer:{}:{root}", there()));
+    let conflict = NewEvent::new(
+        there(),
+        Kind::Note,
+        Address::senator(&seat("next")),
+        "occupied",
+    )
+    .with_id(id)
+    .to(Address::Committee);
+    s.api.append(&conflict).await.unwrap();
+    let error = s
+        .on_chair_handoff(&caller("next"), root, Some("busy"))
+        .await
+        .unwrap_err();
+    let state = s
+        .on_thread(&caller("next"), None, root, false)
+        .await
+        .unwrap()
+        .handoff
+        .unwrap();
+    assert_eq!(state.refusal.as_deref(), Some("busy"));
+    assert_eq!(error.code, "handoff_return_pending", "{error:?}");
+    assert!(
+        error.message.contains("recorded") && error.message.contains("same reason"),
+        "{error:?}"
+    );
+    server.shutdown().await.unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn handoff_history_keeps_inbox_and_status_calls_bounded() -> anyhow::Result<()> {
+    use senate_log::LogStore;
+    let dir = crate::testenv::short_tempdir()?;
+    let store = Arc::new(senate_log::MemoryStore::new());
+    let (server, front) = rig(dir.path(), store.clone()).await;
+    chairs(&front, dir.path()).await;
+    cover(&server, vec![here(), there()]).await;
+    let local = super::roles::SendMessage {
+        to: vec![Address::Chair],
+        at: None,
+        ..ask("local-template")
+    };
+    let first = front
+        .primary()
+        .on_send(&caller("worker"), local)
+        .await?
+        .posted;
+    let template = store.get(&here(), first.seq).await?.unwrap();
+    drop(front);
+    server.shutdown().await?;
+    // Replay a busy committee without making thousands of transport calls
+    // while building the fixture. Include more than two former 128-root batches.
+    for i in 0..2500 {
+        let mut event = NewEvent::new(
+            here(),
+            Kind::Request,
+            template.from.clone(),
+            format!("past {i}"),
+        )
+        .to(Address::senator(&seat("lead")));
+        if i < 320 {
+            event.meta = template.meta.clone();
+        }
+        let root = store.append(event).await?.event.seq;
+        let closed = senate_core::StatusPayload::new(senate_core::StatusState::Archived);
+        store
+            .append(
+                NewEvent::new(here(), Kind::Status, Address::senator(&seat("lead")), "")
+                    .in_thread(root)
+                    .with_meta(meta::STATUS, closed.value()),
+            )
+            .await?;
+    }
+    let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (server, front) =
+        super::appointed_tests::rig_counted(dir.path(), store, reads.clone(), "alice", false).await;
+    let front = Arc::new(front);
+    let s = front.primary();
+    s.verified_chair_info(&here()).await?;
+    let sent = s.on_send(&caller("lead"), ask("current")).await?.posted;
+    reads.store(0, Ordering::SeqCst);
+    let inbox = s.on_inbox(&caller("lead"), None, None, false).await?;
+    let calls = reads.swap(0, Ordering::SeqCst);
+    assert!(inbox.handoffs.iter().any(|(r, _)| *r == sent.seq));
+    assert!(inbox.handoffs.iter().any(|(r, _)| *r == first.seq));
+    assert_eq!(inbox.handoffs.len(), 2);
+    assert!(calls <= 3, "{calls} server calls for inbox");
+    let paths = crate::paths::Paths::new(dir.path());
+    let listener = crate::local::Listener::bind(paths.socket())?;
+    let (stop, rx) = tokio::sync::watch::channel(false);
+    let task = tokio::spawn(super::serve_ipc(front.clone(), listener, rx));
+    let view = crate::status::collect_for(&paths, Some(&here())).await?;
+    let calls = reads.load(Ordering::SeqCst);
+    let roles = view.roles.unwrap();
+    assert!(
+        roles
+            .chairs
+            .iter()
+            .any(|c| c.committee == here() && c.handoffs.iter().any(|(r, _)| *r == sent.seq))
+    );
+    assert!(calls <= 4, "{calls} server calls for status");
+    stop.send(true)?;
+    task.await?;
+    server.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn handoff_comment_then_normal_close_is_not_a_refusal() {
+    let dir = tempfile::tempdir().unwrap();
+    let (server, front) = rig(dir.path(), Arc::new(senate_log::MemoryStore::new())).await;
+    chairs(&front, dir.path()).await;
+    cover(&server, vec![here(), there()]).await;
+    let s = front.primary();
+    let sent = s
+        .on_send(&caller("lead"), ask("comment"))
+        .await
+        .unwrap()
+        .posted;
+    let root = received(s).await;
+    s.on_answer(
+        &caller("next"),
+        root,
+        "Request refused / 已拒绝 · sample".into(),
+        None,
+        Acting::default(),
+    )
+    .await
+    .unwrap();
+    s.on_thread_mutate(
+        &caller("next"),
+        there(),
+        root,
+        EventId::new(),
+        api::ThreadOperation::Close {
+            hold: false,
+            decision: None,
+            reason: Some("ordinary close".into()),
+        },
+    )
+    .await
+    .unwrap();
+    let a = s
+        .on_thread(&caller("lead"), None, sent.seq, false)
+        .await
+        .unwrap()
+        .handoff
+        .unwrap();
+    let b = s
+        .on_thread(&caller("next"), None, root, false)
+        .await
+        .unwrap()
+        .handoff
+        .unwrap();
+    server.shutdown().await.unwrap();
+    assert_eq!(a.refusal, b.refusal);
+    assert!(a.refusal.is_none());
+}
+
+#[tokio::test]
+async fn handoff_local_retry_after_chair_change() {
+    let dir = tempfile::tempdir().unwrap();
+    let (server, front) = rig(dir.path(), Arc::new(senate_log::MemoryStore::new())).await;
+    chairs(&front, dir.path()).await;
+    cover(&server, vec![here()]).await;
+    let s = front.primary();
+    let request = || super::roles::SendMessage {
+        to: vec![Address::Chair],
+        at: None,
+        ..ask("local")
+    };
+    let first = s
+        .on_send(&caller("worker"), request())
+        .await
+        .unwrap()
+        .posted;
+    s.appoint_current(
+        &here(),
+        &seat("next"),
+        ChairDecision::Person { verified: true },
+    )
+    .await
+    .unwrap();
+    let again = s.on_send(&caller("worker"), request()).await;
+    let receipt = &again.as_ref().unwrap().posted;
+    assert!(receipt.duplicate);
+    assert_eq!(receipt.to, first.to);
+    assert_eq!(
+        receipt.handoff.as_ref().unwrap().lapsed,
+        Some(HandoffLapse::ChairReplaced)
+    );
+    for changed in [
+        ask("local"),
+        super::roles::SendMessage {
+            body: "changed".into(),
+            ..request()
+        },
+        super::roles::SendMessage {
+            to: first.to.clone(),
+            ..request()
+        },
+        super::roles::SendMessage {
+            to: vec![Address::senator(&seat("next"))],
+            ..request()
+        },
+    ] {
+        let error = s.on_send(&caller("worker"), changed).await.unwrap_err();
+        assert_eq!(error.code, "work_conflict", "{error:?}");
+    }
+    server.shutdown().await.unwrap();
+    assert_eq!(again.unwrap().posted.seq, first.seq);
+}
+
+#[tokio::test]
+async fn handoff_review_assigned_waiting() {
+    let dir = tempfile::tempdir().unwrap();
+    let (server, front) = rig(dir.path(), Arc::new(senate_log::MemoryStore::new())).await;
+    chairs(&front, dir.path()).await;
+    cover(&server, vec![here(), there()]).await;
+    let s = front.primary();
+    s.on_send(&caller("lead"), ask("assigned")).await.unwrap();
+    let root = received(s).await;
+    s.on_thread_mutate(
+        &SessionSelector::default(),
+        there(),
+        root,
+        EventId::new(),
+        api::ThreadOperation::Assign {
+            to: "senator::worker".parse().unwrap(),
+        },
+    )
+    .await
+    .unwrap();
+    let state = s
+        .on_thread(&caller("next"), None, root, false)
+        .await
+        .unwrap()
+        .handoff
+        .unwrap();
+    assert!(state.accepted.is_none() && state.lapsed.is_none());
+    let chair = s
+        .on_inbox(&caller("next"), None, None, false)
+        .await
+        .unwrap();
+    join(s, "worker", &there(), dir.path());
+    let assigned = s
+        .on_inbox(&caller("worker"), None, None, false)
+        .await
+        .unwrap();
+    server.shutdown().await.unwrap();
+    assert!(assigned.handoffs.is_empty());
+    assert!(assigned.threads.iter().any(|t| t.root == root));
+    assert!(
+        crate::mcp::render_inbox(&assigned, Locale::En, crate::mcp::ShowAll::Param)
+            .contains("chair has not accepted")
+    );
+    assert!(chair.handoffs.iter().any(|(n, _)| *n == root), "{chair:?}");
+}
+
+#[tokio::test]
+async fn handoff_role_request_from_041_replays_across_enablement() {
+    let dir = tempfile::tempdir().unwrap();
+    let (server, front) = rig(dir.path(), Arc::new(senate_log::MemoryStore::new())).await;
+    let s = front.primary();
+    for name in ["lead", "worker"] {
+        join(s, name, &here(), dir.path());
+    }
+    s.on_set_chair(
+        &SessionSelector::default(),
+        Some(here()),
+        seat("lead"),
+        None,
+    )
+    .await
+    .unwrap();
+    let caller_ref = caller("worker");
+    let send = || {
+        s.on_send(
+            &caller_ref,
+            super::roles::SendMessage {
+                to: vec![Address::Chair],
+                at: None,
+                ..ask("legacy")
+            },
+        )
+    };
+    let first = send().await.unwrap().posted;
+    let stored = s.fetch_event(&here(), first.seq).await.unwrap();
+    assert_eq!(stored.to, [Address::Chair]);
+    assert!(!stored.meta.contains_key(super::committee_ops::CHAIR_TARGET));
+    for on in [false, true] {
+        if on {
+            enable(&front).await;
+            cover(&server, vec![here()]).await;
+        }
+        assert_eq!(s.verified_me().await.unwrap().appointed_authority, on);
+        let again = send().await.unwrap().posted;
+        assert!(again.duplicate);
+        assert_eq!(again.seq, first.seq);
+        assert!(again.handoff.is_none());
+    }
+    server.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn handoff_person_approval_and_chair_acceptance_are_independent() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (server, front) = rig(dir.path(), Arc::new(senate_log::MemoryStore::new())).await;
+    chairs(&front, dir.path()).await;
+    cover(&server, vec![here(), there()]).await;
+    let s = front.primary();
+    s.on_send(&caller("lead"), ask("review")).await?;
+    let root = received(s).await;
+    let person = SessionSelector::default();
+    let approve = || {
+        s.on_thread_mutate(
+            &person,
+            there(),
+            root,
+            EventId::new(),
+            senate_core::api::ThreadOperation::Authorize { refuse: false },
+        )
+    };
+    let approval = approve().await?;
+    let decision = s.fetch_event(&there(), approval.seq).await?;
+    let request = s.fetch_event(&there(), root).await?;
+    assert_eq!(
+        senate_core::ExecutionAuthPayload::grant_of(&decision)
+            .unwrap()
+            .target_event_id,
+        Some(request.id)
+    );
+    assert_eq!(received(s).await, root);
+    let accepted = s.on_chair_handoff(&caller("next"), root, None).await?;
+    assert_ne!(accepted.seq, approval.seq);
+    assert_eq!(approve().await?.seq, approval.seq);
+    assert_eq!(
+        s.on_chair_handoff(&caller("next"), root, None).await?.seq,
+        accepted.seq
+    );
+    let inbox = s.on_inbox(&caller("next"), None, None, false).await?;
+    assert!(inbox.handoffs.is_empty());
+    server.shutdown().await?;
+    Ok(())
+}

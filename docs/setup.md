@@ -603,3 +603,32 @@ The queue uses the launch journal's seven-day retry window. Version 0.41.0
 opens the database and ignores the additional queue table. It cannot resume
 waiting launches and reports an unknown outcome for an unfamiliar receipt.
 Drain or cancel waiting work before rolling back.
+
+### Requests between committees
+
+With appointed authority enabled, send a request from a chair session with
+`ask(to="web::chair", request=true, body="Review the change", idempotency_key="review-42")`
+or `senate ask --work --committee studio --idempotency-key review-42 web::chair "Review the change"`.
+Use the sending committee for `--committee`. Keep the same key and arguments
+when retrying an interrupted delivery. The receipt names the route.
+
+Chairs sharing an appointed secretary and requests covered by an active
+Joint can go directly to the receiving appointed chair. Other requests
+between committees go to the Speaker. An appointed secretary can ask a
+chair it manages directly. The request carries no permission to execute.
+
+Check `senate inbox`, `senate thread` or `senate status` for delivery and
+acceptance. Use the receiving committee's thread number to accept with
+`chair(action="accept", seq=12)` or `senate chair accept 12`. To decline, use
+`chair(action="refuse", seq=12, reason="No capacity")` or
+`senate chair refuse 12 "No capacity"`. An ordinary answer keeps the
+request open. Repeat the refusal with the same reason if delivery of
+the answer was interrupted. The chair starts any workers under its
+own appointment. SINS checks that appointment again when accepting.
+A new term cannot inherit the request. Once accepted, the chair can
+continue under that same appointment even if the Joint or secretary ends.
+
+Appointed secretaries can claim route suggestions, summaries, briefs
+and agreement checks in their committees through `secretary_work`.
+The appointment must still hold when submitting a result. Incoming
+Speaker triage and offline cover stay with the Speaker's office.

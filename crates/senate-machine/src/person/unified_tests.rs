@@ -96,6 +96,8 @@ fn fixture() -> Fixture {
     put(ev(Kind::Question, "senator::bob", "Which schema version?").to(addr("senator::codex")));
 
     let reply = InboxReply {
+        awaiting_chair: Vec::new(),
+        handoffs: Vec::new(),
         committee: committee.clone(),
         agents: vec!["codex".parse().unwrap(), "copilot".parse().unwrap()],
         person: Name::new("alice").unwrap(),
@@ -399,6 +401,11 @@ fn appointment_alone_counts_as_one_authorization() {
         role: crate::ipc::AppointmentRole::Chair,
         committees: vec!["payments".parse().unwrap()],
         question: "Allow worker to chair payments?".into(),
+        removal: false,
+        retained: vec![],
+        completed: vec![],
+        pending: vec![],
+        reason: None,
         chair_now: None,
         quoted_alias: Some("Session’s chosen name “reviewer”".into()),
         quoted_note: None,

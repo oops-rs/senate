@@ -192,6 +192,8 @@ mod dispatch;
 mod execution_auth;
 mod front;
 mod governance;
+#[cfg(test)]
+mod handoff_tests;
 mod hibernation;
 mod host_policy;
 mod hosted_approvals;
@@ -1591,7 +1593,7 @@ async fn start_bridge(
         }
         shared.sweep_once();
         if front.hub.is_none()
-            && shared.appointments.enabled()
+            && shared.appointments_enabled()
             && let Err(error) = shared.recover_appointments().await
         {
             tracing::warn!(code=%error.code,"recovering appointments");
@@ -3183,8 +3185,13 @@ async fn sweeper(shared: Arc<Shared>, mut shutdown: watch::Receiver<bool>, contr
                     tracing::warn!(%error,"recovering interrupted hibernation");
                 }
                 shared.sweep_once();
-                if control_plane && shared.appointments.enabled() && let Err(error)=shared.recover_appointments().await {
-                    tracing::warn!(code=%error.code,"recovering appointments");
+                if control_plane && shared.appointments_enabled() {
+                    tokio::select! {
+                        _ = shutdown.changed() => return,
+                        result = shared.recover_appointments() => if let Err(error)=result {
+                            tracing::warn!(code=%error.code,"recovering appointments");
+                        }
+                    }
                 }
                 shared.auto_hibernate().await;
                 shared.reconcile_approvals();

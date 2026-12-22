@@ -552,6 +552,7 @@ mod tests {
             serde_json::json!({ "authorized_by": "alice", "mode": { "kind": "delegated","parent":7,"slot":0,"worker":"codex","command_id":senate_core::EventId::new(), "grant_id": "01ARZ3NDEKTSV4RRFFQ69G5FAV" } }),
         );
         let reply = ThreadReply {
+            handoff: None,
             committee: root.committee.clone(),
             root: Seq(1),
             events: vec![root.clone()],

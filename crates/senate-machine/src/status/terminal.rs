@@ -49,6 +49,7 @@ pub fn render_terminal(
         if info.appointed_authority {
             name.push_str(" · ");
             name.push_str(&crate::ipc::term_description(info.appointment.as_ref(), l));
+            name.push_str(&info.handoff_lines(l));
         }
         name
     };
@@ -159,6 +160,18 @@ pub fn render_brief(
                 },
             );
         rows.push((l.pick("主席", "Chair"), chair));
+    }
+    for chair in roles.into_iter().flat_map(|r| &r.chairs) {
+        for (seq, info) in &chair.handoffs {
+            rows.push((
+                l.pick("请求", "Request"),
+                format!(
+                    "{}#{seq} · {}",
+                    chair.committee,
+                    crate::ipc::handoff_label(info, l)
+                ),
+            ));
+        }
     }
     rows.push((
         l.pick("守护进程", "Daemon"),

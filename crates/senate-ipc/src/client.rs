@@ -1249,6 +1249,78 @@ impl ApiClient {
         Ok(checked(resp).await?.json().await?)
     }
 
+    pub async fn inbox_page(
+        &self,
+        committee: &CommitteeId,
+        decided_since: i64,
+    ) -> Result<api::InboxPage, ApiClientError> {
+        let _permit = self.short_request().await;
+        let path = format!("/v1/committees/{committee}/handoffs/inbox");
+        let resp = self
+            .authed(self.http.post(self.url(&path)))
+            .json(&decided_since)
+            .send()
+            .await?;
+        Ok(checked(resp).await?.json().await?)
+    }
+
+    pub async fn resolve_task_root(
+        &self,
+        committee: &CommitteeId,
+        epoch: &str,
+        id: &senate_core::EventId,
+    ) -> Result<Option<Seq>, ApiClientError> {
+        let _permit = self.short_request().await;
+        let path = format!("/v1/committees/{committee}/handoffs/resolve");
+        let resp = self
+            .authed(self.http.post(self.url(&path)))
+            .json(&(epoch, id))
+            .send()
+            .await?;
+        Ok(checked(resp).await?.json().await?)
+    }
+
+    pub async fn handoffs(
+        &self,
+        committee: &CommitteeId,
+        roots: &[Seq],
+    ) -> Result<Vec<(Seq, api::HandoffView)>, ApiClientError> {
+        let mut found = Vec::new();
+        for chunk in roots.chunks(128) {
+            let _permit = self.short_request().await;
+            let path = format!("/v1/committees/{committee}/handoffs");
+            let resp = self
+                .authed(self.http.post(self.url(&path)))
+                .json(&chunk)
+                .send()
+                .await?;
+            found.extend(
+                checked(resp)
+                    .await?
+                    .json::<Vec<(Seq, api::HandoffView)>>()
+                    .await?,
+            );
+        }
+        Ok(found)
+    }
+
+    pub async fn decide_handoff(
+        &self,
+        committee: &CommitteeId,
+        root: Seq,
+        chair: &SenatorName,
+        refusal: Option<&str>,
+    ) -> Result<api::AppendResponse, ApiClientError> {
+        let _permit = self.short_request().await;
+        let path = format!("/v1/committees/{committee}/handoffs/decide");
+        let resp = self
+            .authed(self.http.post(self.url(&path)))
+            .json(&(root, chair, refusal))
+            .send()
+            .await?;
+        Ok(checked(resp).await?.json().await?)
+    }
+
     pub async fn delegation(
         &self,
         committee: &CommitteeId,

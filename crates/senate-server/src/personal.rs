@@ -190,6 +190,16 @@ impl Clone for Personal {
 }
 
 impl Personal {
+    #[cfg(feature = "test-support")]
+    pub async fn fixture_secretary_scope(
+        &self,
+        change: sins::api::SetSecretaryScope,
+    ) -> Result<sins::api::SecretaryScope, PersonalError> {
+        ops::roles::set_secretary_scope(&self.ops, &self.person()?, change)
+            .await
+            .map_err(|e| PersonalError::Refused(e.to_string()))
+    }
+
     pub(crate) fn new(
         ops: ops::Context,
         identity: LocalIdentity,
@@ -608,6 +618,30 @@ impl PersonalDesk for Personal {
         change: sins::api::AppointChair,
     ) -> Result<sins::api::AppointedChair, PersonalError> {
         ops::roles::appoint_chair(&self.ops, &self.person()?, change)
+            .await
+            .map_err(|e| PersonalError::Appointment {
+                code: e.code().to_owned(),
+                message: e.message().to_owned(),
+            })
+    }
+
+    async fn list_secretary_scopes(
+        &self,
+        actor: Option<&SenatorName>,
+    ) -> Result<Vec<sins::api::SecretaryScope>, PersonalError> {
+        ops::roles::list_secretary_scopes(&self.ops, &self.person()?, actor)
+            .await
+            .map_err(|e| PersonalError::Appointment {
+                code: e.code().to_owned(),
+                message: e.message().to_owned(),
+            })
+    }
+
+    async fn set_secretary_scope(
+        &self,
+        change: sins::api::SetSecretaryScope,
+    ) -> Result<sins::api::SecretaryScope, PersonalError> {
+        ops::roles::set_secretary_scope(&self.ops, &self.person()?, change)
             .await
             .map_err(|e| PersonalError::Appointment {
                 code: e.code().to_owned(),

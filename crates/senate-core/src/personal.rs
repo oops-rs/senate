@@ -117,6 +117,21 @@ pub trait PersonalDesk: Send + Sync {
         Err(PersonalError::Disabled)
     }
 
+    /// Local Speaker only. This never goes through a node's shared token.
+    async fn list_secretary_scopes(
+        &self,
+        _actor: Option<&SenatorName>,
+    ) -> Result<Vec<crate::api::SecretaryScope>, PersonalError> {
+        Err(PersonalError::Disabled)
+    }
+
+    async fn set_secretary_scope(
+        &self,
+        _change: crate::api::SetSecretaryScope,
+    ) -> Result<crate::api::SecretaryScope, PersonalError> {
+        Err(PersonalError::Disabled)
+    }
+
     async fn handover_result(
         &self,
         _source: crate::handover::HandoverSource,

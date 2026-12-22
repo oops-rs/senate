@@ -132,7 +132,7 @@ pty-process.workspace = true
 agentamer = { workspace = true, features = ["test-support", "acp-test-support"] }
 # Tests see an in-memory Keychain, never the person's login Keychain.
 senate-keystore = { workspace = true, features = ["fake-keychain"] }
-senate-server.workspace = true
+senate-server = { workspace = true, features = ["test-support"] }
 senate-log.workspace = true
 axum = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }

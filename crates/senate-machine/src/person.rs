@@ -183,6 +183,9 @@ fn person_thread(
     let unread = t.unread_for(&reply.person, seen);
     let title = format::one_line(&t.title);
     let mut out = format!("\n- thread {} · {title}", t.root);
+    if let Some((_, info)) = reply.handoffs.iter().find(|(seq, _)| *seq == t.root) {
+        out.push_str(&format!(" · {}", crate::ipc::handoff_label(info, locale)));
+    }
     if !unread.is_empty() {
         out.push_str(locale.pick(" · 对你是新的", " · new for you"));
     }
@@ -580,6 +583,22 @@ pub fn render_unified_inbox_with_appointments(
                         locale.pick("等待 Speaker 答复", "Awaiting the Speaker")
                     };
                     body.push_str(&format!("\n  {} · {state} · {}", card.id, card.question));
+                    for (label, items) in [
+                        (locale.pick("已完成", "Completed"), &card.completed),
+                        (locale.pick("待处理", "Pending"), &card.pending),
+                    ] {
+                        if !items.is_empty() {
+                            let names = items
+                                .iter()
+                                .map(ToString::to_string)
+                                .collect::<Vec<_>>()
+                                .join(", ");
+                            body.push_str(&format!("\n    {label} · {names}"));
+                        }
+                    }
+                    if let Some(reason) = &card.reason {
+                        body.push_str(&format!("\n    {reason}"));
+                    }
                     if let Some(alias) = &card.quoted_alias {
                         body.push_str(&format!("\n    {alias}"))
                     }
@@ -1242,6 +1261,8 @@ fn sponsored_commissions_render_sorted_and_mark_unread_completions() {
         .expect("valid fixture")
     };
     let reply = InboxReply {
+        awaiting_chair: Vec::new(),
+        handoffs: Vec::new(),
         committee: CommitteeId::new("refund").unwrap(),
         agents: vec![alice_senator.clone()],
         person: alice,

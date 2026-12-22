@@ -708,6 +708,7 @@ async fn ask_answer_and_catch_up_end_to_end() {
     let mut expected = [
         "agenda",
         "answer",
+        "appointment",
         "ask",
         "card",
         "catch_up",
@@ -728,6 +729,7 @@ async fn ask_answer_and_catch_up_end_to_end() {
         "proposal",
         "propose_decision",
         "receipt",
+        "request_appointment",
         "search",
         "secretary",
         "secretary_cover",

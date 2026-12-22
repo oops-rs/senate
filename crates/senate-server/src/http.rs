@@ -45,6 +45,8 @@ use failure::HttpFailure as ApiFailure;
 /// dereferences to), and what only the HTTP routes use.
 #[derive(Clone)]
 pub(crate) struct AppState {
+    // All transports of this control plane share the decision order.
+    pub(crate) handoff_decision: Arc<tokio::sync::Mutex<()>>,
     pub(crate) invitations: invitations::Invitations,
     pub(crate) store: Arc<dyn sins::storage::LogStore>,
     pub(crate) ops: Context,
@@ -173,6 +175,19 @@ pub(crate) fn router(state: AppState) -> Router {
         .route("/v1/committees/{committee}/search", get(search))
         .route("/v1/committees/{committee}/brief", get(brief))
         .route("/v1/committees/{committee}/memory", get(memory))
+        .route("/v1/committees/{committee}/handoffs", post(handoffs))
+        .route(
+            "/v1/committees/{committee}/handoffs/resolve",
+            post(resolve_task_root),
+        )
+        .route(
+            "/v1/committees/{committee}/handoffs/inbox",
+            post(handoff_inbox),
+        )
+        .route(
+            "/v1/committees/{committee}/handoffs/decide",
+            post(decide_handoff),
+        )
         .route("/v1/committees/{committee}/threads", get(threads))
         .route("/v1/committees/{committee}/presence", get(presence))
         .route(
@@ -489,6 +504,354 @@ async fn me(
     let me = crate::ops::me(&state, &person, caller.0.as_ref()).await?;
     let kind = senate_core::api::person_kind_header(me.person_kind);
     Ok(([(senate_core::api::PERSON_KIND_HEADER, kind)], Json(me)))
+}
+
+async fn resolve_task_root(
+    State(state): State<AppState>,
+    person: Person,
+    caller: CallerCommittee,
+    path: Result<Path<String>, PathRejection>,
+    body: Result<Json<(String, sins::EventId)>, JsonRejection>,
+) -> Result<Json<Option<Seq>>, ApiFailure> {
+    let committee = committee_path(path)?;
+    let (epoch, id) = json_body(body)?;
+    let task = procedure::invoke(
+        &state,
+        &person,
+        caller.0.as_ref(),
+        sins::engine::procedure::ResolveTask {
+            epoch,
+            committee: committee.clone(),
+            id: id.clone(),
+        },
+    )
+    .await;
+    match task {
+        Ok(found) => Ok(Json(found.map(|r| r.root))),
+        // 0.41.0 kept the role address. Such requests are discussions, outside
+        // ResolveTask's board. Only return an index hit visible on the caller's page.
+        Err(e) if e.status() == 404 && e.message() == "task unavailable" => {
+            let Some(event) = state
+                .store
+                .get_by_id(&committee, &id)
+                .await
+                .map_err(|err| ApiFailure::new(500u16, "store", err.to_string()))?
+            else {
+                return Err(e.into());
+            };
+            let page = procedure::invoke(
+                &state,
+                &person,
+                caller.0.as_ref(),
+                procedure::Page(
+                    committee,
+                    Ok(EventsQuery {
+                        after: Seq(event.seq.0.saturating_sub(1)),
+                        limit: Some(1),
+                    }),
+                ),
+            )
+            .await?;
+            if page.events.first().is_some_and(|r| {
+                r.id == id
+                    && r.kind == sins::Kind::Request
+                    && r.thread.is_none()
+                    && r.to == [sins::Address::Chair]
+            }) {
+                Ok(Json(Some(event.seq)))
+            } else {
+                Err(e.into())
+            }
+        }
+        Err(e) => Err(e.into()),
+    }
+}
+
+async fn handoffs(
+    State(state): State<AppState>,
+    person: Person,
+    caller: CallerCommittee,
+    path: Result<Path<String>, PathRejection>,
+    body: Result<Json<Vec<Seq>>, JsonRejection>,
+) -> Result<Json<Vec<(Seq, senate_core::api::HandoffView)>>, ApiFailure> {
+    let committee = committee_path(path)?;
+    let roots = json_body(body)?;
+    if roots.len() > 128 {
+        return Err(ApiFailure::bad_request("too many handoff roots"));
+    }
+    let mut found = Vec::new();
+    for root in roots {
+        if let Some(info) = procedure::invoke(
+            &state,
+            &person,
+            caller.0.as_ref(),
+            sins::engine::procedure::ReadHandoff(committee.clone(), root),
+        )
+        .await?
+        {
+            found.push((root, handoff_view(&state, &committee, root, info).await?));
+        }
+    }
+    Ok(Json(found))
+}
+
+async fn handoff_view(
+    state: &AppState,
+    committee: &CommitteeId,
+    root: Seq,
+    info: sins::api::HandoffInfo,
+) -> Result<senate_core::api::HandoffView, ApiFailure> {
+    // Read only the same committee after ReadHandoff checked access.
+    let mut refusal = None;
+    if info.accepted.is_none() && info.lapsed.is_some() {
+        let events = state
+            .store
+            .thread(committee, root)
+            .await
+            .map_err(|e| ApiFailure::new(500u16, "store", e.to_string()))?;
+        let id = decision_id(committee, root, "refuse");
+        for event in events {
+            if event.id == id
+                && event.from.as_senator() == Some(&info.chair)
+                && let Some(status) = sins::StatusPayload::of(&event)
+                && status.state == sins::StatusState::Archived
+            {
+                refusal = status.reason;
+                break;
+            }
+            if event.kind == sins::Kind::Answer
+                && event.is_chair_discussion()
+                && event.from == sins::Address::Committee
+                && event
+                    .on_behalf_of
+                    .as_ref()
+                    .and_then(sins::Address::as_senator)
+                    == Some(&info.chair)
+                && let Some(origin) = sins::Origin::of(&event)
+                && let Some(source) = origin.locator.committee()
+                && event.id == relayed_refusal_id(source, origin.thread, event.id.timestamp_ms())
+            {
+                refusal = Some(event.body);
+            }
+        }
+    }
+    Ok(senate_core::api::HandoffView { info, refusal })
+}
+
+async fn handoff_inbox(
+    State(state): State<AppState>,
+    person: Person,
+    caller: CallerCommittee,
+    path: Result<Path<String>, PathRejection>,
+    body: Result<Json<i64>, JsonRejection>,
+) -> Result<Json<senate_core::api::InboxPage>, ApiFailure> {
+    let committee = committee_path(path)?;
+    let since = json_body(body)?;
+    let page = crate::ops::threads(
+        &state,
+        &person,
+        caller.0.as_ref(),
+        committee.clone(),
+        Ok(Default::default()),
+    )
+    .await?;
+    waiting_and_recent(
+        &state,
+        &person,
+        caller.0.as_ref(),
+        committee,
+        page.threads,
+        since,
+    )
+    .await
+    .map(Json)
+}
+
+async fn waiting_and_recent(
+    state: &AppState,
+    person: &Person,
+    caller: Option<&CommitteeId>,
+    committee: CommitteeId,
+    mut threads: Vec<sins::ThreadSummary>,
+    since: i64,
+) -> Result<senate_core::api::InboxPage, ApiFailure> {
+    // Temporary until SINS indexes both directions and outcome times. Received
+    // roots come from ordinary tasks. Sending receipts can only be found on
+    // the newest discussion page, with last activity as a proxy for lapse time.
+    let recent = crate::ops::threads(
+        state,
+        person,
+        caller,
+        committee.clone(),
+        Ok(ThreadsQuery {
+            include_discussions: true,
+            include_archived: true,
+            limit: Some(101),
+            ..Default::default()
+        }),
+    )
+    .await?;
+    let mut handoffs = Vec::new();
+    threads.retain(|t| t.state != sins::StatusState::Archived);
+    let mut tasks: std::collections::BTreeMap<_, _> =
+        threads.into_iter().map(|t| (t.root, t)).collect();
+    for thread in recent.threads {
+        if thread.kind == sins::Kind::Request
+            && thread.from.as_senator().is_some()
+            && (thread.to.is_empty() || thread.state == sins::StatusState::Archived)
+        {
+            tasks.entry(thread.root).or_insert(thread);
+        }
+    }
+    let mut threads = Vec::new();
+    for (root, thread) in tasks {
+        let ordinary = !thread.to.is_empty() && thread.state != sins::StatusState::Archived;
+        if thread.kind == sins::Kind::Request
+            && let Some(info) = procedure::invoke(
+                state,
+                person,
+                caller,
+                sins::engine::procedure::ReadHandoff(committee.clone(), root),
+            )
+            .await?
+        {
+            let decided = info.accepted.or_else(|| {
+                info.lapsed.map(|_| {
+                    thread
+                        .activity
+                        .as_ref()
+                        .map_or(thread.since_ts, |a| a.last_at)
+                })
+            });
+            if decided.is_none()
+                || (thread.from.as_senator().is_some()
+                    && decided.is_some_and(|at| at.timestamp() >= since))
+            {
+                handoffs.push((root, handoff_view(state, &committee, root, info).await?));
+                threads.push(thread);
+                continue;
+            }
+            if info.accepted.is_none() {
+                continue;
+            }
+        }
+        if ordinary {
+            threads.push(thread);
+        }
+    }
+    threads.sort_by_key(|t| (t.since, t.root));
+    Ok(senate_core::api::InboxPage { threads, handoffs })
+}
+
+// Mirrors SINS chair_discussion::copy_id. The copy carries the source
+// timestamp in its own ID and the receiving root in its recorded origin.
+fn relayed_refusal_id(source: &CommitteeId, root: Seq, ms: u64) -> sins::EventId {
+    let answer = decision_id(source, root, "answer");
+    sins::EventId::derived(ms, &format!("chair-discussion:{source}:{answer}"))
+}
+
+fn decision_id(c: &CommitteeId, root: Seq, step: &str) -> sins::EventId {
+    sins::EventId::derived(0, &format!("handoff-{step}:{c}:{root}"))
+}
+
+async fn decide_handoff(
+    State(state): State<AppState>,
+    person: Person,
+    caller: CallerCommittee,
+    path: Result<Path<String>, PathRejection>,
+    body: Result<Json<(Seq, SenatorName, Option<String>)>, JsonRejection>,
+) -> Result<Json<AppendResponse>, ApiFailure> {
+    let committee = committee_path(path)?;
+    let (root, chair, refusal) = json_body(body)?;
+    let _turn = state.handoff_decision.lock().await;
+    if let Some(reason) = refusal {
+        let reason = reason.trim();
+        if reason.is_empty() {
+            return Err(ApiFailure::bad_request("refusal reason required"));
+        }
+        let caller = caller.0.as_ref();
+        let info = procedure::invoke(
+            &state,
+            &person,
+            caller,
+            sins::engine::procedure::ReadHandoff(committee.clone(), root),
+        )
+        .await?
+        .ok_or_else(|| ApiFailure::bad_request("no handoff here"))?;
+        if info.chair != chair
+            || info.accepted.is_some()
+            || !info.delivered
+            || !matches!(info.lapsed, None | Some(sins::HandoffLapse::Closed))
+        {
+            return Err(ApiFailure::new(
+                409u16,
+                "handoff_conflict",
+                "request is not waiting for this chair",
+            ));
+        }
+        let id = decision_id(&committee, root, "refuse");
+        let event = state
+            .store
+            .get(&committee, root)
+            .await
+            .map_err(|e| ApiFailure::new(500u16, "store", e.to_string()))?
+            .ok_or_else(|| ApiFailure::bad_request("missing root"))?;
+        let from = sins::Address::senator(&chair);
+        if event.to != [from.clone()]
+            || (info.lapsed.is_some()
+                && state
+                    .store
+                    .get_by_id(&committee, &id)
+                    .await
+                    .map_err(|e| ApiFailure::new(500u16, "store", e.to_string()))?
+                    .is_none())
+        {
+            return Err(ApiFailure::new(
+                409u16,
+                "handoff_conflict",
+                "request is not awaiting acceptance here",
+            ));
+        }
+        let close = sins::api::ThreadOperation::Close {
+            hold: false,
+            decision: None,
+            reason: Some(reason.to_owned()),
+        };
+        let result = procedure::invoke(
+            &state,
+            &person,
+            caller,
+            procedure::Write(
+                committee.clone(),
+                close.append_command(committee.clone(), from.clone(), root, id),
+            ),
+        )
+        .await?;
+        // Replaying the same close repairs an interrupted return message.
+        if let Some(recipient) = event.on_behalf_of.filter(|_| info.handoff.source.is_some()) {
+            let answer = NewEvent::new(committee.clone(), sins::Kind::Answer, from, reason)
+                .with_id(decision_id(&committee, root, "answer"))
+                .in_thread(root)
+                .to(recipient);
+            procedure::invoke(&state, &person, caller, procedure::Write(committee, answer))
+                .await
+                .map_err(|e| ApiFailure::new(502u16,"handoff_return_pending",format!("Refusal recorded. Repeat the refusal with the same reason to retry delivery. {}",e.message())))?;
+        }
+        return Ok(Json(result));
+    }
+    procedure::invoke(
+        &state,
+        &person,
+        caller.0.as_ref(),
+        sins::engine::procedure::AcceptHandoff {
+            committee,
+            root,
+            chair,
+        },
+    )
+    .await
+    .map(Json)
+    .map_err(Into::into)
 }
 
 async fn append(

@@ -1,8 +1,7 @@
 //! A private Speaker card has no committee thread or ordinary desk-worker actions.
 use super::*;
 
-/// No product writers or discovery until scoped appointments are available.
-pub const APPOINTMENTS_ENABLED: bool = false;
+pub const APPOINTMENTS_OFF: &str = "appointments_off";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -31,10 +30,22 @@ pub enum AppointmentAction {
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum AppointmentDecision {
     List,
-    Show { id: EventId },
-    Approve { id: EventId },
-    Refuse { id: EventId },
-    AllowRetry { id: EventId },
+    ReviewRemoval {
+        senator: SenatorName,
+        committee: Option<CommitteeId>,
+    },
+    Show {
+        id: EventId,
+    },
+    Approve {
+        id: EventId,
+    },
+    Refuse {
+        id: EventId,
+    },
+    AllowRetry {
+        id: EventId,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -77,6 +88,16 @@ pub struct AppointmentCard {
     pub machine: String,
     pub role: AppointmentRole,
     pub committees: Vec<CommitteeId>,
+    /// A removal is a Speaker action. Session requests only add.
+    #[serde(default)]
+    pub removal: bool,
+    #[serde(default)]
+    pub retained: Vec<CommitteeId>,
+    #[serde(default)]
+    pub completed: Vec<CommitteeId>,
+    #[serde(default)]
+    pub pending: Vec<CommitteeId>,
+    pub reason: Option<String>,
     /// Plain text. Never concatenate a note into this prompt.
     pub question: String,
     /// Separate from the original question when a chair change supersedes it.
@@ -109,7 +130,7 @@ impl Request {
         };
         match decision {
             Approve { id } | Refuse { id } | AllowRetry { id } => Some(id),
-            List | Show { .. } => None,
+            List | Show { .. } | ReviewRemoval { .. } => None,
         }
     }
 
