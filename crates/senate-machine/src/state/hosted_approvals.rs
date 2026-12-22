@@ -142,7 +142,7 @@ fn a_claude_request_saved_without_the_open_ones_is_never_the_sole_one() {
 #[cfg(test)]
 #[test]
 fn an_answer_settles_its_claude_request_only_when_no_other_came_in() {
-    let open = |at| OpenClaude {
+    let open = |at: u64| OpenClaude {
         fingerprint: at.to_string(),
         at,
     };
