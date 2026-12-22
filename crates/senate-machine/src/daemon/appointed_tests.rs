@@ -2083,7 +2083,7 @@ async fn review_cf_queue(case: u8) -> anyhow::Result<()> {
         Box::pin(appoint(s, "lead")).await;
     }
     let db = rusqlite::Connection::open(Paths::new(dir.path()).state_db())?;
-    if case == 5 {
+    if matches!(case, 5 | 10) {
         db.execute_batch("CREATE TRIGGER stop_before_created BEFORE UPDATE ON spawn_attempts WHEN NEW.record LIKE '%Created%' BEGIN SELECT RAISE(ABORT,'interrupted'); END;")?;
     }
     drop(held);
@@ -2120,6 +2120,20 @@ async fn review_cf_queue(case: u8) -> anyhow::Result<()> {
     if case == 2 {
         Box::pin(appoint(s, "next")).await;
         Box::pin(appoint(s, "lead")).await;
+    }
+    if case == 10 {
+        db.execute_batch("DROP TRIGGER stop_before_created;")?;
+        let (_, host) = s.store.hosted_sessions()?.pop().unwrap();
+        let paths = Paths::new(dir.path());
+        let root = crate::host::directory(&paths, &host);
+        let owner = std::fs::File::open(root.join("owner"))?;
+        owner.lock()?;
+        std::fs::write(root.join("unpublished"), "")?;
+        Box::pin(s.resume_followups()).await?;
+        assert!(record()?["phase"]["Bound"].is_object());
+        std::fs::remove_file(root.join("unpublished"))?;
+        db.execute("UPDATE spawn_followups SET due=0 WHERE id=?1", [&id])?;
+        Box::pin(s.resume_followups()).await?;
     }
     if case == 5 {
         assert!(record()?["phase"]["Bound"].is_object());
@@ -2161,6 +2175,14 @@ async fn review_cf_queue(case: u8) -> anyhow::Result<()> {
     }
     server.shutdown().await?;
     match case {
+        10 => {
+            assert_eq!(bodies.iter().filter(|b| **b == "plain-task").count(), 1);
+            assert!(
+                !bodies
+                    .iter()
+                    .any(|b| b.contains("stopped") || b.contains("not sent"))
+            );
+        }
         1 => assert!(bodies.contains(&"second-task")),
         2 => {
             assert!(record()?["phase"]["Created"]["request"].is_number());
@@ -2211,4 +2233,9 @@ async fn review_cf_after_duty() -> anyhow::Result<()> {
 #[tokio::test]
 async fn review_cf_off_refusals() -> anyhow::Result<()> {
     Box::pin(review_cf_queue(9)).await
+}
+
+#[tokio::test]
+async fn review_cf_publication_pending() -> anyhow::Result<()> {
+    Box::pin(review_cf_queue(10)).await
 }
