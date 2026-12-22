@@ -617,7 +617,20 @@ impl Shared {
     async fn apply_card(&self, r: &mut Record) -> Result<(), IpcError> {
         r.card.state = match self.appointments.grant().apply(self, r).await? {
             Outcome::Applied => State::Applied,
-            Outcome::Superseded => State::Superseded,
+            Outcome::Superseded => {
+                if r.card.role == Role::Chair {
+                    // A failed display read must never reopen an obsolete write.
+                    r.card.chair_now =
+                        Some(match self.appointments.grant().snapshot(&r.card).await {
+                            Ok(now) => chair_now(self.locale, &now),
+                            Err(_) => self
+                                .locale
+                                .pick("无法核实现任主席。", "Could not verify the current chair.")
+                                .to_owned(),
+                        });
+                }
+                State::Superseded
+            }
             Outcome::Refused => State::GrantRefused,
             Outcome::Unknown => return Ok(()),
         };
@@ -704,7 +717,7 @@ impl Shared {
             if r.card.role == Role::Chair {
                 if r.before.as_ref() != Some(&now) {
                     r.card.state = State::Superseded;
-                    r.card.question = chair_question(self.locale, &r.card, &now);
+                    r.card.chair_now = Some(chair_now(self.locale, &now));
                     self.save_card(&r)?;
                     return Ok(vec![r.display(self.locale)]);
                 }
@@ -863,6 +876,7 @@ impl Shared {
             role,
             committees,
             question,
+            chair_now: None,
             quoted_alias: None,
             quoted_note: None,
             recent_refusal: recent,
@@ -926,6 +940,16 @@ impl Authority {
             }
             _ => None,
         }
+    }
+}
+
+fn chair_now(l: Locale, now: &Expected) -> String {
+    match &now.chair {
+        Some(chair) => l.pick(
+            format!("现任主席为 {chair}"),
+            format!("Current chair is {chair}"),
+        ),
+        None => l.pick("目前无主席", "No chair now").to_owned(),
     }
 }
 

@@ -128,9 +128,9 @@ pub(super) async fn inbox(
             },
         )
         .await
-        .unwrap_or_default()
+        .ok()
     } else {
-        Vec::new()
+        Some(Vec::new())
     };
     let mut out = person::render_unified_inbox_with_appointments(
         person::UnifiedInbox {
@@ -148,7 +148,7 @@ pub(super) async fn inbox(
             verbose,
             terminal,
         },
-        &appointments,
+        appointments.as_deref(),
     );
     if matches!(
         filter,

@@ -449,15 +449,15 @@ fn section_action(
 /// acceptance, unread updates; then My Commissions (what the person
 /// sponsored that is in none of them) and the agents' own threads.
 pub fn render_unified_inbox(inbox: UnifiedInbox<'_>, view: InboxView<'_>) -> String {
-    render_unified_inbox_with_appointments(inbox, view, &[])
+    render_unified_inbox_with_appointments(inbox, view, Some(&[]))
 }
 
 /// Include the private cards in the authorization count before deciding
-/// whether the Speaker has an empty inbox.
+/// whether the Speaker has an empty inbox. None means the read failed.
 pub fn render_unified_inbox_with_appointments(
     inbox: UnifiedInbox<'_>,
     view: InboxView<'_>,
-    appointments: &[crate::ipc::AppointmentCard],
+    appointments: Option<&[crate::ipc::AppointmentCard]>,
 ) -> String {
     let UnifiedInbox {
         reply,
@@ -565,6 +565,13 @@ pub fn render_unified_inbox_with_appointments(
                 }
             }
             InboxSection::Authorization => {
+                if appointments.is_none() {
+                    sections.push(locale.pick(
+                        "无法读取任命申请。请运行 senate appointment list 重试。",
+                        "Could not read appointment requests. Retry with senate appointment list.",
+                    ).to_owned());
+                }
+                let appointments = appointments.unwrap_or_default();
                 n += docket_count + appointments.len();
                 for card in appointments {
                     let state = if card.state == crate::ipc::AppointmentState::Approved {

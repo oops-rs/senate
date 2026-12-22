@@ -399,6 +399,7 @@ fn appointment_alone_counts_as_one_authorization() {
         role: crate::ipc::AppointmentRole::Chair,
         committees: vec!["payments".parse().unwrap()],
         question: "Allow worker to chair payments?".into(),
+        chair_now: None,
         quoted_alias: Some("Session’s chosen name “reviewer”".into()),
         quoted_note: None,
         recent_refusal: false,
@@ -409,24 +410,30 @@ fn appointment_alone_counts_as_one_authorization() {
         retry_allowed_by: None,
     };
     for filter in [InboxViewFilter::Approvals, InboxViewFilter::All] {
-        let out = render_unified_inbox_with_appointments(
-            UnifiedInbox {
-                reply: &f.reply,
-                approvals: &[],
-                prompts: &[],
-                docket: None,
-                docket_has_items: false,
-            },
-            InboxView {
-                filter,
-                all: false,
-                locale: Locale::En,
-                aliases: None,
-                verbose: false,
-                terminal: None,
-            },
-            std::slice::from_ref(&card),
-        );
+        let render = |cards| {
+            render_unified_inbox_with_appointments(
+                UnifiedInbox {
+                    reply: &f.reply,
+                    approvals: &[],
+                    prompts: &[],
+                    docket: None,
+                    docket_has_items: false,
+                },
+                InboxView {
+                    filter,
+                    all: false,
+                    locale: Locale::En,
+                    aliases: None,
+                    verbose: false,
+                    terminal: None,
+                },
+                cards,
+            )
+        };
+        let unavailable = render(None);
+        assert!(unavailable.contains("Could not read appointment requests"));
+        assert!(!unavailable.contains("Nothing waits"));
+        let out = render(Some(std::slice::from_ref(&card)));
         assert!(
             out.contains("(1)") && out.contains("reviewer") && out.contains(&card.question),
             "{out}"

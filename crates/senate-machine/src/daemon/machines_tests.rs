@@ -4417,3 +4417,62 @@ async fn appointment_node_person_preserves_presence() {
         }
     }
 }
+
+#[tokio::test]
+async fn appointment_node_lost_reply_points_to_the_committed_decision() {
+    use super::super::appointments::tests::{ask, disconnect_after_decision, enable_fake};
+    use ipc::{AppointmentCard, AppointmentDecision as D, AppointmentState};
+    senate_keystore::keychain::use_fake();
+    for checked in [true, false] {
+        let hub = Hub::with_presence(None, checked).await;
+        let release = disconnect_after_decision(&hub.front, hub._stop.clone());
+        let dir = tempfile::tempdir().unwrap();
+        let (laptop, link, _stop) = node_daemon(&hub, dir.path()).await;
+        enable_fake(&laptop);
+        hub.until("online", |h| h.front.machines().online("laptop"))
+            .await;
+        until_linked(&link, true).await;
+        local_session(&laptop, "run");
+        let incarnation = laptop
+            .primary()
+            .store
+            .session("run")
+            .unwrap()
+            .unwrap()
+            .incarnation;
+        let reply = link
+            .call(
+                &Request::AppointmentRelay {
+                    session_id: "run".into(),
+                    incarnation,
+                    action: ask(),
+                },
+                true,
+            )
+            .await;
+        let id = serde_json::from_value::<Vec<AppointmentCard>>(reply.result.unwrap())
+            .unwrap()
+            .remove(0)
+            .id;
+        let req = Request::AppointmentDesk {
+            decision: D::Approve { id: id.clone() },
+        };
+        let answer = within(USER_VERIFIED.scope(checked, link.call(&req, false))).await;
+        release.notify_one();
+        let error = answer.error.unwrap();
+        assert_eq!(error.code, codes::APPOINTMENT_UNKNOWN);
+        assert!(
+            error
+                .message
+                .contains(&format!("senate appointment show {id}"))
+        );
+        assert!(error.message.contains("may have been recorded"));
+        assert!(!error.message.contains("not sent"));
+        let saved = hub.front.primary().store.appointment(&id).unwrap().unwrap();
+        assert_eq!(saved.card.state, AppointmentState::Approved);
+        until_linked(&link, false).await;
+        let offline = link.call(&req, false).await.error.unwrap();
+        assert_eq!(offline.code, codes::MACHINE_OFFLINE);
+        assert!(offline.message.contains("not sent"));
+    }
+}

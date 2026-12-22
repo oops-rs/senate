@@ -9,6 +9,7 @@ struct Ledger {
     ai: bool,
     lost: bool,
     interrupted: bool,
+    drop_reply: Option<(tokio::sync::watch::Sender<bool>, Arc<tokio::sync::Notify>)>,
     removed: bool,
     unseated: bool,
     ended: bool,
@@ -64,6 +65,12 @@ impl AppointmentGrant for Fake {
         })
     }
     async fn begin(&self, _: &Shared, r: &Record) -> Result<Box<dyn Attempt>, IpcError> {
+        let disconnect = lock(&self.0).drop_reply.take();
+        if let Some((stop, release)) = disconnect {
+            stop.send(true).unwrap();
+            release.notified().await;
+            return Err(IpcError::internal("interrupted"));
+        }
         let db = lock(&self.0);
         if db.interrupted {
             return Err(IpcError::internal("interrupted"));
@@ -401,6 +408,17 @@ async fn an_intervening_change_supersedes_the_unapplied_request() {
     lock(&fake.0).interrupted = false;
     s.recover_appointments().await.unwrap();
     assert_eq!(s.record(&c.id).unwrap().card.state, State::Superseded);
+    let shown = one(
+        &s,
+        &local_person(true),
+        Action::Desk {
+            decision: Decision::Show { id: c.id },
+        },
+    )
+    .await;
+    assert_eq!(shown.question, c.question);
+    assert_eq!(shown.chair_now.as_deref(), Some("Current chair is another"));
+    assert!(shown.decided_by.is_some());
     assert!(lock(&fake.0).applied.is_empty())
 }
 
@@ -630,7 +648,11 @@ async fn chair_change_since_display_invalidates_approval() {
     let result = one(&s, &local_person(true), answer(&c, true)).await;
     assert_eq!(result.state, State::Superseded);
     assert!(c.question.contains("replaces previous"));
-    assert!(result.question.contains("successor"));
+    assert_eq!(result.question, c.question);
+    assert_eq!(
+        result.chair_now.as_deref(),
+        Some("Current chair is successor")
+    );
     assert!(result.decided_by.is_none());
     assert!(lock(&fake.0).applied.is_empty());
 }
@@ -819,4 +841,28 @@ fn old_person_decision_has_no_invented_machine() {
             ..
         }
     ));
+}
+
+pub(in crate::daemon) fn disconnect_after_decision(
+    front: &Front,
+    stop: tokio::sync::watch::Sender<bool>,
+) -> Arc<tokio::sync::Notify> {
+    let release = Arc::new(tokio::sync::Notify::new());
+    let fake = Fake::default();
+    lock(&fake.0).drop_reply = Some((stop, release.clone()));
+    enable(front, fake);
+    release
+}
+
+#[tokio::test]
+async fn reregistration_before_the_sweep_keeps_the_same_conversation() {
+    let dir = tempfile::tempdir().unwrap();
+    let (s, who) = setup(&dir, Fake::default()).await;
+    let c = one(&s, &who, ask()).await;
+    s.store
+        .set_session_state("run", SessionState::Ended)
+        .unwrap();
+    let resumed = session(&s, "run", "worker");
+    s.recover_appointments().await.unwrap();
+    assert_eq!(one(&s, &resumed, ask()).await, c);
 }

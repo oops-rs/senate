@@ -28,7 +28,9 @@ for refusal blocks. A live call also requires the current process generation.
 The Speaker can approve and apply while the requester sleeps, pauses or
 restarts. A reported end, explicit stop, deleted session or lost seat closes
 the request. Disconnection alone leaves it pending until the node answers
-again or the request expires.
+again or the request expires. If the same session ID, senator and device
+register again before the next sweep observes an end, the conversation
+keeps its request, while a lasting end closes the card.
 
 Poll `senate appointment status ID` or `appointment(action="status", id=…)`
 as the originating session. The current AI Speaker uses `appointment` with
@@ -53,11 +55,14 @@ sweep checks liveness independently of polling. Refresh on desk changes
 mutation return a one-element list with the authoritative `AppointmentView`.
 If a visible card leaves the list, dismiss the prompt and use Show to
 display the recorded outcome. Never infer a win from the button tapped.
+If the connection breaks after sending a decision, the result may already
+be recorded. Run `senate appointment show ID` with the same request ID or
+call `Show` when reconnected. An unavailable list leaves the inbox incomplete.
 
 Render `question` verbatim in plain text. A chair question shows the
-incumbent or vacancy. If the appointment changed since display, approval
-returns `Superseded` with the new chair or vacancy in the question and no
-decision. Display `quoted_alias` and `quoted_note` separately as plain text
+incumbent or vacancy as originally shown. If the chair changes before
+approval or before writing, show `chair_now` beside the unchanged question
+on the `Superseded` card. Only the second case has a recorded decision. Display `quoted_alias` and `quoted_note` separately as plain text
 without interpreting Markdown, escapes or links. Both include localized
 labels identifying the session as the author. Show
 `recent_refusal` as a warning. Only `Open` has approve and refuse buttons.

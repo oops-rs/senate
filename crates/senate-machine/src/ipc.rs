@@ -287,6 +287,7 @@ pub(crate) const SESSION_DROP_SETTLE: Duration = Duration::from_secs(120);
 
 /// Error codes.
 pub mod codes {
+    pub const APPOINTMENT_UNKNOWN: &str = "appointment_unknown";
     pub const HANDOVER_UNKNOWN: &str = "handover_unknown";
     pub const HANDOVER_CONFLICT: &str = "handover_conflict";
     pub const HANDOVER_REFUSED: &str = "handover_refused";
@@ -5559,9 +5560,14 @@ impl IpcClient {
             *written = true;
             self.read_reply().await
         };
-        tokio::time::timeout(timeout, exchange)
+        let result = tokio::time::timeout(timeout, exchange)
             .await
-            .map_err(|_| ClientError::Timeout)?
+            .unwrap_or(Err(ClientError::Timeout));
+        if *written {
+            result.map_err(|e| request.appointment_transport_error(e))
+        } else {
+            result
+        }
     }
 
     async fn read_reply<T: DeserializeOwned>(&mut self) -> Result<T, ClientError> {

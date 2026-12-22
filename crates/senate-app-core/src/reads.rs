@@ -669,6 +669,8 @@ pub struct AppointmentView {
     pub chair: bool,
     pub committees: Vec<String>,
     pub question: String,
+    /// Separate from the original question when a chair change supersedes it.
+    pub chair_now: Option<String>,
     pub quoted_alias: Option<String>,
     pub quoted_note: Option<String>,
     pub recent_refusal: bool,
@@ -700,6 +702,7 @@ impl From<senate_machine::ipc::AppointmentCard> for AppointmentView {
             chair: c.role == senate_machine::ipc::AppointmentRole::Chair,
             committees: c.committees.into_iter().map(|c| c.to_string()).collect(),
             question: c.question,
+            chair_now: c.chair_now,
             quoted_alias: c.quoted_alias,
             quoted_note: c.quoted_note,
             recent_refusal: c.recent_refusal,

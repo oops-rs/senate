@@ -79,6 +79,8 @@ pub struct AppointmentCard {
     pub committees: Vec<CommitteeId>,
     /// Plain text. Never concatenate a note into this prompt.
     pub question: String,
+    /// Separate from the original question when a chair change supersedes it.
+    pub chair_now: Option<String>,
     pub quoted_alias: Option<String>,
     pub quoted_note: Option<String>,
     pub recent_refusal: bool,
@@ -87,4 +89,95 @@ pub struct AppointmentCard {
     pub decided_by: Option<AppointmentActor>,
     pub decided_at: Option<DateTime<Utc>>,
     pub retry_allowed_by: Option<AppointmentActor>,
+}
+
+impl Request {
+    pub(crate) fn appointment_decision_id(&self) -> Option<&EventId> {
+        use AppointmentAction::Desk;
+        use AppointmentDecision::*;
+        let decision = match self {
+            Self::AppointmentDesk { decision }
+            | Self::Appointment {
+                action: Desk { decision },
+                ..
+            }
+            | Self::AppointmentRelay {
+                action: Desk { decision },
+                ..
+            } => decision,
+            _ => return None,
+        };
+        match decision {
+            Approve { id } | Refuse { id } | AllowRetry { id } => Some(id),
+            List | Show { .. } => None,
+        }
+    }
+
+    /// Once a decision could have reached the writer, only a lookup
+    /// can tell the caller whether it won.
+    pub(crate) fn appointment_unknown(&self) -> Option<IpcError> {
+        let id = self.appointment_decision_id()?;
+        Some(IpcError::new(
+            codes::APPOINTMENT_UNKNOWN,
+            format!(
+                "The decision may have been recorded. Check with `senate appointment show {id}`. / 答复可能已记录。请运行 `senate appointment show {id}` 核对。"
+            ),
+        ))
+    }
+
+    pub fn appointment_transport_error(&self, error: ClientError) -> ClientError {
+        if matches!(error, ClientError::Remote(_)) {
+            return error;
+        }
+        self.appointment_unknown()
+            .map_or(error, ClientError::Remote)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn only_uncertain_writes_need_a_decision_lookup() {
+        let id = EventId::new();
+        for decision in [
+            AppointmentDecision::Approve { id: id.clone() },
+            AppointmentDecision::Refuse { id: id.clone() },
+            AppointmentDecision::AllowRetry { id: id.clone() },
+        ] {
+            for req in [
+                Request::AppointmentDesk {
+                    decision: decision.clone(),
+                },
+                Request::Appointment {
+                    session: SessionSelector::default(),
+                    action: AppointmentAction::Desk {
+                        decision: decision.clone(),
+                    },
+                },
+                Request::AppointmentRelay {
+                    session_id: "run".into(),
+                    incarnation: 7,
+                    action: AppointmentAction::Desk { decision },
+                },
+            ] {
+                let err = req.appointment_transport_error(ClientError::Timeout);
+                assert!(
+                    err.to_string()
+                        .contains(&format!("senate appointment show {id}"))
+                );
+                let refused = ClientError::Remote(IpcError::bad_request("blocked"));
+                assert!(
+                    matches!(req.appointment_transport_error(refused),ClientError::Remote(e) if e.message=="blocked")
+                );
+            }
+        }
+        let read = Request::AppointmentDesk {
+            decision: AppointmentDecision::Show { id },
+        };
+        assert!(matches!(
+            read.appointment_transport_error(ClientError::Timeout),
+            ClientError::Timeout
+        ));
+    }
 }
