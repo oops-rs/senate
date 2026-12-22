@@ -4291,6 +4291,7 @@ impl Store {
         let mut query = conn.prepare_cached(
             "SELECT COALESCE(joined_committee,inferred_committee),agent,host_id
              FROM sessions s WHERE host_id IS NOT NULL AND state != 'ended'
+             AND NOT EXISTS (SELECT 1 FROM hosted_paused p WHERE p.sleep_session=s.session_id AND p.phase='failed')
              AND COALESCE(joined_committee,inferred_committee) IS NOT NULL
              AND NOT EXISTS (SELECT 1 FROM hosted_native_seats n WHERE n.session_id=s.session_id AND n.retired=1)"
         )?;

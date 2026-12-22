@@ -235,7 +235,7 @@ nonisolated final class FakeCore: AppCoreProtocol, @unchecked Sendable {
     func newDeskActionId() -> String { lock.withLock { actionIds += 1; return "id-\(actionIds)" } }
     /// What `decideExecution` throws next instead of deciding.
     var failExecution: CoreError?
-    func decideExecution(committee: String, root: UInt64, id: String, refuse: Bool, userVerified: Bool) async throws -> ExecutionOutcome {
+    func decideExecution(committee: String, root: UInt64, id: String, refuse: Bool, reviewed: ExecutionReview?, userVerified: Bool) async throws -> ExecutionOutcome {
         record("decide-execution \(committee) \(root) \(id) \(refuse ? "refuse" : "authorize") verified=\(userVerified)")
         if let error = failExecution {
             failExecution = nil
@@ -485,13 +485,13 @@ struct SpeakerGateTests {
         var asked: [String] = []
         let (granted, core) = store(speaker: true) { asked.append($0) }
         core.failExecution = .Failed(message: "connection lost")
-        await granted.decideExecution(committee: "refund-v2", root: 300, refuse: false)
+        await granted.decideExecution(committee: "refund-v2", root: 300, refuse: false, reviewed: ExecutionReview(event: "fixture", chair: nil))
         #expect(granted.banner == "connection lost")
-        await granted.decideExecution(committee: "refund-v2", root: 300, refuse: false)
+        await granted.decideExecution(committee: "refund-v2", root: 300, refuse: false, reviewed: ExecutionReview(event: "fixture", chair: nil))
         core.failExecution = .Stale(message: "Request #310 was already authorized.")
-        await granted.decideExecution(committee: "refund-v2", root: 310, refuse: true)
+        await granted.decideExecution(committee: "refund-v2", root: 310, refuse: true, reviewed: ExecutionReview(event: "fixture", chair: nil))
         #expect(granted.banner == "Request #310 was already authorized.")
-        await granted.decideExecution(committee: "refund-v2", root: 310, refuse: true)
+        await granted.decideExecution(committee: "refund-v2", root: 310, refuse: true, reviewed: ExecutionReview(event: "fixture", chair: nil))
         #expect(core.calls.filter { $0.hasPrefix("decide-execution") } == [
             "decide-execution refund-v2 300 id-1 authorize verified=true",
             "decide-execution refund-v2 300 id-1 authorize verified=true",
@@ -502,12 +502,12 @@ struct SpeakerGateTests {
 
         var neverAsked = true
         let (ungranted, ungrantedCore) = store(speaker: false) { _ in neverAsked = false }
-        await ungranted.decideExecution(committee: "refund-v2", root: 300, refuse: false)
+        await ungranted.decideExecution(committee: "refund-v2", root: 300, refuse: false, reviewed: ExecutionReview(event: "fixture", chair: nil))
         #expect(neverAsked)
         #expect(ungrantedCore.calls.isEmpty)
 
         let (declined, declinedCore) = store(speaker: true) { _ in throw Refused() }
-        await declined.decideExecution(committee: "refund-v2", root: 300, refuse: false)
+        await declined.decideExecution(committee: "refund-v2", root: 300, refuse: false, reviewed: ExecutionReview(event: "fixture", chair: nil))
         #expect(!declinedCore.calls.contains { $0.hasPrefix("decide-execution") })
         #expect(ExecutionState.pending.label != "execution.state.pending", "the card's words are in the catalog")
     }

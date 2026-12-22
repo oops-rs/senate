@@ -2575,13 +2575,27 @@ async fn the_person_authorizes_or_refuses_a_pending_request_once() {
     // Authorize, then the same decision retried with the same id.
     let id = core.new_desk_action_id();
     let first = core
-        .decide_execution(committee.clone(), 300, id.clone(), false, false)
+        .decide_execution(
+            committee.clone(),
+            300,
+            id.clone(),
+            false,
+            Some(request.reviewed.clone()),
+            false,
+        )
         .await
         .unwrap();
     assert_eq!(first.state, ExecutionState::Authorized);
     assert!(!first.duplicate);
     let again = core
-        .decide_execution(committee.clone(), 300, id.clone(), false, false)
+        .decide_execution(
+            committee.clone(),
+            300,
+            id.clone(),
+            false,
+            Some(request.reviewed.clone()),
+            false,
+        )
         .await
         .unwrap();
     assert_eq!(again.seq, first.seq, "a retry is the same decision");
@@ -2621,6 +2635,7 @@ async fn the_person_authorizes_or_refuses_a_pending_request_once() {
             300,
             core.new_desk_action_id(),
             true,
+            None,
             false,
         )
         .await
@@ -2638,6 +2653,14 @@ async fn the_person_authorizes_or_refuses_a_pending_request_once() {
             340,
             core.new_desk_action_id(),
             false,
+            Some(
+                core.thread(committee.clone(), 340)
+                    .await
+                    .unwrap()
+                    .execution
+                    .unwrap()
+                    .reviewed,
+            ),
             false,
         )
         .await
@@ -2652,7 +2675,7 @@ async fn the_person_authorizes_or_refuses_a_pending_request_once() {
     daemon.stop();
     let id = core.new_desk_action_id();
     let offline = core
-        .decide_execution(committee.clone(), 310, id.clone(), true, false)
+        .decide_execution(committee.clone(), 310, id.clone(), true, None, false)
         .await
         .unwrap_err();
     assert!(matches!(offline, CoreError::Failed { .. }), "{offline:?}");
@@ -2660,7 +2683,7 @@ async fn the_person_authorizes_or_refuses_a_pending_request_once() {
     let refused = tokio::time::timeout(Duration::from_secs(10), async {
         loop {
             match core
-                .decide_execution(committee.clone(), 310, id.clone(), true, false)
+                .decide_execution(committee.clone(), 310, id.clone(), true, None, false)
                 .await
             {
                 Ok(outcome) => break outcome,

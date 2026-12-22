@@ -16,14 +16,14 @@ final class ExecutionDecisions {
     /// elsewhere), the id is dropped; any other failure keeps it for the
     /// retry.
     func decide(
-        _ core: any AppCoreProtocol, committee: String, root: UInt64, refuse: Bool, userVerified: Bool
+        _ core: any AppCoreProtocol, committee: String, root: UInt64, refuse: Bool, reviewed: ExecutionReview?, userVerified: Bool
     ) async throws -> ExecutionOutcome {
         let key = "\(committee):\(root):\(refuse)"
         let id = ids[key] ?? core.newDeskActionId()
         ids[key] = id
         do {
             let outcome = try await core.decideExecution(
-                committee: committee, root: root, id: id, refuse: refuse, userVerified: userVerified)
+                committee: committee, root: root, id: id, refuse: refuse, reviewed: reviewed, userVerified: userVerified)
             ids[key] = nil
             return outcome
         } catch CoreError.Stale(let message) {

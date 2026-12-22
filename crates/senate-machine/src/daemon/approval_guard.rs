@@ -1414,25 +1414,25 @@ impl Front {
         // The confirmation ticket owns the complete original request. Also
         // pin the log event in case the server changes while the sheet is open.
         let reviewed_task = if let Request::ThreadMutate {
+            reviewed,
             committee,
             thread,
             operation: senate_core::api::ThreadOperation::Authorize { refuse: false },
             ..
         } = &request
         {
-            let task = match self.primary().fetch_event(committee, *thread).await {
+            let task = match self
+                .primary()
+                .checked_task(committee, *thread, reviewed.as_ref())
+                .await
+            {
                 Ok(task) => task,
                 Err(error) => return Reply::err(error),
             };
-            let summary: String = task
-                .body
-                .split_whitespace()
-                .collect::<Vec<_>>()
-                .join(" ")
-                .chars()
-                .take(120)
-                .collect();
-            reason = format!("{reason} — {summary:?}");
+            reason = format!(
+                "{reason} {}",
+                ipc::review_summary(&task, self.primary().locale)
+            );
             grant_detail = Some(format!(
                 "{committee} #{thread} · {} → {:?}\n{}",
                 task.from, task.to, task.body
@@ -3474,6 +3474,7 @@ mod tests {
         use senate_core::api::ThreadOperation;
 
         let forward = |session, authorize| Request::ThreadMutate {
+            reviewed: None,
             session,
             committee: CommitteeId::new("office").unwrap(),
             thread: Seq(1),
@@ -3486,6 +3487,7 @@ mod tests {
         };
 
         let revoke = Request::ThreadMutate {
+            reviewed: None,
             session: SessionSelector::default(),
             committee: CommitteeId::new("office").unwrap(),
             thread: Seq(1),

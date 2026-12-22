@@ -771,6 +771,7 @@ async fn handoff_comment_then_normal_close_is_not_a_refusal() {
         there(),
         root,
         EventId::new(),
+        None,
         api::ThreadOperation::Close {
             hold: false,
             decision: None,
@@ -864,6 +865,7 @@ async fn handoff_review_assigned_waiting() {
         there(),
         root,
         EventId::new(),
+        None,
         api::ThreadOperation::Assign {
             to: "senator::worker".parse().unwrap(),
         },
@@ -951,12 +953,14 @@ async fn handoff_person_approval_and_chair_acceptance_are_independent() -> anyho
     s.on_send(&caller("lead"), ask("review")).await?;
     let root = received(s).await;
     let person = SessionSelector::default();
+    let shown = s.fetch_event(&there(), root).await?;
     let approve = || {
         s.on_thread_mutate(
             &person,
             there(),
             root,
             EventId::new(),
+            Some(ipc::ReviewedTask::of(&shown)),
             senate_core::api::ThreadOperation::Authorize { refuse: false },
         )
     };

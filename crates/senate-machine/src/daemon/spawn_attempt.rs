@@ -312,7 +312,13 @@ impl Shared {
             _ => return Err(spawn_outcome_unknown(&attempt.id, "missing worker binding")),
         };
         let paths = Paths::new(&self.home);
-        let live = if let Some(host) = self
+        let phase = self
+            .store
+            .sleeping_phase(&reply.session_id)
+            .map_err(internal)?;
+        let live = if phase == Some(ipc::Hibernation::Failed) {
+            false
+        } else if let Some(host) = self
             .store
             .session_host(&reply.session_id)
             .map_err(internal)?
@@ -328,14 +334,10 @@ impl Shared {
                     "Worker publication pending / 正在等待执行者完成登记",
                 ));
             }
-            running
+            running || phase.is_some()
         } else {
-            false
-        } || self
-            .store
-            .sleeping_phase(&reply.session_id)
-            .map_err(internal)?
-            .is_some();
+            phase.is_some()
+        };
         if !live {
             if let Some(id) = &attempt.record.task
                 && reply.request.is_none()

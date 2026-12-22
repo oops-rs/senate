@@ -158,7 +158,7 @@ struct ThreadDetailView: View {
                 enabled: store.canSpeak,
                 decide: { refuse in
                     Task {
-                        await store.decideExecution(committee: ref.committee, root: ref.root, refuse: refuse)
+                        await store.decideExecution(committee: ref.committee, root: ref.root, refuse: refuse, reviewed: request.reviewed)
                         await load()
                     }
                 },

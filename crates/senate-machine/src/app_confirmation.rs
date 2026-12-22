@@ -2877,6 +2877,7 @@ mod tests {
     #[test]
     fn approve_only_one_task() {
         let request = Request::ThreadMutate {
+            reviewed: None,
             session: Default::default(),
             committee: "test".parse().unwrap(),
             thread: senate_core::Seq(21),

@@ -330,10 +330,37 @@ fn mutate(at: ThreadAt, operation: ThreadOperation, output: Output) -> anyhow::R
                 .or_else(|| caller.as_ref()?.committee.clone()),
         )
         .await?;
+        let session = caller.map(|caller| caller.selector()).unwrap_or_default();
+        let reviewed = if matches!(operation, ThreadOperation::Authorize { refuse: false }) {
+            let reply: ipc::ThreadReply = daemon_call(
+                &paths,
+                &Request::Thread {
+                    session: session.clone(),
+                    committee: Some(committee.clone()),
+                    thread: Seq(at.seq),
+                    mark_seen: false,
+                },
+            )
+            .await?;
+            let root = reply
+                .events
+                .iter()
+                .find(|e| e.seq == Seq(at.seq) && e.thread.is_none())
+                .ok_or_else(|| anyhow::anyhow!("Review the thread root / 请核对原始请求"))?;
+            eprintln!(
+                "{committee} #{} {}",
+                root.seq,
+                ipc::review_summary(root, locale)
+            );
+            Some(ipc::ReviewedTask::of(root))
+        } else {
+            None
+        };
         daemon_call(
             &paths,
             &Request::ThreadMutate {
-                session: caller.map(|caller| caller.selector()).unwrap_or_default(),
+                reviewed,
+                session,
                 committee,
                 thread: Seq(at.seq),
                 id: EventId::new(),

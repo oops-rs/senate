@@ -1225,6 +1225,7 @@ fn handle(world: &Mutex<World>, events: &broadcast::Sender<WatchEvent>, request:
             committee: c,
             thread,
             id,
+            reviewed,
             operation: senate_core::api::ThreadOperation::Authorize { refuse },
         } if c == committee() && w.execution.contains_key(&thread.0) => {
             assert_eq!(
@@ -1234,6 +1235,12 @@ fn handle(world: &Mutex<World>, events: &broadcast::Sender<WatchEvent>, request:
             );
             if let Some(posted) = w.execution_receipts.get(&id) {
                 return Reply::ok(posted);
+            }
+            if !refuse {
+                assert_eq!(
+                    reviewed.as_ref().unwrap().event,
+                    w.execution[&thread.0][0].id
+                );
             }
             match decide_execution(w.execution.get_mut(&thread.0).unwrap(), refuse) {
                 Ok(posted) => {

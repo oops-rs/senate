@@ -872,8 +872,8 @@ impl Shared {
                 reason,
                 id,
             } => wrap(on_heap(|| self.on_escalate(&session, thread, to, reason, id)).await),
-            Request::ThreadMutate { session, committee, thread, id, operation } => {
-                wrap(on_heap(|| self.on_thread_mutate(&session, committee, thread, id, operation)).await)
+            Request::ThreadMutate { session, committee, thread, id, reviewed, operation } => {
+                wrap(on_heap(|| self.on_thread_mutate(&session, committee, thread, id, reviewed, operation)).await)
             }
             Request::Take {
                 session,

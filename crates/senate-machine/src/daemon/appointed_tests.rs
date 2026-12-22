@@ -2083,7 +2083,7 @@ async fn review_cf_queue(case: u8) -> anyhow::Result<()> {
         Box::pin(appoint(s, "lead")).await;
     }
     let db = rusqlite::Connection::open(Paths::new(dir.path()).state_db())?;
-    if matches!(case, 5 | 10..=12) {
+    if matches!(case, 5 | 10..=13) {
         db.execute_batch("CREATE TRIGGER stop_before_created BEFORE UPDATE ON spawn_attempts WHEN NEW.record LIKE '%Created%' BEGIN SELECT RAISE(ABORT,'interrupted'); END;")?;
     }
     drop(held);
@@ -2121,7 +2121,7 @@ async fn review_cf_queue(case: u8) -> anyhow::Result<()> {
         Box::pin(appoint(s, "next")).await;
         Box::pin(appoint(s, "lead")).await;
     }
-    if case == 11 {
+    if matches!(case, 11 | 13) {
         db.execute_batch("DROP TRIGGER stop_before_created;")?;
         let (session, host) = s.store.hosted_sessions()?.pop().unwrap();
         assert!(s.store.has_spawn_followup(&session.session_id)?);
@@ -2129,10 +2129,14 @@ async fn review_cf_queue(case: u8) -> anyhow::Result<()> {
         assert!(s.store.claim_hibernation(&session, &host, false)?);
         let pause = s.store.paused(&session.agent)?.unwrap();
         s.store.mark_host_gone(&session.session_id, &host)?;
-        assert!(
-            s.store
-                .transition_sleep(&pause, Some(ipc::Hibernation::Hibernated))?
-        );
+        assert!(s.store.transition_sleep(
+            &pause,
+            Some(if case == 13 {
+                ipc::Hibernation::Failed
+            } else {
+                ipc::Hibernation::Hibernated
+            })
+        )?);
         Box::pin(s.resume_followups()).await?;
     }
     if case == 12 {
@@ -2181,12 +2185,18 @@ async fn review_cf_queue(case: u8) -> anyhow::Result<()> {
         .iter()
         .filter_map(|v| v["body"].as_str())
         .collect();
-    if case == 5 {
-        assert!(
+    if matches!(case, 5 | 13) {
+        assert_eq!(
             bodies
                 .iter()
-                .any(|b| b.contains("stopped before its first task"))
+                .filter(|b| b.contains("stopped before its first task"))
+                .count(),
+            1
         );
+        if case == 13 {
+            assert!(s.store.worker_hosts()?.is_empty());
+            assert!(s.store.due_followup(&id)?.is_none());
+        }
         assert!(!bodies.contains(&"plain-task"));
         let retry =
             Box::pin(s.on_spawn_attempt(&selector, Some(&caller), input.clone(), &id)).await?;
@@ -2290,6 +2300,7 @@ async fn one_person_decision_covers_only_one_request_in_both_modes() -> anyhow::
                 project(),
                 root.seq,
                 EventId::new(),
+                Some(ipc::ReviewedTask::of(&root)),
                 senate_core::api::ThreadOperation::Authorize { refuse: false },
             )
             .await?;
@@ -2355,21 +2366,61 @@ async fn single_task_approval_from_mac_paired_app_and_compute_node() -> anyhow::
         }
         let hub = Arc::new(front);
         let (node, _stop) = paired(&server, hub.clone(), dir.path()).await?;
+        let s = hub.primary();
+        server
+            .admin()
+            .unwrap()
+            .set_chair(&project(), agent("lead"))
+            .await?;
+        let mandate = s
+            .api
+            .append(
+                &NewEvent::new(
+                    project(),
+                    Kind::Request,
+                    Address::senator(&agent("lead")),
+                    "review",
+                )
+                .to(Address::senator(&agent("lead"))),
+            )
+            .await?
+            .event;
+        let shown = ipc::ReviewedTask::of(&mandate);
+        assert_eq!(shown.chair, Some(agent("lead")));
+        server
+            .admin()
+            .unwrap()
+            .set_chair(&project(), agent("next"))
+            .await?;
         for (machine, remote) in [(&hub, false), (&hub, true), (&node, false)] {
             let root = hub.primary().api.append(&assignment()).await?.event;
-            let request = Request::ThreadMutate {
+            let request = |thread, reviewed| Request::ThreadMutate {
+                reviewed,
                 session: SessionSelector::default(),
                 committee: project(),
-                thread: root.seq,
+                thread,
                 id: EventId::new(),
                 operation: senate_core::api::ThreadOperation::Authorize { refuse: false },
             };
-            let reply = if remote {
-                Box::pin(machine.remote_app_call(request, true, "paired")).await
-            } else {
-                let confirmed = machine.app_confirmations.accept_signed_app(request);
-                Box::pin(machine.dispatch_app_confirmation(confirmed, None, true)).await
+            let send = |request| async move {
+                if remote {
+                    Box::pin(machine.remote_app_call(request, true, "paired")).await
+                } else {
+                    let confirmed = machine.app_confirmations.accept_signed_app(request);
+                    Box::pin(machine.dispatch_app_confirmation(confirmed, None, true)).await
+                }
             };
+            let mut changed = ipc::ReviewedTask::of(&root);
+            changed.event = EventId::new();
+            for (seq, review) in [
+                (root.seq, None),
+                (root.seq, Some(changed)),
+                (mandate.seq, Some(shown.clone())),
+            ] {
+                let stale = send(request(seq, review)).await;
+                assert_eq!(stale.error.unwrap().code, codes::CONFIRMATION_STALE);
+            }
+            let reply = send(request(root.seq, Some(ipc::ReviewedTask::of(&root)))).await;
             assert!(reply.ok, "{:?}", reply.error);
             let posted: ipc::Posted = serde_json::from_value(reply.result.unwrap())?;
             let event = hub.primary().fetch_event(&project(), posted.seq).await?;
@@ -2384,4 +2435,9 @@ async fn single_task_approval_from_mac_paired_app_and_compute_node() -> anyhow::
         server.shutdown().await?;
     }
     Ok(())
+}
+
+#[tokio::test]
+async fn failed_sleep_stops_followup_and_notifies_once() -> anyhow::Result<()> {
+    Box::pin(review_cf_queue(13)).await
 }

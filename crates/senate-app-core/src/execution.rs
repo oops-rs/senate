@@ -45,9 +45,16 @@ pub enum ExecutionState {
     Closed,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct ExecutionReview {
+    pub event: String,
+    pub chair: Option<String>,
+}
+
 /// A request to one senator, as the person decides on it.
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct ExecutionRequest {
+    pub reviewed: ExecutionReview,
     pub state: ExecutionState,
     /// What it asks to be done: its first line.
     pub scope: String,
@@ -151,7 +158,12 @@ pub(crate) fn request(
     } else {
         (ExecutionState::Pending, None)
     };
+    let reviewed = senate_machine::ipc::ReviewedTask::of(root);
     Some(ExecutionRequest {
+        reviewed: ExecutionReview {
+            event: reviewed.event.to_string(),
+            chair: reviewed.chair.map(|name| name.to_string()),
+        },
         state,
         scope: root
             .body
@@ -258,13 +270,31 @@ impl AppCore {
         root: u64,
         id: String,
         refuse: bool,
+        reviewed: Option<ExecutionReview>,
         user_verified: bool,
     ) -> Result<ExecutionOutcome, CoreError> {
         let committee = self.committee_id(&committee)?;
         let id = id.parse().map_err(|e| CoreError::Invalid {
             message: format!("id {id:?}: {e}"),
         })?;
+        let reviewed = if refuse {
+            None
+        } else {
+            let invalid = || CoreError::Stale {
+                message: "Review this task again / 请重新核对任务".into(),
+            };
+            let shown = reviewed.ok_or_else(invalid)?;
+            Some(senate_machine::ipc::ReviewedTask {
+                event: shown.event.parse().map_err(|_| invalid())?,
+                chair: shown
+                    .chair
+                    .map(|c| c.parse())
+                    .transpose()
+                    .map_err(|_| invalid())?,
+            })
+        };
         let request = Request::ThreadMutate {
+            reviewed,
             session: SessionSelector::default(),
             committee: committee.clone(),
             thread: Seq(root),

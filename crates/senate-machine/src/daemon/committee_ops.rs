@@ -1092,12 +1092,37 @@ impl Shared {
             .await
     }
 
+    pub(super) async fn checked_task(
+        &self,
+        committee: &CommitteeId,
+        thread: Seq,
+        reviewed: Option<&ipc::ReviewedTask>,
+    ) -> Result<Event, IpcError> {
+        let stale = || {
+            IpcError::new(
+                codes::CONFIRMATION_STALE,
+                "Review the task and recipient again / 请重新核对任务与接收方",
+            )
+        };
+        let reviewed = reviewed.ok_or_else(stale)?;
+        let task = self.fetch_event(committee, thread).await?;
+        if task.thread.is_some()
+            || &ipc::ReviewedTask::of(&task) != reviewed
+            || (reviewed.chair.is_some()
+                && self.verified_chair_info(committee).await?.chair != reviewed.chair)
+        {
+            return Err(stale());
+        }
+        Ok(task)
+    }
+
     pub(super) async fn on_thread_mutate(
         &self,
         selector: &SessionSelector,
         committee: CommitteeId,
         thread: Seq,
         id: EventId,
+        reviewed: Option<ipc::ReviewedTask>,
         operation: api::ThreadOperation,
     ) -> Result<Posted, IpcError> {
         if matches!(operation, api::ThreadOperation::Delegate { .. }) {
@@ -1122,6 +1147,10 @@ impl Shared {
             }
             Address::senator(&session.agent)
         };
+        if matches!(operation, api::ThreadOperation::Authorize { refuse: false }) {
+            self.checked_task(&committee, thread, reviewed.as_ref())
+                .await?;
+        }
         self.post(operation.append_command(committee, from, thread, id))
             .await
     }

@@ -2502,6 +2502,8 @@ pub enum Request {
         committee: CommitteeId,
         thread: Seq,
         id: EventId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reviewed: Option<ReviewedTask>,
         operation: senate_core::api::ThreadOperation,
     },
     Take {
@@ -6496,4 +6498,46 @@ mod delegation_wire_tests {
         .unwrap();
         assert_eq!(posted.seq, Seq(3));
     }
+}
+
+/// Identity of the task as it appeared at the point of review.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReviewedTask {
+    pub event: EventId,
+    pub chair: Option<SenatorName>,
+}
+impl ReviewedTask {
+    pub fn of(event: &Event) -> Self {
+        let chair = match event.to.as_slice() {
+            [to] if event.is_chair_discussion()
+                || senate_core::Handoff::of(event).is_some()
+                || to == &event.from =>
+            {
+                to.as_senator().cloned()
+            }
+            _ => None,
+        };
+        Self {
+            event: event.id.clone(),
+            chair,
+        }
+    }
+}
+
+pub fn review_summary(task: &Event, locale: Locale) -> String {
+    let summary = task.body.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut chars = summary.chars();
+    let summary: String = chars.by_ref().take(120).collect();
+    let cut = if chars.next().is_some() {
+        locale.pick("…（已截断）", "… (truncated)")
+    } else {
+        ""
+    };
+    let to = task
+        .to
+        .iter()
+        .map(Address::in_text)
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!("→ {to} — {summary:?}{cut}")
 }
