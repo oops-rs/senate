@@ -222,6 +222,7 @@ Connect your local coding agents to an existing team Senate:
    # Optional: cap Senate-hosted sessions (spawn/restore) on this machine.
    # Absent: no limit; 0 disables them.
    # hosted_session_limit = 4
+   # worker_limits = { west = 4, east = 12 }
 
    [local]
    speaker = "/acme::senator::alice"
@@ -536,3 +537,44 @@ Set `enabled = false` to skip a seat at the next daemon startup.
 Discovery seats check the card every 30 seconds. Direct endpoints receive a
 read-only `GetTask` liveness check for a fresh ID. A valid task-not-found or
 method-not-found response confirms that the endpoint is answering.
+
+## Committee worker limits
+
+The control plane normally admits eight running workers per committee across
+all its machines. A chair and desk secretaries are exempt. Scratch terminals,
+paused, hibernated and ended sessions take no place. A person can start a
+session even when all places are taken. It counts immediately, so the next
+queued worker waits until the count falls below the limit. The separate
+`hosted_session_limit` on each machine still applies. Restores requested by an agent also queue.
+Automatic resume and an already claimed standing order use their existing
+one-shot failure reporting if no worker place is available.
+
+The machine owner can set a positive limit per committee in the control
+plane's `senate.toml`. Use the top-level `worker_limits` example above and
+restart the daemon. Zero is invalid. Upgrade all nodes before relying on
+this limit. During disconnection a node cannot issue its own permits.
+The control plane keeps its last count. Before a paired node's first report,
+agent starts wait until the node reports or its owner retires it. To release a permanently retired
+node, stop its hosts, revoke its pairing and add its name to the top-level
+`retired_worker_nodes = ["old-laptop"]` on the control plane. Restart the
+daemon. This also removes that node's waiting work.
+
+New starts and message wakes share one line in arrival order. A queued
+chair launch returns the attempt ID, position and time. The daemon retries
+the head as places open and rechecks the caller and any delegated parent.
+Only the existing idle hibernation policy can put workers to sleep automatically.
+When every place is occupied, a release still requires a worker to stop,
+pause or hibernate. A disconnected head keeps its place until reconnection
+or retirement.
+
+In MCP use `spawn` with action `queue` and the committee name. Add `cancel`
+with your attempt ID to withdraw a waiting launch. A delegated worker starts
+without its prompt. The chair receives a note on the parent thread and can
+use action `file` with just the `attempt_id` to submit the stored prompt.
+Filing checks the original authority again. A refused filing leaves the
+worker running and listed for the chair to file or stop.
+
+The queue uses the launch journal's seven-day retry window. Version 0.41.0
+opens the database and ignores the additional queue table. It cannot resume
+waiting launches and reports an unknown outcome for an unfamiliar receipt.
+Drain or cancel waiting work before rolling back.
