@@ -160,6 +160,9 @@ impl HubLink {
         } else {
             HUB_CALL_TIMEOUT
         };
+        #[cfg(all(test, target_os = "macos", debug_assertions))]
+        super::machines::tests::acceptance::NODE_CALLS
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         match self
             .client
             .node_call(request, user_verified, caller_is_agent, timeout)

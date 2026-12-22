@@ -1155,6 +1155,9 @@ pub(super) async fn serve_connection(
         let (reply, last) = match ipc::read_line(&mut reader).await {
             Ok(None) => return,
             Ok(Some(line)) => {
+                #[cfg(all(test, target_os = "macos", debug_assertions))]
+                super::machines::tests::acceptance::LOCAL_CALLS
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 let fixture = shared.scope_fixture
                     || (cfg!(debug_assertions) && peer == Some(std::process::id()));
                 #[cfg(target_os = "macos")]

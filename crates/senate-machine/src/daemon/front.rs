@@ -215,6 +215,9 @@ impl Front {
         peer: Option<u32>,
         session: &Session,
     ) -> Result<(), IpcError> {
+        #[cfg(all(test, target_os = "macos", debug_assertions))]
+        super::machines::tests::acceptance::CHECKS
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         if self.owns_session(session, peer)? {
             Ok(())
         } else {

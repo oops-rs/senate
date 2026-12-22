@@ -104,6 +104,9 @@ impl Front {
         batch: &GrantBatch,
     ) -> Result<Vec<kernel_process::BoundProcess>, IpcError> {
         let shared = self.primary();
+        #[cfg(all(test, target_os = "macos", debug_assertions))]
+        super::machines::tests::acceptance::CHECKS
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         if !shared.config.personal_dispatch.enabled {
             return Err(invalid(PersonalError::Disabled.to_string()));
         }

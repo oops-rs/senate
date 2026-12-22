@@ -2,16 +2,17 @@
 # Run from the repository root on macOS.
 set -euo pipefail
 check_quiet() {
-    if [[ -e ../../senate-s9/evidence/QUIET ]]; then
-        echo "Benchmark in progress" >&2
-        exit 2
-    fi
+    while [[ -e ../../senate-s9/evidence/QUIET ]]; do
+        sleep 10
+    done
 }
 check_quiet
 git rev-parse HEAD
 shasum -a 256 Cargo.lock
 export CARGO_BUILD_JOBS=4
-binary=$(cargo test --locked -p senate-machine --lib --no-run --message-format=json-render-diagnostics |
+sins=$(cd "${SINS_CANDIDATE:-../../senate-s9/upstream/a8fd03a/sins-0.5.0}" && pwd)
+grep -F 'a8fd03ac9a3f64741156ea47d6bb5151ab067b1b' "$sins/.cargo_vcs_info.json"
+binary=$(cargo test --config "patch.crates-io.sins.path=\"$sins\"" --locked -p senate-machine --lib --no-run --message-format=json-render-diagnostics |
     python3 -c 'import json,sys
 for line in sys.stdin:
     x=json.loads(line)
@@ -20,7 +21,7 @@ for line in sys.stdin:
 test -x "$binary"
 check_quiet
 python3 - "$binary" <<'PY'
-import os, resource, subprocess, sys, tempfile
+import resource, subprocess, sys, tempfile
 with tempfile.TemporaryDirectory(dir="/private/tmp") as home:
     env = dict(HOME=home, TMPDIR=home, PATH="/usr/bin:/bin", RUST_TEST_THREADS="1")
     cmd = [sys.argv[1], "channel_rehearsal", "--ignored", "--nocapture"]

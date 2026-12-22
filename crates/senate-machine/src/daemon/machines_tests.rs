@@ -4174,4 +4174,4 @@ async fn personal_reader_gate_blocks_a_configured_token() {
 
 #[cfg(all(target_os = "macos", debug_assertions))]
 #[path = "acceptance.rs"]
-mod acceptance;
+pub(in crate::daemon) mod acceptance;
