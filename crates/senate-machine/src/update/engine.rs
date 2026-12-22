@@ -1545,8 +1545,12 @@ mod tests {
         apply_unified_release(&options(&install, &server, Trigger::Manual), &mut |_| {})
             .await
             .unwrap();
+        let lock = install.home.join(LOCK_FILE);
+        crate::testenv::wait_for_unlock(&lock).unwrap();
         assert!(!settle_after_restart(&install.home, &v("0.37.2")).unwrap());
+        crate::testenv::wait_for_unlock(&lock).unwrap();
         assert!(settle_after_restart(&install.home, &v("0.38.0")).unwrap());
+        crate::testenv::wait_for_unlock(&lock).unwrap();
         let record = UpdateStateRecord::load(&install.home).unwrap();
         assert_eq!(record.phase, UpdatePhase::Idle);
         assert_eq!(record.high_water_version.as_deref(), Some("0.38.0"));
