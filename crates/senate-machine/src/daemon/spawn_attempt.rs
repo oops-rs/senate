@@ -21,6 +21,9 @@ enum Phase {
 
 #[derive(Deserialize, Serialize)]
 struct Record {
+    // With a Created receipt and request=None this task still needs posting.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    task: Option<EventId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     appointment: Option<EventId>,
     actor: String,
@@ -38,6 +41,10 @@ pub(super) struct SpawnAttempt {
 }
 
 impl SpawnAttempt {
+    pub(super) fn task_id(&self) -> Option<EventId> {
+        self.record.task.clone()
+    }
+
     fn save_phase(&mut self, store: &Store) -> Result<(), IpcError> {
         let next = serde_json::to_string(&self.record).map_err(IpcError::internal)?;
         // The listener may have been restarted while its old connection
@@ -118,7 +125,7 @@ impl Shared {
 
         // Wait for an in-flight launch before consulting its journal. The
         // connection handler finishes the operation even if its client leaves.
-        let _guard = self.spawn_attempts.lock().await;
+        let _guard = self.spawn_attempts.enter(&id).await;
         let saved = self.store.spawn_attempt(&id).map_err(|error| {
             spawn_outcome_unknown(&id, format!("the journal could not be read: {error}"))
         })?;
@@ -167,11 +174,34 @@ impl Shared {
                             "no session receipt was recorded",
                         ));
                     }
-                    Phase::Created(reply) => return Ok(reply.as_ref().clone()),
+                    Phase::Created(reply) => {
+                        let mut reply = reply.as_ref().clone();
+                        if reply.request.is_none() && record.appointment.is_some() {
+                            let (Some(prompt), Some(task)) =
+                                (record.order.prompt.clone(), record.task.clone())
+                            else {
+                                return Err(spawn_outcome_unknown(
+                                    &id,
+                                    "worker started without a first task receipt or a stable task ID",
+                                ));
+                            };
+                            let mut attempt = SpawnAttempt {
+                                id,
+                                expires,
+                                record,
+                                saved: json,
+                            };
+                            self.post_spawn_task(&auth, &mut reply, prompt, Some(task))
+                                .await?;
+                            attempt.record_created(&self.store, &reply)?;
+                        }
+                        return Ok(reply);
+                    }
                 }
             }
             None => {
                 let record = Record {
+                    task: (auth.appointment.is_some() && input.prompt.is_some()).then(EventId::new),
                     appointment: auth.appointment.clone(),
                     actor,
                     order: self.resolve_spawn_order(input.clone())?,

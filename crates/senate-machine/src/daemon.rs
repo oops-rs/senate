@@ -750,7 +750,7 @@ pub(crate) struct Shared {
     /// One default-secretary ensure at a time, so two never start two.
     secretary_ensure: tokio::sync::Mutex<()>,
     /// Serializes the attempt lookup, launch, and durable receipt.
-    spawn_attempts: tokio::sync::Mutex<()>,
+    spawn_attempts: hibernation::Gates<String>,
     escalations: Mutex<BTreeMap<CommitteeId, session_attention::Escalations>>,
     display_aliases: Mutex<Option<(Instant, senate_core::alias::KnownAliases)>>,
     host_notices_ready: Notify,
@@ -1747,7 +1747,7 @@ impl Shared {
             worktree_lifecycle: RwLock::new(()),
             spawn_aliases: tokio::sync::Mutex::new(()),
             secretary_ensure: tokio::sync::Mutex::new(()),
-            spawn_attempts: tokio::sync::Mutex::new(()),
+            spawn_attempts: Default::default(),
             display_aliases: Mutex::new(None),
             escalations: Mutex::new(BTreeMap::new()),
             host_notices_ready: Notify::new(),

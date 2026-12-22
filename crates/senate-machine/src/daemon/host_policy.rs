@@ -725,50 +725,70 @@ impl Shared {
             self.seat_duty_declared(&reply.senator, &reply.committee);
         }
         if let Some(prompt) = prompt {
-            if auth.appointment.is_some() {
-                // The writer stamps only requests for a seated worker. The
-                // first stream may not have reached the server yet.
-                self.heartbeat(&reply.senator, &reply.committee).await;
-            }
-            // The seat is published: an ordinary request reaches it through
-            // its bridge like any other, held for triage as any other.
-            let event = auth
-                .event(reply.committee.clone(), Kind::Request, prompt)
-                .to(Address::senator(&reply.senator));
-            let posted = tokio::time::timeout(AUDIT_TIMEOUT, self.post(event))
-                .await
-                .map_err(|_| {
-                    IpcError::new(
-                        codes::SERVER,
-                        format!(
-                            "{} started, but its prompt was not acknowledged",
-                            Address::senator(&reply.senator).in_text()
-                        ),
-                    )
-                })?
-                .map_err(|e| {
-                    IpcError::new(
-                        &e.code,
-                        format!(
-                            "{} started, but its prompt was not sent: {}",
-                            Address::senator(&reply.senator).in_text(),
-                            e.message
-                        ),
-                    )
-                })?;
-            reply.request = Some(posted.seq);
-            if auth.appointment.is_none()
-                && self
-                    .chair_prompt_parked(&auth.sender, &reply.committee, posted.seq)
-                    .await
-            {
-                reply.warnings.push(chair_route_hint(self.locale));
-            }
+            self.post_spawn_task(
+                auth,
+                &mut reply,
+                prompt,
+                attempt.as_deref().and_then(SpawnAttempt::task_id),
+            )
+            .await?;
         }
         if let Some(attempt) = attempt {
             attempt.record_created(&self.store, &reply)?;
         }
         Ok(reply)
+    }
+
+    pub(super) async fn post_spawn_task(
+        &self,
+        auth: &HostAuthority,
+        reply: &mut SpawnReply,
+        prompt: String,
+        task: Option<EventId>,
+    ) -> Result<(), IpcError> {
+        if auth.appointment.is_some() {
+            // The writer stamps only requests for a seated worker. The
+            // first stream may not have reached the server yet.
+            self.heartbeat(&reply.senator, &reply.committee).await;
+        }
+        // The seat is published: an ordinary request reaches it through
+        // its bridge like any other, held for triage as any other.
+        let mut event = auth
+            .event(reply.committee.clone(), Kind::Request, prompt)
+            .to(Address::senator(&reply.senator));
+        if let Some(id) = task {
+            event = event.with_id(id);
+        }
+        let posted = tokio::time::timeout(AUDIT_TIMEOUT, self.post(event))
+            .await
+            .map_err(|_| {
+                IpcError::new(
+                    codes::SERVER,
+                    format!(
+                        "{} started, but its prompt was not acknowledged",
+                        Address::senator(&reply.senator).in_text()
+                    ),
+                )
+            })?
+            .map_err(|e| {
+                IpcError::new(
+                    &e.code,
+                    format!(
+                        "{} started, but its prompt was not sent: {}",
+                        Address::senator(&reply.senator).in_text(),
+                        e.message
+                    ),
+                )
+            })?;
+        reply.request = Some(posted.seq);
+        if auth.appointment.is_none()
+            && self
+                .chair_prompt_parked(&auth.sender, &reply.committee, posted.seq)
+                .await
+        {
+            reply.warnings.push(chair_route_hint(self.locale));
+        }
+        Ok(())
     }
 
     /// Whether the chair's spawn prompt was parked on a person: a new
