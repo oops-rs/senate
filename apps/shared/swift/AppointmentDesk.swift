@@ -158,7 +158,7 @@ struct AppointmentDesk: View {
                         Image(systemName: "chevron.right").accessibilityHidden(true)
                     }.contentShape(Rectangle())
                 }.buttonStyle(.plain)
-            } else if panel.message != nil {
+            } else if panel.stale {
                 Text(L("ap.offline")).font(.callout).foregroundStyle(.secondary)
             }
         }
@@ -188,7 +188,7 @@ struct AppointmentDesk: View {
                 Divider()
                 ScrollView {
                     VStack(alignment: .leading, spacing: 16) {
-                        if let message = panel.checking ? L("ap.unknown") : panel.message { Label(message, systemImage: "info.circle").foregroundStyle(.secondary) }
+                        if let message = panel.status { Label(message, systemImage: "info.circle").foregroundStyle(.secondary) }
                         if let selected = panel.selected {
                             AppointmentDetail(card: selected) { choice in
                                 launch {
@@ -207,7 +207,7 @@ struct AppointmentDesk: View {
                         } else if let overview = panel.overview {
                             menu(overview)
                         }
-                    }.frame(maxWidth: .infinity, alignment: .leading).padding(20).disabled(panel.busy)
+                    }.frame(maxWidth: .infinity, alignment: .leading).padding(20).disabled(panel.actionsDisabled)
                 }
             }
             .interactiveDismissDisabled(panel.busy)
@@ -300,6 +300,14 @@ final class AppointmentPanel {
     var checking = false
     var busy = false
     private(set) var revision = 0
+    private(set) var stale = false
+
+    var actionsDisabled: Bool { busy || stale || checking }
+
+    var status: String? {
+        if checking { return L("ap.unknown") }
+        return stale ? L("ap.offline") : message
+    }
 
     var hasWork: Bool {
         guard let overview else { return false }
@@ -319,6 +327,7 @@ final class AppointmentPanel {
         reset()
         overview = nil
         cards = []
+        stale = false
     }
 
     func select(_ card: AppointmentView?) {
@@ -342,19 +351,27 @@ final class AppointmentPanel {
             let rows = o.enabled ? try await desk(.list) : []
             guard current(start) else { return }
             cards = rows
-            if message == L("ap.offline") { message = nil }
-            if let card = selected, checking || card.state == .open || card.state == .approved {
+            if let card = selected, stale || checking || card.state == .open || card.state == .approved {
                 let result = try await desk(.show(id: card.id)).first
-                guard current(start), let result, result.id == card.id else { return }
+                guard current(start) else { return }
+                guard let result, result.id == card.id else { return markStale() }
                 if result != card || checking { select(result) }
             }
+            stale = false
         } catch {
-            if current(start) && message == nil && !checking { message = L("ap.offline") }
+            if current(start) { markStale() }
         }
     }
 
+    private func markStale() {
+        // Invalidate older reads and any verification still in flight.
+        revision += 1
+        busy = false
+        stale = true
+    }
+
     func run(_ operation: (Int) async throws -> Void) async {
-        guard !busy, overview != nil else { return }
+        guard !actionsDisabled, overview != nil else { return }
         revision += 1
         let start = revision
         busy = true
@@ -423,7 +440,8 @@ final class AppointmentPanel {
                 choice: choice, card: card, presence: overview.presenceRequired, verify: verify,
                 stillCurrent: { self.current(start) },
                 uncertain: { self.checking = true }, call: call)
-            guard current(start), let result, result.id == card.id else { return }
+            guard current(start) else { return }
+            guard let result, result.id == card.id else { return markStale() }
             select(result)
         }
     }

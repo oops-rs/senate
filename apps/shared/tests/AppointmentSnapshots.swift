@@ -53,7 +53,13 @@ func L(_ key: String, _ args: CVarArg...) -> String {
                     recentRefusal: false, expiresAt: time, state: answered ? .applied : partial ? .approved : .open,
                     decidedBy: answered || partial ? .person(speaker: "alex", machine: "iPhone", presenceChecked: partial) : nil,
                     decidedAt: answered || partial ? time : nil, retryAllowedBy: nil)
-                if name == "request" { try await checkDecision(card) }
+                if name == "request" {
+                    let offline = try await checkDecision(card)
+                    try render("offline", VStack(alignment: .leading, spacing: 16) {
+                        Label(offline.status!, systemImage: "info.circle").foregroundStyle(.secondary)
+                        AppointmentDetail(card: card) { _ in fatalError() }
+                    }.disabled(offline.actionsDisabled))
+                }
                 try render(name, AppointmentDetail(card: card) { _ in fatalError() })
             }
             let review = AppointmentReview(snapshot: "", pending: false, enabled: false,
@@ -72,7 +78,7 @@ func L(_ key: String, _ args: CVarArg...) -> String {
         }
     }
 
-    @MainActor static func checkDecision(_ card: AppointmentView) async throws {
+    @MainActor static func checkDecision(_ card: AppointmentView) async throws -> AppointmentPanel {
         for required in [true, false] {
             var calls: [AppointmentChoice] = []
             var proofs: [Bool] = []
@@ -157,5 +163,59 @@ func L(_ key: String, _ args: CVarArg...) -> String {
             return []
         }, reload: { fatalError() })
         precondition(panel.review == nil && panel.message == nil)
+
+        panel.overview = first
+        panel.select(card)
+        await panel.decide(approve, on: card, verify: noPrompt) { choice, _ in
+            if choice == approve { throw CoreError.AppointmentUnknown(message: "lost") }
+            throw CoreError.Failed(message: "still offline")
+        }
+        precondition(panel.checking && !panel.busy)
+        await panel.refresh(overview: { first }, desk: { choice in
+            if choice == .list { return [] }
+            return [final]
+        })
+        precondition(!panel.checking && panel.selected == final)
+        panel.select(card)
+        panel.cards = [card]
+        await panel.refresh(overview: { throw CoreError.Failed(message: "offline") }, desk: { _ in fatalError() })
+        var sends = 0
+        await panel.decide(approve, on: card, verify: noPrompt) { _, _ in
+            sends += 1
+            return [card]
+        }
+        precondition(sends == 0 && panel.actionsDisabled && panel.status == L("ap.offline"))
+        await panel.remove { fatalError("Removal while offline") }
+        await panel.refresh(overview: { first }, desk: { choice in
+            if choice == .list { return [card] }
+            throw CoreError.Failed(message: "Show failed")
+        })
+        precondition(panel.actionsDisabled)
+        await panel.refresh(overview: { first }, desk: { _ in [card] })
+        precondition(!panel.actionsDisabled && panel.status == nil)
+        await panel.decide(approve, on: card, verify: noPrompt) { _, _ in
+            sends += 1
+            return [final]
+        }
+        precondition(sends == 1 && panel.selected == final)
+
+        var verified = first
+        verified.presenceRequired = true
+        panel.overview = verified
+        panel.select(card)
+        await panel.decide(approve, on: card, verify: { _ in
+            await panel.refresh(overview: { throw CoreError.Failed(message: "offline") }, desk: { _ in fatalError() })
+            await panel.refresh(overview: { verified }, desk: { _ in [card] })
+            return true
+        }, call: { _, _ in fatalError("A stale verification must not authorize a decision") })
+        precondition(!panel.actionsDisabled)
+
+        panel.reset()
+        panel.review = review
+        await panel.refresh(overview: { first }, desk: { _ in throw CoreError.Failed(message: "List failed") })
+        await panel.enable(review, write: { _ in fatalError("Enable while offline") }, reload: { fatalError() })
+        panel.select(card)
+        precondition(panel.actionsDisabled && panel.selected == card)
+        return panel
     }
 }
