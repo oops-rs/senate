@@ -318,3 +318,314 @@ async fn an_ordinary_permit_costs_a_lookup_only_where_personal_work_was_sent() {
         .unwrap();
     assert!(!over_http(&running, &alpha, sent.root).await);
 }
+
+#[tokio::test]
+async fn chair_round_trip_at_persistence_boundaries() {
+    let mut early = vec![];
+    for point in [
+        "batch",
+        "line",
+        "reserved",
+        "issued",
+        "check",
+        "operation",
+        "appended",
+        "root",
+    ] {
+        let rig = open(Arc::new(MemoryStore::new()), on()).await;
+        rig.prepare().await;
+        let grant = line("alpha", 2, 0);
+        let mut b = batch([grant.clone()]);
+        b.seen.insert(
+            grant.committee.clone(),
+            rig.desk.position(&grant.committee).await.unwrap(),
+        );
+        rig.store.pause.arm(point);
+        let change = async {
+            rig.store.pause.reached.notified().await;
+            for name in ["deputy", "lead"] {
+                rig.chair(&grant.committee, name).await;
+            }
+            rig.store.pause.resume.notify_one();
+        };
+        struct Check(Arc<Faulty>);
+        #[async_trait::async_trait]
+        impl DispatchCheck for Check {
+            async fn before_send(&self, _: &SecretaryGrant) -> Result<(), PersonalError> {
+                self.0.pause.at("check").await;
+                Ok(())
+            }
+        }
+        let send = async {
+            let issued = rig.desk.issue(b).await.unwrap();
+            rig.store.pause.at("issued").await;
+            let result = rig
+                .desk
+                .dispatch(
+                    &path(SECRETARY),
+                    intent(&grant, "first"),
+                    Arc::new(Check(rig.store.clone())),
+                )
+                .await;
+            eprintln!(
+                "{point}: {:?} {:?} {result:?}",
+                issued.lines[0].line, issued.lines[0].standing
+            );
+            if matches!(point, "appended" | "root") {
+                let sent = result.unwrap();
+                assert_eq!(permit(&rig, &grant.committee, sent.root).await, Some(false));
+                assert_eq!(rig.roots(&grant.committee).await.len(), 1);
+            } else {
+                assert!(
+                    matches!(result, Err(PersonalError::Refused(_))),
+                    "{point}: {result:?}"
+                );
+            }
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            tokio::join!(send, change);
+        })
+        .await
+        .expect(point);
+        let roots = rig.roots(&grant.committee).await;
+        eprintln!("{point}: {} roots", roots.len());
+        if !matches!(point, "appended" | "root") && !roots.is_empty() {
+            early.push(point);
+        }
+        for root in &roots {
+            assert!(!rig.live(&grant.committee, root.seq).await, "{point}");
+        }
+        assert!(
+            matches!(
+                rig.desk
+                    .dispatch(&path(SECRETARY), intent(&grant, "second"), Arc::new(Allow))
+                    .await,
+                Err(PersonalError::Refused(_))
+            ),
+            "{point}"
+        );
+        assert_eq!(rig.roots(&grant.committee).await.len(), roots.len());
+    }
+    assert!(
+        early.is_empty(),
+        "root appended after completed chair round trip at {early:?}"
+    );
+}
+
+#[tokio::test]
+async fn prior_candidate_receipts_are_unsupported() {
+    let dir = tempfile::tempdir().unwrap();
+    let url = format!("sqlite:{}", dir.path().join("old.db").display());
+    let rig = open(sins::storage::connect(&url).await.unwrap(), on()).await;
+    rig.prepare().await;
+    let b = batch([line("alpha", 1, 0)]);
+    rig.desk.issue(b.clone()).await.unwrap();
+    // 464c29c7 persisted exactly these three batch fields.
+    let mut old = serde_json::to_value(&b).unwrap();
+    old.as_object_mut().unwrap().remove("seen").unwrap();
+    rig.store
+        .put_registry(&format!("senate-personal:v1:batch:{}", b.id), Some(old))
+        .await
+        .unwrap();
+    rig.running.shutdown().await.unwrap();
+    rig.store.inner.close().await.unwrap();
+    let next = open(sins::storage::connect(&url).await.unwrap(), on()).await;
+    assert!(matches!(
+        next.desk.receipts().await,
+        Err(PersonalError::Unknown(_))
+    ));
+}
+
+#[tokio::test]
+async fn reminder_can_repeat_after_failed_ack_and_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let url = format!("sqlite:{}", dir.path().join("ack.db").display());
+    let rig = open(sins::storage::connect(&url).await.unwrap(), on()).await;
+    rig.prepare().await;
+    let g = line("alpha", 1, 0);
+    let agents = [path(SECRETARY)];
+    rig.desk.issue(batch([g.clone()])).await.unwrap();
+    let sent = rig
+        .desk
+        .dispatch(&agents[0], intent(&g, "review"), Arc::new(Allow))
+        .await
+        .unwrap();
+    rig.running
+        .admin()
+        .unwrap()
+        .append(
+            NewEvent::new(g.committee, Kind::Answer, agent_addr("lead"), "private")
+                .in_thread(sent.root),
+        )
+        .await
+        .unwrap();
+    let first = rig.desk.replies(&agents).await.unwrap().remove(0);
+    let delivered = rig.desk.claim_reply(&first, None).await.unwrap().unwrap();
+    // The transport accepted the reminder, but the store rejected the ack.
+    rig.store.refuse_ack.store(true, Ordering::SeqCst);
+    assert!(delivered.acknowledge().await.is_err());
+    rig.running.shutdown().await.unwrap();
+    rig.store.inner.close().await.unwrap();
+    let next = open(sins::storage::connect(&url).await.unwrap(), on()).await;
+    let pending = next.desk.replies(&agents).await.unwrap();
+    assert!(pending.contains(&first));
+    assert!(next.desk.claim_reply(&first, None).await.unwrap().is_some());
+}
+
+#[tokio::test]
+async fn automatic_successor_then_original_chair_after_restart() {
+    use senate_core::api;
+    let dir = tempfile::tempdir().unwrap();
+    let url = format!("sqlite:{}", dir.path().join("auto.db").display());
+    let rig = open(sins::storage::connect(&url).await.unwrap(), on()).await;
+    rig.prepare().await;
+    let grants = [line("alpha", 2, 0), line("beta", 2, 0)];
+    rig.desk.issue(batch(grants.clone())).await.unwrap();
+    let me = path(SECRETARY);
+    rig.desk
+        .dispatch(&me, intent(&grants[0], "before"), Arc::new(Allow))
+        .await
+        .unwrap();
+    let bridge = rig.running.local_bridge.clone().unwrap();
+    let client = reqwest::Client::new();
+    for grant in &grants {
+        let c = &grant.committee;
+        let send = |r: reqwest::RequestBuilder| bridge.send(r.build().unwrap());
+        let seat = |action: &str| {
+            client
+                .put(format!(
+                    "{}{}",
+                    rig.running.base_url(),
+                    api::committee_seat_path(c)
+                ))
+                .json(&serde_json::json!({"id":EventId::new(),"action":action,"senator":"lead"}))
+        };
+        send(seat("unseat"))
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap();
+        let info: api::ChairInfo =
+            send(client.get(format!("{}{}", rig.running.base_url(), api::chair_path(c))))
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+        eprintln!("successor {info:?}");
+        assert!(info.chair.is_some_and(|chair| chair != grant.chair));
+        send(seat("join"))
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap();
+        rig.chair(c, "lead").await;
+    }
+    drop(bridge);
+    rig.running.shutdown().await.unwrap();
+    rig.store.inner.close().await.unwrap();
+    let next = open(sins::storage::connect(&url).await.unwrap(), on()).await;
+    for grant in &grants {
+        assert!(matches!(
+            next.desk
+                .dispatch(&me, intent(grant, "after"), Arc::new(Allow))
+                .await,
+            Err(PersonalError::Refused(_))
+        ));
+    }
+    assert_eq!(next.roots(&at("alpha")).await.len(), 1);
+    assert!(next.roots(&at("beta")).await.is_empty());
+}
+
+#[tokio::test]
+async fn settled_replay_reports_chair_turnover() {
+    let rig = open(Arc::new(MemoryStore::new()), on()).await;
+    rig.prepare().await;
+    let grant = line("alpha", 2, 0);
+    let alpha = &grant.committee;
+    rig.desk.issue(batch([grant.clone()])).await.unwrap();
+    let op = intent(&grant, "review");
+    let me = path(SECRETARY);
+    let sent = rig
+        .desk
+        .dispatch(&me, op.clone(), Arc::new(Allow))
+        .await
+        .unwrap();
+    assert!(!sent.ended);
+    round_trip(&rig, alpha).await;
+    let again = rig.desk.dispatch(&me, op, Arc::new(Allow)).await.unwrap();
+    assert!(again.replayed);
+    assert_eq!(again.root, sent.root);
+    assert_eq!(permit(&rig, alpha, again.root).await, Some(false));
+    assert_eq!(
+        rig.desk.receipts().await.unwrap()[0].standing,
+        Standing::ChairChanged
+    );
+    assert!(
+        again.ended,
+        "replayed receipt contradicts chair history: {again:?}"
+    );
+}
+
+#[tokio::test]
+async fn bind_errors_preserve_ordinary_work_and_retry_after_restart() {
+    for point in [
+        "operation",
+        "after-operation",
+        "append",
+        "root",
+        "after-root",
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let url = format!("sqlite:{}", dir.path().join("bind.db").display());
+        let rig = open(sins::storage::connect(&url).await.unwrap(), on()).await;
+        rig.prepare().await;
+        let grant = line("alpha", 2, 0);
+        let alpha = &grant.committee;
+        let ordinary = approved(&rig.running, alpha).await;
+        rig.desk.issue(batch([grant.clone()])).await.unwrap();
+        let op = intent(&grant, "review");
+        let me = path(SECRETARY);
+        if point == "append" {
+            rig.store.before_append.store(true, Ordering::SeqCst);
+        } else {
+            *rig.store.fail_bind.lock().unwrap() = Some(point);
+        }
+        assert!(matches!(
+            rig.desk.dispatch(&me, op.clone(), Arc::new(Allow)).await,
+            Err(PersonalError::Unknown(_))
+        ));
+        let roots = rig.roots(alpha).await;
+        assert_eq!(
+            roots.len(),
+            usize::from(matches!(point, "root" | "after-root"))
+        );
+        if let Some(root) = roots.first() {
+            assert_eq!(
+                permit(&rig, alpha, root.seq).await,
+                (point == "after-root").then_some(true)
+            );
+        }
+        assert_eq!(permit(&rig, alpha, ordinary).await, Some(true));
+        let before = rig.store.by_id.load(Ordering::SeqCst);
+        assert!(over_http(&rig.running, alpha, ordinary).await);
+        eprintln!(
+            "{point} bind error: ordinary HTTP reads {}",
+            rig.store.by_id.load(Ordering::SeqCst) - before
+        );
+        rig.running.shutdown().await.unwrap();
+        rig.store.inner.close().await.unwrap();
+        let next = open(sins::storage::connect(&url).await.unwrap(), on()).await;
+        assert_eq!(permit(&next, alpha, ordinary).await, Some(true));
+        if let Some(root) = roots.first() {
+            assert_eq!(
+                permit(&next, alpha, root.seq).await,
+                (point == "after-root").then_some(true)
+            );
+        }
+        let sent = next.desk.dispatch(&me, op, Arc::new(Allow)).await.unwrap();
+        assert_eq!(sent.slot, 0);
+        assert_eq!(permit(&next, alpha, sent.root).await, Some(true));
+        assert_eq!(next.roots(alpha).await.len(), 1);
+    }
+}

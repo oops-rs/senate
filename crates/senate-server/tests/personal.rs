@@ -37,6 +37,7 @@ const AGENTS: [&str; 6] = [
 /// Fails one chosen write at a time, before or after it takes effect.
 struct Faulty {
     pause: settle::Pause,
+    fail_bind: std::sync::Mutex<Option<&'static str>>,
     by_id: AtomicUsize,
     /// Let one grant's receipt read as past its deadline.
     expired_grant: std::sync::Mutex<Option<EventId>>,
@@ -230,13 +231,49 @@ impl LogStore for Faulty {
         &self,
         entries: &[(String, serde_json::Value)],
     ) -> Result<bool, LogError> {
-        self.inner.bind_registry(entries).await
+        let point = entries
+            .first()
+            .and_then(|(key, _)| key.strip_prefix("senate-personal:v1:"))
+            .and_then(|key| key.split(':').next())
+            .unwrap_or("");
+        if point == "root" {
+            self.pause.at("appended").await;
+        }
+        if self
+            .fail_bind
+            .lock()
+            .unwrap()
+            .take_if(|key| *key == point)
+            .is_some()
+        {
+            return Err(down());
+        }
+        let done = self.inner.bind_registry(entries).await?;
+        if self
+            .fail_bind
+            .lock()
+            .unwrap()
+            .take_if(|key| key.strip_prefix("after-") == Some(point))
+            .is_some()
+        {
+            return Err(down());
+        }
+        self.pause.at(point).await;
+        Ok(done)
     }
     async fn put_registry(&self, key: &str, v: Option<serde_json::Value>) -> Result<(), LogError> {
         if key.starts_with("personal-grants:") && take(&self.lists) {
             return Err(down());
         }
-        self.inner.put_registry(key, v).await
+        let line = key.starts_with("senate-personal:v1:line:");
+        if line {
+            self.pause.at("line").await;
+        }
+        self.inner.put_registry(key, v).await?;
+        if line {
+            self.pause.at("reserved").await;
+        }
+        Ok(())
     }
 }
 
@@ -264,6 +301,7 @@ async fn open_scoped(
 ) -> Rig {
     let store = Arc::new(Faulty {
         pause: Default::default(),
+        fail_bind: Default::default(),
         by_id: AtomicUsize::new(0),
         expired_grant: Default::default(),
         inner,

@@ -250,6 +250,10 @@ reply, repeating the operation settles it. "Refused" means that no request
 reached the log. A receipt marked `ended` means that one did, but its grant
 is over and nothing new will start from it.
 
+Asked for off the person's own link, a permit first shows that its decision
+is not a personal one. That costs a read only on a committee where a personal
+dispatch was tried, or on a server without a desk whose log holds any.
+
 A personal request or its delegated child confers no action approval.
 The hosting daemon remembers handover provenance across queue pruning and
 restarts. It refuses checkpoint pushes for personal work or unverifiable

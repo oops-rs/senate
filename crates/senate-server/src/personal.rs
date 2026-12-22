@@ -985,10 +985,11 @@ impl Personal {
         event: &Event,
         replayed: bool,
     ) -> Result<DispatchReceipt, PersonalError> {
-        let over = |line: &Line| line.line != LineState::Issued || grant.expires_at <= Utc::now();
-        if self.recorded(&grant.id, binding.slot).await?.is_none()
-            && (over(line) || self.chair_changed(grant, line).await?)
-        {
+        let settled = self.recorded(&grant.id, binding.slot).await?.is_some();
+        let ended = line.line != LineState::Issued
+            || grant.expires_at <= Utc::now()
+            || self.chair_changed(grant, line).await?;
+        if ended && !settled {
             Box::pin(self.end(grant, line)).await?;
         }
         let root = self.record_root(binding, event).await?;
@@ -1003,7 +1004,7 @@ impl Personal {
             root: root.seq,
             event: root.event,
             replayed,
-            ended: over(line),
+            ended,
         })
     }
 }
