@@ -1609,7 +1609,7 @@ mod tests {
             matches!(error, senate_machine::ipc::ClientError::Remote(error)
                 if error.code == senate_machine::ipc::codes::NOT_A_PERSON)
         };
-        // Person card writes use terminal-origin proof without an auth prompt.
+        // Person card writes use operator-origin proof without an auth prompt.
         ipc.call::<()>(
             &Request::SetCard {
                 session: Default::default(),
@@ -1783,7 +1783,7 @@ mod tests {
                 .status(),
             401
         );
-        // Revoking an Observe grant reduces exposure: terminal-origin proof only.
+        // Revoking an Observe grant reduces exposure: operator-origin proof only.
         ipc.call::<()>(
             &Request::ObserveAdmin {
                 command: AdminRequest::Revoke {

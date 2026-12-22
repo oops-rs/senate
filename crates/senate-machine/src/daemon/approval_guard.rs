@@ -15,7 +15,7 @@
 //! OS user-authentication result in a trusted component. A decision applies
 //! once to the exact request. Speaker-level CLI operations are refused in
 //! unsupported environments. Routine person commands (including session
-//! lifecycle, aliases, seats, and local writable attach) use the terminal-origin
+//! lifecycle, aliases, seats, and local writable attach) use the operator-origin
 //! proof alone. Session selectors are checked against the calling runtime
 //! instance. See `docs/person-guard.md` for platform and hook policy.
 
@@ -277,7 +277,7 @@ pub(crate) fn request_effect(request: &Request) -> RequestEffect {
         }
 
         // Person-level session lifecycle (without a session selector):
-        // terminal-origin proof only.
+        // operator-origin proof only.
         Request::Restore { .. } | Request::Stop { .. } => Operator,
 
         // Speaker-level operations: acting with the authority of the Speaker's

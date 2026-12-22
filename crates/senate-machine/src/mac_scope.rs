@@ -730,6 +730,76 @@ mod tests {
         );
     }
 
+    /// Start a copy of `sleep` signed as `identifier` that answers for
+    /// itself, as an app launched from the Dock does.
+    fn app_signed_as(home: &Path, identifier: &str) -> u32 {
+        unsafe extern "C" {
+            fn responsibility_spawnattrs_setdisclaim(
+                attributes: *mut libc::posix_spawnattr_t,
+                disclaim: i32,
+            ) -> i32;
+        }
+        let path = home.join(identifier);
+        std::fs::copy("/bin/sleep", &path).unwrap();
+        let signed = std::process::Command::new("/usr/bin/codesign")
+            .args(["-f", "-s", "-", "-i", identifier])
+            .arg(&path)
+            .output()
+            .unwrap();
+        assert!(signed.status.success(), "{signed:?}");
+        let path = CString::new(path.to_str().unwrap()).unwrap();
+        let mut args = [
+            path.as_ptr().cast_mut(),
+            c"30".as_ptr().cast_mut(),
+            std::ptr::null_mut(),
+        ];
+        let mut environment = [std::ptr::null_mut()];
+        let mut pid = 0;
+        // Every pointer outlives the call, and the attributes are set up first.
+        let status = unsafe {
+            let mut attributes = std::mem::zeroed();
+            assert_eq!(libc::posix_spawnattr_init(&raw mut attributes), 0);
+            assert_eq!(
+                responsibility_spawnattrs_setdisclaim(&raw mut attributes, 1),
+                0
+            );
+            libc::posix_spawn(
+                &raw mut pid,
+                path.as_ptr(),
+                std::ptr::null(),
+                &raw const attributes,
+                args.as_mut_ptr(),
+                environment.as_mut_ptr(),
+            )
+        };
+        assert_eq!(status, 0);
+        u32::try_from(pid).unwrap()
+    }
+
+    #[test]
+    fn what_an_agent_app_runs_is_refused_and_any_other_app_is_the_persons() {
+        let home = tempfile::tempdir().unwrap();
+        let judged = ["com.openai.codex", "dev.senate.test.terminal"].map(|identifier| {
+            let pid = app_signed_as(home.path(), identifier);
+            let judged = (responsible_for(pid) == Some(pid), origin(pid));
+            // Our own child, not yet waited for: its PID cannot be another's.
+            unsafe {
+                libc::kill(pid.cast_signed(), libc::SIGKILL);
+                libc::waitpid(pid.cast_signed(), std::ptr::null_mut(), 0);
+            }
+            judged
+        });
+        let [(true, Err(Refusal::AgentApp { detail })), (true, other)] = judged else {
+            panic!("{judged:?}")
+        };
+        assert!(detail.contains("identifier com.openai.codex"), "{detail}");
+        // The test itself may run over SSH.
+        assert!(
+            matches!(other, Ok(ProofKind::Operator | ProofKind::RemoteOperator)),
+            "{other:?}"
+        );
+    }
+
     #[test]
     fn the_hosted_coalition_record_is_read_for_this_boot_only() {
         let home = tempfile::tempdir().unwrap();

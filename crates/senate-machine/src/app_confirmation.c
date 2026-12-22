@@ -97,8 +97,9 @@ bool senate_guest_team(int32_t pid, char *text, size_t size) {
     return valid;
 }
 
-/* For diagnostics only: the signing identifier and team a running process
- * presents, whether or not its signature is valid. Either may be empty. */
+/* The signing identifier and team a running process presents, whether or not
+ * its signature is valid. Either may be empty. For messages and for refusing
+ * the known agent apps, never to accept a caller. */
 void senate_guest_signing(int32_t pid, char *identifier, size_t identifier_size,
                           char *team, size_t team_size) {
     if (identifier_size) identifier[0] = 0;

@@ -11,8 +11,9 @@ this threat model.
 ## Routine commands
 
 Keep the routine CLI flow for every terminal app, tmux, SSH and the terminal
-attach viewer. Senate keeps no list of terminals and does not check which app or
-signature a terminal has. The viewer sends input to the host. Commands executed
+attach viewer. Senate keeps no list of terminals and requires no app name or
+signature of one. On macOS it reads the responsible app's signing identifier only
+to refuse the known AI agent apps. The viewer sends input to the host. Commands executed
 inside the terminal still have the host's lineage. The paired-machine transport
 keeps its own authentication and operation allowlist.
 
@@ -56,7 +57,7 @@ advisory at this layer. The signed user-presence path is the control
 for Speaker-level operations. User-writable transcript files
 retain their filesystem access policy. Routine IPC reads and routine person
 commands—including timelines, history, search, committee threads, session
-lifecycle, aliases, seats, and local attach—use the terminal-origin proof
+lifecycle, aliases, seats, and local attach—use the operator-origin proof
 without an authentication prompt. From an SSH login the routine person
 writes among them (writable attach, session lifecycle, aliases, seats,
 cards, revocations, secretary removal) stay refused when
@@ -80,7 +81,7 @@ and toggleable via `senate desk unsafe`); and `senated` startup logs,
 | --- | --- | --- | --- | --- |
 | macOS GUI login (`user_presence_auth = true`) | Inherited across reparenting | Hosted coalition, agent app and ancestry checks. Person-owned deputies remain possible. | LocalAuthentication or explicit action by the pinned app | Verified process binding and native role reauthorization |
 | macOS SSH or headless (`user_presence_auth = true`) | Inherited across reparenting | Known system SSH remains eligible for reads | Refused without an interactive local path | Verified process binding and native role reauthorization |
-| Headless / `[security] user_presence_auth = false` (macOS, Linux, Windows) | Platform scope (`mac_scope`, cgroup v2, or Windows Job Object) | Platform scope plus `refuse_agent_caller` ancestry (including SSH outside agent trees) | Permitted outside coding-agent trees without OS prompt (warned) | Verified process binding and native role reauthorization |
+| Headless / `[security] user_presence_auth = false` (macOS, Linux, Windows) | Platform scope (`mac_scope`, cgroup v2, or Windows Job Object) | Platform scope, on macOS the agent app check, plus `refuse_agent_caller` ancestry (including SSH outside agent trees) | Permitted outside coding-agent trees without OS prompt (warned) | Verified process binding and native role reauthorization |
 | Linux/WSL with protected scope (`user_presence_auth = true`) | Inherited inside cgroup | Scoped process handle plus advisory ancestry | Refused | Privileged claims require a verified process |
 | Linux/WSL without protected scope (`user_presence_auth = true`) | Advisory | Advisory ancestry | Refused | Privileged claims require a verified process |
 | Windows (`user_presence_auth = true`) | Inherited inside Win32 Job Object (`IsProcessInJob`) | Job Object containment plus `refuse_agent_caller` ancestry; SSH writes refused | Refused without OS presence path | Verified process binding and native role reauthorization |
@@ -167,7 +168,7 @@ privileged native seat (`AuthorizeNativeAuthority`), answering an agent's
 permission prompt without attaching (`Approve`, `ApproveSession`), and
 confirming code-pin or trust-record changes.
 
-Everything else from the person's own terminal uses the terminal-origin proof
+Everything else from the person's own terminal uses the operator-origin proof
 alone, with no authentication prompt: `Attach` and `OpenViewer` (both read-only
 and writable), `Stop`, `Restore`, `Replace`, `Pause`, `Resume`, `RestartHost`,
 `PruneHosts`, `SessionForget`, `RebindHost`, `SetAlias`, `RemoveAlias`,
@@ -225,7 +226,7 @@ New terminal hosts admit daemon control commands by process instance and
 check one-use viewer tickets with a five-second lifetime. The ticket binds
 the viewer's process generation and the read or write mode. The daemon
 issues both read-only and local writable tickets after verifying the operator's
-terminal-origin proof. An authorized interactive viewer can still type directly
+operator-origin proof. An authorized interactive viewer can still type directly
 into a terminal prompt.
 Writable attach from a paired device requires fresh local authentication
 on the hosting Mac. The host binds it to the requested hosted terminal and
