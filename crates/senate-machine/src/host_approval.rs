@@ -153,6 +153,10 @@ pub(crate) struct ApprovalNotice {
     pub id: EventId,
     pub prompt: String,
     pub at: u64,
+    /// When Claude Code asked. Its notification, which opens the notice at
+    /// `at`, comes later. A chair's answer goes to this one request only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_at: Option<u64>,
     pub tool: Option<String>,
     pub runtime: crate::session::Runtime,
     pub agent: SenatorName,

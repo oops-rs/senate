@@ -77,7 +77,7 @@ struct FindRequest {
 struct FindParams {}
 
 /// The answer replies.
-const ANSWERED: u8 = 7;
+pub(crate) const ANSWERED: u8 = 7;
 const NO_DIALOG: u8 = 8;
 const NO_OPTION: u8 = 9;
 const UNCHANGED: u8 = 10;
@@ -196,7 +196,7 @@ pub(crate) enum Wake {
     Unsupported,
 }
 
-fn socket(paths: &Paths, id: &EventId) -> PathBuf {
+pub(crate) fn socket(paths: &Paths, id: &EventId) -> PathBuf {
     directory(paths, id).join("ctl")
 }
 

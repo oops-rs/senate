@@ -1108,6 +1108,149 @@ async fn exercise_prompt(
     Ok(())
 }
 
+/// Claude Code reports a request first and its notification later. The chair
+/// answers the request the notice was opened for, and no other.
+#[cfg(unix)]
+#[tokio::test]
+async fn chair_answers_the_claude_request_its_notice_was_opened_for() -> anyhow::Result<()> {
+    use crate::host_approval::{ClaudeApprovalSignal, observed_at};
+    use crate::state::{HostedRegistration, SessionUpsert};
+    use tokio::io::AsyncWriteExt as _;
+    let dir = crate::testenv::short_tempdir()?;
+    let (server, front) = rig(dir.path(), Arc::new(senate_log::MemoryStore::new())).await;
+    let front = Arc::new(front);
+    let shared = front.primary();
+    enable(&front).await;
+    let term = appoint(shared, "lead").await;
+    let c = project();
+    let upsert = |id: &str, name: &str| SessionUpsert {
+        session_id: id.into(),
+        cwd: dir.path().into(),
+        git_root: None,
+        branch: None,
+        inferred_committee: None,
+        socket: None,
+        token: None,
+        claude_pid: None,
+        transcript_path: None,
+        ancestor_pids: vec![],
+        runtime: Runtime::Claude,
+        agent: agent(name),
+        agent_source: crate::agent::AgentSource::Session,
+    };
+    shared.store.upsert_session(&upsert("lead", "lead"))?;
+    shared.store.join_session("lead", &c)?;
+    let selector = SessionSelector {
+        session_id: Some("lead".into()),
+        claude_pid: None,
+    };
+    let paths = Paths::new(&shared.home);
+    let id = EventId::new();
+    let host = crate::host::directory(&paths, &id);
+    std::fs::create_dir_all(&host)?;
+    let owner = std::fs::File::create_new(host.join("owner"))?;
+    owner.lock()?;
+    shared.store.register_hosted_launch(
+        &upsert("work", "worker"),
+        &id,
+        &c,
+        HostedRegistration {
+            cursor: None,
+            model: &Default::default(),
+            review_mode: None,
+            private_codex: false,
+            project: Default::default(),
+        },
+        Some(&term),
+    )?;
+    let terminal = tokio::net::UnixListener::bind(crate::host::control::socket(&paths, &id))?;
+    let request = |fingerprint: &str| ClaudeApprovalSignal::Requested {
+        tool: "Bash".into(),
+        fingerprint: fingerprint.into(),
+        confirmation_label: None,
+    };
+    let signal = async |signal| {
+        shared
+            .on_hosted_claude_approval("work", &id, observed_at(), signal)
+            .await
+            .unwrap();
+    };
+    let post = async || {
+        let seq = shared
+            .api
+            .append(
+                &NewEvent::new(
+                    c.clone(),
+                    Kind::Question,
+                    Address::senator(&agent("worker")),
+                    "permission",
+                )
+                .to(Address::Chair)
+                .with_meta(meta::HOSTED_APPROVAL, serde_json::json!(true)),
+            )
+            .await
+            .unwrap()
+            .event
+            .seq;
+        shared
+            .store
+            .edit_hosted_approvals(&id, |state| {
+                state.notices.last_mut().unwrap().seq = Some(seq);
+                true
+            })
+            .unwrap();
+        seq
+    };
+    let answer = async |seq, allow| {
+        Box::pin(front.dispatch_authorized(Request::ChairPrompt {
+            relay: None,
+            session: selector.clone(),
+            seq,
+            allow,
+        }))
+        .await
+    };
+
+    signal(request("first")).await;
+    signal(ClaudeApprovalSignal::Pending).await;
+    let first = post().await;
+    let typed = async {
+        let (stream, _) = terminal.accept().await.unwrap();
+        let mut stream = tokio::io::BufReader::new(stream);
+        let line = ipc::read_line(&mut stream).await.unwrap().unwrap();
+        stream
+            .get_mut()
+            .write_u8(crate::host::control::ANSWERED)
+            .await
+            .unwrap();
+        line
+    };
+    let (reply, line) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(answer(first, false), typed)
+    })
+    .await?;
+    assert!(reply.ok, "{:?}", reply.error);
+    assert!(line.contains("deny"), "{line}");
+
+    // A newer request, whose own notification is still to come: an answer to
+    // the older notice reaches no terminal.
+    signal(request("second")).await;
+    signal(ClaudeApprovalSignal::Pending).await;
+    let second = post().await;
+    signal(request("second")).await;
+    let refused = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::select! {
+            biased;
+            _ = terminal.accept() => panic!("typed into the terminal"),
+            reply = answer(second, true) => reply,
+        }
+    })
+    .await?;
+    assert!(!refused.ok);
+    server.shutdown().await?;
+    Ok(())
+}
+
 #[tokio::test]
 async fn appointed_ordinary_authorization_uses_only_the_existing_reads() {
     let dir = tempfile::tempdir().unwrap();
