@@ -1191,6 +1191,8 @@ fn senate_join_ends_with_the_seats_status_line() {
             member: true,
             chairs: Vec::new(),
             desk: None,
+            reason: None,
+            next_step: None,
             seat_duty_policy: Default::default(),
         },
         capabilities: Vec::new(),

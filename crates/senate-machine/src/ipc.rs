@@ -3933,6 +3933,10 @@ impl CallerSession {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionIdentity {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<IdentityReason>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_step: Option<String>,
     #[serde(flatten)]
     pub caller: CallerSession,
     pub alias: Option<SenatorName>,
@@ -5110,9 +5114,47 @@ pub struct NodeStatus {
     pub connected: bool,
 }
 
+/// A caller-safe diagnosis independent of the legacy refusal code.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IdentityReason {
+    Unregistered,
+    Unbound,
+    Ambiguous,
+    PermissionDenied,
+}
+
+impl IdentityReason {
+    pub fn guidance(self, locale: Locale) -> &'static str {
+        match self {
+            Self::Unregistered => locale.pick(
+                "当前调用没有可验证的 Senate 登记。请恢复原会话，通过 bridge 登记，再调用 join(committee)。若普通终端尚未启用集成，可请本人运行 `senate setup install --yes`，然后在本会话发送一条消息并重试。",
+                "This calling session is not registered with the Senate bridge or cannot be verified. Resume the original session, register through the bridge and call join(committee). If a bare terminal needs integration, ask the person to opt in with `senate setup install --yes`, then send any prompt in this session and retry."),
+            Self::Unbound => locale.pick(
+                "会话已登记，但尚未加入委员会。调用 join(committee) 或在工作区运行 senate join <committee>。",
+                "This registered session is not joined to a Senate committee. Call join(committee) or run senate join <committee> in the workspace."),
+            Self::Ambiguous => locale.pick(
+                "多个会话匹配。请从目标会话通过带会话标识的 bridge 重试。",
+                "Multiple sessions match. Retry from the intended conversation through a bridge that identifies it."),
+            Self::PermissionDenied => locale.pick(
+                "当前身份没有此权限。请让有权者以自己的身份操作。",
+                "This caller lacks permission. Ask an authorized person or session to act under its own identity."),
+        }
+    }
+
+    pub fn refusal(self, code: &str, locale: Locale) -> IpcError {
+        IpcError {
+            reason: Some(self),
+            ..IpcError::new(code, self.guidance(locale))
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]
 #[error("{message}")]
 pub struct IpcError {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<IdentityReason>,
     pub code: String,
     pub message: String,
     /// With [`codes::AMBIGUOUS_RECIPIENT`]: the agents to choose from.
@@ -5126,6 +5168,11 @@ pub struct IpcError {
 impl IpcError {
     pub fn new(code: &str, message: impl Into<String>) -> Self {
         Self {
+            reason: matches!(
+                code,
+                codes::NOT_A_PERSON | codes::NOT_CHAIRING | codes::NOT_PRESIDING
+            )
+            .then_some(IdentityReason::PermissionDenied),
             code: code.to_string(),
             message: message.into(),
             candidates: Vec::new(),
@@ -5145,6 +5192,7 @@ impl IpcError {
     /// agents; the asker must name one of `candidates`.
     pub fn ambiguous(message: impl Into<String>, candidates: Vec<SenatorName>) -> Self {
         Self {
+            reason: None,
             code: codes::AMBIGUOUS_RECIPIENT.to_string(),
             message: message.into(),
             candidates,
@@ -6247,6 +6295,28 @@ mod tests {
         let old: LocalDelivery =
             serde_json::from_str(r#"{"agent":"e","state":"delivered","via":"hook"}"#).unwrap();
         assert_eq!((old.reach, old.since, old.stuck), (None, None, false));
+    }
+
+    #[test]
+    fn identity_reasons_are_additive_and_localized() {
+        let old: IpcError =
+            serde_json::from_str(r#"{"code":"no_session","message":"missing"}"#).unwrap();
+        assert_eq!(old.reason, None);
+        for (reason, key) in [
+            (IdentityReason::Unregistered, "unregistered"),
+            (IdentityReason::Unbound, "unbound"),
+            (IdentityReason::Ambiguous, "ambiguous"),
+            (IdentityReason::PermissionDenied, "permission_denied"),
+        ] {
+            let error = reason.refusal(codes::BAD_REQUEST, Locale::En);
+            assert_eq!(error.code, codes::BAD_REQUEST);
+            assert_eq!(serde_json::to_value(&error).unwrap()["reason"], key);
+            assert_ne!(error.message, reason.guidance(Locale::Zh));
+        }
+        assert_eq!(
+            IpcError::new(codes::NOT_CHAIRING, "chair").reason,
+            Some(IdentityReason::PermissionDenied)
+        );
     }
 
     #[test]

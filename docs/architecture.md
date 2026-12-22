@@ -1274,3 +1274,19 @@ platform follow, without ever holding the log or the Speaker up:
 - A surface that answers `Unsupported` is not asked again.
 
 `MembershipPolicy` (`ChatGateway::with_membership_policy`) holds the numbers.
+
+## Session identity diagnostics
+
+MCP `whoami` and `senate senator me` keep the verified identity available
+before joining. An unbound identity adds `reason` and `next_step`. With no
+verified caller, the CLI retains its JSON `null` result. IPC refusals retain
+their codes and can add a `reason`. MCP renders these errors as JSON text.
+
+| Reason | Next step | 下一步 |
+| --- | --- | --- |
+| `unregistered` | Resume and register the calling session through its bridge. | 恢复原会话，通过 bridge 登记。 |
+| `unbound` | Call `join(committee)` in that session. | 在当前会话调用 `join(committee)`。 |
+| `ambiguous` | Retry through a bridge that identifies the intended conversation. | 通过能标明目标会话的 bridge 重试。 |
+| `permission_denied` | Ask an authorized caller to act in their own name. | 请有权限者以自己的身份操作。 |
+
+An unverifiable selector gets the same guidance as a missing registration.

@@ -5,7 +5,7 @@ use super::*;
 #[derive(Subcommand)]
 pub(super) enum SenatorCmd {
     /// Inspect this session's verified identity and roles.
-    #[command(about = cli_help::locale().pick("查看当前会话的身份和角色。", "Show this session's verified identity and roles."))]
+    #[command(about = cli_help::locale().pick("查看当前会话的身份、角色和未绑定时的操作提示。", "Show verified identity, roles and how to join if unbound."))]
     Me {
         #[arg(long, help = cli_help::locale().pick("输出 JSON。", "Print JSON."))]
         json: bool,
@@ -161,6 +161,9 @@ pub(super) async fn show_identity(
         locale.pick("会话", "Session"),
         identity.caller.session_id
     );
+    if let Some(step) = identity.next_step {
+        println!("{step}");
+    }
     if let Some(alias) = identity.alias {
         println!("{}  {alias}", locale.pick("别名", "Alias"));
     }
@@ -204,13 +207,7 @@ pub(super) fn run_senator(command: SenatorCmd, output: Output) -> anyhow::Result
                 } else if json {
                     print_json(&serde_json::Value::Null)
                 } else {
-                    println!(
-                        "{}",
-                        locale.pick(
-                            "当前终端没有已验证的 Senate 会话。",
-                            "This terminal has no verified Senate session."
-                        )
-                    );
+                    println!("{}", ipc::IdentityReason::Unregistered.guidance(locale));
                     Ok(())
                 }
             })

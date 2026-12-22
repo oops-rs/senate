@@ -744,13 +744,13 @@ mod tests {
             let denied = front
                 .guarded_dispatch(Some(child_pid), guidance, request.clone())
                 .await;
-            assert!(
-                denied
-                    .error
-                    .unwrap()
-                    .message
-                    .contains("senator::local-helper")
+            let error = denied.error.unwrap();
+            assert_eq!(error.code, crate::ipc::codes::NOT_A_PERSON);
+            assert_eq!(
+                error.reason,
+                Some(crate::ipc::IdentityReason::PermissionDenied)
             );
+            assert!(!error.message.contains("local-helper"));
             let local = front
                 .guarded_dispatch(Some(std::process::id()), guidance, request)
                 .await;
@@ -770,7 +770,10 @@ mod tests {
             .await
             .unwrap_err();
         assert!(
-            refused.message.contains("senator::local-helper"),
+            refused
+                .message
+                .contains("inside the process tree of a coding session")
+                && !refused.message.contains("local-helper"),
             "unexpected refusal: {}",
             refused.message
         );
@@ -874,7 +877,10 @@ mod tests {
             .await
             .unwrap_err();
         assert!(
-            refused.message.contains("senator::local-helper"),
+            refused
+                .message
+                .contains("inside the process tree of a coding session")
+                && !refused.message.contains("local-helper"),
             "unexpected refusal: {}",
             refused.message
         );

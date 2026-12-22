@@ -209,10 +209,7 @@ impl Front {
     }
 
     pub(super) fn no_session_authority(&self, code: &'static str) -> IpcError {
-        IpcError::new(code, self.primary().locale.pick(
-            "当前窗口的 Senate 连接已失效。请重新打开 Codex 或 Claude，恢复原会话后重试。",
-            "This window lost its Senate connection. Reopen Codex or Claude, resume the conversation, and try again.",
-        ))
+        ipc::IdentityReason::Unregistered.refusal(code, self.primary().locale)
     }
 
     pub(super) fn verify_session_instance(
@@ -302,10 +299,9 @@ impl Front {
                     if prior.session_id == session.session_id {
                         continue;
                     }
-                    return Err(IpcError::bad_request(shared.locale.pick(
-                        "多个会话共用此进程，无法确定调用者。",
-                        "Multiple live sessions share this process. The calling session is ambiguous.",
-                    )));
+                    return Err(
+                        ipc::IdentityReason::Ambiguous.refusal(codes::BAD_REQUEST, shared.locale)
+                    );
                 }
                 found = Some(Self::caller_info(&session));
             }
@@ -372,7 +368,13 @@ impl Front {
         } else {
             (false, None, None)
         };
+        let reason = caller
+            .committee
+            .is_none()
+            .then_some(ipc::IdentityReason::Unbound);
         Ok(ipc::SessionIdentity {
+            reason,
+            next_step: reason.map(|r| r.guidance(shared.locale).to_owned()),
             member,
             caller,
             chairs,

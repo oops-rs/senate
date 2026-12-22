@@ -2454,10 +2454,8 @@ async fn session_approve_is_refused_inside_a_hosted_sessions_process_tree() {
     .await;
     assert!(out.contains("exit 5"), "{out}");
     assert!(
-        out.contains(&format!(
-            "inside the process tree of {}",
-            Address::senator(&launch.senator).in_text()
-        )),
+        out.contains("inside the process tree of a coding session")
+            && !out.contains(&Address::senator(&launch.senator).in_text()),
         "{out}"
     );
     assert!(out.contains("a person's decision"), "{out}");

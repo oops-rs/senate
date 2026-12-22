@@ -178,21 +178,7 @@ impl Shared {
                 })
         };
         let Some(session) = by_id.or_else(by_pid) else {
-            return Err(IpcError::new(
-                codes::NO_SESSION,
-                self.locale.pick(
-                    "这个会话还没有在 Senate bridge 登记。Senate 只服务它托管的会话和主动加入的会话：\
-                     调用 join(committee) 为这个会话登记并加入委员会。如果 join 也这样回答，说明 bridge \
-                     还没有收到这个会话的 SessionStart / UserPromptSubmit 钩子。检查守护进程，\
-                     裸终端还需用 `senate setup install --yes` 启用全局集成。发送一条消息后重试。",
-                    "This session is not registered with the Senate bridge. Senate serves the \
-                     sessions it hosts and the ones that join: call join(committee) to register \
-                     this session and join a committee. If join answers the same, the bridge has \
-                     not heard this session's SessionStart / UserPromptSubmit hooks. Check the daemon. \
-                     For bare terminals, opt in with `senate setup install --yes`. Then send any prompt in this \
-                     session and try again.",
-                ),
-            ));
+            return Err(ipc::IdentityReason::Unregistered.refusal(codes::NO_SESSION, self.locale));
         };
         if touch {
             self.store
@@ -203,40 +189,10 @@ impl Shared {
     }
 
     pub(super) fn bound(&self, session: &Session) -> Result<CommitteeId, IpcError> {
-        session.committee().cloned().ok_or_else(|| {
-            // The branch convention is a way to bind only when it is on.
-            let branch = self.convention.as_ref().map(|naming| {
-                naming
-                    .developer(
-                        &CommitteeId::new("committee")
-                            .unwrap_or_else(|_| unreachable!("a valid id")),
-                        &self.config.person,
-                    )
-                    .replace("/committee/", "/<committee>/")
-            });
-            IpcError::new(
-                codes::NOT_JOINED,
-                match self.locale {
-                    Locale::Zh => format!(
-                        "这个会话没有加入任何 Senate 委员会。请你的用户在这个工作区里运行 \
-                         `senate join <committee>`（写入 `.senate/committee`）{}，\
-                         或者调用 join(committee) 只为这个会话加入。",
-                        branch
-                            .map(|b| format!("，或者改在 `{b}` 分支上工作"))
-                            .unwrap_or_default()
-                    ),
-                    Locale::En => format!(
-                        "This session is not joined to a Senate committee. Ask your user to run \
-                         `senate join <committee>` in this worktree (it writes \
-                         `.senate/committee`){}, or call join(committee) to join for this \
-                         session only.",
-                        branch
-                            .map(|b| format!(", or to work on a `{b}` branch"))
-                            .unwrap_or_default()
-                    ),
-                },
-            )
-        })
+        session
+            .committee()
+            .cloned()
+            .ok_or_else(|| ipc::IdentityReason::Unbound.refusal(codes::NOT_JOINED, self.locale))
     }
 
     /// Append, turning the server's `ambiguous_recipient` into an error that

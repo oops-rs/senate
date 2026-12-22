@@ -1165,6 +1165,16 @@ impl Front {
                 Request::Personal(action) => wrap(self.personal(action).await),
                 _ => self.dispatch(request).await,
             },
+            Err(_)
+                if super::front::selector_of(&request)
+                    .is_some_and(|s| *s == SessionSelector::default())
+                    && !request_effect(&request).requires_operator() =>
+            {
+                Reply::err(
+                    ipc::IdentityReason::Unregistered
+                        .refusal(codes::NOT_A_PERSON, self.primary().locale),
+                )
+            }
             Err(refused) => Reply::err(refused),
         }
     }
@@ -1878,9 +1888,19 @@ impl Front {
         match owner {
             Some(owner) => {
                 tracing::warn!(peer, op, %owner, guidance, "refused person-only IPC from inside a coding session's process tree");
-                Err(refusal(&format!(
-                    "this request comes from inside the process tree of {owner}. {guidance}"
-                )))
+                // An ancestor can exclude an operator, but it cannot identify
+                // a particular conversation. Keep the diagnostic anonymous.
+                let reason = match (self.primary().locale, owner.as_str()) {
+                    (Locale::En, "the Senate daemon") => {
+                        "this request comes from inside the process tree of the Senate daemon."
+                    }
+                    (Locale::En, _) => {
+                        "this request comes from inside the process tree of a coding session."
+                    }
+                    (Locale::Zh, "the Senate daemon") => "此请求来自 Senate 守护进程的进程树。",
+                    (Locale::Zh, _) => "此请求来自编程会话的进程树。",
+                };
+                Err(refusal(&format!("{reason} {guidance}")))
             }
             None => {
                 tracing::debug!(
@@ -2563,16 +2583,7 @@ mod tests {
             session_id: Some("missing".into()),
             claude_pid: None,
         };
-        for (locale, text) in [
-            (
-                Locale::En,
-                "This window lost its Senate connection. Reopen Codex or Claude, resume the conversation, and try again.",
-            ),
-            (
-                Locale::Zh,
-                "当前窗口的 Senate 连接已失效。请重新打开 Codex 或 Claude，恢复原会话后重试。",
-            ),
-        ] {
+        for (locale, text) in [(Locale::En, "not registered"), (Locale::Zh, "没有可验证")] {
             let dir = tempfile::tempdir().unwrap();
             let front = test_front(dir.path(), Some(false), locale).await;
             for error in [
@@ -2580,7 +2591,12 @@ mod tests {
                 front.verify_bound_selector(None, &selector).unwrap_err(),
                 front.whoami(None, &selector).await.unwrap_err(),
             ] {
-                assert_eq!(error.message, text);
+                assert_eq!(
+                    serde_json::to_value(&error).unwrap()["reason"],
+                    "unregistered"
+                );
+                assert!(!error.message.contains("missing"));
+                assert!(error.message.contains(text));
             }
         }
     }

@@ -1871,7 +1871,11 @@ fn internal(e: StoreError) -> IpcError {
 }
 
 fn server_error(e: ApiClientError) -> IpcError {
-    IpcError::new(codes::SERVER, e.to_string())
+    let mut error = IpcError::new(codes::SERVER, e.to_string());
+    if matches!(e, ApiClientError::Api { status: 403, .. }) {
+        error.reason = Some(ipc::IdentityReason::PermissionDenied);
+    }
+    error
 }
 
 fn wrap<T: Serialize>(result: Result<T, IpcError>) -> Reply {

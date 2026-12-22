@@ -208,6 +208,8 @@ mod tests {
             member: true,
             chairs: Vec::new(),
             desk: desk.then_some(crate::ipc::DeskRole::Secretary),
+            reason: None,
+            next_step: None,
             seat_duty_policy: policy,
         }
     }

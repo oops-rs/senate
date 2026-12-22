@@ -1879,6 +1879,9 @@ fn describe(e: ClientError, locale: Locale) -> String {
             text.push_str(&list);
             text
         }
+        ClientError::Remote(e) if e.reason.is_some() => {
+            serde_json::to_string(&e).unwrap_or(e.message)
+        }
         ClientError::Remote(e) => e.message,
         other => other.to_string(),
     }
@@ -2441,7 +2444,7 @@ impl SenateMcp {
 
     #[tool(
         name = "whoami",
-        description = "Inspect your verified senator ID, alias, committee, duty, chair appointments, Speaker’s desk role, and role-scoped capabilities. Call after a mid-session role change to refresh available capabilities."
+        description = "Inspect your verified senator ID, alias, committee, duty, chair appointments, Speaker’s desk role, and role-scoped capabilities. An unbound session receives a reason and next_step. Call after a mid-session role change to refresh available capabilities."
     )]
     async fn whoami(&self) -> Result<String, String> {
         let mut reply: ipc::WhoamiReply = self
@@ -5150,7 +5153,7 @@ fn role_description(
     }
     if name == "whoami" && locale == Locale::Zh {
         return Some(
-            "查看守护进程验证的 senator 身份、别名、委员会、职责、主席任命和办公桌角色。".into(),
+            "查看守护进程验证的 senator 身份、别名、委员会、职责、主席任命和办公桌角色。未绑定时返回原因和下一步。".into(),
         );
     }
     let role = if CHAIR_TOOLS.contains(&name) {
@@ -5292,17 +5295,8 @@ impl ServerHandler for SenateMcp {
                     .into(),
             );
         }
-        if this.runtime == Runtime::Agy && this.selector.session_id.is_none() {
-            let reason = this.locale.pick(
-                "此调用缺少 Antigravity 的会话身份。",
-                "Antigravity did not identify the calling session.",
-            );
-            return Ok(
-                rmcp::model::CallToolResult::error(vec![rmcp::model::ContentBlock::text(reason)])
-                    .into(),
-            );
-        }
-        if this.selector == SessionSelector::default()
+        if (this.runtime == Runtime::Agy && this.selector.session_id.is_none())
+            || this.selector == SessionSelector::default()
             || (this.runtime == Runtime::Claude
                 && (context.meta.contains_key("threadId")
                     || context
@@ -5310,10 +5304,9 @@ impl ServerHandler for SenateMcp {
                         .get("x-codex-turn-metadata")
                         .is_some_and(|v| v.get("thread_id").is_some())))
         {
-            let reason = this.locale.pick(
-                "此调用缺少会话身份。",
-                "The runtime did not identify the calling session.",
-            );
+            let error =
+                ipc::IdentityReason::Unregistered.refusal(ipc::codes::NO_SESSION, this.locale);
+            let reason = serde_json::to_string(&error).unwrap_or(error.message);
             return Ok(
                 rmcp::model::CallToolResult::error(vec![rmcp::model::ContentBlock::text(reason)])
                     .into(),
@@ -8212,6 +8205,8 @@ mod tests {
                             member: true,
                             chairs: Vec::new(),
                             desk: None,
+                            reason: None,
+                            next_step: None,
                             seat_duty_policy: Default::default(),
                         },
                         capabilities: Vec::new(),
@@ -8357,6 +8352,8 @@ mod tests {
                         member: true,
                         chairs: vec![CommitteeId::new("payments").unwrap()],
                         desk: None,
+                        reason: None,
+                        next_step: None,
                         seat_duty_policy: Default::default(),
                     };
                     let capabilities = crate::capabilities::for_identity(&identity, Locale::En);
