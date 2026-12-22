@@ -351,8 +351,15 @@ impl Shared {
             let running = crate::host::running(&paths, &host).map_err(IpcError::internal)?;
             // The unit fixture exits on acknowledgement instead of hosting a terminal.
             #[cfg(test)]
-            let running = running || self.scope_fixture;
-            running && !crate::host::awaiting_publication(&paths, &host)
+            let running = running
+                || (self.scope_fixture && !crate::host::awaiting_publication(&paths, &host));
+            if running && crate::host::awaiting_publication(&paths, &host) {
+                return Err(IpcError::new(
+                    codes::SERVER,
+                    "Worker publication pending / 正在等待执行者完成登记",
+                ));
+            }
+            running
         } else {
             false
         };
@@ -877,7 +884,7 @@ impl Shared {
                 tracing::warn!(%error,"queued launch notice pending");
             }
             drop(permit);
-            let reply = self.finish_worker(&mut attempt, Ok(&auth)).await?;
+            let reply = self.resume_worker(&mut attempt, Ok(&auth)).await?;
             self.store
                 .settle_followup(&attempt.id, false)
                 .map_err(internal)?;
