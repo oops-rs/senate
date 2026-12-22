@@ -116,7 +116,23 @@ pub(super) async fn inbox(
     } else {
         drop_idle_seats(&mut docket)
     };
-    let mut out = person::render_unified_inbox(
+    let appointments = if ipc::APPOINTMENTS_ENABLED
+        && matches!(
+            filter,
+            person::InboxViewFilter::All | person::InboxViewFilter::Approvals
+        ) {
+        daemon_call::<Vec<ipc::AppointmentCard>>(
+            paths,
+            &Request::AppointmentDesk {
+                decision: ipc::AppointmentDecision::List,
+            },
+        )
+        .await
+        .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    let mut out = person::render_unified_inbox_with_appointments(
         person::UnifiedInbox {
             reply: &threads,
             approvals: &approvals_reply.approvals,
@@ -132,6 +148,7 @@ pub(super) async fn inbox(
             verbose,
             terminal,
         },
+        &appointments,
     );
     if matches!(
         filter,
@@ -162,37 +179,6 @@ pub(super) async fn inbox(
     }
     if !verbose {
         out = crate::format::display_bylines(&out, aliases.as_ref(), Some(&committee));
-    }
-    if ipc::APPOINTMENTS_ENABLED
-        && matches!(
-            filter,
-            person::InboxViewFilter::All | person::InboxViewFilter::Approvals
-        )
-        && let Ok(cards) = daemon_call::<Vec<ipc::AppointmentCard>>(
-            paths,
-            &Request::AppointmentDesk {
-                decision: ipc::AppointmentDecision::List,
-            },
-        )
-        .await
-    {
-        for card in cards {
-            let state = if card.state == ipc::AppointmentState::Approved {
-                locale.pick("已同意，等待任命", "Approved, appointment pending")
-            } else {
-                locale.pick("等待 Speaker 答复", "Awaiting the Speaker")
-            };
-            out.push_str(&format!("\n{} · {state} · {}", card.id, card.question));
-            if let Some(note) = card.quoted_note {
-                out.push_str(&format!("\n  {note}"))
-            }
-            if card.recent_refusal {
-                out.push_str(locale.pick(
-                    "\n  过去一天内拒绝过同一人对该委员会的申请。",
-                    "\n  A session of this person was refused for this committee in the last day.",
-                ))
-            }
-        }
     }
     Ok(out)
 }

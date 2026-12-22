@@ -449,6 +449,16 @@ fn section_action(
 /// acceptance, unread updates; then My Commissions (what the person
 /// sponsored that is in none of them) and the agents' own threads.
 pub fn render_unified_inbox(inbox: UnifiedInbox<'_>, view: InboxView<'_>) -> String {
+    render_unified_inbox_with_appointments(inbox, view, &[])
+}
+
+/// Include the private cards in the authorization count before deciding
+/// whether the Speaker has an empty inbox.
+pub fn render_unified_inbox_with_appointments(
+    inbox: UnifiedInbox<'_>,
+    view: InboxView<'_>,
+    appointments: &[crate::ipc::AppointmentCard],
+) -> String {
     let UnifiedInbox {
         reply,
         approvals,
@@ -554,7 +564,30 @@ pub fn render_unified_inbox(inbox: UnifiedInbox<'_>, view: InboxView<'_>) -> Str
                     body.push_str(&render_approval_line(item, locale));
                 }
             }
-            InboxSection::Authorization => n += docket_count,
+            InboxSection::Authorization => {
+                n += docket_count + appointments.len();
+                for card in appointments {
+                    let state = if card.state == crate::ipc::AppointmentState::Approved {
+                        locale.pick("已同意，等待任命", "Approved, appointment pending")
+                    } else {
+                        locale.pick("等待 Speaker 答复", "Awaiting the Speaker")
+                    };
+                    body.push_str(&format!("\n  {} · {state} · {}", card.id, card.question));
+                    if let Some(alias) = &card.quoted_alias {
+                        body.push_str(&format!("\n    {alias}"))
+                    }
+                    if let Some(note) = &card.quoted_note {
+                        body.push_str(&format!("\n    {note}"))
+                    }
+                    if card.recent_refusal {
+                        body.push_str(locale.pick(
+                            "\n    过去一天内拒绝过同一人对该委员会的申请。",
+                            "\n    A session of this person was refused for this committee in the last day.",
+                        ))
+                    }
+                }
+            }
+
             InboxSection::Acceptance | InboxSection::Unread => {}
         }
         for t in &threads {

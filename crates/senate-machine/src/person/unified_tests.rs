@@ -386,3 +386,51 @@ fn nothing_waiting_says_so_in_each_filter() {
             .contains("payments 上没有在等你的 thread。")
     );
 }
+
+#[test]
+fn appointment_alone_counts_as_one_authorization() {
+    let mut f = fixture();
+    f.reply.threads.clear();
+    let card = crate::ipc::AppointmentCard {
+        id: senate_core::EventId::new(),
+        senator: "worker".parse().unwrap(),
+        session_id: "session".into(),
+        machine: "studio".into(),
+        role: crate::ipc::AppointmentRole::Chair,
+        committees: vec!["payments".parse().unwrap()],
+        question: "Allow worker to chair payments?".into(),
+        quoted_alias: Some("Session’s chosen name “reviewer”".into()),
+        quoted_note: None,
+        recent_refusal: false,
+        expires_at: Utc::now(),
+        state: crate::ipc::AppointmentState::Open,
+        decided_by: None,
+        decided_at: None,
+        retry_allowed_by: None,
+    };
+    for filter in [InboxViewFilter::Approvals, InboxViewFilter::All] {
+        let out = render_unified_inbox_with_appointments(
+            UnifiedInbox {
+                reply: &f.reply,
+                approvals: &[],
+                prompts: &[],
+                docket: None,
+                docket_has_items: false,
+            },
+            InboxView {
+                filter,
+                all: false,
+                locale: Locale::En,
+                aliases: None,
+                verbose: false,
+                terminal: None,
+            },
+            std::slice::from_ref(&card),
+        );
+        assert!(
+            out.contains("(1)") && out.contains("reviewer") && out.contains(&card.question),
+            "{out}"
+        );
+        assert!(!out.contains("Nothing waits"));
+    }
+}
