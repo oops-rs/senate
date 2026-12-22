@@ -307,6 +307,7 @@ async fn handoff_node_sender() -> anyhow::Result<()> {
     Ok(())
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn a_secretary_on_a_node_replaces_the_chair() -> anyhow::Result<()> {
     let dir = crate::testenv::short_tempdir()?;
