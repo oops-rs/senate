@@ -593,6 +593,9 @@ pub fn render_unified_inbox_with_appointments(
                             body.push_str(&format!("\n    {label} · {names}"));
                         }
                     }
+                    if let Some(reason) = &card.reason {
+                        body.push_str(&format!("\n    {reason}"));
+                    }
                     if let Some(alias) = &card.quoted_alias {
                         body.push_str(&format!("\n    {alias}"))
                     }

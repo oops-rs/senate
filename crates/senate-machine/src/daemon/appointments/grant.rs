@@ -143,7 +143,35 @@ impl AppointmentGrant for LocalDesk {
 }
 
 impl Record {
-    fn progress(&mut self, pending: Vec<CommitteeId>) {
+    pub(super) fn finish(&mut self, l: Locale, state: State) {
+        self.card.state = state;
+        self.card.reason = Some(
+            match state {
+                State::Applied => l.pick("变更已记录。", "The change was recorded."),
+                State::Refused => {
+                    l.pick("议长拒绝了这次申请。", "The Speaker refused this request.")
+                }
+                State::Expired => l.pick("已超过 24 小时。", "The 24-hour deadline passed."),
+                State::SessionEnded => l.pick(
+                    "申请会话已结束或席位已移除。",
+                    "The session ended or lost its seat.",
+                ),
+                State::Superseded => l.pick(
+                    "会话或任命权限已变更。",
+                    "The session or appointment authority changed.",
+                ),
+                State::GrantRefused => l.pick(
+                    "任命未获许可。请核实当前议长和任命权限。",
+                    "Appointment refused. Check the current Speaker and appointment authority.",
+                ),
+                State::Open | State::Approved => unreachable!("not a final decision"),
+            }
+            .into(),
+        );
+    }
+
+    fn progress(&mut self, l: Locale, pending: Vec<CommitteeId>) {
+        self.recorded = true;
         self.card.completed = self
             .card
             .committees
@@ -151,12 +179,17 @@ impl Record {
             .filter(|c| !pending.contains(c))
             .cloned()
             .collect();
-        self.card.state = if pending.is_empty() {
-            State::Applied
-        } else {
-            State::Approved
-        };
         self.card.pending = pending;
+        if self.card.pending.is_empty() {
+            self.finish(l, State::Applied);
+        } else {
+            self.card.state = State::Approved;
+            let stop = format!("senate appointment remove {} --all", self.card.senator);
+            self.card.reason = Some(l.pick(
+                format!("变更已记录，仍有委员会待写入。停止并全部撤任请运行 {stop}。"),
+                format!("Change recorded. Some committees are pending. To stop and remove all, run {stop}."),
+            ));
+        }
     }
 
     pub(super) fn supersede(&mut self, l: Locale, now: &Expected) {
@@ -171,17 +204,6 @@ impl Record {
         if let Expected::Chair(chair) = now {
             self.card.chair_now = Some(chair_now(l, chair));
         }
-    }
-
-    fn refuse_write(&mut self, l: Locale) {
-        self.card.state = State::GrantRefused;
-        self.card.reason = Some(
-            l.pick(
-                "任命未获许可。请核实当前议长和任命权限。",
-                "Appointment refused. Check the current Speaker and appointment authority.",
-            )
-            .into(),
-        );
     }
 
     fn decision(&self, facts: &Authority) -> Option<ChairDecision> {
@@ -221,15 +243,15 @@ impl Shared {
         let grant = self.appointments.grant();
         let facts = match grant.authority(self, None).await {
             Ok(a) => a,
-            Err(e) if e.code == codes::NOT_PRESIDING => {
-                r.refuse_write(self.locale);
+            Err(e) if e.code == codes::NOT_PRESIDING && !r.recorded => {
+                r.finish(self.locale, State::GrantRefused);
                 return self.save_card(r);
             }
             Err(e) => return Err(e),
         };
         let now = grant.snapshot(self, &r.card, &facts).await?;
         if now.recorded {
-            r.progress(now.pending);
+            r.progress(self.locale, now.pending);
             if r.card.state == State::Applied {
                 return self.save_card(r);
             }
@@ -237,49 +259,56 @@ impl Shared {
             r.supersede(self.locale, &now.expected);
             return self.save_card(r);
         }
-        if r.decision(&facts).is_none() {
-            r.refuse_write(self.locale);
-            return self.save_card(r);
-        }
-        let requester_is_current = match &r.requester {
-            Some(who) => self.current(who).await?,
-            None => r.card.removal,
-        };
-        if let Some(ai) = &r.approving_session
-            && !self.current(ai).await?
-        {
-            r.refuse_write(self.locale);
-            return self.save_card(r);
-        }
-        // A node probe can take seconds. Verify the office after that wait,
-        // immediately before handing the saved decision to the writer.
-        let facts = match grant.authority(self, None).await {
-            Ok(current) => current,
-            Err(e) if e.code == codes::NOT_PRESIDING => {
-                r.refuse_write(self.locale);
+        // SINS owns a recorded operation, including its startup recovery.
+        // A session ending cannot revoke it. Only the same Speaker may resume it.
+        let (facts, decision) = if now.recorded {
+            self.save_card(r)?;
+            let Some(decision) = r.decision(&facts) else {
+                return Ok(());
+            };
+            (facts, decision)
+        } else {
+            let requester_is_current = match &r.requester {
+                Some(who) => self.current(who).await?,
+                None => r.card.removal,
+            };
+            if let Some(ai) = &r.approving_session
+                && !self.current(ai).await?
+            {
+                r.finish(self.locale, State::GrantRefused);
                 return self.save_card(r);
             }
-            Err(e) => return Err(e),
+            // A node probe can take seconds. Verify the office after that wait,
+            // immediately before handing the saved decision to the writer.
+            let facts = match grant.authority(self, None).await {
+                Ok(current) => current,
+                Err(e) if e.code == codes::NOT_PRESIDING => {
+                    r.finish(self.locale, State::GrantRefused);
+                    return self.save_card(r);
+                }
+                Err(e) => return Err(e),
+            };
+            let Some(decision) = r.decision(&facts) else {
+                r.finish(self.locale, State::GrantRefused);
+                return self.save_card(r);
+            };
+            if !requester_is_current
+                || !facts.valid(r)
+                || r.requester
+                    .as_ref()
+                    .is_some_and(|who| !facts.agents.contains(&who.senator))
+            {
+                r.finish(self.locale, State::Superseded);
+                return self.save_card(r);
+            }
+            (facts, decision)
         };
-        let Some(decision) = r.decision(&facts) else {
-            r.refuse_write(self.locale);
-            return self.save_card(r);
-        };
-        if !requester_is_current
-            || !facts.valid(r)
-            || r.requester
-                .as_ref()
-                .is_some_and(|who| !facts.agents.contains(&who.senator))
-        {
-            r.card.state = State::Superseded;
-            return self.save_card(r);
-        }
         match grant.write(self, r, decision).await {
-            Ok(pending) => r.progress(pending),
+            Ok(pending) => r.progress(self.locale, pending),
             Err(error) => {
                 let after = grant.snapshot(self, &r.card, &facts).await?;
                 if after.recorded {
-                    r.progress(after.pending);
+                    r.progress(self.locale, after.pending);
                 } else if error.code == code::STATE_CHANGED || after.expected != r.before {
                     r.supersede(self.locale, &after.expected);
                 } else if matches!(
@@ -290,7 +319,7 @@ impl Shared {
                         | code::CONFLICT
                         | code::UNAUTHORIZED
                 ) {
-                    r.refuse_write(self.locale);
+                    r.finish(self.locale, State::GrantRefused);
                 } else {
                     return Err(error);
                 }

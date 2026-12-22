@@ -516,3 +516,47 @@ async fn additions_keep_private_scope_and_explicitly_end_archived_appointments()
     );
     server.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn recorded_partial_scope_outlives_both_sessions() {
+    for speaker in ["alice", "next"] {
+        let dir = tempfile::tempdir().unwrap();
+        let (server, front) = start(dir.path(), Arc::new(MemoryStore::new()), speaker).await;
+        let s = front.primary();
+        heartbeat(s, &["middle"]).await;
+        seat(s, "middle", CommitteeSeatAction::Unseat).await;
+        let worker = session(s, "run", "worker");
+        let judge = if speaker == "alice" {
+            local_person(true)
+        } else {
+            session(s, "judge", "next")
+        };
+        let c = one(s, &worker, request(Role::Secretary, &["studio", "middle"])).await;
+        let partial = one(s, &judge, answer(&c, true)).await;
+        assert_eq!(partial.pending, names(&["middle"]));
+        s.store
+            .set_session_state(
+                if speaker == "alice" { "run" } else { "judge" },
+                SessionState::Ended,
+            )
+            .unwrap();
+        s.recover_appointments().await.unwrap();
+        let pending = s.record(&c.id).unwrap().card;
+        assert_eq!(pending.state, State::Approved, "{pending:?}");
+        assert_eq!(pending.completed, names(&["studio"]));
+        assert!(
+            pending
+                .reason
+                .unwrap()
+                .contains("senate appointment remove worker --all")
+        );
+        seat(s, "middle", CommitteeSeatAction::Join).await;
+        s.recover_appointments().await.unwrap();
+        let done = s.record(&c.id).unwrap().card;
+        assert_eq!(done.state, State::Applied);
+        assert!(done.reason.is_some());
+        assert_eq!(done.completed, c.committees);
+        assert_eq!(done.decided_by, partial.decided_by);
+        server.shutdown().await.unwrap();
+    }
+}

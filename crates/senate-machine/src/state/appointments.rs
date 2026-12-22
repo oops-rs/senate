@@ -34,6 +34,8 @@ pub(crate) struct Record {
     pub owner: String,
     pub term: String,
     pub before: Expected,
+    #[serde(default)]
+    pub recorded: bool,
     pub approving_session: Option<Identity>,
 }
 

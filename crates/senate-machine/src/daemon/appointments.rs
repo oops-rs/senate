@@ -462,9 +462,9 @@ impl Shared {
             false
         };
         if ended {
-            r.card.state = State::SessionEnded
+            r.finish(self.locale, State::SessionEnded)
         } else if Utc::now() >= r.card.expires_at {
-            r.card.state = State::Expired
+            r.finish(self.locale, State::Expired)
         } else {
             return Ok(());
         }
@@ -592,7 +592,7 @@ impl Shared {
         } else if r.card.removal {
             self.sweep_open_card(&mut r).await?;
         } else if Utc::now() >= r.card.expires_at {
-            r.card.state = State::Expired;
+            r.finish(self.locale, State::Expired);
             self.save_card(&r)?;
         }
         if r.card.state != State::Open {
@@ -613,7 +613,7 @@ impl Shared {
             .authority(self, r.requester.as_ref().map(|w| &w.senator))
             .await?;
         if !facts.valid(&r) || facts.actor(&caller).as_ref() != Some(&actor) {
-            r.card.state = State::Superseded;
+            r.finish(self.locale, State::Superseded);
         } else {
             if let Caller::Session(who) = caller {
                 self.live_caller(&who).await?;
@@ -627,17 +627,15 @@ impl Shared {
             }
             let now = Utc::now();
             if now >= r.card.expires_at {
-                r.card.state = State::Expired;
+                r.finish(self.locale, State::Expired);
                 self.save_card(&r)?;
                 return Ok(vec![r.display(self.locale)]);
             }
-            r.card.state = if approve {
-                State::Approved
-            } else {
-                State::Refused
-            };
             if approve {
+                r.card.state = State::Approved;
                 r.card.pending = r.card.committees.clone();
+            } else {
+                r.finish(self.locale, State::Refused);
             }
             r.card.decided_by = Some(actor);
             r.card.decided_at = Some(now);
@@ -816,6 +814,7 @@ impl Shared {
             owner: facts.owner,
             term: facts.term,
             before: before.expected,
+            recorded: false,
             approving_session: None,
         };
         self.save_card(&record)?;
@@ -829,7 +828,7 @@ impl Shared {
         expected: &Expected,
     ) -> Result<(), IpcError> {
         if Utc::now() >= r.card.expires_at {
-            r.card.state = State::Expired;
+            r.finish(self.locale, State::Expired);
         } else if !facts.valid(r) || r.before != *expected {
             r.supersede(self.locale, expected);
         } else {
@@ -916,6 +915,7 @@ impl Shared {
             owner: facts.owner.clone(),
             term: facts.term.clone(),
             before: snapshot.expected,
+            recorded: false,
             approving_session: None,
         };
         self.save_card(&record)?;
