@@ -9,6 +9,8 @@
 mod cli_a2a;
 #[path = "cli_agenda.rs"]
 mod cli_agenda;
+#[path = "cli_appointment.rs"]
+mod cli_appointment;
 #[path = "cli_batch.rs"]
 mod cli_batch;
 #[path = "cli_chat.rs"]
@@ -177,6 +179,8 @@ impl Output {
 
 #[derive(Subcommand)]
 enum Cmd {
+    #[command(flatten)]
+    Appointment(cli_appointment::Available),
     #[command(about = cli_help::locale().pick("查找委员会、成员和职责。", "Find committees, senators and their duties."))]
     Directory {
         #[arg(help = cli_help::locale().pick("名称、别名、职责或名片内容。", "Name, alias, duty or card text."), add = ArgValueCandidates::new(completion::directory))]
@@ -1067,6 +1071,7 @@ fn run(command: Cmd, output: Output) -> anyhow::Result<()> {
         Cmd::Session { command } => run_session(command, output),
         Cmd::Senator { command } => run_senator(command, output),
         Cmd::Terminal(args) => cli_terminal::run(args),
+        Cmd::Appointment(args) => cli_appointment::run(args),
         Cmd::Desk(args) => cli_desk::run(args),
         Cmd::Personal { action } => cli_personal::run(action),
         Cmd::Batch { action } => cli_batch::run(action),
