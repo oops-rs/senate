@@ -2557,10 +2557,12 @@ async fn handover_decision_survives_a_failed_cleanup() {
         *rig.store.fail_bind.lock().unwrap() = Some("cleanup");
         let lost = rig.desk.review(&actor, review, Arc::new(Allow)).await;
         assert!(matches!(lost, Err(PersonalError::Unknown(_))));
+        let open = "senate-personal:v1:handover-open:";
+        assert_eq!(rig.store.registry(open).await.unwrap().len(), 1);
         let first = rig.desk.handover_result(outside(), goal().key).await;
+        assert_eq!(first.as_ref().unwrap().statuses.len(), 1);
         rig.desk.revoke(&grant.id).await.unwrap();
         assert!(rig.desk.replies(&[actor]).await.unwrap().is_empty());
-        let open = "senate-personal:v1:handover-open:";
         assert!(rig.store.registry(open).await.unwrap().is_empty());
         let after = rig.desk.handover_result(outside(), goal().key).await;
         assert_eq!(after.unwrap(), first.unwrap());

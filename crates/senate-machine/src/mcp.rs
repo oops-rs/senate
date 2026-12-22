@@ -2458,12 +2458,12 @@ impl SenateMcp {
                     tracing::warn!("daemon call failed ({e}); resending with the same event id");
                     attempt += 1;
                 }
-                // The refusal answers the repeat, not the attempt before it.
-                Err(e @ ClientError::Remote(_)) if attempt > 1 => {
-                    let refused = describe(e, self.locale);
+                // This ends the repeat. It says nothing of the attempt before.
+                Err(e) if attempt > 1 => {
+                    let ended = describe(e, self.locale);
                     return Err(self.locale.pick(
-                        format!("结果未知：首次发送没有收到答复，可能已记录。请先核对再重发。重试的答复：{refused}"),
-                        format!("Outcome unknown: the first attempt got no reply and may be recorded. Check before sending it again. The repeat was answered: {refused}"),
+                        format!("结果未知：首次发送没有收到答复，可能已记录。请先核对再重发。重试结果：{ended}"),
+                        format!("Outcome unknown: the first attempt got no reply and may be recorded. Check before sending it again. The repeat ended with: {ended}"),
                     ));
                 }
                 Err(e) => return Err(describe(e, self.locale)),

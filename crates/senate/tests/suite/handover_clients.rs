@@ -347,8 +347,19 @@ async fn a_refused_repeat_never_hides_a_secretary_write_that_may_be_recorded() {
         } else {
             "handover_refused"
         };
-        let call = Some(("secretary_work", args.clone()));
-        let (_, text) = client(&[], call, "en", vec![Value::Null, refusal(code, "gone")]).await;
-        assert!(text.to_lowercase().contains("unknown"), "{args}: {text}");
+        // Refused, lost again, or nobody listening any more.
+        for replies in [
+            vec![Value::Null, refusal(code, "gone")],
+            vec![Value::Null, Value::Null],
+            vec![Value::Null],
+        ] {
+            let call = Some(("secretary_work", args.clone()));
+            let (_, text) = client(&[], call, "en", replies).await;
+            assert!(
+                text.contains("Outcome unknown: the first attempt")
+                    || text.contains("handover_unknown"),
+                "{args}: {text}"
+            );
+        }
     }
 }
