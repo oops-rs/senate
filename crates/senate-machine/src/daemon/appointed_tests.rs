@@ -599,6 +599,7 @@ async fn appointed_host_launch_and_two_followups_need_no_person() -> anyhow::Res
 /// Nine workers for eight places. The ninth starts from the queue, its
 /// first task is refused once, and the next poll posts it exactly once. A
 /// chair who left in between never posts it.
+#[cfg(unix)]
 #[tokio::test]
 async fn appointed_queue_posts_the_first_task_once() -> anyhow::Result<()> {
     for replaced in [false, true] {
