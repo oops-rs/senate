@@ -1959,11 +1959,18 @@ async fn handover_reports_and_dispatch_results_exclude_private_item_notes() {
     let send = |op| rig.desk.dispatch(&actor, op, Arc::new(Allow));
     send(what.clone()).await.unwrap();
     send(what.clone()).await.unwrap();
-    let saved = decide(report("conference and evidence")).await.unwrap();
-    assert_eq!(
-        saved,
-        decide(report("conference and evidence")).await.unwrap()
-    );
+    let evidence = "界".repeat(2730);
+    rig.store.before_append.store(true, Ordering::SeqCst);
+    assert!(decide(report(&evidence)).await.is_err());
+    let saved = decide(report(&evidence)).await.unwrap();
+    let history = item_history(&rig, &review.operation).await;
+    let senate_core::secretary_work::SecretaryWorkReply::History { entries, .. } = &history else {
+        panic!()
+    };
+    assert_eq!(entries.len(), 4);
+    assert!(entries.iter().all(|e| e.by == actor));
+    assert_eq!(saved, decide(report(&evidence)).await.unwrap());
+    assert_eq!(history, item_history(&rig, &review.operation).await);
     assert!(decide(report("changed")).await.is_err());
     rig.appoint(false).await;
     what.operation = EventId::new();
@@ -1982,6 +1989,12 @@ async fn handover_reports_and_dispatch_results_exclude_private_item_notes() {
         .map(|m| m["state"].as_str().unwrap())
         .collect();
     assert_eq!(states, ["accepted", "dispatched", "report", "ended"]);
+    assert_eq!(events.statuses[2].text, evidence);
+    assert!(
+        !serde_json::to_string(&events)
+            .unwrap()
+            .contains("Claimed name")
+    );
     assert!(
         !serde_json::to_string(&events)
             .unwrap()
@@ -2270,7 +2283,7 @@ fn report(review: &Review) -> Review {
         action: Decision::Report {
             id: EventId::new(),
             progress: senate_core::handover::Progress::Answered,
-            text: "Evidence in the original thread".into(),
+            text: "Evidence from the project".into(),
         },
         ..review.clone()
     }
