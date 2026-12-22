@@ -154,7 +154,7 @@ async fn handover(replies: Vec<Value>) -> String {
 }
 
 #[tokio::test]
-async fn lost_then_offline_is_unknown_but_a_desk_answer_settles_it() {
+async fn a_lost_reply_is_settled_only_by_the_record() {
     let text = handover(vec![Value::Null, offline()]).await;
     assert!(
         text.contains("handover_unknown") && !text.contains("not sent"),
@@ -165,13 +165,13 @@ async fn lost_then_offline_is_unknown_but_a_desk_answer_settles_it() {
         text.contains("not sent") && !text.contains("unknown"),
         "{text}"
     );
-    for code in ["handover_conflict", "handover_refused"] {
-        let text = handover(vec![Value::Null, refusal(code, "desk decision")]).await;
-        assert!(
-            text.contains("desk decision") && !text.contains("unknown"),
-            "{text}"
-        );
-    }
+    // Only a conflict comes from the record. A refusal answers the repeat.
+    let text = handover(vec![Value::Null, refusal("handover_conflict", "desk")]).await;
+    assert!(text.contains("desk") && !text.contains("unknown"), "{text}");
+    let text = handover(vec![refusal("handover_refused", "desk")]).await;
+    assert!(text.contains("desk") && !text.contains("unknown"), "{text}");
+    let text = handover(vec![Value::Null, refusal("handover_refused", "desk")]).await;
+    assert!(text.contains("handover_unknown"), "{text}");
     let text=handover(vec![Value::Null,json!({"ok":true,"result":{"operation":senate_core::EventId::new(),"digest":"test","state":"created"}})]).await;
     assert!(text.contains("created"), "{text}");
 }
@@ -327,5 +327,28 @@ async fn personal_view_labels_claims_and_shows_open_and_refused_goals() {
         "outside scope",
     ] {
         assert!(text.contains(part), "{text}");
+    }
+}
+
+#[tokio::test]
+async fn a_refused_repeat_never_hides_a_secretary_write_that_may_be_recorded() {
+    let id = || json!(senate_core::EventId::new());
+    let (item, report) = (id(), id());
+    for args in [
+        json!({"action":"accept_handover","operation":id(),"digest":"test"}),
+        json!({"action":"refuse_handover","operation":id(),"digest":"test","text":"scope"}),
+        json!({"action":"report_handover","operation":id(),"digest":"test","text":"done","id":report,"state":"answered"}),
+        json!({"action":"create","id":id(),"title":"review"}),
+        json!({"action":"note","id":id(),"item":item,"text":"record this"}),
+        json!({"action":"dispatch","id":id(),"item":item,"grant":id(),"text":"record this"}),
+    ] {
+        let code = if args["digest"].is_null() {
+            "bad_request"
+        } else {
+            "handover_refused"
+        };
+        let call = Some(("secretary_work", args.clone()));
+        let (_, text) = client(&[], call, "en", vec![Value::Null, refusal(code, "gone")]).await;
+        assert!(text.to_lowercase().contains("unknown"), "{args}: {text}");
     }
 }

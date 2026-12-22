@@ -63,6 +63,13 @@ impl Record {
             .iter()
             .all(|s| s.state == HandoverState::Delivered)
     }
+    // Quoted, so that the goal cannot disguise the text around it. The
+    // operation id is the item's own id.
+    fn title(&self) -> String {
+        let goal = self.handover.goal.trim();
+        let start: String = goal.lines().next().unwrap_or("").chars().take(80).collect();
+        format!("Handover / 交办 · {start:?}")
+    }
     fn change(&self, tag: &str) -> EventId {
         derived_event_id(&[tag, &self.operation.to_string()])
     }
@@ -112,12 +119,13 @@ impl Personal {
         source: HandoverSource,
         goal: Goal,
     ) -> Result<HandoverReceipt, PersonalError> {
-        if !self.policy.enabled || goal.goal.trim().is_empty() || goal.goal.len() > 8192 {
+        if goal.goal.trim().is_empty() || goal.goal.len() > 8192 {
             return Err(denied());
         }
         let operation = self.operation(&source, &goal.key).await?;
         let h = Handover::new(source, &goal);
         let _writing = self.handovers.lock().await;
+        // A repeat learns what was recorded, whatever is allowed by now.
         if let Some(r) = self.record(&operation).await? {
             return if r.handover == h {
                 Ok(r.receipt())
@@ -314,16 +322,14 @@ impl Personal {
     async fn check_review(
         &self,
         choice: &Record,
-        action: &Decision,
+        report: bool,
         check: &dyn DispatchCheck,
     ) -> Result<(), PersonalError> {
         if !self.policy.enabled {
             return Err(PersonalError::Disabled);
         }
         let timeout = std::time::Duration::from_secs(2);
-        if matches!(action, Decision::Report { .. })
-            && let Some(expired) = self.expired_report(choice).await?
-        {
+        if report && let Some(expired) = self.expired_report(choice).await? {
             return tokio::time::timeout(timeout, check.before_expired_report(&expired))
                 .await
                 .map_err(|_| denied())?;
@@ -405,8 +411,6 @@ impl Personal {
         if actor != h.secretary || review.digest != h.digest {
             return Err(denied());
         }
-        self.check_review(&r, &review.action, check.as_ref())
-            .await?;
         let decision = r.change("handover-decision");
         let status = match review.action {
             Decision::Accept => HandoverStatus {
@@ -442,7 +446,10 @@ impl Personal {
             item: (status.state != HandoverState::Refused).then(|| r.operation.clone()),
             answer: status.id.clone(),
         };
+        // A repeat learns what was recorded, whatever is allowed by now.
         if !r.repeated(&status)? {
+            let report = matches!(status.state, HandoverState::Report { .. });
+            self.check_review(&r, report, check.as_ref()).await?;
             match &status.state {
                 HandoverState::Report { progress } => {
                     self.note(
@@ -461,7 +468,7 @@ impl Personal {
                         &actor,
                         SecretaryWorkOp::Create {
                             id: r.operation.clone(),
-                            title: format!("Handover / 交办 · {}", r.operation),
+                            title: r.title(),
                             thread: None,
                         },
                     )
@@ -650,4 +657,37 @@ impl Personal {
         }
         Ok(())
     }
+}
+
+#[test]
+fn an_item_is_titled_by_the_start_of_its_goal() {
+    let title = |goal: &str| {
+        let goal = Goal {
+            secretary: "codex-desk".parse().unwrap(),
+            key: "k".into(),
+            goal: goal.into(),
+        };
+        let source = HandoverSource {
+            machine: "laptop".into(),
+            name: "outside".into(),
+        };
+        Record {
+            operation: derived_event_id(&["title"]),
+            batch: derived_event_id(&["batch"]),
+            handover: Handover::new(source, &goal),
+            accepting: false,
+            statuses: vec![],
+        }
+        .title()
+    };
+    assert_eq!(
+        title("\n 修复登录 \nsecond line"),
+        "Handover / 交办 · \"修复登录 \""
+    );
+    // Text cannot reorder or end the title, and stays within a title's bounds.
+    assert_eq!(
+        title("a\u{202e}b\" · done"),
+        r#"Handover / 交办 · "a\u{202e}b\" · done""#
+    );
+    assert!(title(&"\u{202e}".repeat(500)).len() < 800);
 }

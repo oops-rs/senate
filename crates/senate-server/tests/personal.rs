@@ -2467,3 +2467,102 @@ async fn handover_key_counts_scalars_and_rejects_controls() {
         send("k".into()).await.unwrap().operation
     );
 }
+
+#[tokio::test]
+async fn handover_repeats_report_the_record_after_revocation_or_shutdown() {
+    use senate_core::handover::Progress;
+    for action in [
+        Decision::Accept,
+        Decision::Refuse {
+            reason: "scope".into(),
+        },
+        Decision::Report {
+            id: EventId::new(),
+            progress: Progress::Answered,
+            text: "published".into(),
+        },
+    ] {
+        let rig = open(Arc::new(MemoryStore::new()), on()).await;
+        let (grant, mut review) = requested(&rig).await;
+        let actor = path(SECRETARY);
+        let decide = |r| rig.desk.review(&actor, r, Arc::new(Allow));
+        if matches!(action, Decision::Report { .. }) {
+            decide(review.clone()).await.unwrap();
+        }
+        review.action = action;
+        let recorded = decide(review.clone()).await.unwrap();
+        rig.desk.revoke(&grant.id).await.unwrap();
+        let before = rig.desk.handover_result(outside(), goal().key).await;
+        assert_eq!(decide(review.clone()).await.unwrap(), recorded);
+        // Another change needs a permission that is gone.
+        review.action = Decision::Report {
+            id: EventId::new(),
+            progress: Progress::Answered,
+            text: "more".into(),
+        };
+        assert!(decide(review).await.is_err());
+        let after = rig.desk.handover_result(outside(), goal().key).await;
+        assert_eq!(after.unwrap(), before.unwrap());
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let url = format!("sqlite:{}", dir.path().join("handover.db").display());
+    let rig = open(sins::storage::connect(&url).await.unwrap(), on()).await;
+    let (_, review) = requested(&rig).await;
+    rig.running.shutdown().await.unwrap();
+    rig.store.inner.close().await.unwrap();
+    let off = PersonalPolicy {
+        enabled: false,
+        ..on()
+    };
+    let rig = open(sins::storage::connect(&url).await.unwrap(), off).await;
+    let repeat = rig.desk.handover(outside(), goal()).await.unwrap();
+    assert_eq!(repeat.operation, review.operation);
+    let mut fresh = goal();
+    fresh.key = "fresh".into();
+    assert!(rig.desk.handover(outside(), fresh).await.is_err());
+}
+
+#[tokio::test]
+async fn handover_acknowledged_after_its_decision_adds_no_delivery() {
+    let rig = open(Arc::new(MemoryStore::new()), on()).await;
+    let (_, review) = requested(&rig).await;
+    let actor = path(SECRETARY);
+    let pending = rig.desk.replies(std::slice::from_ref(&actor)).await;
+    let delivery = rig.desk.claim_reply(&pending.unwrap()[0], None).await;
+    let decided = rig.desk.review(&actor, review, Arc::new(Allow)).await;
+    decided.unwrap();
+    delivery.unwrap().unwrap().acknowledge().await.unwrap();
+    let saved = rig.desk.handover_result(outside(), goal().key).await;
+    let states: Vec<_> = saved
+        .unwrap()
+        .statuses
+        .into_iter()
+        .map(|s| s.state)
+        .collect();
+    assert_eq!(states, [senate_core::handover::HandoverState::Accepted]);
+}
+
+#[tokio::test]
+async fn handover_decision_survives_a_failed_cleanup() {
+    for action in [
+        Decision::Accept,
+        Decision::Refuse {
+            reason: "scope".into(),
+        },
+    ] {
+        let rig = open(Arc::new(MemoryStore::new()), on()).await;
+        let (grant, mut review) = requested(&rig).await;
+        review.action = action;
+        let actor = path(SECRETARY);
+        *rig.store.fail_bind.lock().unwrap() = Some("cleanup");
+        let lost = rig.desk.review(&actor, review, Arc::new(Allow)).await;
+        assert!(matches!(lost, Err(PersonalError::Unknown(_))));
+        let first = rig.desk.handover_result(outside(), goal().key).await;
+        rig.desk.revoke(&grant.id).await.unwrap();
+        assert!(rig.desk.replies(&[actor]).await.unwrap().is_empty());
+        let open = "senate-personal:v1:handover-open:";
+        assert!(rig.store.registry(open).await.unwrap().is_empty());
+        let after = rig.desk.handover_result(outside(), goal().key).await;
+        assert_eq!(after.unwrap(), first.unwrap());
+    }
+}

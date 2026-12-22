@@ -5819,8 +5819,8 @@ pub async fn request<T: DeserializeOwned>(
 }
 
 /// The socket may close after the desk has committed. A retry can settle
-/// that uncertainty only with a receipt or a decision about this operation.
-/// A local refusal (including an offline node) covers only this attempt.
+/// that uncertainty only with a receipt or a conflict, which the desk takes
+/// from its record. Any refusal covers only this attempt.
 pub async fn request_handover<T: DeserializeOwned>(
     path: &Path,
     request: &Request,
@@ -5858,9 +5858,10 @@ pub async fn request_handover<T: DeserializeOwned>(
             Ok(receipt) => return Ok(receipt),
             Err(ClientError::Remote(mut error)) => {
                 match error.code.as_str() {
-                    codes::HANDOVER_REFUSED | codes::HANDOVER_CONFLICT => {}
+                    codes::HANDOVER_CONFLICT => {}
                     codes::HANDOVER_UNKNOWN => return Err(unknown()),
                     _ if uncertain => return Err(unknown()),
+                    codes::HANDOVER_REFUSED => {}
                     _ => error.message = senate_core::handover::describe_error(error.message),
                 }
                 return Err(ClientError::Remote(error));

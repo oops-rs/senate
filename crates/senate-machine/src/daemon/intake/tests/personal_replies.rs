@@ -56,8 +56,7 @@ async fn personal_replies_survive_hibernation_push_restart_hook_and_revocation()
     hibernation_case(false).await
 }
 #[tokio::test]
-async fn handover_reaches_a_hibernated_secretary_outside_the_source_committee() -> anyhow::Result<()>
-{
+async fn handover_reaches_a_hibernated_secretary() -> anyhow::Result<()> {
     hibernation_case(true).await
 }
 async fn hibernation_case(handover: bool) -> anyhow::Result<()> {
