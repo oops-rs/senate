@@ -78,7 +78,7 @@ Presiding tools are consolidated: one tool per office, with the operation in `ac
 
 - `speaker(action="docket")`: Inspect picks, committee crossings, and unattended agent questions.
 - `speaker(action="route" | "cover" | "hold" | "escalate")`: Re-route queries, provide checkpoint answers for absent agents, hold an item pending context, or escalate to human principals.
-- `speaker(action="forward" | "refuse")`: Forward committee crossings or reject out-of-boundary requests. `speaker(action="forward", authorize=true)` attaches execution authorization under the secretary's active execution proxy; without one, the person confirms that forward in person (Touch ID, one minute) and the root carries the person's own direct authorization.
+- Use **speaker(action="forward" | "refuse")** to route or refuse a crossing. A secretary who requests an authorizing forward needs confirmation from the person.
 - `speaker(action="authorize")`: Authorize a request already forwarded without authorization, in its existing thread, without delivering it again. The person's CLI equivalent is `senate desk authorize <committee#seq>`.
 - `speaker(action="chair" | "alias" | "unseat")`: At the person's request, appoint a committee chair, give a senator an alias on a committee, or remove its seat there.
 - `open_committee`: At the person's request, open a committee for a project directory and start its chair there in one step.
@@ -112,9 +112,10 @@ The `secretary_work` MCP tool serves two authorization-checked workflows over on
    - `action="submit_task"` (`item`, `attempt`, `submission` JSON tagged with `kind`, optional `id`): submits a structured result for server verification. `ServerHub` re-checks current worker authorization, active lease, matching `attempt`, `input_revision` (such as `MemoryFold::last_human_edit`), and grounded `input_refs` before committing the domain event.
    - `action="fail_task"` (`item`, `attempt`, `text`, optional `id`): records a recoverable execution error and releases the task back to `pending`.
 
-Since SINS 0.4, even membership in the human Speaker’s personal team gives no task authority on its own. Upgrading creates no grants. Review each worker and grant only the required kinds and committees.
-
-A human principal answering for the Speaker's office (or for a committee's Chair on that committee) can also issue or revoke a least-privilege **`IntelligentTaskGrant`** (`kinds`, optional `committees`) for an owned external agent (`SecretaryWorkOp::SetIntelligentGrant`, person-only — refused from agent sessions). Only the Speaker's office may delegate `semantic_triage`, `offline_cover`, or unscoped grants; a committee Chair's human owner may delegate `memory_digest`, `brief_top`, `route_selection`, or `agreement_check` on that committee. Grant authority is re-verified dynamically at claim and submit time, and confers **zero** Speaker-desk presiding rights, cross-committee access, or execution proxy authority.
+Personal team membership alone gives no task authority. A person can
+remove a legacy intelligent task grant with **SetIntelligentGrant** and
+a null grant. No grant can be added or widened. Claim and submit recheck
+the worker’s current access.
 
 ## Antigravity CLI (`agy`) Integration
 

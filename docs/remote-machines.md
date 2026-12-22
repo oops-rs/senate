@@ -9,17 +9,10 @@ experimental = true
 
 ## Personal request compatibility
 
-For new personal grants and dispatches, check every pairing with
-`senate setup remote devices`. Keep each node online with a build that
-announces personal request support. Paired apps need an active, compatible
-app session. An older session using the same pairing still blocks writes.
-Reconnect upgraded readers or revoke unused pairings. Disabling the listener
-alone leaves the pairings in place.
-
-The daemon checks the current connections before a write. A device can
-connect after that check and before the write completes. The next check
-sees the change. An old reader can lose the authorization label or reject
-a thread listing. Use an upgraded reader to inspect history or revoke grants.
+Use upgraded readers for historical personal requests. Before enabling
+appointed chairs, check every pairing with **senate setup remote devices**.
+Connect compatible nodes and apps or revoke unused pairings. See
+[chair authority](chair-authority.md) for the reader check.
 
 ## Working over SSH
 

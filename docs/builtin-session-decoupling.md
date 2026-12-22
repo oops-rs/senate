@@ -49,7 +49,7 @@ Intelligent Workers (Replaceable Runtimes)
 
 | Roster Entity | Kind | Authority Boundary |
 | :--- | :--- | :--- |
-| **Person** | `PrincipalKind::Person` | Human decision-maker. May confirm formal `Decision`s and v1 `Proposal`s, issue `BatchPlan`s, `SeatGrant`s, `ExecutionProxyGrant`s, and `IntelligentTaskGrant`s, edit/delete memory (`/correct`, `/forget`), and invoke `RULE_OWN_AGENT` on agents they own. |
+| **Person** | `PrincipalKind::Person` | Human decision-maker. May confirm formal `Decision`s and v1 `Proposal`s, issue `BatchPlan`s and `SeatGrant`s, revoke legacy proxies and intelligent task grants, edit/delete memory (`/correct`, `/forget`), and invoke `RULE_OWN_AGENT` on agents they own. |
 | **Team / Service** | `PrincipalKind::Team`, `PrincipalKind::Service` | Non-human principals that may authenticate tokens and own automated seats, but **never** satisfy `PrincipalKind::Person` checks (`Roster::human_people()`, `human_request_caller()`, `RULE_OWN_AGENT`, or `SetIntelligentGrant`). |
 | **Agent** | Seated `SenatorName` | Operated by an owning principal. Cannot self-authorize cross-principal `Kind::Request`s, approve human permission prompts, or override human memory corrections. |
 | **Guest** | `Address::Guest` | Unauthenticated or external platform user. May ask questions where admitted; never mutates governance state, bindings, or memory. |
@@ -265,7 +265,7 @@ Senate reuses and extends the durable `secretary_work` subsystem (`senate_core::
 | `ClaimIntelligentTask { task, id, lease_secs }` | `claim_task` (`item`, `id?`, `lease_secs?`) | Authorized secretary, scoped worker, or human Speaker | Atomically claims a `Pending` (or lease-expired) task, increments `attempts`, and sets `lease_until` (default `120s`, clamped to `1..=900s`). Same worker may renew an active lease. |
 | `SubmitIntelligentTask { task, id, attempt, submission }` | `submit_task` (`item`, `attempt`, `submission`, `id?`) | Active claim holder with matching `attempt` | Re-verifies worker authorization, active lease, attempt fencing, input revision, and grounded `input_refs`, commits the validated domain event(s), and marks `Completed`. |
 | `FailIntelligentTask { task, id, attempt, error }` | `fail_task` (`item`, `attempt`, `text`, `id?`) | Active claim holder with matching `attempt` | Records truncated `last_error` (`<= 1024` chars), clears `claim`, and returns the task to `Pending` so another worker or retry can pick it up. |
-| `SetIntelligentGrant { worker, grant }` | Person-only IPC / HTTP (`grant_task` refused from agent sessions) | Strictly owning human `PrincipalKind::Person` | Grants or revokes (`grant: None` or empty `kinds`) an `IntelligentTaskGrant { kinds, committees }` on an external agent owned by that person. |
+| `SetIntelligentGrant { worker, grant }` | Person-only IPC / HTTP | Owning human | Remove a legacy task grant with `grant: None`. Creating or widening a grant is refused. |
 
 ### Discovery without Built-in
 
@@ -329,9 +329,8 @@ Right before handing any batch to a live session (`Shared::deliver_to` -> `Share
 
 ### Scoped `IntelligentTaskGrant` & `AgreementCheck` Boundaries
 
-- **Least-privilege task grants:** `IntelligentTaskGrant { kinds, committees }` (stored at `intelligent-grant:<worker>`) lets an authorized human principal delegate specific `IntelligentTaskKind`s to one of their own external agents **without** placing that agent on `Office::desk`, granting cross-committee read access, or conferring `speaker` MCP presiding powers. Delegation authority is checked both when `SetIntelligentGrant` is called and dynamically on every `list_tasks`, `claim_task`, `submit_task`, and `fail_task`:
+- A legacy `IntelligentTaskGrant` at `intelligent-grant:<worker>` restricts the worker to its recorded kinds and committees. The server checks authority on every `list_tasks`, `claim_task`, `submit_task` and `fail_task`.
   - Without an explicit `IntelligentTaskGrant`, only workers acting for the **Speaker's office** (`Roster::may_act_for_office`) may process Senate intelligent tasks; an ordinary member's personal secretary gains zero Senate-wide task authority.
-  - Only a human answering for the **Speaker's office** may grant `SemanticTriage`, `OfflineCover`, or an unscoped (all-committee) `IntelligentTaskGrant`; a human answering for a committee's **Chair** may grant committee-scoped `MemoryDigest`, `BriefTop`, `RouteSelection`, or `AgreementCheck` on that committee.
 - **Out-of-order `SeatGrant` revocation tombstones:** `SeatGrantFold` retains revocation tombstones even if a revocation arrives before a delayed or retried grant write with the same `EventId`, ensuring the grant lands already revoked.
 - **Candidate-only consensus:** `IntelligentTaskSubmission::AgreementCheck` writes a `Kind::Note` carrying a v1 `ProposalPayload` (`ProposalEffect::Decision`) and `candidate_refs`. It never appends a `Kind::Decision` or records a human vote.
 

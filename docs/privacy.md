@@ -24,14 +24,11 @@ under its own verified session identity.
 
 ## Outside handover
 
-The local socket accepts a claimed name, operation key, secretary and goal.
+New handovers are refused. Programs on the originating machine can read
+an old receipt and its public results with the claimed name and key.
 A paired node uses its existing authenticated connection to the control
-plane, which supplies the machine identity. No additional endpoint is opened.
-The desk keeps the goal, receipt and results. The appointed secretary receives
-the goal and writes accepted work and reports to team history. Programs under
-the same account on the originating machine can look up results by claimed
-name and key even after grants end. Keep sensitive information out of reports.
-Command lines, shell history and an agent's transcript may retain inputs.
+plane, which supplies the machine identity. No new endpoint is opened.
+
 
 ## Conference creation and invitation delivery
 
@@ -69,25 +66,14 @@ released or cancel an admitted storage operation. A client that loses the
 reply should retry the same operation with its original ID and current
 credentials. Local bridges use their own process identity checks.
 
-A direct approval for the owner's current chair can include a
-[delegation budget](architecture.md#delegating-a-request-to-local-workers).
-Committee readers can see the limit, expiry, linked child requests, seats
-and usage on the parent thread. Each child prompt is logged in its own
-request in that committee. A local or paired app with read access can ask
-its daemon for a preview. The daemon uses the configured Senate server's
-authenticated `GET /v1/committees/{committee}/delegation/preview?seq={seq}`
-to read the root ID and proposed limit and expiry. This read issues no grant.
+A Mac confirmation for a single request reads the log entry from the
+configured server before and after review. A changed task requires a new review.
 Before waking a worker or handing off a request, the
 bridge or A2A seat checks `GET /v1/committees/{committee}/delegation?seq={seq}`
 on the configured Senate server. The check sends the committee and event
 number with normal authentication. It returns only the current owner's
-event and grant IDs, seat, owner and expiry, or no permit. Before a chair
-files a delegated request or launches a worker for one, its daemon checks
-the parent the same way. It reads the parent thread and the committee's
-chair, and asks for the permit of the parent's grant. For a root with no
-grant, it also reads the preview. A retry of a lapsed delegation reads the
-committee log after the grant. All of these go to the configured Senate
-server. It contacts no additional service.
+event and grant IDs, seat, owner and optional expiry, or no permit.
+There is no separate budget preview or additional service.
 
 For a personal secretary request and its delegated children, only the
 control plane’s in-process link for the person can receive a permit.
