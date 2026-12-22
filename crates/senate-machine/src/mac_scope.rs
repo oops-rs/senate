@@ -19,7 +19,7 @@ const LIMIT: usize = 256;
 const REFUSAL_WARNING_WINDOW: Duration = Duration::from_secs(5 * 60);
 const REFUSAL_WARNING_LIMIT: usize = 1024;
 
-/// Who a refusal warning is about. An agent app sends many short-lived
+/// Who a refusal warning is about. A hosted agent sends many short-lived
 /// processes, each refused for the same reason: they are one origin, by the
 /// resource coalition they share, else the process macOS holds responsible
 /// for them, else (neither readable) their own PID.
@@ -138,10 +138,6 @@ pub(crate) enum Refusal {
     CoalitionUnreadable,
     /// The requester runs inside a Senate-hosted agent's coalition.
     HostedAgent,
-    /// An AI agent app ([`AGENT_APPS`]) is responsible for the requester.
-    AgentApp {
-        detail: String,
-    },
     /// Only the pinned Senate app may ask for an app proof.
     NotTheApp,
     /// A process changed while it was being checked.
@@ -157,7 +153,6 @@ impl Refusal {
             Self::ProcessUnreadable { .. } => "process_unreadable",
             Self::CoalitionUnreadable => "coalition_unreadable",
             Self::HostedAgent => "hosted_agent",
-            Self::AgentApp { .. } => "agent_app",
             Self::NotTheApp => "not_the_app",
             Self::ProcessChanged => "process_changed",
             Self::Busy => "busy",
@@ -172,21 +167,6 @@ impl Refusal {
 enum Answer {
     Ticket(String),
     Refused { refused: Refusal },
-}
-
-/// Signing identifiers of apps that run AI agents and the commands those
-/// agents choose (ChatGPT and its Codex, Claude for desktop). What runs
-/// under them is an agent's, never the person's, also once it has left the
-/// process tree the daemon checks. Any other app may be the person's terminal.
-const AGENT_APPS: [&str; 4] = [
-    "com.openai.codex",
-    "com.openai.chat",
-    "com.anthropic.claudefordesktop",
-    "com.anthropic.claude",
-];
-
-fn is_agent_app(identifier: &str) -> bool {
-    AGENT_APPS.contains(&identifier)
 }
 
 fn is_sshd(pid: u32) -> bool {
@@ -230,47 +210,19 @@ pub(crate) fn responsible_for(pid: u32) -> Option<u32> {
         .filter(|pid| *pid > 0)
 }
 
-/// What a person reads about a process: its path, signing identifier and
-/// team, as far as they can be read.
-fn describe(pid: u32) -> String {
-    let path = kernel_process::executable(pid).map_or_else(
-        |_| "an unreadable executable".to_owned(),
-        |path| path.display().to_string(),
-    );
-    let (identifier, team) = macos::signing_of(pid);
-    let or_none = |text: String| {
-        if text.is_empty() {
-            "none".to_owned()
-        } else {
-            text
-        }
-    };
-    format!(
-        "{path} (pid {pid}, identifier {}, team {})",
-        or_none(identifier),
-        or_none(team)
-    )
-}
-
-/// Whose request this is by where it comes from: the person's over SSH or on
-/// this Mac, unless an agent app is responsible for it. Which terminal it
-/// comes from does not matter. Hosted agents are refused before this, and
-/// agents the person started themselves by the daemon's process-tree check.
+/// Whether the request comes over SSH or from this Mac. Which app it comes
+/// from does not matter. Hosted agents are refused before this, and agents
+/// the person started themselves by the daemon's process-tree check.
 fn origin(pid: u32) -> Result<ProofKind, Refusal> {
     let ancestry =
         kernel_process::ancestors(pid, 64).map_err(|error| Refusal::ProcessUnreadable {
             detail: format!("the requesting process's parents could not be read: {error}"),
         })?;
-    let responsible = responsible_for(pid);
-    if ssh_in(pid, &ancestry, responsible) {
-        return Ok(ProofKind::RemoteOperator);
-    }
-    if let Some(app) = responsible.filter(|app| is_agent_app(&macos::signing_of(*app).0)) {
-        return Err(Refusal::AgentApp {
-            detail: describe(app),
-        });
-    }
-    Ok(ProofKind::Operator)
+    Ok(if ssh_in(pid, &ancestry, responsible_for(pid)) {
+        ProofKind::RemoteOperator
+    } else {
+        ProofKind::Operator
+    })
 }
 
 fn coalition(pid: i32, version: Option<u32>) -> std::io::Result<u64> {
@@ -531,9 +483,7 @@ extern "C" fn handle(
                 .is_ok_and(|mut warnings| warnings.should_log(origin, stage, Instant::now()));
             if should_log {
                 let detail = match &refused {
-                    Refusal::ProcessUnreadable { detail } | Refusal::AgentApp { detail } => {
-                        detail.as_str()
-                    }
+                    Refusal::ProcessUnreadable { detail } => detail.as_str(),
                     _ => "",
                 };
                 tracing::warn!(pid, ?origin, ?kind, stage, detail, "refused a caller proof");
@@ -584,9 +534,6 @@ impl ProofFailure {
                 "this command runs inside a Senate-hosted agent session, and an agent cannot act as the person: use your Senate MCP tools or ask the person to run it from their own terminal or the Senate app"
                     .to_owned()
             }
-            Self::Refused(Refusal::AgentApp { detail }) => format!(
-                "the app responsible for this command is {detail}, an AI agent app: what runs under it is an agent's, not yours. Run this from your own terminal or the Senate app; an agent there can ask you through its Senate MCP tools"
-            ),
             Self::Refused(Refusal::ProcessUnreadable { detail }) => {
                 format!("the daemon could not read this process: {detail}")
             }
@@ -654,11 +601,8 @@ mod tests {
     fn short_lived_processes_of_one_app_share_one_refusal_warning() {
         let mut warnings = RefusalWarnings::default();
         let now = Instant::now();
-        let reason = Refusal::AgentApp {
-            detail: String::new(),
-        }
-        .code();
-        // Thousands of one-shot children of one agent app, one coalition.
+        let reason = Refusal::HostedAgent.code();
+        // Thousands of one-shot children of one agent, one coalition.
         assert!(warnings.should_log(RefusalOrigin::Coalition(77), reason, now));
         for step in 1..5_000_u64 {
             let at = now + Duration::from_millis(step * 50);
@@ -712,24 +656,6 @@ mod tests {
         assert_eq!(warnings.until.len(), REFUSAL_WARNING_LIMIT);
     }
 
-    #[test]
-    fn an_agent_app_is_refused_by_its_signing_identifier_and_no_other_app_is() {
-        for identifier in AGENT_APPS {
-            assert!(is_agent_app(identifier), "{identifier}");
-        }
-        for terminal in ["com.superlogical.rex.server", "net.kovidgoyal.kitty", ""] {
-            assert!(!is_agent_app(terminal), "{terminal}");
-        }
-        let text = ProofFailure::Refused(Refusal::AgentApp {
-            detail: "/Applications/ChatGPT.app".into(),
-        })
-        .sentence("dev.senate.test.scope");
-        assert!(
-            text.contains("AI agent app") && text.contains("your own terminal"),
-            "{text}"
-        );
-    }
-
     /// Start a copy of `sleep` signed as `identifier` that answers for
     /// itself, as an app launched from the Dock does.
     fn app_signed_as(home: &Path, identifier: &str) -> u32 {
@@ -777,9 +703,9 @@ mod tests {
     }
 
     #[test]
-    fn what_an_agent_app_runs_is_refused_and_any_other_app_is_the_persons() {
+    fn what_any_app_runs_is_the_persons_whatever_its_signing_identifier() {
         let home = tempfile::tempdir().unwrap();
-        let judged = ["com.openai.codex", "dev.senate.test.terminal"].map(|identifier| {
+        for identifier in ["com.openai.codex", "dev.senate.test.terminal"] {
             let pid = app_signed_as(home.path(), identifier);
             let judged = (responsible_for(pid) == Some(pid), origin(pid));
             // Our own child, not yet waited for: its PID cannot be another's.
@@ -787,17 +713,15 @@ mod tests {
                 libc::kill(pid.cast_signed(), libc::SIGKILL);
                 libc::waitpid(pid.cast_signed(), std::ptr::null_mut(), 0);
             }
-            judged
-        });
-        let [(true, Err(Refusal::AgentApp { detail })), (true, other)] = judged else {
-            panic!("{judged:?}")
-        };
-        assert!(detail.contains("identifier com.openai.codex"), "{detail}");
-        // The test itself may run over SSH.
-        assert!(
-            matches!(other, Ok(ProofKind::Operator | ProofKind::RemoteOperator)),
-            "{other:?}"
-        );
+            // The test itself may run over SSH.
+            assert!(
+                matches!(
+                    judged,
+                    (true, Ok(ProofKind::Operator | ProofKind::RemoteOperator))
+                ),
+                "{identifier}: {judged:?}"
+            );
+        }
     }
 
     #[test]
@@ -906,7 +830,7 @@ mod tests {
             Some("abc".into())
         );
         let refused = serde_json::to_vec(&Answer::Refused {
-            refused: Refusal::AgentApp {
+            refused: Refusal::ProcessUnreadable {
                 detail: "why".into(),
             },
         })
@@ -915,7 +839,7 @@ mod tests {
         assert!(matches!(
             serde_json::from_slice::<Option<Answer>>(&refused).unwrap(),
             Some(Answer::Refused {
-                refused: Refusal::AgentApp { .. }
+                refused: Refusal::ProcessUnreadable { .. }
             })
         ));
         assert!(

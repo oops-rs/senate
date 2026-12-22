@@ -1182,13 +1182,6 @@ pub mod macos {
             reply_size: *mut usize,
             status: *mut i32,
         ) -> *mut u8;
-        fn senate_guest_signing(
-            pid: i32,
-            identifier: *mut c_char,
-            identifier_size: usize,
-            team: *mut c_char,
-            team_size: usize,
-        );
         fn senate_code_hash_path(
             path: *const c_char,
             requirement: *const c_char,
@@ -2269,30 +2262,19 @@ pub mod macos {
         Ok(bytes)
     }
 
-    /// What a running process presents as its signing identifier and team,
-    /// valid or not, for diagnostics.
-    pub(crate) fn signing_of(pid: u32) -> (String, String) {
-        let Ok(pid) = i32::try_from(pid) else {
-            return Default::default();
-        };
-        let mut identifier = [0 as c_char; 256];
-        let mut team = [0 as c_char; 32];
-        // Both buffers are writable for their full sizes and NUL-terminated.
-        unsafe {
-            senate_guest_signing(
-                pid,
-                identifier.as_mut_ptr(),
-                identifier.len(),
-                team.as_mut_ptr(),
-                team.len(),
-            );
-        }
-        let text = |buffer: &[c_char]| {
-            unsafe { std::ffi::CStr::from_ptr(buffer.as_ptr()) }
-                .to_string_lossy()
-                .into_owned()
-        };
-        (text(&identifier), text(&team))
+    /// The signing identifier of this test binary, empty when unsigned.
+    #[cfg(test)]
+    fn own_signing_identifier() -> String {
+        let read = std::process::Command::new("/usr/bin/codesign")
+            .args(["-d", "--verbose=1"])
+            .arg(std::env::current_exe().unwrap())
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&read.stderr)
+            .lines()
+            .find_map(|line| line.strip_prefix("Identifier="))
+            .unwrap_or_default()
+            .to_owned()
     }
 
     #[cfg(test)]
@@ -2438,7 +2420,7 @@ pub mod macos {
             "another identifier is refused"
         );
 
-        let (identifier, _) = signing_of(std::process::id());
+        let identifier = own_signing_identifier();
         if !identifier.is_empty() {
             // The test binary is linker-signed ad hoc, as a self-built one is.
             let exe = std::env::current_exe().unwrap();
@@ -2696,7 +2678,7 @@ pub mod macos {
                 None,
                 "Apple-anchored code is refused"
             );
-            let (identifier, _) = signing_of(std::process::id());
+            let identifier = own_signing_identifier();
             if !identifier.is_empty() {
                 let exe = std::env::current_exe().unwrap();
                 let own = requirement(&identifier).unwrap();

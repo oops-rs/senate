@@ -1,7 +1,7 @@
 //! Caller checks for person-only IPC and app-confirmed operations.
 //!
 //! On macOS, operator IPC requires a per-request Mach proof of process
-//! generation, an unblocked coalition, and no agent app responsible for it.
+//! generation and an unblocked coalition.
 //! Linux/WSL with provisioned cgroups check membership using a stable socket
 //! peer handle. Inherited membership survives reparenting.
 //!
@@ -35,17 +35,12 @@ const NO_PROOF: &str = "the daemon could not tell which process sent this reques
 const NO_PROOF: &str = "the daemon could not tell which process sent this request";
 /// Executable names of the coding runtimes.
 const RUNTIMES: [&str; 3] = ["claude", "codex", "agy"];
-/// Process names of desktop agent apps' helpers that run an agent's work
-/// and its commands: the ChatGPT app's Codex.
-const AGENT_HELPERS: [&str; 1] = ["Codex (Aperitif)"];
 
-/// Whether a kernel-reported process name is a coding runtime's or a
-/// desktop agent helper's ([`RUNTIMES`], [`AGENT_HELPERS`]).
+/// Whether a kernel-reported process name is a coding runtime's ([`RUNTIMES`]).
 fn is_agent_runtime(name: &str) -> bool {
     RUNTIMES
         .iter()
         .any(|runtime| kernel_process::matches_runtime_name(name, runtime))
-        || AGENT_HELPERS.contains(&name)
 }
 
 tokio::task_local! {
@@ -4236,29 +4231,14 @@ mod tests {
         );
     }
     #[test]
-    fn the_chatgpt_codex_helper_is_an_agent_runtime() {
+    fn a_coding_runtime_is_an_agent_and_no_app_is() {
         let agents = BTreeMap::new();
-        // ChatGPT.app's Codex runs commands under its `Codex (Aperitif)` helper.
-        let chain = vec![
-            (900, "senate".to_owned()),
-            (880, "zsh".to_owned()),
-            (860, "Codex (Aperitif)".to_owned()),
-            (100, "ChatGPT".to_owned()),
-        ];
-        let owner = runtime_owner_in_chain(&chain, &agents).expect("helper detected");
-        assert!(
-            owner.contains("Codex (Aperitif)") && owner.contains("860"),
-            "{owner}"
-        );
-        // A person's shell under a terminal app is not.
-        let terminal = vec![
-            (900, "senate".to_owned()),
-            (880, "zsh".to_owned()),
-            (870, "login".to_owned()),
-            (100, "ghostty".to_owned()),
-        ];
-        assert_eq!(runtime_owner_in_chain(&terminal, &agents), None);
-        assert!(is_agent_runtime("codex") && is_agent_runtime("Codex (Aperitif)"));
+        for app in ["ghostty", "ChatGPT", "Codex (Aperitif)"] {
+            let chain = [(900, "senate".to_owned()), (870, app.to_owned())];
+            assert_eq!(runtime_owner_in_chain(&chain, &agents), None, "{app}");
+        }
+        let chain = [(900, "senate".to_owned()), (870, "codex".to_owned())];
+        assert!(runtime_owner_in_chain(&chain, &agents).is_some());
         #[cfg(not(windows))]
         assert!(!is_agent_runtime("Codex"));
         assert!(!is_agent_runtime("codex-helper"));

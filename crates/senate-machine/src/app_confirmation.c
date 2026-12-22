@@ -97,37 +97,6 @@ bool senate_guest_team(int32_t pid, char *text, size_t size) {
     return valid;
 }
 
-/* The signing identifier and team a running process presents, whether or not
- * its signature is valid. Either may be empty. For messages and for refusing
- * the known agent apps, never to accept a caller. */
-void senate_guest_signing(int32_t pid, char *identifier, size_t identifier_size,
-                          char *team, size_t team_size) {
-    if (identifier_size) identifier[0] = 0;
-    if (team_size) team[0] = 0;
-    CFTypeRef value = CFNumberCreate(NULL, kCFNumberSInt32Type, &pid);
-    if (!value) return;
-    const void *key = kSecGuestAttributePid;
-    CFDictionaryRef attributes = CFDictionaryCreate(NULL, &key, &value, 1,
-        &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
-    CFRelease(value);
-    if (!attributes) return;
-    SecCodeRef guest = NULL;
-    OSStatus result = SecCodeCopyGuestWithAttributes(NULL, attributes, kSecCSDefaultFlags, &guest);
-    CFRelease(attributes);
-    if (result != errSecSuccess) return;
-    CFDictionaryRef info = NULL;
-    if (SecCodeCopySigningInformation(guest, kSecCSSigningInformation, &info) == errSecSuccess) {
-        CFStringRef found = CFDictionaryGetValue(info, kSecCodeInfoIdentifier);
-        if (found && CFGetTypeID(found) == CFStringGetTypeID())
-            CFStringGetCString(found, identifier, identifier_size, kCFStringEncodingUTF8);
-        found = CFDictionaryGetValue(info, kSecCodeInfoTeamIdentifier);
-        if (found && CFGetTypeID(found) == CFStringGetTypeID())
-            CFStringGetCString(found, team, team_size, kCFStringEncodingUTF8);
-        CFRelease(info);
-    }
-    CFRelease(guest);
-}
-
 typedef void (*senate_handle_message)(void *, const void *, size_t, void *, const uint32_t *);
 
 typedef struct {
