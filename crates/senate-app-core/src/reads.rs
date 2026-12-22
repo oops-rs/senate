@@ -594,6 +594,119 @@ pub(crate) fn thread_event(e: &Event, me: Option<&Address>, locale: Locale) -> T
     }
 }
 
+/// Private cards beside the committee docket. A device showing a stale
+/// prompt uses Show to retrieve the winner after it leaves List.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Enum)]
+pub enum AppointmentChoice {
+    List,
+    Show { id: String },
+    Approve { id: String },
+    Refuse { id: String },
+    AllowRetry { id: String },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum AppointmentStatus {
+    Open,
+    Approved,
+    Applied,
+    Refused,
+    Expired,
+    SessionEnded,
+    Superseded,
+    GrantRefused,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Enum)]
+pub enum AppointmentBy {
+    Person {
+        speaker: String,
+        presence_checked: bool,
+    },
+    Session {
+        speaker: String,
+        session_id: String,
+        machine: String,
+        incarnation: u64,
+    },
+}
+
+impl From<senate_machine::ipc::AppointmentActor> for AppointmentBy {
+    fn from(actor: senate_machine::ipc::AppointmentActor) -> Self {
+        use senate_machine::ipc::AppointmentActor as A;
+        match actor {
+            A::Person {
+                speaker,
+                presence_checked,
+            } => Self::Person {
+                speaker: speaker.to_string(),
+                presence_checked,
+            },
+            A::Session {
+                speaker,
+                session_id,
+                machine,
+                incarnation,
+            } => Self::Session {
+                speaker: speaker.to_string(),
+                session_id,
+                machine,
+                incarnation,
+            },
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct AppointmentView {
+    pub id: String,
+    pub senator: String,
+    pub session_id: String,
+    pub machine: String,
+    pub chair: bool,
+    pub committees: Vec<String>,
+    pub question: String,
+    pub quoted_note: Option<String>,
+    pub recent_refusal: bool,
+    pub expires_at: SystemTime,
+    pub state: AppointmentStatus,
+    pub decided_by: Option<AppointmentBy>,
+    pub decided_at: Option<SystemTime>,
+    pub retry_allowed_by: Option<AppointmentBy>,
+}
+
+impl From<senate_machine::ipc::AppointmentCard> for AppointmentView {
+    fn from(c: senate_machine::ipc::AppointmentCard) -> Self {
+        use senate_machine::ipc::AppointmentState as S;
+        let state = match c.state {
+            S::Open => AppointmentStatus::Open,
+            S::Approved => AppointmentStatus::Approved,
+            S::Applied => AppointmentStatus::Applied,
+            S::Expired => AppointmentStatus::Expired,
+            S::SessionEnded => AppointmentStatus::SessionEnded,
+            S::Refused => AppointmentStatus::Refused,
+            S::Superseded => AppointmentStatus::Superseded,
+            S::GrantRefused => AppointmentStatus::GrantRefused,
+        };
+        Self {
+            id: c.id.to_string(),
+            senator: c.senator.to_string(),
+            session_id: c.session_id,
+            machine: c.machine,
+            chair: c.role == senate_machine::ipc::AppointmentRole::Chair,
+            committees: c.committees.into_iter().map(|c| c.to_string()).collect(),
+            question: c.question,
+            quoted_note: c.quoted_note,
+            recent_refusal: c.recent_refusal,
+            expires_at: c.expires_at.into(),
+            state,
+            decided_by: c.decided_by.map(Into::into),
+            decided_at: c.decided_at.map(Into::into),
+            retry_allowed_by: c.retry_allowed_by.map(Into::into),
+        }
+    }
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {

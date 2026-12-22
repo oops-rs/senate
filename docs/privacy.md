@@ -4,6 +4,23 @@ Senate keeps everything on your machine by default. It has **no telemetry, produ
 
 This page lists every network endpoint Senate itself can contact. Each one happens only because of something you ran or configured. Your coding agents (Claude Code, Codex, agy) contact their own providers as they always do; Senate does not change that.
 
+## Appointment requests (disabled)
+
+The [appointment request interface](appointment-requests.md) is off in this
+version. When enabled, paired compute nodes would send the verified session
+reference, requested role, committees and optional note over their existing
+authenticated connection. The control plane checks session identity and
+liveness on the same node and stores the request, decision and result in its
+local database. The Speaker and paired apps with Speaker access can read
+the card. The requesting session can read its result. No new endpoint,
+notification provider or telemetry is involved.
+
+With `[security] user_presence_auth = false`, a person still has to decide.
+Senate records that it performed no presence check. It blocks known agent
+processes, but programs running as the same account outside the recorded
+session boundaries may be able to act as the person. An AI Speaker acts
+under its own verified session identity.
+
 ## Outside handover
 
 The local socket accepts a claimed name, operation key, secretary and goal.
