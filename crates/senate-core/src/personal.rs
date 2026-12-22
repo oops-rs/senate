@@ -204,7 +204,7 @@ pub struct PersonalReply {
     pub root: Seq,
     pub seq: Seq,
     pub change: ReplyChange,
-    pub handover_digest: Option<String>,
+    pub handover: Option<crate::handover::Handover>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -255,10 +255,19 @@ pub trait PersonalDesk: Send + Sync {
     async fn handover(
         &self,
         _source: crate::handover::HandoverSource,
-        _committee: CommitteeId,
         _goal: crate::handover::Goal,
     ) -> Result<crate::handover::HandoverReceipt, PersonalError> {
         Err(PersonalError::Refused("handover not supported".into()))
+    }
+    async fn handover_result(
+        &self,
+        _source: crate::handover::HandoverSource,
+        _key: String,
+    ) -> Result<crate::handover::HandoverResult, PersonalError> {
+        Err(PersonalError::Disabled)
+    }
+    async fn intake(&self) -> Result<Vec<crate::handover::Intake>, PersonalError> {
+        Ok(vec![])
     }
     /// Where the committee's log stands, for [`GrantBatch::seen`]. Read it
     /// before the chair.

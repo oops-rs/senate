@@ -522,11 +522,6 @@ async fn append(
 ) -> Result<Json<AppendResponse>, ApiFailure> {
     let committee = committee_path(path)?;
     let event = json_body(body)?;
-    if event.meta.contains_key(senate_core::handover::ROOT)
-        || event.meta.contains_key(senate_core::handover::STATUS)
-    {
-        return Err(ApiFailure::bad_request("reserved handover metadata"));
-    }
     procedure::invoke(
         &state,
         &person,

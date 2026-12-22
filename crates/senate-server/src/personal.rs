@@ -1062,17 +1062,26 @@ impl PersonalDesk for Personal {
     async fn handover(
         &self,
         source: senate_core::handover::HandoverSource,
-        committee: CommitteeId,
         goal: senate_core::handover::Goal,
     ) -> Result<senate_core::handover::HandoverReceipt, PersonalError> {
         let desk = self.clone();
         finish(async move {
-            let result = desk.send_goal(source, committee, goal).await;
+            let result = desk.send_goal(source, goal).await;
             // Even an uncertain append may have reached the writer.
             desk.replies.invalidate().await;
             result
         })
         .await
+    }
+    async fn handover_result(
+        &self,
+        source: senate_core::handover::HandoverSource,
+        key: String,
+    ) -> Result<senate_core::handover::HandoverResult, PersonalError> {
+        self.result_for(source, key).await
+    }
+    async fn intake(&self) -> Result<Vec<senate_core::handover::Intake>, PersonalError> {
+        self.intake_view().await
     }
     async fn position(&self, committee: &CommitteeId) -> Result<Seq, PersonalError> {
         self.store.head(committee).await.map_err(stored)

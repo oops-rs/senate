@@ -19,7 +19,7 @@ struct Index {
     open_handovers: bool,
     changes: Option<broadcast::Receiver<()>>,
     projects: BTreeMap<CommitteeId, Project>,
-    pending: BTreeMap<(CommitteeId, Seq), PersonalReply>,
+    pending: BTreeMap<(CommitteeId, Seq, EventId), PersonalReply>,
 }
 
 #[derive(Default)]
@@ -64,6 +64,9 @@ impl RootState {
 }
 
 fn key(reply: &PersonalReply) -> String {
+    if reply.handover.is_some() {
+        return format!("{PREFIX}ack-handover:{}", reply.reminder.id);
+    }
     format!("{PREFIX}ack:{}:{}", reply.committee, reply.seq)
 }
 
@@ -121,8 +124,14 @@ impl Index {
         self.pending
             .retain(|_, r| r.change != ReplyChange::Handover);
         for reply in open {
-            self.pending
-                .insert((reply.committee.clone(), reply.seq), reply);
+            self.pending.insert(
+                (
+                    reply.committee.clone(),
+                    reply.seq,
+                    reply.reminder.id.clone(),
+                ),
+                reply,
+            );
         }
         Ok(())
     }
@@ -168,7 +177,7 @@ impl Index {
                 let mut reminder = state.reminder.clone();
                 reminder.id = event.id;
                 let reply = PersonalReply {
-                    handover_digest: None,
+                    handover: None,
                     reminder,
                     committee: committee.clone(),
                     root,
@@ -182,7 +191,10 @@ impl Index {
                     .map_err(stored)?
                     .is_none()
                 {
-                    self.pending.insert((committee.clone(), event.seq), reply);
+                    self.pending.insert(
+                        (committee.clone(), event.seq, reply.reminder.id.clone()),
+                        reply,
+                    );
                 }
             }
         }
@@ -287,13 +299,13 @@ impl Replies {
         reply: &PersonalReply,
         caller: Option<&CommitteeId>,
     ) -> Result<Option<Box<dyn ReplyDelivery>>, PersonalError> {
-        if !self
-            .index
-            .lock()
-            .await
-            .as_ref()
-            .is_some_and(|i| i.pending.get(&(reply.committee.clone(), reply.seq)) == Some(reply))
-        {
+        if !self.index.lock().await.as_ref().is_some_and(|i| {
+            i.pending.get(&(
+                reply.committee.clone(),
+                reply.seq,
+                reply.reminder.id.clone(),
+            )) == Some(reply)
+        }) {
             return Ok(None);
         }
         let Ok(mut accepted) = self.accepted.clone().try_lock_owned() else {
@@ -310,29 +322,31 @@ impl Replies {
         {
             return Ok(None);
         }
-        // Same person's committee access as the bridge's thread reader.
-        let query = sins::api::EventsQuery {
-            after: Seq(reply.root.0 - 1),
-            limit: Some(1),
-        };
-        let readable = match procedure::invoke(
-            &desk.ops,
-            &desk.person()?,
-            caller,
-            procedure::Page(reply.committee.clone(), Ok(query)),
-        )
-        .await
-        {
-            Ok(page) => page.events.first().is_some_and(|e| e.seq == reply.root),
-            Err(e) if matches!(e.status(), 403 | 404) => false,
-            Err(e) => return Err(PersonalError::Unknown(e.message().to_owned())),
+        let readable = if reply.handover.is_some() {
+            desk.handover_pending(reply).await?
+        } else {
+            // Same person's committee access as the bridge's thread reader.
+            let query = sins::api::EventsQuery {
+                after: Seq(reply.root.0 - 1),
+                limit: Some(1),
+            };
+            match procedure::invoke(
+                &desk.ops,
+                &desk.person()?,
+                caller,
+                procedure::Page(reply.committee.clone(), Ok(query)),
+            )
+            .await
+            {
+                Ok(page) => page.events.first().is_some_and(|e| e.seq == reply.root),
+                Err(e) if matches!(e.status(), 403 | 404) => false,
+                Err(e) => return Err(PersonalError::Unknown(e.message().to_owned())),
+            }
         };
         if !Self::appointed(desk, &reply.reminder).await? {
             return Ok(None);
         }
-        if reply.change == ReplyChange::Handover
-            && (!readable || !desk.handover_pending(reply).await?)
-        {
+        if reply.change == ReplyChange::Handover && !readable {
             return Ok(None);
         }
         Ok(Some(Box::new(Delivery {

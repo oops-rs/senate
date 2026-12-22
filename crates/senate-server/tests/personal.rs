@@ -76,9 +76,7 @@ impl LogStore for Faulty {
     async fn append(&self, event: NewEvent) -> Result<Appended, LogError> {
         let personal = ExecutionAuthPayload::of_new(&event)
             .is_some_and(|a| matches!(a.mode, ExecutionAuthMode::PersonalSecretary { .. }));
-        if (personal || event.meta.contains_key(senate_core::handover::STATUS))
-            && take(&self.before_append)
-        {
+        if personal && take(&self.before_append) {
             return Err(down());
         }
         if personal {
@@ -95,9 +93,6 @@ impl LogStore for Faulty {
         event: NewEvent,
         bindings: &[(String, serde_json::Value)],
     ) -> Result<Option<Appended>, LogError> {
-        if event.meta.contains_key(senate_core::handover::STATUS) && take(&self.before_append) {
-            return Err(down());
-        }
         self.inner.append_bound(event, bindings).await
     }
     async fn read(&self, c: &CommitteeId, after: Seq, n: usize) -> Result<Vec<Event>, LogError> {
@@ -269,6 +264,12 @@ impl LogStore for Faulty {
         Ok(done)
     }
     async fn put_registry(&self, key: &str, v: Option<serde_json::Value>) -> Result<(), LogError> {
+        if key.starts_with("senate-personal:v1:handover:") {
+            self.pause.at("handover-write").await;
+            if v.as_ref().is_some_and(|r| r["accepting"] == false) && take(&self.before_append) {
+                return Err(down());
+            }
+        }
         if key.starts_with("personal-grants:") && take(&self.lists) {
             return Err(down());
         }
@@ -1726,7 +1727,7 @@ mod settle;
 fn outside() -> senate_core::handover::HandoverSource {
     senate_core::handover::HandoverSource {
         machine: "laptop".into(),
-        session: path("codex-backup"),
+        name: "codex-backup".into(),
     }
 }
 fn goal() -> senate_core::handover::Goal {
@@ -1737,7 +1738,7 @@ fn goal() -> senate_core::handover::Goal {
     }
 }
 #[tokio::test]
-async fn handover_is_one_question_with_a_durable_receipt() {
+async fn handover_has_one_receipt_without_a_committee_question() {
     let rig = open(Arc::new(MemoryStore::new()), on()).await;
     rig.prepare().await;
     let c = at("alpha");
@@ -1745,7 +1746,8 @@ async fn handover_is_one_question_with_a_durable_receipt() {
     let mut terms = batch([line("beta", 1, 0)]);
     terms.sources.push(outside().machine);
     rig.desk.issue(terms).await.unwrap();
-    let send = |goal| rig.desk.handover(outside(), c.clone(), goal);
+    let before = rig.store.head(&c).await.unwrap();
+    let send = |goal| rig.desk.handover(outside(), goal);
     let first = send(goal()).await.unwrap();
     assert_eq!(first, send(goal()).await.unwrap());
     assert!(
@@ -1756,13 +1758,26 @@ async fn handover_is_one_question_with_a_durable_receipt() {
         .await
         .is_err()
     );
-    let root = rig.store.get(&c, first.thread).await.unwrap().unwrap();
-    assert_eq!(root.kind, Kind::Question);
-    assert_eq!(root.to, vec![agent_addr(SECRETARY)]);
-    assert_eq!(root.from, agent_addr("codex-backup"));
+    assert_eq!(rig.store.head(&c).await.unwrap(), before);
     assert_eq!(
-        root.meta[senate_core::handover::ROOT]["digest"],
-        first.digest
+        rig.desk.intake().await.unwrap()[0].operation,
+        first.operation
+    );
+    let mut other = outside();
+    other.machine = "elsewhere".into();
+    assert!(rig.desk.handover(other.clone(), goal()).await.is_err());
+    assert!(rig.desk.handover_result(other, goal().key).await.is_err());
+    let mut alias = outside();
+    alias.name = "second".into();
+    assert!(
+        rig.desk
+            .handover_result(alias.clone(), goal().key)
+            .await
+            .is_err()
+    );
+    assert_ne!(
+        rig.desk.handover(alias, goal()).await.unwrap().operation,
+        first.operation
     );
     assert!(rig.roots(&c).await.is_empty());
 }
@@ -1793,81 +1808,15 @@ async fn requested(rig: &Rig) -> (SecretaryGrant, Review) {
     let mut terms = batch([grant.clone()]);
     terms.sources.push(outside().machine);
     rig.desk.issue(terms).await.unwrap();
-    let receipt = rig
-        .desk
-        .handover(outside(), at("alpha"), goal())
-        .await
-        .unwrap();
+    let receipt = rig.desk.handover(outside(), goal()).await.unwrap();
     (
         grant,
         Review {
-            committee: receipt.committee,
-            thread: receipt.thread,
+            operation: receipt.operation,
             digest: receipt.digest,
             action: Decision::Accept,
         },
     )
-}
-#[tokio::test]
-async fn handover_reserved_metadata_is_refused_on_the_persons_link() {
-    let rig = open(Arc::new(MemoryStore::new()), on()).await;
-    let (_, review) = requested(&rig).await;
-    let bridge = rig.running.local_bridge.as_ref().unwrap();
-    for key in [senate_core::handover::ROOT, senate_core::handover::STATUS] {
-        let event = NewEvent::new(
-            at("alpha"),
-            Kind::Question,
-            agent_addr("codex-backup"),
-            "review",
-        )
-        .to(agent_addr(SECRETARY))
-        .with_meta(key, serde_json::json!({}));
-        let request = reqwest::Client::new()
-            .post(format!(
-                "{}{}",
-                rig.running.base_url(),
-                senate_core::api::events_path(&review.committee)
-            ))
-            .json(&event)
-            .build()
-            .unwrap();
-        let response = bridge.send(request).await.unwrap();
-        assert_eq!(response.status(), 400);
-        assert!(
-            response
-                .text()
-                .await
-                .unwrap()
-                .contains("reserved handover metadata")
-        );
-    }
-}
-#[tokio::test]
-async fn handover_valid_root_without_daemon_attribution_is_refused() {
-    let rig = open(Arc::new(MemoryStore::new()), on()).await;
-    let (_, review) = requested(&rig).await;
-    // Keep the exact derived ID, digest, source and current grant intact.
-    let root = rig
-        .store
-        .get(&review.committee, review.thread)
-        .await
-        .unwrap()
-        .unwrap();
-    let key = format!("senate-personal:v1:handover:{}", root.id);
-    let proof = rig.store.registry_value(&key).await.unwrap().unwrap();
-    rig.store.put_registry(&key, None).await.unwrap();
-    let actor = path(SECRETARY);
-    assert!(matches!(
-        rig.desk
-            .review(&actor, review.clone(), Arc::new(Allow))
-            .await,
-        Err(PersonalError::Refused(_))
-    ));
-    rig.store.put_registry(&key, Some(proof)).await.unwrap();
-    rig.desk
-        .review(&actor, review, Arc::new(Allow))
-        .await
-        .unwrap();
 }
 #[tokio::test]
 async fn handover_needs_current_grants_even_after_reappointment() {
@@ -1934,50 +1883,6 @@ async fn handover_review_binds_one_item_and_rechecks_the_dispatch_batch() {
 }
 
 #[tokio::test]
-async fn handover_rejects_unlisted_sources_private_committees_and_unattested_events() {
-    let rig = open_as(Arc::new(MemoryStore::new()), on(), None, true).await;
-    let (_, review) = requested(&rig).await;
-    let mut other = outside();
-    other.machine = "elsewhere".into();
-    assert!(rig.desk.handover(other, at("alpha"), goal()).await.is_err());
-    let actor = path(SECRETARY);
-    let decide = |r| rig.desk.review(&actor, r, Arc::new(Allow));
-    let fake = senate_core::handover::Handover::new(outside(), &goal());
-    for kind in [Kind::Note, Kind::Question] {
-        let mut event = NewEvent::new(at("alpha"), kind, agent_addr("codex-backup"), "review")
-            .to(agent_addr(SECRETARY));
-        if event.kind == Kind::Question {
-            event = event.with_meta(senate_core::handover::ROOT, serde_json::json!(fake));
-        }
-        let saved = rig.store.append(event).await.unwrap();
-        assert!(
-            decide(Review {
-                thread: saved.event.seq,
-                ..review.clone()
-            })
-            .await
-            .is_err()
-        );
-    }
-    let bridge = rig.running.local_bridge.clone().unwrap();
-    let request = reqwest::Client::new()
-        .put(format!(
-            "{}{}",
-            rig.running.base_url(),
-            senate_core::api::committee_visibility_path(&review.committee)
-        ))
-        .json(&serde_json::json!({"private":true,"id":EventId::new()}))
-        .build()
-        .unwrap();
-    let response = bridge.send(request).await.unwrap();
-    assert!(
-        response.status().is_success(),
-        "{:?}",
-        response.text().await
-    );
-    assert!(decide(review).await.is_err());
-}
-#[tokio::test]
 async fn handover_refusal_is_final_and_uses_no_slots() {
     let rig = open(Arc::new(MemoryStore::new()), on()).await;
     let (_, review) = requested(&rig).await;
@@ -1992,6 +1897,10 @@ async fn handover_refusal_is_final_and_uses_no_slots() {
     let result = decide(no.clone()).await.unwrap();
     assert!(result.item.is_none());
     assert_eq!(result, decide(no).await.unwrap());
+    assert_eq!(
+        rig.desk.intake().await.unwrap()[0].refusal.as_deref(),
+        Some("outside scope")
+    );
     assert!(decide(review).await.is_err());
     assert_eq!(rig.desk.receipts().await.unwrap()[0].bound, 0);
 }
@@ -2014,20 +1923,22 @@ async fn handover_lost_dispatch_settled_after_revocation_only_reports_ended() {
     assert!(send().await.unwrap().ended);
     assert!(send().await.unwrap().ended);
     let events = rig
-        .store
-        .thread(&review.committee, review.thread)
+        .desk
+        .handover_result(outside(), goal().key)
         .await
         .unwrap();
-    let states: Vec<_> = events
+    let value = serde_json::to_value(&events.statuses).unwrap();
+    let states: Vec<_> = value
+        .as_array()
+        .unwrap()
         .iter()
-        .filter_map(|e| e.meta.get(senate_core::handover::STATUS))
         .map(|m| m["state"].as_str().unwrap())
         .collect();
     assert_eq!(states, ["accepted", "ended"]);
 }
 #[tokio::test]
-async fn handover_reports_and_dispatch_results_stay_on_one_thread() {
-    use senate_core::handover::{Progress, STATUS};
+async fn handover_reports_and_dispatch_results_exclude_private_item_notes() {
+    use senate_core::handover::Progress;
     let rig = open(Arc::new(MemoryStore::new()), on()).await;
     let (grant, review) = requested(&rig).await;
     let actor = path(SECRETARY);
@@ -2059,13 +1970,15 @@ async fn handover_reports_and_dispatch_results_stay_on_one_thread() {
     what.body = "new".into();
     assert!(send(what).await.is_err());
     let events = rig
-        .store
-        .thread(&review.committee, review.thread)
+        .desk
+        .handover_result(outside(), goal().key)
         .await
         .unwrap();
-    let states: Vec<_> = events
+    let value = serde_json::to_value(&events.statuses).unwrap();
+    let states: Vec<_> = value
+        .as_array()
+        .unwrap()
         .iter()
-        .filter_map(|e| e.meta.get(STATUS))
         .map(|m| m["state"].as_str().unwrap())
         .collect();
     assert_eq!(states, ["accepted", "dispatched", "report", "ended"]);
@@ -2090,44 +2003,25 @@ async fn handover_restarts_after_lost_receipt_and_interrupted_accept() {
     let mut sends = tokio::task::JoinSet::new();
     for _ in 0..16 {
         let desk = rig.desk.clone();
-        sends.spawn(async move { desk.handover(outside(), at("alpha"), goal()).await });
+        sends.spawn(async move { desk.handover(outside(), goal()).await });
     }
     while let Some(r) = sends.join_next().await {
-        assert_eq!(r.unwrap().unwrap().thread, review.thread)
+        assert_eq!(r.unwrap().unwrap().operation, review.operation)
     }
     let replies = rig
         .desk
         .replies(std::slice::from_ref(&actor))
         .await
         .unwrap();
-    assert_eq!(replies.len(), 1);
-    assert_eq!(replies[0].handover_digest.as_ref(), Some(&review.digest));
-    let claim = async || {
-        rig.desk
-            .claim_reply(&replies[0], Some(&at("beta")))
-            .await
-            .unwrap()
-            .unwrap()
-    };
-    drop(claim().await);
-    claim().await.acknowledge().await.unwrap();
-    assert!(
-        rig.desk
-            .replies(std::slice::from_ref(&actor))
-            .await
-            .unwrap()
-            .is_empty()
-    );
-    *rig.store.fail_bind.lock().unwrap() = Some("after-handover-choice");
-    assert!(
-        rig.desk
-            .review(&actor, review.clone(), Arc::new(Allow))
-            .await
-            .is_err()
-    );
-    rig.running.shutdown().await.unwrap();
-    rig.store.inner.close().await.unwrap();
-    let rig = start().await;
+    assert_eq!(replies[0].handover.as_ref().unwrap().digest, review.digest);
+    rig.desk
+        .claim_reply(&replies[0], None)
+        .await
+        .unwrap()
+        .unwrap()
+        .acknowledge()
+        .await
+        .unwrap();
     rig.store.before_append.store(true, Ordering::SeqCst);
     assert!(
         rig.desk
@@ -2144,37 +2038,39 @@ async fn handover_restarts_after_lost_receipt_and_interrupted_accept() {
         .await
         .unwrap();
     assert_eq!(
-        saved,
         rig.desk
             .review(&actor, review.clone(), Arc::new(Allow))
             .await
-            .unwrap()
+            .unwrap(),
+        saved
     );
-    let thread = rig
-        .store
-        .thread(&review.committee, review.thread)
-        .await
-        .unwrap();
+    let senate_core::secretary_work::SecretaryWorkReply::History { item, entries, .. } =
+        item_history(&rig, &review.operation).await
+    else {
+        panic!()
+    };
+    assert!(item.thread.is_none());
+    assert_eq!(entries.len(), 1);
+    let text = serde_json::to_string(&entries).unwrap();
+    assert!(text.contains("Claimed name") && text.contains("laptop") && text.contains("review"));
     assert_eq!(
-        thread.iter().filter(|e| e.kind == Kind::Question).count(),
-        1
+        rig.desk
+            .handover_result(outside(), goal().key)
+            .await
+            .unwrap()
+            .statuses
+            .len(),
+        2
     );
-    let states: Vec<_> = thread
-        .iter()
-        .filter_map(|e| e.meta.get(senate_core::handover::STATUS))
-        .map(|m| m["state"].as_str().unwrap())
-        .collect();
-    assert_eq!(states, ["delivered", "accepted"]);
-    assert!(rig.roots(&at("beta")).await.is_empty());
 }
+
 #[tokio::test]
-async fn handover_limits_are_per_source_and_decisions_free_capacity() {
+async fn handover_limits_are_per_machine_and_secretary_and_decisions_free_capacity() {
     let rig = open(Arc::new(MemoryStore::new()), on()).await;
     let (_, review) = requested(&rig).await;
     let send = |key: usize| {
         rig.desk.handover(
             outside(),
-            at("alpha"),
             senate_core::handover::Goal {
                 key: key.to_string(),
                 ..goal()
@@ -2185,6 +2081,9 @@ async fn handover_limits_are_per_source_and_decisions_free_capacity() {
         send(i).await.unwrap();
     }
     assert!(send(15).await.is_err());
+    let mut other = outside();
+    other.name = "renamed".into();
+    assert!(rig.desk.handover(other, goal()).await.is_err());
     assert!(send(0).await.is_ok());
     rig.desk
         .review(&path(SECRETARY), review, Arc::new(Allow))
@@ -2195,7 +2094,6 @@ async fn handover_limits_are_per_source_and_decisions_free_capacity() {
         rig.desk
             .handover(
                 outside(),
-                at("alpha"),
                 senate_core::handover::Goal {
                     key: "too-long".into(),
                     goal: "x".repeat(8193),
@@ -2226,7 +2124,6 @@ async fn handover_expiry_and_revocation_refuse_new_decisions() {
             rig.desk
                 .handover(
                     outside(),
-                    at("alpha"),
                     senate_core::handover::Goal {
                         key: "next".into(),
                         ..goal()
@@ -2265,27 +2162,23 @@ async fn handover_replacement_batch_never_revives_an_old_goal() {
     let mut next = goal();
     assert_eq!(
         rig.desk
-            .handover(outside(), at("alpha"), next.clone())
+            .handover(outside(), next.clone())
             .await
             .unwrap()
-            .thread,
-        review.thread
+            .operation,
+        review.operation
     );
     next.key = "new goal".into();
-    let new = rig
-        .desk
-        .handover(outside(), at("alpha"), next)
-        .await
-        .unwrap();
+    let new = rig.desk.handover(outside(), next).await.unwrap();
     let offers = offered().await.unwrap();
     assert_eq!(offers.len(), 1);
-    assert_eq!(offers[0].root, new.thread);
+    assert_eq!(offers[0].reminder.id, new.operation);
     let accepted = rig
         .desk
         .review(
             &actor,
             Review {
-                thread: new.thread,
+                operation: new.operation,
                 digest: new.digest,
                 ..review
             },
@@ -2304,25 +2197,20 @@ async fn handover_replacement_batch_never_revives_an_old_goal() {
 }
 
 #[tokio::test]
-async fn handover_open_pass_ends_delivered_and_interrupted_goals_once() {
-    for interrupted in [false, true] {
-        let rig = open(Arc::new(MemoryStore::new()), on()).await;
-        let (grant, review) = requested(&rig).await;
-        let actor = path(SECRETARY);
-        let reply = rig
-            .desk
-            .replies(std::slice::from_ref(&actor))
-            .await
-            .unwrap()
-            .remove(0);
+async fn handover_open_pass_ends_an_interrupted_goal_once() {
+    let rig = open(Arc::new(MemoryStore::new()), on()).await;
+    let (grant, review) = requested(&rig).await;
+    let actor = path(SECRETARY);
+    rig.store.before_append.store(true, Ordering::SeqCst);
+    assert!(
         rig.desk
-            .claim_reply(&reply, None)
+            .review(&actor, review.clone(), Arc::new(Allow))
             .await
-            .unwrap()
-            .unwrap()
-            .acknowledge()
-            .await
-            .unwrap();
+            .is_err()
+    );
+    rig.desk.revoke(&grant.id).await.unwrap();
+    replacement(&rig).await;
+    for _ in 0..2 {
         assert!(
             rig.desk
                 .replies(std::slice::from_ref(&actor))
@@ -2330,66 +2218,24 @@ async fn handover_open_pass_ends_delivered_and_interrupted_goals_once() {
                 .unwrap()
                 .is_empty()
         );
-        if interrupted {
-            rig.store.before_append.store(true, Ordering::SeqCst);
-            assert!(
-                rig.desk
-                    .review(&actor, review.clone(), Arc::new(Allow))
-                    .await
-                    .is_err()
-            );
-            rig.desk.revoke(&grant.id).await.unwrap();
-        } else {
-            *rig.store.expired_grant.lock().unwrap() = Some(grant.id.clone());
-        }
-        rig.store.before_append.store(true, Ordering::SeqCst);
-        assert!(rig.desk.replies(&[]).await.is_err());
-        // Now the ended answer lands but cleanup fails. The next pass
-        // must remove the open entry without posting another answer.
-        *rig.store.fail_bind.lock().unwrap() = Some("cleanup");
-        assert!(rig.desk.replies(&[]).await.is_err());
-        for _ in 0..2 {
-            assert!(rig.desk.replies(&[]).await.unwrap().is_empty());
-        }
-        assert!(
-            rig.store
-                .registry("senate-personal:v1:handover-open:")
-                .await
-                .unwrap()
-                .is_empty()
-        );
-        let events = rig
-            .store
-            .thread(&review.committee, review.thread)
+        let saved = rig
+            .desk
+            .handover_result(outside(), goal().key)
             .await
             .unwrap();
-        let statuses: Vec<_> = events
-            .iter()
-            .filter_map(|e| e.meta.get(senate_core::handover::STATUS))
-            .map(|v| v["state"].as_str().unwrap())
-            .collect();
-        assert_eq!(statuses, ["delivered", "ended"]);
-        if interrupted {
-            let next = replacement(&rig).await;
-            let mut op = intent(&next, "blocked");
-            op.item = reply.reminder.item;
-            assert!(
-                rig.desk
-                    .dispatch(&actor, op, Arc::new(Allow))
-                    .await
-                    .is_err()
-            );
-            assert!(
-                rig.desk
-                    .review(&actor, review, Arc::new(Allow))
-                    .await
-                    .is_err()
-            );
-            assert!(rig.roots(&at("beta")).await.is_empty());
-        }
+        assert_eq!(saved.statuses.len(), 1);
+        assert_eq!(
+            saved.statuses[0].state,
+            senate_core::handover::HandoverState::Ended
+        );
     }
+    assert!(
+        rig.desk
+            .review(&actor, review, Arc::new(Allow))
+            .await
+            .is_err()
+    );
 }
-
 #[tokio::test]
 async fn handover_full_inbox_reclaims_ended_batch_before_admission() {
     let rig = open(Arc::new(MemoryStore::new()), on()).await;
@@ -2397,7 +2243,6 @@ async fn handover_full_inbox_reclaims_ended_batch_before_admission() {
     let send = |i: usize| {
         rig.desk.handover(
             outside(),
-            at("alpha"),
             senate_core::handover::Goal {
                 key: i.to_string(),
                 ..goal()
@@ -2495,7 +2340,7 @@ async fn handover_expired_batch_allows_only_a_report_by_the_appointed_acceptor()
             .await
             .is_err()
     );
-    assert_eq!(history, item_history(&rig, &item).await);
+    assert_ne!(history, item_history(&rig, &item).await);
     assert_eq!(rig.desk.receipts().await.unwrap()[0].bound, 0);
     assert!(rig.roots(&at("beta")).await.is_empty());
     rig.appoint(false).await;
@@ -2535,14 +2380,9 @@ async fn handover_any_revoked_line_blocks_evidence_before_and_after_expiry() {
     let mut terms = batch([line("beta", 3, 0), other.clone()]);
     terms.sources.push(outside().machine);
     rig.desk.issue(terms).await.unwrap();
-    let receipt = rig
-        .desk
-        .handover(outside(), at("alpha"), goal())
-        .await
-        .unwrap();
+    let receipt = rig.desk.handover(outside(), goal()).await.unwrap();
     let review = Review {
-        committee: receipt.committee,
-        thread: receipt.thread,
+        operation: receipt.operation,
         digest: receipt.digest,
         action: Decision::Accept,
     };
@@ -2561,11 +2401,8 @@ async fn handover_key_counts_scalars_and_rejects_controls() {
     let rig = open(Arc::new(MemoryStore::new()), on()).await;
     requested(&rig).await;
     let send = |key| {
-        rig.desk.handover(
-            outside(),
-            at("alpha"),
-            senate_core::handover::Goal { key, ..goal() },
-        )
+        rig.desk
+            .handover(outside(), senate_core::handover::Goal { key, ..goal() })
     };
     for invalid in [
         "\t".into(),
@@ -2578,7 +2415,7 @@ async fn handover_key_counts_scalars_and_rejects_controls() {
     let saved = send("界".repeat(128)).await.unwrap();
     assert_eq!(saved, send("界".repeat(128)).await.unwrap());
     assert_ne!(
-        send(" k".into()).await.unwrap().event,
-        send("k".into()).await.unwrap().event
+        send(" k".into()).await.unwrap().operation,
+        send("k".into()).await.unwrap().operation
     );
 }

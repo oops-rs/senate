@@ -1,16 +1,13 @@
-//! An attributed question. It carries no execution authority.
+//! A machine-authenticated submission with a self-reported name. No execution rights.
 use crate::{CommitteeId, EventId, SenatorName, Seq};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-
-pub const ROOT: &str = "senate_handover";
-pub const STATUS: &str = "senate_handover_status";
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct HandoverSource {
     pub machine: String,
-    pub session: SenatorName,
+    pub name: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -25,6 +22,7 @@ pub struct Goal {
 #[serde(deny_unknown_fields)]
 pub struct Handover {
     pub source: HandoverSource,
+    pub goal: String,
     pub secretary: SenatorName,
     pub key: String,
     pub digest: String,
@@ -35,6 +33,7 @@ impl Handover {
         let bytes = serde_json::to_vec(&("senate.handover.v1", &source, goal)).expect("strings");
         Self {
             source,
+            goal: goal.goal.clone(),
             secretary: goal.secretary.clone(),
             key: goal.key.clone(),
             digest: hex::encode(Sha256::digest(bytes)),
@@ -49,9 +48,7 @@ pub enum Creation {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HandoverReceipt {
-    pub committee: CommitteeId,
-    pub thread: Seq,
-    pub event: EventId,
+    pub operation: EventId,
     pub digest: String,
     pub state: Creation,
 }
@@ -59,8 +56,7 @@ pub struct HandoverReceipt {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Review {
-    pub committee: CommitteeId,
-    pub thread: Seq,
+    pub operation: EventId,
     pub digest: String,
     pub action: Decision,
 }
@@ -80,7 +76,7 @@ pub enum Decision {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReviewReceipt {
     pub item: Option<EventId>,
-    pub answer: Seq,
+    pub answer: EventId,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -104,9 +100,23 @@ pub enum HandoverState {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HandoverStatus {
-    pub root: EventId,
+    pub id: EventId,
+    pub text: String,
     #[serde(flatten)]
     pub state: HandoverState,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HandoverResult {
+    pub receipt: HandoverReceipt,
+    pub statuses: Vec<HandoverStatus>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Intake {
+    pub operation: EventId,
+    pub handover: Handover,
+    pub refusal: Option<String>,
 }
 
 /// A previous daemon may reject the new request during decoding. Never

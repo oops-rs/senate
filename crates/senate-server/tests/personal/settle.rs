@@ -646,15 +646,7 @@ async fn handover_late_ack_cannot_follow_a_decision() {
         .await
         .unwrap()
         .unwrap();
-    let root = rig
-        .store
-        .get(&review.committee, review.thread)
-        .await
-        .unwrap()
-        .unwrap();
-    let decision =
-        senate_core::derived_ids::derived_event_id(&["handover-decision", &root.id.to_string()]);
-    rig.store.pause.arm(&decision.to_string());
+    rig.store.pause.arm("handover-write");
     let ack = tokio::spawn(delivery.acknowledge());
     rig.store.pause.reached.notified().await;
     // Freeze after the decision lookup. Run the review until it completes
@@ -669,16 +661,17 @@ async fn handover_late_ack_cannot_follow_a_decision() {
         Err(_) => accept.await,
     }
     .unwrap();
-    let events = rig
-        .store
-        .thread(&review.committee, review.thread)
+    assert_eq!(saved.item, Some(review.operation));
+    let saved = rig
+        .desk
+        .handover_result(outside(), goal().key)
         .await
         .unwrap();
-    let states: Vec<_> = events
-        .iter()
-        .filter_map(|e| e.meta.get(senate_core::handover::STATUS))
-        .map(|s| s["state"].as_str().unwrap())
-        .collect();
-    assert_eq!(states, ["delivered", "accepted"]);
-    assert_eq!(events.last().unwrap().seq, saved.answer);
+    assert_eq!(
+        saved.statuses.iter().map(|s| &s.state).collect::<Vec<_>>(),
+        [
+            &senate_core::handover::HandoverState::Delivered,
+            &senate_core::handover::HandoverState::Accepted
+        ]
+    );
 }
