@@ -12,7 +12,7 @@ this threat model.
 
 Keep the routine CLI flow for every app, tmux, SSH and the terminal attach
 viewer. Senate keeps no list of terminals, AI apps or agent programs, and no
-name or signature decides whether a command is the person's. The viewer sends input to the host. Commands executed
+such name or signature decides whether a command is the person's. The viewer sends input to the host. Commands executed
 inside the terminal still have the host's lineage. The paired-machine transport
 keeps its own authentication and operation allowlist.
 

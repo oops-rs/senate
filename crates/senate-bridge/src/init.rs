@@ -61,7 +61,7 @@ impl LocalProfile {
         let security_section = match self.user_presence_auth {
             Some(enabled) => format!(
                 "\n# Startup-only user-presence auth (Touch ID / SSH write refusal / execution auth).\n\
-                 # Coding-agent process trees stay blocked either way.\n\
+                 # Hosts and sessions Senate has on record stay blocked either way.\n\
                  [security]\n\
                  user_presence_auth = {enabled}\n"
             ),

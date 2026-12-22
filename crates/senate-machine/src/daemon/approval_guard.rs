@@ -6,7 +6,7 @@
 //! peer handle. Inherited membership survives reparenting.
 //!
 //! A kernel ancestry walk additionally rejects the daemon and the hosts and
-//! sessions it has on record. No program is judged by its name: agents Senate
+//! sessions it has on record. No app or agent program is judged by its name: agents Senate
 //! does not know, detached agents, launch jobs and terminal deputies can pass
 //! routine checks. Linux and WSL advertise an
 //! advisory guard when protected scopes are unavailable.
@@ -112,7 +112,7 @@ pub(crate) fn user_presence_auth_notice(
 ) -> Option<&'static str> {
     (!user_presence_auth).then(|| {
         locale.pick(
-            "已关闭用户现场认证（[security] user_presence_auth = false）：操作者命令（含 SSH）与 Speaker 级操作无需本机确认，且默认忽略跨委员会执行授权校验（[desk] unsafe_ignore_execution_auth）；Senate 已记录的托管会话仍被拒绝。",
+            "已关闭用户现场认证（[security] user_presence_auth = false）：操作者命令（含 SSH）与 Speaker 级操作无需本机确认，且默认忽略跨委员会执行授权校验（[desk] unsafe_ignore_execution_auth）；仍会拒绝来自 Senate 已记录的托管进程和会话的请求。",
             "User-presence auth is disabled ([security] user_presence_auth = false): operator CLI commands (including SSH) and Speaker-level operations run without OS presence confirmation, and cross-committee execution_auth checks are bypassed by default; hosts and sessions Senate has on record remain blocked.",
         )
     })
@@ -1920,7 +1920,16 @@ impl Shared {
             if session.state == SessionState::Ended {
                 continue;
             }
-            if let Some(pid) = session.claude_pid {
+            let pid = match session.claude_pid {
+                Some(pid) => Some(pid),
+                // Other runtimes: the process their hook was verified to run under.
+                None => self
+                    .store
+                    .verified_native_owner(&session.session_id)?
+                    .filter(kernel_process::BoundProcess::live)
+                    .map(|owner| owner.pid),
+            };
+            if let Some(pid) = pid {
                 out.insert(pid, Address::senator(&session.agent).in_text());
             }
         }
@@ -1935,9 +1944,15 @@ impl Shared {
                 None => None,
             }
             .unwrap_or_else(|| format!("terminal host {id}"));
-            for pid in [host::host_pid(&paths, &id), host::child_pid(&paths, &id)]
-                .into_iter()
-                .flatten()
+            // Codex runs its commands under its own backend, not under the host.
+            let backend = host::codex_backend::owner(&paths, &id).map(|owner| owner.pid);
+            for pid in [
+                host::host_pid(&paths, &id),
+                host::child_pid(&paths, &id),
+                backend,
+            ]
+            .into_iter()
+            .flatten()
             {
                 out.insert(pid, owner.clone());
             }
@@ -4033,11 +4048,53 @@ mod tests {
             })
             .unwrap();
 
+        // A joined session known by its verified owner, and the separate
+        // backend of a hosted Codex session: neither has a `claude_pid`.
+        let bound = |pid| {
+            kernel_process::BoundProcess::capture(kernel_process::inspect(pid).unwrap().identity)
+                .unwrap()
+        };
+        let joined = ReparentedChild::spawn().await;
+        let backend = ReparentedChild::spawn().await;
+        let store = &front.primary().store;
+        store
+            .upsert_session(&crate::state::SessionUpsert {
+                session_id: "joined-codex".into(),
+                cwd: dir.path().into(),
+                git_root: None,
+                branch: None,
+                inferred_committee: None,
+                socket: None,
+                token: None,
+                claude_pid: None,
+                transcript_path: None,
+                ancestor_pids: Vec::new(),
+                runtime: Runtime::Codex,
+                agent: "codex".parse().unwrap(),
+                agent_source: crate::agent::AgentSource::Session,
+            })
+            .unwrap();
+        store
+            .claim_native_process("joined-codex", &bound(joined.0), false)
+            .unwrap();
+        let host = EventId::new();
+        let host_dir = host::directory(&Paths::new(dir.path()), &host);
+        std::fs::create_dir_all(&host_dir).unwrap();
+        let lock = std::fs::File::create_new(host_dir.join("owner")).unwrap();
+        lock.lock().unwrap();
+        let backend_dir = dir.path().join("cx").join(host.to_string());
+        std::fs::create_dir_all(&backend_dir).unwrap();
+        std::fs::write(
+            backend_dir.join("owner"),
+            serde_json::to_vec(&bound(backend.0)).unwrap(),
+        )
+        .unwrap();
+
         let non_agent = ReparentedChild::spawn().await;
         let (_tx, rx) = watch::channel(false);
 
         // 3. app_confirmed_dispatch refuses missing operator (hosted scope) and agent process trees.
-        for blocked_pid in [None, Some(agent_pid)] {
+        for blocked_pid in [None, Some(agent_pid), Some(joined.0), Some(backend.0)] {
             let mut reader = tokio::io::BufReader::new(tokio::io::empty());
             let reply = VERIFIED_ORIGIN
                 .scope(

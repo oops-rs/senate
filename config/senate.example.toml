@@ -173,7 +173,8 @@ person = "alice"
 
 # Optional, startup-only: interactive user-presence authentication (Touch ID /
 # SSH write refusal / execution-auth confirmation). Defaults to true on macOS,
-# false on Linux and Windows. Coding-agent process trees stay blocked either way.
+# false on Linux and Windows. Hosts and sessions Senate has on record stay
+# blocked either way.
 # [security]
 # user_presence_auth = false
 # UNSAFE, macOS, for developing Senate only: let official and self-built
