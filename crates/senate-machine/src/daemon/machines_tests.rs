@@ -4216,3 +4216,23 @@ fn appointed_reader_admission_rejects_old_node_after_activation() {
     assert!(registry.register("id", "node", hello(true)).is_some());
     registry.check_personal_nodes(&[]).unwrap();
 }
+
+#[tokio::test]
+async fn appointed_legacy_node_request() {
+    for version in [7, 11, 12, 13, 14] {
+        let hub = Hub::start().await;
+        hub.service.speak_at_most(version);
+        let (_, client) = hub.device(
+            "laptop",
+            Scopes {
+                node: true,
+                ..Default::default()
+            },
+        );
+        let reply = client
+            .node_call(&Request::Machines, true, false, Duration::from_secs(5))
+            .await
+            .unwrap();
+        assert!(reply.ok, "{version} {:?}", reply.error);
+    }
+}

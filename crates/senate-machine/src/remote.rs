@@ -2073,6 +2073,7 @@ pub struct Client {
     /// (it closed a v7 call unanswered).
     before_sleep: Arc<Mutex<Option<tokio::time::Instant>>>,
     before_node: Arc<Mutex<Option<tokio::time::Instant>>>,
+    before_appointed: Arc<Mutex<Option<tokio::time::Instant>>>,
     /// Until when this machine is taken for one from before protocol v9
     /// (it closed a packed app session or stream unanswered).
     before_pack_app: Arc<Mutex<Option<tokio::time::Instant>>>,
@@ -2148,6 +2149,7 @@ impl Client {
             legacy: Arc::default(),
             before_sleep: Arc::default(),
             before_node: Arc::default(),
+            before_appointed: Arc::default(),
             before_pack_app: Arc::default(),
             fallbacks: Arc::default(),
             reached: Arc::new(Mutex::new(reached)),
@@ -2172,6 +2174,7 @@ impl Client {
             legacy: Arc::default(),
             before_sleep: Arc::default(),
             before_node: Arc::default(),
+            before_appointed: Arc::default(),
             before_pack_app: Arc::default(),
             fallbacks: Arc::default(),
             reached: Arc::default(),
@@ -2219,6 +2222,7 @@ impl Client {
             legacy: Arc::default(),
             before_sleep: Arc::default(),
             before_node: Arc::default(),
+            before_appointed: Arc::default(),
             before_pack_app: Arc::default(),
             reached: Arc::default(),
             ..self.clone()
@@ -2435,6 +2439,14 @@ impl Client {
         *locked(&self.legacy) = Some(tokio::time::Instant::now() + session::LEGACY_RETRY);
     }
 
+    fn before_appointed(&self) -> bool {
+        locked(&self.before_appointed).is_some_and(|until| tokio::time::Instant::now() < until)
+    }
+
+    fn mark_before_appointed(&self) {
+        *locked(&self.before_appointed) = Some(tokio::time::Instant::now() + session::LEGACY_RETRY);
+    }
+
     /// Whether this machine is taken for one from before protocol v9 now:
     /// its app session and streams go unpacked.
     fn before_pack_app(&self) -> bool {
@@ -2455,7 +2467,7 @@ impl Client {
         timeout: Duration,
     ) -> anyhow::Result<(RemoteStream, Reply)> {
         let version = call.version();
-        if !call.node_reader() {
+        if !call.node_reader() || self.before_appointed() {
             return self.call_at(call, version, pairing, timeout).await;
         }
         // Retry only an empty handshake on an older control plane. An
@@ -2469,8 +2481,13 @@ impl Client {
         };
         match self.call_at(call, APPOINTED_READER, pairing, timeout).await {
             Err(error) if error.is::<Closed>() && legacy.is_some() => {
-                self.call_at(legacy.expect("empty handshake"), version, pairing, timeout)
-                    .await
+                let result = self
+                    .call_at(legacy.expect("empty handshake"), version, pairing, timeout)
+                    .await;
+                if result.is_ok() {
+                    self.mark_before_appointed();
+                }
+                result
             }
             result => result,
         }
@@ -2704,6 +2721,11 @@ impl Client {
         gzip: bool,
         legacy: u8,
     ) -> anyhow::Result<(RemoteStream, Reply)> {
+        if self.legacy() || self.before_pack_app() || self.before_appointed() {
+            return self
+                .call_at(stream.clone().call(gzip), legacy, false, HANDSHAKE)
+                .await;
+        }
         match self
             .call_at(
                 stream.clone().call(gzip),
@@ -2714,8 +2736,13 @@ impl Client {
             .await
         {
             Err(error) if error.is::<Closed>() => {
-                self.call_at(stream.clone().call(gzip), legacy, false, HANDSHAKE)
-                    .await
+                let result = self
+                    .call_at(stream.clone().call(gzip), legacy, false, HANDSHAKE)
+                    .await;
+                if result.is_ok() {
+                    self.mark_before_appointed();
+                }
+                result
             }
             result => result,
         }
@@ -3192,6 +3219,7 @@ impl Client {
                 legacy: Arc::default(),
                 before_sleep: Arc::default(),
                 before_node: Arc::default(),
+                before_appointed: Arc::default(),
                 before_pack_app: Arc::default(),
                 fallbacks: Arc::default(),
                 reached: Arc::default(),

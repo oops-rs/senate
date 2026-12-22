@@ -807,7 +807,9 @@ impl Client {
             user_verified,
             caller_is_agent,
         };
-        match self.call(call, false, timeout).await?.1 {
+        // The empty mux probe established that this peer predates v12.
+        // Submit the operation exactly once at its original wire version.
+        match self.call_at(call, super::NODE, false, timeout).await?.1 {
             Reply::App { reply } => Ok(reply),
             _ => bail!("unexpected remote reply"),
         }
