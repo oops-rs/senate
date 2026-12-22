@@ -142,7 +142,7 @@ pub(super) async fn show_identity(
     json: bool,
     locale: Locale,
 ) -> anyhow::Result<()> {
-    let identity: ipc::SessionIdentity = daemon_call(
+    let reply: ipc::WhoamiReply = daemon_call(
         paths,
         &Request::Whoami {
             session: caller.selector(),
@@ -150,8 +150,9 @@ pub(super) async fn show_identity(
     )
     .await?;
     if json {
-        return print_json(&identity);
+        return print_json(&reply);
     }
+    let identity = reply.identity;
     println!(
         "{}",
         senate_core::Address::senator(&identity.caller.senator).in_text()
@@ -182,6 +183,13 @@ pub(super) async fn show_identity(
     }
     for c in identity.chairs {
         println!("{}  {c}", locale.pick("担任主席", "Chair of"));
+    }
+    for info in reply.chair_authority {
+        println!(
+            "{}  {}",
+            info.committee,
+            ipc::chair_authority(&info, locale)
+        );
     }
     if let Some(desk) = identity.desk {
         println!(

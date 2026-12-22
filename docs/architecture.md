@@ -438,6 +438,12 @@ it; see [Built-in session decoupling](builtin-session-decoupling.md).
 
 ### Chairs
 
+[Chair appointments](chair-authority.md) are off by default. Once enabled,
+the committee writer checks the expected term on assignments and the
+reviewed state on appointments. The daemon serializes its own chair
+changes with launches and prompt answers. A chair's name alone establishes
+who coordinates the committee.
+
 Every committee has one chair, any senator of the Senate. The chair is a
 fact of the committee's log: set explicitly (`senate chair <senator>`,
 written by the server as a `note` from `committee` with `meta.chair`), else

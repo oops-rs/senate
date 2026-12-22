@@ -474,6 +474,13 @@ fn crossing(event: &Event, me: &Reader, locale: Locale) -> String {
             Locale::En => format!(" · meant for {to}"),
         });
     }
+    if let Some(value) = event.meta.get(meta::EXECUTION_AUTH)
+        && let Ok(stamp) =
+            <senate_core::ExecutionAuthPayload as serde::Deserialize>::deserialize(value)
+        && matches!(stamp.mode, senate_core::ExecutionAuthMode::Unknown(_))
+    {
+        out.push_str(&format!(" · {}", stamp.badge(locale)));
+    }
     let auth = if event.thread.is_none() && Origin::of(event).is_some() {
         verified_execution_auth(event, me)
     } else {
@@ -901,7 +908,12 @@ fn verified_for(
     me: &Reader,
 ) -> Option<senate_core::ExecutionAuthPayload> {
     let authorized_senator = senate_core::SenatorName::new(auth.authorized_by.clone()).ok()?;
-    if !me.people.is_empty() && !me.people.is_person(&authorized_senator) {
+    // The writer can also name an AI Speaker or a scoped secretary as
+    // appointer. Delivery validates the live appointment separately.
+    if !matches!(auth.mode, senate_core::ExecutionAuthMode::Appointed { .. })
+        && !me.people.is_empty()
+        && !me.people.is_person(&authorized_senator)
+    {
         return None;
     }
     if let (Some(office), senate_core::ExecutionAuthMode::SecretaryProxy { secretary }) =
@@ -3589,6 +3601,19 @@ mod tests {
             ),
             "{en}"
         );
+
+        forwarded.meta.insert(
+            meta::EXECUTION_AUTH.into(),
+            serde_json::json!({
+                "authorized_by":"alice","mode":{"kind":"future"}
+            }),
+        );
+        let unknown = render_event(&forwarded, &alices_agent(), EN);
+        assert!(
+            unknown.contains("unknown kind of authorization"),
+            "{unknown}"
+        );
+        assert!(!unknown.contains("Proceed directly"), "{unknown}");
 
         // Forward-only control (without execution_auth) keeps confirmation gate.
         forwarded.meta.remove("execution_auth");

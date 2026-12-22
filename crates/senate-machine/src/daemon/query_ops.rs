@@ -770,7 +770,11 @@ impl Shared {
             .map_err(server_error)?;
         Ok(ipc::CommitteeBrief {
             brief,
-            chair_authority: self.cached_chair_info(&committee),
+            chair_authority: if self.machines.require_appointed.load(Ordering::SeqCst) {
+                Some(self.verified_chair_info(&committee).await?)
+            } else {
+                self.cached_chair_info(&committee)
+            },
         })
     }
 
