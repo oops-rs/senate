@@ -184,6 +184,8 @@ pub struct DispatchReceipt {
 pub enum PersonalError {
     #[error("personal dispatch is turned off on this Senate")]
     Disabled,
+    #[error("{message}")]
+    Appointment { code: String, message: String },
     #[error("{0}")]
     Invalid(String),
     #[error("{0}")]

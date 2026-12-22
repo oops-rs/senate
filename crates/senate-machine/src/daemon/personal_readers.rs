@@ -218,10 +218,15 @@ impl Shared {
             .personal
             .as_ref()
             .ok_or_else(|| IpcError::bad_request("Local desk required / 需要本机议长台"))?;
-        let result = desk
-            .appoint_chair(change)
-            .await
-            .map_err(|e| IpcError::bad_request(e.to_string()))?;
+        let result = desk.appoint_chair(change).await.map_err(|e| match e {
+            senate_core::personal::PersonalError::Appointment { code, message } => {
+                IpcError::new(&code, message)
+            }
+            senate_core::personal::PersonalError::Unknown(message) => {
+                IpcError::new(codes::SERVER, message)
+            }
+            other => IpcError::bad_request(other.to_string()),
+        })?;
         self.note_chair(&result.chair);
         Ok(result)
     }

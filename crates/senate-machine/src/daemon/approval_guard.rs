@@ -1319,6 +1319,17 @@ impl Front {
             };
             *operation = senate_core::api::ThreadOperation::ConfirmAuthorization { preview };
         }
+        if self.requires_appointed_reader()
+            && matches!(&request, Request::ThreadMutate{operation:senate_core::api::ThreadOperation::ConfirmAuthorization{preview},..} if preview.budget.is_some())
+        {
+            return Reply::err(IpcError::new(
+                senate_core::api::code::STATE_CHANGED,
+                locale.pick(
+                    "权限规则已变更，请重新查看授权。",
+                    "Authorization rules changed. Review the new approval.",
+                ),
+            ));
+        }
         let mut reason = crate::app_confirmation::request_reason(&request, &requester, locale);
         let relay_prompt = if let Request::Approve { id, decision } = &request {
             let Some(approval) = self

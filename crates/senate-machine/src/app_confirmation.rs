@@ -2948,6 +2948,29 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn appointed_preview_offers_only_one_task() {
+        let request = Request::ThreadMutate {
+            session: Default::default(),
+            committee: "test".parse().unwrap(),
+            thread: senate_core::Seq(21),
+            id: EventId::new(),
+            operation: senate_core::api::ThreadOperation::ConfirmAuthorization {
+                preview: senate_core::delegation::AuthorizationPreview {
+                    root_id: EventId::new(),
+                    budget: None,
+                },
+            },
+        };
+        for (locale, expected) in [
+            (Locale::En, "Authorize only test #21"),
+            (Locale::Zh, "仅授权执行 test #21"),
+        ] {
+            assert!(request_reason(&request, "operator", locale).contains(expected));
+        }
+    }
+
     #[test]
     fn a_seat_grant_needs_local_presence_touch_and_rejects_remote_paired_devices() {
         use crate::daemon::approval_guard::{

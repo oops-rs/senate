@@ -1069,7 +1069,10 @@ impl PersonalDesk for Personal {
     ) -> Result<sins::api::AppointedChair, PersonalError> {
         ops::roles::appoint_chair(&self.ops, &self.person()?, change)
             .await
-            .map_err(|e| PersonalError::Refused(e.message().to_owned()))
+            .map_err(|e| PersonalError::Appointment {
+                code: e.code().to_owned(),
+                message: e.message().to_owned(),
+            })
     }
 
     async fn unavailable(&self, actor: &SenatorName, intent: &DispatchIntent) {
