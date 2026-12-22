@@ -235,9 +235,23 @@ impl Shared {
         }
         let prompt = match worker.runtime {
             Runtime::Codex | Runtime::Acp => PendingPrompt::Codex(notice.prompt.clone()),
-            Runtime::Claude => PendingPrompt::Claude {
-                fingerprint: notice.prompt.clone(),
-                at: notice.request_at.ok_or_else(denied)?,
+            Runtime::Claude => match &state.claude {
+                Some(open)
+                    if !open.crowded
+                        && open.fingerprint == notice.prompt
+                        && Some(open.at) == notice.request_at =>
+                {
+                    PendingPrompt::Claude {
+                        fingerprint: open.fingerprint.clone(),
+                        at: open.at,
+                    }
+                }
+                _ => {
+                    return Err(IpcError::bad_request(self.locale.pick(
+                        "无法确定终端当前显示的是这个请求。未输入任何内容，请由本人在终端处理。",
+                        "This may not be the request on the worker's screen. Nothing was typed. Your person has to answer it in the terminal.",
+                    )));
+                }
             },
             Runtime::Agy => return Err(denied()),
         };

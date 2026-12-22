@@ -1232,21 +1232,67 @@ async fn chair_answers_the_claude_request_its_notice_was_opened_for() -> anyhow:
     assert!(reply.ok, "{:?}", reply.error);
     assert!(line.contains("deny"), "{line}");
 
-    // A newer request, whose own notification is still to come: an answer to
-    // the older notice reaches no terminal.
-    signal(request("second")).await;
+    let refused = async |seq, why: &str| {
+        let reply = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::select! {
+                biased;
+                _ = terminal.accept() => panic!("typed into the terminal: {why}"),
+                reply = answer(seq, true) => reply,
+            }
+        })
+        .await
+        .unwrap();
+        assert!(!reply.ok, "{why}");
+    };
+    let end = async || shared.on_claude_turn_end("work").await.unwrap();
+
+    // The same command again, before its own notification.
+    signal(request("again")).await;
     signal(ClaudeApprovalSignal::Pending).await;
-    let second = post().await;
-    signal(request("second")).await;
-    let refused = tokio::time::timeout(Duration::from_secs(5), async {
-        tokio::select! {
-            biased;
-            _ = terminal.accept() => panic!("typed into the terminal"),
-            reply = answer(second, true) => reply,
-        }
+    let seq = post().await;
+    signal(request("again")).await;
+    refused(seq, "a newer request is open").await;
+    signal(ClaudeApprovalSignal::Pending).await;
+    refused(seq, "its notification names neither").await;
+    end().await;
+
+    // Two requests before the first notification. The notice names the later
+    // one, the terminal shows the earlier one.
+    signal(request("earlier")).await;
+    signal(request("later")).await;
+    signal(ClaudeApprovalSignal::Pending).await;
+    let seq = post().await;
+    refused(seq, "the notice may name the wrong one").await;
+    end().await;
+
+    // An older request whose hook arrives late.
+    let older = observed_at();
+    signal(request("shown")).await;
+    signal(ClaudeApprovalSignal::Pending).await;
+    let seq = post().await;
+    shared
+        .on_hosted_claude_approval("work", &id, older, request("late"))
+        .await
+        .unwrap();
+    refused(seq, "an older request is open as well").await;
+    end().await;
+
+    // A single request can be answered again afterwards.
+    signal(request("last")).await;
+    signal(ClaudeApprovalSignal::Pending).await;
+    let seq = post().await;
+    let typed = async {
+        let (mut stream, _) = terminal.accept().await.unwrap();
+        stream
+            .write_u8(crate::host::control::ANSWERED)
+            .await
+            .unwrap();
+    };
+    let (reply, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(answer(seq, true), typed)
     })
     .await?;
-    assert!(!refused.ok);
+    assert!(reply.ok, "{:?}", reply.error);
     server.shutdown().await?;
     Ok(())
 }

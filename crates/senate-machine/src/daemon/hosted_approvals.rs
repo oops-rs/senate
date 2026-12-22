@@ -127,15 +127,20 @@ impl Shared {
                     } => {
                         let newer = at > last_request;
                         state.claude_request_at = last_request.max(at);
+                        let crowded = state.claude.is_some();
+                        if let Some(open) = &mut state.claude {
+                            open.crowded = true;
+                        }
                         if newer && at > input_at {
                             state.claude = Some(ClaudeCandidate {
                                 tool,
                                 fingerprint,
                                 at,
+                                crowded,
                                 confirmation_label,
                             });
                         }
-                        newer
+                        newer || crowded
                     }
                     ClaudeApprovalSignal::Pending => {
                         // Notification carries no tool or turn ID. Once Stop
@@ -143,7 +148,8 @@ impl Shared {
                         let from_current_turn = state.claude_stop_at == 0
                             || (last_request > state.claude_stop_at && last_request <= at);
                         let candidate = state.claude.as_ref().filter(|pending| pending.at <= at);
-                        let request_at = candidate.map(|pending| pending.at);
+                        let request_at =
+                            candidate.and_then(|pending| (!pending.crowded).then_some(pending.at));
                         let (prompt, tool) = candidate.map_or_else(
                             || ("claude:unspecified".into(), None),
                             |candidate| {
@@ -829,6 +835,8 @@ impl Shared {
                 }
                 let mut body = approval_body(notice, self.locale);
                 if recipient == Address::Chair
+                    && !notice.screen
+                    && (notice.runtime != Runtime::Claude || notice.request_at.is_some())
                     && self.machines.require_appointed.load(Ordering::SeqCst)
                 {
                     body.push_str(self.locale.pick("\n现任获任命主席可用 chair 和本提示的序号选择 allow_once 或 deny。","\nThe current appointed chair can use chair with this notice’s seq and allow_once or deny."));

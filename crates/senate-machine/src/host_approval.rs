@@ -61,6 +61,10 @@ pub(crate) struct ClaudeCandidate {
     pub tool: String,
     pub fingerprint: String,
     pub at: u64,
+    /// Another request was open beside it. Claude Code's notification does
+    /// not say which of them is on the screen.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub crowded: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub confirmation_label: Option<String>,
 }
@@ -154,7 +158,8 @@ pub(crate) struct ApprovalNotice {
     pub prompt: String,
     pub at: u64,
     /// When Claude Code asked. Its notification, which opens the notice at
-    /// `at`, comes later. A chair's answer goes to this one request only.
+    /// `at`, comes later. A chair's answer goes to this one request only, so
+    /// this is none when several were open.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub request_at: Option<u64>,
     pub tool: Option<String>,
