@@ -33,6 +33,8 @@ pub struct DispatchRecord {
     /// Match a lost operation without exposing the request body.
     #[serde(default)]
     pub digest: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repeat_of: Option<EventId>,
     pub item: EventId,
     pub operation: EventId,
     pub grant: EventId,

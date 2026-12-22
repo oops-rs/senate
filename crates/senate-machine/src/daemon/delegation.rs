@@ -902,8 +902,27 @@ mod tests {
         ]
     }
 
+    /// Git runs through a plain fork, whose child holds copies of every open
+    /// lock until it execs. In its own process those are only this test's.
+    #[test]
+    fn personal_handoff_requires_a_readable_direct_origin_even_after_restart() {
+        let name = std::thread::current().name().unwrap().to_owned();
+        let run = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "--ignored", "--nocapture"])
+            .arg(format!("{name}_child"))
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&run.stdout);
+        assert!(
+            run.status.success() && said.contains("1 passed"),
+            "{said}{}",
+            String::from_utf8_lossy(&run.stderr)
+        );
+    }
+
     #[tokio::test]
-    async fn personal_handoff_requires_a_readable_direct_origin_even_after_restart()
+    #[ignore = "private child of personal_handoff_requires_a_readable_direct_origin_even_after_restart"]
+    async fn personal_handoff_requires_a_readable_direct_origin_even_after_restart_child()
     -> anyhow::Result<()> {
         use crate::state::SessionUpsert;
         use std::process::Command;

@@ -696,6 +696,9 @@ impl Personal {
             // Settle a repeated operation from the log first: its request
             // may stand even though the grant has ended since.
             binding.slot = before.slot;
+            if binding.repeat_of.is_none() {
+                binding.repeat_of.clone_from(&before.repeat_of);
+            }
             if &binding != before {
                 return Err(PersonalError::Conflict(
                     "this operation was sent before with other content".into(),
@@ -853,6 +856,7 @@ impl PersonalDesk for Personal {
             all.push(DispatchRecord {
                 actor: binding.actor,
                 digest: binding.digest,
+                repeat_of: binding.repeat_of,
                 item: binding.item,
                 operation: binding.operation,
                 grant: binding.grant,

@@ -1259,7 +1259,17 @@ async fn an_unsettled_dispatch_cannot_move_to_a_new_operation_after_restart() {
         repeat_of: Some(first),
         ..another
     };
-    let sent = rig.desk.dispatch(&me, again.clone(), Arc::new(Allow)).await;
+    rig.store.replies.store(true, Ordering::SeqCst);
+    assert!(matches!(
+        rig.desk.dispatch(&me, again.clone(), Arc::new(Allow)).await,
+        Err(PersonalError::Unknown(_))
+    ));
+    // Its operation id alone settles it, without the id it repeats.
+    let retry = DispatchIntent {
+        repeat_of: None,
+        ..again.clone()
+    };
+    let sent = rig.desk.dispatch(&me, retry, Arc::new(Allow)).await;
     assert_eq!(sent.unwrap().slot, 1);
     let fork = DispatchIntent {
         operation: EventId::new(),
