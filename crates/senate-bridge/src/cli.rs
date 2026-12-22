@@ -35,6 +35,8 @@ mod cli_observe;
 mod cli_open;
 #[path = "cli_order.rs"]
 mod cli_order;
+#[path = "cli_personal.rs"]
+mod cli_personal;
 #[path = "cli_proposal.rs"]
 mod cli_proposal;
 #[path = "cli_node.rs"]
@@ -313,6 +315,11 @@ enum Cmd {
     /// in person (or the owner of the agent serving as Speaker), from your
     /// own terminal.
     Desk(cli_desk::Desk),
+    /// Manage private personal dispatch grants on the control plane.
+    Personal {
+        #[command(subcommand)]
+        action: cli_personal::PersonalCmd,
+    },
     /// Grant or revoke a batch plan for an agent's batch dispatches.
     Batch {
         #[command(subcommand)]
@@ -1006,6 +1013,7 @@ fn run(command: Cmd, output: Output) -> anyhow::Result<()> {
         Cmd::Senator { command } => run_senator(command, output),
         Cmd::Terminal(args) => cli_terminal::run(args),
         Cmd::Desk(args) => cli_desk::run(args),
+        Cmd::Personal { action } => cli_personal::run(action),
         Cmd::Batch { action } => cli_batch::run(action),
         Cmd::Seat { action } => cli_seat::run(action),
         Cmd::Schedule(args) => cli_schedule::run(args),

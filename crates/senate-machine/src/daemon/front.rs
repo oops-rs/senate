@@ -1475,6 +1475,7 @@ macro_rules! request_selector {
             | Request::DeskApproveBatch { .. }
             | Request::RecordDecision { .. }
             | Request::BatchGrant { .. }
+            | Request::Personal(_)
             | Request::BatchRevoke { .. }
             | Request::SeatGrant { .. }
             | Request::SeatGrantRevoke { .. }

@@ -432,6 +432,7 @@ pub(super) fn refusal(request: &Request) -> Option<IpcError> {
         | Request::Take { .. }
         | Request::RecordDecision { .. }
         | Request::BatchGrant { .. }
+        | Request::Personal(_)
         | Request::BatchRevoke { .. }
         | Request::SeatGrant { .. }
         | Request::SeatGrantRevoke { .. }
@@ -710,6 +711,38 @@ mod tests {
                 child_pid,
             )
             .unwrap();
+
+        for action in [
+            crate::ipc::PersonalRequest::View,
+            crate::ipc::PersonalRequest::Revoke {
+                grant: senate_core::EventId::new(),
+            },
+        ] {
+            let request = Request::Personal(action);
+            let guidance = approval_guard::person_only(&request).unwrap();
+            assert!(refusal(&request).is_some());
+            assert!(
+                front
+                    .node_up_call("node", request.clone(), true, false)
+                    .await
+                    .is_err()
+            );
+            assert!(!front.dispatch_authorized(request.clone()).await.ok);
+            let denied = front
+                .guarded_dispatch(Some(child_pid), guidance, request.clone())
+                .await;
+            assert!(
+                denied
+                    .error
+                    .unwrap()
+                    .message
+                    .contains("senator::local-helper")
+            );
+            let local = front
+                .guarded_dispatch(Some(std::process::id()), guidance, request)
+                .await;
+            assert!(local.error.unwrap().message.contains("No personal desk"));
+        }
 
         let decide = Request::RecordDecision {
             committee: "ops".parse().unwrap(),

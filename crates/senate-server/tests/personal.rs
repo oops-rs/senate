@@ -1131,3 +1131,35 @@ async fn personal_replies_skip_the_secretarys_own_words_and_outlive_the_switch()
         [ReplyChange::Answer]
     );
 }
+
+#[tokio::test]
+async fn personal_unused_grant_survives_restart_and_can_be_revoked_with_issuing_off() {
+    let dir = tempfile::tempdir().unwrap();
+    let url = format!("sqlite:{}", dir.path().join("log.db").display());
+    let grant = line("alpha", 3, 0);
+    {
+        let rig = open(sins::storage::connect(&url).await.unwrap(), on()).await;
+        rig.prepare().await;
+        rig.desk.issue(batch([grant.clone()])).await.unwrap();
+        rig.running.shutdown().await.unwrap();
+        rig.store.inner.close().await.unwrap();
+    }
+    let rig = open(
+        sins::storage::connect(&url).await.unwrap(),
+        PersonalPolicy::default(),
+    )
+    .await;
+    let receipts = rig.desk.receipts().await.unwrap();
+    assert_eq!(receipts.len(), 1);
+    assert_eq!(receipts[0].grant, grant);
+    assert_eq!(receipts[0].bound, 0);
+    assert_eq!(receipts[0].standing, Standing::Unverified);
+    assert_eq!(
+        rig.desk.revoke(&grant.id).await.unwrap().standing,
+        Standing::Revoked
+    );
+    assert_eq!(
+        rig.desk.receipts().await.unwrap()[0].standing,
+        Standing::Revoked
+    );
+}

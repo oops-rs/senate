@@ -186,7 +186,7 @@ pub(crate) fn request_effect(request: &Request) -> RequestEffect {
         // A person's batch plan grants agents execution authority: on the
         // person's own confirmation only. Revoking one only takes it away.
         Request::BatchGrant { .. } => Presence,
-        Request::BatchRevoke { .. } => Operator,
+        Request::Personal(_) | Request::BatchRevoke { .. } => Operator,
 
         // A person's seat grant lets a collaborator (and optionally their
         // agents) send Kind::Request directly to one of the person's seats:
@@ -596,6 +596,7 @@ pub(crate) fn refused_behind_ssh(request: &Request) -> bool {
             operation: senate_core::api::ThreadOperation::RevokeDelegation,
             ..
         }
+        | Request::Personal(_)
         | Request::BatchRevoke { .. }
         | Request::SeatGrantRevoke { .. }
         | Request::Secretaries { .. }
@@ -637,6 +638,7 @@ fn routine_operator_action(request: &Request) -> bool {
                 operation: senate_core::api::ThreadOperation::RevokeDelegation,
                 ..
             }
+            | Request::Personal(_)
             | Request::BatchRevoke { .. }
             | Request::SeatGrantRevoke { .. }
             | Request::SetReviewMode { .. }
@@ -730,6 +732,7 @@ pub(super) fn person_only_in(request: &Request, locale: Locale) -> Option<&'stat
                 "Only the human Speaker can open or dissolve a joint mandate.",
             )
         }
+        Request::Personal(_) => locale.pick("请本人在控制面本机管理个人授权。","Manage personal grants from your own terminal on the control plane."),
         Request::BatchGrant { .. } | Request::BatchRevoke { .. } => locale.pick(
             "批次计划只能由本人在自己的终端或 Senate app 中授予或撤销（`senate batch grant` / `senate batch revoke`）",
             "Only the person grants or revokes a batch plan, from their own terminal or the Senate app (`senate batch grant` / `senate batch revoke`)",
@@ -1146,7 +1149,10 @@ impl Front {
             .refuse_agent_caller(peer, &request.op(), guidance)
             .await
         {
-            Ok(()) => self.dispatch(request).await,
+            Ok(()) => match request {
+                Request::Personal(action) => wrap(self.personal(action).await),
+                _ => self.dispatch(request).await,
+            },
             Err(refused) => Reply::err(refused),
         }
     }

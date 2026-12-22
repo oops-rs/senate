@@ -494,6 +494,8 @@ impl Shared {
                 "updates are served by the daemon's front",
             )),
             // The front serves these: they span Senates.
+            // Only the local socket after caller verification may reach the desk.
+            Request::Personal(_) => Reply::err(IpcError::bad_request("Personal grants require the local control plane terminal")),
             Request::VerifyHostOperator => Reply::ok(&()),
             Request::Machines => Reply::err(IpcError::bad_request(
                 "the machine list is served by the daemon's front",
@@ -1351,6 +1353,7 @@ pub(super) async fn serve_connection(
                         (Reply::err(super::update::restarting_refusal()), false)
                     }
                     Ok(_) if let Some(error) = identity_refusal => (Reply::err(error), false),
+                    Ok(Request::Personal(_)) if remote_operator || !same_owner => (Reply::err(approval_guard::behind_ssh_refusal()), false),
                     Ok(request)
                         if shared.user_presence_auth
                             && remote_operator

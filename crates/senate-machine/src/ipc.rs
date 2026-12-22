@@ -1755,8 +1755,16 @@ pub enum CardTarget {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
+pub enum PersonalRequest {
+    View,
+    Revoke { grant: EventId },
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum Request {
+    Personal(PersonalRequest),
     #[doc(hidden)]
     RemoteControl {
         command: crate::remote::Control,

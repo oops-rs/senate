@@ -538,6 +538,21 @@ mod tests {
     }
 
     #[test]
+    fn personal_desk_stays_local_even_with_all_scopes() {
+        for action in [
+            crate::ipc::PersonalRequest::View,
+            crate::ipc::PersonalRequest::Revoke {
+                grant: senate_core::EventId::new(),
+            },
+        ] {
+            assert_eq!(
+                admit(&Request::Personal(action), &all(), true),
+                Err(Refusal::NotRemote)
+            );
+        }
+    }
+
+    #[test]
     fn pairing_agent_requests_and_session_selectors_stay_local() {
         for value in [
             serde_json::json!({"op": "remote_control", "command": {"op": "devices"}}),
