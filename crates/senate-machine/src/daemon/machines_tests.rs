@@ -5250,7 +5250,7 @@ async fn appointment_on_a_node_uses_its_own_authenticated_session_and_only_the_h
 
 #[tokio::test]
 async fn appointment_node_person_preserves_presence() {
-    use super::super::appointments::tests::{ask, enable_fake};
+    use super::super::appointments::tests::{chair, enable_fake};
     use ipc::{AppointmentActor, AppointmentCard, AppointmentDecision as D};
     senate_keystore::keychain::use_fake();
     for checked in [true, false] {
@@ -5276,11 +5276,12 @@ async fn appointment_node_person_preserves_presence() {
                     &Request::AppointmentRelay {
                         session_id: id.into(),
                         incarnation,
-                        action: ask(),
+                        action: chair(),
                     },
                     true,
                 )
                 .await;
+            assert!(reply.ok, "{:?}", reply.error);
             serde_json::from_value::<Vec<AppointmentCard>>(reply.result.unwrap())
                 .unwrap()
                 .remove(0)

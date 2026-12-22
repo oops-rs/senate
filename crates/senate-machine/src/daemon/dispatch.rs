@@ -1366,7 +1366,7 @@ pub(super) async fn serve_connection(
                 let counted = decoded.as_ref().is_ok_and(super::update::counts_as_write);
                 let _write = counted.then(|| shared.update.write());
                 match decoded {
-                    Ok(Request::Appointment {..} | Request::AppointmentDesk {..} | Request::AppointmentRelay { .. } | Request::AppointmentProbe { .. }) if !shared.primary().appointments.enabled() =>
+                    Ok(Request::Appointment {..} | Request::AppointmentDesk {..} | Request::AppointmentRelay { .. } | Request::AppointmentProbe { .. }) if !shared.primary().appointments_enabled() =>
                         (Reply::err(appointments::unavailable(shared.primary().locale)),false),
                     Ok(_) if current.is_none() && shared.requires_appointed_reader() => (Reply::err(IpcError::bad_request(ipc::OLD_CHAIR_READER)),false),
                     Ok(_) if counted && shared.update.restarting() => {

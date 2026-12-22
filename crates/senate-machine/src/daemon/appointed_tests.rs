@@ -26,7 +26,7 @@ pub(super) async fn rig(
     rig_counted(home, store, Arc::default(), "alice", false).await
 }
 
-async fn rig_counted(
+pub(super) async fn rig_counted(
     home: &std::path::Path,
     store: Arc<senate_log::MemoryStore>,
     reads: Arc<std::sync::atomic::AtomicUsize>,

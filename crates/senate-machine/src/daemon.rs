@@ -1592,7 +1592,7 @@ async fn start_bridge(
         }
         shared.sweep_once();
         if front.hub.is_none()
-            && shared.appointments.enabled()
+            && shared.appointments_enabled()
             && let Err(error) = shared.recover_appointments().await
         {
             tracing::warn!(code=%error.code,"recovering appointments");
@@ -3198,7 +3198,7 @@ async fn sweeper(shared: Arc<Shared>, mut shutdown: watch::Receiver<bool>, contr
                     tracing::warn!(%error,"recovering interrupted hibernation");
                 }
                 shared.sweep_once();
-                if control_plane && shared.appointments.enabled() && let Err(error)=shared.recover_appointments().await {
+                if control_plane && shared.appointments_enabled() && let Err(error)=shared.recover_appointments().await {
                     tracing::warn!(code=%error.code,"recovering appointments");
                 }
                 shared.auto_hibernate().await;

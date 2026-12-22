@@ -1,0 +1,466 @@
+//! Real local desk, SINS committee writers, and isolated device transports.
+use super::*;
+use crate::daemon::appointed_tests::{check_presence, rig, rig_counted};
+use senate_core::CommitteeSeatAction;
+use senate_log::MemoryStore;
+
+async fn start(
+    home: &std::path::Path,
+    store: Arc<MemoryStore>,
+    speaker: &str,
+) -> (senate_server::Running, Front) {
+    let (server, front) = rig_counted(home, store, Arc::default(), speaker, false).await;
+    server
+        .admin()
+        .unwrap()
+        .set_appointed_authority(true)
+        .await
+        .unwrap();
+    front.primary().verified_me().await.unwrap();
+    assert!(front.primary().appointments_enabled());
+    (server, front)
+}
+
+fn request(role: Role, cs: &[&str]) -> Action {
+    Action::Request {
+        role,
+        committees: names(cs),
+        note: None,
+    }
+}
+fn approve(card: &Card) -> Decision {
+    Decision::Approve {
+        id: card.id.clone(),
+    }
+}
+fn read(reply: Reply) -> Card {
+    assert!(reply.ok, "{:?}", reply.error);
+    serde_json::from_value::<Vec<Card>>(reply.result.unwrap())
+        .unwrap()
+        .remove(0)
+}
+async fn device(front: &Arc<Front>, origin: &'static str, decision: Decision) -> Card {
+    read(
+        approval_guard::VERIFIED_ORIGIN
+            .scope(
+                origin,
+                front.dispatch_authorized(Request::AppointmentDesk { decision }),
+            )
+            .await,
+    )
+}
+async fn heartbeat(s: &Shared, cs: &[&str]) {
+    for c in names(cs) {
+        s.api
+            .heartbeat(
+                &c,
+                &senate_core::api::Heartbeat {
+                    dir: None,
+                    branch: None,
+                    hosted: None,
+                    paused: false,
+                    agent: "worker".parse().unwrap(),
+                    sessions: 1,
+                    cursor: Seq::ZERO,
+                    left: false,
+                },
+            )
+            .await
+            .unwrap();
+    }
+}
+async fn seat(s: &Shared, c: &str, action: CommitteeSeatAction) {
+    s.api
+        .set_committee_seat(
+            &c.parse().unwrap(),
+            &senate_core::api::SetCommitteeSeat {
+                senator: "worker".parse().unwrap(),
+                action,
+                id: EventId::new(),
+                acted_by: None,
+                duty: None,
+                keep_alias: false,
+            },
+        )
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn off_then_mac_and_terminal_replace_only_the_displayed_chair() {
+    let dir = tempfile::tempdir().unwrap();
+    let (server, mut front) = rig(dir.path(), Arc::new(MemoryStore::new())).await;
+    let s = front.primary().clone();
+    let worker = session(&s, "run", "worker");
+    let chair = || request(Role::Chair, &["studio"]);
+    assert_eq!(
+        s.appointment_call(worker.clone(), chair())
+            .await
+            .error
+            .unwrap()
+            .code,
+        ipc::APPOINTMENTS_OFF
+    );
+    assert!(!s.store.has_appointment_table());
+    crate::daemon::appointed_tests::enable(&front).await;
+    front.user_presence_auth = false;
+    let front = Arc::new(front);
+    let c = one(&s, &worker, chair()).await;
+    let won = device(&front, "person-terminal", approve(&c)).await;
+    assert_eq!(won.state, State::Applied);
+    check_presence(&s, &"studio".parse().unwrap(), false)
+        .await
+        .unwrap();
+    let next = session(&s, "next", "next");
+    let replacement = one(&s, &next, chair()).await;
+    assert!(replacement.question.contains("replaces worker"));
+    let other = session(&s, "lead", "lead");
+    let stale = one(&s, &other, chair()).await;
+    let replaced = device(&front, "app", approve(&replacement)).await;
+    assert_eq!(replaced.state, State::Applied);
+    let changed = device(&front, "app", approve(&stale)).await;
+    assert_eq!(changed.state, State::Superseded);
+    assert_eq!(changed.question, stale.question);
+    assert!(changed.chair_now.unwrap().contains("next"));
+    assert!(changed.reason.is_some());
+    let info = s
+        .verified_chair_info(&"studio".parse().unwrap())
+        .await
+        .unwrap();
+    assert_eq!(info.appointment().unwrap().id, replacement.id);
+    assert_eq!(info.appointments.len(), 2);
+    server.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn real_scope_resumes_partial_writes_and_only_speaker_removes() {
+    let dir = tempfile::tempdir().unwrap();
+    let (server, mut front) = start(dir.path(), Arc::new(MemoryStore::new()), "alice").await;
+    front.user_presence_auth = false;
+    let front = Arc::new(front);
+    let s = front.primary();
+    heartbeat(s, &["alpha", "middle", "zeta"]).await;
+    let worker = session(s, "run", "worker");
+    let scope = |cs: &[&str]| request(Role::Secretary, cs);
+    seat(s, "middle", CommitteeSeatAction::Unseat).await;
+    let c = one(s, &worker, scope(&["alpha", "middle", "zeta"])).await;
+    let partial = device(&front, "app", approve(&c)).await;
+    assert_eq!(partial.state, State::Approved, "{partial:?}");
+    assert_eq!(partial.pending, names(&["middle"]));
+    assert_eq!(partial.completed, names(&["alpha", "zeta"]));
+    seat(s, "middle", CommitteeSeatAction::Join).await;
+    let result = device(&front, "person-terminal", approve(&c)).await;
+    assert_eq!(result.state, State::Applied);
+    assert_eq!(result.completed, c.committees);
+    assert_eq!(result.decided_by, partial.decided_by);
+    let more = one(s, &worker, scope(&["studio"])).await;
+    assert_eq!(more.committees, names(&["studio"]));
+    assert_eq!(more.retained, c.committees);
+    assert!(
+        more.question
+            .contains("Already manages alpha, middle, zeta.")
+    );
+    assert_eq!(
+        device(&front, "app", approve(&more)).await.state,
+        State::Applied
+    );
+    assert!(
+        !s.appointment_call(worker.clone(), scope(&["studio"]))
+            .await
+            .ok
+    );
+    let who = "worker".parse::<SenatorName>().unwrap();
+    for name in ["studio", "alpha", "middle", "zeta"] {
+        let info = s.verified_chair_info(&name.parse().unwrap()).await.unwrap();
+        let held = info.secretary(&who).unwrap();
+        assert_eq!(&held.id, if name == "studio" { &more.id } else { &c.id });
+        assert!(held.unverified);
+        assert_eq!(info.secretaries.len(), 1);
+    }
+    let review = |committee| Decision::ReviewRemoval {
+        senator: who.clone(),
+        committee,
+    };
+    assert!(
+        !s.appointment_call(
+            worker,
+            Action::Desk {
+                decision: review(None)
+            }
+        )
+        .await
+        .ok
+    );
+    let stale = device(&front, "app", review(None)).await;
+    let single = device(&front, "app", review(Some("alpha".parse().unwrap()))).await;
+    assert!(single.removal);
+    assert_eq!(single.retained, names(&["middle", "studio", "zeta"]));
+    assert_eq!(
+        device(&front, "person-terminal", approve(&single))
+            .await
+            .state,
+        State::Applied
+    );
+    assert_eq!(
+        device(&front, "app", approve(&stale)).await.state,
+        State::Superseded
+    );
+    let all = device(&front, "app", review(None)).await;
+    assert!(all.retained.is_empty());
+    assert_eq!(all.committees, single.retained);
+    assert_eq!(
+        device(&front, "app", approve(&all)).await.state,
+        State::Applied
+    );
+    let scopes = s
+        .personal
+        .as_ref()
+        .unwrap()
+        .list_secretary_scopes(None)
+        .await
+        .unwrap();
+    assert!(scopes.iter().all(|scope| scope.committees.is_empty()));
+    server.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn agent_speaker_is_the_recorded_writer_for_both_roles() {
+    let dir = tempfile::tempdir().unwrap();
+    let (server, front) = start(dir.path(), Arc::new(MemoryStore::new()), "next").await;
+    let s = front.primary();
+    let worker = session(s, "run", "worker");
+    let ai = session(s, "judge", "next");
+    for role in [Role::Secretary, Role::Chair] {
+        let card = one(s, &worker, request(role, &["studio"])).await;
+        assert!(
+            !s.appointment_call(local_person(true), answer(&card, true))
+                .await
+                .ok
+        );
+        let result = one(s, &ai, answer(&card, true)).await;
+        assert_eq!(result.state, State::Applied, "{result:?}");
+        assert!(matches!(result.decided_by, Some(Actor::Session { .. })));
+    }
+    let info = s
+        .verified_chair_info(&"studio".parse().unwrap())
+        .await
+        .unwrap();
+    assert!(matches!(
+        info.appointment().unwrap().basis,
+        senate_core::AppointmentBasis::Speaker {
+            session: true,
+            unverified: false,
+            ..
+        }
+    ));
+    let held = info.secretary(&"worker".parse().unwrap()).unwrap();
+    assert_eq!(held.by.to_string(), "next");
+    assert!(!held.unverified);
+    server.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn paired_app_and_mac_race_with_one_real_appointment() {
+    use crate::remote::{AppSession, Client, Scopes, Service};
+    let dir = tempfile::tempdir().unwrap();
+    let (server, mut front) = start(dir.path(), Arc::new(MemoryStore::new()), "alice").await;
+    front.user_presence_auth = true;
+    let front = Arc::new(front);
+    let s = front.primary();
+    let (service, listener) = Service::for_test(&dir.path().join("phone-link"))
+        .await
+        .unwrap();
+    let (_, credentials) = service
+        .grant_for_test(
+            "iphone",
+            Scopes {
+                app_read: true,
+                app_control: true,
+                app_speaker: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let phone = AppSession::new(Client::from_credentials(&credentials).unwrap());
+    let (_stop, shutdown) = tokio::sync::watch::channel(false);
+    tokio::spawn(service.serve(listener, front.clone(), shutdown));
+    let worker = session(s, "run", "worker");
+    let c = one(s, &worker, request(Role::Chair, &["studio"])).await;
+    let req = Request::AppointmentDesk {
+        decision: approve(&c),
+    };
+    let (a, b) = tokio::join!(
+        device(&front, "app", approve(&c)),
+        phone.call(&req, true, Duration::from_secs(10))
+    );
+    assert_eq!(a, read(b.unwrap()));
+    assert_eq!(a.state, State::Applied);
+    let info = s
+        .verified_chair_info(&"studio".parse().unwrap())
+        .await
+        .unwrap();
+    assert_eq!(info.appointments.len(), 1);
+    assert_eq!(info.appointment().unwrap().id, c.id);
+    let c = one(s, &worker, request(Role::Secretary, &["studio"])).await;
+    let req = Request::AppointmentDesk {
+        decision: approve(&c),
+    };
+    let result = read(
+        phone
+            .call(&req, true, Duration::from_secs(10))
+            .await
+            .unwrap(),
+    );
+    assert_eq!(result.state, State::Applied);
+    assert!(
+        matches!(result.decided_by,Some(Actor::Person{machine:Some(m),presence_checked:true,..}) if m=="iphone")
+    );
+    server.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn restart_at_the_decision_boundary_rechecks_speaker_and_recovers_the_same_id() {
+    for speaker in ["next", "alice"] {
+        let dir = tempfile::tempdir().unwrap();
+        let log = Arc::new(MemoryStore::new());
+        let (server, front) = start(dir.path(), log.clone(), "alice").await;
+        let s = front.primary();
+        let worker = session(s, "run", "worker");
+        let card = one(s, &worker, request(Role::Chair, &["studio"])).await;
+        let committee = &card.committees[0];
+        {
+            // Stop the writer precisely after the durable decision, before SINS.
+            let _hold = s.chair_change(committee).await;
+            let mut events = s.watch.subscribe();
+            tokio::select! {
+                result = s.handle_appointment(local_person(false), answer(&card,true)) => panic!("{result:?}"),
+                () = async {
+                    while s.record(&card.id).unwrap().card.state != State::Approved {
+                        events.recv().await.unwrap();
+                    }
+                } => {}
+            }
+        }
+        let approved = s.record(&card.id).unwrap();
+        drop(front);
+        server.shutdown().await.unwrap();
+        let (server, front) = start(dir.path(), log, speaker).await;
+        let s = front.primary();
+        session(s, "run", "worker");
+        s.recover_appointments().await.unwrap();
+        let result = s.record(&card.id).unwrap().card;
+        let info = s.verified_chair_info(committee).await.unwrap();
+        if speaker == "next" {
+            assert_eq!(result.state, State::GrantRefused);
+            assert!(info.appointments.is_empty());
+        } else {
+            assert_eq!(result.state, State::Applied);
+            assert_eq!(info.appointment().unwrap().id, card.id);
+            check_presence(s, committee, false).await.unwrap();
+            // A reply lost before local acknowledgement, then a removal.
+            seat(s, "studio", CommitteeSeatAction::Unseat).await;
+            s.save_card(&approved).unwrap();
+            s.recover_appointments().await.unwrap();
+            let info = s.verified_chair_info(committee).await.unwrap();
+            assert!(info.appointment().is_none());
+            assert_eq!(info.appointments.len(), 1);
+            assert_eq!(s.record(&card.id).unwrap().card.state, State::Applied);
+        }
+        server.shutdown().await.unwrap();
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn cli_local_ipc_confirms_removal_with_presence_disabled() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (server, mut front) = start(dir.path(), Arc::new(MemoryStore::new()), "alice").await;
+    front.user_presence_auth = false;
+    let front = Arc::new(front);
+    let s = front.primary();
+    let worker = session(s, "run", "worker");
+    let card = one(s, &worker, request(Role::Secretary, &["studio"])).await;
+    let (_tx, rx) = tokio::sync::watch::channel(false);
+    let (client, daemon) = crate::local::Stream::pair()?;
+    let run = tokio::spawn(crate::daemon::dispatch::serve_connection(
+        front.clone(),
+        daemon,
+        rx,
+    ));
+    let mut client = ipc::IpcClient::from_stream(&dir.path().join("fixture"), client);
+    let mut send = async |decision| -> anyhow::Result<Card> {
+        let mut cards: Vec<Card> = client
+            .call(
+                &Request::AppointmentDesk { decision },
+                Duration::from_secs(5),
+            )
+            .await?;
+        Ok(cards.remove(0))
+    };
+    assert_eq!(send(approve(&card)).await?.state, State::Applied);
+    let removal = send(Decision::ReviewRemoval {
+        senator: card.senator,
+        committee: None,
+    })
+    .await?;
+    let done = send(approve(&removal)).await?;
+    assert_eq!(done.state, State::Applied);
+    assert!(matches!(
+        done.decided_by,
+        Some(Actor::Person {
+            presence_checked: false,
+            ..
+        })
+    ));
+    drop(client);
+    run.await?;
+    server.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn removing_a_partial_scope_stops_recovery_of_the_old_operation() {
+    let dir = tempfile::tempdir().unwrap();
+    let (server, front) = start(dir.path(), Arc::new(MemoryStore::new()), "alice").await;
+    let s = front.primary();
+    heartbeat(s, &["middle"]).await;
+    seat(s, "middle", CommitteeSeatAction::Unseat).await;
+    let worker = session(s, "run", "worker");
+    let c = one(s, &worker, request(Role::Secretary, &["studio", "middle"])).await;
+    let speaker = local_person(true);
+    let partial = one(s, &speaker, answer(&c, true)).await;
+    assert_eq!(partial.pending, names(&["middle"]));
+    let remove = one(
+        s,
+        &speaker,
+        Action::Desk {
+            decision: Decision::ReviewRemoval {
+                senator: c.senator.clone(),
+                committee: None,
+            },
+        },
+    )
+    .await;
+    assert_eq!(remove.committees, c.committees);
+    assert!(remove.question.contains("pending changes for middle"));
+    assert_eq!(
+        one(s, &speaker, answer(&remove, true)).await.state,
+        State::Applied
+    );
+    seat(s, "middle", CommitteeSeatAction::Join).await;
+    s.recover_appointments().await.unwrap();
+    assert_eq!(
+        one(s, &speaker, answer(&c, true)).await.state,
+        State::Superseded
+    );
+    for name in c.committees {
+        assert!(
+            s.verified_chair_info(&name)
+                .await
+                .unwrap()
+                .secretary(&c.senator)
+                .is_none()
+        );
+    }
+    server.shutdown().await.unwrap();
+}

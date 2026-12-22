@@ -1,5 +1,5 @@
 //! Control-plane journal. Only the daemon's appointment writer opens this table.
-//! The answer and the pre-apply history cursor are one durable write.
+//! The answer and the state shown to the Speaker are durable before application.
 use super::*;
 use crate::ipc::{AppointmentCard, AppointmentState, IpcError};
 use serde::{Deserialize, Serialize};
@@ -13,26 +13,24 @@ pub(crate) struct Identity {
     pub device: Option<String>,
 }
 
-/// A removal may end an appointment without changing the last event ID.
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
-pub(crate) struct Expected {
-    pub last: Option<EventId>,
-    pub ended: bool,
-    pub chair: Option<SenatorName>,
-    pub managed: Vec<CommitteeId>,
+/// Exact SINS precondition sealed when the question was composed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) enum Expected {
+    Chair(senate_core::ChairState),
+    Secretary(senate_core::api::ScopeState),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct Record {
     pub card: AppointmentCard,
-    pub requester: Identity,
+    pub requester: Option<Identity>,
     #[serde(default)]
     pub note: Option<String>,
     #[serde(default)]
     pub alias: Option<String>,
     pub owner: String,
     pub term: String,
-    pub before: Option<Expected>,
+    pub before: Expected,
     pub approving_session: Option<Identity>,
 }
 
@@ -92,7 +90,7 @@ impl Store {
 
     pub(crate) fn save_appointment(&self, record: &Record) -> Result<(), IpcError> {
         let card = &record.card;
-        let refused = card.state == AppointmentState::Refused;
+        let refused = card.state == AppointmentState::Refused && record.requester.is_some();
         let pending = matches!(
             card.state,
             AppointmentState::Open | AppointmentState::Approved

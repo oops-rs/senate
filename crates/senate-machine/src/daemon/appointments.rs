@@ -7,67 +7,54 @@ use crate::ipc::{
 use crate::state::appointments::{Expected, Identity, Record};
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
+#[cfg(test)]
 use std::sync::OnceLock;
+mod grant;
+use grant::{AppointmentGrant, LocalDesk};
 
 const LIFETIME: chrono::Duration = chrono::Duration::hours(24);
 
 pub(super) fn unavailable(l: Locale) -> IpcError {
-    IpcError::bad_request(l.pick(
-        "此版本暂不支持申请任命。",
-        "Appointment requests are not available in this version.",
-    ))
+    IpcError::new(
+        ipc::APPOINTMENTS_OFF,
+        l.pick("任命规则尚未开启。", "Appointment rules are turned off."),
+    )
 }
 
 #[derive(Default)]
 pub(super) struct Desk {
     writer: tokio::sync::Mutex<()>,
+    #[cfg(test)]
     provider: OnceLock<Box<dyn AppointmentGrant>>,
 }
 
+impl Shared {
+    pub(super) fn appointments_enabled(&self) -> bool {
+        #[cfg(test)]
+        if self.appointments.provider.get().is_some() {
+            return true;
+        }
+        self.machines.require_appointed.load(Ordering::SeqCst)
+    }
+}
+
 impl Desk {
-    pub(super) fn enabled(&self) -> bool {
-        ipc::APPOINTMENTS_ENABLED || (cfg!(test) && self.provider.get().is_some())
-    }
-
     fn grant(&self) -> &dyn AppointmentGrant {
-        self.provider.get().map(Box::as_ref).unwrap_or(&Unavailable)
+        #[cfg(test)]
+        if let Some(provider) = self.provider.get() {
+            return provider.as_ref();
+        }
+        &LocalDesk
     }
 }
 
-/// Read with the current Speaker tenure and committee coverage.
-struct Scope {
-    term: String,
-    held: Vec<CommitteeId>,
-    managed: Vec<CommitteeId>,
-}
-
-/// Derived from the current office and appointment ledger, never IPC fields.
 struct Authority {
     owner: String,
     speaker: SenatorName,
     agent_speaker: bool,
-    /// Includes the Senate epoch and continuous Speaker tenure.
     term: String,
     held: Vec<CommitteeId>,
-
-    managed: Vec<CommitteeId>,
-}
-
-#[derive(PartialEq, Eq)]
-enum Outcome {
-    Applied,
-    Superseded,
-    Refused,
-    Unknown,
-}
-
-/// Every change after the cursor, oldest first, including removals. The
-/// adapter reads only this chair or this secretary's appointment history.
-#[derive(Clone)]
-struct Change {
-    senator: Option<SenatorName>,
-    by: SenatorName,
-    committees: Vec<CommitteeId>,
+    agents: Vec<SenatorName>,
 }
 
 impl Identity {
@@ -95,64 +82,14 @@ impl Record {
         self.card
     }
 
-    /// The Speaker sees only additions. The writer receives the full
-    /// approved set, conditional on the existing scope staying unchanged.
     fn approved_committees(&self) -> Vec<CommitteeId> {
-        let mut all = self.card.committees.clone();
-        if self.card.role == Role::Secretary
-            && let Some(before) = &self.before
-        {
-            all.extend_from_slice(&before.managed);
-            all.sort();
-            all.dedup();
+        let mut all = self.card.retained.clone();
+        if !self.card.removal {
+            all.extend_from_slice(&self.card.committees);
         }
+        all.sort();
         all
     }
-}
-
-fn reconcile(r: &Record, changes: &[Change]) -> Option<Outcome> {
-    let approved = r.approved_committees();
-    let speaker = match r.card.decided_by.as_ref()? {
-        Actor::Person { speaker, .. } | Actor::Session { speaker, .. } => speaker,
-    };
-    if changes.iter().any(|c| {
-        c.senator.as_ref() == Some(&r.requester.senator)
-            && &c.by == speaker
-            && c.committees == approved
-    }) {
-        Some(Outcome::Applied)
-    } else {
-        (!changes.is_empty()).then_some(Outcome::Superseded)
-    }
-}
-
-/// The adapter must recheck authority at the actual write. For a writer
-/// without idempotency keys, quiesce any previous call before looking at
-/// history. A matching later appointment counts even after its removal.
-#[async_trait::async_trait]
-trait AppointmentGrant: Send + Sync {
-    async fn roster(&self, shared: &Shared) -> Result<senate_core::api::Me, IpcError> {
-        shared.verified_me().await
-    }
-    async fn scope(
-        &self,
-        shared: &Shared,
-        senator: Option<&SenatorName>,
-    ) -> Result<Scope, IpcError>;
-    async fn snapshot(&self, request: &Card) -> Result<Expected, IpcError>;
-    /// Hold the committee writer across history check and append. Wait
-    /// for a previous attempt to finish before reading its outcome.
-    async fn begin(&self, shared: &Shared, request: &Record) -> Result<Box<dyn Attempt>, IpcError>;
-}
-
-/// Owns the existing chair writer guard until the call completes. The
-/// operation key for the append is request.card.id.
-#[async_trait::async_trait]
-trait Attempt: Send {
-    fn changes(&self) -> &[Change];
-    /// Ok(false) is a definitive rejection. An I/O error leaves the
-    /// outcome unknown until the history is reconciled.
-    async fn append(&mut self, request: &Record) -> Result<bool, IpcError>;
 }
 
 impl dyn AppointmentGrant + '_ {
@@ -161,7 +98,6 @@ impl dyn AppointmentGrant + '_ {
         shared: &Shared,
         senator: Option<&SenatorName>,
     ) -> Result<Authority, IpcError> {
-        let scope = self.scope(shared, senator).await?;
         let me = self.roster(shared).await?;
         let office = me
             .office
@@ -171,97 +107,28 @@ impl dyn AppointmentGrant + '_ {
             || me.person != shared.config.person
             || office.speaker_here().is_none()
             || me.epoch.is_empty()
-            || scope.term.is_empty()
             || senator.is_some_and(|s| !me.agents.contains(s))
         {
             return Err(shared.appointment_denied());
         }
         let speaker = desk_decision::actor(&me).ok_or_else(|| shared.appointment_denied())?;
-        let held = scope
-            .held
-            .into_iter()
+        let held = me
+            .committees
+            .iter()
             .filter(|c| {
-                me.committees.contains(c)
-                    && !me.archived.contains(c)
-                    && !me.private.iter().any(|p| &p.committee == c && p.private)
+                !me.archived.contains(c)
+                    && !me.private.iter().any(|p| &p.committee == *c && p.private)
             })
+            .cloned()
             .collect();
         Ok(Authority {
             owner: me.person.to_string(),
-            term: format!(
-                "{}/{}/{}/{}",
-                me.senate_path(),
-                me.epoch,
-                speaker,
-                scope.term
-            ),
+            term: format!("{}/{}/{}", me.senate_path(), me.epoch, speaker),
             speaker,
             agent_speaker: office.kind == senate_core::SenatorKind::Agent,
             held,
-            managed: scope.managed,
+            agents: me.agents,
         })
-    }
-
-    async fn apply(&self, shared: &Shared, r: &Record) -> Result<Outcome, IpcError> {
-        let mut attempt = self.begin(shared, r).await?;
-        if let Some(result) = reconcile(r, attempt.changes()) {
-            return Ok(result);
-        }
-        if r.before.as_ref() != Some(&self.snapshot(&r.card).await?) {
-            return Ok(Outcome::Superseded);
-        }
-        // A definite loss of office or seat ends recovery. A transient
-        // failure to reach the roster must keep the approval pending.
-        let facts = match self.authority(shared, Some(&r.requester.senator)).await {
-            Ok(facts) => facts,
-            Err(e) if e.code == codes::NOT_PRESIDING => return Ok(Outcome::Superseded),
-            Err(e) => return Err(e),
-        };
-        let actor = match (&r.approving_session, &r.card.decided_by) {
-            (Some(ai), Some(Actor::Session { .. })) => Caller::Session(ai.clone()),
-            (
-                None,
-                Some(Actor::Person {
-                    presence_checked,
-                    machine,
-                    ..
-                }),
-            ) => Caller::Person {
-                checked: *presence_checked,
-                machine: machine.clone(),
-            },
-            _ => return Ok(Outcome::Superseded),
-        };
-        if !facts.valid(r)
-            || facts.actor(&actor) != r.card.decided_by
-            || !shared.current(&r.requester).await?
-        {
-            return Ok(Outcome::Superseded);
-        }
-        if let Some(ai) = &r.approving_session
-            && !shared.current(ai).await?
-        {
-            return Ok(Outcome::Superseded);
-        }
-        Ok(match attempt.append(r).await {
-            Ok(true) => Outcome::Applied,
-            Ok(false) => Outcome::Refused,
-            Err(_) => Outcome::Unknown,
-        })
-    }
-}
-
-struct Unavailable;
-#[async_trait::async_trait]
-impl AppointmentGrant for Unavailable {
-    async fn scope(&self, shared: &Shared, _: Option<&SenatorName>) -> Result<Scope, IpcError> {
-        Err(unavailable(shared.locale))
-    }
-    async fn snapshot(&self, _: &Card) -> Result<Expected, IpcError> {
-        Err(unavailable(Locale::En))
-    }
-    async fn begin(&self, shared: &Shared, _: &Record) -> Result<Box<dyn Attempt>, IpcError> {
-        Err(unavailable(shared.locale))
     }
 }
 
@@ -389,7 +256,10 @@ impl Front {
         let shared = self.primary();
         if !checked
             && self.user_presence_auth
-            && !matches!(decision, Decision::List | Decision::Show { .. })
+            && !matches!(
+                decision,
+                Decision::List | Decision::Show { .. } | Decision::ReviewRemoval { .. }
+            )
         {
             return Reply::err(shared.appointment_denied());
         }
@@ -422,7 +292,7 @@ impl Shared {
     }
 
     pub(super) fn appointment_probe(&self, id: &str) -> Result<Option<Probe>, IpcError> {
-        if !self.appointments.enabled() {
+        if !self.appointments_enabled() {
             return Err(unavailable(self.locale));
         }
         let Some(s) = self.store.session(id).map_err(internal)? else {
@@ -507,7 +377,7 @@ impl Shared {
         incarnation: u64,
         action: Action,
     ) -> Reply {
-        if !self.appointments.enabled() {
+        if !self.appointments_enabled() {
             return Reply::err(unavailable(self.locale));
         }
         let Some(device) = self.machines.appointment_device(node) else {
@@ -543,7 +413,7 @@ impl Shared {
     }
 
     async fn appointment_call(self: &Arc<Self>, caller: Caller, action: Action) -> Reply {
-        if !self.appointments.enabled() {
+        if !self.appointments_enabled() {
             return Reply::err(unavailable(self.locale));
         }
         // A dropped socket must not cancel an in-flight write and release the lock.
@@ -575,17 +445,19 @@ impl Shared {
         if r.card.state != State::Open {
             return Ok(());
         }
-        let ended = if Utc::now() >= r.card.expires_at {
-            false
-        } else {
-            !self.current(&r.requester).await?
+        let ended = if let Some(who) = &r.requester
+            && Utc::now() < r.card.expires_at
+        {
+            !self.current(who).await?
                 || !self
                     .appointments
                     .grant()
                     .roster(self)
                     .await?
                     .agents
-                    .contains(&r.requester.senator)
+                    .contains(&who.senator)
+        } else {
+            false
         };
         if ended {
             r.card.state = State::SessionEnded
@@ -614,29 +486,6 @@ impl Shared {
         Ok(())
     }
 
-    async fn apply_card(&self, r: &mut Record) -> Result<(), IpcError> {
-        r.card.state = match self.appointments.grant().apply(self, r).await? {
-            Outcome::Applied => State::Applied,
-            Outcome::Superseded => {
-                if r.card.role == Role::Chair {
-                    // A failed display read must never reopen an obsolete write.
-                    r.card.chair_now =
-                        Some(match self.appointments.grant().snapshot(&r.card).await {
-                            Ok(now) => chair_now(self.locale, &now),
-                            Err(_) => self
-                                .locale
-                                .pick("无法核实现任主席。", "Could not verify the current chair.")
-                                .to_owned(),
-                        });
-                }
-                State::Superseded
-            }
-            Outcome::Refused => State::GrantRefused,
-            Outcome::Unknown => return Ok(()),
-        };
-        self.save_card(r)
-    }
-
     async fn handle_appointment(
         &self,
         caller: Caller,
@@ -661,7 +510,8 @@ impl Shared {
             }
             Action::Status { id } => {
                 let mut r = self.record(&id)?;
-                if !matches!(caller, Caller::Session(ref who) if who.same_session(&r.requester)) {
+                if !matches!(caller, Caller::Session(ref who) if r.requester.as_ref().is_some_and(|old|who.same_session(old)))
+                {
                     return Err(self.appointment_denied());
                 }
                 self.refresh_card(&mut r).await?;
@@ -675,6 +525,12 @@ impl Shared {
             .actor(&caller)
             .ok_or_else(|| self.appointment_denied())?;
         let id = match &decision {
+            Decision::ReviewRemoval { senator, committee } => {
+                return self
+                    .review_removal(&facts, senator.clone(), committee.as_ref())
+                    .await
+                    .map(|card| vec![card]);
+            }
             Decision::List => {
                 // Polls read the journal. Only the sweep and explicit
                 // actions need to contact the requester's machine.
@@ -692,17 +548,25 @@ impl Shared {
         };
         let mut r = self.record(&id)?;
         if let Caller::Session(s) = &caller
-            && s.senator == r.requester.senator
+            && s.senator == r.card.senator
         {
             return Err(self.appointment_denied());
         }
         if matches!(decision, Decision::AllowRetry { .. })
             && r.card.state == State::Refused
+            && r.requester.is_some()
             && r.card.retry_allowed_by.is_none()
         {
             r.card.retry_allowed_by = Some(actor);
             self.save_card(&r)?;
             return Ok(vec![r.display(self.locale)]);
+        }
+        if r.card.state == State::Approved
+            && matches!(decision, Decision::Approve { .. })
+            && let Err(e) = self.apply_card(&mut r).await
+        {
+            tracing::warn!(code=%e.code,"appointment recovery pending");
+            r = self.record(&id)?;
         }
         if r.card.state != State::Open {
             return Ok(vec![r.display(self.locale)]);
@@ -713,22 +577,19 @@ impl Shared {
         }
         let approve = matches!(decision, Decision::Approve { .. });
         if approve {
-            let now = grant.snapshot(&r.card).await?;
-            if r.card.role == Role::Chair {
-                if r.before.as_ref() != Some(&now) {
-                    r.card.state = State::Superseded;
-                    r.card.chair_now = Some(chair_now(self.locale, &now));
-                    self.save_card(&r)?;
-                    return Ok(vec![r.display(self.locale)]);
-                }
-            } else {
-                r.before = Some(now)
+            let now = grant.snapshot(self, &r.card, &facts).await?;
+            if now.expected != r.before {
+                r.supersede(self.locale, &now.expected);
+                self.save_card(&r)?;
+                return Ok(vec![r.display(self.locale)]);
             }
         }
         if !matches!(decision, Decision::Approve { .. } | Decision::Refuse { .. }) {
             return Ok(vec![r.display(self.locale)]);
         }
-        let facts = grant.authority(self, Some(&r.requester.senator)).await?;
+        let facts = grant
+            .authority(self, r.requester.as_ref().map(|w| &w.senator))
+            .await?;
         if !facts.valid(&r) || facts.actor(&caller).as_ref() != Some(&actor) {
             r.card.state = State::Superseded;
         } else {
@@ -751,6 +612,9 @@ impl Shared {
             } else {
                 State::Refused
             };
+            if approve {
+                r.card.pending = r.card.committees.clone();
+            }
             r.card.decided_by = Some(actor);
             r.card.decided_at = Some(now);
         }
@@ -798,21 +662,17 @@ impl Shared {
         if who.senator == facts.speaker {
             return Err(self.appointment_denied());
         }
-        if role == Role::Secretary {
-            committees.retain(|c| !facts.managed.contains(c))
-        }
-        if committees.is_empty() {
-            return Err(IpcError::bad_request(
-                l.pick("已管理这些委员会。", "Already managing these committees."),
-            ));
-        }
         let mut recent = false;
         let since = Utc::now() - LIFETIME;
         for r in self
             .store
             .appointment_refusals(&who.id, since.timestamp())?
         {
-            if r.requester.same_session(&who) && r.card.retry_allowed_by.is_none() {
+            if r.requester
+                .as_ref()
+                .is_some_and(|old| old.same_session(&who))
+                && r.card.retry_allowed_by.is_none()
+            {
                 return Err(IpcError::bad_request(l.pick(
                     "Speaker 已拒绝。须由 Speaker 允许再次申请。",
                     "Refused. The Speaker must allow another request.",
@@ -823,12 +683,24 @@ impl Shared {
                 && committees.iter().any(|c| r.card.committees.contains(c));
         }
         for mut r in self.store.active_appointments()? {
-            if !r.requester.same_session(&who) {
+            if !r
+                .requester
+                .as_ref()
+                .is_some_and(|old| old.same_session(&who))
+            {
                 continue;
             }
             self.refresh_card(&mut r).await?;
             if matches!(r.card.state, State::Open | State::Approved) {
-                if r.card.role == role && r.card.committees == committees && r.note == note {
+                if r.card.role == role
+                    && r.card.committees
+                        == committees
+                            .iter()
+                            .filter(|c| !r.card.retained.contains(c))
+                            .cloned()
+                            .collect::<Vec<_>>()
+                    && r.note == note
+                {
                     return Ok(r.display(l));
                 }
                 return Err(IpcError::bad_request(l.pick(
@@ -846,65 +718,172 @@ impl Shared {
         } else {
             None
         };
-        let session_id = quote(&who.id);
-        let machine = quote(&who.machine);
-        let subject = format!("{} ({session_id} @ {machine})", who.senator);
-        let names = committees
-            .iter()
-            .map(ToString::to_string)
-            .collect::<Vec<_>>()
-            .join(l.pick("、", ", "));
-        let question = match role {
-            Role::Secretary if committees.len() > 3 => {
-                let n = committees.len();
-                l.pick(
-                    format!("允许 {subject} 管理 {n} 个委员会（{names}）吗？"),
-                    format!("Allow {subject} to manage {n} committees: {names}?"),
-                )
+        let mut card = blank_card(who.senator.clone(), role, committees);
+        card.session_id = quote(&who.id);
+        card.machine = quote(&who.machine);
+        let before = self
+            .appointments
+            .grant()
+            .snapshot(self, &card, &facts)
+            .await?;
+        if !before.pending.is_empty() {
+            return Err(pending_scope(l));
+        }
+        card.question = match &before.expected {
+            Expected::Chair(shown) => chair_question(l, &card, shown),
+            Expected::Secretary(scope) => {
+                card.retained = scope.appointments.keys().cloned().collect();
+                card.committees
+                    .retain(|c| !scope.appointments.contains_key(c));
+                if card.committees.is_empty() {
+                    return Err(IpcError::bad_request(
+                        l.pick("已管理这些委员会。", "Already managing these committees."),
+                    ));
+                }
+                let subject = format!("{} ({} @ {})", card.senator, card.session_id, card.machine);
+                let names = joined(l, &card.committees);
+                let n = card.committees.len();
+                let mut q = if n > 3 {
+                    l.pick(
+                        format!("允许 {subject} 管理 {n} 个委员会（{names}）吗？"),
+                        format!("Allow {subject} to manage {n} committees: {names}?"),
+                    )
+                } else {
+                    l.pick(
+                        format!("允许 {subject} 管理 {names} 吗？"),
+                        format!("Allow {subject} to manage {names}?"),
+                    )
+                };
+                if !card.retained.is_empty() {
+                    let held = joined(l, &card.retained);
+                    q.push_str(&l.pick(
+                        format!("\n已管理 {held}。"),
+                        format!("\nAlready manages {held}."),
+                    ));
+                }
+                q
             }
-            Role::Secretary => l.pick(
-                format!("允许 {subject} 管理 {names} 吗？"),
-                format!("Allow {subject} to manage {names}?"),
-            ),
-            Role::Chair => String::new(),
         };
-        let mut card = Card {
-            id: EventId::new(),
-            senator: who.senator.clone(),
-            session_id,
-            machine,
-            role,
-            committees,
-            question,
-            chair_now: None,
-            quoted_alias: None,
-            quoted_note: None,
-            recent_refusal: recent,
-            expires_at: Utc::now() + LIFETIME,
-            state: State::Open,
-            decided_by: None,
-            decided_at: None,
-            retry_allowed_by: None,
-        };
-        let before = if role == Role::Chair {
-            let shown = self.appointments.grant().snapshot(&card).await?;
-            card.question = chair_question(l, &card, &shown);
-            Some(shown)
-        } else {
-            None
-        };
+        card.recent_refusal = recent;
         let record = Record {
             card,
             note,
             alias,
-            requester: who,
+            requester: Some(who),
             owner: facts.owner,
             term: facts.term,
-            before,
+            before: before.expected,
             approving_session: None,
         };
         self.save_card(&record)?;
         Ok(record.display(l))
+    }
+
+    async fn review_removal(
+        &self,
+        facts: &Authority,
+        senator: SenatorName,
+        committee: Option<&CommitteeId>,
+    ) -> Result<Card, IpcError> {
+        let l = self.locale;
+        if facts.speaker == senator {
+            return Err(self.appointment_denied());
+        }
+        let mut card = blank_card(senator, Role::Secretary, vec![]);
+        card.removal = true;
+        let snapshot = self
+            .appointments
+            .grant()
+            .snapshot(self, &card, facts)
+            .await?;
+        let Expected::Secretary(scope) = &snapshot.expected else {
+            return Err(self.appointment_denied());
+        };
+        // Replacing the scope cancels outstanding work. A single-target
+        // removal must never silently cancel work on a different committee.
+        if committee.is_some_and(|target| snapshot.pending.iter().any(|c| c != target)) {
+            return Err(pending_scope(l));
+        }
+        let mut covered = scope.appointments.keys().cloned().collect::<Vec<_>>();
+        covered.extend(snapshot.pending.iter().cloned());
+        covered.sort();
+        covered.dedup();
+        (card.committees, card.retained) = covered
+            .into_iter()
+            .partition(|c| committee.is_none_or(|target| target == c));
+        if card.committees.is_empty() {
+            return Err(IpcError::bad_request(l.pick(
+                "没有匹配的秘书任命。",
+                "No matching secretary appointment.",
+            )));
+        }
+        let names = joined(l, &card.committees);
+        card.question = l.pick(
+            format!("撤销 {} 在 {names} 的秘书任命吗？", card.senator),
+            format!("Remove {} as secretary for {names}?", card.senator),
+        );
+        if !snapshot.pending.is_empty() {
+            let pending = joined(l, &snapshot.pending);
+            card.question.push_str(&l.pick(
+                format!("\n包括尚未完成的变更：{pending}。"),
+                format!("\nIncludes pending changes for {pending}."),
+            ));
+        }
+        if !card.retained.is_empty() {
+            let held = joined(l, &card.retained);
+            card.question
+                .push_str(&l.pick(format!("\n保留 {held}。"), format!("\nKeeps {held}.")));
+        }
+        let record = Record {
+            card,
+            requester: None,
+            note: None,
+            alias: None,
+            owner: facts.owner.clone(),
+            term: facts.term.clone(),
+            before: snapshot.expected,
+            approving_session: None,
+        };
+        self.save_card(&record)?;
+        Ok(record.display(l))
+    }
+}
+
+fn pending_scope(l: Locale) -> IpcError {
+    IpcError::bad_request(l.pick(
+        "上次秘书任命尚未完成。",
+        "A previous secretary change is still pending.",
+    ))
+}
+fn joined(l: Locale, cs: &[CommitteeId]) -> String {
+    cs.iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join(l.pick("、", ", "))
+}
+fn blank_card(senator: SenatorName, role: Role, committees: Vec<CommitteeId>) -> Card {
+    Card {
+        id: EventId::new(),
+        senator,
+        session_id: String::new(),
+        machine: String::new(),
+        role,
+        committees,
+        retained: vec![],
+        completed: vec![],
+        pending: vec![],
+        reason: None,
+        removal: false,
+        question: String::new(),
+        chair_now: None,
+        quoted_alias: None,
+        quoted_note: None,
+        recent_refusal: false,
+        expires_at: Utc::now() + LIFETIME,
+        state: State::Open,
+        decided_by: None,
+        decided_at: None,
+        retry_allowed_by: None,
     }
 }
 
@@ -913,14 +892,15 @@ impl Authority {
         self.held.contains(c)
     }
     fn valid(&self, r: &Record) -> bool {
-        (r.card.role != Role::Secretary
-            || r.before.as_ref().is_none_or(|b| b.managed == self.managed))
-            && self.term == r.term
+        self.term == r.term
             && self.owner == r.owner
-            && self.speaker != r.requester.senator
-            && r.card.committees.iter().all(|c| {
-                self.permits(c) && (r.card.role != Role::Secretary || !self.managed.contains(c))
-            })
+            && self.speaker != r.card.senator
+            && (r.card.removal
+                || r.card
+                    .committees
+                    .iter()
+                    .chain(&r.card.retained)
+                    .all(|c| self.permits(c)))
     }
     fn actor(&self, caller: &Caller) -> Option<Actor> {
         let speaker = self.speaker.clone();
@@ -943,7 +923,7 @@ impl Authority {
     }
 }
 
-fn chair_now(l: Locale, now: &Expected) -> String {
+fn chair_now(l: Locale, now: &senate_core::ChairState) -> String {
     match &now.chair {
         Some(chair) => l.pick(
             format!("现任主席为 {chair}"),
@@ -953,7 +933,7 @@ fn chair_now(l: Locale, now: &Expected) -> String {
     }
 }
 
-fn chair_question(l: Locale, card: &Card, shown: &Expected) -> String {
+fn chair_question(l: Locale, card: &Card, shown: &senate_core::ChairState) -> String {
     let subject = format!("{} ({} @ {})", card.senator, card.session_id, card.machine);
     let name = &card.committees[0];
     let current = match &shown.chair {
