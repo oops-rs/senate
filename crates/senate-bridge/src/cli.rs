@@ -241,7 +241,7 @@ enum Cmd {
   senate update --status         Policy in force and where an update stands
   senate update --confirm-policy Confirm a raised [update] policy")]
     Update(cli_update::Update),
-    /// Bind this worktree to a committee, and suggest a session alias.
+    /// Bind this worktree to a committee and suggest a session alias.
     ///
     /// Writes `.senate/committee` (untracked, kept per branch: switching
     /// branches swaps in that branch's own copy). Live sessions here pick
@@ -560,7 +560,7 @@ stdin.")]
         #[arg(long)]
         all: bool,
     },
-    /// List, archive or unarchive committees, with chairs and members.
+    /// List committees with members and chairs, archive or restore.
     #[command(after_help = "Examples:
   senate committee                         The open ones
   senate committee list --archived         The archived ones
