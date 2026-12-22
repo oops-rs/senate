@@ -158,6 +158,16 @@ async fn conference_reads_follow_the_session() -> anyhow::Result<()> {
             after: Seq::ZERO,
         }))
     };
+    // A room is a stream like a committee. The server keeps other reads out.
+    let search = s
+        .on_search(&session, Some(stream.clone()), "seated".into(), None)
+        .await;
+    let memory = s
+        .on_memory(&session, Some(stream.clone()), "seated".into(), None, false)
+        .await;
+    for refused in [search.unwrap_err(), memory.unwrap_err()] {
+        assert!(refused.message.contains("403"), "{}", refused.message);
+    }
     assert!(s.on_conference_list(&session).await?.conferences.is_empty());
     let hidden = get().await.error.unwrap();
     let missing = s
