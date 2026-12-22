@@ -5870,6 +5870,7 @@ mod tests {
         assert_eq!(store.retire_session("gone", &paths).unwrap(), None);
         assert_eq!(store.session_host("gone").unwrap(), Some(host.clone()));
         drop(owner);
+        crate::testenv::wait_for_unlock(dir.join("owner")).unwrap();
 
         assert_eq!(
             store.retire_session("gone", &paths).unwrap(),
