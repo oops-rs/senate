@@ -248,9 +248,8 @@ pub trait PersonalDesk: Send + Sync {
     /// The host must distinguish the person from sessions sharing their identity.
     async fn appoint_chair(
         &self,
-        _committee: &CommitteeId,
-        _chair: SenatorName,
-    ) -> Result<crate::api::ChairInfo, PersonalError> {
+        _change: crate::api::AppointChair,
+    ) -> Result<crate::api::AppointedChair, PersonalError> {
         Err(PersonalError::Disabled)
     }
 

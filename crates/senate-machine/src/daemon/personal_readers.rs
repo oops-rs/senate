@@ -1,7 +1,11 @@
 //! A snapshot immediately before each new personal write. This does not
 //! lock out a reconnect while the server commits. Always check again on retry.
 use super::*;
-use senate_core::api::ChairInfo;
+use senate_core::api::{AppointChair, AppointedChair, Me};
+
+fn scope(me: &Me) -> String {
+    format!("{}:{}:{}", me.senate, me.person, me.epoch)
+}
 
 pub(super) struct LegacyReader<'a>(&'a std::sync::atomic::AtomicUsize);
 
@@ -25,7 +29,7 @@ impl Front {
             .load(Ordering::SeqCst)
     }
 
-    pub(super) async fn chair_review(&self) -> Result<Vec<ChairInfo>, IpcError> {
+    pub(super) async fn chair_review(&self) -> Result<ipc::ChairReview, IpcError> {
         let shared = self.primary();
         let me = shared.verified_me().await?;
         if self.hub.is_some()
@@ -42,7 +46,14 @@ impl Front {
             list.push(shared.api.chair(&committee).await.map_err(server_error)?);
         }
         list.sort_by(|a, b| a.committee.cmp(&b.committee));
-        Ok(list)
+        let mut joints = shared.api.joints().await.map_err(server_error)?;
+        joints.retain(|j| j.status == senate_core::joint::JointStatus::Active);
+        joints.sort_by(|a, b| a.joint.mandate.name.cmp(&b.joint.mandate.name));
+        Ok(ipc::ChairReview {
+            enabled: me.appointed_authority,
+            chairs: list,
+            joints,
+        })
     }
 
     // Reachable only after operator identity and presence verification.
@@ -57,30 +68,49 @@ impl Front {
                 senator,
             } if *session == SessionSelector::default() && self.requires_appointed_reader() => {
                 let _guard = self.primary().chair_change(c).await;
-                Some(wrap(
-                    self.primary().appoint_confirmed(c, senator.clone()).await,
-                ))
+                Some(wrap(self.primary().appoint_current(c, senator, None).await))
             }
             _ => None,
         }
     }
 
-    async fn enable_chairs(&self, reviewed: &[ChairInfo]) -> Result<Vec<CommitteeId>, IpcError> {
+    async fn enable_chairs(
+        &self,
+        reviewed: &ipc::ChairReview,
+    ) -> Result<Vec<CommitteeId>, IpcError> {
         let shared = self.primary();
         let desk = shared
             .personal
             .as_ref()
             .ok_or_else(|| IpcError::bad_request("Local desk required / 需要本机议长台"))?;
         let current = self.chair_review().await?;
-        if current
-            .iter()
-            .map(|c| &c.committee)
-            .ne(reviewed.iter().map(|c| &c.committee))
+        if current.joints != reviewed.joints
+            || current
+                .chairs
+                .iter()
+                .map(|c| &c.committee)
+                .ne(reviewed.chairs.iter().map(|c| &c.committee))
         {
             return Err(IpcError::bad_request(
                 "Chair list changed. Review again / 主席清单有变，请重新确认",
             ));
         }
+        let me = shared.verified_me().await?;
+        let scope = scope(&me);
+        let changes: Vec<_> = reviewed
+            .chairs
+            .iter()
+            .filter(|info| info.source == Some(senate_core::ChairSource::Set))
+            .filter_map(|info| {
+                Some(AppointChair {
+                    id: EventId::new(),
+                    committee: info.committee.clone(),
+                    senator: info.chair.clone()?,
+                    acted_by: None,
+                    expected: Some(info.state()),
+                })
+            })
+            .collect();
         // Close admission before inspecting registered readers. On cancellation
         // during persistence keep admission closed until restart.
         let gate = &shared.machines.require_appointed;
@@ -91,28 +121,63 @@ impl Front {
             gate.store(false, Ordering::SeqCst);
             return Err(e);
         }
-        desk.enable_appointed_authority()
-            .await
-            .map_err(|e| IpcError::bad_request(e.to_string()))?;
-        let mut skipped = Vec::new();
-        for info in reviewed {
-            if info.source == Some(senate_core::chair::ChairSource::Set)
-                && let Some(chair) = &info.chair
+        if let Err(e) = shared.store.save_chair_rollout(&scope, &changes) {
+            gate.store(false, Ordering::SeqCst);
+            return Err(internal(e));
+        }
+        if let Err(e) = desk.enable_appointed_authority().await
+            && !shared.verified_me().await?.appointed_authority
+        {
+            shared
+                .store
+                .finish_chair_rollout(&scope)
+                .map_err(internal)?;
+            gate.store(false, Ordering::SeqCst);
+            return Err(IpcError::bad_request(e.to_string()));
+        }
+        shared.resume_chair_rollout(&scope).await
+    }
+}
+
+impl Shared {
+    pub(super) async fn recover_chair_rollout(&self, me: &Me) -> Result<(), IpcError> {
+        if me.appointed_authority && self.personal.is_some() {
+            for committee in self.resume_chair_rollout(&scope(me)).await? {
+                tracing::warn!(%committee,"Skipped changed or refused chair / 已跳过变更或被拒绝的主席");
+            }
+        }
+        Ok(())
+    }
+
+    async fn resume_chair_rollout(&self, scope: &str) -> Result<Vec<CommitteeId>, IpcError> {
+        let mut skipped = vec![];
+        let Some(changes) = self.store.chair_rollout(scope).map_err(internal)? else {
+            return Ok(skipped);
+        };
+        for change in changes {
+            let c = change.committee.clone();
+            let _guard = self.chair_change(&c).await;
+            let now = self.verified_chair_info(&c).await?;
+            if now.appointments.iter().any(|a| a.id == change.id) {
+                continue;
+            }
+            if now.source != Some(senate_core::ChairSource::Set)
+                || Some(now.state()) != change.expected
             {
-                let _guard = shared.chair_change(&info.committee).await;
-                if !shared
-                    .verified_chair_info(&info.committee)
-                    .await
-                    .is_ok_and(|now| &now == info)
-                    || shared
-                        .appoint_confirmed(&info.committee, chair.clone())
-                        .await
-                        .is_err()
-                {
-                    skipped.push(info.committee.clone());
+                skipped.push(c);
+                continue;
+            }
+            let id = change.id.clone();
+            if self.appoint_confirmed(change).await.is_err() {
+                // A lost reply can follow a successful commit. Keep the
+                // durable plan if the read fails, so restart can reconcile.
+                let after = self.verified_chair_info(&c).await?;
+                if !after.appointments.iter().any(|a| a.id == id) {
+                    skipped.push(c);
                 }
             }
         }
+        self.store.finish_chair_rollout(scope).map_err(internal)?;
         Ok(skipped)
     }
 }
@@ -125,32 +190,40 @@ impl Shared {
         self.chair_changes.enter(committee).await
     }
 
-    /// Caller holds chair_change and has verified the Speaker's decision.
+    pub(super) async fn appoint_current(
+        &self,
+        c: &CommitteeId,
+        senator: &SenatorName,
+        acted_by: Option<SenatorName>,
+    ) -> Result<senate_core::api::ChairInfo, IpcError> {
+        let expected = self.verified_chair_info(c).await?.state();
+        Ok(self
+            .appoint_confirmed(AppointChair {
+                id: EventId::new(),
+                committee: c.clone(),
+                senator: senator.clone(),
+                acted_by,
+                expected: Some(expected),
+            })
+            .await?
+            .chair)
+    }
+
+    /// Caller holds chair_change and has verified the deciding person or session.
     pub(crate) async fn appoint_confirmed(
         &self,
-        committee: &CommitteeId,
-        chair: SenatorName,
-    ) -> Result<ChairInfo, IpcError> {
+        change: AppointChair,
+    ) -> Result<AppointedChair, IpcError> {
         let desk = self
             .personal
             .as_ref()
             .ok_or_else(|| IpcError::bad_request("Local desk required / 需要本机议长台"))?;
-        let info = match desk.appoint_chair(committee, chair.clone()).await {
-            Ok(info) => info,
-            Err(error) => {
-                // Never repeat an uncertain write. Recover a lost reply only
-                // when the intended appointment is actually current.
-                let info = self.verified_chair_info(committee).await?;
-                if !info.appointment().is_some_and(|term| {
-                    term.chair == chair && term.by.name() == &self.config.person
-                }) {
-                    return Err(IpcError::bad_request(error.to_string()));
-                }
-                info
-            }
-        };
-        self.note_chair(&info);
-        Ok(info)
+        let result = desk
+            .appoint_chair(change)
+            .await
+            .map_err(|e| IpcError::bad_request(e.to_string()))?;
+        self.note_chair(&result.chair);
+        Ok(result)
     }
 }
 

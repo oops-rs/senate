@@ -1770,11 +1770,18 @@ pub struct PersonalLine {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ChairReview {
+    pub enabled: bool,
+    pub chairs: Vec<senate_core::api::ChairInfo>,
+    pub joints: Vec<senate_core::joint::JointInfo>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub enum PersonalRequest {
     Chairs,
     EnableChairs {
-        reviewed: Vec<senate_core::api::ChairInfo>,
+        reviewed: ChairReview,
     },
     Issue {
         lines: Vec<PersonalLine>,

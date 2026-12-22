@@ -1828,6 +1828,7 @@ async fn verify_person(shared: &Shared) -> anyhow::Result<()> {
             shared.note_triaged(me.triaged);
             shared.note_senate(&me, confirmed);
             shared.note_office(&me);
+            shared.recover_chair_rollout(&me).await?;
             shared.note_speaker(me.speaker);
             Ok(())
         }

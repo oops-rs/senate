@@ -1065,10 +1065,9 @@ impl PersonalDesk for Personal {
 
     async fn appoint_chair(
         &self,
-        committee: &CommitteeId,
-        chair: SenatorName,
-    ) -> Result<sins::api::ChairInfo, PersonalError> {
-        ops::roles::appoint_chair(&self.ops, &self.person()?, committee, chair)
+        change: sins::api::AppointChair,
+    ) -> Result<sins::api::AppointedChair, PersonalError> {
+        ops::roles::appoint_chair(&self.ops, &self.person()?, change)
             .await
             .map_err(|e| PersonalError::Refused(e.message().to_owned()))
     }

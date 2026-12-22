@@ -173,6 +173,10 @@ CREATE TABLE IF NOT EXISTS session_ancestors (
     pid        INTEGER NOT NULL,
     PRIMARY KEY (session_id, pid)
 );
+CREATE TABLE IF NOT EXISTS chair_rollout (
+    scope TEXT PRIMARY KEY,
+    changes TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS appointed_workers (
     session_id TEXT PRIMARY KEY,
     committee TEXT NOT NULL,
@@ -4252,6 +4256,41 @@ impl Store {
     }
 
     // ---- hosted spawn attempts -------------------------------------------
+
+    pub(crate) fn save_chair_rollout(
+        &self,
+        scope: &str,
+        changes: &[senate_core::api::AppointChair],
+    ) -> Result<(), StoreError> {
+        let json =
+            serde_json::to_string(changes).map_err(|e| StoreError::Corrupt(e.to_string()))?;
+        self.conn().execute(
+            "INSERT OR REPLACE INTO chair_rollout(scope,changes) VALUES (?1,?2)",
+            params![scope, json],
+        )?;
+        Ok(())
+    }
+
+    pub(crate) fn chair_rollout(
+        &self,
+        scope: &str,
+    ) -> Result<Option<Vec<senate_core::api::AppointChair>>, StoreError> {
+        self.conn()
+            .query_row(
+                "SELECT changes FROM chair_rollout WHERE scope=?1",
+                [scope],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?
+            .map(|s| serde_json::from_str(&s).map_err(|e| StoreError::Corrupt(e.to_string())))
+            .transpose()
+    }
+
+    pub(crate) fn finish_chair_rollout(&self, scope: &str) -> Result<(), StoreError> {
+        self.conn()
+            .execute("DELETE FROM chair_rollout WHERE scope=?1", [scope])?;
+        Ok(())
+    }
 
     #[cfg(test)]
     pub(crate) fn record_worker(

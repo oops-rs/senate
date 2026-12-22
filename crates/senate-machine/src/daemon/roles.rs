@@ -446,12 +446,16 @@ impl Shared {
             let mut chairs = lock(&self.chairs);
             let cache = chairs.entry(event.committee.clone()).or_default();
             let before = cache.chair();
+            let prior_term = cache.appointments.last().cloned();
             let seats_changed = cache.observe(event);
             if cache.handed_over() {
                 lock(&self.chair_moved).insert(event.committee.clone());
                 self.work.notify_one();
             }
-            (seats_changed, cache.chair() != before)
+            (
+                seats_changed,
+                cache.chair() != before || cache.appointments.last() != prior_term.as_ref(),
+            )
         };
         if moved {
             // The old chair's session and the new one's have other tools.
@@ -1625,6 +1629,27 @@ impl Shared {
             }
         };
         let _guard = self.chair_change(&committee).await;
+        if *selector != SessionSelector::default()
+            && self.machines.require_appointed.load(Ordering::SeqCst)
+            && let Some(actor) = acted_by
+        {
+            let caller = self.resolve(selector)?;
+            let me = self.verified_me().await?;
+            if me.appointed_authority
+                && me.office.is_some_and(|o| {
+                    o.kind == senate_core::SenatorKind::Agent && o.speaker.name() == actor
+                })
+            {
+                if caller.agent != *actor || !caller.is_live() || !me.agents.contains(actor) {
+                    return Err(IpcError::bad_request(
+                        "Speaker session required / 需要议长本人的会话",
+                    ));
+                }
+                return self
+                    .appoint_current(&committee, &senator, Some(actor.clone()))
+                    .await;
+            }
+        }
         let info = self
             .api
             .set_chair_as(&committee, &senator, acted_by)

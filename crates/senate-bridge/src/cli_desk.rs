@@ -146,14 +146,22 @@ pub(super) fn run(args: Desk) -> anyhow::Result<()> {
     let (item, decision, wanted) = match action {
         Action::Chairs { enable } => {
             use crate::ipc::PersonalRequest;
-            let reviewed: Vec<senate_core::api::ChairInfo> = rt.block_on(daemon_call(
+            let reviewed: crate::ipc::ChairReview = rt.block_on(daemon_call(
                 &paths,
                 &Request::Personal(PersonalRequest::Chairs),
             ))?;
-            for info in &reviewed {
+            println!(
+                "{}",
+                if reviewed.enabled {
+                    locale.pick("主席权限已启用", "Chair authority is enabled")
+                } else {
+                    locale.pick("主席权限未启用", "Chair authority is off")
+                }
+            );
+            for info in &reviewed.chairs {
                 let state = if info.appointment().is_some() {
                     locale.pick("已任命", "appointed")
-                } else if info.source == Some(senate_core::ChairSource::Set) {
+                } else if !reviewed.enabled && info.source == Some(senate_core::ChairSource::Set) {
                     locale.pick("待确认", "will appoint")
                 } else {
                     locale.pick("仅协调", "coordinates only")
@@ -167,8 +175,32 @@ pub(super) fn run(args: Desk) -> anyhow::Result<()> {
                         .unwrap_or_else(|| "—".into())
                 );
                 println!("  {}", crate::ipc::chair_authority(info, locale));
+                for term in info.secretaries.iter().filter(|t| t.ended.is_none()) {
+                    println!(
+                        "  {} {} · {} #{}",
+                        locale.pick("秘书", "Secretary"),
+                        term.secretary,
+                        term.by,
+                        term.since
+                    );
+                }
             }
-            if enable {
+            if !reviewed.joints.is_empty() {
+                println!("{}",locale.pick("有效的 Joint 协议如下。后续版本将由接收方主席接受请求，协议本身不再授权执行。本版本暂不改变此行为。","Active Joint agreements follow. A future update will require the receiving chair to accept each request. The agreement alone will no longer authorize work. This version keeps current behavior."));
+                for j in &reviewed.joints {
+                    let m = &j.joint.mandate;
+                    println!(
+                        "  {}  {}",
+                        m.name,
+                        m.committees
+                            .iter()
+                            .map(ToString::to_string)
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    );
+                }
+            }
+            if enable && !reviewed.enabled {
                 println!("{}",locale.pick("输入 yes 启用主席权限并确认清单中所有待任命主席。","Type yes to enable chair authority and confirm every chair marked will appoint."));
                 let mut answer = String::new();
                 std::io::stdin().read_line(&mut answer)?;
