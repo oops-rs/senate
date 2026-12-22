@@ -159,6 +159,7 @@ async fn name_chair(
     senator: &str,
 ) -> Result<senate_core::api::ChairInfo, IpcError> {
     let action = Action::Chair {
+        id: EventId::new(),
         committee: committee.parse().unwrap(),
         senator: senator.parse().unwrap(),
     };
@@ -217,7 +218,8 @@ async fn a_secretary_appoints_chairs_only_where_it_is_appointed() {
     let next = name_chair(s, &secretary, "api", "next").await.unwrap();
     assert_ne!(next.appointment().unwrap().id, term.id);
 
-    // Once removed, it appoints nobody. The chair it named stays.
+    // Once removed, it appoints nobody, not even when the removal lands
+    // after its appointment was checked. The chair it named stays.
     let review = Decision::ReviewRemoval {
         senator: "worker".parse().unwrap(),
         committee: None,
@@ -226,6 +228,18 @@ async fn a_secretary_appoints_chairs_only_where_it_is_appointed() {
     let removed = device(&front, "app", approve(&removal)).await;
     assert_eq!(removed.state, State::Applied);
     assert!(name_chair(s, &secretary, "api", "lead").await.is_err());
+    let api: CommitteeId = "api".parse().unwrap();
+    let checked = s.verified_chair_info(&api).await.unwrap().state();
+    let raced = s
+        .appoint_confirmed(
+            EventId::new(),
+            &api,
+            &"lead".parse().unwrap(),
+            checked,
+            ChairDecision::Session("worker".parse().unwrap()),
+        )
+        .await;
+    assert!(raced.is_err());
     let left = s
         .verified_chair_info(&"api".parse().unwrap())
         .await
@@ -335,8 +349,12 @@ async fn one_confirmation_carries_three_committees_to_the_follow_up_work() -> an
             };
             work.push(Box::pin(s.on_ask(&by(&seat), more)).await?.seq);
         }
-        for seq in work {
+        for (seq, task) in work.into_iter().zip(["first", "second", "third"]) {
             let event = s.fetch_event(&c, seq).await?;
+            assert!(
+                event.body.contains(&format!("{task} task for {name}")),
+                "{event:?}"
+            );
             assert_eq!(event.from, Address::senator(&who));
             assert_eq!(
                 senate_core::delegation::grant_id(&event),
@@ -355,19 +373,21 @@ async fn one_confirmation_carries_three_committees_to_the_follow_up_work() -> an
         }
     }
 
-    // The one thing the person ever said is that confirmation.
-    let list = front
-        .person_appointment(Decision::List, false, s.machines.local())
-        .await;
-    let cards: Vec<Card> = serde_json::from_value(list.result.unwrap())?;
-    assert!(
-        cards
-            .iter()
-            .all(|c| c.id == card.id && c.state == State::Applied),
-        "{cards:?}"
-    );
+    // The one thing the person ever decided is that confirmation, by the
+    // whole journal, settled cards included.
+    let [settled] = &s.store.all_appointments()?[..] else {
+        panic!("one card, and one only");
+    };
+    assert_eq!(settled.card.id, card.id);
+    assert_eq!(settled.card.state, State::Applied);
+    assert!(matches!(
+        &settled.card.decided_by,
+        Some(ipc::AppointmentActor::Person { speaker, .. })
+            if speaker == &"alice".parse::<SenatorName>()?
+    ));
     for c in names(&all) {
         let page = s.api.events(&c, Seq::ZERO, None).await?;
+        assert!(!page.has_more, "{c}: only part of the log was read");
         // Every trace of the person, as the author or inside a record.
         let traces: Vec<_> = page
             .events

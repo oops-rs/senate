@@ -28,6 +28,8 @@ pub(super) enum Operation {
         committee: CommitteeId,
         #[arg(help = cli_help::locale().pick("担任主席的成员名。", "Senator who will chair it."))]
         senator: senate_core::SenatorName,
+        #[arg(long, help = cli_help::locale().pick("重试时使用出错信息中的 ID。", "To retry, the ID its error named."))]
+        id: Option<EventId>,
     },
     #[command(about = cli_help::locale().pick("查看本会话的申请。", "Check your session’s request."))]
     Status {
@@ -84,7 +86,15 @@ impl Operation {
                 committees,
                 note,
             },
-            Self::Chair { committee, senator } => Action::Chair { committee, senator },
+            Self::Chair {
+                committee,
+                senator,
+                id,
+            } => Action::Chair {
+                id: id.unwrap_or_else(EventId::new),
+                committee,
+                senator,
+            },
             Self::Status { id } => Action::Status { id },
             Self::List => Action::Desk {
                 decision: Decision::List,
@@ -125,8 +135,21 @@ pub(super) fn run(Commands::Appointment { action }: Commands) -> anyhow::Result<
                     )
                 );
             }
+            let request = action.request(session);
+            let Request::Appointment {
+                action: Action::Chair { id, .. },
+                ..
+            } = &request
+            else {
+                unreachable!("a chair operation makes a chair action");
+            };
             let info: senate_core::api::ChairInfo =
-                daemon_call(&paths, &action.request(session)).await?;
+                daemon_call(&paths, &request).await.map_err(|e| {
+                    e.context(cli_help::locale().pick(
+                        format!("若要重试，请加 --id {id}"),
+                        format!("To retry, add --id {id}"),
+                    ))
+                })?;
             println!("{}", ipc::chair_authority(&info, cli_help::locale()));
             return Ok(());
         }
@@ -163,6 +186,10 @@ mod tests {
             assert!(
                 Cli::try_parse_from(["senate", "appointment", "remove", "worker", target]).is_ok()
             );
+        }
+        for retry in [&[][..], &["--id", "01MAF9MTJMZAC6JX16K62K4NTW"]] {
+            let line = ["senate", "appointment", "chair", "api", "lead"];
+            assert!(Cli::try_parse_from(line.iter().chain(retry)).is_ok());
         }
         let command = Commands::augment_subcommands(clap::Command::new("senate"));
         let matches = command

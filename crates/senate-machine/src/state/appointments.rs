@@ -82,6 +82,12 @@ impl Store {
             .pop())
     }
 
+    /// Every record, settled ones too.
+    #[cfg(test)]
+    pub(crate) fn all_appointments(&self) -> Result<Vec<Record>, IpcError> {
+        self.appointment_rows("SELECT record FROM appointments ORDER BY id", [])
+    }
+
     pub(crate) fn active_appointments(&self) -> Result<Vec<Record>, IpcError> {
         self.appointment_rows(
             "SELECT record FROM appointments WHERE pending=1 AND refused_at IS NULL ORDER BY id",
