@@ -3296,11 +3296,15 @@ mod tests {
                         auth_recheck_fixture(home.path(), Timing::default());
                     let c: CommitteeId = "project".parse()?;
                     let agent: SenatorName = "worker".parse()?;
-                    let session = shared.store.upsert_session(&conference_session(
-                        home.path(),
-                        &agent,
-                        &c,
-                    ))?;
+                    use crate::ipc::Hibernation::{Hibernated, Waking};
+                    if moment == "after wake" {
+                        let (s, host, owner) = hosted_session(home.path(), &shared, &agent, &c)?;
+                        assert!(shared.store.begin_hibernation(&s, &host)?);
+                        drop(owner);
+                        shared.store.mark_host_gone(&s.session_id, &host)?;
+                        let paused = shared.store.paused(&agent)?.unwrap();
+                        assert!(shared.store.transition_sleep(&paused, Some(Hibernated))?);
+                    }
                     let now = chrono::Utc::now();
                     let end = now + chrono::Duration::hours(1);
                     let sender: SenatorName = if child { "lead" } else { "secretary" }.parse()?;
@@ -3343,9 +3347,8 @@ mod tests {
                     shared.store.enqueue(&agent, &event)?;
                     *lock(&mock.delegation) = serde_json::json!({"event_id":event.id,"grant_id":root,"seat":agent,
                         "owner":"alice","expires_at":if moment=="expired"{now}else{end}});
-                    if moment == "after wake" {
-                        // Model the wake boundary with the same authorization and
-                        // claim as delivery_pass, without spawning a runtime.
+                    let (session, _owner) = if moment == "after wake" {
+                        // A live wake check cannot authorize later delivery.
                         let item = shared.store.item(&agent, &c, event.seq)?.unwrap();
                         let (ready, checks) = shared.recheck_batches(vec![item.clone()]).await?;
                         assert_eq!(ready.len(), 1);
@@ -3355,7 +3358,22 @@ mod tests {
                                 .len(),
                             1
                         );
-                    }
+                        let paused = shared.store.paused(&agent)?.unwrap();
+                        assert!(shared.store.transition_sleep(&paused, Some(Waking))?);
+                        let (s, _, owner) = hosted_session(home.path(), &shared, &agent, &c)?;
+                        shared.recover_hibernation()?;
+                        assert!(shared.store.paused(&agent)?.is_none());
+                        (s, Some(owner))
+                    } else {
+                        (
+                            shared.store.upsert_session(&conference_session(
+                                home.path(),
+                                &agent,
+                                &c,
+                            ))?,
+                            None,
+                        )
+                    };
                     let revoke = || {
                         *lock(&mock.delegation) = serde_json::Value::Null;
                         shared.revoke_personal_roots(&c, std::slice::from_ref(&root));
