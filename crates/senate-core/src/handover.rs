@@ -1,0 +1,51 @@
+//! An attributed question. It carries no execution authority.
+use crate::{CommitteeId, EventId, SenatorName, Seq};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+pub const ROOT: &str = "senate_handover";
+pub const STATUS: &str = "senate_handover_status";
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HandoverSource {
+    pub machine: String,
+    pub session: SenatorName,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Goal {
+    pub secretary: SenatorName,
+    pub key: String,
+    pub goal: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Handover {
+    pub source: HandoverSource,
+    pub secretary: SenatorName,
+    pub key: String,
+    pub digest: String,
+}
+
+impl Handover {
+    pub fn new(source: HandoverSource, goal: &Goal) -> Self {
+        let bytes = serde_json::to_vec(&("senate.handover.v1", &source, goal)).expect("strings");
+        Self {
+            source,
+            secretary: goal.secretary.clone(),
+            key: goal.key.clone(),
+            digest: hex::encode(Sha256::digest(bytes)),
+        }
+    }
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HandoverReceipt {
+    pub committee: CommitteeId,
+    pub thread: Seq,
+    pub event: EventId,
+    pub digest: String,
+    pub state: String,
+}

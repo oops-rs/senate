@@ -2952,6 +2952,13 @@ pub enum Request {
         set: Option<Vec<SenatorName>>,
     },
     /// Local socket only. The session supplies neither an actor nor a destination.
+    Handover {
+        metadata: bool,
+        session: SessionSelector,
+        goal: senate_core::handover::Goal,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        verified: Option<(SenatorName, CommitteeId)>,
+    },
     PersonalGrants {
         session: SessionSelector,
     },
@@ -5102,7 +5109,9 @@ pub(crate) fn proof_kind(request: &Request) -> Option<(crate::mac_scope::ProofKi
     use crate::mac_scope::ProofKind;
     if matches!(
         request,
-        Request::PersonalDispatch { .. } | Request::PersonalGrants { .. }
+        Request::Handover { .. }
+            | Request::PersonalDispatch { .. }
+            | Request::PersonalGrants { .. }
     ) {
         return Some((ProofKind::Session, true));
     }

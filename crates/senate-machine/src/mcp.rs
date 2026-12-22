@@ -306,6 +306,14 @@ fn filing_next(result: &ipc::FilingResult, attempt: &str, locale: Locale) -> Str
 
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 #[schemars(crate = "rmcp::schemars")]
+#[serde(deny_unknown_fields)]
+pub struct HandoverParams {
+    pub secretary: String,
+    pub key: String,
+    pub goal: String,
+}
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[schemars(crate = "rmcp::schemars")]
 pub struct AskParams {
     /// With request=true and an explicit target, repeat identical arguments
     /// with the same key (1 to 128 characters, no controls) after UNKNOWN.
@@ -1682,6 +1690,7 @@ pub struct SenateMcp {
     locale: Locale,
     runtime: Runtime,
     legacy_discovery: bool,
+    handover_metadata: bool,
     tool_router: ToolRouter<Self>,
 }
 
@@ -2310,6 +2319,7 @@ impl SenateMcp {
             locale: Locale::default(),
             runtime: Runtime::Claude,
             legacy_discovery: false,
+            handover_metadata: false,
             tool_router: Self::tool_router(),
         }
     }
@@ -2553,6 +2563,26 @@ impl SenateMcp {
         })
     }
 
+    #[tool(
+        name = "handover",
+        description = "Send one goal to an appointed secretary. No execution authority. For an unknown result repeat the identical key and goal. 交办一个目标，不授予执行权。结果未知时用原键和内容重试。"
+    )]
+    async fn handover(&self, params: Parameters<HandoverParams>) -> Result<String, String> {
+        let p = params.0;
+        let receipt: senate_core::handover::HandoverReceipt = self
+            .call_appending(&Request::Handover {
+                metadata: self.handover_metadata,
+                session: self.selector.clone(),
+                verified: None,
+                goal: senate_core::handover::Goal {
+                    secretary: parse_senator(&p.secretary)?,
+                    key: p.key,
+                    goal: p.goal,
+                },
+            })
+            .await?;
+        serde_json::to_string_pretty(&receipt).map_err(|e| e.to_string())
+    }
     #[tool(name = "ask", description = ASK)]
     async fn ask(&self, params: Parameters<AskParams>) -> Result<String, String> {
         let p = params.0;
@@ -5166,6 +5196,14 @@ impl SenateMcp {
         };
         let mut this = self.clone();
         this.runtime = runtime;
+        this.handover_metadata = runtime == Runtime::Codex
+            && session_id.is_some()
+            && context.meta.contains_key("threadId")
+            && context
+                .meta
+                .get("x-codex-turn-metadata")
+                .and_then(|v| v.get("thread_id"))
+                .is_some();
         this.selector = SessionSelector {
             session_id,
             claude_pid: None,

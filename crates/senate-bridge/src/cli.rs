@@ -192,6 +192,14 @@ enum Cmd {
     Watch(WatchArgs),
     #[command(about = cli_help::locale().pick("向默认秘书提问并等待答复。", "Ask the default secretary and wait for an answer."))]
     Secretary(cli_secretary::PromptArgs),
+    /// Hand over a goal without execution rights. Retry unknown outcomes with identical inputs. 交办目标，结果未知时原样重试。
+    Handover {
+        #[arg(long)]
+        secretary: senate_core::SenatorName,
+        #[arg(long)]
+        key: String,
+        goal: String,
+    },
 
     /// Check for a newer Senate release and install it.
     ///
@@ -974,6 +982,32 @@ fn run(command: Cmd, output: Output) -> anyhow::Result<()> {
         ),
         Cmd::Hook { .. } => Ok(()),
         Cmd::Watch(args) => run_watch(args, output),
+        Cmd::Handover {
+            secretary,
+            key,
+            goal,
+        } => {
+            let paths = Paths::from_env()?;
+            let receipt: senate_core::handover::HandoverReceipt =
+                runtime(false)?.block_on(async {
+                    let session = ipc::caller_selector(&paths.socket()).await?;
+                    daemon_call(
+                        &paths,
+                        &Request::Handover {
+                            metadata: false,
+                            session,
+                            verified: None,
+                            goal: senate_core::handover::Goal {
+                                secretary,
+                                key,
+                                goal,
+                            },
+                        },
+                    )
+                    .await
+                })?;
+            print_json(&receipt)
+        }
         Cmd::Secretary(args) => cli_secretary::run_prompt(args, output),
         Cmd::Context {
             session: mut target,

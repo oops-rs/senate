@@ -10,6 +10,7 @@
 //! describes, so a crash leaves [`LineState::Unknown`] or a bound slot,
 //! never an effect nobody recorded.
 
+mod handover;
 mod replies;
 use senate_core::personal::{PersonalReply, ReplyDelivery};
 use std::sync::Arc;
@@ -1021,6 +1022,14 @@ async fn finish<T: Send + 'static>(
 
 #[async_trait]
 impl PersonalDesk for Personal {
+    async fn handover(
+        &self,
+        source: senate_core::handover::HandoverSource,
+        committee: CommitteeId,
+        goal: senate_core::handover::Goal,
+    ) -> Result<senate_core::handover::HandoverReceipt, PersonalError> {
+        self.send_goal(source, committee, goal).await
+    }
     async fn position(&self, committee: &CommitteeId) -> Result<Seq, PersonalError> {
         self.store.head(committee).await.map_err(stored)
     }

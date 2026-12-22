@@ -1343,6 +1343,7 @@ macro_rules! request_selector {
             | Request::Checkpoint { session, .. }
             | Request::Send { session, .. }
             | Request::Secretaries { session, .. }
+            | Request::Handover { session, .. }
             | Request::PersonalDispatch { session, .. }
             | Request::PersonalGrants { session, .. }
             | Request::SecretaryWork { session, .. }

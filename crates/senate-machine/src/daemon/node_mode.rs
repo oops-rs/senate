@@ -141,7 +141,7 @@ impl HubLink {
 
     /// `request` answered by the control plane for this machine's person
     /// (or, `caller_is_agent`, one of its agents).
-    async fn call(&self, request: &Request, caller_is_agent: bool) -> Reply {
+    pub(super) async fn call(&self, request: &Request, caller_is_agent: bool) -> Reply {
         if !self.online() {
             return Reply::err(self.offline());
         }

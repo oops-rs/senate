@@ -1050,6 +1050,17 @@ impl Front {
         user_verified: bool,
         caller_is_agent: bool,
     ) -> Result<Reply, String> {
+        if let Request::Handover {
+            verified: Some((session, committee)),
+            goal,
+            ..
+        } = request
+        {
+            if !caller_is_agent || node == self.machines.local() {
+                return Err("invalid handover origin".into());
+            }
+            return Ok(self.write_handover(node, session, committee, goal).await);
+        }
         let admitted = match &request {
             Request::Machines | Request::Sessions | Request::Spawn { .. } => true,
             Request::Timeline { .. }

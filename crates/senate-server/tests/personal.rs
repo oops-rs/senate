@@ -1692,3 +1692,44 @@ mod joint;
 
 #[path = "personal/settle.rs"]
 mod settle;
+
+fn outside() -> senate_core::handover::HandoverSource {
+    senate_core::handover::HandoverSource {
+        machine: "laptop".into(),
+        session: path("codex-backup"),
+    }
+}
+fn goal() -> senate_core::handover::Goal {
+    senate_core::handover::Goal {
+        secretary: path(SECRETARY),
+        key: "ticket-1".into(),
+        goal: "review".into(),
+    }
+}
+#[tokio::test]
+async fn handover_is_one_question_with_a_durable_receipt() {
+    let rig = open(Arc::new(MemoryStore::new()), on()).await;
+    rig.prepare().await;
+    let c = at("alpha");
+    rig.seat(&c, "codex-backup").await;
+    let send = |goal| rig.desk.handover(outside(), c.clone(), goal);
+    let first = send(goal()).await.unwrap();
+    assert_eq!(first, send(goal()).await.unwrap());
+    assert!(
+        send(senate_core::handover::Goal {
+            goal: "changed".into(),
+            ..goal()
+        })
+        .await
+        .is_err()
+    );
+    let root = rig.store.get(&c, first.thread).await.unwrap().unwrap();
+    assert_eq!(root.kind, Kind::Question);
+    assert_eq!(root.to, vec![agent_addr(SECRETARY)]);
+    assert_eq!(root.from, agent_addr("codex-backup"));
+    assert_eq!(
+        root.meta[senate_core::handover::ROOT]["digest"],
+        first.digest
+    );
+    assert!(rig.roots(&c).await.is_empty());
+}

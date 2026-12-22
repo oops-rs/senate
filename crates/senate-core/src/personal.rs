@@ -230,6 +230,14 @@ pub trait DispatchCheck: Send + Sync {
 /// so a route here would answer to every node.
 #[async_trait]
 pub trait PersonalDesk: Send + Sync {
+    async fn handover(
+        &self,
+        _source: crate::handover::HandoverSource,
+        _committee: CommitteeId,
+        _goal: crate::handover::Goal,
+    ) -> Result<crate::handover::HandoverReceipt, PersonalError> {
+        Err(PersonalError::Refused("handover not supported".into()))
+    }
     /// Where the committee's log stands, for [`GrantBatch::seen`]. Read it
     /// before the chair.
     async fn position(&self, committee: &CommitteeId) -> Result<Seq, PersonalError>;

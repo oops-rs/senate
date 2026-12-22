@@ -4,6 +4,7 @@ pub mod api;
 pub mod brief_render;
 pub mod derived_ids;
 mod duty_guidance;
+pub mod handover;
 pub mod personal;
 mod rsvp_seat;
 pub mod secretary_dispatch;

@@ -441,7 +441,7 @@ fn bind_process(pid: u32) -> std::io::Result<BoundProcess> {
     BoundProcess::capture(kernel_process::inspect(pid)?.identity)
 }
 
-fn is_child(pid: u32, parent: &BoundProcess) -> bool {
+pub(crate) fn is_child(pid: u32, parent: &BoundProcess) -> bool {
     parent.live()
         && kernel_process::inspect(pid)
             .is_ok_and(|process| process.parent_pid == parent.pid && parent.contains(pid, 2))
