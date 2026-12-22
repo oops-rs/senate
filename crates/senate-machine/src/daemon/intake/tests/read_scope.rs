@@ -1,6 +1,9 @@
 use super::*;
 use crate::ipc::{ConferenceRequest as C, Request};
-use senate_core::{ConferenceSeatInput, Locator, Principal, RosterConfig, SeatedAgent};
+use senate_core::{
+    ConferenceSeatInput, ConferenceSummary, CreateConferenceRequest, Locator, Principal,
+    RosterConfig, SeatedAgent,
+};
 use senate_server::{Administration, Server, ServerConfig, TokenConfig};
 
 async fn fixture(
@@ -78,20 +81,35 @@ fn seats(project: CommitteeId) -> Vec<ConferenceSeatInput> {
     }]
 }
 
+fn review_of(
+    project: CommitteeId,
+    review: senate_core::conference::ConferenceReview,
+) -> CreateConferenceRequest {
+    CreateConferenceRequest {
+        topic: "review".into(),
+        seats: seats(project),
+        review,
+        profile: None,
+        linked_threads: vec![],
+        from: None,
+    }
+}
+
+fn convened(reply: Reply) -> Result<ConferenceSummary, IpcError> {
+    match reply.error {
+        Some(error) => Err(error),
+        None => {
+            serde_json::from_value(reply.result.unwrap_or_default()).map_err(IpcError::internal)
+        }
+    }
+}
+
 #[tokio::test]
 async fn conference_reads_follow_the_session() -> anyhow::Result<()> {
     let home = tempfile::tempdir()?;
     let (_server, s, owner, office, project) = fixture(home.path()).await?;
-    let room = s
-        .on_conference_convene(
-            &owner,
-            "review".into(),
-            seats(project.clone()),
-            vec![],
-            Default::default(),
-            None,
-        )
-        .await?;
+    let request = review_of(project.clone(), Default::default());
+    let room = convened(s.on_conference_convene(&owner, request, None).await)?;
     assert_eq!(room.origin.as_ref(), Some(&office));
     let mut chair = conference_session(home.path(), &"lead".parse()?, &project);
     chair.session_id = "lead".into();
@@ -224,18 +242,8 @@ async fn conference_reads_follow_the_session() -> anyhow::Result<()> {
         .is_ok()
     );
     assert!(s.on_conference_list(&session).await?.conferences.is_empty());
-    assert!(
-        s.on_conference_convene(
-            &owner,
-            "private".into(),
-            seats(project),
-            vec![],
-            Default::default(),
-            None
-        )
-        .await
-        .is_err()
-    );
+    let request = review_of(project, Default::default());
+    assert!(!s.on_conference_convene(&owner, request, None).await.ok);
     Ok(())
 }
 
@@ -295,17 +303,8 @@ async fn convening_needs_the_actual_origin() -> anyhow::Result<()> {
             owner.session_id = Some(row.session_id);
             review.origin = None;
         }
-        let err = s
-            .on_conference_convene(
-                &owner,
-                "review".into(),
-                seats(project.clone()),
-                vec![],
-                review.clone(),
-                None,
-            )
-            .await
-            .unwrap_err();
+        let request = review_of(project.clone(), review.clone());
+        let err = convened(s.on_conference_convene(&owner, request, None).await).unwrap_err();
         assert_eq!(
             err.code,
             if bound {
