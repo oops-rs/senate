@@ -66,7 +66,8 @@ impl Personal {
         }
         let h = Handover::new(source, &goal);
         let id = self.root_id(&committee, &h).await?;
-        let pending = Pending {
+        let mut pending = Pending {
+            batch: None,
             committee: committee.clone(),
             event: id.clone(),
             handover: h.clone(),
@@ -76,6 +77,10 @@ impl Personal {
             let _turn = self.turn.lock().await;
             let proof = pending.proof_key();
             let recorded = self.store.registry_value(&proof).await.map_err(stored)?;
+            if let Some(raw) = recorded.as_ref() {
+                let prior: Pending = decode(raw.clone())?;
+                pending.batch = prior.batch;
+            }
             if let Some(prior) = recorded.as_ref()
                 && prior != &encode(&pending)?
             {
@@ -90,7 +95,13 @@ impl Personal {
                 .map_err(stored)?
                 .is_none()
             {
-                self.authorized(&h).await?;
+                // A lost append may leave only the attribution. A retry must
+                // use that same batch, even if a later one names this source.
+                if recorded.is_some() && pending.batch.is_none() {
+                    return Err(denied());
+                }
+                let (_, batch) = self.authorized(&h, pending.batch.as_ref()).await?;
+                pending.batch = Some(batch);
                 let open = self
                     .store
                     .registry(&pending.prefix())
@@ -151,6 +162,8 @@ use senate_core::secretary_work::{
 
 #[derive(Serialize, Deserialize, PartialEq, Eq)]
 struct Choice {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    batch: Option<EventId>,
     root: EventId,
     review: Review,
     handover: Handover,
@@ -188,7 +201,11 @@ impl Personal {
     }
 
     // Decisions hold the desk turn. Reminder checks are advisory only.
-    async fn authorized(&self, h: &Handover) -> Result<SecretaryGrant, PersonalError> {
+    async fn authorized(
+        &self,
+        h: &Handover,
+        required: Option<&EventId>,
+    ) -> Result<(SecretaryGrant, EventId), PersonalError> {
         if !self.policy.enabled {
             return Err(PersonalError::Disabled);
         }
@@ -209,13 +226,14 @@ impl Personal {
             if grant.secretary == h.secretary
                 && grant.expires_at > Utc::now()
                 && let Some(mut line) = self.line(&grant.id).await?
+                && required.is_none_or(|id| id == &line.batch)
                 && line.line == LineState::Issued
                 && let Some(batch) = self.batch(&line.batch).await?
                 && batch.sources.contains(&h.source)
                 && batch.lines.contains(&grant)
                 && !self.chair_changed(&grant, &mut line).await?
             {
-                return Ok(grant);
+                return Ok((grant, line.batch));
             }
         }
         Err(denied())
@@ -254,21 +272,22 @@ impl Personal {
         {
             return Err(denied());
         }
-        let pending = Pending {
-            committee: review.committee.clone(),
-            event: root.id.clone(),
-            handover: h.clone(),
-        };
-        if self
-            .store
-            .registry_value(&pending.proof_key())
-            .await
-            .map_err(stored)?
-            != Some(encode(&pending)?)
+        let proof = format!("{PREFIX}handover:{}", root.id);
+        let pending: Pending = decode(
+            self.store
+                .registry_value(&proof)
+                .await
+                .map_err(stored)?
+                .ok_or_else(denied)?,
+        )?;
+        if pending.event != root.id
+            || pending.committee != review.committee
+            || pending.handover != h
         {
             return Err(denied());
         }
         Ok(Choice {
+            batch: pending.batch,
             root: root.id,
             review: review.clone(),
             handover: h,
@@ -283,7 +302,12 @@ impl Personal {
     ) -> Result<ReviewReceipt, PersonalError> {
         let turn = self.turn.lock().await;
         let choice = self.verify_root(&review, &actor).await?;
-        let grant = self.authorized(&choice.handover).await?;
+        let (grant, _) = self
+            .authorized(
+                &choice.handover,
+                Some(choice.batch.as_ref().ok_or_else(denied)?),
+            )
+            .await?;
         tokio::time::timeout(std::time::Duration::from_secs(2), check.before_send(&grant))
             .await
             .map_err(|_| denied())??;
@@ -385,6 +409,7 @@ impl Personal {
             .post_status(&choice, choice.answer(), state, text)
             .await?;
         let pending = Pending {
+            batch: choice.batch,
             committee: review.committee,
             event: choice.root,
             handover: choice.handover,
@@ -469,7 +494,7 @@ impl Personal {
             ),
             Err(PersonalError::Refused(_))
                 if matches!(
-                    self.authorized(&choice.handover).await,
+                    self.authorized(&choice.handover, None).await,
                     Err(PersonalError::Refused(_))
                 ) =>
             {
@@ -530,6 +555,9 @@ impl Personal {
 
 #[derive(Serialize, Deserialize)]
 struct Pending {
+    // A pre-batch record can never authorize a new decision.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    batch: Option<EventId>,
     committee: CommitteeId,
     event: EventId,
     handover: Handover,
@@ -611,7 +639,11 @@ impl Personal {
             action: Decision::Accept,
         };
         let choice = self.verify_root(&review, &reply.reminder.to).await?;
-        self.authorized(&choice.handover).await?;
+        self.authorized(
+            &choice.handover,
+            Some(choice.batch.as_ref().ok_or_else(denied)?),
+        )
+        .await?;
         Ok(choice)
     }
     pub(super) async fn delivered(&self, reply: &PersonalReply) -> Result<(), PersonalError> {

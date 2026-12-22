@@ -2224,3 +2224,68 @@ async fn handover_expiry_and_revocation_refuse_new_decisions() {
         );
     }
 }
+
+async fn replacement(rig: &Rig) -> SecretaryGrant {
+    let grant = line("beta", 3, 0);
+    let mut terms = batch([grant.clone()]);
+    terms.sources.push(outside());
+    rig.desk.issue(terms).await.unwrap();
+    grant
+}
+
+#[tokio::test]
+async fn handover_replacement_batch_never_revives_an_old_goal() {
+    let rig = open(Arc::new(MemoryStore::new()), on()).await;
+    let (grant, review) = requested(&rig).await;
+    let actor = path(SECRETARY);
+    let offered = || rig.desk.replies(std::slice::from_ref(&actor));
+    assert_eq!(offered().await.unwrap().len(), 1);
+    rig.desk.revoke(&grant.id).await.unwrap();
+    let second = replacement(&rig).await;
+    assert!(offered().await.unwrap().is_empty());
+    assert!(
+        rig.desk
+            .review(&actor, review.clone(), Arc::new(Allow))
+            .await
+            .is_err()
+    );
+    let mut next = goal();
+    assert_eq!(
+        rig.desk
+            .handover(outside(), at("alpha"), next.clone())
+            .await
+            .unwrap()
+            .thread,
+        review.thread
+    );
+    next.key = "new goal".into();
+    let new = rig
+        .desk
+        .handover(outside(), at("alpha"), next)
+        .await
+        .unwrap();
+    let offers = offered().await.unwrap();
+    assert_eq!(offers.len(), 1);
+    assert_eq!(offers[0].root, new.thread);
+    let accepted = rig
+        .desk
+        .review(
+            &actor,
+            Review {
+                thread: new.thread,
+                digest: new.digest,
+                ..review
+            },
+            Arc::new(Allow),
+        )
+        .await
+        .unwrap();
+    rig.desk.revoke(&second.id).await.unwrap();
+    let current = replacement(&rig).await;
+    let mut op = intent(&current, "review");
+    op.item = accepted.item.unwrap();
+    rig.desk
+        .dispatch(&actor, op, Arc::new(Allow))
+        .await
+        .unwrap();
+}
