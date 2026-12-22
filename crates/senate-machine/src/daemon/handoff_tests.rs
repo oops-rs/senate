@@ -154,6 +154,25 @@ async fn handoff_restart_and_repeated_accept() {
         .await
         .unwrap();
     assert_eq!(accepted.seq, again.seq);
+    let received = s
+        .on_inbox(&caller("next"), None, None, false)
+        .await
+        .unwrap();
+    assert!(received.handoffs.is_empty());
+    assert!(received.threads.iter().any(|t| t.root == root));
+    let inbox = s
+        .on_inbox(&caller("lead"), None, None, false)
+        .await
+        .unwrap();
+    assert!(
+        inbox
+            .handoffs
+            .iter()
+            .any(|(r, h)| *r == posted.seq && h.accepted.is_some())
+    );
+    let later = (chrono::Utc::now() + chrono::TimeDelta::hours(1)).timestamp();
+    let expired = s.api.inbox_page(&here(), later).await.unwrap();
+    assert!(expired.handoffs.is_empty());
     assert!(
         s.on_chair_handoff(&caller("next"), root, Some("late"))
             .await
@@ -468,11 +487,12 @@ async fn handoff_replay_sender_only_then_finish_once_and_refuse() {
         assert_eq!(info.lapsed, Some(HandoffLapse::Closed));
         assert_eq!(info.refusal.as_deref(), Some("too busy"));
         let inbox = s.on_inbox(&caller(who), None, None, false).await.unwrap();
-        assert!(
+        assert_eq!(
             inbox
                 .handoffs
                 .iter()
-                .any(|(r, h)| *r == n && h.refusal.is_some())
+                .any(|(r, h)| *r == n && h.refusal.is_some()),
+            who == "lead"
         );
     }
     server.shutdown().await.unwrap();
@@ -506,6 +526,16 @@ async fn handoff_local_secretary_and_replaced_chair() {
     )
     .await
     .unwrap();
+    let outcomes = s
+        .on_inbox(&caller("worker"), None, None, false)
+        .await
+        .unwrap();
+    assert!(
+        outcomes
+            .handoffs
+            .iter()
+            .any(|(seq, h)| *seq == root && h.lapsed.is_some())
+    );
     let state = s
         .on_thread(&caller("worker"), None, root, false)
         .await
@@ -625,4 +655,83 @@ async fn handoff_refusal_distinguishes_a_failed_return_from_a_failed_close() {
         "{error:?}"
     );
     server.shutdown().await.unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn handoff_history_keeps_inbox_and_status_calls_bounded() -> anyhow::Result<()> {
+    use senate_log::LogStore;
+    let dir = crate::testenv::short_tempdir()?;
+    let store = Arc::new(senate_log::MemoryStore::new());
+    let (server, front) = rig(dir.path(), store.clone()).await;
+    chairs(&front, dir.path()).await;
+    cover(&server, vec![here(), there()]).await;
+    let local = super::roles::SendMessage {
+        to: vec![Address::Chair],
+        at: None,
+        ..ask("local-template")
+    };
+    let first = front
+        .primary()
+        .on_send(&caller("worker"), local)
+        .await?
+        .posted;
+    let template = store.get(&here(), first.seq).await?.unwrap();
+    drop(front);
+    server.shutdown().await?;
+    // Replay a busy committee without making thousands of transport calls
+    // while building the fixture. Include more than two former 128-root batches.
+    for i in 0..2500 {
+        let mut event = NewEvent::new(
+            here(),
+            Kind::Request,
+            template.from.clone(),
+            format!("past {i}"),
+        )
+        .to(Address::senator(&seat("lead")));
+        if i < 320 {
+            event.meta = template.meta.clone();
+        }
+        let root = store.append(event).await?.event.seq;
+        let closed = senate_core::StatusPayload::new(senate_core::StatusState::Archived);
+        store
+            .append(
+                NewEvent::new(here(), Kind::Status, Address::senator(&seat("lead")), "")
+                    .in_thread(root)
+                    .with_meta(meta::STATUS, closed.value()),
+            )
+            .await?;
+    }
+    let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (server, front) =
+        super::appointed_tests::rig_counted(dir.path(), store, reads.clone(), "alice", false).await;
+    let front = Arc::new(front);
+    let s = front.primary();
+    s.verified_chair_info(&here()).await?;
+    let sent = s.on_send(&caller("lead"), ask("current")).await?.posted;
+    reads.store(0, Ordering::SeqCst);
+    let inbox = s.on_inbox(&caller("lead"), None, None, false).await?;
+    let calls = reads.swap(0, Ordering::SeqCst);
+    assert!(inbox.handoffs.iter().any(|(r, _)| *r == sent.seq));
+    assert!(inbox.handoffs.iter().any(|(r, _)| *r == first.seq));
+    assert_eq!(inbox.handoffs.len(), 2);
+    assert!(calls <= 3, "{calls} server calls for inbox");
+    let paths = crate::paths::Paths::new(dir.path());
+    let listener = crate::local::Listener::bind(paths.socket())?;
+    let (stop, rx) = tokio::sync::watch::channel(false);
+    let task = tokio::spawn(super::serve_ipc(front.clone(), listener, rx));
+    let view = crate::status::collect_for(&paths, Some(&here())).await?;
+    let calls = reads.load(Ordering::SeqCst);
+    let roles = view.roles.unwrap();
+    assert!(
+        roles
+            .chairs
+            .iter()
+            .any(|c| c.committee == here() && c.handoffs.iter().any(|(r, _)| *r == sent.seq))
+    );
+    assert!(calls <= 4, "{calls} server calls for status");
+    stop.send(true)?;
+    task.await?;
+    server.shutdown().await?;
+    Ok(())
 }

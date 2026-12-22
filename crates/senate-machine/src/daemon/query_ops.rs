@@ -184,7 +184,21 @@ impl Shared {
             }
             (None, None) => self.agents_on(&committee),
         };
-        let mut page = api.threads(&committee, None).await.map_err(server_error)?;
+        let page = if self.machines.require_appointed.load(Ordering::SeqCst) {
+            let since = (chrono::Utc::now() - chrono::TimeDelta::hours(24)).timestamp();
+            api.inbox_page(&committee, since)
+                .await
+                .map_err(server_error)?
+        } else {
+            senate_core::api::InboxPage {
+                threads: api
+                    .threads(&committee, None)
+                    .await
+                    .map_err(server_error)?
+                    .threads,
+                handoffs: Vec::new(),
+            }
+        };
         let person = &self.config.person;
         let chairs = for_person
             && self
@@ -211,69 +225,22 @@ impl Shared {
             seen,
             at_desk: Vec::new(),
         };
-        if self
-            .machines
-            .require_appointed
-            .load(std::sync::atomic::Ordering::SeqCst)
-        {
-            // Sending receipts have no local recipient, so SINS puts them
-            // on the discussion board, outside the ordinary task inbox.
-            let mut before = None;
-            let mut sent = Vec::new();
-            loop {
-                let board = api
-                    .thread_page(
-                        &reply.committee,
-                        senate_core::api::ThreadsQuery {
-                            include_discussions: true,
-                            include_archived: true,
-                            before,
-                            limit: Some(101),
-                            ..Default::default()
-                        },
-                    )
-                    .await
-                    .map_err(server_error)?;
-                let next = board.threads.last().map(|t| t.updated);
-                let more = board.threads.len() == 101 && next != before;
-                sent.extend(board.threads.into_iter().filter(|t| {
-                    t.kind == Kind::Request
-                        && t.to.is_empty()
-                        && (for_person
-                            || reply.agents.iter().any(|a| t.from.as_senator() == Some(a)))
-                }));
-                if !more {
-                    break;
+        let mut states: std::collections::BTreeMap<_, _> = page.handoffs.into_iter().collect();
+        let mut suppressed = std::collections::BTreeSet::new();
+        for t in &page.threads {
+            if let Some(info) = states.remove(&t.root) {
+                let waiting = info.accepted.is_none() && info.lapsed.is_none();
+                if for_person
+                    || reply
+                        .agents
+                        .iter()
+                        .any(|a| t.from.as_senator() == Some(a) || waiting && t.is_for(a))
+                {
+                    reply.handoffs.push((t.root, info));
+                } else if !waiting && info.accepted.is_none() {
+                    suppressed.insert(t.root);
                 }
-                before = next;
             }
-            let candidates: Vec<_> = page
-                .threads
-                .iter()
-                .chain(&sent)
-                .filter(|t| {
-                    t.kind == senate_core::Kind::Request
-                        && (for_person
-                            || reply
-                                .agents
-                                .iter()
-                                .any(|a| t.is_for(a) || t.from.as_senator() == Some(a)))
-                })
-                .map(|t| t.root)
-                .collect();
-            reply.handoffs = api
-                .handoffs(&reply.committee, &candidates)
-                .await
-                .map_err(server_error)?;
-            let known: std::collections::BTreeSet<_> =
-                page.threads.iter().map(|t| t.root).collect();
-            let receipts: std::collections::BTreeSet<_> =
-                reply.handoffs.iter().map(|(r, _)| *r).collect();
-            page.threads.extend(
-                sent.into_iter()
-                    .filter(|t| receipts.contains(&t.root) && !known.contains(&t.root)),
-            );
-            page.threads.sort_by_key(|t| (t.since, t.root));
         }
         let roots: std::collections::BTreeSet<_> = reply.handoffs.iter().map(|(r, _)| *r).collect();
         let handed = |t: &senate_core::ThreadSummary| roots.contains(&t.root);
@@ -285,7 +252,10 @@ impl Shared {
         let mut threads: Vec<_> = page
             .threads
             .into_iter()
-            .filter(|t| handed(t) || t.state != senate_core::StatusState::Archived)
+            .filter(|t| {
+                !suppressed.contains(&t.root)
+                    && (handed(t) || t.state != senate_core::StatusState::Archived)
+            })
             .filter(|t| {
                 handed(t)
                     || reply.agents.iter().any(|a| t.is_for(a))

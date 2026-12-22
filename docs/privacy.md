@@ -266,7 +266,9 @@ The configured Senate server receives the request through the existing
 authenticated event path. A direct request records a receipt on the sending
 committee and a copy including its text and origin on the receiving committee.
 The daemon reads delivery, acceptance and lapse information for thread
-numbers using `POST /v1/committees/{committee}/handoffs`. A decision sends
+numbers using `POST /v1/committees/{committee}/handoffs`. Inbox and status
+send the cutoff time for recent decisions to
+`POST /v1/committees/{committee}/handoffs/inbox`. A decision sends
 the receiving thread number, chair identity and any refusal reason to
 `POST /v1/committees/{committee}/handoffs/decide`. Refusal closes the
 receiving copy and sends the reason back in the original thread. Both use the same

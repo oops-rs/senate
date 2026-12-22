@@ -17,6 +17,13 @@ impl std::ops::Deref for HandoffView {
     }
 }
 
+/// Ordinary tasks and the waiting or recently decided requests visible alongside them.
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+pub struct InboxPage {
+    pub threads: Vec<crate::ThreadSummary>,
+    pub handoffs: Vec<(Seq, HandoffView)>,
+}
+
 /// Set by the node relay. Presence can only restrict a request.
 pub const NODE_RELAY_HEADER: &str = "x-senate-node-relay";
 

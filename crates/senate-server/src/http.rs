@@ -177,6 +177,10 @@ pub(crate) fn router(state: AppState) -> Router {
         .route("/v1/committees/{committee}/memory", get(memory))
         .route("/v1/committees/{committee}/handoffs", post(handoffs))
         .route(
+            "/v1/committees/{committee}/handoffs/inbox",
+            post(handoff_inbox),
+        )
+        .route(
             "/v1/committees/{committee}/handoffs/decide",
             post(decide_handoff),
         )
@@ -542,42 +546,156 @@ async fn handoffs(
         )
         .await?
         {
-            // Read only the same committee after ReadHandoff checked access.
-            let mut refusal = None;
-            if info.accepted.is_none() && info.lapsed.is_some() {
-                let events = state
-                    .store
-                    .thread(&committee, root)
-                    .await
-                    .map_err(|e| ApiFailure::new(500u16, "store", e.to_string()))?;
-                let id = decision_id(&committee, root, "refuse");
-                for event in events {
-                    if event.id == id
-                        && event.from.as_senator() == Some(&info.chair)
-                        && let Some(status) = sins::StatusPayload::of(&event)
-                        && status.state == sins::StatusState::Archived
-                    {
-                        refusal = status.reason;
-                        break;
-                    }
-                    if event.kind == sins::Kind::Answer
-                        && event.is_chair_discussion()
-                        && event.from == sins::Address::Committee
-                        && event
-                            .on_behalf_of
-                            .as_ref()
-                            .and_then(sins::Address::as_senator)
-                            == Some(&info.chair)
-                        && let Some(reason) = event.body.strip_prefix(REFUSAL)
-                    {
-                        refusal = Some(reason.to_owned());
-                    }
-                }
-            }
-            found.push((root, senate_core::api::HandoffView { info, refusal }));
+            found.push((root, handoff_view(&state, &committee, root, info).await?));
         }
     }
     Ok(Json(found))
+}
+
+async fn handoff_view(
+    state: &AppState,
+    committee: &CommitteeId,
+    root: Seq,
+    info: sins::api::HandoffInfo,
+) -> Result<senate_core::api::HandoffView, ApiFailure> {
+    // Read only the same committee after ReadHandoff checked access.
+    let mut refusal = None;
+    if info.accepted.is_none() && info.lapsed.is_some() {
+        let events = state
+            .store
+            .thread(committee, root)
+            .await
+            .map_err(|e| ApiFailure::new(500u16, "store", e.to_string()))?;
+        let id = decision_id(committee, root, "refuse");
+        for event in events {
+            if event.id == id
+                && event.from.as_senator() == Some(&info.chair)
+                && let Some(status) = sins::StatusPayload::of(&event)
+                && status.state == sins::StatusState::Archived
+            {
+                refusal = status.reason;
+                break;
+            }
+            if event.kind == sins::Kind::Answer
+                && event.is_chair_discussion()
+                && event.from == sins::Address::Committee
+                && event
+                    .on_behalf_of
+                    .as_ref()
+                    .and_then(sins::Address::as_senator)
+                    == Some(&info.chair)
+                && let Some(reason) = event.body.strip_prefix(REFUSAL)
+            {
+                refusal = Some(reason.to_owned());
+            }
+        }
+    }
+    Ok(senate_core::api::HandoffView { info, refusal })
+}
+
+async fn handoff_inbox(
+    State(state): State<AppState>,
+    person: Person,
+    caller: CallerCommittee,
+    path: Result<Path<String>, PathRejection>,
+    body: Result<Json<i64>, JsonRejection>,
+) -> Result<Json<senate_core::api::InboxPage>, ApiFailure> {
+    let committee = committee_path(path)?;
+    let since = json_body(body)?;
+    let page = crate::ops::threads(
+        &state,
+        &person,
+        caller.0.as_ref(),
+        committee.clone(),
+        Ok(Default::default()),
+    )
+    .await?;
+    waiting_and_recent(
+        &state,
+        &person,
+        caller.0.as_ref(),
+        committee,
+        page.threads,
+        since,
+    )
+    .await
+    .map(Json)
+}
+
+async fn waiting_and_recent(
+    state: &AppState,
+    person: &Person,
+    caller: Option<&CommitteeId>,
+    committee: CommitteeId,
+    mut threads: Vec<sins::ThreadSummary>,
+    since: i64,
+) -> Result<senate_core::api::InboxPage, ApiFailure> {
+    // Temporary until SINS indexes both directions and outcome times. Received
+    // roots come from ordinary tasks. Sending receipts can only be found on
+    // the newest discussion page, with last activity as a proxy for lapse time.
+    let recent = crate::ops::threads(
+        state,
+        person,
+        caller,
+        committee.clone(),
+        Ok(ThreadsQuery {
+            include_discussions: true,
+            include_archived: true,
+            limit: Some(101),
+            ..Default::default()
+        }),
+    )
+    .await?;
+    let mut handoffs = Vec::new();
+    threads.retain(|t| t.state != sins::StatusState::Archived);
+    let mut tasks: std::collections::BTreeMap<_, _> =
+        threads.into_iter().map(|t| (t.root, t)).collect();
+    for thread in recent.threads {
+        if thread.kind == sins::Kind::Request
+            && thread.from.as_senator().is_some()
+            && (thread.to.is_empty() || thread.state == sins::StatusState::Archived)
+        {
+            tasks.entry(thread.root).or_insert(thread);
+        }
+    }
+    let mut threads = Vec::new();
+    for (root, thread) in tasks {
+        let ordinary = !thread.to.is_empty() && thread.state != sins::StatusState::Archived;
+        if thread.kind == sins::Kind::Request
+            && let Some(info) = procedure::invoke(
+                state,
+                person,
+                caller,
+                sins::engine::procedure::ReadHandoff(committee.clone(), root),
+            )
+            .await?
+        {
+            let decided = info.accepted.or_else(|| {
+                info.lapsed.map(|_| {
+                    thread
+                        .activity
+                        .as_ref()
+                        .map_or(thread.since_ts, |a| a.last_at)
+                })
+            });
+            if decided.is_none()
+                || (thread.from.as_senator().is_some()
+                    && decided.is_some_and(|at| at.timestamp() >= since))
+            {
+                handoffs.push((root, handoff_view(state, &committee, root, info).await?));
+                threads.push(thread);
+                continue;
+            }
+            if info.accepted.is_none() {
+                continue;
+            }
+        }
+        if ordinary {
+            threads.push(thread);
+        }
+    }
+    threads.sort_by_key(|t| (t.since, t.root));
+    Ok(senate_core::api::InboxPage { threads, handoffs })
 }
 
 const REFUSAL: &str = "Request refused / 已拒绝 · ";
