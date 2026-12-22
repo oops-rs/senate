@@ -2392,7 +2392,12 @@ async fn single_task_approval_from_mac_paired_app_and_compute_node() -> anyhow::
             .unwrap()
             .set_chair(&project(), agent("next"))
             .await?;
-        for (machine, remote) in [(&hub, false), (&hub, true), (&node, false)] {
+        for (machine, remote, cli) in [
+            (&hub, false, false),
+            (&hub, true, false),
+            (&node, false, false),
+            (&hub, false, true),
+        ] {
             let root = hub.primary().api.append(&assignment()).await?.event;
             let request = |thread, reviewed| Request::ThreadMutate {
                 reviewed,
@@ -2403,7 +2408,9 @@ async fn single_task_approval_from_mac_paired_app_and_compute_node() -> anyhow::
                 operation: senate_core::api::ThreadOperation::Authorize { refuse: false },
             };
             let send = |request| async move {
-                if remote {
+                if cli {
+                    Box::pin(machine.dispatch_authorized(request)).await
+                } else if remote {
                     Box::pin(machine.remote_app_call(request, true, "paired")).await
                 } else {
                     let confirmed = machine.app_confirmations.accept_signed_app(request);

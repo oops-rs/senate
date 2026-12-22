@@ -31,6 +31,7 @@ mod continuity;
 mod criteria;
 mod decisions;
 
+mod agent_routing;
 mod desk_change;
 mod english;
 mod example_configs;

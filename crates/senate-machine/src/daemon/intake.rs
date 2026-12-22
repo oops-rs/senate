@@ -1572,6 +1572,7 @@ impl Shared {
 
 #[cfg(test)]
 pub(super) mod tests {
+    mod personal_replies;
     mod read_scope;
     use super::super::delivery::{DIALOGUE_HOLD_CAP, DIALOGUE_QUIET, DIALOGUE_TYPING};
     use super::*;

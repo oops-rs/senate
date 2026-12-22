@@ -2561,6 +2561,22 @@ async fn the_person_authorizes_or_refuses_a_pending_request_once() {
     assert_eq!(request.scope, "Write the CSV exporter");
     assert_eq!(request.requester, "[senator::lead]");
     assert_eq!(request.destination, "[senator::codex]");
+    assert_eq!(
+        request.reviewed.event,
+        world.lock().unwrap().execution[&300][0].id.to_string()
+    );
+    assert_eq!(request.reviewed.chair, None);
+    let missing = core
+        .decide_execution(
+            committee.clone(),
+            300,
+            core.new_desk_action_id(),
+            false,
+            None,
+            false,
+        )
+        .await;
+    assert!(matches!(missing, Err(CoreError::Stale { .. })));
     let parent = request.parent.expect("its typed parent record");
     assert_eq!(parent.seq, 280);
     assert_eq!(parent.scope, "refund-export/csv");

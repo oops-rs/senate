@@ -85,7 +85,9 @@ async fn client(
         }
         let mut last = None;
         let mut responses = replies;
-        if frames.is_empty() && matches!(args.first(), Some(&"ask" | &"thread")) {
+        if args.starts_with(&["thread", "authorize"]) {
+            responses.insert(0, json!({"ok":true,"result":null}));
+        } else if frames.is_empty() && matches!(args.first(), Some(&"ask" | &"thread")) {
             responses.insert(0,json!({"ok":true,"result":{"session_id":"external","senator":"claude-external","committee":"alpha"}}));
         }
         for reply in responses {
@@ -96,7 +98,15 @@ async fn client(
                 .await
                 .unwrap();
             let request: Value = serde_json::from_str(&line).unwrap();
-            if request["op"] != "caller_session" && request["op"] != "ping" {
+            if request["op"] == "thread" {
+                assert!(request.get("mark_seen").is_none());
+                last = Some(reply["result"]["events"][0].clone());
+            } else if request["op"] == "thread_mutate" {
+                let shown = last.take().unwrap();
+                assert_eq!(request["reviewed"]["event"], shown["id"]);
+                assert_eq!(request["reviewed"]["chair"], "lead");
+                assert_eq!(request["thread"], shown["seq"]);
+            } else if request["op"] != "caller_session" && request["op"] != "ping" {
                 if request["op"] == "conference" {
                     assert_eq!(request["do"], "convene_by_key");
                 }
@@ -235,5 +245,33 @@ async fn a_refused_repeat_never_hides_a_secretary_write_that_may_be_recorded() {
                 "{args}: {text}"
             );
         }
+    }
+}
+
+#[tokio::test]
+async fn cli_approval_forwards_the_reviewed_root_and_chair_and_reports_staleness() {
+    use senate_core::{Address, Kind, NewEvent, Seq};
+    let lead = Address::senator(&"lead".parse().unwrap());
+    let root = NewEvent::new(
+        "alpha".parse().unwrap(),
+        Kind::Request,
+        lead.clone(),
+        "review ".repeat(30),
+    )
+    .to(lead)
+    .into_event(Seq(4), chrono::Utc::now());
+    let (code, text) = client(
+        &["thread", "authorize", "4", "--committee", "alpha"],
+        None,
+        "en",
+        vec![
+            json!({"ok":true,"result":{"committee":"alpha","root":4,"events":[root]}}),
+            refusal("confirmation_stale", "Review again"),
+        ],
+    )
+    .await;
+    assert_ne!(code, 0);
+    for expected in ["Review again", "lead", "truncated"] {
+        assert!(text.contains(expected), "{text}");
     }
 }
