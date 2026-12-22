@@ -57,7 +57,22 @@ async fn rig_counted(
             .unwrap();
     let routes = server.local_bridge.clone().unwrap();
     let desk = routes.personal().unwrap().clone();
+    let fail_once = AtomicBool::new(true);
     let local: crate::client::LocalTransport = Arc::new(move |request| {
+        if request
+            .body()
+            .and_then(|b| b.as_bytes())
+            .is_some_and(|b| String::from_utf8_lossy(b).contains("fixture-first-task"))
+            && fail_once.swap(false, Ordering::SeqCst)
+        {
+            return Box::pin(async {
+                Ok(http::Response::builder()
+                    .status(503)
+                    .body(String::new())
+                    .unwrap()
+                    .into())
+            });
+        }
         if request.method().as_str() == "GET" {
             reads.fetch_add(1, Ordering::SeqCst);
         }
@@ -336,7 +351,10 @@ async fn appointed_review_must_not_overwrite_a_later_change() {
     let reviewed = appointment_request(shared, "lead").await;
     appoint(shared, "next").await;
     let _guard = shared.chair_change(&project()).await;
-    assert!(shared.appoint_confirmed(reviewed).await.is_err());
+    assert_eq!(
+        shared.appoint_confirmed(reviewed).await.unwrap_err().code,
+        senate_core::api::code::STATE_CHANGED
+    );
     assert_eq!(
         shared.verified_chair_info(&project()).await.unwrap().chair,
         Some(agent("next"))
@@ -427,10 +445,20 @@ async fn appointed_host_launch_and_two_followups_need_no_person() -> anyhow::Res
         cwd: repo.into(),
         chair: false,
         secretary: false,
-        prompt: Some("first".into()),
+        prompt: Some("fixture-first-task".into()),
         model: Default::default(),
     };
     let id = ipc::new_spawn_attempt_id();
+    let failed = shared
+        .on_spawn_attempt(&selector, Some(&caller("lead")), input.clone(), &id)
+        .await
+        .unwrap_err();
+    assert!(
+        failed.message.contains("started, but its prompt"),
+        "{failed:?}"
+    );
+    let pending: serde_json::Value =
+        serde_json::from_str(&shared.store.spawn_attempt(&id)?.unwrap())?;
     let reply = shared
         .on_spawn_attempt(&selector, Some(&caller("lead")), input.clone(), &id)
         .await?;
@@ -441,6 +469,25 @@ async fn appointed_host_launch_and_two_followups_need_no_person() -> anyhow::Res
             .as_ref(),
         Some(&term)
     );
+    assert_eq!(pending["phase"]["Created"]["session_id"], reply.session_id);
+    assert_eq!(
+        pending["task"],
+        serde_json::json!(shared.fetch_event(&c, reply.request.unwrap()).await?.id)
+    );
+    // Crash after posting but before saving the first task receipt.
+    let saved = shared.store.spawn_attempt(&id)?.unwrap();
+    let mut pending: serde_json::Value = serde_json::from_str(&saved)?;
+    pending["phase"]["Created"]["request"] = serde_json::Value::Null;
+    assert!(
+        shared
+            .store
+            .advance_spawn_attempt(&id, &saved, &pending.to_string())?
+    );
+    let repeated = shared
+        .on_spawn_attempt(&selector, Some(&caller("lead")), input.clone(), &id)
+        .await?;
+    assert_eq!(repeated.session_id, reply.session_id);
+    assert_eq!(repeated.request, reply.request);
     let chair_selector = SessionSelector {
         session_id: Some("lead".into()),
         claude_pid: None,
@@ -491,12 +538,24 @@ async fn appointed_host_launch_and_two_followups_need_no_person() -> anyhow::Res
         ));
     }
     appoint(shared, "next").await;
-    appoint(shared, "lead").await;
+    let returned = appoint(shared, "lead").await;
+    let late = shared.on_ask(&chair_selector, followup("late")).await?;
+    assert_eq!(
+        senate_core::delegation::grant_id(&shared.fetch_event(&c, late.seq).await?),
+        Some(returned)
+    );
+    let original = shared.fetch_event(&c, reply.request.unwrap()).await?;
     assert!(
-        shared
-            .on_ask(&chair_selector, followup("late"))
-            .await
-            .is_err()
+        !shared
+            .api
+            .delegation(&c, reply.request.unwrap())
+            .await?
+            .is_some_and(|permit| permit.allows(
+                &original,
+                &reply.senator,
+                &shared.config.person,
+                chrono::Utc::now()
+            ))
     );
     assert!(
         shared
@@ -525,6 +584,9 @@ async fn appointed_review_blocks_old_clients_and_skips_changed_chairs() {
             .unwrap()
     };
     set("lead").await;
+    let off = shared.roles_now();
+    let before = serde_json::to_value(&off).unwrap();
+    assert!(before["chairs"][0].get("appointed_authority").is_none());
     let request = Request::Personal(ipc::PersonalRequest::EnableChairs {
         reviewed: front.chair_review().await.unwrap(),
     });
@@ -570,12 +632,10 @@ async fn appointed_pending_checks_observe_replacement_return_and_removal() {
         let reopened = crate::state::Store::open(&Paths::new(dir.path()).state_db()).unwrap();
         let restored = reopened.worker_term(change, &c, &agent("worker")).unwrap();
         assert_eq!(restored.as_ref(), Some(&term));
-        let mut restart = Box::pin(shared.check_appointment(&c, restored.as_ref()));
-        assert!(futures::poll!(&mut restart).is_pending());
+        // Only launches requested by a chair wait for the chair lock.
         let mut dispatch = Box::pin(shared.check_appointment(&c, Some(&term)));
-        let mut wake = Box::pin(shared.check_appointment(&c, saved.as_ref()));
         assert!(futures::poll!(&mut dispatch).is_pending());
-        assert!(futures::poll!(&mut wake).is_pending());
+        assert_eq!(saved, restored);
         assert!(shared.check_appointment(&c, None).await.unwrap().is_none());
         if change == "removal" {
             shared
@@ -606,9 +666,23 @@ async fn appointed_pending_checks_observe_replacement_return_and_removal() {
             }
         }
         drop(lock);
-        assert!(restart.await.is_err());
         assert!(dispatch.await.is_err());
-        assert!(wake.await.is_err());
+        // A person or a message with its own permit does not inherit
+        // the worker's historical term after a restart.
+        assert!(shared.check_appointment(&c, None).await.unwrap().is_none());
+        let now = shared.verified_chair_info(&c).await.unwrap();
+        if let Some(active) = now.appointment() {
+            assert_ne!(active.id, term);
+            assert!(
+                shared
+                    .check_appointment(&c, Some(&active.id))
+                    .await
+                    .unwrap()
+                    .is_some()
+            );
+        } else {
+            assert_eq!(change, "removal");
+        }
     }
     server.shutdown().await.unwrap();
 }
@@ -616,6 +690,82 @@ async fn appointed_pending_checks_observe_replacement_return_and_removal() {
 #[cfg(unix)]
 #[tokio::test]
 async fn appointed_prompt_is_bound_to_the_launch_and_exact_wait() -> anyhow::Result<()> {
+    exercise_prompt(false, false, false).await
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn appointed_prompt_successor() -> anyhow::Result<()> {
+    exercise_prompt(false, false, true).await
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn appointed_prompt_worker_on_node() -> anyhow::Result<()> {
+    exercise_prompt(false, true, false).await
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn appointed_prompt_chair_on_node() -> anyhow::Result<()> {
+    exercise_prompt(true, false, false).await
+}
+
+#[cfg(unix)]
+async fn paired(
+    server: &senate_server::Running,
+    front: Arc<Front>,
+    dir: &std::path::Path,
+) -> anyhow::Result<(Arc<Front>, watch::Sender<bool>)> {
+    use crate::remote::{Client, Scopes, Service, node::NodeConnector};
+    let (service, listener) = Service::for_test(&dir.join("tls")).await?;
+    let (_, credentials) = service.grant_for_test(
+        "laptop",
+        Scopes {
+            node: true,
+            ..Default::default()
+        },
+    )?;
+    let client = Client::from_credentials(&credentials)?;
+    let link = Arc::new(super::node_mode::HubLink::new(
+        "studio".into(),
+        client.clone(),
+    ));
+    let routes = server.local_bridge.clone().unwrap();
+    let local: crate::client::LocalTransport = Arc::new(move |request| {
+        let routes = routes.clone();
+        Box::pin(async move { routes.send(request).await })
+    });
+    let mut laptop = test_front_configured(&dir.join("node"), "laptop", Some(local), |_, cfg| {
+        cfg.token.clear()
+    })
+    .await;
+    laptop.hub = Some(link.clone());
+    let laptop = Arc::new(laptop);
+    let (stop, shutdown) = watch::channel(false);
+    tokio::spawn(service.serve(listener, front, shutdown.clone()));
+    let handler = Arc::new(super::node_mode::FrontNode::new(
+        laptop.clone(),
+        "studio".into(),
+    ));
+    let connector = NodeConnector::new(client, handler).with_status(link.connected.clone());
+    tokio::spawn(connector.run(shutdown));
+    tokio::time::timeout(Duration::from_secs(6), async {
+        while !link.online() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await?;
+    laptop.primary().verified_me().await?;
+    Ok((laptop, stop))
+}
+
+#[cfg(unix)]
+async fn exercise_prompt(
+    chair_remote: bool,
+    worker_remote: bool,
+    successor: bool,
+) -> anyhow::Result<()> {
     use crate::approvals::{AcpRequest, Decision};
     use crate::delivery::acp::{Receipt, SocketRequest, write_json};
     use crate::state::{HostedRegistration, SessionUpsert};
@@ -624,6 +774,29 @@ async fn appointed_prompt_is_bound_to_the_launch_and_exact_wait() -> anyhow::Res
     let shared = front.primary();
     enable(&front).await;
     let term = appoint(shared, "lead").await;
+    let chair = if successor {
+        appoint(shared, "next").await;
+        "next"
+    } else {
+        "lead"
+    };
+    let front = Arc::new(front);
+    let pair = if chair_remote || worker_remote {
+        Some(paired(&server, front.clone(), dir.path()).await?)
+    } else {
+        None
+    };
+    let source = if chair_remote {
+        &pair.as_ref().unwrap().0
+    } else {
+        &front
+    };
+    let target = if worker_remote {
+        &pair.as_ref().unwrap().0
+    } else {
+        &front
+    };
+    let shared = target.primary();
     let c = project();
     let socket = dir.path().join("prompt.sock");
     let listener = tokio::net::UnixListener::bind(&socket)?;
@@ -642,23 +815,39 @@ async fn appointed_prompt_is_bound_to_the_launch_and_exact_wait() -> anyhow::Res
         agent: agent(name),
         agent_source: crate::agent::AgentSource::Session,
     };
-    shared
+    source
+        .primary()
         .store
-        .upsert_session(&upsert("lead", "lead", Runtime::Claude))?;
-    shared.store.join_session("lead", &c)?;
+        .upsert_session(&upsert("lead", chair, Runtime::Claude))?;
+    source.primary().store.join_session("lead", &c)?;
     let selector = SessionSelector {
         session_id: Some("lead".into()),
         claude_pid: None,
     };
     let mut owners = Vec::new();
+    let notice = shared
+        .api
+        .append(
+            &NewEvent::new(
+                c.clone(),
+                Kind::Question,
+                Address::senator(&agent("worker")),
+                "permission",
+            )
+            .to(Address::Chair)
+            .with_meta(meta::HOSTED_APPROVAL, serde_json::json!(true)),
+        )
+        .await?
+        .event
+        .seq;
     for (seq, name, appointment) in [
-        (1, "lead", Some(&term)),
+        (1, chair, Some(&term)),
         (2, "worker", None),
         (4, "foreign", Some(&term)),
         (3, "worker", Some(&term)),
     ] {
         let id = EventId::new();
-        let path = crate::host::directory(&Paths::new(dir.path()), &id);
+        let path = crate::host::directory(&Paths::new(&shared.home), &id);
         std::fs::create_dir_all(&path)?;
         let owner = std::fs::File::create_new(path.join("owner"))?;
         owner.lock()?;
@@ -699,17 +888,34 @@ async fn appointed_prompt_is_bound_to_the_launch_and_exact_wait() -> anyhow::Res
                 format!("{sid}:acp-1-{seq}"),
                 Some("Edit".into())
             ));
-            state.notices[0].seq = Some(Seq(seq));
+            state.notices[0].seq = Some(if seq == 3 { notice } else { Seq(seq + 100) });
             true
         })?;
         if seq != 3 {
+            let proof = source.primary().chair_relay(&selector).await?;
             assert!(
                 shared
-                    .chair_prompt(&selector, Seq(seq), true)
+                    .answer_chair_prompt(&proof, Seq(seq + 100), true)
                     .await
                     .is_err()
             );
         }
+    }
+    if worker_remote {
+        shared.publish(WatchEvent::Sessions);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while front
+                .machines
+                .find_senator_node(&AliasName {
+                    committee: Some(c.clone()),
+                    alias: agent("worker"),
+                })
+                .is_none()
+            {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await?;
     }
     let receive = async {
         let (stream, _) = listener.accept().await.unwrap();
@@ -720,7 +926,7 @@ async fn appointed_prompt_is_bound_to_the_launch_and_exact_wait() -> anyhow::Res
         };
         assert_eq!(
             answer.actor,
-            Some(Address::senator(&agent("lead")).in_text())
+            Some(Address::senator(&agent(chair)).in_text())
         );
         assert_eq!(answer.permission, 3);
         assert_eq!(answer.decision, Decision::Allow);
@@ -729,14 +935,25 @@ async fn appointed_prompt_is_bound_to_the_launch_and_exact_wait() -> anyhow::Res
             .unwrap();
     };
     let respond = async {
-        let reply = shared.chair_prompt(&selector, Seq(3), true).await.unwrap();
-        assert!(!reply.audit_pending);
+        let reply = Box::pin(source.dispatch_authorized(Request::ChairPrompt {
+            relay: None,
+            session: selector.clone(),
+            seq: notice,
+            allow: true,
+        }))
+        .await;
+        assert!(reply.ok, "{:?}", reply.error);
+        assert!(
+            !serde_json::from_value::<ipc::ApproveSessionReply>(reply.result.unwrap())
+                .unwrap()
+                .audit_pending
+        );
     };
     tokio::time::timeout(Duration::from_secs(5), async {
         tokio::join!(respond, receive);
     })
     .await?;
-    assert!(shared.chair_prompt(&selector, Seq(3), false).await.is_err());
+    assert!(!source.route_chair_prompt(selector, notice, false).await.ok);
     server.shutdown().await?;
     Ok(())
 }
@@ -880,7 +1097,9 @@ async fn appointed_rollout_reopens_the_confirmed_row_after_restart() -> anyhow::
     server.shutdown().await?;
     let (server, front) = rig(dir.path(), store).await;
     let shared = front.primary();
-    super::verify_person(shared).await?;
+    assert!(super::verify_person(shared).await?);
+    let (_tx, rx) = tokio::sync::watch::channel(false);
+    super::reconcile_chairs(shared.clone(), rx).await;
     let info = shared.verified_chair_info(&project()).await?;
     assert_eq!(info.appointment().unwrap().id, change.id);
     assert!(shared.store.chair_rollout(&scope)?.is_none());
@@ -923,7 +1142,10 @@ async fn appointed_local_client_negotiates_before_a_read() -> anyhow::Result<()>
     let modern = ipc::request_line(&dir.path().join("fixture"), &Request::Ping).await?;
     io.get_mut().write_all(&modern).await?;
     assert!(read(&mut io).await.ok);
-    drop(io);
+    let mut client = ipc::IpcClient::from_stream(&dir.path().join("fixture"), io.into_inner());
+    let _: serde_json::Value = client.call(&Request::Ping, Duration::from_secs(3)).await?;
+    let _: serde_json::Value = client.call(&Request::Ping, Duration::from_secs(3)).await?;
+    drop(client);
     drop(tx);
     run.await?;
     server.shutdown().await?;
@@ -1024,6 +1246,256 @@ async fn appointed_other_persons_worker_cannot_receive_a_task() -> anyhow::Resul
     )
     .to(Address::senator(&agent("foreign")));
     assert!(shared.post_message(request, None).await.is_err());
+    server.shutdown().await?;
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn appointed_person_on_node() -> anyhow::Result<()> {
+    let dir = crate::testenv::short_tempdir()?;
+    let (server, front) = rig(dir.path(), Arc::new(senate_log::MemoryStore::new())).await;
+    enable(&front).await;
+    let front = Arc::new(front);
+    let (laptop, _stop) = paired(&server, front.clone(), dir.path()).await?;
+    let req = Request::SetChair {
+        session: SessionSelector::default(),
+        committee: Some(project()),
+        senator: agent("lead"),
+    };
+    assert!(
+        front
+            .node_up_call("laptop", req.clone(), true, true)
+            .await
+            .is_err()
+    );
+    assert!(
+        front
+            .node_up_call("laptop", req.clone(), false, false)
+            .await
+            .is_err()
+    );
+    assert!(
+        !laptop
+            .confirmed_chair_action(&Request::SetChair {
+                committee: None,
+                senator: agent("lead"),
+                session: Default::default()
+            })
+            .await
+            .unwrap()
+            .ok
+    );
+    let reply = laptop.confirmed_chair_action(&req).await.unwrap();
+    assert!(reply.ok, "{:?}", reply.error);
+    assert!(
+        front
+            .primary()
+            .verified_chair_info(&project())
+            .await?
+            .appointment()
+            .is_some()
+    );
+    server.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn appointed_person_hosted_chair() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (server, front) = rig(dir.path(), Arc::new(senate_log::MemoryStore::new())).await;
+    enable(&front).await;
+    let shared = front.primary();
+    let auth = shared
+        .authorize_host_action(&SessionSelector::default())
+        .await?;
+    let reply: ipc::SpawnReply = serde_json::from_value(
+        serde_json::json!({"session_id":"start","senator":"lead","committee":"studio"}),
+    )?;
+    assert!(shared.appoint_hosted_chair(&auth, &reply).await.is_err());
+    super::personal_readers::CONFIRMED_CHAIR
+        .scope((None, true), shared.appoint_hosted_chair(&auth, &reply))
+        .await?;
+    assert!(
+        shared
+            .verified_chair_info(&project())
+            .await?
+            .appointment()
+            .is_some()
+    );
+    server.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn appointed_cold_cache_binds_the_term() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (server, front) = rig(dir.path(), Arc::new(senate_log::MemoryStore::new())).await;
+    enable(&front).await;
+    let shared = front.primary();
+    let term = appoint(shared, "lead").await;
+    lock(&shared.chairs).clear();
+    let seq = shared.post_message(assignment(), None).await?.0.seq;
+    let event = shared.fetch_event(&project(), seq).await?;
+    assert_eq!(
+        event.meta.get(meta::EXPECTED_APPOINTMENT),
+        Some(&serde_json::json!(term))
+    );
+    server.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn appointed_startup_survives_unavailable_desk() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (server, front) = rig(dir.path(), Arc::new(senate_log::MemoryStore::new())).await;
+    let desk = front.primary().personal.clone();
+    let offline = async || {
+        let transport: crate::client::LocalTransport = Arc::new(|request| {
+            assert_eq!(
+                request.method(),
+                http::Method::GET,
+                "cannot post while a missing term cannot be verified"
+            );
+            Box::pin(async {
+                Ok(http::Response::builder()
+                    .status(503)
+                    .body(String::new())
+                    .unwrap()
+                    .into())
+            })
+        });
+        test_front_configured(dir.path(), "studio", Some(transport), |common, _| {
+            common.personal = desk.clone()
+        })
+        .await
+    };
+    let old = offline().await;
+    super::verify_person(old.primary()).await?;
+    assert!(!old.requires_appointed_reader());
+    drop(old);
+    enable(&front).await;
+    drop(front);
+    let restarted = offline().await;
+    super::verify_person(restarted.primary()).await?;
+    assert!(restarted.requires_appointed_reader());
+    assert!(
+        restarted
+            .primary()
+            .post_message(assignment(), None)
+            .await
+            .is_err()
+    );
+    assert!(
+        restarted
+            .chair_review()
+            .await
+            .unwrap_err()
+            .message
+            .contains("unknown")
+    );
+    server.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn appointed_legacy_personal_frame() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let req = Request::Personal(ipc::PersonalRequest::View);
+    let frame = ipc::request_line(&dir.path().join("fixture"), &req).await?;
+    assert!(
+        serde_json::from_slice::<serde_json::Value>(&frame)?
+            .get("reads_appointed_requests")
+            .is_none()
+    );
+    assert_eq!(serde_json::from_slice::<Request>(&frame)?, req);
+    Ok(())
+}
+
+#[tokio::test]
+async fn appointed_resume_without_reconfirmation() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (server, front) = rig(dir.path(), Arc::new(senate_log::MemoryStore::new())).await;
+    let shared = front.primary();
+    shared
+        .on_set_chair(
+            &SessionSelector::default(),
+            Some(project()),
+            agent("lead"),
+            None,
+        )
+        .await?;
+    let change = appointment_request(shared, "lead").await;
+    let me = shared.verified_me().await?;
+    let scope = format!("{}:{}:{}", me.senate, me.person, me.epoch);
+    shared
+        .store
+        .save_chair_rollout(&scope, std::slice::from_ref(&change))?;
+    server
+        .admin()
+        .unwrap()
+        .set_appointed_authority(true)
+        .await?;
+    let mut review = front.chair_review().await?;
+    assert_eq!(serde_json::to_value(&review)?["pending"], true);
+    // A resume never grants authority to a name supplied in the retry.
+    review.chairs[0].chair = Some(agent("next"));
+    assert!(!crate::app_confirmation::required(&Request::Personal(
+        ipc::PersonalRequest::EnableChairs {
+            reviewed: review.clone()
+        }
+    )));
+    let result = front
+        .confirmed_chair_action(&Request::Personal(ipc::PersonalRequest::EnableChairs {
+            reviewed: review,
+        }))
+        .await
+        .unwrap();
+    assert!(result.ok);
+    assert_eq!(
+        shared
+            .verified_chair_info(&project())
+            .await?
+            .appointment()
+            .unwrap()
+            .id,
+        change.id
+    );
+    server.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn appointed_review_a_hundred_committees() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (server, front) = rig(dir.path(), Arc::new(senate_log::MemoryStore::new())).await;
+    for i in 1..100 {
+        front
+            .primary()
+            .api
+            .heartbeat(
+                &format!("review-{i}").parse()?,
+                &senate_core::api::Heartbeat {
+                    dir: None,
+                    branch: None,
+                    hosted: None,
+                    paused: false,
+                    agent: agent("lead"),
+                    sessions: 1,
+                    cursor: Seq::ZERO,
+                    left: false,
+                },
+            )
+            .await?;
+    }
+    let start = std::time::Instant::now();
+    let review = front.chair_review().await?;
+    eprintln!(
+        "100 committees {:?}, {} bytes",
+        start.elapsed(),
+        serde_json::to_vec(&review)?.len()
+    );
+    assert_eq!(review.chairs.len(), 100);
     server.shutdown().await?;
     Ok(())
 }
