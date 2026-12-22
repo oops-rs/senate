@@ -108,6 +108,15 @@ impl SeatChecks {
 }
 
 impl Shared {
+    /// After a successful personal revoke, invalidate local permits before
+    /// acknowledging it. Claims already committed under this lock are in flight.
+    pub(crate) fn revoke_personal_roots(&self, committee: &CommitteeId, roots: &[EventId]) {
+        let changes = lock(&self.seat_revocations);
+        for root in roots {
+            let _ = changes.send((committee.clone(), GrantChange::Revoked(root.clone())));
+        }
+    }
+
     pub(super) fn is_own_person_direct(&self, event: &Event) -> bool {
         if !lock(&self.person_kind).is_person()
             || event.is_simulated()

@@ -1017,11 +1017,14 @@ impl Shared {
         {
             Some(batch::GrantChange::Parent(parent))
         } else {
-            event
+            if let Some(id) = event
                 .meta
                 .get(meta::DELEGATION_REVOKED)
                 .and_then(|value| serde_json::from_value::<EventId>(value.clone()).ok())
-                .map(batch::GrantChange::Revoked)
+            {
+                self.revoke_personal_roots(&event.committee, &[id]);
+            }
+            None
         };
         if let Some(change) = change {
             // An outstanding claim schedules its own recheck if invalidated.
@@ -3097,6 +3100,7 @@ mod tests {
 
     struct AuthMockState {
         preparation: Mutex<Option<Arc<Notify>>>,
+        permit_read: Mutex<Option<Arc<Notify>>>,
         checking_proxy: Mutex<Option<Arc<Notify>>>,
         me: Mutex<serde_json::Value>,
         delegation: Mutex<serde_json::Value>,
@@ -3110,6 +3114,7 @@ mod tests {
     ) -> (Arc<Shared>, Arc<ConferencePushes>, Arc<AuthMockState>) {
         let state = Arc::new(AuthMockState {
             preparation: Mutex::new(None),
+            permit_read: Mutex::new(None),
             checking_proxy: Mutex::new(None),
             me: Mutex::new(serde_json::json!({
                 "person": "alice",
@@ -3164,7 +3169,14 @@ mod tests {
                         }
                         lock(&mock.me).to_string()
                     }
-                    "/v1/committees/project/delegation" => lock(&mock.delegation).to_string(),
+                    "/v1/committees/project/delegation" => {
+                        let snapshot = lock(&mock.delegation).to_string();
+                        let gate = lock(&mock.permit_read).take();
+                        if let Some(gate) = gate {
+                            gate.notified().await;
+                        }
+                        snapshot
+                    }
                     "/v1/committees/project/seat-grants" => lock(&mock.seat_grants).to_string(),
                     "/v1/committees/project/events" => {
                         let after = request
@@ -3262,6 +3274,160 @@ mod tests {
                 .status,
             ItemStatus::Cancelled
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn personal_delivery_at_claim() -> anyhow::Result<()> {
+        for child in [false, true] {
+            for hook in [false, true] {
+                for moment in [
+                    "queued",
+                    "after wake",
+                    "permit read",
+                    "no local signal",
+                    "lag",
+                    "expired",
+                    "chair ABA",
+                    "live",
+                ] {
+                    let home = tempfile::tempdir()?;
+                    let (shared, pushes, mock) =
+                        auth_recheck_fixture(home.path(), Timing::default());
+                    let c: CommitteeId = "project".parse()?;
+                    let agent: SenatorName = "worker".parse()?;
+                    let session = shared.store.upsert_session(&conference_session(
+                        home.path(),
+                        &agent,
+                        &c,
+                    ))?;
+                    let now = chrono::Utc::now();
+                    let end = now + chrono::Duration::hours(1);
+                    let sender: SenatorName = if child { "lead" } else { "secretary" }.parse()?;
+                    let auth = senate_core::ExecutionAuthPayload {
+                        authorized_by: "alice".parse()?,
+                        target_event_id: None,
+                        note: None,
+                        mode: if child {
+                            senate_core::ExecutionAuthMode::Delegated {
+                                parent: Seq(1),
+                                grant_id: EventId::new(),
+                                command_id: EventId::new(),
+                                slot: 0,
+                                worker: agent.clone(),
+                            }
+                        } else {
+                            senate_core::ExecutionAuthMode::PersonalSecretary {
+                                secretary: sender.clone(),
+                                grant_id: EventId::new(),
+                                slot: 0,
+                            }
+                        },
+                    };
+                    let mut request = NewEvent::new(
+                        c.clone(),
+                        Kind::Request,
+                        Address::senator(&sender),
+                        "personal-work",
+                    )
+                    .to(Address::senator(&agent))
+                    .with_meta(meta::EXECUTION_AUTH, auth.value());
+                    if !child {
+                        request = request.with_meta(
+                            meta::DELEGATION_BUDGET,
+                            serde_json::json!({"limit":1,"expires_at":end}),
+                        );
+                    }
+                    let event = request.into_event(Seq(3), now);
+                    let root = senate_core::delegation::grant_id(&event).unwrap();
+                    shared.store.enqueue(&agent, &event)?;
+                    *lock(&mock.delegation) = serde_json::json!({"event_id":event.id,"grant_id":root,"seat":agent,
+                        "owner":"alice","expires_at":if moment=="expired"{now}else{end}});
+                    if moment == "after wake" {
+                        // Model the wake boundary with the same authorization and
+                        // claim as delivery_pass, without spawning a runtime.
+                        let item = shared.store.item(&agent, &c, event.seq)?.unwrap();
+                        let (ready, checks) = shared.recheck_batches(vec![item.clone()]).await?;
+                        assert_eq!(ready.len(), 1);
+                        assert_eq!(
+                            checks
+                                .claim(&shared, vec![item.key()], |k| Ok(k.to_vec()))?
+                                .len(),
+                            1
+                        );
+                    }
+                    let revoke = || {
+                        *lock(&mock.delegation) = serde_json::Value::Null;
+                        shared.revoke_personal_roots(&c, std::slice::from_ref(&root));
+                    };
+                    if matches!(moment, "queued" | "after wake") {
+                        revoke();
+                    }
+                    let gate = Arc::new(Notify::new());
+                    *lock(&mock.permit_read) = Some(gate.clone());
+                    let pass = async {
+                        if hook {
+                            shared
+                                .hook_context(
+                                    &session,
+                                    HookEvent::UserPromptSubmit,
+                                    false,
+                                    None,
+                                    None,
+                                    0,
+                                )
+                                .await
+                                .unwrap()
+                                .1
+                        } else {
+                            shared.delivery_pass().await.unwrap();
+                            seqs(&pushes).iter().map(Vec::len).sum()
+                        }
+                    };
+                    tokio::pin!(pass);
+                    assert!(futures::poll!(&mut pass).is_pending());
+                    assert!(lock(&mock.permit_read).is_none());
+                    match moment {
+                        "permit read" => revoke(),
+                        // Ablation / remote machine with a delayed log stream.
+                        "no local signal" => *lock(&mock.delegation) = serde_json::Value::Null,
+                        "lag" => {
+                            for _ in 0..=SEAT_REVOCATION_CAPACITY {
+                                shared.revoke_personal_roots(&c, &[EventId::new()]);
+                            }
+                        }
+                        "chair ABA" => {
+                            for chair in ["other", "worker"] {
+                                shared.observe_task(
+                                    &agent,
+                                    &NewEvent::new(c.clone(), Kind::Note, Address::Committee, "")
+                                        .with_meta(
+                                            meta::CHAIR,
+                                            serde_json::json!({"senator":chair}),
+                                        )
+                                        .into_event(Seq(4), now),
+                                )?;
+                            }
+                        }
+                        _ => {}
+                    }
+                    gate.notify_one();
+                    assert_eq!(
+                        pass.await,
+                        usize::from(matches!(moment, "live" | "no local signal")),
+                        "{moment} hook={hook} child={child}"
+                    );
+                    if moment == "live" {
+                        // One handoff already happened. Revoke cannot retract it.
+                        revoke();
+                        assert_eq!(
+                            shared.store.item(&agent, &c, event.seq)?.unwrap().status,
+                            ItemStatus::Delivered
+                        );
+                    }
+                }
+            }
+        }
         Ok(())
     }
 
