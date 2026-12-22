@@ -1245,6 +1245,7 @@ fn sponsored_commissions_render_sorted_and_mark_unread_completions() {
         .expect("valid fixture")
     };
     let reply = InboxReply {
+        awaiting_chair: Vec::new(),
         handoffs: Vec::new(),
         committee: CommitteeId::new("refund").unwrap(),
         agents: vec![alice_senator.clone()],

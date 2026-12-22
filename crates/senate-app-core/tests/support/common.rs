@@ -1044,6 +1044,7 @@ fn handle(world: &Mutex<World>, events: &broadcast::Sender<WatchEvent>, request:
                 .cloned()
                 .collect();
             Reply::ok(&InboxReply {
+                awaiting_chair: Vec::new(),
                 handoffs: Vec::new(),
                 committee: c,
                 agents: vec![agent],

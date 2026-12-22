@@ -1160,6 +1160,7 @@ pub(crate) mod tests {
 
     fn inbox(agent: &str, c: &str, roots: &[u64]) -> InboxReply {
         InboxReply {
+            awaiting_chair: Vec::new(),
             handoffs: Vec::new(),
             committee: committee(c),
             agents: vec![path(agent)],

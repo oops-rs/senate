@@ -68,6 +68,7 @@ fn reply() -> InboxReply {
         .in_thread(Seq(8)));
     put(ev(Kind::Request, "senator::alice", "Profile the ledger").to(addr("senator::claude")));
     InboxReply {
+        awaiting_chair: Vec::new(),
         handoffs: Vec::new(),
         committee: c,
         agents: vec!["claude".parse().unwrap()],

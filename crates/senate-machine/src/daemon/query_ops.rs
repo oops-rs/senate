@@ -216,6 +216,7 @@ impl Shared {
             Vec::new()
         };
         let mut reply = InboxReply {
+            awaiting_chair: Vec::new(),
             handoffs: Vec::new(),
             committee,
             agents,
@@ -226,6 +227,7 @@ impl Shared {
             at_desk: Vec::new(),
         };
         let mut states: std::collections::BTreeMap<_, _> = page.handoffs.into_iter().collect();
+        let mut assigned = std::collections::BTreeSet::new();
         let mut suppressed = std::collections::BTreeSet::new();
         for t in &page.threads {
             if let Some(info) = states.remove(&t.root) {
@@ -234,9 +236,11 @@ impl Shared {
                     || reply
                         .agents
                         .iter()
-                        .any(|a| t.from.as_senator() == Some(a) || waiting && t.is_for(a))
+                        .any(|a| t.from.as_senator() == Some(a) || waiting && a == &info.chair)
                 {
                     reply.handoffs.push((t.root, info));
+                } else if waiting && reply.agents.iter().any(|a| t.is_for(a)) {
+                    assigned.insert(t.root);
                 } else if !waiting && info.accepted.is_none() {
                     suppressed.insert(t.root);
                 }
@@ -284,6 +288,12 @@ impl Shared {
                 waits
             });
         }
+        // Assignment changes ordinary visibility, never the acceptance decision.
+        reply.awaiting_chair = threads
+            .iter()
+            .map(|t| t.root)
+            .filter(|root| assigned.contains(root))
+            .collect();
         reply.threads = threads;
         reply.settled = settled;
         if !for_person {

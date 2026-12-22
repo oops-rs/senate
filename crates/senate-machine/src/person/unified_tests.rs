@@ -96,6 +96,7 @@ fn fixture() -> Fixture {
     put(ev(Kind::Question, "senator::bob", "Which schema version?").to(addr("senator::codex")));
 
     let reply = InboxReply {
+        awaiting_chair: Vec::new(),
         handoffs: Vec::new(),
         committee: committee.clone(),
         agents: vec!["codex".parse().unwrap(), "copilot".parse().unwrap()],

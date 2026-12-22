@@ -1554,6 +1554,8 @@ pub fn render_inbox(reply: &InboxReply, locale: Locale, how: ShowAll) -> String 
         });
         if let Some((_, info)) = reply.handoffs.iter().find(|(seq, _)| *seq == t.root) {
             out.push_str(&format!(" · {}", ipc::handoff_label(info, locale)));
+        } else if reply.awaiting_chair.contains(&t.root) {
+            out.push_str(locale.pick(" · 主席尚未接手", " · chair has not accepted yet"));
         }
         if let Some(state) = t.forwarded_request_state() {
             out.push_str(&format!(" · {}", state.label(locale)));
@@ -7841,6 +7843,7 @@ mod tests {
             .into_event(Seq(3), Utc::now()),
         );
         let reply = InboxReply {
+            awaiting_chair: Vec::new(),
             handoffs: Vec::new(),
             committee: f.clone(),
             agents: vec!["devin".parse().unwrap()],
@@ -7934,6 +7937,7 @@ mod tests {
             .cloned()
             .collect();
         let base = InboxReply {
+            awaiting_chair: Vec::new(),
             handoffs: Vec::new(),
             committee: f.clone(),
             agents: vec!["devin".parse().unwrap()],
@@ -8025,6 +8029,7 @@ mod tests {
         put(status(esc));
         put(status(StatusPayload::new(StatusState::Active)));
         let reply = InboxReply {
+            awaiting_chair: Vec::new(),
             handoffs: Vec::new(),
             committee: f.clone(),
             agents: vec!["copilot".parse().unwrap()],
@@ -8070,6 +8075,7 @@ mod tests {
         };
         let render = |board: &TaskBoard, locale| {
             let reply = InboxReply {
+                awaiting_chair: Vec::new(),
                 handoffs: Vec::new(),
                 committee: f.clone(),
                 agents: vec!["copilot".parse().unwrap()],

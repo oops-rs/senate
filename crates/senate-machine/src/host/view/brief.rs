@@ -1849,6 +1849,7 @@ mod tests {
             .to(addr("senator::wendell"))
             .in_thread(ci));
         let reply = InboxReply {
+            awaiting_chair: Vec::new(),
             handoffs: Vec::new(),
             committee,
             agents: vec!["claude-a".parse().unwrap()],

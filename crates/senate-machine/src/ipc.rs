@@ -4428,6 +4428,9 @@ pub struct CheckpointReply {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct InboxReply {
+    /// Ordinary assignments whose original chair has yet to accept the handoff.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub awaiting_chair: Vec<Seq>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub handoffs: Vec<(Seq, senate_core::api::HandoffView)>,
     pub committee: CommitteeId,

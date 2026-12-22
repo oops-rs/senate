@@ -543,12 +543,50 @@ async fn resolve_task_root(
         caller.0.as_ref(),
         sins::engine::procedure::ResolveTask {
             epoch,
-            committee,
-            id,
+            committee: committee.clone(),
+            id: id.clone(),
         },
     )
-    .await?;
-    Ok(Json(task.map(|r| r.root)))
+    .await;
+    match task {
+        Ok(found) => Ok(Json(found.map(|r| r.root))),
+        // 0.41.0 kept the role address. Such requests are discussions, outside
+        // ResolveTask's board. Only return an index hit visible on the caller's page.
+        Err(e) if e.status() == 404 && e.message() == "task unavailable" => {
+            let Some(event) = state
+                .store
+                .get_by_id(&committee, &id)
+                .await
+                .map_err(|err| ApiFailure::new(500u16, "store", err.to_string()))?
+            else {
+                return Err(e.into());
+            };
+            let page = procedure::invoke(
+                &state,
+                &person,
+                caller.0.as_ref(),
+                procedure::Page(
+                    committee,
+                    Ok(EventsQuery {
+                        after: Seq(event.seq.0.saturating_sub(1)),
+                        limit: Some(1),
+                    }),
+                ),
+            )
+            .await?;
+            if page.events.first().is_some_and(|r| {
+                r.id == id
+                    && r.kind == sins::Kind::Request
+                    && r.thread.is_none()
+                    && r.to == [sins::Address::Chair]
+            }) {
+                Ok(Json(Some(event.seq)))
+            } else {
+                Err(e.into())
+            }
+        }
+        Err(e) => Err(e.into()),
+    }
 }
 
 async fn handoffs(

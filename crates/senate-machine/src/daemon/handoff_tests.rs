@@ -850,3 +850,94 @@ async fn handoff_local_retry_after_chair_change() {
     server.shutdown().await.unwrap();
     assert_eq!(again.unwrap().posted.seq, first.seq);
 }
+
+#[tokio::test]
+async fn handoff_review_assigned_waiting() {
+    let dir = tempfile::tempdir().unwrap();
+    let (server, front) = rig(dir.path(), Arc::new(senate_log::MemoryStore::new())).await;
+    chairs(&front, dir.path()).await;
+    cover(&server, vec![here(), there()]).await;
+    let s = front.primary();
+    s.on_send(&caller("lead"), ask("assigned")).await.unwrap();
+    let root = received(s).await;
+    s.on_thread_mutate(
+        &SessionSelector::default(),
+        there(),
+        root,
+        EventId::new(),
+        api::ThreadOperation::Assign {
+            to: "senator::worker".parse().unwrap(),
+        },
+    )
+    .await
+    .unwrap();
+    let state = s
+        .on_thread(&caller("next"), None, root, false)
+        .await
+        .unwrap()
+        .handoff
+        .unwrap();
+    assert!(state.accepted.is_none() && state.lapsed.is_none());
+    let chair = s
+        .on_inbox(&caller("next"), None, None, false)
+        .await
+        .unwrap();
+    join(s, "worker", &there(), dir.path());
+    let assigned = s
+        .on_inbox(&caller("worker"), None, None, false)
+        .await
+        .unwrap();
+    server.shutdown().await.unwrap();
+    assert!(assigned.handoffs.is_empty());
+    assert!(assigned.threads.iter().any(|t| t.root == root));
+    assert!(
+        crate::mcp::render_inbox(&assigned, Locale::En, crate::mcp::ShowAll::Param)
+            .contains("chair has not accepted")
+    );
+    assert!(chair.handoffs.iter().any(|(n, _)| *n == root), "{chair:?}");
+}
+
+#[tokio::test]
+async fn handoff_role_request_from_041_replays_across_enablement() {
+    let dir = tempfile::tempdir().unwrap();
+    let (server, front) = rig(dir.path(), Arc::new(senate_log::MemoryStore::new())).await;
+    let s = front.primary();
+    for name in ["lead", "worker"] {
+        join(s, name, &here(), dir.path());
+    }
+    s.on_set_chair(
+        &SessionSelector::default(),
+        Some(here()),
+        seat("lead"),
+        None,
+    )
+    .await
+    .unwrap();
+    let caller_ref = caller("worker");
+    let send = || {
+        s.on_send(
+            &caller_ref,
+            super::roles::SendMessage {
+                to: vec![Address::Chair],
+                at: None,
+                ..ask("legacy")
+            },
+        )
+    };
+    let first = send().await.unwrap().posted;
+    let stored = s.fetch_event(&here(), first.seq).await.unwrap();
+    assert_eq!(stored.to, [Address::Chair]);
+    assert!(!stored.meta.contains_key(super::committee_ops::CHAIR_TARGET));
+    for on in [false, true] {
+        if on {
+            enable(&front).await;
+            cover(&server, vec![here()]).await;
+        }
+        assert_eq!(s.verified_me().await.unwrap().appointed_authority, on);
+        let again = send().await.unwrap().posted;
+        assert!(again.duplicate);
+        assert_eq!(again.seq, first.seq);
+        assert!(again.handoff.is_none());
+    }
+    server.shutdown().await.unwrap();
+}
