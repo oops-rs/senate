@@ -608,6 +608,11 @@ impl Shared {
             managed_worktrees: self.store.managed_worktrees().map_err(internal)?,
             descriptors: Some(crate::fd::snapshot()),
             person_guard_advisory,
+            appointment_review: !self.appointments_enabled()
+                && self.office().is_some_and(|o| {
+                    o.kind == senate_core::SenatorKind::Person
+                        && o.speaker.name().name() == &self.config.person
+                }),
             pid: std::process::id(),
             version: env!("CARGO_PKG_VERSION").to_string(),
             person: self.config.person.clone(),

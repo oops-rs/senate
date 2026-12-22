@@ -4,7 +4,7 @@ use super::*;
 use futures::{StreamExt, TryStreamExt};
 use senate_core::api::{AppointChair, AppointedChair, Me};
 
-fn scope(me: &Me) -> String {
+pub(super) fn scope(me: &Me) -> String {
     format!("{}:{}:{}", me.senate, me.person, me.epoch)
 }
 

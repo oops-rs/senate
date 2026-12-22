@@ -280,7 +280,9 @@ pub(crate) fn admit_with_presence(
             presence_enabled
                 && !matches!(
                     decision,
-                    crate::ipc::AppointmentDecision::List
+                    crate::ipc::AppointmentDecision::Overview
+                        | crate::ipc::AppointmentDecision::ReviewRules
+                        | crate::ipc::AppointmentDecision::List
                         | crate::ipc::AppointmentDecision::Show { .. }
                         | crate::ipc::AppointmentDecision::ReviewRemoval { .. }
                 )

@@ -1058,6 +1058,7 @@ pub(crate) mod tests {
             managed_senators: vec![],
             managed_worktrees: Default::default(),
             descriptors: None,
+            appointment_review: false,
             person_guard_advisory: None,
             paused: Default::default(),
             auto_resume: Default::default(),

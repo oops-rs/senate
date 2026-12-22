@@ -148,7 +148,9 @@ pub(crate) fn request_effect(request: &Request) -> RequestEffect {
     match request {
         Request::AppointmentDesk {
             decision:
-                ipc::AppointmentDecision::List
+                ipc::AppointmentDecision::Overview
+                | ipc::AppointmentDecision::ReviewRules
+                | ipc::AppointmentDecision::List
                 | ipc::AppointmentDecision::Show { .. }
                 | ipc::AppointmentDecision::ReviewRemoval { .. },
         } => Operator,

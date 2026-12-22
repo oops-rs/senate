@@ -5220,6 +5220,8 @@ pub struct StatusReply {
     pub descriptors: Option<crate::fd::Snapshot>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub person_guard_advisory: Option<String>,
+    #[serde(default)]
+    pub appointment_review: bool,
     pub version: String,
     pub person: Name,
     /// The Senate this bridge serves, by its path (`acme/north-desk`), as

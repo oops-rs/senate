@@ -31,14 +31,14 @@ impl Snapshot {
     }
 }
 
-fn desk(shared: &Shared) -> Result<&dyn PersonalDesk, IpcError> {
+pub(super) fn desk(shared: &Shared) -> Result<&dyn PersonalDesk, IpcError> {
     shared
         .personal
         .as_deref()
         .ok_or_else(|| unavailable(shared.locale))
 }
 
-fn scope_error(error: PersonalError) -> IpcError {
+pub(super) fn scope_error(error: PersonalError) -> IpcError {
     match error {
         PersonalError::Appointment { code, message } => IpcError::new(&code, message),
         PersonalError::Unknown(message) => IpcError::new(codes::SERVER, message),

@@ -29,6 +29,8 @@ pub enum AppointmentAction {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum AppointmentDecision {
+    Overview,
+    ReviewRules,
     List,
     ReviewRemoval {
         senator: SenatorName,
@@ -112,6 +114,23 @@ pub struct AppointmentCard {
     pub retry_allowed_by: Option<AppointmentActor>,
 }
 
+#[derive(Debug, Serialize, Deserialize)]
+pub struct AppointmentOverview {
+    pub key: String,
+    pub machine: String,
+    pub local: bool,
+    pub presence_required: bool,
+    pub enabled: bool,
+    pub pending: bool,
+    pub scopes: Vec<AppointmentScope>,
+}
+#[derive(Debug, Serialize, Deserialize)]
+pub struct AppointmentScope {
+    pub senator: SenatorName,
+    pub committees: Vec<CommitteeId>,
+    pub pending: Vec<CommitteeId>,
+}
+
 impl Request {
     pub(crate) fn appointment_decision_id(&self) -> Option<&EventId> {
         use AppointmentAction::Desk;
@@ -130,7 +149,7 @@ impl Request {
         };
         match decision {
             Approve { id } | Refuse { id } | AllowRetry { id } => Some(id),
-            List | Show { .. } | ReviewRemoval { .. } => None,
+            Overview | ReviewRules | List | Show { .. } | ReviewRemoval { .. } => None,
         }
     }
 

@@ -1332,3 +1332,97 @@ mod tests {
         assert_eq!(view.events[1].by_role.as_deref(), Some("commons 主席"));
     }
 }
+
+#[derive(uniffi::Record)]
+pub struct SecretaryCoverage {
+    pub senator: String,
+    pub committees: Vec<String>,
+    pub pending: Vec<String>,
+}
+
+#[derive(uniffi::Record)]
+pub struct AppointmentOverview {
+    pub key: String,
+    pub machine: String,
+    pub can_enable: bool,
+    pub presence_required: bool,
+    pub enabled: bool,
+    pub pending: bool,
+    pub scopes: Vec<SecretaryCoverage>,
+}
+
+#[derive(uniffi::Record)]
+pub struct AppointmentReview {
+    pub snapshot: String,
+    pub pending: bool,
+    pub enabled: bool,
+    pub committees: Vec<CommitteeReview>,
+    pub joints: Vec<String>,
+}
+#[derive(uniffi::Record)]
+pub struct CommitteeReview {
+    pub committee: String,
+    pub chair: String,
+    pub authority: String,
+    pub secretaries: Vec<String>,
+}
+
+impl AppointmentReview {
+    pub(crate) fn new(
+        r: senate_machine::ipc::ChairReview,
+        locale: Locale,
+    ) -> Result<Self, serde_json::Error> {
+        let snapshot = serde_json::to_string(&r)?;
+        let committees = r
+            .chairs
+            .iter()
+            .map(|info| {
+                let state = if info.appointment().is_some() {
+                    locale.pick("已任命", "appointed")
+                } else if !r.enabled && info.source == Some(senate_core::ChairSource::Set) {
+                    locale.pick("待确认", "will appoint")
+                } else {
+                    locale.pick("仅协调", "coordinates only")
+                };
+                CommitteeReview {
+                    committee: info.committee.to_string(),
+                    chair: info
+                        .chair
+                        .as_ref()
+                        .map(|c| format!("{c} · {state}"))
+                        .unwrap_or_else(|| locale.pick("暂无主席", "No chair").into()),
+                    authority: senate_machine::ipc::chair_authority(info, locale),
+                    secretaries: info
+                        .secretaries
+                        .iter()
+                        .filter(|s| s.ended.is_none())
+                        .map(|s| format!("{} · {} #{}", s.secretary, s.by, s.since))
+                        .collect(),
+                }
+            })
+            .collect();
+        let joints = r
+            .joints
+            .iter()
+            .map(|j| {
+                let m = &j.joint.mandate;
+                format!(
+                    "{} · {}",
+                    m.name,
+                    m.committees
+                        .iter()
+                        .map(ToString::to_string)
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                )
+            })
+            .collect();
+        Ok(Self {
+            snapshot,
+            pending: r.pending,
+            enabled: r.enabled,
+            committees,
+            joints,
+        })
+    }
+}

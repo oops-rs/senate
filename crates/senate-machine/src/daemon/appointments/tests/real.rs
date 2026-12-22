@@ -105,10 +105,27 @@ async fn off_then_mac_and_terminal_replace_only_the_displayed_chair() {
         ipc::APPOINTMENTS_OFF
     );
     assert!(!s.store.has_appointment_table());
+    for _ in 0..2 {
+        let reply = front
+            .person_appointment(Decision::Overview, false, s.machines.local())
+            .await;
+        let view: ipc::AppointmentOverview = serde_json::from_value(reply.result.unwrap()).unwrap();
+        assert!(view.local && !view.enabled);
+        assert!(s.on_status().unwrap().appointment_review);
+    }
+    let review = front
+        .person_appointment(Decision::ReviewRules, false, "laptop")
+        .await;
+    assert_eq!(
+        review.result.unwrap(),
+        serde_json::to_value(front.chair_review().await.unwrap()).unwrap()
+    );
+    assert!(!s.store.has_appointment_table());
     crate::daemon::appointed_tests::enable(&front).await;
     front.user_presence_auth = false;
     let front = Arc::new(front);
     let c = one(&s, &worker, chair()).await;
+    assert!(!s.on_status().unwrap().appointment_review);
     let won = device(&front, "person-terminal", approve(&c)).await;
     assert_eq!(won.state, State::Applied);
     check_presence(&s, &"studio".parse().unwrap(), false)
@@ -287,6 +304,27 @@ async fn paired_app_and_mac_race_with_one_real_appointment() {
     let phone = AppSession::new(Client::from_credentials(&credentials).unwrap());
     let (_stop, shutdown) = tokio::sync::watch::channel(false);
     tokio::spawn(service.serve(listener, front.clone(), shutdown));
+    let timeout = Duration::from_secs(10);
+    let review = phone
+        .call(
+            &Request::AppointmentDesk {
+                decision: Decision::ReviewRules,
+            },
+            false,
+            timeout,
+        )
+        .await
+        .unwrap();
+    let reviewed: ipc::ChairReview = serde_json::from_value(review.result.unwrap()).unwrap();
+    assert_eq!(reviewed, front.chair_review().await.unwrap());
+    let attempt = phone
+        .call(
+            &Request::Personal(ipc::PersonalRequest::EnableChairs { reviewed }),
+            true,
+            timeout,
+        )
+        .await;
+    assert!(!attempt.is_ok_and(|reply| reply.ok));
     let worker = session(s, "run", "worker");
     let c = one(s, &worker, request(Role::Chair, &["studio"])).await;
     let req = Request::AppointmentDesk {
@@ -318,6 +356,19 @@ async fn paired_app_and_mac_race_with_one_real_appointment() {
     assert!(
         matches!(result.decided_by,Some(Actor::Person{machine:Some(m),presence_checked:true,..}) if m=="iphone")
     );
+    let reply = phone
+        .call(
+            &Request::AppointmentDesk {
+                decision: Decision::Overview,
+            },
+            false,
+            timeout,
+        )
+        .await
+        .unwrap();
+    let view: ipc::AppointmentOverview = serde_json::from_value(reply.result.unwrap()).unwrap();
+    assert!(view.presence_required && !view.local && view.enabled);
+    assert_eq!(view.scopes[0].committees, names(&["studio"]));
     server.shutdown().await.unwrap();
 }
 

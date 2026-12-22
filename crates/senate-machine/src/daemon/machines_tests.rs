@@ -5325,6 +5325,30 @@ async fn appointment_node_person_preserves_presence() {
         person.user_presence_auth = checked;
         person.hub = Some(link.clone());
         enable_fake(&person);
+        let reviewed = ipc::ChairReview {
+            enabled: false,
+            pending: false,
+            chairs: vec![],
+            joints: vec![],
+        };
+        assert!(
+            person
+                .enable_chairs(
+                    &reviewed,
+                    super::super::personal_readers::ReviewDecision::Confirm { verified: checked }
+                )
+                .await
+                .is_err()
+        );
+        assert!(
+            !link
+                .call(
+                    &Request::Personal(ipc::PersonalRequest::EnableChairs { reviewed }),
+                    false
+                )
+                .await
+                .ok
+        );
         let desk = |origin, decision| {
             approval_guard::VERIFIED_ORIGIN.scope(origin, person.appointment_desk(decision))
         };

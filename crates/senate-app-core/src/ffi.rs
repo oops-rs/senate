@@ -793,6 +793,77 @@ impl AppCore {
         ))
     }
 
+    pub async fn appointment_overview(&self) -> Result<reads::AppointmentOverview, CoreError> {
+        use senate_machine::ipc::{AppointmentDecision, AppointmentOverview};
+        let o: AppointmentOverview = self
+            .on_runtime_as(false, move |driver| async move {
+                driver
+                    .read(&Request::AppointmentDesk {
+                        decision: AppointmentDecision::Overview,
+                    })
+                    .await
+            })
+            .await?;
+        Ok(reads::AppointmentOverview {
+            key: o.key,
+            machine: o.machine,
+            can_enable: o.local && matches!(self.link, Link::Local(_)),
+            presence_required: o.presence_required,
+            enabled: o.enabled,
+            pending: o.pending,
+            scopes: o
+                .scopes
+                .into_iter()
+                .map(|s| reads::SecretaryCoverage {
+                    senator: s.senator.to_string(),
+                    committees: s.committees.iter().map(ToString::to_string).collect(),
+                    pending: s.pending.iter().map(ToString::to_string).collect(),
+                })
+                .collect(),
+        })
+    }
+
+    pub async fn appointment_review(&self) -> Result<reads::AppointmentReview, CoreError> {
+        let review = self
+            .on_runtime_as(false, move |driver| async move {
+                driver
+                    .read(&Request::AppointmentDesk {
+                        decision: senate_machine::ipc::AppointmentDecision::ReviewRules,
+                    })
+                    .await
+            })
+            .await?;
+        reads::AppointmentReview::new(review, self.locale()).map_err(|e| CoreError::Invalid {
+            message: e.to_string(),
+        })
+    }
+
+    /// Only the control plane Mac can submit a reviewed list. Its daemon
+    /// verifies presence and compares the saved list under the rollout lock.
+    pub async fn enable_appointments(&self, snapshot: String) -> Result<Vec<String>, CoreError> {
+        if !matches!(self.link, Link::Local(_)) {
+            return Err(CoreError::Invalid {
+                message: self
+                    .locale()
+                    .pick("请在控制面确认。", "Confirm on the control plane.")
+                    .into(),
+            });
+        }
+        let reviewed = serde_json::from_str(&snapshot).map_err(|e| CoreError::Invalid {
+            message: e.to_string(),
+        })?;
+        let skipped: Vec<CommitteeId> = self
+            .on_runtime_as(false, move |driver| async move {
+                driver
+                    .read(&Request::Personal(
+                        senate_machine::ipc::PersonalRequest::EnableChairs { reviewed },
+                    ))
+                    .await
+            })
+            .await?;
+        Ok(skipped.iter().map(ToString::to_string).collect())
+    }
+
     /// Refresh on reconnect and desk changes. List returns outstanding
     /// cards. Other actions return the authoritative card, including any
     /// earlier decision made on a different device.
