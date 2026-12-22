@@ -5245,6 +5245,40 @@ async fn appointment_on_a_node_uses_its_own_authenticated_session_and_only_the_h
             .code,
         codes::MACHINE_OFFLINE
     );
+    let prompt = hub
+        .front
+        .person_appointment(
+            ipc::AppointmentDecision::Show {
+                id: card.id.clone(),
+            },
+            false,
+            "studio",
+        )
+        .await;
+    assert!(prompt.ok);
+    let approve = hub
+        .front
+        .person_appointment(
+            ipc::AppointmentDecision::Approve {
+                id: card.id.clone(),
+            },
+            true,
+            "studio",
+        )
+        .await;
+    assert_eq!(approve.error.unwrap().code, codes::MACHINE_OFFLINE);
+    let refuse = hub
+        .front
+        .person_appointment(
+            ipc::AppointmentDecision::Refuse {
+                id: card.id.clone(),
+            },
+            true,
+            "studio",
+        )
+        .await;
+    assert!(refuse.ok, "{:?}", refuse.error);
+    assert_eq!(read().state, ipc::AppointmentState::Refused);
     assert!(!laptop.primary().store.has_appointment_table());
 }
 

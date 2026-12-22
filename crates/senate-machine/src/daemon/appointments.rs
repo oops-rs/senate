@@ -573,11 +573,18 @@ impl Shared {
         if r.card.state != State::Open {
             return Ok(vec![r.display(self.locale)]);
         }
-        self.refresh_card(&mut r).await?;
+        let approve = matches!(decision, Decision::Approve { .. });
+        // Show also supplies the node's confirmation prompt. Neither that
+        // read nor a refusal depends on a live requester. Expiry still wins.
+        if approve {
+            self.refresh_card(&mut r).await?;
+        } else if Utc::now() >= r.card.expires_at {
+            r.card.state = State::Expired;
+            self.save_card(&r)?;
+        }
         if r.card.state != State::Open {
             return Ok(vec![r.display(self.locale)]);
         }
-        let approve = matches!(decision, Decision::Approve { .. });
         if approve {
             let now = grant.snapshot(self, &r.card, &facts).await?;
             if now.expected != r.before {
@@ -599,9 +606,11 @@ impl Shared {
                 self.live_caller(&who).await?;
                 r.approving_session = Some(who);
             }
-            self.refresh_card(&mut r).await?;
-            if r.card.state != State::Open {
-                return Ok(vec![r.display(self.locale)]);
+            if approve {
+                self.refresh_card(&mut r).await?;
+                if r.card.state != State::Open {
+                    return Ok(vec![r.display(self.locale)]);
+                }
             }
             let now = Utc::now();
             if now >= r.card.expires_at {
