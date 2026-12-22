@@ -735,3 +735,55 @@ async fn handoff_history_keeps_inbox_and_status_calls_bounded() -> anyhow::Resul
     server.shutdown().await?;
     Ok(())
 }
+
+#[tokio::test]
+async fn handoff_comment_then_normal_close_is_not_a_refusal() {
+    let dir = tempfile::tempdir().unwrap();
+    let (server, front) = rig(dir.path(), Arc::new(senate_log::MemoryStore::new())).await;
+    chairs(&front, dir.path()).await;
+    cover(&server, vec![here(), there()]).await;
+    let s = front.primary();
+    let sent = s
+        .on_send(&caller("lead"), ask("comment"))
+        .await
+        .unwrap()
+        .posted;
+    let root = received(s).await;
+    s.on_answer(
+        &caller("next"),
+        root,
+        "Request refused / 已拒绝 · sample".into(),
+        None,
+        Acting::default(),
+    )
+    .await
+    .unwrap();
+    s.on_thread_mutate(
+        &caller("next"),
+        there(),
+        root,
+        EventId::new(),
+        api::ThreadOperation::Close {
+            hold: false,
+            decision: None,
+            reason: Some("ordinary close".into()),
+        },
+    )
+    .await
+    .unwrap();
+    let a = s
+        .on_thread(&caller("lead"), None, sent.seq, false)
+        .await
+        .unwrap()
+        .handoff
+        .unwrap();
+    let b = s
+        .on_thread(&caller("next"), None, root, false)
+        .await
+        .unwrap()
+        .handoff
+        .unwrap();
+    server.shutdown().await.unwrap();
+    assert_eq!(a.refusal, b.refusal);
+    assert!(a.refusal.is_none());
+}

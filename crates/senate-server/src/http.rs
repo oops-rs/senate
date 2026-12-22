@@ -584,9 +584,11 @@ async fn handoff_view(
                     .as_ref()
                     .and_then(sins::Address::as_senator)
                     == Some(&info.chair)
-                && let Some(reason) = event.body.strip_prefix(REFUSAL)
+                && let Some(origin) = sins::Origin::of(&event)
+                && let Some(source) = origin.locator.committee()
+                && event.id == relayed_refusal_id(source, origin.thread, event.id.timestamp_ms())
             {
-                refusal = Some(reason.to_owned());
+                refusal = Some(event.body);
             }
         }
     }
@@ -698,7 +700,12 @@ async fn waiting_and_recent(
     Ok(senate_core::api::InboxPage { threads, handoffs })
 }
 
-const REFUSAL: &str = "Request refused / 已拒绝 · ";
+// Mirrors SINS chair_discussion::copy_id. The copy carries the source
+// timestamp in its own ID and the receiving root in its recorded origin.
+fn relayed_refusal_id(source: &CommitteeId, root: Seq, ms: u64) -> sins::EventId {
+    let answer = decision_id(source, root, "answer");
+    sins::EventId::derived(ms, &format!("chair-discussion:{source}:{answer}"))
+}
 
 fn decision_id(c: &CommitteeId, root: Seq, step: &str) -> sins::EventId {
     sins::EventId::derived(0, &format!("handoff-{step}:{c}:{root}"))
@@ -779,15 +786,10 @@ async fn decide_handoff(
         .await?;
         // Replaying the same close repairs an interrupted return message.
         if let Some(recipient) = event.on_behalf_of.filter(|_| info.handoff.source.is_some()) {
-            let answer = NewEvent::new(
-                committee.clone(),
-                sins::Kind::Answer,
-                from,
-                format!("{REFUSAL}{reason}"),
-            )
-            .with_id(decision_id(&committee, root, "answer"))
-            .in_thread(root)
-            .to(recipient);
+            let answer = NewEvent::new(committee.clone(), sins::Kind::Answer, from, reason)
+                .with_id(decision_id(&committee, root, "answer"))
+                .in_thread(root)
+                .to(recipient);
             procedure::invoke(&state, &person, caller, procedure::Write(committee, answer))
                 .await
                 .map_err(|e| ApiFailure::new(502u16,"handoff_return_pending",format!("Refusal recorded. Repeat the refusal with the same reason to retry delivery. {}",e.message())))?;
