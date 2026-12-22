@@ -31,6 +31,7 @@ struct Faulty {
     inner: Arc<dyn LogStore>,
     /// Fail the next write of a kernel grant list, its id already reserved.
     lists: AtomicBool,
+    unreadable_decision: AtomicBool,
     /// Store the next personal request, then report a failure.
     replies: AtomicBool,
 }
@@ -73,6 +74,12 @@ impl LogStore for Faulty {
     }
     async fn get(&self, c: &CommitteeId, seq: Seq) -> Result<Option<Event>, LogError> {
         self.inner.get(c, seq).await
+    }
+    async fn get_by_id(&self, c: &CommitteeId, id: &EventId) -> Result<Option<Event>, LogError> {
+        if take(&self.unreadable_decision) {
+            return Err(down());
+        }
+        self.inner.get_by_id(c, id).await
     }
     async fn head(&self, c: &CommitteeId) -> Result<Seq, LogError> {
         self.inner.head(c).await
@@ -185,6 +192,7 @@ async fn open(inner: Arc<dyn LogStore>, policy: PersonalPolicy) -> Rig {
     let store = Arc::new(Faulty {
         inner,
         lists: AtomicBool::new(false),
+        unreadable_decision: AtomicBool::new(false),
         replies: AtomicBool::new(false),
     });
     let mut r = roster();
@@ -192,6 +200,7 @@ async fn open(inner: Arc<dyn LogStore>, policy: PersonalPolicy) -> Rig {
     let running = Server::builder(ServerConfig::new(r, tokens()), store.clone())
         .with_administration(sins::Administration::ServicesAndGovernance)
         .local_person(name("alice"))
+        .managed_owner(name("alice"))
         .personal_policy(policy)
         .start()
         .await
@@ -696,4 +705,141 @@ async fn a_dismissed_secretary_cannot_dispatch_even_when_appointed_again() {
         Err(PersonalError::Refused(_))
     ));
     assert!(rig.roots(&at("alpha")).await.is_empty());
+}
+
+#[tokio::test]
+async fn personal_permit_stays_on_the_persons_link_after_migration() {
+    use senate_core::api::{self, ThreadOperation};
+    let rig = open(Arc::new(MemoryStore::new()), on()).await;
+    rig.prepare().await;
+    let c = at("alpha");
+    let client = reqwest::Client::new();
+    let local = rig.running.local_bridge.as_ref().unwrap();
+    let managed = &rig.running.seat_transports[&name("alice")];
+    let post = |event: NewEvent, token| {
+        let request = client
+            .post(format!(
+                "{}{}",
+                rig.running.base_url(),
+                api::events_path(&c)
+            ))
+            .bearer_auth(token)
+            .json(&event);
+        async move {
+            let response = request.send().await.unwrap();
+            assert!(
+                response.status().is_success(),
+                "{:?}",
+                response.text().await
+            );
+            response.json::<api::AppendResponse>().await.unwrap().event
+        }
+    };
+    for agent in ["lead", "worker"] {
+        client
+            .post(format!(
+                "{}{}",
+                rig.running.base_url(),
+                api::heartbeat_path(&c)
+            ))
+            .bearer_auth(ALICE)
+            .json(&Heartbeat {
+                dir: None,
+                branch: None,
+                hosted: Some(true),
+                paused: false,
+                agent: path(agent),
+                sessions: 1,
+                cursor: Seq::ZERO,
+                left: false,
+            })
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap();
+    }
+    for personal in [true, false] {
+        let (parent, decision) = if personal {
+            let grant = line("alpha", 1, 1);
+            rig.desk.issue(batch([grant.clone()])).await.unwrap();
+            let sent = rig
+                .desk
+                .dispatch(&path(SECRETARY), intent(&grant, "review"))
+                .await
+                .unwrap();
+            (sent.root, sent.root)
+        } else {
+            let root = post(
+                NewEvent::new(c.clone(), Kind::Request, agent_addr("requester"), "review")
+                    .to(agent_addr("lead")),
+                BOB,
+            )
+            .await;
+            let note = post(
+                ThreadOperation::Authorize { refuse: false }.append_command(
+                    c.clone(),
+                    person_addr("alice"),
+                    root.seq,
+                    EventId::new(),
+                ),
+                ALICE,
+            )
+            .await;
+            (root.seq, note.seq)
+        };
+        assert!(
+            rig.live(&c, decision).await,
+            "personal={personal} decision={decision}"
+        );
+        let child = post(
+            ThreadOperation::Delegate {
+                worker: path("worker"),
+                body: "review".into(),
+            }
+            .append_command(c.clone(), agent_addr("lead"), parent, EventId::new()),
+            ALICE,
+        )
+        .await;
+        for seq in [decision, child.seq] {
+            // Simulate changing transport between dispatch and delivery.
+            // The local link must not need an extra decision lookup.
+            rig.store.unreadable_decision.store(true, Ordering::SeqCst);
+            assert!(
+                rig.live(&c, seq).await,
+                "{personal} {seq} {decision} {child:?}"
+            );
+            let get = || {
+                client.get(format!(
+                    "{}{}",
+                    rig.running.base_url(),
+                    api::delegation_path(&c, seq)
+                ))
+            };
+            assert!(rig.store.unreadable_decision.load(Ordering::SeqCst));
+            let failed = get().bearer_auth(ALICE).send().await.unwrap();
+            assert!(
+                failed
+                    .json::<Option<senate_core::DelegationPermit>>()
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+            assert!(!rig.store.unreadable_decision.load(Ordering::SeqCst));
+            let node = local
+                .send(get().header(api::NODE_RELAY_HEADER, "1").build().unwrap())
+                .await
+                .unwrap();
+            let seat = managed.send(get().build().unwrap()).await.unwrap();
+            let http = get().bearer_auth(ALICE).send().await.unwrap();
+            for (route, response) in [("node", node), ("managed", seat), ("HTTP", http)] {
+                assert!(response.status().is_success(), "{route}");
+                let permit = response
+                    .json::<Option<senate_core::DelegationPermit>>()
+                    .await
+                    .unwrap();
+                assert_eq!(permit.is_some(), !personal, "{route} {seq}");
+            }
+        }
+    }
 }

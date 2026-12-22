@@ -1622,6 +1622,39 @@ fn senate_server(
     (transport, asked)
 }
 
+#[tokio::test]
+async fn node_relay_replaces_untrusted_marks() {
+    let dir = tempfile::tempdir().unwrap();
+    let local: crate::client::LocalTransport = Arc::new(|request| {
+        Box::pin(async move {
+            let values: Vec<_> = request
+                .headers()
+                .get_all(api::NODE_RELAY_HEADER)
+                .iter()
+                .collect();
+            assert_eq!(values, ["1"]);
+            Ok(http::Response::new(reqwest::Body::from("null")).into())
+        })
+    });
+    let front = test_front_with(dir.path(), "studio", Some(local)).await;
+    for spoof in [false, true] {
+        let mut headers = reqwest::header::HeaderMap::new();
+        if spoof {
+            headers.append(api::NODE_RELAY_HEADER, "0".parse().unwrap());
+            headers.append(api::NODE_RELAY_HEADER, "".parse().unwrap());
+        }
+        front
+            .node_api(crate::remote::node_api::ApiRequest {
+                method: reqwest::Method::GET,
+                path: "/v1/committees/project/delegation?seq=1".into(),
+                headers,
+                body: vec![],
+            })
+            .await
+            .unwrap();
+    }
+}
+
 /// A node's daemon reaches the control plane's Senate server over its
 /// mutually authenticated connection: a request, its credential left out;
 /// an event stream, each event as it is sent; nothing outside the API, and

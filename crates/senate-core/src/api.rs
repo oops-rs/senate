@@ -2,6 +2,9 @@
 use crate::{CommitteeId, Name, SenatorName, Seq};
 pub use sins::api::*;
 
+/// Set by the node relay. Presence can only restrict a request.
+pub const NODE_RELAY_HEADER: &str = "x-senate-node-relay";
+
 pub fn events_path(committee: &CommitteeId) -> String {
     format!("/v1/committees/{committee}/events")
 }

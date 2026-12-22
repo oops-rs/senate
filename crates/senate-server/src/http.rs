@@ -44,6 +44,7 @@ use failure::HttpFailure as ApiFailure;
 /// dereferences to), and what only the HTTP routes use.
 #[derive(Clone)]
 pub(crate) struct AppState {
+    pub(crate) store: Arc<dyn sins::storage::LogStore>,
     pub(crate) ops: Context,
     pub(crate) cards: Option<Arc<senate_observe::Registry>>,
 
@@ -425,21 +426,43 @@ async fn delegation_preview(
     Ok(Json(value))
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct PersonalLink;
+
 async fn delegation(
+    local: Option<axum::Extension<PersonalLink>>,
     State(state): State<AppState>,
     person: Person,
     caller: CallerCommittee,
     path: Result<Path<String>, PathRejection>,
     params: Result<Query<DelegationQuery>, QueryRejection>,
 ) -> Result<Json<Option<sins::DelegationPermit>>, ApiFailure> {
+    let path = decode_path(path)?;
     let value = crate::ops::common::delegation(
         state.ops,
         person,
         caller.0,
-        decode_path(path),
+        Ok(path.clone()),
         query(params).map_err(Into::into),
     )
     .await?;
+    if local.is_none()
+        && let Some(permit) = &value
+    {
+        // The kernel binds both a child and its parent permit to the
+        // stored decision. For a personal grant that decision IS the root.
+        // Only an ordinary Direct decision may leave this daemon.
+        let committee = committee_id(&path)?;
+        let Ok(Some(grant)) = state.store.get_by_id(&committee, &permit.grant_id).await else {
+            return Ok(Json(None));
+        };
+        if !matches!(
+            sins::ExecutionAuthPayload::of(&grant).map(|auth| auth.mode),
+            Some(sins::ExecutionAuthMode::Direct)
+        ) {
+            return Ok(Json(None));
+        }
+    }
     Ok(Json(value))
 }
 

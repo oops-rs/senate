@@ -269,10 +269,17 @@ impl ServerBuilder {
             bound: (listener, local_addr),
         } = hosted;
         let personal = local.clone().map(|identity| {
-            crate::Personal::new(ops.clone(), identity, store, personal, reader_blocker)
+            crate::Personal::new(
+                ops.clone(),
+                identity,
+                store.clone(),
+                personal,
+                reader_blocker,
+            )
         });
         let observe = observe.filter(|registry| embedded && registry.address() == local_addr);
         let mut app = http::router(AppState {
+            store,
             ops,
             cards: observe.clone(),
             bound: local_addr,
@@ -483,6 +490,15 @@ impl LocalBridge {
         local
             .headers_mut()
             .remove(axum::http::header::AUTHORIZATION);
+        // Only the person's own bridge has a desk. Managed seats also
+        // have a LocalIdentity, so that extension alone is insufficient.
+        if self.personal.is_some()
+            && !local
+                .headers()
+                .contains_key(senate_core::api::NODE_RELAY_HEADER)
+        {
+            local.extensions_mut().insert(http::PersonalLink);
+        }
         let response = match self.app.clone().oneshot(local).await {
             Ok(response) => response,
             Err(never) => match never {},
