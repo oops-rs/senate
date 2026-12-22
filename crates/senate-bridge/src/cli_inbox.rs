@@ -129,9 +129,7 @@ pub(super) async fn inbox(
         .await
         {
             Ok(cards) => Some(cards),
-            Err(e) if matches!(e.downcast_ref::<ipc::ClientError>(),Some(ipc::ClientError::Remote(err)) if err.code==ipc::APPOINTMENTS_OFF) => {
-                Some(Vec::new())
-            }
+            Err(e) if appointments_unavailable(&e) => Some(Vec::new()),
             Err(_) => None,
         }
     } else {
@@ -626,4 +624,32 @@ fn inbox_supports_unified_filters_and_close_subcommand() {
             ..
         })
     ));
+}
+
+fn appointments_unavailable(error: &anyhow::Error) -> bool {
+    matches!(error.downcast_ref::<ipc::ClientError>(), Some(ipc::ClientError::Remote(err))
+        if err.code == ipc::APPOINTMENTS_OFF
+            || err.message.starts_with("unreadable request: unknown variant `appointment_desk`"))
+}
+
+#[test]
+fn appointment_inbox_omits_only_disabled_or_unknown_operations() {
+    let remote = |msg: &str| {
+        anyhow::Error::new(ipc::ClientError::Remote(ipc::IpcError::bad_request(
+            msg.to_owned(),
+        )))
+    };
+    let op = Request::AppointmentDesk {
+        decision: ipc::AppointmentDecision::List,
+    }
+    .op();
+    assert!(appointments_unavailable(&remote(&format!(
+        "unreadable request: unknown variant `{op}`, expected one of `ping`"
+    ))));
+    assert!(!appointments_unavailable(&remote(
+        "unreadable request: unknown variant `list`"
+    )));
+    assert!(!appointments_unavailable(&anyhow::Error::new(
+        ipc::ClientError::Timeout
+    )));
 }
