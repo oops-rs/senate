@@ -662,6 +662,37 @@ async fn concurrent_operations_take_one_slot_each_and_one_operation_takes_one() 
 }
 
 #[tokio::test]
+async fn a_revocation_reads_as_revoked_only_once_the_kernel_confirms_it() {
+    let rig = open(Arc::new(MemoryStore::new()), on()).await;
+    rig.prepare().await;
+    let used = line("alpha", 2, 1);
+    rig.desk.issue(batch([used.clone()])).await.unwrap();
+    let me = path(SECRETARY);
+    let sent = rig
+        .desk
+        .dispatch(&me, intent(&used, "review"), Arc::new(Allow))
+        .await
+        .unwrap();
+    rig.store.lists.store(true, Ordering::SeqCst);
+    assert!(rig.desk.revoke(&used.id).await.is_err());
+    // The kernel still allows the request, so nothing may say it ended.
+    assert!(rig.live(&at("alpha"), sent.root).await);
+    let pending = &rig.desk.receipts().await.unwrap()[0];
+    assert_eq!(pending.line, LineState::Revoking);
+    assert_eq!(pending.standing, Standing::Unverified);
+    let more = rig
+        .desk
+        .dispatch(&me, intent(&used, "another"), Arc::new(Allow))
+        .await;
+    assert!(more.is_err());
+
+    let ended = rig.desk.revoke(&used.id).await.unwrap();
+    assert!(matches!(ended.line, LineState::Revoked { .. }));
+    assert_eq!(ended.standing, Standing::Revoked);
+    assert!(!rig.live(&at("alpha"), sent.root).await);
+}
+
+#[tokio::test]
 async fn revoking_ends_unused_and_outstanding_work_and_tells_the_log() {
     let rig = open(Arc::new(MemoryStore::new()), on()).await;
     rig.prepare().await;

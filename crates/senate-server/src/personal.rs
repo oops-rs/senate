@@ -338,7 +338,9 @@ impl Personal {
                     Standing::Unverified
                 }
             }
-            LineState::Revoking | LineState::Revoked { .. } => Standing::Revoked,
+            // Not confirmed: the kernel may still allow what was already sent.
+            LineState::Revoking => Standing::Unverified,
+            LineState::Revoked { .. } => Standing::Revoked,
             LineState::NotTried | LineState::Unknown | LineState::Refused { .. } => {
                 Standing::NotIssued
             }
