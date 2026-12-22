@@ -1368,8 +1368,17 @@ impl Front {
         } else {
             None
         };
-        let approval_target = if let Request::ApproveSession { senator, decision } = &request {
-            match self.primary().pending_hosted_approval(senator).await {
+        let approval_target = if let Request::ApproveSession {
+            senator,
+            decision,
+            notice,
+        } = &request
+        {
+            match self
+                .primary()
+                .pending_hosted_approval(senator, notice.as_ref())
+                .await
+            {
                 Ok(target) => {
                     let subject: String = target
                         .description
@@ -1549,12 +1558,15 @@ impl Front {
             return wrap(self.primary().grant_confirmed(&plan).await);
         }
         if let Some(target) = approval_target {
-            let Request::ApproveSession { decision, .. } = approved.into_request() else {
+            let Request::ApproveSession {
+                decision, notice, ..
+            } = approved.into_request()
+            else {
                 unreachable!("presence request is sealed to its original payload");
             };
             return wrap(
                 self.primary()
-                    .answer_confirmed_hosted_prompt(&target, decision)
+                    .answer_confirmed_hosted_prompt(&target, notice.as_ref(), decision)
                     .await,
             );
         }
@@ -2862,6 +2874,7 @@ mod tests {
             Request::ApproveSession {
                 senator: bare.clone(),
                 decision: crate::approvals::Decision::Allow,
+                notice: None,
             },
             Request::RemoteControl {
                 command: crate::remote::Control::PrepareEnable {

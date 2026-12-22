@@ -354,7 +354,9 @@ pub(crate) fn request_reason(
     use crate::ipc::Request;
     use senate_observe::AdminRequest;
     let action = match request {
-        Request::ApproveSession { senator, decision } => locale.pick(
+        Request::ApproveSession {
+            senator, decision, ..
+        } => locale.pick(
             format!("对 {senator} 的权限提示执行 {decision:?}"),
             format!("{decision:?} permission prompt for {senator}"),
         ),

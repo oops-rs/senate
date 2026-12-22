@@ -1169,6 +1169,7 @@ fn cli_only_announces_authentication_for_speaker_level_commands() {
         Request::ApproveSession {
             senator: bare,
             decision: crate::approvals::Decision::Allow,
+            notice: None,
         },
     ];
     for request in &speaker_level {

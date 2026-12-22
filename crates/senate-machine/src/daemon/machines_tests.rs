@@ -1611,6 +1611,7 @@ async fn machines_a_daemon_node_serves_only_what_routing_sends_within_its_own_po
     let approve = Request::ApproveSession {
         senator: "west::docs".parse().unwrap(),
         decision: crate::approvals::Decision::Allow,
+        notice: None,
     };
     assert!(
         node.call(approve.clone(), false, false)

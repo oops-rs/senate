@@ -215,7 +215,7 @@ nonisolated final class FakeCore: AppCoreProtocol, @unchecked Sendable {
     func approve(id: String, decision: ApprovalDecision, userVerified: Bool) async throws {
         try record("approve \(id) \(decision)")
     }
-    func approveSession(label: String, decision: ApprovalDecision, userVerified: Bool) async throws {
+    func approveSession(label: String, prompt: String?, decision: ApprovalDecision, userVerified: Bool) async throws {
         try record("approve-session \(label) \(decision)")
     }
     func resumeSession(label: String) async throws {

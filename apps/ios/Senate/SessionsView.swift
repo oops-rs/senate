@@ -547,7 +547,7 @@ struct SessionGateCard: View {
             since = hosted.promptSince ?? gate.since
             answer = { action, decision in
                 (hosted.sessionId, String(localized: "\(action.title) for \(hosted.displayName)"),
-                 { try await $0.approveSession(label: hosted.label, decision: decision, userVerified: true) })
+                 { try await $0.approveSession(label: hosted.label, prompt: hosted.promptNotice, decision: decision, userVerified: true) })
             }
         case let .toolApproval(approval):
             title = approval.summary
@@ -569,7 +569,7 @@ struct SessionGateCard: View {
         actions = (hosted.promptAnswerable ? [.allow, .allowForSession, .deny] : []) + (hosted.running ? [.openTerminal] : [])
         answer = { action, decision in
             (hosted.sessionId, String(localized: "\(action.title) for \(hosted.displayName)"),
-             { try await $0.approveSession(label: hosted.label, decision: decision, userVerified: true) })
+             { try await $0.approveSession(label: hosted.label, prompt: hosted.promptNotice, decision: decision, userVerified: true) })
         }
         self.openTerminal = openTerminal
     }

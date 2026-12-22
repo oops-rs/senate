@@ -1392,7 +1392,7 @@ fn the_waiting_prompt(
     rows: &[ipc::SessionRow],
     answer_given: bool,
     locale: Locale,
-) -> Result<(SenatorName, String), String> {
+) -> Result<(SenatorName, Option<senate_core::EventId>, String), String> {
     let waiting: Vec<&ipc::SessionRow> = rows
         .iter()
         .filter(|row| row.prompt.as_ref().is_some_and(|p| !p.screen))
@@ -1416,6 +1416,7 @@ fn the_waiting_prompt(
             let about = about(row);
             Ok((
                 row.primary.clone(),
+                row.prompt.as_ref().and_then(|p| p.notice_id.clone()),
                 match locale {
                     Locale::Zh => format!("回答 {name} 的权限请求：{about}"),
                     Locale::En => format!("Answering {name}'s prompt: {about}"),
@@ -2357,8 +2358,8 @@ pub(super) fn run_session(command: SessionCmd, output: Output) -> anyhow::Result
             use crate::approvals::Decision;
             let paths = Paths::from_env()?;
             let locale = BridgeConfig::locale_at(&paths.config());
-            let senator = match senator {
-                Some(senator) => session_senator(&paths, &senator)?,
+            let (senator, notice) = match senator {
+                Some(senator) => (session_senator(&paths, &senator)?, None),
                 None => {
                     let rows = runtime(false)?
                         .block_on(daemon_call::<ipc::SessionsReply>(
@@ -2366,12 +2367,13 @@ pub(super) fn run_session(command: SessionCmd, output: Output) -> anyhow::Result
                             &Request::Sessions,
                         ))?
                         .rows;
-                    let (senator, announcement) =
+                    let (senator, notice, announcement) =
                         the_waiting_prompt(&rows, once || always || deny, locale)
                             .map_err(|message| anyhow::anyhow!(message))?;
-                    // Said before the answer is sent, so it is never a surprise.
+                    // Said before the answer is sent, so it is never a surprise,
+                    // and only that prompt is answered.
                     eprintln!("{announcement}");
-                    AliasName::bare(senator)
+                    (AliasName::bare(senator), notice)
                 }
             };
             let decision = if deny {
@@ -2381,7 +2383,11 @@ pub(super) fn run_session(command: SessionCmd, output: Output) -> anyhow::Result
             } else {
                 Decision::Allow
             };
-            let request = Request::ApproveSession { senator, decision };
+            let request = Request::ApproveSession {
+                senator,
+                decision,
+                notice,
+            };
             let timeout = if announce_authentication(&request) {
                 crate::host::REQUEST_TIMEOUT + crate::app_confirmation::LIFETIME
             } else {
@@ -2742,10 +2748,11 @@ fn no_profiles_shows_one_to_copy_and_where() {
 fn approve_without_a_name_takes_only_the_one_waiting_prompt_and_says_so() {
     use crate::ipc::{HostState, HostedPrompt};
     use crate::test_support::row;
+    let shown = senate_core::EventId::new();
     let asking = |name: &str, alias: &str, screen: bool| {
         let mut row = row(name, Some(alias), HostState::Running);
         row.prompt = Some(HostedPrompt {
-            notice_id: None,
+            notice_id: Some(shown.clone()),
             tool: Some("Bash".into()),
             since: chrono::Utc::now(),
             screen,
@@ -2754,7 +2761,8 @@ fn approve_without_a_name_takes_only_the_one_waiting_prompt_and_says_so() {
     };
     let quiet = row("codex-9", Some("quiet"), HostState::Running);
     let one = [asking("claude-1", "reviewer", false), quiet.clone()];
-    let (senator, said) = the_waiting_prompt(&one, true, Locale::En).unwrap();
+    let (senator, notice, said) = the_waiting_prompt(&one, true, Locale::En).unwrap();
+    assert_eq!(notice.as_ref(), Some(&shown), "only the prompt it names");
     assert_eq!(senator.as_str(), "claude-1");
     assert!(said.starts_with("Answering reviewer's prompt: "), "{said}");
     // The answer is never assumed when the session is.

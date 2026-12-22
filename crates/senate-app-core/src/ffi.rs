@@ -1324,19 +1324,29 @@ impl AppCore {
     /// always (`AllowForSession`) or deny. The daemon answers it as they
     /// would at the terminal and notes it in the committee log; it refuses
     /// a prompt it only saw on the screen, which is answered by attaching.
+    /// `prompt` is the session's `prompt_notice` as it was shown: a prompt
+    /// that came after it is not answered.
     #[uniffi::method(default(user_verified = false))]
     pub async fn approve_session(
         &self,
         label: String,
+        prompt: Option<String>,
         decision: ApprovalDecision,
         user_verified: bool,
     ) -> Result<(), CoreError> {
         let senator = self.session_label(&label)?;
+        let notice = prompt
+            .map(|id| id.parse())
+            .transpose()
+            .map_err(|e| CoreError::Invalid {
+                message: format!("prompt: {e}"),
+            })?;
         self.act_as(
             user_verified,
             Action::ApproveSession {
                 senator,
                 decision: decision.into(),
+                notice,
             },
         )
         .await
