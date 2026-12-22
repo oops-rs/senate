@@ -292,3 +292,17 @@ async fn one_engine_across_processes() {
     assert!(child.wait().unwrap().success());
     assert_busy(contender);
 }
+
+// Captured from the SINS 0.2 SQLite writer (Senate 8110fcd5).
+#[test]
+fn legacy_triage_has_no_structured_grant_or_execution_authority() {
+    use senate_core::{ExecutionAuthPayload, TriagePayload, meta};
+    let page: senate_core::api::EventsPage = serde_json::from_str(r#"
+{"events":[{"seq":1,"committee":"alpha","id":"01MADTAA38Z36GC2ERRZDNBZP3","ts":"2026-12-22T02:47:01.994011Z","kind":"note","from":"senator::alice","body":"legacy","meta":{"triage":{"p_agent":0.0,"p_needs_human":0.0,"p_unsure":0.0,"verdict":"agent"}}}],"has_more":false}
+    "#).unwrap();
+    let event = &page.events[0];
+    let verdict: TriagePayload = serde_json::from_value(event.meta[meta::TRIAGE].clone()).unwrap();
+    assert!(verdict.seat_grants.is_none());
+    assert_eq!(verdict.value(), event.meta[meta::TRIAGE]);
+    assert!(ExecutionAuthPayload::of(event).is_none());
+}

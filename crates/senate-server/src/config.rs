@@ -181,6 +181,7 @@ mod tests {
     #[test]
     fn example_config_parses_and_keeps_extra_sections() {
         let config = ServerConfig::from_toml_str(EXAMPLE).unwrap();
+        assert_eq!(config.service_run_limit, None);
         assert_eq!(config.tokens.len(), 2);
         let roster = config.roster().unwrap();
         let alice = roster.resolve("Alice").unwrap();
