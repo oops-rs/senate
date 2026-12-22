@@ -78,34 +78,7 @@ impl Workers {
     }
 }
 
-pub(super) struct Permit<'a>(&'a Workers, CommitteeId, pub(super) Option<Link>);
-
-#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub(super) struct Link {
-    pub chair: SenatorName,
-    pub parent: Seq,
-    pub grant: Seq,
-    pub notice: EventId,
-}
-
-#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
-struct Brief {
-    committee: CommitteeId,
-    #[serde(flatten)]
-    link: Link,
-    prompt: Arc<str>,
-    #[serde(default)]
-    origin: String,
-    #[serde(default)]
-    target: Option<String>,
-    #[serde(default)]
-    unknown: bool,
-    worker: Option<SenatorName>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    worker_session: Option<String>,
-    filed: Option<Seq>,
-    expires: i64,
-}
+pub(super) struct Permit<'a>(&'a Workers, CommitteeId);
 
 impl Drop for Permit<'_> {
     fn drop(&mut self) {
@@ -128,8 +101,6 @@ pub(super) struct Entry {
     pub queued_ms: i64,
     pub wake: bool,
     pub position: usize,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub link: Option<Link>,
 }
 
 impl Entry {
@@ -164,16 +135,11 @@ struct Ledger {
     claimed: BTreeSet<String>,
     #[serde(default)]
     cancelled: Vec<Entry>,
-    #[serde(default)]
-    briefs: BTreeMap<String, Brief>,
 }
 
 #[derive(Serialize, Deserialize)]
 enum Action {
-    Stage(String, Brief),
-    Retired(String),
-    Finished(String, Option<(SenatorName, String)>),
-    Filed(String, SenatorName, Seq),
+    Finished(String),
     Start {
         id: String,
         committee: CommitteeId,
@@ -199,12 +165,8 @@ struct Outcome {
     waiting: Vec<Entry>,
     #[serde(default)]
     node_status: BTreeMap<String, String>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    unfiled: BTreeMap<String, (SenatorName, Option<String>)>,
     held: BTreeMap<String, usize>,
     unreported: BTreeSet<String>,
-    briefs: BTreeMap<String, Brief>,
-    link: Option<Link>,
 }
 
 impl Ledger {
@@ -233,65 +195,18 @@ impl Ledger {
                     .map_or(8, |v| v.get())
         };
         let missing = || IpcError::bad_request("No matching waiting worker / 没有相符的排队任务");
-        self.briefs.retain(|id, b| {
-            (b.filed.is_none() && (b.worker.is_some() || b.unknown))
-                || b.expires > now
-                || self.line.iter().any(|e| &e.id == id)
-        });
         let action = match action {
-            Action::Missing(id) if self.claimed.contains(&id) => Action::Finished(id, None),
+            Action::Missing(id) if self.claimed.contains(&id) => Action::Finished(id),
             other => other,
         };
         match action {
-            Action::Stage(id, mut brief) => {
-                brief.origin = node.into();
-                brief.target = None;
-                brief.worker_session = None;
-                brief.unknown = false;
-                if let Some(old) = self.briefs.get(&id) {
-                    if old.committee != brief.committee
-                        || old.link.chair != brief.link.chair
-                        || old.link.parent != brief.link.parent
-                        || old.link.grant != brief.link.grant
-                        || old.prompt != brief.prompt
-                    {
-                        return Err(missing());
-                    }
-                } else if self.line.iter().any(|e| e.id == id) {
-                    return Err(missing());
-                } else {
-                    self.briefs.insert(id, brief);
-                }
-            }
-            Action::Retired(id) => {
-                if self.briefs.get(&id).is_some_and(|b| {
-                    b.target.as_deref() == Some(node) && b.worker.is_some() && b.filed.is_none()
-                }) {
-                    self.briefs.remove(&id);
-                }
-            }
-            Action::Finished(id, worker) => {
+            Action::Finished(id) => {
                 if self.claimed.contains(&id)
                     && self.line.iter().any(|e| e.node == node && e.id == id)
                 {
-                    if let Some(b) = self.briefs.get_mut(&id) {
-                        b.unknown = worker.is_none();
-                        if let Some((name, session)) = worker {
-                            b.worker = Some(name);
-                            b.worker_session = Some(session);
-                        }
-                    }
                     self.claimed.remove(&id);
                     self.line.retain(|e| e.id != id);
                 }
-            }
-            Action::Filed(id, chair, seq) => {
-                let b = self
-                    .briefs
-                    .get_mut(&id)
-                    .filter(|b| b.link.chair == chair && b.worker.is_some())
-                    .ok_or_else(missing)?;
-                b.filed = Some(seq);
             }
             Action::Start {
                 id,
@@ -321,19 +236,6 @@ impl Ledger {
                 } else if retry {
                     return Err(missing());
                 }
-                let link = if let Some(b) = self.briefs.get_mut(&id) {
-                    if b.committee != committee
-                        || actor != Address::senator(&b.link.chair).in_text()
-                        || b.worker.is_some()
-                        || b.unknown
-                    {
-                        return Err(missing());
-                    }
-                    b.target = Some(node.into());
-                    Some(b.link.clone())
-                } else {
-                    None
-                };
                 let first = self
                     .line
                     .iter()
@@ -353,7 +255,6 @@ impl Ledger {
                             wake,
                             queued_ms: now,
                             position: 0,
-                            link,
                         });
                         self.line.len() - 1
                     });
@@ -368,12 +269,8 @@ impl Ledger {
                         if wake {
                             self.line.remove(i);
                         } else {
-                            reply.link = self.line[i].link.clone();
                             self.claimed.insert(id.clone());
                         }
-                    }
-                    if found.is_none() {
-                        self.briefs.remove(&id);
                     }
                     if let Some(counts) = self.nodes.get_mut(node) {
                         *counts.entry(committee).or_default() += 1;
@@ -404,16 +301,6 @@ impl Ledger {
                         ..e.clone()
                     });
                 }
-                for (id, b) in &self.briefs {
-                    if b.committee == committee
-                        && Address::senator(&b.link.chair).in_text() == actor
-                        && (b.unknown
-                            || b.worker.is_some()
-                            || reply.waiting.iter().any(|e| &e.id == id))
-                    {
-                        reply.briefs.insert(id.clone(), b.clone());
-                    }
-                }
                 reply.unreported.clone_from(&self.unreported);
             }
             Action::Poll => {
@@ -434,14 +321,6 @@ impl Ledger {
             Action::Missing(id) | Action::Remove(id) => {
                 if self.line.iter().any(|e| e.node == node && e.id == id) {
                     self.claimed.remove(&id);
-                }
-                if self
-                    .line
-                    .iter()
-                    .chain(&self.cancelled)
-                    .any(|e| e.id == id && e.node == node)
-                {
-                    self.briefs.remove(&id);
                 }
                 self.line.retain(|e| e.node != node || e.id != id);
                 self.cancelled.retain(|e| e.node != node || e.id != id);
@@ -563,21 +442,6 @@ impl Shared {
                 });
             }
         }
-        let brief_valid = |b: &Brief| {
-            (b.origin.is_empty() || valid(&b.origin)) && b.target.as_deref().is_none_or(valid)
-        };
-        let mut unfiled = BTreeMap::new();
-        if matches!(action, Action::Poll) {
-            for (id, b) in &current.briefs {
-                if b.target.as_deref() == Some(node)
-                    && b.filed.is_none()
-                    && brief_valid(b)
-                    && let Some(worker) = &b.worker
-                {
-                    unfiled.insert(id.clone(), (worker.clone(), b.worker_session.clone()));
-                }
-            }
-        }
         if matches!(action, Action::Poll)
             && current.line.is_empty()
             && current.cancelled.is_empty()
@@ -588,10 +452,8 @@ impl Shared {
                 .as_ref()
                 .is_none_or(|devices| devices == &current.devices)
             && current.nodes.keys().all(|name| valid(name))
-            && current.briefs.values().all(brief_valid)
         {
             return Ok(Outcome {
-                unfiled,
                 version: current.versions.get(node).cloned(),
                 ..Default::default()
             });
@@ -601,13 +463,10 @@ impl Shared {
             next.devices.clone_from(devices);
             next.nodes.retain(|n, _| valid(n));
             next.versions.retain(|n, _| valid(n));
-            next.line
-                .retain(|e| valid(&e.node) && next.briefs.get(&e.id).is_none_or(brief_valid));
-            next.cancelled
-                .retain(|e| valid(&e.node) && next.briefs.get(&e.id).is_none_or(brief_valid));
+            next.line.retain(|e| valid(&e.node));
+            next.cancelled.retain(|e| valid(&e.node));
             next.claimed
                 .retain(|id| next.line.iter().any(|e| &e.id == id));
-            next.briefs.retain(|_, b| brief_valid(b));
         }
         if let Some((device, _, snapshot)) = report {
             next.devices.insert(node.into(), device.into());
@@ -699,7 +558,6 @@ impl Shared {
                 );
             }
         }
-        reply.unfiled = unfiled;
         next.offline.clear();
         if remote {
             if &next != current || (start.is_some() && reply.waiting.is_empty()) {
@@ -789,7 +647,6 @@ impl Shared {
                             | Source::Automatic,
                         ..
                     }
-                    | Action::Stage(..)
                     | Action::Poll => Ok(Outcome::default()),
                     _ => Err(IpcError::bad_request(
                         "Upgrade the control plane to manage the worker queue / 请升级控制面以管理执行者队列",
@@ -869,61 +726,15 @@ impl Shared {
             ));
             return Err(IpcError::new("worker_waiting", value.to_string()));
         }
-        Ok(Permit(&self.workers, c.clone(), outcome.link))
-    }
-
-    pub(super) async fn stage_worker(
-        &self,
-        session: &SessionSelector,
-        standing: &ipc::DelegationStanding,
-        id: String,
-        prompt: String,
-    ) -> Result<(), IpcError> {
-        let uuid = uuid::Uuid::parse_str(&id).map_err(IpcError::internal)?;
-        if uuid.get_version() != Some(uuid::Version::SortRand) || prompt.trim().is_empty() {
-            return Err(IpcError::bad_request("Invalid delegated launch"));
-        }
-        let chair = self.delegating_chair(session, &standing.committee)?;
-        let expires = chrono::Utc::now().timestamp_millis() + 7 * 86_400_000;
-        let brief = Brief {
-            committee: standing.committee.clone(),
-            link: Link {
-                chair,
-                parent: standing.parent,
-                grant: standing.grant,
-                notice: EventId::new(),
-            },
-            prompt: prompt.into(),
-            origin: String::new(),
-            target: None,
-            unknown: false,
-            worker: None,
-            worker_session: None,
-            filed: None,
-            expires,
-        };
-        self.admission(Action::Stage(uuid.to_string(), brief))
-            .await?;
-        Ok(())
+        Ok(Permit(&self.workers, c.clone()))
     }
 
     pub(super) async fn worker_receipt_missing(&self, id: String) -> Result<(), IpcError> {
         self.admission(Action::Missing(id)).await.map(|_| ())
     }
 
-    pub(super) async fn worker_unknown(&self, id: String) -> Result<(), IpcError> {
-        self.admission(Action::Finished(id, None)).await.map(|_| ())
-    }
-
-    pub(super) async fn worker_started(
-        &self,
-        id: String,
-        worker: SenatorName,
-        session: String,
-    ) -> Result<(), IpcError> {
-        self.admission(Action::Finished(id, Some((worker, session))))
-            .await?;
-        Ok(())
+    pub(super) async fn release_claim(&self, id: String) -> Result<(), IpcError> {
+        self.admission(Action::Finished(id)).await.map(|_| ())
     }
 
     pub(super) async fn worker_queue(
@@ -931,87 +742,21 @@ impl Shared {
         session: &SessionSelector,
         committee: Option<CommitteeId>,
         cancel: Option<String>,
-        file: Option<String>,
     ) -> Result<Value, IpcError> {
-        if file.is_some() && cancel.is_some() {
-            return Err(IpcError::bad_request("Choose file or cancel"));
-        }
         let committee = match committee {
             Some(c) => c,
             None => self.bound(&self.resolve(session)?)?,
         };
         let auth = self.authorize_spawn(session, None).await?;
         auth.check_target(&committee, false)?;
-        let mut outcome = self
+        let outcome = self
             .admission(Action::Inspect {
                 committee: committee.clone(),
                 actor: auth.actor(),
                 cancel,
             })
             .await?;
-        if let Some(id) = file {
-            let b = outcome
-                .briefs
-                .get(&id)
-                .ok_or_else(|| IpcError::bad_request("No saved task / 未找到任务"))?;
-            if b.unknown {
-                return Err(IpcError::bad_request(
-                    "Launch result unknown. Check the sessions before filing. / 启动结果未知，请先检查会话。",
-                ));
-            }
-            let worker = b
-                .worker
-                .clone()
-                .ok_or_else(|| IpcError::bad_request("Still waiting / 仍在排队"))?;
-            let command = EventId::from_bytes(
-                *uuid::Uuid::parse_str(&id)
-                    .map_err(IpcError::internal)?
-                    .as_bytes(),
-            );
-            let posted = self
-                .on_thread_mutate(
-                    session,
-                    committee,
-                    b.link.parent,
-                    command,
-                    api::ThreadOperation::Delegate {
-                        worker,
-                        body: b.prompt.to_string(),
-                    },
-                )
-                .await?;
-            self.admission(Action::Filed(id, b.link.chair.clone(), posted.seq))
-                .await?;
-            return serde_json::to_value(posted).map_err(IpcError::internal);
-        }
-        // The original spawn retry can file the same command directly.
-        // Reconcile lost filing receipts against the server's usage log.
-        for (id, b) in &mut outcome.briefs {
-            if b.worker.is_some()
-                && b.filed.is_none()
-                && let Ok(uuid) = uuid::Uuid::parse_str(id)
-                && let Ok(grant) = self.fetch_event(&committee, b.link.grant).await
-                && let Ok(Some(child)) = self
-                    .delegated_child(&committee, &grant, &EventId::from_bytes(*uuid.as_bytes()))
-                    .await
-            {
-                b.filed = Some(child.seq);
-                self.admission(Action::Filed(id.clone(), b.link.chair.clone(), child.seq))
-                    .await?;
-            }
-        }
-        let mut value = serde_json::to_value(&outcome).map_err(IpcError::internal)?;
-        for (id, b) in outcome.briefs {
-            if b.unknown {
-                value["briefs"][&id]["status"] =
-                    serde_json::json!(self.locale.pick("结果未知", "result unknown"));
-            } else if b.worker.is_some() && b.filed.is_none() {
-                value["briefs"][&id]["status"] = serde_json::json!(
-                    self.locale
-                        .pick("已启动，任务尚未提交", "started, task not filed")
-                );
-            }
-        }
+        let value = serde_json::to_value(&outcome).map_err(IpcError::internal)?;
         Ok(value)
     }
 
@@ -1192,19 +937,6 @@ impl Shared {
                 on_heap(|| self.resume_startup_pause(&pause)).await;
             }
         }
-        if !poll.unfiled.is_empty() {
-            // Only the worker's own machine can confirm retirement.
-            // A stopped session with a resumable record still owns its task.
-            for (id, (agent, session)) in poll.unfiled {
-                if self
-                    .store
-                    .worker_retired(&agent, session.as_deref())
-                    .map_err(internal)?
-                {
-                    self.admission(Action::Retired(id)).await?;
-                }
-            }
-        }
         for entry in poll.waiting {
             if entry.wake {
                 let still_waiting = if let Some(sid) = entry.id.strip_prefix("wake-")
@@ -1270,238 +1002,6 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn review_limit_unknown() -> anyhow::Result<()> {
-        let dir = tempfile::tempdir()?;
-        let front = machines::tests::test_front_with(dir.path(), "studio", None).await;
-        let s = front.primary();
-        let c: CommitteeId = "west".parse()?;
-        let id = ipc::new_spawn_attempt_id();
-        let chair: SenatorName = "lead".parse()?;
-        let actor = Address::senator(&chair).in_text();
-        let brief = Brief {
-            committee: c.clone(),
-            link: Link {
-                chair,
-                parent: Seq(1),
-                grant: Seq(2),
-                notice: EventId::new(),
-            },
-            prompt: "test".into(),
-            origin: String::new(),
-            target: None,
-            unknown: false,
-            worker: None,
-            worker_session: None,
-            filed: None,
-            expires: i64::MAX,
-        };
-        let mut held = vec![];
-        for i in 0..8 {
-            held.push(
-                s.reserve_worker(&c, &i.to_string(), actor.clone(), Source::Agent)
-                    .await?,
-            );
-        }
-        s.admission(Action::Stage(id.clone(), brief)).await?;
-        assert!(
-            matches!(s.reserve_worker(&c, &id, actor.clone(), Source::Agent).await,
-            Err(e) if e.code == "worker_waiting")
-        );
-        drop(held);
-        // Freeze a caller retry between begin_launch and record_created.
-        let guard = s.spawn_attempts.enter(&id).await;
-        let _permit = s
-            .reserve_worker(&c, &id, actor.clone(), Source::Queued)
-            .await?;
-        let order = s.resolve_spawn_order(host_policy::SpawnInput {
-            runtime: Some(ipc::HostedRuntime::Claude),
-            profile: None,
-            committee: c.clone(),
-            alias: None,
-            duty: None,
-            cwd: dir.path().to_owned().into(),
-            chair: false,
-            secretary: false,
-            prompt: None,
-            model: Default::default(),
-        })?;
-        let record = serde_json::json!({"phase":"Launching","actor":actor,"order":order});
-        assert!(s.store.insert_spawn_attempt(&id, &record.to_string(), 0)?);
-        drop(guard);
-        s.store.prune_delivery(Default::default())?;
-        assert!(s.store.spawn_attempt(&id)?.is_none());
-        s.drain_workers().await?;
-        let list = s
-            .admission(Action::Inspect {
-                committee: c,
-                actor,
-                cancel: None,
-            })
-            .await?;
-        assert!(list.briefs.get(&id).is_some_and(|b| b.unknown));
-        Ok(())
-    }
-    #[tokio::test]
-    async fn review_limit_retired() -> anyhow::Result<()> {
-        check_task_retirement(false).await
-    }
-
-    #[tokio::test]
-    async fn extra_limit_switch() -> anyhow::Result<()> {
-        check_task_retirement(true).await
-    }
-
-    async fn check_task_retirement(switch: bool) -> anyhow::Result<()> {
-        use crate::state::{HostedRegistration, SessionUpsert};
-        let dir = tempfile::tempdir()?;
-        let front = machines::tests::test_front_with(dir.path(), "studio", None).await;
-        let shared = front.primary();
-        let c: CommitteeId = "west".parse()?;
-        let mut hosts = Vec::new();
-        for i in 0..8 {
-            let id = EventId::new();
-            let path = crate::host::directory(&Paths::new(dir.path()), &id);
-            std::fs::create_dir_all(&path)?;
-            crate::fsmode::set_mode(path.parent().unwrap(), 0o700)?;
-            crate::fsmode::set_mode(&path, 0o700)?;
-            let owner = std::fs::File::create_new(path.join("owner"))?;
-            owner.lock()?;
-            let s = shared.store.register_hosted_session(
-                &SessionUpsert {
-                    session_id: format!("worker-{i}"),
-                    cwd: dir.path().into(),
-                    git_root: None,
-                    branch: None,
-                    inferred_committee: None,
-                    socket: None,
-                    token: None,
-                    claude_pid: None,
-                    transcript_path: None,
-                    ancestor_pids: vec![],
-                    runtime: Runtime::Claude,
-                    agent: format!("claude-worker-{i}").parse()?,
-                    agent_source: AgentSource::Harness,
-                },
-                &id,
-                &c,
-                HostedRegistration {
-                    cursor: None,
-                    model: &Default::default(),
-                    review_mode: None,
-                    private_codex: false,
-                    project: Default::default(),
-                },
-            )?;
-            hosts.push((owner, id, s));
-        }
-        assert_eq!(shared.occupancy()?[&c], 8);
-
-        let (owner, host, session) = hosts.pop().unwrap();
-        let s = shared;
-        let worker = session.agent.clone();
-        let id = ipc::new_spawn_attempt_id();
-        let chair: SenatorName = "lead".parse()?;
-        let actor = Address::senator(&chair).in_text();
-        let brief = Brief {
-            committee: c.clone(),
-            link: Link {
-                chair,
-                parent: Seq(1),
-                grant: Seq(2),
-                notice: EventId::new(),
-            },
-            prompt: "test".into(),
-            origin: String::new(),
-            target: None,
-            unknown: false,
-            worker: None,
-            worker_session: None,
-            filed: None,
-            expires: i64::MAX,
-        };
-
-        s.admission(Action::Stage(id.clone(), brief)).await?;
-        assert!(
-            s.reserve_worker(&c, &id, actor.clone(), Source::Agent)
-                .await
-                .is_err()
-        );
-        let mut owner = Some(owner);
-        if switch {
-            drop(hosts.pop());
-        } else {
-            drop(owner.take());
-            s.store
-                .set_session_state(&session.session_id, SessionState::Ended)?;
-        }
-        let _permit = s
-            .reserve_worker(&c, &id, actor.clone(), Source::Queued)
-            .await?;
-        s.worker_started(id.clone(), worker, session.session_id.clone())
-            .await?;
-        s.drain_workers().await?;
-        let before = s
-            .admission(Action::Inspect {
-                committee: c.clone(),
-                actor: actor.clone(),
-                cancel: None,
-            })
-            .await?;
-        assert!(before.briefs.contains_key(&id), "still bound");
-        let retiring = if switch {
-            let notice = NewEvent::new(c.clone(), Kind::Note, Address::Committee, "same seat");
-            let next = SessionUpsert {
-                session_id: "new-native".into(),
-                cwd: dir.path().into(),
-                git_root: None,
-                branch: None,
-                inferred_committee: None,
-                socket: None,
-                token: None,
-                claude_pid: None,
-                transcript_path: None,
-                ancestor_pids: vec![],
-                runtime: Runtime::Claude,
-                agent: session.agent.clone(),
-                agent_source: AgentSource::Harness,
-            };
-            s.store
-                .switch_hosted_session(&session, &next, &host, &notice)?;
-            assert_eq!(s.store.session_host("new-native")?, Some(host));
-            assert_eq!(s.occupancy()?[&c], 8);
-            s.drain_workers().await?;
-            let list = s
-                .admission(Action::Inspect {
-                    committee: c.clone(),
-                    actor: actor.clone(),
-                    cancel: None,
-                })
-                .await?;
-            assert!(list.briefs.contains_key(&id), "lost live seat task");
-            drop(owner.take());
-            s.store
-                .set_session_state(&next.session_id, SessionState::Ended)?;
-            next.session_id
-        } else {
-            session.session_id
-        };
-        assert!(
-            s.store
-                .retire_session(&retiring, &Paths::new(dir.path()))?
-                .is_some()
-        );
-        s.drain_workers().await?;
-        let list = s
-            .admission(Action::Inspect {
-                committee: c,
-                actor,
-                cancel: None,
-            })
-            .await?;
-        assert!(!list.briefs.contains_key(&id));
-        Ok(())
-    }
-    #[tokio::test]
     async fn worker_limit_pause_in_progress_still_counts() -> anyhow::Result<()> {
         use crate::state::{HostedRegistration, SessionUpsert};
         let dir = tempfile::tempdir()?;
@@ -1557,90 +1057,6 @@ mod tests {
         shared.store.clear_paused(agent)?;
         assert_eq!(shared.occupancy()?[&c], 8);
         assert!(matches!(ninth, Err(e) if e.code == "worker_waiting"));
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn worker_limit_poll_during_launch_preserves_delegated_brief() -> anyhow::Result<()> {
-        let dir = tempfile::tempdir()?;
-        let front = machines::tests::test_front_with(dir.path(), "studio", None).await;
-        let s = front.primary();
-        let c: CommitteeId = "west".parse()?;
-        let id = ipc::new_spawn_attempt_id();
-        let chair: SenatorName = "lead".parse()?;
-        let actor = Address::senator(&chair).in_text();
-        let brief = Brief {
-            committee: c.clone(),
-            link: Link {
-                chair,
-                parent: Seq(1),
-                grant: Seq(2),
-                notice: EventId::new(),
-            },
-            prompt: "test".into(),
-            origin: String::new(),
-            target: None,
-            unknown: false,
-            worker: None,
-            worker_session: None,
-            filed: None,
-            expires: i64::MAX,
-        };
-        let mut held = vec![];
-        for i in 0..8 {
-            held.push(
-                s.reserve_worker(&c, &i.to_string(), actor.clone(), Source::Agent)
-                    .await?,
-            );
-        }
-        s.admission(Action::Stage(id.clone(), brief)).await?;
-        assert!(
-            matches!(s.reserve_worker(&c, &id, actor.clone(), Source::Agent).await,
-            Err(e) if e.code == "worker_waiting")
-        );
-        drop(held);
-        // Freeze a caller retry between begin_launch and record_created.
-        let guard = s.spawn_attempts.enter(&id).await;
-        let _permit = s
-            .reserve_worker(&c, &id, actor.clone(), Source::Queued)
-            .await?;
-        let order = s.resolve_spawn_order(host_policy::SpawnInput {
-            runtime: Some(ipc::HostedRuntime::Claude),
-            profile: None,
-            committee: c.clone(),
-            alias: None,
-            duty: None,
-            cwd: dir.path().to_owned().into(),
-            chair: false,
-            secretary: false,
-            prompt: None,
-            model: Default::default(),
-        })?;
-        let record = serde_json::json!({"phase":"Launching","actor":actor,"order":order});
-        assert!(
-            s.store
-                .insert_spawn_attempt(&id, &record.to_string(), i64::MAX)?
-        );
-        let mut poll = Box::pin(s.drain_workers());
-        if let std::task::Poll::Ready(result) = futures::poll!(&mut poll) {
-            result?;
-        }
-        drop(poll);
-        let worker: SenatorName = "worker".parse()?;
-        s.worker_started(id.clone(), worker.clone(), "fixture".into())
-            .await?;
-        drop(guard);
-        let list = s
-            .admission(Action::Inspect {
-                committee: c,
-                actor,
-                cancel: None,
-            })
-            .await?;
-        assert_eq!(
-            list.briefs.get(&id).and_then(|b| b.worker.as_ref()),
-            Some(&worker)
-        );
         Ok(())
     }
 
@@ -1706,75 +1122,6 @@ mod tests {
         let _grant = s
             .reserve_worker(&c, "next", "chair".into(), Source::Agent)
             .await?;
-        Ok(())
-    }
-
-    #[test]
-    fn worker_limit_unfiled_or_unknown_survives_journal_expiry() -> anyhow::Result<()> {
-        let config = BridgeConfig::new("http://127.0.0.1", "test", "alice".parse()?);
-        let committee: CommitteeId = "west".parse()?;
-        let chair: SenatorName = "lead".parse()?;
-        let actor = Address::senator(&chair).in_text();
-        for unknown in [true, false] {
-            let mut q = Ledger::default();
-            let id = "job".to_string();
-            let link = Link {
-                chair: chair.clone(),
-                parent: Seq(1),
-                grant: Seq(2),
-                notice: EventId::new(),
-            };
-            q.line.push(Entry {
-                id: id.clone(),
-                node: "local".into(),
-                actor: actor.clone(),
-                committee: committee.clone(),
-                queued_ms: 1,
-                position: 1,
-                link: Some(link.clone()),
-                wake: false,
-            });
-            q.claimed.insert(id.clone());
-            q.briefs.insert(
-                id.clone(),
-                Brief {
-                    committee: committee.clone(),
-                    origin: "local".into(),
-                    target: Some("local".into()),
-                    link,
-                    prompt: "keep".into(),
-                    unknown: false,
-                    worker: None,
-                    worker_session: None,
-                    filed: None,
-                    expires: 2,
-                },
-            );
-            let end = if unknown {
-                Action::Finished(id.clone(), None)
-            } else {
-                Action::Finished(id.clone(), Some(("worker".parse()?, "fixture".into())))
-            };
-            q.apply("local", end, &Counts::new(), &config, 3)?;
-            let list = q.apply(
-                "local",
-                Action::Inspect {
-                    committee: committee.clone(),
-                    actor: actor.clone(),
-                    cancel: None,
-                },
-                &Counts::new(),
-                &config,
-                4,
-            )?;
-            assert!(list.waiting.is_empty());
-            assert_eq!(list.briefs[&id].unknown, unknown);
-            assert_eq!(&*list.briefs[&id].prompt, "keep");
-            if !unknown {
-                q.apply("local", Action::Retired(id), &Counts::new(), &config, 5)?;
-                assert!(q.briefs.is_empty());
-            }
-        }
         Ok(())
     }
 

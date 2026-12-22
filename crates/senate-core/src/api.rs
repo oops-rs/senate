@@ -43,10 +43,6 @@ pub fn batch_context_path(committee: &CommitteeId) -> String {
     format!("/v1/committees/{committee}/batch-context")
 }
 
-pub fn delegation_preview_path(committee: &CommitteeId, seq: Seq) -> String {
-    format!("/v1/committees/{committee}/delegation/preview?seq={seq}")
-}
-
 /// Validate a queued delegation against the committee writer at handover.
 pub fn delegation_path(committee: &CommitteeId, seq: Seq) -> String {
     format!("/v1/committees/{committee}/delegation?seq={seq}")
@@ -157,10 +153,6 @@ fn routes_preserve_the_wire_paths() -> Result<(), Box<dyn std::error::Error>> {
         (brief_path(&c), "brief"),
         (threads_path(&c), "threads"),
         (batch_context_path(&c), "batch-context"),
-        (
-            delegation_preview_path(&c, Seq(9)),
-            "delegation/preview?seq=9",
-        ),
         (delegation_path(&c, Seq(9)), "delegation?seq=9"),
         (seat_grants_path(&c), "seat-grants"),
         (presence_path(&c), "presence"),

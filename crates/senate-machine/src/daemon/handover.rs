@@ -21,10 +21,19 @@ impl Front {
                 "Use the local account outside a hosted session / 请在托管会话外使用本机账户",
             ));
         }
+        if matches!(request, Request::OutsideHandover { .. }) {
+            return Self::intake_retired();
+        }
         if let Some(hub) = self.hub_route() {
             return hub.call(&request, true).await;
         }
         self.outside_at(self.machines.local(), request).await
+    }
+    fn intake_retired() -> Reply {
+        Reply::err(IpcError::new(
+            codes::HANDOVER_REFUSED,
+            "New handovers are unavailable / 暂不接受新交办",
+        ))
     }
     pub(super) async fn outside_at(&self, machine: &str, request: Request) -> Reply {
         let shared = self.primary();
@@ -36,11 +45,7 @@ impl Front {
             name,
         };
         match request {
-            Request::OutsideHandover { name, goal } => wrap(
-                desk.handover(source(name), goal)
-                    .await
-                    .map_err(handover_error),
-            ),
+            Request::OutsideHandover { .. } => Self::intake_retired(),
             Request::HandoverResult { name, key } => wrap(
                 desk.handover_result(source(name), key)
                     .await

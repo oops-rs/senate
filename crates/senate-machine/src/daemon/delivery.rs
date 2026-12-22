@@ -1237,10 +1237,7 @@ impl Shared {
             Request::Checkpoint { session, .. } => ("checkpoint", session),
             Request::Send { session, .. } => ("send", session),
             Request::Secretaries { session, .. } => ("secretaries", session),
-            Request::PersonalDispatch { session, .. }
-            | Request::PersonalHandover { session, .. }
-            | Request::PersonalGrants { session, .. }
-            | Request::SecretaryWork { session, .. } => ("secretary_work", session),
+            Request::SecretaryWork { session, .. } => ("secretary_work", session),
             Request::SetChair { session, .. } => ("set_chair", session),
             Request::ChairDocket { session } => ("chair(docket)", session),
             Request::ChairLedger { session } => ("chair(ledger)", session),

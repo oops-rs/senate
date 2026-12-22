@@ -30,7 +30,7 @@ mod conference;
 mod continuity;
 mod criteria;
 mod decisions;
-mod delegations;
+
 mod desk_change;
 mod english;
 mod example_configs;

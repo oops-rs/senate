@@ -311,7 +311,6 @@ async fn hosted_session_caller_is_refused_for_speaker_and_prompt_free_requests()
             action: ipc::SecretaryOp::Add,
             for_: None,
             secretary: Some(senator.clone()),
-            expires_at: None,
         },
         Request::SetSecretarySession {
             target_session: Some("s".into()),
@@ -551,7 +550,6 @@ async fn hosted_session_caller_is_refused_for_speaker_and_prompt_free_requests()
             action: ipc::SecretaryOp::Remove,
             for_: None,
             secretary: Some(senator),
-            expires_at: None,
         },
     ];
 

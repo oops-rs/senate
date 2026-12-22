@@ -110,7 +110,6 @@ type LocalLink = Arc<std::sync::OnceLock<senate_server::LocalBridge>>;
 /// The machine whose person this server's in-process link acts for.
 struct LocalMachine {
     person: senate_core::Name,
-    personal: senate_core::personal::PersonalPolicy,
     ready: LocalLink,
 }
 
@@ -182,17 +181,8 @@ impl Assembly {
     /// The configuration was read from `file`: `secretary.toml` is read
     /// beside it ([`crate::config::secretary_dir`]), and what is shown names
     /// it.
-    pub(crate) fn local_machine(
-        mut self,
-        person: senate_core::Name,
-        personal: senate_core::personal::PersonalPolicy,
-        ready: LocalLink,
-    ) -> Self {
-        self.local_machine = Some(LocalMachine {
-            person,
-            personal,
-            ready,
-        });
+    pub(crate) fn local_machine(mut self, person: senate_core::Name, ready: LocalLink) -> Self {
+        self.local_machine = Some(LocalMachine { person, ready });
         self
     }
 
@@ -486,9 +476,7 @@ impl Assembly {
             server = server.observe(registry);
         }
         if let Some(machine) = &local_machine {
-            server = server
-                .local_person(machine.person.clone())
-                .personal_policy(machine.personal);
+            server = server.local_person(machine.person.clone());
         }
         let running = match listener {
             Some(listener) => server.start_with_listener(listener).await?,

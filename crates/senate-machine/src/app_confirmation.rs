@@ -95,16 +95,9 @@ mod queue {
             reason: &str,
         ) -> Option<ConfirmedRequest> {
             let _exclusive = self.helper.try_lock().ok()?;
-            macos::authenticate_helper(
-                home,
-                reason,
-                matches!(
-                    request,
-                    Request::Personal(crate::ipc::PersonalRequest::Issue { .. })
-                ),
-            )
-            .await
-            .then_some(ConfirmedRequest(request))
+            macos::authenticate_helper(home, reason)
+                .await
+                .then_some(ConfirmedRequest(request))
         }
 
         #[cfg(test)]
@@ -451,7 +444,6 @@ pub(crate) fn request_reason(
             action,
             for_,
             secretary,
-            expires_at,
             ..
         } => {
             let principal = for_
@@ -463,20 +455,6 @@ pub(crate) fn request_reason(
                 .map(ToString::to_string)
                 .unwrap_or_else(|| locale.pick("该 secretary", "the secretary").into());
             match action {
-                crate::ipc::SecretaryOp::GrantProxy => {
-                    let ttl = expires_at
-                        .map(|ts| {
-                            locale.pick(
-                                format!("，有效期至 {}", ts.to_rfc3339()),
-                                format!(" until {}", ts.to_rfc3339()),
-                            )
-                        })
-                        .unwrap_or_default();
-                    locale.pick(
-                        format!("为 {principal} 向 {secretary} 授予执行代理权限{ttl}"),
-                        format!("Grant execution proxy to {secretary} for {principal}{ttl}"),
-                    )
-                }
                 crate::ipc::SecretaryOp::RevokeProxy => locale.pick(
                     format!("撤销 {secretary} 为 {principal} 持有的执行代理权限"),
                     format!("Revoke execution proxy from {secretary} for {principal}"),
@@ -586,18 +564,6 @@ pub(crate) fn request_reason(
                 format!("转发并授权 {committee} #{thread} 给 {to}"),
                 format!("Forward and authorize {committee} #{thread} for {to}"),
             ),
-            senate_core::api::ThreadOperation::ConfirmAuthorization{preview} => {
-                if let Some(budget)=preview.budget {
-                    let limit=budget.limit;
-                    let until=budget.expires_at.to_rfc3339();
-                    locale.pick(
-                        format!("授权执行 {committee} #{thread}，允许当前主席在 {until} 前向你在本委员会的成员委派最多 {limit} 项子任务"),
-                        format!("Authorize {committee} #{thread} and let its current chair delegate up to {limit} child tasks to your agents here until {until}"),
-                    )
-                } else {
-                    locale.pick(format!("仅授权执行 {committee} #{thread}"),format!("Authorize only {committee} #{thread}"))
-                }
-            }
             senate_core::api::ThreadOperation::RevokeDelegation => locale.pick(
                 format!("撤销 {committee} #{thread} 的委派"),
                 format!("Revoke delegation for {committee} #{thread}"),
@@ -607,22 +573,34 @@ pub(crate) fn request_reason(
                 format!("Refuse execution authorization for {committee} #{thread}"),
             ),
             _ => locale.pick(
-                format!("授权执行 {committee} #{thread}。若收件人是你的主席，可能允许限额委派。"),
-                format!("Authorize execution of {committee} #{thread}. Your chair may delegate within server limits."),
+                format!("仅授权执行 {committee} #{thread}"),
+                format!("Authorize only {committee} #{thread}"),
             ),
         },
         Request::Authorize { committee, seq, .. } => locale.pick(
             format!("授权执行已转发请求 {committee} #{seq}"),
             format!("Authorize execution of forwarded request {committee} #{seq}"),
         ),
-        Request::Replace{..}|Request::ReplaceTo{..}=>locale.pick("替换会话，若原席位为主席则任命新主席".into(),"Replace the session and appoint its successor if it held the chair".into()),
+        Request::Replace { .. } | Request::ReplaceTo { .. } => locale.pick(
+            "替换会话，若原席位为主席则任命新主席".into(),
+            "Replace the session and appoint its successor if it held the chair".into(),
+        ),
         Request::DeskOpenCommittee { committee, .. } => locale.pick(
             format!("开启委员会 {committee} 并启动其主席"),
             format!("Open committee {committee} and start its chair"),
         ),
         Request::Personal(crate::ipc::PersonalRequest::EnableChairs { reviewed }) => {
-            let names = reviewed.chairs.iter().filter(|c| c.source==Some(senate_core::chair::ChairSource::Set)).filter_map(|c| Some(format!("{} = {}",c.committee,c.chair.as_ref()?))).collect::<Vec<_>>().join(", ");
-            locale.pick(format!("启用主席权限，任命清单 [{names}]"),format!("Enable chair authority and appoint [{names}]"))
+            let names = reviewed
+                .chairs
+                .iter()
+                .filter(|c| c.source == Some(senate_core::chair::ChairSource::Set))
+                .filter_map(|c| Some(format!("{} = {}", c.committee, c.chair.as_ref()?)))
+                .collect::<Vec<_>>()
+                .join(", ");
+            locale.pick(
+                format!("启用主席权限，任命清单 [{names}]"),
+                format!("Enable chair authority and appoint [{names}]"),
+            )
         }
         Request::SetChair {
             committee, senator, ..
@@ -808,7 +786,7 @@ pub(crate) fn request_reason(
             if matches!(
                 request,
                 Request::ThreadMutate {
-                    operation: senate_core::api::ThreadOperation::ConfirmAuthorization { .. },
+                    operation: senate_core::api::ThreadOperation::Authorize { refuse: false },
                     ..
                 }
             ) {
@@ -1168,7 +1146,6 @@ pub mod macos {
     unsafe extern "C" {
         fn senate_accessibility_trusted() -> bool;
         fn senate_device_owner_authenticated(reason: *const c_char) -> bool;
-        fn senate_review_personal_grants(table: *const c_char) -> bool;
         fn senate_guest_team(pid: i32, text: *mut c_char, size: usize) -> bool;
         pub(crate) fn senate_xpc_listen(
             name: *const c_char,
@@ -1694,7 +1671,7 @@ pub mod macos {
         })
     }
 
-    pub(super) async fn authenticate_helper(home: &Path, reason: &str, personal: bool) -> bool {
+    pub(super) async fn authenticate_helper(home: &Path, reason: &str) -> bool {
         use std::process::Stdio;
         use tokio::io::AsyncWriteExt as _;
 
@@ -1703,7 +1680,6 @@ pub mod macos {
         };
         let Ok(mut child) = tokio::process::Command::new(executable)
             .arg("--person-presence-helper")
-            .args(personal.then_some("--personal-review"))
             .env_clear()
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
@@ -1757,26 +1733,11 @@ pub mod macos {
             (1..=super::HELPER_LIMIT).contains(&reason.len()),
             "Invalid authentication request"
         );
-        let personal = std::env::args_os().nth(2).as_deref()
-            == Some(std::ffi::OsStr::new("--personal-review"));
         let reason = CString::new(reason)?;
-        let auth = if !personal {
-            reason.as_c_str()
-        } else if reason.as_bytes().starts_with("确认".as_bytes()) {
-            c"查看个人派单授权"
-        } else {
-            c"Review personal dispatch grants"
-        };
         anyhow::ensure!(
-            unsafe { senate_device_owner_authenticated(auth.as_ptr()) },
+            unsafe { senate_device_owner_authenticated(reason.as_ptr()) },
             "Authentication declined or unavailable"
         );
-        if personal {
-            anyhow::ensure!(
-                unsafe { senate_review_personal_grants(reason.as_ptr()) },
-                "Personal grant review declined or unavailable"
-            );
-        }
         Ok(())
     }
 
@@ -2754,12 +2715,6 @@ pub fn required(request: &crate::ipc::Request) -> bool {
 /// operational handlers directly. Keep prior signed-consent tests gated.
 pub(crate) fn fixture_requires_confirmation(request: &crate::ipc::Request) -> bool {
     use crate::ipc::Request;
-    if matches!(
-        request,
-        Request::Personal(crate::ipc::PersonalRequest::Issue { .. })
-    ) {
-        return true;
-    }
     matches!(
         request,
         Request::ObserveAdmin {
@@ -2920,49 +2875,13 @@ mod tests {
 
     #[cfg(target_os = "macos")]
     #[test]
-    fn delegation_confirmation_shows_the_sealed_limit_and_deadline() {
-        let deadline = chrono::DateTime::parse_from_rfc3339("2026-12-30T18:00:00Z")
-            .unwrap()
-            .with_timezone(&chrono::Utc);
+    fn approve_only_one_task() {
         let request = Request::ThreadMutate {
             session: Default::default(),
             committee: "test".parse().unwrap(),
             thread: senate_core::Seq(21),
             id: EventId::new(),
-            operation: senate_core::api::ThreadOperation::ConfirmAuthorization {
-                preview: senate_core::delegation::AuthorizationPreview {
-                    root_id: EventId::new(),
-                    budget: Some(senate_core::DelegationBudget {
-                        limit: 5,
-                        expires_at: deadline,
-                    }),
-                },
-            },
-        };
-        assert!(required(&request));
-        for (locale, quota) in [(Locale::En, "5 child tasks"), (Locale::Zh, "5 项子任务")] {
-            let reason = request_reason(&request, "operator", locale);
-            assert!(
-                reason.contains(quota) && reason.contains(&deadline.to_rfc3339()),
-                "{reason}"
-            );
-        }
-    }
-
-    #[cfg(target_os = "macos")]
-    #[test]
-    fn appointed_preview_offers_only_one_task() {
-        let request = Request::ThreadMutate {
-            session: Default::default(),
-            committee: "test".parse().unwrap(),
-            thread: senate_core::Seq(21),
-            id: EventId::new(),
-            operation: senate_core::api::ThreadOperation::ConfirmAuthorization {
-                preview: senate_core::delegation::AuthorizationPreview {
-                    root_id: EventId::new(),
-                    budget: None,
-                },
-            },
+            operation: senate_core::api::ThreadOperation::Authorize { refuse: false },
         };
         for (locale, expected) in [
             (Locale::En, "Authorize only test #21"),

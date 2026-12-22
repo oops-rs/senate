@@ -215,9 +215,6 @@ impl Front {
         peer: Option<u32>,
         session: &Session,
     ) -> Result<(), IpcError> {
-        #[cfg(all(test, target_os = "macos", debug_assertions))]
-        super::machines::tests::acceptance::CHECKS
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         if self.owns_session(session, peer)? {
             Ok(())
         } else {
@@ -934,19 +931,9 @@ impl Front {
             } if session == SessionSelector::default() => {
                 wrap(on_heap(|| self.primary().on_desk_authorize(committee, seq, note)).await)
             }
-            // A desk secretary's under its execution proxy; without one, the
-            // socket asks the person first (`agent_initiated_dispatch`).
-            Request::Authorize {
-                session,
-                committee,
-                seq,
-                note,
-            } => match self.presiding(&session).await {
-                Ok((seat, speaker)) => {
-                    wrap(on_heap(|| seat.on_authorize(&speaker, committee, seq, note)).await)
-                }
-                Err(e) => Reply::err(e),
-            },
+            Request::Authorize { .. } => {
+                Reply::err(IpcError::bad_request("Only a person can approve this task"))
+            }
             Request::Refuse {
                 session,
                 committee,
@@ -1380,14 +1367,10 @@ macro_rules! request_selector {
             | Request::Escalate { session, .. }
             | Request::Take { session, .. }
             | Request::ThreadMutate { session, .. }
-            | Request::DelegationCheck { session, .. }
             | Request::Inbox { session, .. }
             | Request::Checkpoint { session, .. }
             | Request::Send { session, .. }
             | Request::Secretaries { session, .. }
-            | Request::PersonalDispatch { session, .. }
-            | Request::PersonalHandover { session, .. }
-            | Request::PersonalGrants { session, .. }
             | Request::SecretaryWork { session, .. }
             | Request::SessionContext { session, .. }
             | Request::ChairDocket { session, .. }
@@ -1547,7 +1530,6 @@ macro_rules! request_selector {
             | Request::OrderRunNow { .. }
             | Request::OrderStatePut { .. }
             | Request::OrderMatterDelete { .. }
-            | Request::DelegationPreview { .. }
             | Request::OrderTokenManage { .. } => None,
         }
     };

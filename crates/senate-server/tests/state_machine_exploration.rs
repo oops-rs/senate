@@ -507,13 +507,27 @@ async fn exhaustive_task_claim_revocation_and_human_edit_interleavings_preserve_
                 roster,
                 vec![TokenConfig::with_token(alice.clone(), "alice-tok")],
             );
-            let running = Server::builder(config, Arc::new(MemoryStore::new()))
+            let orchard = CommitteeId::new("orchard").unwrap();
+            let store = Arc::new(MemoryStore::new());
+            sins::storage::LogStore::insert_registry(
+                store.as_ref(),
+                &format!("intelligent-grant:{sec1}"),
+                serde_json::json!(IntelligentTaskGrant {
+                    kinds: BTreeSet::from([
+                        IntelligentTaskKind::MemoryDigest,
+                        IntelligentTaskKind::BriefTop
+                    ]),
+                    committees: Some(BTreeSet::from([orchard.clone()]))
+                }),
+            )
+            .await
+            .unwrap();
+            let running = Server::builder(config, store)
                 .with_administration(sins::Administration::ServicesAndGovernance)
                 .start()
                 .await
                 .unwrap();
             let hub = running.admin().expect("test host administration");
-            let orchard = CommitteeId::new("orchard").unwrap();
 
             // Seed initial point + discussion event.
             let disc = hub
@@ -552,27 +566,6 @@ async fn exhaustive_task_claim_revocation_and_human_edit_interleavings_preserve_
                 running.base_url(),
                 senate_core::api::SECRETARY_WORK_PATH
             );
-
-            // Grant SEC1 explicit MemoryDigest grant so we can test dynamic revocation cleanly.
-            client
-                .post(&url)
-                .bearer_auth("alice-tok")
-                .json(&SecretaryWorkRequest {
-                    actor: SenatorName::new(alice.clone()).unwrap(),
-                    principal: None,
-                    operation: SecretaryWorkOp::SetIntelligentGrant {
-                        worker: sec1.clone(),
-                        grant: Some(IntelligentTaskGrant {
-                            kinds: BTreeSet::from([IntelligentTaskKind::MemoryDigest]),
-                            committees: Some(BTreeSet::from([orchard.clone()])),
-                        }),
-                    },
-                })
-                .send()
-                .await
-                .unwrap()
-                .error_for_status()
-                .unwrap();
 
             let (task, _) = hub
                 .enqueue_intelligent_task(NewIntelligentTask {
@@ -640,7 +633,7 @@ async fn exhaustive_task_claim_revocation_and_human_edit_interleavings_preserve_
                     }
                     1 => {
                         if revoke_mode {
-                            // Restrict SEC1 grant to BriefTop ONLY (revoking MemoryDigest!).
+                            // Revoke SEC1’s legacy MemoryDigest grant.
                             client
                                 .post(&url)
                                 .bearer_auth("alice-tok")

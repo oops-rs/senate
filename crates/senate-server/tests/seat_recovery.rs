@@ -439,6 +439,16 @@ async fn only_paired_grants_survive_restart_and_legacy_updates_preserve_them() {
         .unwrap();
     let second = office(store.clone()).await;
     assert!(!active(&second));
+    second.running.shutdown().await.unwrap();
+    store
+        .put_registry("secretaries:alice", Some(json!([HELPER])))
+        .await
+        .unwrap();
+    store
+        .put_registry("execution-proxies:alice", Some(grants.clone()))
+        .await
+        .unwrap();
+    let second = office(store.clone()).await;
     let route = api::secretaries_of_path(&path("alice"));
     for body in [
         json!({"secretaries":[HELPER],"execution_proxies":grants}),
@@ -521,22 +531,24 @@ async fn delegate_recovery_requires_a_live_owner_and_a_human_grantor() {
 
 #[tokio::test]
 async fn principal_refresh_does_not_release_owned_names_or_proxy_rights() {
-    let server = TestServer::start_configured(Arc::new(MemoryStore::new()), |c| {
+    let store = Arc::new(MemoryStore::new());
+    store
+        .put_registry("secretaries:alice", Some(json!([HELPER])))
+        .await
+        .unwrap();
+    store
+        .put_registry(
+            "execution-proxies:alice",
+            Some(json!([{"secretary":HELPER}])),
+        )
+        .await
+        .unwrap();
+    let server = TestServer::start_configured(store, |c| {
+        c.roster.agents.push(seated(HELPER, "bob"));
         c.roster.speaker = Some(path("alice").into());
     })
     .await;
     assert_eq!(server.act_as(BOB, HELPER).await, StatusCode::OK);
-    let response = server
-        .request(
-            Method::PUT,
-            &api::secretaries_of_path(&path("alice")),
-            ALICE,
-        )
-        .json(&json!({"secretaries":[HELPER],"execution_proxies":[{"secretary":HELPER}]}))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::OK);
     assert!(active(&server));
     server
         .running

@@ -118,8 +118,6 @@ pub(crate) fn required_scope(request: &Request) -> Option<AppScope> {
         | Request::Brief { .. }
         | Request::ChatThread { .. }
         | Request::Desk { set: None }
-        | Request::DelegationPreview { .. }
-        | Request::DelegationCheck { .. }
         | Request::SeatGrants { .. }
         | Request::CommitteeVisibility { .. }
         | Request::CommitteeSeatPolicy { .. }
@@ -507,19 +505,6 @@ mod tests {
     }
 
     #[test]
-    fn delegation_preview_only_needs_read_access() {
-        let preview =
-            request(serde_json::json!({"op":"delegation_preview","committee":"test","thread":1}));
-        assert_eq!(required_scope(&preview), Some(AppScope::Read));
-        let read = Scopes {
-            app_read: true,
-            ..Scopes::default()
-        };
-        assert_eq!(admit(&preview, &read, false), Ok(AppScope::Read));
-        assert!(admit(&preview, &Scopes::default(), true).is_err());
-    }
-
-    #[test]
     fn update_status_is_a_read_and_applying_or_confirming_is_a_verified_speaker_act() {
         let status = request(serde_json::json!({"op": "update_status"}));
         assert_eq!(required_scope(&status), Some(AppScope::Read));
@@ -586,11 +571,6 @@ mod tests {
 
     #[test]
     fn personal_desk_stays_local_even_with_all_scopes() {
-        use senate_core::EventId;
-        let session = SessionSelector {
-            session_id: Some("secretary".into()),
-            claude_pid: None,
-        };
         for request in [
             Request::HandoverResult {
                 name: "outside".into(),
@@ -604,39 +584,11 @@ mod tests {
                     goal: "review".into(),
                 },
             },
-            Request::PersonalHandover {
-                session: session.clone(),
-                review: senate_core::handover::Review {
-                    operation: senate_core::EventId::new(),
-                    digest: "fake".into(),
-                    action: senate_core::handover::Decision::Accept,
-                },
-            },
-            Request::PersonalGrants {
-                session: session.clone(),
-            },
-            Request::PersonalDispatch {
-                session,
-                intent: senate_core::personal::DispatchIntent {
-                    operation: EventId::new(),
-                    item: EventId::new(),
-                    grant: EventId::new(),
-                    body: "review".into(),
-                    repeat_of: None,
-                },
-            },
         ] {
             assert_eq!(admit(&request, &all(), true), Err(Refusal::NotRemote));
         }
         for action in [
             crate::ipc::PersonalRequest::View,
-            crate::ipc::PersonalRequest::Issue {
-                sources: vec![],
-                lines: vec![],
-            },
-            crate::ipc::PersonalRequest::Resume {
-                batch: senate_core::EventId::new(),
-            },
             crate::ipc::PersonalRequest::Revoke {
                 grant: senate_core::EventId::new(),
             },
@@ -883,7 +835,7 @@ mod tests {
             serde_json::json!({"op": "forward", "session": {}, "committee": "senate", "seq": 4}),
             serde_json::json!({"op": "refuse", "session": {}, "committee": "senate", "seq": 4, "reason": "no"}),
             serde_json::json!({"op": "secretaries", "session": {}, "action": "list"}),
-            serde_json::json!({"op": "secretaries", "session": {}, "action": "grant_proxy"}),
+            serde_json::json!({"op": "secretaries", "session": {}, "action": "revoke_proxy"}),
             serde_json::json!({"op": "secretaries", "session": {}, "action": "remove"}),
             serde_json::json!({"op": "spawn", "committee": "senate", "cwd": "/tmp"}),
             serde_json::json!({"op": "spawn", "committee": "senate", "cwd": "/tmp", "chair": true}),

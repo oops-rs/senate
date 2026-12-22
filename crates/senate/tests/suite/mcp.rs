@@ -716,7 +716,6 @@ async fn ask_answer_and_catch_up_end_to_end() {
         "directory",
         "duty",
         "escalate",
-        "handover",
         "handover_result",
         "inbox",
         "join",
@@ -1117,7 +1116,7 @@ async fn ask_refuses_recipients_that_would_never_answer() {
 }
 
 /// A seat asks itself only as the chair, once, with `request: true`: the
-/// mandate its person approves before it delegates. A member, a question,
+/// request its person approves. A member, a question,
 /// a follow-up or a request to itself and another is still refused.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn only_the_chair_files_one_request_to_itself() {

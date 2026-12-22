@@ -187,37 +187,6 @@ fn worker_limit_reappointment_cannot_resume_an_old_term() {
 }
 
 impl Shared {
-    async fn report_worker_start(
-        &self,
-        id: &str,
-        reply: &SpawnReply,
-        link: Option<&workers::Link>,
-    ) -> Result<(), IpcError> {
-        if let Some(link) = link {
-            let worker = &reply.senator;
-            let parent = link.parent;
-            let body=self.locale.pick(
-                format!("排队任务 {id} 已启动 {worker}，父请求 #{parent}。任务尚未提交。用 spawn file 和此 attempt_id 提交。"),
-                format!("Queued launch {id} started {worker} for parent #{parent}. Task not filed. Use spawn file with this attempt_id.")
-            );
-            let mut event = NewEvent::new(reply.committee.clone(), Kind::Note, self.person(), body)
-                .to(Address::senator(&link.chair))
-                .in_thread(parent);
-            event.id = link.notice.clone();
-            self.store.queue_host_notice(&event).map_err(internal)?;
-        }
-        self.worker_started(
-            id.to_string(),
-            reply.senator.clone(),
-            reply.session_id.clone(),
-        )
-        .await?;
-        if link.is_some() {
-            self.flush_host_notices().await;
-        }
-        Ok(())
-    }
-
     pub(super) fn queued_caller(
         &self,
         selector: &SessionSelector,
@@ -606,10 +575,8 @@ impl Shared {
         let Ok(mut record) = serde_json::from_str::<Record>(&json) else {
             return;
         };
-        if let Phase::Bound(reply) | Phase::Created(reply) = &record.phase {
-            let _ = self
-                .report_worker_start(&entry.id, reply, entry.link.as_ref())
-                .await;
+        if matches!(record.phase, Phase::Bound(_) | Phase::Created(_)) {
+            let _ = self.release_claim(entry.id).await;
             return;
         }
         drop(guard);
@@ -621,7 +588,7 @@ impl Shared {
         } = &record.phase
         else {
             if matches!(record.phase, Phase::Launching) {
-                let _ = self.worker_unknown(entry.id).await;
+                let _ = self.release_claim(entry.id).await;
             } else if !matches!(record.phase, Phase::Prepared) {
                 let _ = self.remove_waiter(entry.id).await;
             }
@@ -669,11 +636,7 @@ impl Shared {
                     Address::senior(&self.config.person),
                     body,
                 );
-                if let Some(link) = &entry.link {
-                    event = event
-                        .in_thread(link.parent)
-                        .to(Address::senator(&link.chair));
-                } else if let Some(name) = entry.asker() {
+                if let Some(name) = entry.asker() {
                     event = event.to(Address::senator(&name));
                 }
                 if self.store.queue_host_notice(&event).is_ok() {
@@ -868,23 +831,12 @@ impl Shared {
                 }
             }
         };
-        let link = permit.as_ref().and_then(|p| p.2.as_ref());
-        if let Some(link) = link {
-            let standing = self
-                .delegation_standing(&order.committee, &link.chair, link.parent)
-                .await?;
-            if standing.grant != link.grant || order.prompt.is_some() {
-                return Err(IpcError::bad_request("Delegation changed / 委派授权已变更"));
-            }
-        }
         let result = self
             .spawn_authorized(&auth, attempt.record.order.clone(), Some(&mut attempt))
             .await;
-        if let Phase::Bound(reply) = &attempt.record.phase {
-            if (retry || link.is_some())
-                && let Err(error) = self.report_worker_start(&attempt.id, reply, link).await
-            {
-                tracing::warn!(%error,"queued launch notice pending");
+        if matches!(attempt.record.phase, Phase::Bound(_)) {
+            if retry && let Err(error) = self.release_claim(attempt.id.clone()).await {
+                tracing::warn!(%error,"worker queue release pending");
             }
             drop(permit);
             let reply = self.resume_worker(&mut attempt, Ok(&auth)).await?;

@@ -1085,21 +1085,6 @@ pub fn footer(event: &Event, me: &Reader, locale: Locale) -> Option<String> {
     };
     let escalate = format!("mcp__senate__escalate(thread={root}, to=…)");
     if let Some(auth) = verified_execution_grant(event, me) {
-        if let Some(budget) = event
-            .meta
-            .get(meta::DELEGATION_BUDGET)
-            .and_then(|v| serde_json::from_value::<senate_core::DelegationBudget>(v.clone()).ok())
-            && matches!(auth.mode, senate_core::ExecutionAuthMode::Direct)
-        {
-            let committee = &event.committee;
-            let example = serde_json::json!({"committee":committee,"parent":root});
-            let limit = budget.limit;
-            let until = budget.expires_at;
-            return Some(locale.pick(
-                format!("↳ 本人已批准 #{root}。在 {until} 前，Chair 可在原任务范围内向同一人名下的本委员会成员委派最多 {limit} 项工作。用 ask(request=true) 或 spawn，传入 delegation={example}。启动会话仍需独立权限。完成后用 {answer} 回复。"),
-                format!("↳ A person approved #{root}. Until {until}, the chair can delegate up to {limit} requests within this task to local workers of the same owner. Use ask(request=true) or spawn with delegation={example}. Spawn still requires independent permission. Report with {answer}."),
-            ));
-        }
         let (via, note) = execution_auth_words(&auth, locale);
         return Some(match locale {
             Locale::Zh => format!(
@@ -1135,27 +1120,9 @@ pub fn footer(event: &Event, me: &Reader, locale: Locale) -> Option<String> {
         && event.thread.is_none()
     {
         let badge = auth.badge(locale);
-        let budget = event
-            .meta
-            .get(meta::DELEGATION_BUDGET)
-            .and_then(|v| serde_json::from_value::<senate_core::DelegationBudget>(v.clone()).ok())
-            .filter(|budget| budget.limit > 0);
-        let children = match budget {
-            Some(budget) => {
-                let example = serde_json::json!({"committee": event.committee, "parent": root});
-                let (limit, until) = (budget.limit, budget.expires_at);
-                locale.pick(
-                    format!("在 {until} 前，Chair 可向同一人名下的本委员会成员委派最多 {limit} 项，传入 delegation={example}。"),
-                    format!("Until {until}, the chair can delegate up to {limit} requests to workers of the same owner here with delegation={example}."),
-                )
-            }
-            None => locale
-                .pick("不能再次委派。", "No further delegation.")
-                .to_owned(),
-        };
         return Some(locale.pick(
-            format!("↳ {badge}。只执行本项任务。{children}合并、推送、发布、生产部署和扩大权限不在此授权内，需本人另行批准。完成后用 {answer} 回复。"),
-            format!("↳ {badge}. Execute only this request. {children} Merging, pushing, releasing, deploying to production and widening permissions are not covered and need the person's own approval. Report with {answer}."),
+            format!("↳ {badge}。只执行本项任务。不能再次委派。合并、推送、发布、生产部署和扩大权限不在此授权内，需本人另行批准。完成后用 {answer} 回复。"),
+            format!("↳ {badge}. Execute only this request. No further delegation. Merging, pushing, releasing, deploying to production and widening permissions are not covered and need the person's own approval. Report with {answer}."),
         ));
     }
     if is_forwarded_request(event) && !unsure(event) {

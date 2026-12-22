@@ -1620,7 +1620,7 @@ impl Shared {
                 .thread_events(committee, root)
                 .await
                 .map_err(|_| denied())?;
-            if !matches!(delegation::decision(&history), Some((event, auth))
+            if !matches!(history.iter().find_map(|e| senate_core::ExecutionAuthPayload::grant_of(e).map(|auth| (e, auth))), Some((event, auth))
                 if event.id.to_string() == *grant && auth.mode == senate_core::ExecutionAuthMode::Direct)
             {
                 return Err(denied());

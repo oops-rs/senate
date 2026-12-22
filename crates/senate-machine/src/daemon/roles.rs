@@ -1398,7 +1398,7 @@ impl Shared {
         committee: CommitteeId,
         seq: Seq,
         authorize: bool,
-        note: Option<String>,
+        _note: Option<String>,
         id: Option<EventId>,
     ) -> Result<Forwarded, IpcError> {
         let (item, _) = self.docket_item(&committee, seq).await?;
@@ -1426,16 +1426,9 @@ impl Shared {
         let to = intended.address().clone();
         let root = item.event;
         if authorize {
-            if above.is_some() {
-                return Err(IpcError::bad_request(
-                    "cross-Senate execution_auth is not supported across parent uplinks yet",
-                ));
-            }
-            if root.kind != Kind::Request {
-                return Err(IpcError::bad_request(
-                    "execution authorization can only be attached to a request",
-                ));
-            }
+            return Err(IpcError::bad_request(
+                "Only a person can authorize this forward",
+            ));
         }
         let asker = root.on_behalf_of.clone().unwrap_or(root.from.clone());
         let origin = Origin {
@@ -1454,38 +1447,6 @@ impl Shared {
             .to(to)
             .with_meta(meta::ORIGIN, origin.value())
             .with_meta(meta::ACTED_BY, acted.clone());
-        if authorize {
-            self.refresh_me().await;
-            let owner = self
-                .office()
-                .and_then(|o| o.desk_owner().cloned())
-                .ok_or_else(|| {
-                    IpcError::new(
-                        codes::NOT_PRESIDING,
-                        "this Senate's Speaker is not a local human principal",
-                    )
-                })?;
-            if !self.people().is_person(&owner) {
-                return Err(IpcError::new(
-                    codes::NOT_A_PERSON,
-                    "execution proxy requires the Speaker to be a human principal",
-                ));
-            }
-            let note = note
-                .as_deref()
-                .map(str::trim)
-                .filter(|n| !n.is_empty())
-                .map(str::to_owned);
-            let auth = senate_core::ExecutionAuthPayload {
-                authorized_by: owner.name().clone(),
-                mode: senate_core::ExecutionAuthMode::SecretaryProxy {
-                    secretary: acted_by.clone(),
-                },
-                note,
-                target_event_id: None,
-            };
-            forwarded = forwarded.with_meta(meta::EXECUTION_AUTH, auth.value());
-        }
         if let Some(refs) = root.refs {
             forwarded = forwarded.with_refs(refs);
         }
@@ -1507,7 +1468,6 @@ impl Shared {
                     thread: r.event.thread,
                     duplicate: r.duplicate,
                     unseen_escalation: None,
-                    delegation: None,
                 }
             }
             None => self.post(forwarded).await?,
@@ -1770,7 +1730,7 @@ impl Shared {
 
     // ---- secretaries ----------------------------------------------------------
 
-    /// List, add, remove, or grant/revoke execution proxy for a senator's
+    /// List, add, remove, or revoke execution proxy for a senator's
     /// secretaries: the session's agent's, or without a session the person's,
     /// unless `for_` names another.
     pub(crate) async fn on_secretaries(
@@ -1779,7 +1739,6 @@ impl Shared {
         op: SecretaryOp,
         for_: Option<SenatorName>,
         secretary: Option<SenatorName>,
-        expires_at: Option<chrono::DateTime<chrono::Utc>>,
     ) -> Result<SecretariesReply, IpcError> {
         let named = selector.session_id.is_some() || selector.claude_pid.is_some();
         let session = if named {
@@ -1812,7 +1771,7 @@ impl Shared {
                 self.locale,
             )));
         };
-        if matches!(op, SecretaryOp::GrantProxy | SecretaryOp::RevokeProxy) {
+        if matches!(op, SecretaryOp::RevokeProxy) {
             if session.is_some() {
                 return Err(IpcError::new(
                     codes::NOT_A_PERSON,
@@ -1824,26 +1783,7 @@ impl Shared {
                 .office()
                 .map(|o| o.execution_proxies)
                 .unwrap_or_default();
-            match op {
-                SecretaryOp::GrantProxy => {
-                    if !list.contains(&secretary) {
-                        return Err(IpcError::bad_request(format!(
-                            "{} is not a secretary of {}; appoint them as secretary first",
-                            Address::senator(&secretary),
-                            Address::senator(&whose)
-                        )));
-                    }
-                    proxies.retain(|g| g.secretary != secretary);
-                    proxies.push(senate_core::ExecutionProxyGrant {
-                        secretary,
-                        expires_at,
-                    });
-                }
-                SecretaryOp::RevokeProxy => {
-                    proxies.retain(|g| g.secretary != secretary);
-                }
-                _ => unreachable!(),
-            }
+            proxies.retain(|g| g.secretary != secretary);
             let all = self
                 .api
                 .set_secretaries_with_proxies(&whose, list.clone(), Some(proxies), None)

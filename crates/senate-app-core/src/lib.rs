@@ -67,10 +67,7 @@ pub mod update;
 pub mod working_set;
 
 pub use app_link::{AppLinkRoute, AppRoute, parse_app_link};
-pub use execution::{
-    DelegatedChild, ExecutionBudget, ExecutionOutcome, ExecutionParent, ExecutionRequest,
-    ExecutionState,
-};
+pub use execution::{ExecutionOutcome, ExecutionParent, ExecutionRequest, ExecutionState};
 #[cfg(feature = "desktop")]
 pub use ffi::TerminalCommand;
 pub use ffi::{

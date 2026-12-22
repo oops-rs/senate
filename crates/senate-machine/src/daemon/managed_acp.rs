@@ -312,8 +312,6 @@ pub(super) fn refusal(request: &Request) -> Option<IpcError> {
         | Request::ChatThread { .. }
         | Request::BatchReceipt { .. }
         | Request::ActionReceipt { .. }
-        | Request::DelegationPreview { .. }
-        | Request::DelegationCheck { .. }
         | Request::Thread { .. }
         // Governance reads, and opening or revising a proposal as itself.
         | Request::Proposals { .. }
@@ -393,9 +391,6 @@ pub(super) fn refusal(request: &Request) -> Option<IpcError> {
         | Request::SetChair { .. }
         | Request::Secretaries { .. }
         | Request::OutsideHandover { .. } | Request::HandoverResult { .. }
-        | Request::PersonalDispatch { .. }
-        | Request::PersonalHandover { .. }
-        | Request::PersonalGrants { .. }
         | Request::SecretaryWork { .. }
         | Request::SecretaryCover { .. }
         | Request::DeskOpenCommittee { .. }
@@ -724,13 +719,6 @@ mod tests {
 
         for action in [
             crate::ipc::PersonalRequest::View,
-            crate::ipc::PersonalRequest::Issue {
-                sources: vec![],
-                lines: vec![],
-            },
-            crate::ipc::PersonalRequest::Resume {
-                batch: senate_core::EventId::new(),
-            },
             crate::ipc::PersonalRequest::Revoke {
                 grant: senate_core::EventId::new(),
             },
@@ -1006,7 +994,6 @@ mod tests {
                     action: SecretaryOp::List,
                     for_: None,
                     secretary: None,
-                    expires_at: None,
                 },
             ),
             (

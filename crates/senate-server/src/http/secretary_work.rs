@@ -45,7 +45,7 @@ pub(super) async fn work(
         .await.map_err(|error| {
             if worker_action && error.status() == 403 && error.code() == "forbidden" {
                 ApiFailure::forbidden(format!(
-                    "{}. Personal team membership alone gives no task authority. Ask the authorized person to check access and, if needed, use SetIntelligentGrant for this worker, task kind and committee.",
+                    "{}. Personal team membership alone gives no task authority. Ask the person to check this worker’s access.",
                     error.message()
                 ))
             } else {

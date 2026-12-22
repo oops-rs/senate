@@ -196,18 +196,6 @@ enum Cmd {
     Watch(WatchArgs),
     #[command(about = cli_help::locale().pick("向默认秘书提问并等待答复。", "Ask the default secretary and wait for an answer."))]
     Secretary(cli_secretary::PromptArgs),
-    #[command(about = cli_help::locale().pick("向秘书交办目标，不授予执行权。", "Hand one goal to a secretary without execution rights."))]
-    Handover {
-        #[arg(long, help = cli_help::locale().pick("自称，未经验证。", "Claimed name, unverified."))]
-        name: String,
-        #[arg(long, help = cli_help::locale().pick("已任命的秘书会话主名。", "Primary session name of the appointed secretary."))]
-        secretary: senate_core::SenatorName,
-        #[arg(long, help = cli_help::locale().pick("操作键，最多 128 个 Unicode 标量值，不含控制字符。结果未知时用原键和内容核对。", "Operation key, up to 128 Unicode scalar values without controls. Retry unknown outcomes with identical inputs."))]
-        key: String,
-        #[arg(help = cli_help::locale().pick("目标，最多 8192 字节。", "Goal, up to 8192 bytes."))]
-        goal: String,
-    },
-
     #[command(about = cli_help::locale().pick("按自称和键读取本机交办结果。", "Read a local handover result by claimed name and key."))]
     HandoverResult {
         #[arg(long, help = cli_help::locale().pick("交办时使用的自称。", "Claimed name used when submitting the goal."))]
@@ -337,7 +325,7 @@ enum Cmd {
     /// in person (or the owner of the agent serving as Speaker), from your
     /// own terminal.
     Desk(cli_desk::Desk),
-    /// Manage personal dispatch grants on the control plane.
+    /// List and revoke older grants on the control plane.
     Personal {
         #[command(subcommand)]
         action: cli_personal::PersonalCmd,
@@ -996,30 +984,6 @@ fn run(command: Cmd, output: Output) -> anyhow::Result<()> {
         ),
         Cmd::Hook { .. } => Ok(()),
         Cmd::Watch(args) => run_watch(args, output),
-        Cmd::Handover {
-            name,
-            secretary,
-            key,
-            goal,
-        } => {
-            let paths = Paths::from_env()?;
-            let receipt: senate_core::handover::HandoverReceipt =
-                runtime(false)?.block_on(ipc::request_handover(
-                    &paths.socket(),
-                    &Request::OutsideHandover {
-                        name,
-                        goal: senate_core::handover::Goal {
-                            secretary,
-                            key,
-                            goal,
-                        },
-                    },
-                    Duration::from_secs(20),
-                    1,
-                    cli_locale(),
-                ))?;
-            print_json(&receipt)
-        }
         Cmd::HandoverResult { name, key } => {
             let result: senate_core::handover::HandoverResult = runtime(false)?
                 .block_on(daemon_call(

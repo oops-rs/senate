@@ -117,7 +117,6 @@ pub use crate::a2a_secretary::A2aSecretary;
 use crate::ipc::{HostedModel, HostedRuntime};
 pub use crate::review_mode::{ReviewMode, ReviewModes};
 use crate::session::Runtime;
-use senate_core::personal::PersonalPolicy;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -206,10 +205,6 @@ pub struct BridgeConfig {
     /// `[chair]`: what a committee's chair is shown of its own ledger.
     #[serde(default, skip_serializing_if = "ChairConfig::is_empty")]
     pub chair: ChairConfig,
-    /// `[personal_dispatch]`: whether the person may give a secretary
-    /// bounded grants, and how large. Off unless `enabled`.
-    #[serde(default, skip_serializing_if = "PersonalPolicy::is_default")]
-    pub personal_dispatch: PersonalPolicy,
     #[serde(flatten)]
     pub triggers: senate_core::trigger::Config,
     /// Base URL of the Senate server, e.g. `https://senate.example.com`.
@@ -1532,7 +1527,6 @@ impl BridgeConfig {
             worker_limits: Default::default(),
             worktrees: None,
             conference: ConferenceConfig::default(),
-            personal_dispatch: PersonalPolicy::default(),
             chair: ChairConfig::default(),
             pause_on_shutdown: false,
             resume_on_start: true,

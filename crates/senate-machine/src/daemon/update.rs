@@ -362,8 +362,6 @@ pub(crate) fn counts_as_write(request: &Request) -> bool {
             | Request::ChatThread { .. }
             | Request::Directory { .. }
             | Request::Memory { .. }
-            | Request::DelegationPreview { .. }
-            | Request::DelegationCheck { .. }
             | Request::Thread {
                 mark_seen: false,
                 ..
