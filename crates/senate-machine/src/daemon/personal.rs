@@ -339,7 +339,9 @@ fn confirmation(
 #[cfg(all(test, target_os = "macos", debug_assertions))]
 mod tests {
     use super::*;
-    use senate_core::personal::{BatchReceipt, DispatchIntent, DispatchReceipt, DispatchRecord};
+    use senate_core::personal::{
+        BatchReceipt, DispatchIntent, DispatchReceipt, DispatchRecord, PersonalReply, ReplyDelivery,
+    };
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     #[derive(Default)]
@@ -374,6 +376,16 @@ mod tests {
             })
         }
         async fn dispatched(&self) -> Result<Vec<DispatchRecord>, PersonalError> {
+            unreachable!()
+        }
+        async fn replies(&self, _: &[SenatorName]) -> Result<Vec<PersonalReply>, PersonalError> {
+            unreachable!()
+        }
+        async fn claim_reply(
+            &self,
+            _: &PersonalReply,
+            _: Option<&CommitteeId>,
+        ) -> Result<Option<Box<dyn ReplyDelivery>>, PersonalError> {
             unreachable!()
         }
         async fn dispatch(
