@@ -9,6 +9,19 @@ pub struct HandoffView {
     pub info: HandoffInfo,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub refusal: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub listing: Option<HandoffListing>,
+}
+
+/// Listing metadata also covers receipts outside the ordinary task board.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct HandoffListing {
+    pub standalone: bool,
+    pub direction: HandoffDirection,
+    pub peer: Option<CommitteeId>,
+    pub from: SenatorName,
+    pub title: String,
+    pub settled: Option<chrono::DateTime<chrono::Utc>>,
 }
 impl std::ops::Deref for HandoffView {
     type Target = HandoffInfo;

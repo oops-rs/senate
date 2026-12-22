@@ -186,9 +186,13 @@ impl Shared {
         };
         let page = if self.machines.require_appointed.load(Ordering::SeqCst) {
             let since = (chrono::Utc::now() - chrono::TimeDelta::hours(24)).timestamp();
-            api.inbox_page(&committee, since)
-                .await
-                .map_err(server_error)?
+            api.inbox_page(
+                &committee,
+                since,
+                if for_person { None } else { agents.first() },
+            )
+            .await
+            .map_err(server_error)?
         } else {
             senate_core::api::InboxPage {
                 threads: api
@@ -226,24 +230,22 @@ impl Shared {
             seen,
             at_desk: Vec::new(),
         };
-        let mut states: std::collections::BTreeMap<_, _> = page.handoffs.into_iter().collect();
+        use senate_core::api::HandoffDirection::{Received, Sent};
         let mut assigned = std::collections::BTreeSet::new();
-        let mut suppressed = std::collections::BTreeSet::new();
-        for t in &page.threads {
-            if let Some(info) = states.remove(&t.root) {
-                let waiting = info.accepted.is_none() && info.lapsed.is_none();
-                if for_person
-                    || reply
-                        .agents
-                        .iter()
-                        .any(|a| t.from.as_senator() == Some(a) || waiting && a == &info.chair)
-                {
-                    reply.handoffs.push((t.root, info));
-                } else if waiting && reply.agents.iter().any(|a| t.is_for(a)) {
-                    assigned.insert(t.root);
-                } else if !waiting && info.accepted.is_none() {
-                    suppressed.insert(t.root);
-                }
+        // Receipts are discussions, so they need not be on the ordinary task page.
+        for (root, view) in page.handoffs {
+            let Some(list) = &view.listing else { continue };
+            let waiting = list.direction == Received && list.settled.is_none();
+            let sender = list.direction == Sent || list.peer.is_none();
+            if for_person
+                || reply
+                    .agents
+                    .iter()
+                    .any(|a| sender && a == &list.from || waiting && a == &view.chair)
+            {
+                reply.handoffs.push((root, view));
+            } else if waiting {
+                assigned.insert(root);
             }
         }
         let roots: std::collections::BTreeSet<_> = reply.handoffs.iter().map(|(r, _)| *r).collect();
@@ -256,10 +258,7 @@ impl Shared {
         let mut threads: Vec<_> = page
             .threads
             .into_iter()
-            .filter(|t| {
-                !suppressed.contains(&t.root)
-                    && (handed(t) || t.state != senate_core::StatusState::Archived)
-            })
+            .filter(|t| handed(t) || t.state != senate_core::StatusState::Archived)
             .filter(|t| {
                 handed(t)
                     || reply.agents.iter().any(|a| t.is_for(a))
@@ -291,6 +290,7 @@ impl Shared {
         // Assignment changes ordinary visibility, never the acceptance decision.
         reply.awaiting_chair = threads
             .iter()
+            .filter(|t| reply.agents.iter().any(|a| t.is_for(a)))
             .map(|t| t.root)
             .filter(|root| assigned.contains(root))
             .collect();

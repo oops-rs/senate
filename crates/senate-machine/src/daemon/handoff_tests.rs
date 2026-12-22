@@ -179,7 +179,7 @@ async fn handoff_restart_and_repeated_accept() {
             .any(|(r, h)| *r == posted.seq && h.accepted.is_some())
     );
     let later = (chrono::Utc::now() + chrono::TimeDelta::hours(1)).timestamp();
-    let expired = s.api.inbox_page(&here(), later).await.unwrap();
+    let expired = s.api.inbox_page(&here(), later, None).await.unwrap();
     assert!(expired.handoffs.is_empty());
     assert!(
         s.on_chair_handoff(&caller("next"), root, Some("late"))
@@ -429,6 +429,20 @@ async fn handoff_replay_sender_only_then_finish_once_and_refuse() {
     let mut receipt =
         NewEvent::new(here(), Kind::Request, template.from, template.body).with_id(id.clone());
     receipt.meta = template.meta;
+    let mut cancelled = receipt.clone();
+    cancelled.id = EventId::new();
+    let cancelled = store.append(cancelled).await.unwrap().event.seq;
+    store
+        .append(
+            NewEvent::new(here(), Kind::Status, Address::senator(&seat("lead")), "")
+                .in_thread(cancelled)
+                .with_meta(
+                    meta::STATUS,
+                    senate_core::StatusPayload::new(senate_core::StatusState::Archived).value(),
+                ),
+        )
+        .await
+        .unwrap();
     let seq = store.append(receipt).await.unwrap().event.seq;
     let (server, front) = rig(dir.path(), store).await;
     let s = front.primary();
@@ -437,6 +451,12 @@ async fn handoff_replay_sender_only_then_finish_once_and_refuse() {
         .await
         .unwrap();
     assert!(!before.handoff.unwrap().delivered);
+    let list = s
+        .on_inbox(&caller("lead"), None, None, false)
+        .await
+        .unwrap();
+    assert!(!list.handoffs.iter().any(|(r, _)| *r == cancelled));
+    assert!(list.handoffs.iter().any(|(r, h)| *r == seq && !h.delivered));
     let old = received(s).await;
     for _ in 0..2 {
         let mut request = ask("unused");
@@ -684,6 +704,12 @@ async fn handoff_history_keeps_inbox_and_status_calls_bounded() -> anyhow::Resul
         .on_send(&caller("worker"), local)
         .await?
         .posted;
+    // The still-waiting sending receipt must outlive any discussion page.
+    let sent = front
+        .primary()
+        .on_send(&caller("lead"), ask("old-sent"))
+        .await?
+        .posted;
     let template = store.get(&here(), first.seq).await?.unwrap();
     drop(front);
     server.shutdown().await?;
@@ -716,14 +742,31 @@ async fn handoff_history_keeps_inbox_and_status_calls_bounded() -> anyhow::Resul
     let front = Arc::new(front);
     let s = front.primary();
     s.verified_chair_info(&here()).await?;
-    let sent = s.on_send(&caller("lead"), ask("current")).await?.posted;
+    // The memory log stamps appends with the current time. Move the
+    // cutoff beyond all 320 closures and check both waiting directions.
+    let cutoff = (chrono::Utc::now() + chrono::TimeDelta::days(1)).timestamp();
+    let aged = s.api.inbox_page(&here(), cutoff, None).await?;
+    assert_eq!(aged.handoffs.len(), 2);
+    assert!(
+        aged.handoffs
+            .iter()
+            .any(|(root, h)| *root == sent.seq && h.delivered)
+    );
+
     reads.store(0, Ordering::SeqCst);
     let inbox = s.on_inbox(&caller("lead"), None, None, false).await?;
     let calls = reads.swap(0, Ordering::SeqCst);
     assert!(inbox.handoffs.iter().any(|(r, _)| *r == sent.seq));
     assert!(inbox.handoffs.iter().any(|(r, _)| *r == first.seq));
     assert_eq!(inbox.handoffs.len(), 2);
+    eprintln!("inbox calls: {calls}");
     assert!(calls <= 3, "{calls} server calls for inbox");
+    let rendered =
+        crate::mcp::render_inbox(&inbox, senate_core::Locale::En, crate::mcp::ShowAll::Param);
+    assert!(
+        rendered.contains(&format!("studio#{}", sent.seq)),
+        "{rendered}"
+    );
     let paths = crate::paths::Paths::new(dir.path());
     let listener = crate::local::Listener::bind(paths.socket())?;
     let (stop, rx) = tokio::sync::watch::channel(false);
@@ -737,6 +780,7 @@ async fn handoff_history_keeps_inbox_and_status_calls_bounded() -> anyhow::Resul
             .iter()
             .any(|c| c.committee == here() && c.handoffs.iter().any(|(r, _)| *r == sent.seq))
     );
+    eprintln!("status calls: {calls}");
     assert!(calls <= 4, "{calls} server calls for status");
     stop.send(true)?;
     task.await?;
@@ -983,6 +1027,50 @@ async fn handoff_person_approval_and_chair_acceptance_are_independent() -> anyho
     );
     let inbox = s.on_inbox(&caller("next"), None, None, false).await?;
     assert!(inbox.handoffs.is_empty());
+    server.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn handoff_closing_accepted_work_does_not_repeat_the_outcome() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (server, front) = rig(dir.path(), Arc::new(senate_log::MemoryStore::new())).await;
+    chairs(&front, dir.path()).await;
+    cover(&server, vec![here(), there()]).await;
+    let s = front.primary();
+    let sent = s.on_send(&caller("lead"), ask("finish")).await?.posted;
+    let root = received(s).await;
+    s.on_set_committee_visibility(there(), ipc::CommitteeVisibilityOp::MakePrivate, None)
+        .await?;
+    for (who, seq) in [("lead", sent.seq), ("next", root)] {
+        let inbox = s.on_inbox(&caller(who), None, None, false).await?;
+        let (_, view) = inbox.handoffs.iter().find(|(r, _)| *r == seq).unwrap();
+        assert!(view.listing.as_ref().unwrap().settled.is_none());
+        assert_eq!(view.lapsed, Some(HandoffLapse::Private));
+        assert!(ipc::handoff_label(view, senate_core::Locale::En).contains("waiting"));
+    }
+    s.on_set_committee_visibility(there(), ipc::CommitteeVisibilityOp::MakePublic, None)
+        .await?;
+    s.on_chair_handoff(&caller("next"), root, None).await?;
+    let list = s.on_inbox(&caller("lead"), None, None, false).await?;
+    let (_, view) = list.handoffs.iter().find(|(r, _)| *r == sent.seq).unwrap();
+    assert!(view.accepted.is_some());
+    assert_eq!(view.listing.as_ref().unwrap().settled, view.accepted);
+    s.on_thread_mutate(
+        &caller("next"),
+        there(),
+        root,
+        EventId::new(),
+        None,
+        api::ThreadOperation::Close {
+            hold: false,
+            decision: None,
+            reason: Some("done".into()),
+        },
+    )
+    .await?;
+    let list = s.on_inbox(&caller("lead"), None, None, false).await?;
+    assert!(!list.handoffs.iter().any(|(r, _)| *r == sent.seq));
     server.shutdown().await?;
     Ok(())
 }

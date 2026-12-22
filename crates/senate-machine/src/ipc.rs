@@ -3538,7 +3538,15 @@ pub fn handoff_label(info: &senate_core::api::HandoffView, l: Locale) -> String 
             Lapse::SwitchedOff => "任命权限已关闭",
             _ => "任命已失效",
         };
-        l.pick(format!("已失效（{zh}）"), format!("lapsed ({reason})"))
+        if info
+            .listing
+            .as_ref()
+            .is_some_and(|list| list.settled.is_none())
+        {
+            l.pick(format!("等待中（{zh}）"), format!("waiting ({reason})"))
+        } else {
+            l.pick(format!("已失效（{zh}）"), format!("lapsed ({reason})"))
+        }
     } else if !info.delivered {
         l.pick(
             "未送达，请用原 ID 重试",
