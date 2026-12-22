@@ -670,7 +670,9 @@ async fn decide_handoff(
             .with_id(decision_id(&committee, root, "answer"))
             .in_thread(root)
             .to(recipient);
-            procedure::invoke(&state, &person, caller, procedure::Write(committee, answer)).await?;
+            procedure::invoke(&state, &person, caller, procedure::Write(committee, answer))
+                .await
+                .map_err(|e| ApiFailure::new(502u16,"handoff_return_pending",format!("Refusal recorded. Repeat the refusal with the same reason to retry delivery. {}",e.message())))?;
         }
         return Ok(Json(result));
     }

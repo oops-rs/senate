@@ -715,7 +715,13 @@ impl Shared {
             .api
             .decide_handoff(&committee, root, &session.agent, refusal)
             .await
-            .map_err(server_error)?;
+            .map_err(|error| match error {
+                ApiClientError::Api{code,..} if code=="handoff_return_pending" => IpcError::new(&code,self.locale.pick(
+                    format!("{committee}#{root} 已记录拒绝，原因尚未送达。请用相同理由再次拒绝以重发。"),
+                    format!("Refusal recorded for {committee}#{root}. Repeat the refusal with the same reason to retry delivery."),
+                )),
+                other=>server_error(other)
+            })?;
         Ok(self.posted(result).await)
     }
 

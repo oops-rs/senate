@@ -585,3 +585,44 @@ async fn handoff_disabled_stays_on_desk() {
     );
     server.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn handoff_refusal_distinguishes_a_failed_return_from_a_failed_close() {
+    let dir = tempfile::tempdir().unwrap();
+    let (server, front) = rig(dir.path(), Arc::new(senate_log::MemoryStore::new())).await;
+    chairs(&front, dir.path()).await;
+    cover(&server, vec![here(), there()]).await;
+    let s = front.primary();
+    s.on_send(&caller("lead"), ask("blocked-answer"))
+        .await
+        .unwrap();
+    let root = received(s).await;
+    // Force only the second append to fail, without racing the close.
+    let id = EventId::derived(0, &format!("handoff-answer:{}:{root}", there()));
+    let conflict = NewEvent::new(
+        there(),
+        Kind::Note,
+        Address::senator(&seat("next")),
+        "occupied",
+    )
+    .with_id(id)
+    .to(Address::Committee);
+    s.api.append(&conflict).await.unwrap();
+    let error = s
+        .on_chair_handoff(&caller("next"), root, Some("busy"))
+        .await
+        .unwrap_err();
+    let state = s
+        .on_thread(&caller("next"), None, root, false)
+        .await
+        .unwrap()
+        .handoff
+        .unwrap();
+    assert_eq!(state.refusal.as_deref(), Some("busy"));
+    assert_eq!(error.code, "handoff_return_pending", "{error:?}");
+    assert!(
+        error.message.contains("recorded") && error.message.contains("same reason"),
+        "{error:?}"
+    );
+    server.shutdown().await.unwrap();
+}
