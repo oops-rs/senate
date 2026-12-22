@@ -2065,25 +2065,20 @@ impl Shared {
                 other => return Err(self.unresolved(&at, other)),
             }
         }
+        // Resolve single-chair requests in post_message, after deriving any retry ID.
+        let chair_request = intended.is_none()
+            && kind == SayKind::Request
+            && to == [Address::Chair]
+            && self.machines.require_appointed.load(Ordering::SeqCst);
         if intended.is_some() {
             to = vec![Address::Speaker];
-        } else if kind != SayKind::Note {
+        } else if kind != SayKind::Note && !chair_request {
             // Validate a question to the chair against the actual holder, while
             // keeping the role address in the log for handover and delivery.
             if to.contains(&Address::Chair)
                 && let info = self.verified_chair_info(&committee).await?
                 && let Some(holder) = info.chair.as_ref()
             {
-                // A secretary hands work to an appointed person. Ordinary
-                // questions keep the role address across changes of chair.
-                if kind == SayKind::Request
-                    && to == [Address::Chair]
-                    && self.machines.require_appointed.load(Ordering::SeqCst)
-                    && info.secretary(&session.agent).is_some()
-                    && info.appointment().is_some()
-                {
-                    to = vec![Address::senator(holder)];
-                }
                 let recipients = to
                     .iter()
                     .map(|address| match address {
@@ -2116,6 +2111,9 @@ impl Shared {
             .with_refs(refs);
         if let Some(intended) = &intended {
             event = event.with_meta(meta::INTENDED, serde_json::json!(intended.to_string()));
+        }
+        if chair_request {
+            event = event.with_meta(super::committee_ops::CHAIR_TARGET, serde_json::json!(true));
         }
         let (posted, joint) = self.post_message(event, id).await?;
         let desk = posted.to.contains(&Address::Speaker);

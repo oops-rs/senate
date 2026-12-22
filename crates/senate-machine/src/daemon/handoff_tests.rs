@@ -137,6 +137,15 @@ async fn handoff_restart_and_repeated_accept() {
     assert!(retry.duplicate);
     assert_eq!(retry.seq, posted.seq);
     assert_eq!(received(s).await, root);
+    let local = super::roles::SendMessage {
+        to: vec![Address::Chair],
+        at: None,
+        ..ask("abc")
+    };
+    assert_eq!(
+        s.on_send(&caller("lead"), local).await.unwrap_err().code,
+        "work_conflict"
+    );
     let mut other = ask("abc");
     other.body = "changed".into();
     assert!(s.on_send(&caller("lead"), other).await.is_err());
@@ -786,4 +795,58 @@ async fn handoff_comment_then_normal_close_is_not_a_refusal() {
     server.shutdown().await.unwrap();
     assert_eq!(a.refusal, b.refusal);
     assert!(a.refusal.is_none());
+}
+
+#[tokio::test]
+async fn handoff_local_retry_after_chair_change() {
+    let dir = tempfile::tempdir().unwrap();
+    let (server, front) = rig(dir.path(), Arc::new(senate_log::MemoryStore::new())).await;
+    chairs(&front, dir.path()).await;
+    cover(&server, vec![here()]).await;
+    let s = front.primary();
+    let request = || super::roles::SendMessage {
+        to: vec![Address::Chair],
+        at: None,
+        ..ask("local")
+    };
+    let first = s
+        .on_send(&caller("worker"), request())
+        .await
+        .unwrap()
+        .posted;
+    s.appoint_current(
+        &here(),
+        &seat("next"),
+        ChairDecision::Person { verified: true },
+    )
+    .await
+    .unwrap();
+    let again = s.on_send(&caller("worker"), request()).await;
+    let receipt = &again.as_ref().unwrap().posted;
+    assert!(receipt.duplicate);
+    assert_eq!(receipt.to, first.to);
+    assert_eq!(
+        receipt.handoff.as_ref().unwrap().lapsed,
+        Some(HandoffLapse::ChairReplaced)
+    );
+    for changed in [
+        ask("local"),
+        super::roles::SendMessage {
+            body: "changed".into(),
+            ..request()
+        },
+        super::roles::SendMessage {
+            to: first.to.clone(),
+            ..request()
+        },
+        super::roles::SendMessage {
+            to: vec![Address::senator(&seat("next"))],
+            ..request()
+        },
+    ] {
+        let error = s.on_send(&caller("worker"), changed).await.unwrap_err();
+        assert_eq!(error.code, "work_conflict", "{error:?}");
+    }
+    server.shutdown().await.unwrap();
+    assert_eq!(again.unwrap().posted.seq, first.seq);
 }

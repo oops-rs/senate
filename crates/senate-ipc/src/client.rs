@@ -1264,6 +1264,22 @@ impl ApiClient {
         Ok(checked(resp).await?.json().await?)
     }
 
+    pub async fn resolve_task_root(
+        &self,
+        committee: &CommitteeId,
+        epoch: &str,
+        id: &senate_core::EventId,
+    ) -> Result<Option<Seq>, ApiClientError> {
+        let _permit = self.short_request().await;
+        let path = format!("/v1/committees/{committee}/handoffs/resolve");
+        let resp = self
+            .authed(self.http.post(self.url(&path)))
+            .json(&(epoch, id))
+            .send()
+            .await?;
+        Ok(checked(resp).await?.json().await?)
+    }
+
     pub async fn handoffs(
         &self,
         committee: &CommitteeId,

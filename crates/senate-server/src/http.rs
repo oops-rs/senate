@@ -177,6 +177,10 @@ pub(crate) fn router(state: AppState) -> Router {
         .route("/v1/committees/{committee}/memory", get(memory))
         .route("/v1/committees/{committee}/handoffs", post(handoffs))
         .route(
+            "/v1/committees/{committee}/handoffs/resolve",
+            post(resolve_task_root),
+        )
+        .route(
             "/v1/committees/{committee}/handoffs/inbox",
             post(handoff_inbox),
         )
@@ -522,6 +526,29 @@ async fn me(
     let me = crate::ops::me(&state, &person, caller.0.as_ref()).await?;
     let kind = senate_core::api::person_kind_header(me.person_kind);
     Ok(([(senate_core::api::PERSON_KIND_HEADER, kind)], Json(me)))
+}
+
+async fn resolve_task_root(
+    State(state): State<AppState>,
+    person: Person,
+    caller: CallerCommittee,
+    path: Result<Path<String>, PathRejection>,
+    body: Result<Json<(String, sins::EventId)>, JsonRejection>,
+) -> Result<Json<Option<Seq>>, ApiFailure> {
+    let committee = committee_path(path)?;
+    let (epoch, id) = json_body(body)?;
+    let task = procedure::invoke(
+        &state,
+        &person,
+        caller.0.as_ref(),
+        sins::engine::procedure::ResolveTask {
+            epoch,
+            committee,
+            id,
+        },
+    )
+    .await?;
+    Ok(Json(task.map(|r| r.root)))
 }
 
 async fn handoffs(
