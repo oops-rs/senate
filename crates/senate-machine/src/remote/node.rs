@@ -76,6 +76,8 @@ pub enum NodeUp {
         os: String,
         arch: String,
         version: String,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        reads_personal_requests: bool,
         #[serde(default)]
         profiles: Vec<NodeProfile>,
         #[serde(default)]
@@ -266,6 +268,7 @@ pub struct NodeHello {
     pub os: String,
     pub arch: String,
     pub version: String,
+    pub reads_personal_requests: bool,
     pub profiles: Vec<NodeProfile>,
     pub trusted_repos: Vec<String>,
     pub hardware: Option<String>,
@@ -286,6 +289,7 @@ impl NodeHello {
             os: std::env::consts::OS.to_owned(),
             arch: std::env::consts::ARCH.to_owned(),
             version: env!("CARGO_PKG_VERSION").to_owned(),
+            reads_personal_requests: true,
             profiles,
             trusted_repos,
             hardware: crate::hardware::this_machine(),
@@ -712,6 +716,7 @@ async fn serve_tunnel<H: NodeHandler>(
         os: hello.os,
         arch: hello.arch,
         version: hello.version,
+        reads_personal_requests: hello.reads_personal_requests,
         profiles: hello.profiles,
         trusted_repos: hello.trusted_repos,
         sessions: last.sessions.clone(),
@@ -1361,6 +1366,7 @@ mod tests {
             os: "macos".into(),
             arch: "aarch64".into(),
             version: "0.38.0".into(),
+            reads_personal_requests: false,
             profiles: Vec::new(),
             trusted_repos: Vec::new(),
             sessions: Vec::new(),
@@ -1398,6 +1404,7 @@ mod tests {
             os: "macos".into(),
             arch: "aarch64".into(),
             version: "1".into(),
+            reads_personal_requests: false,
             profiles: Vec::new(),
             trusted_repos: Vec::new(),
             sessions: Vec::new(),

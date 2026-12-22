@@ -178,6 +178,7 @@ Use `--no-duty` to skip inference or `--duty` to provide the text yourself.
 ### Remote machines (experimental)
 
 - **Host:** a machine you pair with explicitly, on your LAN or mesh.
+- Compute nodes and paired apps announce whether they can read personal requests on the existing tunnel or app session. This flag carries no grant or request contents. A new app can reopen an empty session without the flag if an older host closes the handshake.
 - **Trigger:** `[remote] experimental = true` on the target plus an administrator's pairing. See [Remote Machines](remote-machines.md).
 - **Local keys.** By default the macOS CLI and daemon store new remote TLS keys in the Keychain. The listener loads its signer on demand and never exports a Keychain key to disk on its own. Only you can switch this Mac to private files under `$SENATE_HOME/remote/`: the choice is recorded by the root helper (`sudo senate-remote-admin key-store file`, which asks you to type `file`) in the root-owned administrator store, which a process running as your user cannot change. Then `senate setup remote key-store file`, a command agent sessions cannot run, moves the existing keys. Existing file-backed identities and other platforms also use these files. They contain unencrypted keys that any process running as the same user can read, coding agents included. Keep them out of shared backups. The same steps with `keychain` move them back. Nothing is sent anywhere: the move is local. SSH access to local IPC does not require remote pairing.
 - **Turn off:** it is off unless you enable it.

@@ -209,6 +209,7 @@ mod nudge;
 mod observe;
 mod observe_tools;
 mod pause;
+mod personal_readers;
 #[path = "daemon/stats.rs"]
 mod personal_stats;
 mod preside;
@@ -670,6 +671,8 @@ impl HookDrops {
 }
 
 pub(crate) struct Shared {
+    remote: Arc<std::sync::OnceLock<Arc<crate::remote::Service>>>,
+    machines: Arc<machines::MachineRegistry>,
     managed_health: senate_core::managed::Health,
     pub(super) managed_acp: Arc<managed_acp::Registry>,
     server_managed: Mutex<Vec<senate_core::managed::Status>>,
@@ -754,7 +757,6 @@ pub(crate) struct Shared {
     seat_revocations: Mutex<broadcast::Sender<(CommitteeId, batch::GrantChange)>>,
     /// The control plane's personal desk, when this daemon runs beside it.
     /// No node, remote client or managed seat has one.
-    #[expect(dead_code, reason = "wired before its first caller")]
     personal: Option<Arc<dyn PersonalDesk>>,
     hosted_approvals: hosted_approvals::Monitor,
     terminal_use: terminal_use::Monitor,
@@ -1686,6 +1688,11 @@ impl Shared {
         });
         let unsafe_ignore_execution_auth = config.effective_unsafe_ignore_execution_auth();
         Ok(Arc::new(Shared {
+            remote: Default::default(),
+            machines: Arc::new(machines::MachineRegistry::new(
+                crate::remote::local_machine_name(&Paths::new(&common.home)),
+                common.watch.clone(),
+            )),
             managed_health: Default::default(),
             managed_acp: Default::default(),
             server_managed: Default::default(),

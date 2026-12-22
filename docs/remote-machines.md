@@ -7,6 +7,20 @@ Direct LAN or mesh access is experimental and off by default. A target needs adm
 experimental = true
 ```
 
+## Personal request compatibility
+
+For new personal grants and dispatches, check every pairing with
+`senate setup remote devices`. Keep each node online with a build that
+announces personal request support. Paired apps need an active, compatible
+app session. An older session using the same pairing still blocks writes.
+Reconnect upgraded readers or revoke unused pairings. Disabling the listener
+alone leaves the pairings in place.
+
+The daemon checks the current connections before a write. A device can
+connect after that check and before the write completes. The next check
+sees the change. An old reader can lose the authorization label or reject
+a thread listing. Use an upgraded reader to inspect history or revoke grants.
+
 ## Working over SSH
 
 After SSH login, run `senate attach` on the host to use its local bridge.

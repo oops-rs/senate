@@ -25,7 +25,7 @@ pub(crate) struct Front {
     pub(super) observe: Option<Arc<senate_observe::Registry>>,
     #[cfg(target_os = "macos")]
     observe_consent: Option<Arc<senate_observe::AppConsentedGrants>>,
-    pub(super) remote: std::sync::OnceLock<Arc<crate::remote::Service>>,
+    pub(super) remote: Arc<std::sync::OnceLock<Arc<crate::remote::Service>>>,
     relay: Arc<Relay>,
     #[cfg(target_os = "macos")]
     pub(super) scope: Option<Arc<crate::mac_scope::Scope>>,
@@ -70,10 +70,6 @@ impl Front {
         app_clients: Arc<std::sync::atomic::AtomicUsize>,
     ) -> Self {
         let user_presence_auth = senate.config.user_presence_auth();
-        let machines = Arc::new(machines::MachineRegistry::new(
-            crate::remote::local_machine_name(&Paths::new(&senate.home)),
-            watch.clone(),
-        ));
         let update = Arc::new(update::UpdateRuntime::new(
             senate.home.clone(),
             senate.config.locale,
@@ -81,14 +77,14 @@ impl Front {
         ));
         let hub_sessions_cache = node_mode::HubSessionsCache::new(watch.subscribe());
         Self {
-            machines,
+            machines: senate.machines.clone(),
             hub: None,
             update,
             hub_sessions_cache,
             observe: None,
             #[cfg(target_os = "macos")]
             observe_consent: None,
-            remote: Default::default(),
+            remote: senate.remote.clone(),
             senates: vec![senate],
             relay,
             #[cfg(target_os = "macos")]

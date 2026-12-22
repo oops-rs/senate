@@ -75,6 +75,8 @@ struct PendingStream {
 
 #[derive(Default)]
 struct Nodes {
+    // Last hello by pairing id, retained for diagnostics only after disconnect.
+    last_reader: BTreeMap<String, bool>,
     nodes: BTreeMap<String, Node>,
     streams: HashMap<String, PendingStream>,
     generation: u64,
@@ -197,6 +199,38 @@ impl MachineRegistry {
         &self.local
     }
 
+    pub(super) fn check_personal_nodes(
+        &self,
+        devices: &[crate::remote::Device],
+    ) -> Result<(), String> {
+        let mut state = lock(&self.state);
+        state
+            .last_reader
+            .retain(|id, _| devices.iter().any(|d| d.id == *id));
+        for (name, node) in &state.nodes {
+            if !node.hello.reads_personal_requests {
+                return Err(format!(
+                    "node {name} has not announced personal request support"
+                ));
+            }
+        }
+        for device in devices.iter().filter(|d| d.scopes.node) {
+            if !state
+                .nodes
+                .get(&device.name)
+                .is_some_and(|node| node.device_id == device.id)
+            {
+                let last = match state.last_reader.get(&device.id) {
+                    Some(true) => "previously supported",
+                    Some(false) => "previously unsupported",
+                    None => "unknown support",
+                };
+                return Err(format!("paired node {} is offline ({last})", device.name));
+            }
+        }
+        Ok(())
+    }
+
     fn publish(&self) {
         let _ = self.watch.send(WatchEvent::Sessions);
     }
@@ -278,6 +312,7 @@ impl MachineRegistry {
             os,
             arch,
             version,
+            reads_personal_requests,
             profiles,
             trusted_repos,
             sessions,
@@ -321,6 +356,9 @@ impl MachineRegistry {
         state.generation += 1;
         let generation = state.generation;
         let now = chrono::Utc::now().timestamp();
+        state
+            .last_reader
+            .insert(device_id.to_owned(), reads_personal_requests);
         state.nodes.insert(
             name.to_owned(),
             Node {
@@ -333,6 +371,7 @@ impl MachineRegistry {
                     os,
                     arch,
                     version,
+                    reads_personal_requests,
                     profiles,
                     trusted_repos,
                     hardware,

@@ -253,7 +253,7 @@ async fn serve(
             };
             return send(&mut wire, &answer).await;
         }
-        Call::AppSession { gzip } => {
+        Call::AppSession { gzip, .. } => {
             if !(scopes.app_read || scopes.app_control || scopes.app_speaker) {
                 let message = "device has no app grant".into();
                 return send(&mut wire, &Reply::Refused { message }).await;

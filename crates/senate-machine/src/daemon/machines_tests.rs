@@ -28,14 +28,14 @@ pub(in crate::daemon) async fn test_front_with(
     name: &str,
     local: Option<crate::client::LocalTransport>,
 ) -> Front {
-    test_front_configured(home, name, local, |_| {}).await
+    test_front_configured(home, name, local, |_, _| {}).await
 }
 
 async fn test_front_configured(
     home: &std::path::Path,
     name: &str,
     local: Option<crate::client::LocalTransport>,
-    configure: impl FnOnce(&mut Common),
+    configure: impl FnOnce(&mut Common, &mut BridgeConfig),
 ) -> Front {
     let paths = Paths::new(home);
     paths.ensure_home().unwrap();
@@ -78,7 +78,7 @@ async fn test_front_configured(
         home: paths.home().to_path_buf(),
         codex_sessions: Arc::new(Mutex::new(BTreeMap::new())),
     };
-    configure(&mut common);
+    configure(&mut common, &mut config);
     let shared = Shared::open(config, &paths.state_db(), 0, &common, true).unwrap();
     Front::new(shared, relay, watch, Arc::default())
 }
@@ -411,6 +411,7 @@ async fn piped_node_with(
         os: "testos".into(),
         arch: "testarch".into(),
         version: "1".into(),
+        reads_personal_requests: false,
         profiles: Vec::new(),
         trusted_repos: Vec::new(),
         sessions: vec![row("piped-1", "claude-piped", "writer")],
@@ -1340,7 +1341,7 @@ exec "$7" --exact daemon::machines::tests::node_runtime_fixture 3>&1 >&2
             Ok(http::Response::new(body.to_string()).into())
         })
     });
-    let front = test_front_configured(dir.path(), "studio", Some(local), |common| {
+    let front = test_front_configured(dir.path(), "studio", Some(local), |common, _| {
         common.scope_fixture = true;
         #[cfg(target_os = "macos")]
         {
@@ -3837,4 +3838,217 @@ async fn local_ipc_and_shutdown_do_not_wait_for_remote_key_access() -> anyhow::R
     assert!(!socket.exists());
     release.send(())?;
     Ok(())
+}
+
+#[tokio::test]
+async fn personal_reader_gate_rechecks_pairings_and_replaced_tunnels() {
+    senate_keystore::keychain::use_fake();
+    let dir = tempfile::tempdir().unwrap();
+    use senate_core::{
+        Administration, Principal, RosterConfig, SeatedAgent,
+        personal::{DispatchIntent, GrantBatch, PersonalPolicy},
+        secretary_work::{SecretaryGrant, SetSecretarySession},
+    };
+    let person: senate_core::Name = "alice".parse().unwrap();
+    let secretary: SenatorName = "codex-secretary".parse().unwrap();
+    let chair: SenatorName = "lead".parse().unwrap();
+    let committee: CommitteeId = "studio".parse().unwrap();
+    let roster = RosterConfig {
+        principals: vec![Principal::new(person.clone())],
+        agents: [secretary.clone(), chair.clone()]
+            .map(|id| SeatedAgent::new(id, person.clone()))
+            .into(),
+        ..Default::default()
+    };
+    let server = senate_server::Server::builder(
+        senate_server::ServerConfig::new(roster, vec![]),
+        Arc::new(senate_log::MemoryStore::new()),
+    )
+    .local_person(person.clone())
+    .with_administration(Administration::ServicesAndGovernance)
+    .personal_policy(PersonalPolicy {
+        enabled: true,
+        ..Default::default()
+    })
+    .start()
+    .await
+    .unwrap();
+    let admin = server.admin().unwrap();
+    admin
+        .append(senate_core::NewEvent::new(
+            committee.clone(),
+            Kind::Note,
+            Address::senator(&chair),
+            "ready",
+        ))
+        .await
+        .unwrap();
+    admin.set_chair(&committee, chair.clone()).await.unwrap();
+    let routes = server.local_bridge.clone().unwrap();
+    let local: crate::client::LocalTransport = Arc::new(move |request| {
+        let routes = routes.clone();
+        Box::pin(async move { routes.send(request).await })
+    });
+    let desk = server
+        .local_bridge
+        .as_ref()
+        .unwrap()
+        .personal()
+        .unwrap()
+        .clone();
+    let front = test_front_configured(
+        &dir.path().join("home"),
+        "studio",
+        Some(local),
+        |common, config| {
+            config.token.clear();
+            common.personal = Some(Arc::new(desk.clone()));
+        },
+    )
+    .await;
+    let (service, listener) = Service::for_test(&dir.path().join("remote")).await.unwrap();
+    front.publish_remote(service.clone());
+    let front = Arc::new(front);
+    let (_stop, shutdown) = watch::channel(false);
+    let serve = tokio::spawn(service.clone().serve(listener, front.clone(), shutdown));
+    let shared = front.primary();
+    let check = || shared.personal_readers_ready();
+    let reason = || check().unwrap_err().message;
+    assert!(reason().contains("roster"));
+    let roster = |people| {
+        *lock(&shared.senate) = Some((SenatePath::top("studio".parse().unwrap()).unwrap(), people))
+    };
+    let alice = shared.config.person.clone();
+    roster(People::new([alice.clone(), "bob".parse().unwrap()]));
+    assert!(reason().contains("principals"));
+    roster(People::new([alice]));
+    check().unwrap();
+
+    shared
+        .api
+        .set_secretary_session(
+            &"alice".parse().unwrap(),
+            &SetSecretarySession {
+                senator: secretary.clone(),
+                appointed: true,
+            },
+        )
+        .await
+        .unwrap();
+    let grant = SecretaryGrant {
+        id: EventId::new(),
+        principal: person,
+        secretary: secretary.clone(),
+        committee,
+        chair,
+        expires_at: chrono::Utc::now() + chrono::TimeDelta::hours(1),
+        max_requests: 2,
+        max_children: 0,
+    };
+    desk.issue(GrantBatch {
+        id: EventId::new(),
+        confirmed_at: chrono::Utc::now(),
+        lines: vec![grant.clone()],
+    })
+    .await
+    .unwrap();
+    let dispatch = async || {
+        check()?;
+        desk.dispatch(
+            &secretary,
+            DispatchIntent {
+                operation: EventId::new(),
+                item: EventId::new(),
+                grant: grant.id.clone(),
+                body: "review".into(),
+            },
+        )
+        .await
+        .unwrap();
+        Ok::<_, IpcError>(())
+    };
+    let (device, _) = service
+        .grant_for_test(
+            "laptop",
+            Scopes {
+                node: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert!(reason().contains("offline"));
+    let hello = |support| {
+        let mut wire =
+            serde_json::json!({"type":"hello","os":"macos","arch":"arm64","version":"0.40.1"});
+        if support {
+            wire["reads_personal_requests"] = true.into();
+        }
+        serde_json::from_value(wire).unwrap()
+    };
+    let registry = front.machines();
+    let (first, ..) = registry
+        .register(&device.id, &device.name, hello(true))
+        .unwrap();
+    dispatch().await.unwrap();
+    // A new tunnel for the same device replaces the first. Its legacy
+    // hello omits the bit. A late disconnect cannot restore the old value.
+    let (second, ..) = registry
+        .register(&device.id, &device.name, hello(false))
+        .unwrap();
+    registry.unregister(&device.name, first);
+    assert!(registry.online(&device.name));
+    assert!(
+        dispatch()
+            .await
+            .unwrap_err()
+            .message
+            .contains("node laptop")
+    );
+    assert_eq!(desk.dispatched().await.unwrap().len(), 1);
+    desk.revoke(&grant.id).await.unwrap();
+    registry.unregister(&device.name, second);
+    assert!(reason().contains("previously unsupported"));
+    let (third, ..) = registry
+        .register(&device.id, &device.name, hello(true))
+        .unwrap();
+    check().unwrap();
+    registry.unregister(&device.name, third);
+    assert!(reason().contains("previously supported"));
+    service.revoke_for_test(&device.id);
+    check().unwrap();
+
+    let (device, credentials) = service
+        .grant_for_test(
+            "tablet",
+            Scopes {
+                app_read: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert!(reason().contains("tablet"));
+    let client = Client::from_credentials(&credentials).unwrap();
+    let app = crate::remote::AppSession::new(client.clone());
+    assert!(app.call(&Request::Ping, false, WAIT).await.unwrap().ok);
+    check().unwrap();
+    let _older = client.legacy_app_session().await.unwrap();
+    assert!(reason().contains("tablet"));
+    service.revoke_for_test(&device.id);
+    drop(_stop);
+    within(serve).await.unwrap().unwrap();
+    server.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn personal_reader_gate_blocks_a_configured_token() {
+    let dir = tempfile::tempdir().unwrap();
+    let front = test_front(dir.path()).await;
+    assert!(
+        front
+            .primary()
+            .personal_readers_ready()
+            .unwrap_err()
+            .message
+            .contains("bearer token")
+    );
 }

@@ -217,6 +217,8 @@ enum Call {
     /// own id ([`session`]); `gzip` (v9): its long frames packed both ways.
     AppSession {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        reads_personal_requests: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         gzip: bool,
     },
     /// A compute node's persistent tunnel to this machine ([`node`]).
@@ -350,7 +352,7 @@ impl Call {
             Self::AppWatch { gzip: true }
             | Self::TimelineWatch { gzip: true, .. }
             | Self::ActivityWatch { gzip: true, .. }
-            | Self::AppSession { gzip: true } => PACK_APP,
+            | Self::AppSession { gzip: true, .. } => PACK_APP,
             Self::App { .. }
             | Self::AppWatch { .. }
             | Self::TimelineWatch { .. }
@@ -1397,6 +1399,9 @@ struct PendingEnrollment {
 
 #[derive(Default)]
 struct State {
+    // Concurrent app sessions may be running different builds. A new
+    // session cannot vouch for an older one using the same pairing.
+    app_readers: BTreeMap<String, Vec<std::sync::Weak<bool>>>,
     offer: Option<Offer>,
     devices: BTreeMap<String, Device>,
     generation: u64,
@@ -1487,6 +1492,7 @@ impl Service {
             policy,
             state: Mutex::new(State {
                 devices,
+                app_readers: Default::default(),
                 offer: None,
                 generation,
                 enabled: true,
@@ -1572,6 +1578,63 @@ impl Service {
     pub(crate) fn revoke_for_test(&self, id: &str) {
         locked(&self.state).devices.remove(id);
         self.changes.send_replace(());
+    }
+
+    fn app_reader(&self, id: &str, capable: bool) -> Arc<bool> {
+        let reader = Arc::new(capable);
+        let mut state = locked(&self.state);
+        let sessions = state.app_readers.entry(id.to_owned()).or_default();
+        sessions.retain(|session| session.strong_count() > 0);
+        sessions.push(Arc::downgrade(&reader));
+        reader
+    }
+
+    /// Re-read the administrator's pairings even between listener refreshes.
+    /// No device record, credential or approval digest is rewritten.
+    pub(crate) fn personal_devices(&self) -> Result<Vec<Device>, String> {
+        let profile = if self.fixed_authority {
+            None
+        } else {
+            Some(
+                self.authority
+                    .read()
+                    .map_err(|_| "cannot verify remote pairings")?,
+            )
+        };
+        let state = locked(&self.state);
+        if !state.enabled
+            || profile.is_some_and(|p| {
+                p.generation != state.generation || p.policy.as_ref() != Some(&self.policy)
+            })
+        {
+            return Err("remote pairing changes have not settled".into());
+        }
+        let devices: Vec<_> = state
+            .devices
+            .values()
+            .filter(|d| !d.expired(now()))
+            .cloned()
+            .collect();
+        for device in &devices {
+            let scopes = &device.scopes;
+            if scopes.node && !scopes.app_read && !scopes.app_control && !scopes.app_speaker {
+                continue;
+            }
+            let mut sessions = state
+                .app_readers
+                .get(&device.id)
+                .into_iter()
+                .flatten()
+                .filter_map(std::sync::Weak::upgrade)
+                .peekable();
+            if sessions.peek().is_none() || !sessions.all(|capable| *capable) {
+                return Err(format!(
+                    "paired client {} is offline or lacks personal request support",
+                    device.name
+                ));
+            }
+        }
+        Ok(devices)
     }
 
     /// The devices granted the `node` scope: the compute nodes this
@@ -1717,6 +1780,7 @@ impl Service {
                 self.audit.record(previous, "revoke", None, None);
             }
         }
+        state.app_readers.retain(|id, _| devices.contains_key(id));
         state.devices = devices;
         self.changes.send_replace(());
         let accepted = state
@@ -2879,16 +2943,46 @@ impl Client {
         Self::file_head(self.open_transfer(call).await?)
     }
 
+    #[cfg(test)]
+    pub(crate) async fn legacy_app_session(&self) -> anyhow::Result<RemoteStream> {
+        let (stream, reply) = self
+            .call(
+                Call::AppSession {
+                    gzip: true,
+                    reads_personal_requests: false,
+                },
+                false,
+                HANDSHAKE,
+            )
+            .await?;
+        ensure!(matches!(reply, Reply::Stream), "unexpected remote reply");
+        Ok(stream)
+    }
+
     /// Open the app's multiplexed session ([`session`]), packed (protocol
     /// v9) when the machine speaks it: the flag says whether it is. A
     /// machine from before v9 closes the packed call unanswered and gets a
     /// v6 session; one from before v6 closes that too ([`Closed`]).
     async fn open_session(&self) -> anyhow::Result<(RemoteStream, bool)> {
         if !self.before_pack_app() {
-            match self
-                .call(Call::AppSession { gzip: true }, false, HANDSHAKE)
+            // Older hosts reject unknown fields. Only negotiate the empty
+            // session twice on a clean close, never replay an app request.
+            let open = async |reads_personal_requests| {
+                self.call(
+                    Call::AppSession {
+                        gzip: true,
+                        reads_personal_requests,
+                    },
+                    false,
+                    HANDSHAKE,
+                )
                 .await
-            {
+            };
+            let opened = match open(true).await {
+                Err(error) if error.is::<Closed>() => open(false).await,
+                other => other,
+            };
+            match opened {
                 Ok((stream, Reply::Stream)) => {
                     self.proved(true);
                     return Ok((stream, true));
@@ -2902,7 +2996,14 @@ impl Client {
             }
         }
         let (stream, reply) = match self
-            .call(Call::AppSession { gzip: false }, false, HANDSHAKE)
+            .call(
+                Call::AppSession {
+                    gzip: false,
+                    reads_personal_requests: false,
+                },
+                false,
+                HANDSHAKE,
+            )
             .await
         {
             Err(error) if error.is::<Closed>() && self.proven(false) => {
@@ -3320,6 +3421,7 @@ impl Service {
                 request,
                 user_verified,
             } => {
+                let _reader = self.app_reader(&device.id, false);
                 let kind = app::kind(&request);
                 let answer = match app::admit(&request, &device.scopes, user_verified) {
                     Ok(scope) => {
@@ -3377,8 +3479,13 @@ impl Service {
                     .app_stream(wire, front, device, peer, (stream, (keepalive, gzip)))
                     .await;
             }
-            Call::AppSession { gzip } => {
-                return self.app_session(wire, front, device, peer, gzip).await;
+            Call::AppSession {
+                gzip,
+                reads_personal_requests,
+            } => {
+                return self
+                    .app_session(wire, front, device, peer, gzip, reads_personal_requests)
+                    .await;
             }
             Call::NodeSession {} => return self.node_session(wire, front, device, peer).await,
             Call::NodeStream { stream_id } => {
@@ -4007,6 +4114,7 @@ impl Service {
         device: &Device,
         peer: SocketAddr,
         gzip: bool,
+        reads_personal_requests: bool,
     ) -> anyhow::Result<()> {
         let scopes = &device.scopes;
         if !(scopes.app_read || scopes.app_control || scopes.app_speaker) {
@@ -4016,6 +4124,7 @@ impl Service {
             return tokio::time::timeout(HANDSHAKE, send(&mut wire, &Reply::Refused { message }))
                 .await?;
         }
+        let _reader = self.app_reader(&device.id, reads_personal_requests);
         self.audit.record(device, "app_session", Some(peer), None);
         tokio::time::timeout(HANDSHAKE, send(&mut wire, &Reply::Stream)).await??;
         let (reader, writer) = tokio::io::split(wire);
@@ -4230,7 +4339,14 @@ mod tests {
         assert_eq!(Call::AppWatch { gzip: false }.version(), 5);
         assert!(parse(r#"{"version":5,"call":{"op":"app_watch","extra":1}}"#).is_err());
         // The session is version 6's, and so is a stream's keepalive.
-        assert_eq!(Call::AppSession { gzip: false }.version(), 6);
+        assert_eq!(
+            Call::AppSession {
+                gzip: false,
+                reads_personal_requests: false
+            }
+            .version(),
+            6
+        );
         assert!(!parse(r#"{"version":5,"call":{"op":"app_session"}}"#)?.supported());
         assert!(parse(r#"{"version":6,"call":{"op":"app_session"}}"#)?.supported());
         assert!(parse(r#"{"version":6,"call":{"op":"app_watch"}}"#)?.supported());
@@ -4255,7 +4371,14 @@ mod tests {
         assert!(!parse(r#"{"version":7,"call":{"op":"node_api_pool","gzip":true}}"#)?.supported());
         assert!(parse(r#"{"version":8,"call":{"op":"node_api_pool","gzip":true}}"#)?.supported());
         assert!(parse(r#"{"version":8,"call":{"op":"node_api_pool"}}"#)?.supported());
-        assert_eq!(Call::AppSession { gzip: false }.version(), 6);
+        assert_eq!(
+            Call::AppSession {
+                gzip: false,
+                reads_personal_requests: false
+            }
+            .version(),
+            6
+        );
         assert_eq!(Call::List { attention: true }.version(), 4);
         Ok(())
     }
@@ -4288,7 +4411,10 @@ mod tests {
                 APP,
             ),
             (
-                Call::AppSession { gzip: false },
+                Call::AppSession {
+                    gzip: false,
+                    reads_personal_requests: false,
+                },
                 r#"{"op":"app_session"}"#,
                 SESSION,
             ),
@@ -4302,7 +4428,10 @@ mod tests {
             Call::AppWatch { gzip: true },
             timeline(true),
             activity(true),
-            Call::AppSession { gzip: true },
+            Call::AppSession {
+                gzip: true,
+                reads_personal_requests: false,
+            },
         ] {
             assert_eq!(call.version(), PACK_APP);
             let wire = serde_json::to_value(&call)?;
