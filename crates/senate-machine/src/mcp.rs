@@ -307,6 +307,11 @@ fn filing_next(result: &ipc::FilingResult, attempt: &str, locale: Locale) -> Str
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 #[schemars(crate = "rmcp::schemars")]
 pub struct AskParams {
+    /// With request=true and an explicit target, repeat identical arguments
+    /// with the same key after an unknown result. Creation does not confirm
+    /// delivery, take-up or requester acceptance. Delegation uses attempt_id.
+    #[serde(default)]
+    pub idempotency_key: Option<String>,
     /// Chair only: use the budget of a root request to you that your person
     /// approved (`senate thread authorize`) for one local worker, with no
     /// further approval. With no such request (task given only in your
@@ -2551,6 +2556,16 @@ impl SenateMcp {
     async fn ask(&self, params: Parameters<AskParams>) -> Result<String, String> {
         let p = params.0;
         let l = self.locale;
+        if p.idempotency_key.is_some()
+            && (!p.request || p.delegation.is_some() || p.attempt_id.is_some())
+        {
+            return Err(l
+                .pick(
+                    "幂等键仅用于非委派的工作请求。",
+                    "idempotency_key requires request=true without delegation or attempt_id.",
+                )
+                .into());
+        }
         if let Some(delegation) = p.delegation {
             if p.thread.is_some() {
                 return Err(l
@@ -2592,6 +2607,56 @@ impl SenateMcp {
         } else {
             SayKind::Question
         };
+        if let Some(key) = p.idempotency_key {
+            let id = Some(ipc::MessageId::new_work(Some(key), None));
+            let session = self.selector.clone();
+            let request = match parse_targets(&p.to)? {
+                Targets::At(at) if p.thread.is_none() => Request::Send {
+                    session,
+                    kind,
+                    to: vec![],
+                    at: Some(at),
+                    body: p.body,
+                    refs,
+                    id,
+                },
+                Targets::Here(to)
+                    if p.thread.is_none()
+                        && to
+                            .iter()
+                            .any(|a| matches!(a, Address::Speaker | Address::Chair)) =>
+                {
+                    Request::Send {
+                        session,
+                        kind,
+                        to,
+                        at: None,
+                        body: p.body,
+                        refs,
+                        id,
+                    }
+                }
+                Targets::At(_) => {
+                    return Err(l
+                        .pick("追问须在本委员会。", "Follow up on this committee.")
+                        .into());
+                }
+                Targets::Here(_) => Request::Ask {
+                    session,
+                    to: parse_ask_recipients(&p.to, l)?,
+                    body: p.body,
+                    refs,
+                    id,
+                    request: true,
+                    thread: p.thread.map(Seq),
+                },
+            };
+            return match self.call::<Posted>(&request).await {
+                Ok(posted) => Ok(ipc::work_created(&posted, l)),
+                Err(ipc::ClientError::Remote(e)) if e.code != "work_unknown" => Err(e.message),
+                Err(_) => Ok(ipc::work_unknown(l).into()),
+            };
+        }
         if let Some(thread) = p.thread {
             return self
                 .ask_in_thread(Seq(thread), &p.to, p.body, refs, p.request)
@@ -2616,7 +2681,7 @@ impl SenateMcp {
                 to,
                 body: p.body,
                 refs,
-                id: Some(EventId::new()),
+                id: Some(EventId::new().into()),
                 request: p.request,
                 thread: None,
             })
@@ -2666,7 +2731,7 @@ impl SenateMcp {
                 to,
                 body,
                 refs,
-                id: Some(EventId::new()),
+                id: Some(EventId::new().into()),
                 request,
                 thread: Some(thread),
             })
@@ -3064,7 +3129,7 @@ impl SenateMcp {
                 at,
                 body,
                 refs,
-                id: Some(EventId::new()),
+                id: Some(EventId::new().into()),
             })
             .await?;
         Ok(render_sent(&reply, kind, self.locale) + &recipient_notes(&reply.posted, self.locale))
@@ -6704,6 +6769,7 @@ mod tests {
             .with_call_timeout(Duration::from_millis(300));
         let text = server
             .ask(Parameters(AskParams {
+                idempotency_key: None,
                 delegation: None,
                 attempt_id: None,
                 to: "senator::claude".into(),
@@ -7092,6 +7158,7 @@ mod tests {
         let server = SenateMcp::new(path, SessionSelector::default());
         let text = server
             .ask(Parameters(AskParams {
+                idempotency_key: None,
                 delegation: None,
                 attempt_id: None,
                 to: "codex".into(),
@@ -7115,6 +7182,7 @@ mod tests {
         // A follow-up stays on this committee.
         let err = server
             .ask(Parameters(AskParams {
+                idempotency_key: None,
                 delegation: None,
                 attempt_id: None,
                 to: "ledger::codex".into(),

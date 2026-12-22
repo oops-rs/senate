@@ -185,7 +185,7 @@ pub(super) fn run_thread(command: ThreadCmd, output: Output) -> anyhow::Result<(
                 } else {
                     SayKind::Question
                 };
-                speak_new(kind, to, text, scope.committee, None, false, output)
+                speak_new(kind, to, text, scope.committee, None, false, output, None)
             }
             (Some(seq), None) => run_reply(seq, text, scope.committee, false, output),
             (Some(seq), Some(to)) => {

@@ -481,7 +481,7 @@ pub(super) fn run_prompt(args: PromptArgs, output: Output) -> anyhow::Result<()>
                 at: None,
                 body: context.format_prompt(&text),
                 thread: context.thread,
-                id: Some(EventId::new()),
+                id: Some(EventId::new().into()),
             },
         )
         .await?;

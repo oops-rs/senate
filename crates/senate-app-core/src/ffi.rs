@@ -2485,7 +2485,7 @@ async fn post_overlay_prompt(
             at: None,
             body,
             thread: thread.map(Seq),
-            id: Some(EventId::new()),
+            id: Some(EventId::new().into()),
         })
         .await?;
     let recipients = if !direct {

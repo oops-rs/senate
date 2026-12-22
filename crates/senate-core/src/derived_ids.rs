@@ -36,3 +36,25 @@ pub fn operation_event_id(
         .expect("operation scope consists of strings");
     derived_event_id(&["senate-operation-v1", &scope])
 }
+
+#[test]
+fn keyed_work_scope_and_boundaries() {
+    let c = crate::CommitteeId::new("source").expect("valid committee");
+    let other = crate::CommitteeId::new("other").expect("valid committee");
+    let base = operation_event_id("one", "e", "a", None, &c, "work", "k");
+    assert_eq!(
+        base,
+        operation_event_id("one", "e", "a", None, &c, "work", "k")
+    );
+    for different in [
+        operation_event_id("two", "e", "a", None, &c, "work", "k"),
+        operation_event_id("one", "e2", "a", None, &c, "work", "k"),
+        operation_event_id("one", "e", "b", None, &c, "work", "k"),
+        operation_event_id("one", "e", "a", Some("s"), &c, "work", "k"),
+        operation_event_id("one", "e", "a", None, &other, "work", "k"),
+        operation_event_id("one", "e", "a", None, &c, "handover", "k"),
+        operation_event_id("one", "e", "a", None, &c, "work", "k2"),
+    ] {
+        assert_ne!(base, different);
+    }
+}

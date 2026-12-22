@@ -517,7 +517,7 @@ pub async fn send(
     to: &str,
     text: String,
 ) -> anyhow::Result<Sent> {
-    send_as(socket, None, committee, kind, to, text).await
+    send_as(socket, None, committee, kind, to, text, None).await
 }
 
 pub(crate) async fn send_as(
@@ -527,6 +527,7 @@ pub(crate) async fn send_as(
     kind: SayKind,
     to: &str,
     text: String,
+    key: Option<String>,
 ) -> anyhow::Result<Sent> {
     let (me, locale) = who(socket).await?;
     let me = caller.map_or(me, |c| c.senator.name().clone());
@@ -537,6 +538,7 @@ pub(crate) async fn send_as(
         None => (Vec::new(), Some(wrote.clone())),
     };
     let session = caller.map(|c| c.selector()).unwrap_or_default();
+    let id = Some(ipc::MessageId::new_work(key, Some(committee.clone())));
     let request = if let Some(caller) = caller {
         anyhow::ensure!(
             caller.committee.as_ref() == Some(&committee),
@@ -553,7 +555,7 @@ pub(crate) async fn send_as(
             at,
             body: text,
             refs: None,
-            id: Some(senate_core::EventId::new()),
+            id,
         }
     } else {
         Request::Say {
@@ -564,12 +566,13 @@ pub(crate) async fn send_as(
             at,
             body: text,
             thread: None,
-            id: Some(senate_core::EventId::new()),
+            id,
         }
     };
-    let posted: Posted = call(socket, &request)
-        .await
-        .map_err(|e| refusal(e, locale))?;
+    let posted: Posted = call(socket, &request).await.map_err(|e| match e {
+        ClientError::Remote(ref r) if r.code != "work_unknown" => refusal(e, locale),
+        e => anyhow::Error::new(e),
+    })?;
     Ok(Sent {
         kind,
         wrote,
@@ -619,7 +622,7 @@ pub(crate) async fn reply_as(
             at: None,
             body: text,
             thread: Some(thread),
-            id: Some(senate_core::EventId::new()),
+            id: Some(senate_core::EventId::new().into()),
         }
     };
     let posted: Posted = call(socket, &request)

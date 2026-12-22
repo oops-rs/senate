@@ -1152,7 +1152,7 @@ async fn a_resent_request_with_the_same_id_posts_once() {
         to: vec![claude("bob")],
         body: "which header?".into(),
         refs: None,
-        id: Some(id.clone()),
+        id: Some(id.clone().into()),
         request: false,
         thread: None,
     };
@@ -3223,4 +3223,35 @@ async fn joint_proposal_from_current_chair_waits_on_speakers_docket() {
             .contains("- consumer (Cargo.toml names refund-v2)")
     );
     h.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn keyed_work_mcp_binds_thread_and_refs_without_checkout_defaults() {
+    let mut h = Harness::new().await;
+    h.config.committee_from_branch = true;
+    h.start().await;
+    h.server.seat("copilot", "bob");
+    let repo = h.dir.path().join("work/repo");
+    git_repo(&repo, "senate/refund-v2/alice");
+    h.hook(HookKind::SessionStart, "m1", &repo, None)
+        .await
+        .unwrap();
+    let mut mcp = McpClient::start(h.socket(), selector("m1")).await;
+    let args = json!({"to":"copilot","body":"check","request":true,"idempotency_key":"review"});
+    for _ in 0..2 {
+        let (err, text) = mcp.call("ask", args.clone()).await;
+        assert!(!err && text.contains("seq 1"), "{text}");
+    }
+    let root = h.server.last_event("refund-v2");
+    assert!(root.refs.as_ref().is_none_or(|r| r.branch.is_none()));
+    for (field, value, reason) in [
+        ("thread", json!(1), "thread"),
+        ("refs", json!({"branch":"other"}), "references"),
+    ] {
+        let mut changed = args.clone();
+        changed[field] = value;
+        let (err, text) = mcp.call("ask", changed).await;
+        assert!(err && text.contains(reason), "{text}");
+    }
+    assert_eq!(h.server.events("refund-v2").len(), 1);
 }

@@ -29,6 +29,49 @@ senate inbox --all
 
 Assign work with `senate ask --work codex "Review this change" --wait`. Use `senate thread show 12` to read a thread, `senate thread take 12` to take it over, and `senate inbox close 12` to archive it.
 
+### Retry a work request
+
+```sh
+senate ask --work --committee refund --idempotency-key review-43 codex "Review this change" --wait --json
+```
+
+Choose a new nonempty key for each new request. If creation is unknown, repeat
+the same command with the same key, including the same input bytes for stdin.
+Keep the Senate, log epoch, authenticated person, sending identity and source
+committee fixed. A different scope starts a separate request. The CLI requires
+`--committee` and an explicit recipient (no `*`). A person names the destination
+committee with `--committee`. An agent names its bound source committee and can
+address another committee with a qualified recipient.
+
+In MCP use `ask` with `request: true`, an explicit `to`, and `idempotency_key`.
+The session supplies the author and source committee. Delegation keeps its
+own `attempt_id`. Keyed requests omit the session's default branch. Supply
+`refs.branch` explicitly if needed. A changed effective target, text, root
+thread or code reference conflicts. A retry rechecks current authority.
+The key never grants permission. Older daemons cannot decode a keyed ID.
+Never drop the key to recover from an error.
+
+The creation receipt reports the committee and seq. It leaves later stages
+unknown. Delivery means the runtime took the message, take-up means the
+recipient began work, and requester acceptance requires the requester's
+own confirmation. Check `senate debug receipt <seq> --committee refund` for
+local delivery and `senate thread show <seq> --committee refund` for activity.
+An answer alone does not establish acceptance.
+
+* Text prints the creation receipt to stdout before waiting. MCP returns
+  the receipt as text. A lost reply reports unknown with instructions to retry.
+* JSON without waiting adds `state: "created"`, `delivered: "unknown"`,
+  `taken_up: "unknown"` and `accepted_by_requester: "unknown"` to the posted
+  object. A replay has the same seq and `duplicate: true`.
+* With `--wait --json` the early receipt is one JSON line on stderr. A completed
+  wait prints the original single `{"posted": …, "answer": …}` object on stdout.
+  A wait timeout leaves the recorded request intact.
+* Unknown creation returns success with `{"state":"unknown","message":…}`
+  on JSON stdout. A definitive refusal or conflict returns an error.
+  Unkeyed commands retain their existing output and create fresh requests.
+
+### Routing
+
 Root questions and requests follow deterministic server rules even when no built-in model session is configured ([Built-in session decoupling](builtin-session-decoupling.md)):
 
 - **Zero-wait question delivery (`!triaged`):** When no semantic triager is active on the Speaker's desk (`/v1/me` `triaged: false`), ordinary root questions (`senate ask`, MCP `ask`) deliver to the recipient seat immediately without waiting on a triage timer.

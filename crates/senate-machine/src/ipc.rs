@@ -2146,7 +2146,7 @@ pub enum Request {
         refs: Option<Refs>,
         /// The question's event id; a retry resends the same one.
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        id: Option<EventId>,
+        id: Option<MessageId>,
         /// A `request` (asks them to do something) rather than a question.
         /// It always goes to the person first.
         #[serde(default, skip_serializing_if = "is_false")]
@@ -2503,7 +2503,7 @@ pub enum Request {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         thread: Option<Seq>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        id: Option<EventId>,
+        id: Option<MessageId>,
     },
     /// `senate chat send`: a simulated chat message
     /// ([`senate_core::chat_sim`]), from the person, or refused when the
@@ -2899,7 +2899,7 @@ pub enum Request {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         refs: Option<Refs>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        id: Option<EventId>,
+        id: Option<MessageId>,
     },
     /// List, add, remove, or grant/revoke execution proxy for a senator's secretaries.
     Secretaries {
@@ -3264,6 +3264,51 @@ pub struct ThreadSeen {
     pub thread: Seq,
     /// The highest seq of it they have seen.
     pub seen: Seq,
+}
+
+/// A keyed ID occupies the existing ID slot so an old daemon expecting a
+/// ULID cannot silently ignore the key and append a fresh event.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum MessageId {
+    Event(EventId),
+    Work {
+        key: String,
+        source: Option<CommitteeId>,
+    },
+}
+
+impl From<EventId> for MessageId {
+    fn from(id: EventId) -> Self {
+        Self::Event(id)
+    }
+}
+
+impl MessageId {
+    pub fn new_work(key: Option<String>, source: Option<CommitteeId>) -> Self {
+        match key {
+            Some(key) => Self::Work { key, source },
+            None => Self::Event(EventId::new()),
+        }
+    }
+}
+
+pub fn work_unknown(l: Locale) -> &'static str {
+    l.pick(
+        "创建结果未知。请用相同的键重复同一命令。",
+        "Creation unknown. Repeat the same command with the same key.",
+    )
+}
+
+pub fn work_created(posted: &Posted, l: Locale) -> String {
+    let c = &posted.committee;
+    let n = posted.seq;
+    l.pick(
+        format!("{c} 已创建请求 seq {n}。投递、接手和请求人验收情况未知。"),
+        format!(
+            "Request created on {c}, seq {n}. Delivery, take-up and requester acceptance unknown."
+        ),
+    )
 }
 
 /// What a person says with `say`.
@@ -5620,6 +5665,30 @@ where
 #[cfg(test)]
 mod tests {
     #[test]
+    fn keyed_work_is_rejected_by_legacy_id_reader() {
+        #[derive(Deserialize)]
+        struct Old {
+            #[serde(default, rename = "id")]
+            _id: Option<EventId>,
+        }
+        let request = Request::Ask {
+            session: SessionSelector::default(),
+            to: vec![Address::Chair],
+            body: "check".into(),
+            refs: None,
+            id: Some(MessageId::new_work(Some("review".into()), None)),
+            request: true,
+            thread: None,
+        };
+        let json = serde_json::to_value(&request).expect("valid request");
+        assert!(serde_json::from_value::<Old>(json.clone()).is_err());
+        assert_eq!(
+            serde_json::from_value::<Request>(json).expect("valid request"),
+            request
+        );
+    }
+
+    #[test]
     fn senate_hosted_agents_are_known_by_their_environment() {
         use std::ffi::OsString;
         let none = |_: &str| None::<OsString>;
@@ -5738,7 +5807,7 @@ mod tests {
             to: vec![],
             body: "q".into(),
             refs: None,
-            id: Some(id.clone()),
+            id: Some(id.clone().into()),
             request: false,
             thread: None,
         };

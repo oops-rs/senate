@@ -5,7 +5,7 @@ pub(super) struct AskMessage {
     pub(super) to: Vec<Address>,
     pub(super) body: String,
     pub(super) refs: Option<Refs>,
-    pub(super) id: Option<EventId>,
+    pub(super) id: Option<ipc::MessageId>,
     pub(super) request: bool,
     pub(super) thread: Option<Seq>,
 }
@@ -18,10 +18,124 @@ pub(super) struct SayMessage {
     pub(super) at: Option<Locator>,
     pub(super) body: String,
     pub(super) thread: Option<Seq>,
-    pub(super) id: Option<EventId>,
+    pub(super) id: Option<ipc::MessageId>,
+}
+
+fn work_difference(a: &NewEvent, b: &Event, l: Locale) -> Option<&'static str> {
+    if a.kind != b.kind || a.from != b.from || a.committee != b.committee || a.id != b.id {
+        Some(l.pick("操作", "operation"))
+    } else if a.to != b.to || a.meta.get(meta::INTENDED) != b.meta.get(meta::INTENDED) {
+        Some(l.pick("目标", "target"))
+    } else if a.body != b.body {
+        Some(l.pick("正文", "text"))
+    } else if a.thread != b.thread {
+        Some(l.pick("线程", "thread"))
+    } else if a.refs != b.refs {
+        Some(l.pick("引用", "references"))
+    } else {
+        None
+    }
 }
 
 impl Shared {
+    pub(super) async fn post_message(
+        &self,
+        event: NewEvent,
+        id: Option<ipc::MessageId>,
+    ) -> Result<(Posted, Option<senate_core::joint::JointProvenance>), IpcError> {
+        let (key, source) = match id {
+            None => return self.post_receipt(event).await,
+            Some(ipc::MessageId::Event(id)) => return self.post_receipt(event.with_id(id)).await,
+            Some(ipc::MessageId::Work { key, source }) => (key, source),
+        };
+        if key.trim().is_empty()
+            || event.kind != Kind::Request
+            || event.to.contains(&Address::AnyAgent)
+            || source.as_ref().is_some_and(|c| c != &event.committee)
+        {
+            return Err(IpcError::bad_request(self.locale.pick(
+                "请提供非空键、明确的工作目标并核对来源委员会。",
+                "Keyed work needs a nonempty key, explicit recipient and matching source committee.")));
+        }
+        let me = self.api.me().await.map_err(server_error)?;
+        if me.epoch.is_empty() || me.person != self.config.person {
+            return Err(IpcError::bad_request(self.locale.pick(
+                "无法确认主体或日志代次。",
+                "Cannot verify principal or log epoch.",
+            )));
+        }
+        let principal = format!("{}:{}", me.person, event.from.in_text());
+        let id = senate_core::derived_ids::operation_event_id(
+            me.senate.as_str(),
+            &me.epoch,
+            &principal,
+            None,
+            &event.committee,
+            "ask-work",
+            &key,
+        );
+        let event = event.with_id(id);
+        let response = match self.append_raw(event.clone()).await? {
+            Ok(r) => r,
+            Err(ApiClientError::Api { ref message, .. })
+                if message.contains("event id already used for a different operation") =>
+            {
+                return Err(self.work_conflict(&event, self.previous_work(&event).await.as_ref()));
+            }
+            Err(e) if e.definitive_rejection() => return Err(server_error(e)),
+            Err(_) => {
+                return Err(IpcError::new(
+                    "work_unknown",
+                    ipc::work_unknown(self.locale),
+                ));
+            }
+        };
+        // Older servers can return an existing event without checking the payload.
+        if response.duplicate && work_difference(&event, &response.event, self.locale).is_some() {
+            return Err(self.work_conflict(&event, Some(&response.event)));
+        }
+        let joint = senate_core::joint::JointProvenance::of(&response.event);
+        Ok((self.posted(response).await, joint))
+    }
+
+    // Only on a conflict, through the caller's ordinary log read permission.
+    async fn previous_work(&self, event: &NewEvent) -> Option<Event> {
+        let mut after = Seq(0);
+        loop {
+            let page = self
+                .api
+                .events(&event.committee, after, Some(api::MAX_PAGE))
+                .await
+                .ok()?;
+            let next = page.events.iter().filter_map(client::seq_of).max()?;
+            for value in page.events {
+                if let Decoded::Event(e) = client::decode_event(value)
+                    && e.id == event.id
+                {
+                    return Some(*e);
+                }
+            }
+            if !page.has_more || next <= after {
+                return None;
+            }
+            after = next;
+        }
+    }
+
+    fn work_conflict(&self, event: &NewEvent, prior: Option<&Event>) -> IpcError {
+        let field = prior
+            .filter(|e| e.from == event.from && e.committee == event.committee)
+            .and_then(|e| work_difference(event, e, self.locale))
+            .unwrap_or(self.locale.pick("参数", "parameters"));
+        IpcError::new(
+            "work_conflict",
+            self.locale.pick(
+                format!("幂等键冲突，{field}不同。"),
+                format!("Idempotency key conflict. Different {field}."),
+            ),
+        )
+    }
+
     pub(super) fn resolve(&self, selector: &SessionSelector) -> Result<Session, IpcError> {
         self.resolve_with_activity(selector, true)
     }
@@ -322,7 +436,7 @@ impl Shared {
         let mut to = to;
         self.check_senators(&mut to, &committee).await?;
         let mut refs = refs.unwrap_or_default();
-        if refs.branch.is_none() {
+        if refs.branch.is_none() && !matches!(id, Some(ipc::MessageId::Work { .. })) {
             refs.branch = session.branch.clone();
         }
         let kind = if request {
@@ -342,10 +456,7 @@ impl Shared {
         if let Some(root) = root {
             event = event.in_thread(root);
         }
-        if let Some(id) = id {
-            event = event.with_id(id);
-        }
-        self.post(event).await
+        Ok(self.post_message(event, id).await?.0)
     }
 
     /// An API error from a page read, after noting the epoch it names.
@@ -1118,9 +1229,20 @@ impl Shared {
                 ));
             }
             let (level, there, address) = self.resolve_seat(&at, &committee).await?;
+            if matches!(id, Some(ipc::MessageId::Work { .. })) && (level > 0 || there != committee)
+            {
+                return Err(IpcError::bad_request(self.locale.pick(
+                    "请用 --committee 指定目标委员会。",
+                    "Set --committee to the target committee for keyed work.",
+                )));
+            }
             if level > 0 {
                 // A seat in the Senate above: posted there directly, as the
                 // person (their token there).
+                let id = id.and_then(|id| match id {
+                    ipc::MessageId::Event(id) => Some(id),
+                    _ => None,
+                });
                 return self.say_above(there, kind, address, body, id).await;
             }
             committee = there;
@@ -1172,10 +1294,7 @@ impl Shared {
                 .in_thread(root)
                 .with_meta(meta::SEEN, serde_json::json!(seen_in(&seen, root).0));
         }
-        if let Some(id) = id {
-            event = event.with_id(id);
-        }
-        let mut posted = self.post(event).await?;
+        let mut posted = self.post_message(event, id).await?.0;
         posted.unseen_escalation = self.mark_after_speaking(&posted, &spoke_in, &seen).await?;
         Ok(posted)
     }

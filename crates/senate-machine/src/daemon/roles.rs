@@ -119,7 +119,7 @@ pub(crate) struct SendMessage {
     pub(crate) at: Option<Locator>,
     pub(crate) body: String,
     pub(crate) refs: Option<Refs>,
-    pub(crate) id: Option<EventId>,
+    pub(crate) id: Option<ipc::MessageId>,
 }
 
 impl Shared {
@@ -1924,6 +1924,16 @@ impl Shared {
             return Err(IpcError::bad_request("`body` is empty"));
         }
         let mut intended = None;
+        if matches!(id, Some(ipc::MessageId::Work { .. }))
+            && at
+                .as_ref()
+                .is_some_and(|a| matches!(a.address(), Address::AnyAgent))
+        {
+            return Err(IpcError::bad_request(
+                self.locale
+                    .pick("请指定收件人。", "Name an explicit recipient."),
+            ));
+        }
         if let Some(at) = at {
             let (level, found) =
                 crate::client::resolve_outward(&self.levels(), &at, Some(&committee))
@@ -1982,7 +1992,7 @@ impl Shared {
             return Err(IpcError::bad_request("`to` is empty"));
         }
         let mut refs = refs.unwrap_or_default();
-        if refs.branch.is_none() {
+        if refs.branch.is_none() && !matches!(id, Some(ipc::MessageId::Work { .. })) {
             refs.branch = session.branch.clone();
         }
         let mut event = NewEvent::new(committee, kind.event_kind(), me, body)
@@ -1991,10 +2001,7 @@ impl Shared {
         if let Some(intended) = &intended {
             event = event.with_meta(meta::INTENDED, serde_json::json!(intended.to_string()));
         }
-        if let Some(id) = id {
-            event = event.with_id(id);
-        }
-        let (posted, joint) = self.post_receipt(event).await?;
+        let (posted, joint) = self.post_message(event, id).await?;
         let desk = posted.to.contains(&Address::Speaker);
         Ok(SendReply {
             joint,

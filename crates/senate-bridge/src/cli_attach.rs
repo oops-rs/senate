@@ -1244,7 +1244,7 @@ impl SecretaryBridge for LocalSecretary {
                     at: None,
                     body,
                     thread: root,
-                    id: Some(senate_core::EventId::new()),
+                    id: Some(senate_core::EventId::new().into()),
                 },
             )
             .await?;

@@ -299,6 +299,7 @@ pub(super) async fn watch(
 
 /// `ask`, `tell` and `request`: speak as the person, and with `wait` stay
 /// for the answer.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn speak_new(
     kind: SayKind,
     to: String,
@@ -307,6 +308,7 @@ pub(super) fn speak_new(
     wait: Option<u64>,
     json: bool,
     output: Output,
+    key: Option<String>,
 ) -> anyhow::Result<()> {
     let paths = Paths::from_env()?;
     let text = message_text(text)?;
@@ -315,7 +317,41 @@ pub(super) fn speak_new(
         let committee = committee.or_else(|| caller.as_ref()?.committee.clone());
         let (committee, elsewhere) = committee_for(&paths, committee, &to, cli_locale()).await?;
         let socket = paths.socket();
-        let mut sent = speak::send_as(&socket, caller.as_ref(), committee, kind, &to, text).await?;
+        let keyed = key.is_some();
+        let mut sent =
+            match speak::send_as(&socket, caller.as_ref(), committee, kind, &to, text, key).await {
+                Ok(sent) => sent,
+                Err(e) if keyed && e.is::<ipc::ClientError>() => {
+                    let message = ipc::work_unknown(cli_locale());
+                    if json {
+                        return print_json(
+                            &serde_json::json!({"state":"unknown","message":message}),
+                        );
+                    }
+                    output.print(message);
+                    return Ok(());
+                }
+                Err(e) => return Err(e),
+            };
+        if keyed {
+            if json {
+                let mut receipt = serde_json::to_value(&sent.posted)?;
+                receipt["state"] = "created".into();
+                for status in ["delivered", "taken_up", "accepted_by_requester"] {
+                    receipt[status] = "unknown".into();
+                }
+                if wait.is_none() {
+                    return print_json(&receipt);
+                }
+                eprintln!("{receipt}");
+            } else {
+                output.print(&ipc::work_created(&sent.posted, sent.locale));
+                std::io::stdout().flush()?;
+                if wait.is_none() {
+                    return Ok(());
+                }
+            }
+        }
         sent.elsewhere = elsewhere;
         let aliases = if !json && !output.verbose {
             daemon_call::<KnownAliases>(&paths, &Request::Aliases)
@@ -342,7 +378,7 @@ pub(super) fn speak_new(
             output.print(&display(&sent.render(false)));
             return Ok(());
         };
-        if !json {
+        if !json && !keyed {
             output.print(&display(&sent.render(true)));
             std::io::stdout().flush()?;
         }

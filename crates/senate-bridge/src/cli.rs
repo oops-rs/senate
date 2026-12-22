@@ -434,6 +434,10 @@ stdin.")]
     Ask {
         #[arg(long, conflicts_with = "note", help = cli_help::locale().pick("分派工作。", "Assign work."))]
         work: bool,
+        #[arg(long, requires_all = ["work", "committee"], help = cli_help::locale().pick(
+            "指定 --committee 和明确收件人。未知时原命令同键重试。创建不代表投递、接手或请求人验收。",
+            "Use --committee and an explicit recipient. If unknown, repeat the same command and key. Creation does not confirm delivery, take-up or requester acceptance."))]
+        idempotency_key: Option<String>,
         #[arg(long, conflicts_with = "wait", help = cli_help::locale().pick("留下无需回复的便笺。", "Leave a note without requesting an answer."))]
         note: bool,
         /// Who to ask.
@@ -1061,6 +1065,7 @@ fn run(command: Cmd, output: Output) -> anyhow::Result<()> {
         ),
         Cmd::Ask {
             work,
+            idempotency_key,
             note,
             to,
             text,
@@ -1075,7 +1080,16 @@ fn run(command: Cmd, output: Output) -> anyhow::Result<()> {
             } else {
                 SayKind::Question
             };
-            speak_new(kind, to, text, committee, wait, json, output)
+            speak_new(
+                kind,
+                to,
+                text,
+                committee,
+                wait,
+                json,
+                output,
+                idempotency_key,
+            )
         }
         Cmd::Reply {
             thread,
