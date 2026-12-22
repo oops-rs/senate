@@ -359,6 +359,13 @@ impl Call {
         )
     }
 
+    fn app_stream_reader(&self) -> bool {
+        matches!(
+            self,
+            Self::AppWatch { .. } | Self::ActivityWatch { .. } | Self::TimelineWatch { .. }
+        )
+    }
+
     /// The oldest protocol version with this call.
     fn version(&self) -> u8 {
         match self {
@@ -2658,7 +2665,7 @@ impl Client {
 
     /// Open one of the app's streams; its lines follow on the connection.
     pub async fn app_stream(&self, stream: AppStream) -> anyhow::Result<RemoteStream> {
-        let (stream, reply) = self.call(stream.call(false), false, HANDSHAKE).await?;
+        let (stream, reply) = self.stream_handshake(&stream, false, APP).await?;
         ensure!(matches!(reply, Reply::Stream), "unexpected remote reply");
         Ok(stream)
     }
@@ -2689,12 +2696,40 @@ impl Client {
         opened
     }
 
+    // These streams are independent of the app's multiplexed session.
+    // Only an empty handshake can fall back to an older protocol.
+    async fn stream_handshake(
+        &self,
+        stream: &AppStream,
+        gzip: bool,
+        legacy: u8,
+    ) -> anyhow::Result<(RemoteStream, Reply)> {
+        match self
+            .call_at(
+                stream.clone().call(gzip),
+                APPOINTED_READER,
+                false,
+                HANDSHAKE,
+            )
+            .await
+        {
+            Err(error) if error.is::<Closed>() => {
+                self.call_at(stream.clone().call(gzip), legacy, false, HANDSHAKE)
+                    .await
+            }
+            result => result,
+        }
+    }
+
     async fn open_stream_packed(
         &self,
         stream: AppStream,
     ) -> anyhow::Result<(RemoteStream, StreamMode)> {
         if !self.legacy() && !self.before_pack_app() {
-            match self.call(stream.clone().call(true), false, HANDSHAKE).await {
+            match self
+                .stream_handshake(&stream, true, stream.clone().call(true).version())
+                .await
+            {
                 Ok((opened, Reply::Stream)) => {
                     self.proved(true);
                     return Ok((opened, StreamMode::Packed));
@@ -2725,10 +2760,7 @@ impl Client {
         stream: AppStream,
     ) -> anyhow::Result<(RemoteStream, bool)> {
         if !self.legacy() {
-            match self
-                .call_at(stream.clone().call(false), SESSION, false, HANDSHAKE)
-                .await
-            {
+            match self.stream_handshake(&stream, false, SESSION).await {
                 Ok((opened, Reply::Stream)) => {
                     self.proved(false);
                     return Ok((opened, true));
@@ -3437,7 +3469,8 @@ impl Service {
             tokio::time::timeout(HANDSHAKE, send(wire, &value)).await?
         }
 
-        let _legacy = (request.node_reader() && version < APPOINTED_READER)
+        let _legacy = ((request.node_reader() || request.app_stream_reader())
+            && version < APPOINTED_READER)
             .then(|| self.app_reader(&device.id, (true, false)));
         if _legacy.is_some() && front.requires_appointed_reader() {
             return reply(
