@@ -24,7 +24,7 @@ use work_call::work_call;
 
 const SEC1: &str = "sec-primary";
 const SEC2: &str = "sec-backup";
-const MEM_BOT: &str = "mem-worker";
+const MEM_BOT: &str = "codex-mem-worker";
 const UNAPPOINTED: &str = "unappointed-agent";
 
 fn configure_without_builtin(config: &mut ServerConfig) {
@@ -490,6 +490,52 @@ async fn scoped_memory_grant_confers_no_speaker_or_cross_committee_authority_and
         })
         .await
         .unwrap();
+
+    // Even the human Speaker's personal team has no implicit task grant.
+    server
+        .request(
+            reqwest::Method::PUT,
+            &senate_core::api::secretary_session_path(&path("alice")),
+            ALICE,
+        )
+        .json(&senate_core::secretary_work::SetSecretarySession {
+            senator: path(MEM_BOT),
+            appointed: true,
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    server.running.shutdown().await.unwrap();
+    let server = TestServer::start_configured(store.clone(), configure_without_builtin).await;
+    let members = work_call(&server, ALICE, "alice", SecretaryWorkOp::Members)
+        .await
+        .json::<SecretaryWorkReply>()
+        .await
+        .unwrap();
+    assert!(
+        matches!(members, SecretaryWorkReply::Members {members,..} if members.contains(&path(MEM_BOT)))
+    );
+    let denied = work_call(
+        &server,
+        ALICE,
+        MEM_BOT,
+        SecretaryWorkOp::ClaimIntelligentTask {
+            task: top_orchard.id.clone(),
+            id: EventId::new(),
+            lease_secs: None,
+        },
+    )
+    .await;
+    assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+    let error = denied.json::<senate_core::api::ApiError>().await.unwrap();
+    assert_eq!(error.code, "forbidden");
+    assert!(
+        error.message.contains("SetIntelligentGrant"),
+        "{}",
+        error.message
+    );
 
     // Agent cannot self-grant capabilities!
     let self_grant = work_call(

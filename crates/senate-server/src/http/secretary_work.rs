@@ -5,7 +5,8 @@ use axum::http::StatusCode;
 use sins::SenatorName;
 use sins::api::Secretaries;
 use sins::secretary_work::{
-    SecretaryReminder, SecretaryWorkReply, SecretaryWorkRequest, SetSecretarySession,
+    SecretaryReminder, SecretaryWorkOp, SecretaryWorkReply, SecretaryWorkRequest,
+    SetSecretarySession,
 };
 
 use super::{ApiFailure, AppState, Person, json_body};
@@ -31,9 +32,26 @@ pub(super) async fn work(
     person: Person,
     body: Result<Json<SecretaryWorkRequest>, JsonRejection>,
 ) -> Result<Json<SecretaryWorkReply>, ApiFailure> {
-    let value =
-        crate::ops::secretary_work::work(state.ops, person, json_body(body).map_err(Into::into))
-            .await?;
+    let request = json_body(body).map_err(Into::into);
+    let worker_action = request.as_ref().is_ok_and(|r| {
+        matches!(
+            r.operation,
+            SecretaryWorkOp::ClaimIntelligentTask { .. }
+                | SecretaryWorkOp::SubmitIntelligentTask { .. }
+                | SecretaryWorkOp::FailIntelligentTask { .. }
+        )
+    });
+    let value = crate::ops::secretary_work::work(state.ops, person, request)
+        .await.map_err(|error| {
+            if worker_action && error.status() == 403 && error.code() == "forbidden" {
+                ApiFailure::forbidden(format!(
+                    "{}. Personal team membership alone gives no task authority. Ask the authorized person to check access and, if needed, use SetIntelligentGrant for this worker, task kind and committee.",
+                    error.message()
+                ))
+            } else {
+                error.into()
+            }
+        })?;
     Ok(Json(value))
 }
 
