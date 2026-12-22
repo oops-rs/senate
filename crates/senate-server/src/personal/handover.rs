@@ -487,6 +487,28 @@ impl Personal {
         let _writing = self.handovers.lock().await;
         self.scan_open(&format!("{PREFIX}handover-open:")).await
     }
+    // The desk has already ended this operation. A missing item, a
+    // dismissal or a failed write must never reopen it or block the sweep.
+    async fn archive_incomplete(&self, r: &Record) {
+        for (tag, update) in [
+            ("handover-ended-note", SecretaryWorkUpdate::Note {
+                text: "The permission ended before this goal was accepted. / 此目标尚未接手，授权已结束。".into(),
+            }),
+            // Create leaves the item unowned. Only its owner can set progress.
+            ("handover-ended-claim", SecretaryWorkUpdate::Claim),
+            ("handover-ended-archive", SecretaryWorkUpdate::Progress {
+                state: sins::StatusState::Archived,
+                steps: None,
+            }),
+        ] {
+            let _ = self.team(&r.handover.secretary, SecretaryWorkOp::Change {
+                item: r.operation.clone(),
+                id: r.change(tag),
+                update,
+            }).await;
+        }
+    }
+
     async fn scan_open(&self, prefix: &str) -> Result<Vec<PersonalReply>, PersonalError> {
         let mut pending = Vec::new();
         let open = self.store.registry(prefix).await.map_err(stored)?;
@@ -525,6 +547,9 @@ impl Personal {
                             text: String::new(),
                         });
                         self.save(&r).await?;
+                        if r.accepting {
+                            self.archive_incomplete(&r).await;
+                        }
                     }
                     Err(e) => return Err(e),
                 }

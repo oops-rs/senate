@@ -2210,7 +2210,16 @@ async fn handover_replacement_batch_never_revives_an_old_goal() {
 }
 
 #[tokio::test]
-async fn handover_open_pass_ends_an_interrupted_goal_once() {
+async fn interrupted_goal_is_archived_once_after_revocation() {
+    interrupted_revocation(false).await
+}
+
+#[tokio::test]
+async fn interrupted_goal_ends_even_if_its_secretary_was_removed() {
+    interrupted_revocation(true).await
+}
+
+async fn interrupted_revocation(removed: bool) {
     let rig = open(Arc::new(MemoryStore::new()), on()).await;
     let (grant, review) = requested(&rig).await;
     let actor = path(SECRETARY);
@@ -2222,7 +2231,9 @@ async fn handover_open_pass_ends_an_interrupted_goal_once() {
             .is_err()
     );
     rig.desk.revoke(&grant.id).await.unwrap();
-    replacement(&rig).await;
+    if removed {
+        rig.appoint(false).await;
+    }
     for _ in 0..2 {
         assert!(
             rig.desk
@@ -2242,11 +2253,35 @@ async fn handover_open_pass_ends_an_interrupted_goal_once() {
             senate_core::handover::HandoverState::Ended
         );
     }
+    if removed {
+        rig.appoint(true).await;
+    }
+    let current = replacement(&rig).await;
+    let mut op = intent(&current, "review");
+    op.item = review.operation.clone();
     assert!(
         rig.desk
-            .review(&actor, review, Arc::new(Allow))
+            .dispatch(&actor, op, Arc::new(Allow))
             .await
             .is_err()
+    );
+    assert!(
+        rig.desk
+            .review(&actor, review.clone(), Arc::new(Allow))
+            .await
+            .is_err()
+    );
+    rig.desk.replies(&[actor]).await.unwrap();
+    let senate_core::secretary_work::SecretaryWorkReply::History { item, entries, .. } =
+        item_history(&rig, &review.operation).await
+    else {
+        panic!()
+    };
+    assert_eq!(item.state == sins::StatusState::Archived, !removed);
+    let history = serde_json::to_string(&entries).unwrap();
+    assert_eq!(
+        history.matches("permission ended").count(),
+        usize::from(!removed)
     );
 }
 #[tokio::test]
