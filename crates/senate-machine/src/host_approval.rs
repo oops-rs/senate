@@ -70,6 +70,14 @@ impl HostApprovalState {
             .as_ref()
             .filter(|c| c.at == open.at && c.fingerprint == open.fingerprint)
     }
+
+    /// An answer meant for the request made at `at` was typed. When another
+    /// came in meanwhile, either may have got it, so both stay open.
+    pub fn answered_claude(&mut self, at: u64) {
+        if self.claude_open.len() == 1 {
+            self.claude_open.retain(|open| open.at != at);
+        }
+    }
 }
 
 #[derive(Serialize, Deserialize)]
