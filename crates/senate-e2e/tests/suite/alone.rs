@@ -1249,5 +1249,27 @@ async fn keyed_work_replays_the_real_append_receipt_after_restart() {
         matches!(err,ClientError::Remote(ref e) if e.code=="work_conflict" && e.message.contains("text")),
         "{err}"
     );
+    // Older receipts still conflict without searching the entire log.
+    for _ in 0..128 {
+        desk.senate()
+            .daemon
+            .admin
+            .append(NewEvent::new(
+                committee(),
+                Kind::Note,
+                senator("alice"),
+                "later",
+            ))
+            .await
+            .unwrap();
+    }
+    let old = desk
+        .try_ipc::<Posted>(request("changed"))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(old,ClientError::Remote(ref e) if e.code=="work_conflict" && e.message.contains("parameters")),
+        "{old}"
+    );
     desk.stop().await;
 }
