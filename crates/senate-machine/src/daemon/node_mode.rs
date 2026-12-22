@@ -426,7 +426,7 @@ impl NodeHandler for FrontNode {
                     machines::USER_VERIFIED
                         .scope(
                             user_verified,
-                            Box::pin(front.dispatch_confirmed_host(request)),
+                            Box::pin(front.dispatch_confirmed_host(request, user_verified)),
                         )
                         .await
                 }

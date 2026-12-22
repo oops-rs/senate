@@ -214,6 +214,7 @@ mod observe;
 mod observe_tools;
 mod pause;
 mod personal_readers;
+pub(crate) use personal_readers::ChairDecision;
 mod personal_replies;
 #[path = "daemon/stats.rs"]
 mod personal_stats;

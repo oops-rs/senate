@@ -1128,7 +1128,7 @@ impl Front {
                 return Err("Speaker confirmation required on the control plane".into());
             }
             return self
-                .confirmed_chair_action(&request)
+                .confirmed_chair_action(user_verified, &request)
                 .await
                 .ok_or_else(|| "Chair authority is off".into());
         }
@@ -1223,7 +1223,7 @@ impl Front {
                                 "Confirm the chair appointment / 请确认主席任命",
                             ));
                         }
-                        Box::pin(self.dispatch_confirmed_host(request)).await
+                        Box::pin(self.dispatch_confirmed_host(request, user_verified)).await
                     }
                 }
                 request => Box::pin(self.dispatch_authorized(request)).await,

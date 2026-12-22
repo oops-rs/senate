@@ -121,13 +121,12 @@ impl Shared {
             self.refresh_me().await;
             (Some(posted.seq), attempt)
         };
-        let existing = self
-            .api
-            .chair(&committee)
-            .await
-            .map_err(server_error)?
-            .chair;
-        if let Some(existing) = existing {
+        let existing = self.api.chair(&committee).await.map_err(server_error)?;
+        // A person's opening note makes its author the implicit creator.
+        // That fallback must not suppress the chair they just confirmed.
+        if let Some(existing) = existing.chair.filter(|_| {
+            !confirmed_person || existing.source != Some(senate_core::ChairSource::Creator)
+        }) {
             return Ok(DeskOpenReply {
                 committee,
                 opened,

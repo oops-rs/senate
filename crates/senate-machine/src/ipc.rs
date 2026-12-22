@@ -4055,6 +4055,24 @@ pub fn term_description(
     locale: senate_core::Locale,
 ) -> String {
     if let Some(term) = term {
+        if matches!(
+            &term.basis,
+            senate_core::AppointmentBasis::Speaker {
+                unverified: true,
+                ..
+            }
+        ) {
+            return locale.pick(
+                format!(
+                    "{} 由 {} 于 #{} 任命，未验证本人在场，可批准本委员会工作。",
+                    term.chair, term.by, term.since
+                ),
+                format!(
+                    "{} can approve work here, appointed without a human check by {} at #{}.",
+                    term.chair, term.by, term.since
+                ),
+            );
+        }
         locale.pick(
             format!(
                 "{} 由 {} 于 #{} 任命，可批准本委员会工作。",

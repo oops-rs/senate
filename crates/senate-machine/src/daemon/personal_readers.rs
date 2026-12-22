@@ -16,6 +16,18 @@ impl Drop for LegacyReader<'_> {
     }
 }
 
+/// Only verified host entry points construct a decision. Agent sessions
+/// cannot claim a human presence result.
+pub(crate) enum ChairDecision {
+    Person { verified: bool },
+    Session(SenatorName),
+}
+
+pub(super) enum ReviewDecision {
+    Confirm { verified: bool },
+    Resume,
+}
+
 tokio::task_local! {
     pub(super) static CONFIRMED_CHAIR: (Option<Arc<node_mode::HubLink>>,bool);
 }
@@ -38,15 +50,19 @@ impl Front {
             }
     }
 
-    pub(super) async fn dispatch_confirmed_host(self: &Arc<Self>, request: Request) -> Reply {
+    pub(super) async fn dispatch_confirmed_host(
+        self: &Arc<Self>,
+        request: Request,
+        verified: bool,
+    ) -> Reply {
         if self.chair_confirmation_needed(&request) {
-            let verified = machines::USER_VERIFIED
-                .try_with(|v| *v)
-                .unwrap_or(self.user_presence_auth);
-            return CONFIRMED_CHAIR
+            return machines::USER_VERIFIED
                 .scope(
-                    (self.hub.clone(), verified),
-                    Box::pin(self.dispatch_authorized(request)),
+                    verified,
+                    CONFIRMED_CHAIR.scope(
+                        (self.hub.clone(), verified),
+                        Box::pin(self.dispatch_authorized(request)),
+                    ),
                 )
                 .await;
         }
@@ -111,11 +127,16 @@ impl Front {
     }
 
     // Reachable only after operator verification and the configured presence check.
-    pub(super) async fn confirmed_chair_action(&self, request: &Request) -> Option<Reply> {
+    pub(super) async fn confirmed_chair_action(
+        &self,
+        verified: bool,
+        request: &Request,
+    ) -> Option<Reply> {
         match request {
-            Request::Personal(ipc::PersonalRequest::EnableChairs { reviewed }) => {
-                Some(wrap(self.enable_chairs(reviewed).await))
-            }
+            Request::Personal(ipc::PersonalRequest::EnableChairs { reviewed }) => Some(wrap(
+                self.enable_chairs(reviewed, ReviewDecision::Confirm { verified })
+                    .await,
+            )),
             Request::SetChair {
                 session,
                 committee,
@@ -127,9 +148,6 @@ impl Front {
                     )));
                 };
                 if let Some(hub) = &self.hub {
-                    let verified = machines::USER_VERIFIED
-                        .try_with(|v| *v)
-                        .unwrap_or(self.user_presence_auth);
                     return Some(
                         machines::USER_VERIFIED
                             .scope(verified, hub.call(request, false))
@@ -145,7 +163,11 @@ impl Front {
                         "Waiting for a worker start, prompt or chair change. Retry shortly / 正在等待执行者启动、权限回复或主席变更，请稍后重试",
                     )));
                 };
-                Some(wrap(self.primary().appoint_current(c, senator, None).await))
+                Some(wrap(
+                    self.primary()
+                        .appoint_current(c, senator, ChairDecision::Person { verified })
+                        .await,
+                ))
             }
             _ => None,
         }
@@ -154,6 +176,7 @@ impl Front {
     pub(super) async fn enable_chairs(
         &self,
         reviewed: &ipc::ChairReview,
+        decision: ReviewDecision,
     ) -> Result<Vec<CommitteeId>, IpcError> {
         let shared = self.primary();
         if self.hub.is_some() {
@@ -192,38 +215,41 @@ impl Front {
                 "Chair list changed. Review again / 主席清单有变，请重新确认",
             ));
         }
-        let changes: Vec<_> = reviewed
-            .chairs
-            .iter()
-            .filter(|info| info.source == Some(senate_core::ChairSource::Set))
-            .filter_map(|info| {
-                Some(AppointChair {
-                    id: EventId::new(),
-                    committee: info.committee.clone(),
-                    senator: info.chair.clone()?,
-                    acted_by: None,
-                    expected: Some(info.state()),
+        let saved = shared.store.chair_rollout(&scope).map_err(internal)?;
+        let changes = match (saved, decision) {
+            (Some(rows), _) => rows,
+            (None, ReviewDecision::Resume) => {
+                return Err(IpcError::bad_request(
+                    "Saved plan no longer available / 原清单不存在",
+                ));
+            }
+            (None, ReviewDecision::Confirm { verified }) => reviewed
+                .chairs
+                .iter()
+                .filter(|info| info.source == Some(senate_core::ChairSource::Set))
+                .filter_map(|info| {
+                    Some(AppointChair {
+                        id: EventId::new(),
+                        committee: info.committee.clone(),
+                        senator: info.chair.clone()?,
+                        acted_by: None,
+                        unverified: !verified,
+                        expected: Some(info.state()),
+                    })
                 })
-            })
-            .collect();
+                .collect(),
+        };
         // Close admission before inspecting registered readers. On cancellation
         // during persistence keep admission closed until restart.
         let gate = &shared.machines.require_appointed;
-        let saved = shared.store.chair_rollout(&scope).map_err(internal)?;
-        if reviewed.pending && saved.is_none() {
-            return Err(IpcError::bad_request("Saved plan no longer available"));
-        }
-        if gate.swap(true, Ordering::SeqCst) && saved.is_none() {
+        if gate.swap(true, Ordering::SeqCst) && !current.pending {
             return Err(IpcError::bad_request("Already enabled / 已启用"));
         }
         if let Err(e) = shared.personal_readers_ready() {
             gate.store(false, Ordering::SeqCst);
             return Err(e);
         }
-        if let Err(e) = shared
-            .store
-            .save_chair_rollout(&scope, saved.as_deref().unwrap_or(&changes))
-        {
+        if let Err(e) = shared.store.save_chair_rollout(&scope, &changes) {
             gate.store(false, Ordering::SeqCst);
             return Err(internal(e));
         }
@@ -281,7 +307,7 @@ impl Shared {
                 continue;
             }
             let id = change.id.clone();
-            if let Err(error) = self.appoint_confirmed(change).await {
+            if let Err(error) = self.submit_appointment(change).await {
                 // A lost reply can follow a successful commit. Keep the
                 // durable plan if the read fails, so restart can reconcile.
                 let after = self.verified_chair_info(&c).await?;
@@ -310,23 +336,42 @@ impl Shared {
         &self,
         c: &CommitteeId,
         senator: &SenatorName,
-        acted_by: Option<SenatorName>,
-    ) -> Result<senate_core::api::ChairInfo, IpcError> {
+        decision: ChairDecision,
+    ) -> Result<api::ChairInfo, IpcError> {
         let expected = self.verified_chair_info(c).await?.state();
         Ok(self
-            .appoint_confirmed(AppointChair {
-                id: EventId::new(),
-                committee: c.clone(),
-                senator: senator.clone(),
-                acted_by,
-                expected: Some(expected),
-            })
+            .appoint_confirmed(EventId::new(), c, senator, expected, decision)
             .await?
             .chair)
     }
 
     /// Caller holds chair_change and has verified the deciding person or session.
     pub(crate) async fn appoint_confirmed(
+        &self,
+        id: EventId,
+        committee: &CommitteeId,
+        senator: &SenatorName,
+        expected: senate_core::ChairState,
+        decision: ChairDecision,
+    ) -> Result<AppointedChair, IpcError> {
+        let (acted_by, unverified) = match decision {
+            ChairDecision::Person { verified } => (None, !verified),
+            ChairDecision::Session(actor) => (Some(actor), false),
+        };
+        self.submit_appointment(AppointChair {
+            id,
+            committee: committee.clone(),
+            senator: senator.clone(),
+            expected: Some(expected),
+            acted_by,
+            unverified,
+        })
+        .await
+    }
+
+    // Also accepts the exact decision persisted before rollout, never a
+    // presence value reconstructed from the current machine settings.
+    pub(super) async fn submit_appointment(
         &self,
         change: AppointChair,
     ) -> Result<AppointedChair, IpcError> {

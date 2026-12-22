@@ -27,6 +27,10 @@ Keep all readers upgraded once enabled. An older reader cannot interpret
 appointment records and the daemon will refuse it.
 
 The status, brief and agent `whoami` identify the chair and its appointment.
+If the person confirmed with presence checks disabled, these views say
+**appointed without a human check** (未验证本人在场). A resumed list keeps
+the original verification result. A paired app still needs its own device
+verification. An AI Speaker decision records the acting session.
 The number after **#** is the committee log sequence where the term began.
 An appointed chair starts a worker with a first task in `prompt`, then sends
 ordinary requests to that person's agents on this committee. No delegation

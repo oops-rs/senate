@@ -44,7 +44,7 @@ impl Front {
             }
             if user_verified
                 && matches!(request, Request::SetChair { .. })
-                && let Some(reply) = self.confirmed_chair_action(&request).await
+                && let Some(reply) = self.confirmed_chair_action(user_verified, &request).await
             {
                 return reply;
             }
@@ -54,7 +54,7 @@ impl Front {
                 Request::Sessions => {
                     self.with_node_sessions(wrap(self.primary().on_sessions(true).await), true)
                 }
-                request => Box::pin(self.dispatch_confirmed_host(request)).await,
+                request => Box::pin(self.dispatch_confirmed_host(request, user_verified)).await,
             }
         });
         machines::USER_VERIFIED.scope(user_verified, call).await

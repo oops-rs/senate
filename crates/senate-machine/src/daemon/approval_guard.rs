@@ -1179,7 +1179,13 @@ impl Front {
                 Request::Personal(ipc::PersonalRequest::EnableChairs { reviewed })
                     if reviewed.pending =>
                 {
-                    wrap(self.enable_chairs(&reviewed).await)
+                    wrap(
+                        self.enable_chairs(
+                            &reviewed,
+                            super::personal_readers::ReviewDecision::Resume,
+                        )
+                        .await,
+                    )
                 }
                 Request::Personal(ipc::PersonalRequest::View) => wrap(self.personal_view().await),
                 Request::Personal(action) => wrap(self.personal(action).await),
@@ -1244,6 +1250,7 @@ impl Front {
                 .dispatch_app_confirmation(
                     self.app_confirmations.accept_signed_app(request),
                     peer.session,
+                    false,
                 )
                 .await;
         }
@@ -1259,6 +1266,7 @@ impl Front {
                 .dispatch_app_confirmation(
                     self.app_confirmations.accept_signed_app(request),
                     peer.session,
+                    false,
                 )
                 .await;
         }
@@ -1558,7 +1566,8 @@ impl Front {
                     .await,
             );
         }
-        self.dispatch_app_confirmation(approved, peer.session).await
+        self.dispatch_app_confirmation(approved, peer.session, true)
+            .await
     }
 
     #[cfg(not(target_os = "macos"))]
@@ -1590,10 +1599,10 @@ impl Front {
                 return Reply::err(error);
             }
         }
-        if let Some(reply) = self.confirmed_chair_action(&request).await {
+        if let Some(reply) = self.confirmed_chair_action(false, &request).await {
             return reply;
         }
-        Box::pin(self.dispatch_confirmed_host(request)).await
+        Box::pin(self.dispatch_confirmed_host(request, false)).await
     }
 
     /// A desk worker's request for an execution authorization it cannot

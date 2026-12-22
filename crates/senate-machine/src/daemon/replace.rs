@@ -1324,6 +1324,32 @@ mod tests {
 
     /// A record as a daemon before `--runtime` and `--with` wrote it,
     /// partway: spawned, alias moved.
+    #[tokio::test]
+    async fn appointed_replacement_records_the_check() -> anyhow::Result<()> {
+        use crate::daemon::appointed_tests::{check_presence, enable, rig};
+        for verified in [true, false] {
+            let home = tempfile::tempdir()?;
+            let (server, front) = rig(home.path(), Arc::new(senate_log::MemoryStore::new())).await;
+            enable(&front).await;
+            let shared = front.primary();
+            let auth = shared
+                .authorize_host_action(&SessionSelector::default())
+                .await?;
+            let mut record = older_record();
+            record.committee = "studio".parse()?;
+            record.new.as_mut().unwrap().senator = "next".parse()?;
+            crate::daemon::personal_readers::CONFIRMED_CHAIR
+                .scope(
+                    (None, verified),
+                    Box::pin(shared.run_step(ReplaceStep::Chair, &mut record, &auth)),
+                )
+                .await?;
+            check_presence(shared, &record.committee, verified).await?;
+            server.shutdown().await?;
+        }
+        Ok(())
+    }
+
     fn older_record() -> Record {
         serde_json::from_value(serde_json::json!({
             "old": "claude-5bde5f64",

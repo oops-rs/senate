@@ -1394,13 +1394,13 @@ impl Shared {
             } else {
                 let _guard = self.chair_change(c).await;
                 let expected = self.verified_chair_info(c).await?.state();
-                self.appoint_confirmed(api::AppointChair {
+                self.appoint_confirmed(
                     id,
-                    committee: c.clone(),
-                    senator: senator.clone(),
-                    acted_by: None,
-                    expected: Some(expected),
-                })
+                    c,
+                    senator,
+                    expected,
+                    ChairDecision::Person { verified },
+                )
                 .await?;
             }
         } else {

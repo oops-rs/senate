@@ -19,7 +19,7 @@ fn assignment() -> NewEvent {
     .to(Address::senator(&agent("worker")))
 }
 
-async fn rig(
+pub(super) async fn rig(
     home: &std::path::Path,
     store: Arc<senate_log::MemoryStore>,
 ) -> (senate_server::Running, Front) {
@@ -122,12 +122,16 @@ async fn rig_counted(
     (server, front)
 }
 
-async fn enable(front: &Front) {
+pub(super) async fn enable(front: &Front) {
+    enable_with(front, true).await;
+}
+async fn enable_with(front: &Front, verified: bool) {
     let reviewed = front.chair_review().await.unwrap();
     let reply = front
-        .confirmed_chair_action(&Request::Personal(ipc::PersonalRequest::EnableChairs {
-            reviewed,
-        }))
+        .confirmed_chair_action(
+            verified,
+            &Request::Personal(ipc::PersonalRequest::EnableChairs { reviewed }),
+        )
         .await
         .unwrap();
     assert!(reply.ok, "{:?}", reply.error);
@@ -137,7 +141,11 @@ async fn enable(front: &Front) {
 async fn appoint(shared: &Shared, name: &str) -> EventId {
     let _lock = shared.chair_change(&project()).await;
     shared
-        .appoint_current(&project(), &agent(name), None)
+        .appoint_current(
+            &project(),
+            &agent(name),
+            ChairDecision::Person { verified: true },
+        )
         .await
         .unwrap()
         .appointment()
@@ -190,11 +198,14 @@ async fn appointed_requests_use_live_permits_across_restart_and_return() {
     };
     assert!(
         front
-            .confirmed_chair_action(&Request::SetChair {
-                session: selector,
-                committee: Some(c.clone()),
-                senator: agent("next")
-            })
+            .confirmed_chair_action(
+                true,
+                &Request::SetChair {
+                    session: selector,
+                    committee: Some(c.clone()),
+                    senator: agent("next")
+                }
+            )
             .await
             .is_none()
     );
@@ -332,6 +343,7 @@ async fn appointment_request(shared: &Shared, name: &str) -> senate_core::api::A
         committee: project(),
         senator: agent(name),
         acted_by: None,
+        unverified: false,
         expected: Some(
             shared
                 .verified_chair_info(&project())
@@ -352,7 +364,7 @@ async fn appointed_review_must_not_overwrite_a_later_change() {
     appoint(shared, "next").await;
     let _guard = shared.chair_change(&project()).await;
     assert_eq!(
-        shared.appoint_confirmed(reviewed).await.unwrap_err().code,
+        shared.submit_appointment(reviewed).await.unwrap_err().code,
         senate_core::api::code::STATE_CHANGED
     );
     assert_eq!(
@@ -370,7 +382,7 @@ async fn appointed_lost_reply_retry_after_removal_keeps_the_chair_removed() {
     let shared = front.primary();
     let request = appointment_request(shared, "lead").await;
     let _guard = shared.chair_change(&project()).await;
-    let first = shared.appoint_confirmed(request.clone()).await.unwrap();
+    let first = shared.submit_appointment(request.clone()).await.unwrap();
     shared
         .api
         .set_committee_seat(
@@ -386,7 +398,7 @@ async fn appointed_lost_reply_retry_after_removal_keeps_the_chair_removed() {
         )
         .await
         .unwrap();
-    let retry = shared.appoint_confirmed(request).await.unwrap();
+    let retry = shared.submit_appointment(request).await.unwrap();
     assert_eq!(retry.appointment.id, first.appointment.id);
     assert!(retry.chair.appointment().is_none());
     assert_ne!(retry.chair.chair, Some(agent("lead")));
@@ -591,17 +603,29 @@ async fn appointed_review_blocks_old_clients_and_skips_changed_chairs() {
         reviewed: front.chair_review().await.unwrap(),
     });
     let legacy = front.legacy_reader();
-    assert!(!front.confirmed_chair_action(&request).await.unwrap().ok);
+    assert!(
+        !front
+            .confirmed_chair_action(true, &request)
+            .await
+            .unwrap()
+            .ok
+    );
     assert!(!front.requires_appointed_reader());
     drop(legacy);
     set("next").await;
-    let reply = front.confirmed_chair_action(&request).await.unwrap();
+    let reply = front.confirmed_chair_action(true, &request).await.unwrap();
     assert!(reply.ok, "{:?}", reply.error);
     assert_eq!(reply.result, Some(serde_json::json!(["studio"])));
     let info = shared.verified_chair_info(&project()).await.unwrap();
     assert_eq!(info.chair, Some(agent("next")));
     assert!(info.appointment().is_none());
-    assert!(!front.confirmed_chair_action(&request).await.unwrap().ok);
+    assert!(
+        !front
+            .confirmed_chair_action(true, &request)
+            .await
+            .unwrap()
+            .ok
+    );
     server.shutdown().await.unwrap();
 }
 
@@ -655,12 +679,12 @@ async fn appointed_pending_checks_observe_replacement_return_and_removal() {
                 .unwrap();
         } else {
             shared
-                .appoint_current(&c, &agent("next"), None)
+                .appoint_current(&c, &agent("next"), ChairDecision::Person { verified: true })
                 .await
                 .unwrap();
             if change == "return" {
                 shared
-                    .appoint_current(&c, &agent("lead"), None)
+                    .appoint_current(&c, &agent("lead"), ChairDecision::Person { verified: true })
                     .await
                     .unwrap();
             }
@@ -1060,7 +1084,11 @@ async fn appointed_speaker_agent_only_decides_in_its_own_session() -> anyhow::Re
             assert_eq!(term.by, agent("next"));
             assert!(matches!(
                 term.basis,
-                senate_core::AppointmentBasis::Speaker { session: true, .. }
+                senate_core::AppointmentBasis::Speaker {
+                    session: true,
+                    unverified: false,
+                    ..
+                }
             ));
         }
     }
@@ -1070,6 +1098,12 @@ async fn appointed_speaker_agent_only_decides_in_its_own_session() -> anyhow::Re
 
 #[tokio::test]
 async fn appointed_rollout_reopens_the_confirmed_row_after_restart() -> anyhow::Result<()> {
+    for verified in [false, true] {
+        resume_after_restart(verified).await?;
+    }
+    Ok(())
+}
+async fn resume_after_restart(verified: bool) -> anyhow::Result<()> {
     let dir = tempfile::tempdir()?;
     let store = Arc::new(senate_log::MemoryStore::new());
     let (server, front) = rig(dir.path(), store.clone()).await;
@@ -1082,7 +1116,8 @@ async fn appointed_rollout_reopens_the_confirmed_row_after_restart() -> anyhow::
             None,
         )
         .await?;
-    let change = appointment_request(shared, "lead").await;
+    let mut change = appointment_request(shared, "lead").await;
+    change.unverified = !verified;
     let me = shared.verified_me().await?;
     let scope = format!("{}:{}:{}", me.senate, me.person, me.epoch);
     shared
@@ -1100,6 +1135,7 @@ async fn appointed_rollout_reopens_the_confirmed_row_after_restart() -> anyhow::
     assert!(super::verify_person(shared).await?);
     let (_tx, rx) = tokio::sync::watch::channel(false);
     super::reconcile_chairs(shared.clone(), rx).await;
+    check_presence(shared, &project(), verified).await?;
     let info = shared.verified_chair_info(&project()).await?;
     assert_eq!(info.appointment().unwrap().id, change.id);
     assert!(shared.store.chair_rollout(&scope)?.is_none());
@@ -1190,9 +1226,10 @@ async fn appointed_review_includes_only_active_joint_agreements() -> anyhow::Res
     assert!(front.chair_review().await?.joints.is_empty());
     assert!(
         !front
-            .confirmed_chair_action(&Request::Personal(ipc::PersonalRequest::EnableChairs {
-                reviewed
-            }))
+            .confirmed_chair_action(
+                true,
+                &Request::Personal(ipc::PersonalRequest::EnableChairs { reviewed })
+            )
             .await
             .unwrap()
             .ok
@@ -1217,9 +1254,10 @@ async fn appointed_other_persons_worker_cannot_receive_a_task() -> anyhow::Resul
     let reviewed = front.chair_review().await?;
     assert!(
         !front
-            .confirmed_chair_action(&Request::Personal(ipc::PersonalRequest::EnableChairs {
-                reviewed
-            }))
+            .confirmed_chair_action(
+                true,
+                &Request::Personal(ipc::PersonalRequest::EnableChairs { reviewed })
+            )
             .await
             .unwrap()
             .ok
@@ -1253,9 +1291,17 @@ async fn appointed_other_persons_worker_cannot_receive_a_task() -> anyhow::Resul
 #[cfg(unix)]
 #[tokio::test]
 async fn appointed_person_on_node() -> anyhow::Result<()> {
+    for verified in [false, true] {
+        node_person(verified).await?;
+    }
+    Ok(())
+}
+#[cfg(unix)]
+async fn node_person(verified: bool) -> anyhow::Result<()> {
     let dir = crate::testenv::short_tempdir()?;
-    let (server, front) = rig(dir.path(), Arc::new(senate_log::MemoryStore::new())).await;
+    let (server, mut front) = rig(dir.path(), Arc::new(senate_log::MemoryStore::new())).await;
     enable(&front).await;
+    front.user_presence_auth = verified;
     let front = Arc::new(front);
     let (laptop, _stop) = paired(&server, front.clone(), dir.path()).await?;
     let req = Request::SetChair {
@@ -1269,39 +1315,43 @@ async fn appointed_person_on_node() -> anyhow::Result<()> {
             .await
             .is_err()
     );
-    assert!(
-        front
-            .node_up_call("laptop", req.clone(), false, false)
-            .await
-            .is_err()
-    );
+    if verified {
+        assert!(
+            front
+                .node_up_call("laptop", req.clone(), false, false)
+                .await
+                .is_err()
+        );
+    }
     assert!(
         !laptop
-            .confirmed_chair_action(&Request::SetChair {
-                committee: None,
-                senator: agent("lead"),
-                session: Default::default()
-            })
+            .confirmed_chair_action(
+                true,
+                &Request::SetChair {
+                    committee: None,
+                    senator: agent("lead"),
+                    session: Default::default()
+                }
+            )
             .await
             .unwrap()
             .ok
     );
-    let reply = laptop.confirmed_chair_action(&req).await.unwrap();
+    let reply = laptop.confirmed_chair_action(verified, &req).await.unwrap();
     assert!(reply.ok, "{:?}", reply.error);
-    assert!(
-        front
-            .primary()
-            .verified_chair_info(&project())
-            .await?
-            .appointment()
-            .is_some()
-    );
+    check_presence(front.primary(), &project(), verified).await?;
     server.shutdown().await?;
     Ok(())
 }
 
 #[tokio::test]
 async fn appointed_person_hosted_chair() -> anyhow::Result<()> {
+    for verified in [false, true] {
+        hosted_person(verified).await?;
+    }
+    Ok(())
+}
+async fn hosted_person(verified: bool) -> anyhow::Result<()> {
     let dir = tempfile::tempdir()?;
     let (server, front) = rig(dir.path(), Arc::new(senate_log::MemoryStore::new())).await;
     enable(&front).await;
@@ -1314,7 +1364,7 @@ async fn appointed_person_hosted_chair() -> anyhow::Result<()> {
     )?;
     assert!(shared.appoint_hosted_chair(&auth, &reply).await.is_err());
     super::personal_readers::CONFIRMED_CHAIR
-        .scope((None, true), shared.appoint_hosted_chair(&auth, &reply))
+        .scope((None, verified), shared.appoint_hosted_chair(&auth, &reply))
         .await?;
     assert!(
         shared
@@ -1323,6 +1373,7 @@ async fn appointed_person_hosted_chair() -> anyhow::Result<()> {
             .appointment()
             .is_some()
     );
+    check_presence(shared, &project(), verified).await?;
     server.shutdown().await?;
     Ok(())
 }
@@ -1446,9 +1497,10 @@ async fn appointed_resume_without_reconfirmation() -> anyhow::Result<()> {
         }
     )));
     let result = front
-        .confirmed_chair_action(&Request::Personal(ipc::PersonalRequest::EnableChairs {
-            reviewed: review,
-        }))
+        .confirmed_chair_action(
+            true,
+            &Request::Personal(ipc::PersonalRequest::EnableChairs { reviewed: review }),
+        )
         .await
         .unwrap();
     assert!(result.ok);
@@ -1497,5 +1549,110 @@ async fn appointed_review_a_hundred_committees() -> anyhow::Result<()> {
     );
     assert_eq!(review.chairs.len(), 100);
     server.shutdown().await?;
+    Ok(())
+}
+
+pub(super) async fn check_presence(
+    shared: &Shared,
+    c: &CommitteeId,
+    verified: bool,
+) -> anyhow::Result<()> {
+    let info = shared.verified_chair_info(c).await?;
+    assert!(
+        matches!(info.appointment().unwrap().basis,senate_core::AppointmentBasis::Speaker{session:false,unverified,..} if unverified!=verified)
+    );
+    for (locale, words) in [
+        (Locale::En, "appointed without a human check"),
+        (Locale::Zh, "未验证本人在场"),
+    ] {
+        assert_eq!(
+            ipc::chair_authority(&info, locale).contains(words),
+            !verified
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn appointed_rollout_and_person_record_the_check() -> anyhow::Result<()> {
+    for verified in [false, true] {
+        let dir = tempfile::tempdir()?;
+        let (server, mut front) = rig(dir.path(), Arc::new(senate_log::MemoryStore::new())).await;
+        front.user_presence_auth = verified;
+        let front = Arc::new(front);
+        let shared = front.primary();
+        shared
+            .on_set_chair(
+                &SessionSelector::default(),
+                Some(project()),
+                agent("lead"),
+                None,
+            )
+            .await?;
+        enable_with(&front, verified).await;
+        check_presence(shared, &project(), verified).await?;
+        let set = |name: &str| Request::SetChair {
+            session: Default::default(),
+            committee: Some(project()),
+            senator: agent(name),
+        };
+        let reply = front
+            .confirmed_chair_action(verified, &set("next"))
+            .await
+            .unwrap();
+        assert!(reply.ok, "{:?}", reply.error);
+        check_presence(shared, &project(), verified).await?;
+        #[cfg(target_os = "macos")]
+        {
+            let request = front.app_confirmations.accept_signed_app(set("lead"));
+            let reply = front
+                .dispatch_app_confirmation(request, None, verified)
+                .await;
+            assert!(reply.ok, "{:?}", reply.error);
+            check_presence(shared, &project(), verified).await?;
+        }
+        // A paired device must still verify a Speaker action, regardless of
+        // the host's local preference. Its own proof is what gets recorded.
+        assert!(!front.remote_app_call(set("worker"), false).await.ok);
+        let reply = front.remote_app_call(set("worker"), true).await;
+        assert!(reply.ok, "{:?}", reply.error);
+        check_presence(shared, &project(), true).await?;
+        server.shutdown().await?;
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn appointed_new_committee_records_the_check() -> anyhow::Result<()> {
+    for verified in [false, true] {
+        let dir = crate::testenv::short_tempdir()?;
+        let (server, front) = rig(dir.path(), Arc::new(senate_log::MemoryStore::new())).await;
+        enable(&front).await;
+        let shared = front.primary();
+        let committee: CommitteeId = "new-project".parse()?;
+        let order = super::desk_open::ChairOrder {
+            cwd: dir.path().into(),
+            runtime: Some(ipc::HostedRuntime::Claude),
+            profile: None,
+            alias: None,
+            duty: Some("Coordinate the project and check every change before accepting it.".into()),
+            prompt: None,
+            model: Default::default(),
+        };
+        let opened = super::personal_readers::CONFIRMED_CHAIR
+            .scope(
+                (None, verified),
+                Box::pin(shared.on_desk_open_committee(
+                    &SessionSelector::default(),
+                    committee.clone(),
+                    order,
+                )),
+            )
+            .await?;
+        assert!(opened.chair.is_some());
+        check_presence(shared, &committee, verified).await?;
+        server.shutdown().await?;
+    }
     Ok(())
 }

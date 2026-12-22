@@ -1024,9 +1024,10 @@ impl Front {
         self: &Arc<Self>,
         request: crate::app_confirmation::ConfirmedRequest,
         session_peer: Option<u32>,
+        verified: bool,
     ) -> Reply {
         let request = request.into_request();
-        if let Some(reply) = self.confirmed_chair_action(&request).await {
+        if let Some(reply) = self.confirmed_chair_action(verified, &request).await {
             return reply;
         }
         match request {
@@ -1061,7 +1062,7 @@ impl Front {
                 {
                     return Reply::err(error);
                 }
-                Box::pin(self.dispatch_confirmed_host(request)).await
+                Box::pin(self.dispatch_confirmed_host(request, verified)).await
             }
         }
     }

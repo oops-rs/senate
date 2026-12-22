@@ -1655,7 +1655,7 @@ impl Shared {
                     ));
                 }
                 return self
-                    .appoint_current(&committee, &senator, Some(actor.clone()))
+                    .appoint_current(&committee, &senator, ChairDecision::Session(actor.clone()))
                     .await;
             }
         }
