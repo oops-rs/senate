@@ -74,22 +74,26 @@ impl SecretaryWorkParams {
                     || self.item.is_some()
                     || self.to.is_some()
                 {
-                    return Err("A handover cannot authorize an action".into());
+                    return Err(
+                        "A handover cannot authorize an action / 交办不能授权执行操作".into(),
+                    );
                 }
                 let action = if self.action == "report_handover" {
                     Decision::Report {
-                        id: parse_id(self.id.as_deref().ok_or("give a stable change id")?)?,
+                        id: parse_id(self.id.as_deref().ok_or("give a stable change id / 请提供固定的变更编号 id")?)?,
                         progress: serde_json::from_value(serde_json::Value::String(
-                            self.state.ok_or("give the state")?,
+                            self.state.ok_or("give the state / 请提供状态 state")?,
                         ))
-                        .map_err(|_| "expected progress, blocked or answered")?,
-                        text: self.text.ok_or("give public result text")?,
+                        .map_err(|_| "expected progress, blocked or answered / 状态须为 progress、blocked 或 answered")?,
+                        text: self.text.ok_or("give public result text / 请提供可公开的结果正文 text")?,
                     }
                 } else if self.action == "accept_handover" {
                     Decision::Accept
                 } else {
                     Decision::Refuse {
-                        reason: self.text.ok_or("give a reason")?,
+                        reason: self
+                            .text
+                            .ok_or("give a reason / 请在 text 中提供拒绝原因")?,
                     }
                 };
                 return Ok(Request::PersonalHandover {
@@ -97,11 +101,13 @@ impl SecretaryWorkParams {
                     review: Review {
                         committee: self
                             .committee
-                            .ok_or("name the source committee")?
+                            .ok_or("name the source committee / 请指定来源委员会 committee")?
                             .parse()
-                            .map_err(|_| "invalid committee")?,
-                        thread: Seq(self.thread.ok_or("name the thread")?),
-                        digest: self.digest.ok_or("give the digest")?,
+                            .map_err(|_| "invalid committee / 委员会名称无效")?,
+                        thread: Seq(self.thread.ok_or("name the thread / 请指定原线程 thread")?),
+                        digest: self
+                            .digest
+                            .ok_or("give the digest / 请提供交办摘要 digest")?,
                         action,
                     },
                 });

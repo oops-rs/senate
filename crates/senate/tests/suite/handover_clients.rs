@@ -249,3 +249,15 @@ async fn keyed_work_and_conference_lost_replies_stay_unknown() {
         "{text}"
     );
 }
+#[tokio::test]
+async fn missing_review_fields_are_bilingual() {
+    for field in ["id", "state", "text", "committee", "thread", "digest"] {
+        let mut args = json!({"action":"report_handover","state":"blocked","id":senate_core::EventId::new(),"text":"waiting","committee":"alpha","thread":1,"digest":"test"});
+        args.as_object_mut().unwrap().remove(field);
+        let (_, text) = client(&[], Some(("secretary_work", args)), "zh", vec![]).await;
+        assert!(
+            text.contains(field) && text.contains(|c: char| ('一'..='龥').contains(&c)),
+            "{field}: {text}"
+        );
+    }
+}
