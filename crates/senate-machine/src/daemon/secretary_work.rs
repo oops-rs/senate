@@ -324,15 +324,12 @@ impl Front {
         let shared = self.primary();
         let session = shared.resolve_with_activity(selector, false)?;
         if !session.is_live()
-            || session.runtime == Runtime::Acp
-            || Shared::is_managed_acp(&session)
-            || !shared.native_session(&session)
             || self.caller_session(Some(peer))?.is_none_or(|caller| {
                 caller.session_id != session.session_id || caller.senator != session.agent
             })
             || !self
-                .hosted_actor(&session.session_id, session.runtime)?
-                .is_some_and(|owner| owner.contains(peer, 64))
+                .personal_owner(&session.agent, Some(&session.session_id))?
+                .contains(peer, 64)
         {
             return Err(denied());
         }

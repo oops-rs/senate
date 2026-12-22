@@ -55,9 +55,12 @@ impl Front {
     }
 
     // Only one published, living native session may speak for this primary.
-    fn personal_owner(
+    // Dispatch requires the selected host itself. Grant confirmation can
+    // also use a verified native owner without a running host.
+    pub(super) fn personal_owner(
         &self,
         secretary: &SenatorName,
+        required_host: Option<&str>,
     ) -> Result<kernel_process::BoundProcess, IpcError> {
         let shared = self.primary();
         let sessions = shared.store.live_sessions().map_err(internal)?;
@@ -69,6 +72,7 @@ impl Front {
         };
         let session = matches.next().ok_or_else(missing)?;
         if matches.next().is_some()
+            || required_host.is_some_and(|id| id != session.session_id)
             || session.agent_source != AgentSource::Session
             || Shared::is_companion(session)
             || session.runtime == Runtime::Acp
@@ -87,6 +91,7 @@ impl Front {
         }
         let owner = match self.hosted_actor(&session.session_id, session.runtime)? {
             Some(owner) => Some(owner),
+            None if required_host.is_some() => None,
             None => shared
                 .store
                 .verified_native_owner(&session.session_id)
@@ -133,7 +138,7 @@ impl Front {
                 &members,
                 current.chair.as_ref(),
             )?;
-            owners.push(self.personal_owner(&grant.secretary)?);
+            owners.push(self.personal_owner(&grant.secretary, None)?);
         }
         Ok(owners)
     }
@@ -584,7 +589,7 @@ mod tests {
                 agent_source: AgentSource::Session,
             })
             .unwrap();
-        assert!(front.personal_owner(&line().secretary).is_err());
+        assert!(front.personal_owner(&line().secretary, None).is_err());
         let process = kernel_process::inspect(std::process::id()).unwrap();
         let owner = kernel_process::BoundProcess::capture(process.identity).unwrap();
         store.claim_native_process("local", &owner, false).unwrap();
