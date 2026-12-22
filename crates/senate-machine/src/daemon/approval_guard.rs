@@ -5,10 +5,10 @@
 //! Linux/WSL with provisioned cgroups check membership using a stable socket
 //! peer handle. Inherited membership survives reparenting.
 //!
-//! A kernel ancestry walk additionally rejects recorded runtimes, hosts,
-//! the daemon and named coding runtimes. Native detached agents, shared
-//! Codex backends outside protected scopes, launch jobs and terminal deputies
-//! can pass routine checks. Linux and WSL advertise an
+//! A kernel ancestry walk additionally rejects the daemon and the hosts and
+//! sessions it has on record. No program is judged by its name: agents Senate
+//! does not know, detached agents, launch jobs and terminal deputies can pass
+//! routine checks. Linux and WSL advertise an
 //! advisory guard when protected scopes are unavailable.
 //!
 //! Speaker-level operations require a decision from the pinned Mac app or an
@@ -33,16 +33,6 @@ pub(super) const APP_CONFIRMATION: &str = "This operation requires confirmation 
 const NO_PROOF: &str = "the daemon could not tell which process sent this request: it carried no caller proof (an unsigned or older senate CLI?). Run this senate's own CLI from your terminal, or use the Senate app";
 #[cfg(not(target_os = "macos"))]
 const NO_PROOF: &str = "the daemon could not tell which process sent this request";
-/// Executable names of the coding runtimes.
-const RUNTIMES: [&str; 3] = ["claude", "codex", "agy"];
-
-/// Whether a kernel-reported process name is a coding runtime's ([`RUNTIMES`]).
-fn is_agent_runtime(name: &str) -> bool {
-    RUNTIMES
-        .iter()
-        .any(|runtime| kernel_process::matches_runtime_name(name, runtime))
-}
-
 tokio::task_local! {
     pub(super) static VERIFIED_ORIGIN: &'static str;
 }
@@ -122,8 +112,8 @@ pub(crate) fn user_presence_auth_notice(
 ) -> Option<&'static str> {
     (!user_presence_auth).then(|| {
         locale.pick(
-            "已关闭用户现场认证（[security] user_presence_auth = false）：非 coding-agent 进程树的操作者命令（含 SSH）与 Speaker 级操作无需本机确认，且默认忽略跨委员会执行授权校验（[desk] unsafe_ignore_execution_auth）；coding-agent 进程树仍被拒绝。",
-            "User-presence auth is disabled ([security] user_presence_auth = false): non-agent operator CLI commands (including SSH) and Speaker-level operations run without OS presence confirmation, and cross-committee execution_auth checks are bypassed by default; coding-agent process trees remain blocked.",
+            "已关闭用户现场认证（[security] user_presence_auth = false）：操作者命令（含 SSH）与 Speaker 级操作无需本机确认，且默认忽略跨委员会执行授权校验（[desk] unsafe_ignore_execution_auth）；Senate 已记录的托管会话仍被拒绝。",
+            "User-presence auth is disabled ([security] user_presence_auth = false): operator CLI commands (including SSH) and Speaker-level operations run without OS presence confirmation, and cross-committee execution_auth checks are bypassed by default; hosts and sessions Senate has on record remain blocked.",
         )
     })
 }
@@ -2008,29 +1998,23 @@ pub async fn check_host_process_tree(locale: Locale) -> Result<(), IpcError> {
     let chain = ancestry(std::process::id(), process)
         .await
         .map_err(|_| refused())?;
-    if runtime_owner_in_chain(&chain, &BTreeMap::new()).is_some()
-        || chain.iter().skip(1).any(|(_, name)| {
-            ["senate", "senated"]
-                .iter()
-                .any(|exe| kernel_process::matches_runtime_name(name, exe))
-        })
-    {
+    // Senate's own programs above this one: a hosted session.
+    if chain.iter().skip(1).any(|(_, name)| {
+        ["senate", "senated"]
+            .iter()
+            .any(|exe| kernel_process::matches_runtime_name(name, exe))
+    }) {
         return Err(refused());
     }
     Ok(())
 }
 
-/// Find the first coding-session or runtime process in `chain`.
+/// Find the first process in `chain` that Senate has on record as an agent's.
 fn runtime_owner_in_chain(
     chain: &[(u32, String)],
     agents: &BTreeMap<u32, String>,
 ) -> Option<String> {
-    chain.iter().find_map(|(pid, name)| {
-        agents
-            .get(pid)
-            .cloned()
-            .or_else(|| is_agent_runtime(name).then(|| format!("a `{name}` process (pid {pid})")))
-    })
+    chain.iter().find_map(|(pid, _)| agents.get(pid).cloned())
 }
 
 /// Walk a Windows process snapshot upward from `start` (up to `DEPTH` steps,
@@ -4200,8 +4184,9 @@ mod tests {
                 (200, "sshd".into()),
             ]
         );
-        let owner = runtime_owner_in_chain(&chain, &agents).expect("codex detected");
-        assert!(owner.contains("codex") && owner.contains("450"), "{owner}");
+        assert_eq!(runtime_owner_in_chain(&chain, &agents), None);
+        let recorded = BTreeMap::from([(450, "a session".to_owned())]);
+        assert!(runtime_owner_in_chain(&chain, &recorded).is_some());
 
         // High-IL human shell under OpenSSH (with missing parent above sshd.exe) is admitted.
         let ssh_shell = vec![
@@ -4231,17 +4216,16 @@ mod tests {
         );
     }
     #[test]
-    fn a_coding_runtime_is_an_agent_and_no_app_is() {
-        let agents = BTreeMap::new();
-        for app in ["ghostty", "ChatGPT", "Codex (Aperitif)"] {
-            let chain = [(900, "senate".to_owned()), (870, app.to_owned())];
-            assert_eq!(runtime_owner_in_chain(&chain, &agents), None, "{app}");
+    fn a_recorded_session_is_an_agent_and_no_program_is_by_its_name() {
+        let agents = BTreeMap::from([(500, "a session".to_owned())]);
+        for name in ["claude", "codex", "agy", "ChatGPT", "ghostty"] {
+            let chain = |pid| [(900, "senate".to_owned()), (pid, name.to_owned())];
+            assert_eq!(runtime_owner_in_chain(&chain(870), &agents), None, "{name}");
+            assert!(
+                runtime_owner_in_chain(&chain(500), &agents).is_some(),
+                "{name}"
+            );
         }
-        let chain = [(900, "senate".to_owned()), (870, "codex".to_owned())];
-        assert!(runtime_owner_in_chain(&chain, &agents).is_some());
-        #[cfg(not(windows))]
-        assert!(!is_agent_runtime("Codex"));
-        assert!(!is_agent_runtime("codex-helper"));
     }
 
     #[test]

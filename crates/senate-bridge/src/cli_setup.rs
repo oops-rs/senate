@@ -97,7 +97,7 @@ pub(super) enum SetupCmd {
         listen: String,
         /// Disable interactive user-presence authentication in `[security]`
         /// (`user_presence_auth = false`) for headless/server deployments.
-        /// Coding-agent process trees remain blocked.
+        /// Hosts and sessions Senate has on record remain blocked.
         #[arg(long)]
         no_user_presence_auth: bool,
     },

@@ -11,8 +11,8 @@ this threat model.
 ## Routine commands
 
 Keep the routine CLI flow for every app, tmux, SSH and the terminal attach
-viewer. Senate keeps no list of terminals or AI apps and does not read the name
-or signature of the app a command comes from. The viewer sends input to the host. Commands executed
+viewer. Senate keeps no list of terminals, AI apps or agent programs, and no
+name or signature decides whether a command is the person's. The viewer sends input to the host. Commands executed
 inside the terminal still have the host's lineage. The paired-machine transport
 keeps its own authentication and operation allowlist.
 
@@ -40,24 +40,23 @@ keeps its own authentication and operation allowlist.
   `win_scope::Scope` so any pipe peer is tested via `IsProcessInJob` across
   child spawning and reparenting without Administrator privileges. Named-pipe
   peers outside hosted Job Objects are eligible as operator callers after
-  `refuse_agent_caller` ancestry checks against native `claude`, `codex`, and
-  `agy` runtimes, and Windows OpenSSH (`sshd` / `sshd-session`) ancestry sets
+  `refuse_agent_caller` ancestry checks against recorded hosts and sessions,
+  and Windows OpenSSH (`sshd` / `sshd-session`) ancestry sets
   `remote_operator`.
 
 Lineage covers processes born in the hosted scope. An independent system
 scheduler or a person-owned server can start a process in its own scope. Any
 other origin on this Mac counts as the person's for routine commands: a terminal
 or AI app of any make, a multiplexer, and also a launch job. Only the
-process-tree check refuses agents Senate does not host: it looks for a process
-named `claude`, `codex` or `agy` above the caller. An agent in an app without one,
-an agent that starts a launch job, or one that types into the person's terminal
-therefore passes this layer. Without a prompt it can then do what the person
-can: write in the person's name, and a request in that name counts as already
+process-tree check looks further: it refuses a caller below the daemon or below a
+host or session Senate has on record. An agent that never joined Senate, one that
+starts a launch job, or one that types into the person's terminal therefore passes
+this layer. Without a prompt it can then do what the person can: write in the person's name, and a request in that name counts as already
 authorized for the agent that gets it; open a writable viewer and answer another
 session's prompts; change the review mode; start or stop sessions. Granting
 execution rights, deciding desk items, and appointing chairs or secretaries still
-ask for user presence, unless `user_presence_auth = false`. Native agents and shared app servers are also
-advisory at this layer. The signed user-presence path is the control
+ask for user presence, unless `user_presence_auth = false`. An agent in a recorded
+session keeps using the CLI as itself. The signed user-presence path is the control
 for Speaker-level operations. User-writable transcript files
 retain their filesystem access policy. Routine IPC reads and routine person
 commands—including timelines, history, search, committee threads, session
@@ -74,7 +73,7 @@ available.
 `senate setup init --local --no-user-presence-auth` writes `false`). It
 defaults to `true` on macOS and initially `false` on Linux and Windows. When
 `user_presence_auth = false`: `app_confirmed_dispatch` still enforces
-`refuse_agent_caller` (blocking hosted and native coding-agent process trees)
+`refuse_agent_caller` (blocking the process trees of recorded hosts and sessions)
 and dispatches Speaker-level commands without OS presence prompts; non-agent
 operator CLI writes over SSH (`remote_operator`) are permitted;
 `[desk].unsafe_ignore_execution_auth` defaults to `true` (still inspectable
@@ -85,7 +84,7 @@ and toggleable via `senate desk unsafe`); and `senated` startup logs,
 | --- | --- | --- | --- | --- |
 | macOS GUI login (`user_presence_auth = true`) | Inherited across reparenting | Hosted coalition and ancestry checks. Person-owned deputies remain possible. | LocalAuthentication or explicit action by the pinned app | Verified process binding and native role reauthorization |
 | macOS SSH or headless (`user_presence_auth = true`) | Inherited across reparenting | Known system SSH remains eligible for reads | Refused without an interactive local path | Verified process binding and native role reauthorization |
-| Headless / `[security] user_presence_auth = false` (macOS, Linux, Windows) | Platform scope (`mac_scope`, cgroup v2, or Windows Job Object) | Platform scope plus `refuse_agent_caller` ancestry (including SSH outside agent trees) | Permitted outside coding-agent trees without OS prompt (warned) | Verified process binding and native role reauthorization |
+| Headless / `[security] user_presence_auth = false` (macOS, Linux, Windows) | Platform scope (`mac_scope`, cgroup v2, or Windows Job Object) | Platform scope plus `refuse_agent_caller` ancestry (including SSH outside recorded sessions) | Permitted outside recorded sessions without OS prompt (warned) | Verified process binding and native role reauthorization |
 | Linux/WSL with protected scope (`user_presence_auth = true`) | Inherited inside cgroup | Scoped process handle plus advisory ancestry | Refused | Privileged claims require a verified process |
 | Linux/WSL without protected scope (`user_presence_auth = true`) | Advisory | Advisory ancestry | Refused | Privileged claims require a verified process |
 | Windows (`user_presence_auth = true`) | Inherited inside Win32 Job Object (`IsProcessInJob`) | Job Object containment plus `refuse_agent_caller` ancestry; SSH writes refused | Refused without OS presence path | Verified process binding and native role reauthorization |
