@@ -283,6 +283,7 @@ pub struct Inner {
     pub secretary_reminders: Vec<senate_core::secretary_work::SecretaryReminder>,
     pub secretary_reminder_polls: usize,
     pub lose_approval_ack: bool,
+    pub lose_work_ack: bool,
     pub hosted_approval_appends: usize,
     pub reject_approval_archive: bool,
     pub approval_archive_attempts: usize,
@@ -942,6 +943,9 @@ async fn append(
             &format!("committee `{committee}` already has a seat with the same duty: {conflict}"),
         );
     }
+    let lose_ack = lose_ack
+        || (ev.kind == Kind::Request
+            && std::mem::take(&mut st.inner.lock().unwrap().lose_work_ack));
     let (event, duplicate) = st.store(ev, true);
     if lose_ack {
         return api_error(
@@ -1695,6 +1699,7 @@ impl FakeServer {
                 secretary_reminders: Vec::new(),
                 secretary_reminder_polls: 0,
                 lose_approval_ack: false,
+                lose_work_ack: false,
                 hosted_approval_appends: 0,
                 reject_approval_archive: false,
                 approval_archive_attempts: 0,

@@ -1571,7 +1571,7 @@ async fn another_committees_chair_receives_discussion_but_requests_wait_on_the_d
         at: Some(senate_core::Locator::parse_short("senate::chair").unwrap()),
         body: body.into(),
         refs: None,
-        id: Some(senate_core::EventId::new()),
+        id: Some(senate_core::EventId::new().into()),
     };
     let direct = message(SayKind::Question, "Which argument selects the destination?");
     let receipt: SendReply = desk.ipc(direct.clone()).await;
@@ -1670,12 +1670,28 @@ async fn another_committees_chair_receives_discussion_but_requests_wait_on_the_d
     chair
         .wait_for("The client now uses the qualified address.")
         .await;
-    let request: SendReply = desk
-        .ipc(message(
-            SayKind::Request,
-            "Please edit the client configuration.",
-        ))
-        .await;
+    let keyed = |target: &str| Request::Send {
+        session: Laptop::session("author"),
+        kind: SayKind::Request,
+        to: vec![],
+        at: Some(senate_core::Locator::parse_short(target).unwrap()),
+        body: "Please edit the client configuration.".into(),
+        refs: None,
+        id: Some(senate_bridge::ipc::MessageId::new_work(
+            Some("configure".into()),
+            Some(source.clone()),
+        )),
+    };
+    let request: SendReply = desk.ipc(keyed("senate::chair")).await;
+    let replay: SendReply = desk.ipc(keyed("senate::chair")).await;
+    assert!(replay.posted.duplicate);
+    assert_eq!(replay.posted.seq, request.posted.seq);
+    // Both requests address the Speaker. The intended recipient still binds.
+    let conflict = desk
+        .try_ipc::<SendReply>(keyed("senate::claude-maintainer"))
+        .await
+        .unwrap_err();
+    assert!(conflict.to_string().contains("target"), "{conflict}");
     assert!(request.on_the_desk());
     assert!(
         !desk
@@ -1798,7 +1814,7 @@ async fn an_ask_for_a_committee_that_is_nowhere_is_refused_not_put_on_the_desk()
         at: Some(senate_core::Locator::parse_short(at).unwrap()),
         body: "Is the modal ready?".into(),
         refs: None,
-        id: Some(senate_core::EventId::new()),
+        id: Some(senate_core::EventId::new().into()),
     };
     let refused = |result: Result<SendReply, senate_bridge::ipc::ClientError>| match result {
         Err(senate_bridge::ipc::ClientError::Remote(e)) => e.message,

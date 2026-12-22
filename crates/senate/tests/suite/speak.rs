@@ -1983,3 +1983,226 @@ async fn canonical_thread_commands_execute_through_the_daemon_and_server() {
     );
     h.stop().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn work_retry_control() {
+    let h = machine(false).await;
+    let args = [
+        "ask",
+        "--work",
+        "claude",
+        "check",
+        "--committee",
+        "refund-v2",
+        "--json",
+    ];
+    let first = senate(&h, &args, None, None).await;
+    let again = senate(&h, &args, None, None).await;
+    eprintln!("first {} again {}", out(&first), out(&again));
+    assert!(
+        first.status.success() && again.status.success(),
+        "{}",
+        err(&first)
+    );
+    let receipt = |o: &Output| serde_json::from_slice::<Value>(&o.stdout).unwrap();
+    assert_ne!(receipt(&first)["seq"], receipt(&again)["seq"]);
+    assert_eq!(
+        h.server
+            .events("refund-v2")
+            .iter()
+            .filter(|e| e.kind == Kind::Request)
+            .count(),
+        2
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn keyed_work_survives_lost_reply_restart_concurrency_and_reset() {
+    let mut h = machine(false).await;
+    let mut args = [
+        "ask",
+        "--work",
+        "claude",
+        "check",
+        "--committee",
+        "refund-v2",
+        "--json",
+        "--idempotency-key",
+        "review",
+    ];
+    h.server.state.inner.lock().unwrap().lose_work_ack = true;
+    let lost = senate(&h, &args, None, None).await;
+    assert!(lost.status.success(), "{}", err(&lost));
+    assert!(out(&lost).contains("same key"), "{}", out(&lost));
+    let original = last(&h);
+    h.stop().await;
+    h.start().await;
+    let again = senate(&h, &args, None, None).await;
+    assert!(again.status.success(), "{}", err(&again));
+    let receipt: Value = serde_json::from_slice(&again.stdout).unwrap();
+    assert_eq!(receipt["seq"], original.seq.0);
+    assert_eq!(receipt["duplicate"], true);
+    for (index, value, field) in [(3, "change", "text"), (2, "speaker", "target")] {
+        let mut other = args;
+        other[index] = value;
+        let o = senate(&h, &other, None, None).await;
+        assert!(
+            !o.status.success() && err(&o).contains(field),
+            "{} {}",
+            out(&o),
+            err(&o)
+        );
+        assert!(!err(&o).contains("check"));
+    }
+    args[8] = "concurrent";
+    let results = futures::future::join_all((0..16).map(|_| senate(&h, &args, None, None))).await;
+    let root = last(&h);
+    for o in results {
+        assert!(o.status.success(), "{}", err(&o));
+        let receipt: Value = serde_json::from_slice(&o.stdout).unwrap();
+        assert_eq!(receipt["seq"], root.seq.0);
+    }
+    assert_eq!(
+        h.server
+            .events("refund-v2")
+            .iter()
+            .filter(|e| e.kind == Kind::Request)
+            .count(),
+        2
+    );
+    h.server.reset_log(Some("epoch-2"));
+    let reset = senate(&h, &args, None, None).await;
+    assert!(reset.status.success(), "{}", err(&reset));
+    assert_ne!(root.id, last(&h).id);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn keyed_work_wait_prints_before_interruption_and_resumes() {
+    use tokio::io::{AsyncBufReadExt, BufReader};
+    let h = machine(false).await;
+    let args = [
+        "ask",
+        "--work",
+        "claude",
+        "check",
+        "--committee",
+        "refund-v2",
+        "--json",
+        "--idempotency-key",
+        "review",
+        "--wait=30",
+    ];
+    let mut cmd = Command::new(BIN);
+    senate_bridge::testenv::isolate(&mut cmd, h.dir.path());
+    cmd.env("HOME", h.dir.path())
+        .env("SENATE_HOME", h.paths.home())
+        .args(args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = tokio::process::Command::from(cmd)
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let mut lines = BufReader::new(child.stderr.take().unwrap()).lines();
+    let early = tokio::time::timeout(WAIT, lines.next_line())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let receipt: Value = serde_json::from_str(&early).unwrap();
+    let root = last(&h);
+    assert_eq!(receipt["seq"], root.seq.0);
+    child.kill().await.unwrap();
+    h.server.append(
+        NewEvent::new(committee(), Kind::Answer, claude("alice"), "done")
+            .to(person("alice"))
+            .in_thread(root.seq),
+    );
+    let resumed = senate(&h, &args, None, None).await;
+    assert!(resumed.status.success(), "{}", err(&resumed));
+    let result: Value = serde_json::from_slice(&resumed.stdout).unwrap();
+    assert_eq!(result["posted"]["seq"], root.seq.0);
+    assert_eq!(result["answer"]["body"], "done");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn keyed_work_requires_explicit_routing_and_a_known_epoch() {
+    let h = machine(false).await;
+    let key = ["--idempotency-key", "review"];
+    for args in [
+        vec!["ask", "claude", "check", "--committee", "refund-v2"],
+        vec!["ask", "--work", "claude", "check"],
+        vec!["ask", "--work", "*", "check", "--committee", "refund-v2"],
+        vec![
+            "ask",
+            "--work",
+            "other::claude",
+            "check",
+            "--committee",
+            "refund-v2",
+        ],
+    ] {
+        let o = senate(&h, &[args.as_slice(), &key].concat(), None, None).await;
+        assert!(!o.status.success(), "{args:?} {}", out(&o));
+    }
+    let mut args = [
+        "ask",
+        "--work",
+        "speaker",
+        "check",
+        "--committee",
+        "refund-v2",
+        "--idempotency-key",
+        "review",
+    ];
+    h.server.state.inner.lock().unwrap().epoch.clear();
+    let o = senate(&h, &args, None, None).await;
+    assert!(
+        !o.status.success() && err(&o).contains("epoch"),
+        "{}",
+        err(&o)
+    );
+    assert!(h.server.events("refund-v2").is_empty() && h.server.events("other").is_empty());
+    h.server.state.inner.lock().unwrap().epoch = "epoch-1".into();
+    for c in ["refund-v2", "other"] {
+        args[5] = c;
+        let o = senate(&h, &args, None, None).await;
+        assert!(
+            o.status.success() && out(&o).contains("created"),
+            "{} {}",
+            out(&o),
+            err(&o)
+        );
+    }
+    assert_ne!(last(&h).id, h.server.last_event("other").id);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn keyed_work_is_scoped_to_authenticated_person_and_senate() {
+    let mut alice = Harness::new().await;
+    let mut bob = Harness::new().await;
+    bob.config = senate_bridge::BridgeConfig::new(&alice.server.url, "tok-bob", name("bob"));
+    let mut other = Harness::new().await;
+    other.server.set_senate("another", None);
+    for h in [&mut alice, &mut bob, &mut other] {
+        h.start().await;
+        let args = [
+            "ask",
+            "--work",
+            "speaker",
+            "check",
+            "--committee",
+            "refund-v2",
+            "--idempotency-key",
+            "review",
+        ];
+        let o = senate(h, &args, None, None).await;
+        assert!(o.status.success(), "{}", err(&o));
+    }
+    let events = alice.server.events("refund-v2");
+    assert_eq!(events.len(), 2);
+    assert_eq!(events[0].from, person("alice"));
+    assert_eq!(events[1].from, person("bob"));
+    assert_ne!(events[0].id, events[1].id);
+    assert_ne!(events[0].id, last(&other).id);
+}

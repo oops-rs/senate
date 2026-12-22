@@ -1210,3 +1210,44 @@ async fn one_alias_on_two_committees_asks_which_until_one_is_removed() {
     );
     desk.stop().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn keyed_work_replays_the_real_append_receipt_after_restart() {
+    use senate_bridge::ipc::{MessageId, SayKind, SessionSelector};
+    let dir = tempfile::tempdir().unwrap();
+    let mut desk = Desk::new(dir.path(), "alice", Locale::En, ALONE);
+    desk.git_init("main");
+    desk.start().await;
+    let inbox = desk.inbox("s-claude");
+    desk.session_start("s-claude", &inbox).await.unwrap();
+    desk.wait_connected("claude", true).await;
+    let request = |body: &str| Request::Say {
+        session: SessionSelector::default(),
+        committee: Some(committee()),
+        kind: SayKind::Request,
+        to: vec![senator("claude")],
+        at: None,
+        body: body.into(),
+        thread: None,
+        id: Some(MessageId::new_work(
+            Some("review".into()),
+            Some(committee()),
+        )),
+    };
+    let first: Posted = desk.ipc(request("review this")).await;
+    assert!(!first.duplicate);
+    desk.stop().await;
+    desk.start().await;
+    let replay: Posted = desk.ipc(request("review this")).await;
+    assert!(replay.duplicate);
+    assert_eq!(replay.seq, first.seq);
+    let err = desk
+        .try_ipc::<Posted>(request("changed"))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err,ClientError::Remote(ref e) if e.code=="work_conflict" && e.message.contains("text")),
+        "{err}"
+    );
+    desk.stop().await;
+}
