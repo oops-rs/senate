@@ -683,6 +683,7 @@ async fn ask_answer_and_catch_up_end_to_end() {
         "duty",
         "escalate",
         "handover",
+        "handover_result",
         "inbox",
         "join",
         "joint",

@@ -1416,6 +1416,7 @@ fn help_groups_the_commands_and_gives_each_one_line_when_piped() {
             "watch",
             "secretary",
             "handover",
+            "handover-result",
             "ask",
             "reply",
             "spawn",

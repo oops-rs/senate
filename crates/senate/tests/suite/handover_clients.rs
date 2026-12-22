@@ -88,7 +88,7 @@ async fn client(
         }
         let mut last = None;
         let mut responses = replies;
-        if frames.is_empty() && !matches!(args.first(), Some(&"handover" | &"handover-result")) {
+        if frames.is_empty() && matches!(args.first(), Some(&"ask" | &"thread")) {
             responses.insert(0,json!({"ok":true,"result":{"session_id":"external","senator":"claude-external","committee":"alpha"}}));
         }
         for reply in responses {
@@ -302,4 +302,30 @@ async fn lookup_uses_no_session_and_old_peers_refuse() {
         .await
         .contains("not supported")
     );
+}
+
+#[tokio::test]
+async fn personal_view_labels_claims_and_shows_open_and_refused_goals() {
+    let row = |refusal: Option<&str>| {
+        json!({
+            "operation": senate_core::EventId::new(),
+            "handover": {
+                "source": {"name":"外 部\"\u{202e}\u{200b}\u{2066}\u{feff}","machine":"laptop"},
+                "goal":"review the patch","secretary":"codex-secretary","key":"ticket","digest":"digest"
+            },
+            "refusal":refusal
+        })
+    };
+    let reply = json!({"ok":true,"result":[[],[row(None),row(Some("outside scope"))]]});
+    let (code, text) = client(&["personal", "view"], None, "en", vec![reply]).await;
+    assert_eq!(code, 0, "{text}");
+    for part in [
+        r#"Claimed name "外 部\"\u{202e}\u{200b}\u{2066}\u{feff}""#,
+        "laptop",
+        "review the patch",
+        "Open",
+        "outside scope",
+    ] {
+        assert!(text.contains(part), "{text}");
+    }
 }

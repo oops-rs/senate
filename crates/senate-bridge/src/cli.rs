@@ -194,7 +194,7 @@ enum Cmd {
     Secretary(cli_secretary::PromptArgs),
     #[command(about = cli_help::locale().pick("向秘书交办目标，不授予执行权。", "Hand one goal to a secretary without execution rights."))]
     Handover {
-        #[arg(long,help=cli_help::locale().pick("自称，未经验证。","Claimed name, unverified."))]
+        #[arg(long, help = cli_help::locale().pick("自称，未经验证。", "Claimed name, unverified."))]
         name: String,
         #[arg(long, help = cli_help::locale().pick("已任命的秘书会话主名。", "Primary session name of the appointed secretary."))]
         secretary: senate_core::SenatorName,
@@ -204,7 +204,7 @@ enum Cmd {
         goal: String,
     },
 
-    #[command(about=cli_help::locale().pick("按自称和键读取本机交办结果。","Read a handover result on this machine by claimed name and key."))]
+    #[command(about = cli_help::locale().pick("按自称和键读取本机交办结果。", "Read a local handover result by claimed name and key."))]
     HandoverResult {
         #[arg(long, help = cli_help::locale().pick("交办时使用的自称。", "Claimed name used when submitting the goal."))]
         name: String,
