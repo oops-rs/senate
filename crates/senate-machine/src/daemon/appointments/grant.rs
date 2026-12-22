@@ -282,7 +282,7 @@ impl Shared {
         } else if now.expected != r.before {
             r.supersede(self.locale, &now.expected);
             return self.save_card(r);
-        } else if !r.sent && Utc::now() >= r.card.expires_at {
+        } else if Utc::now() >= r.card.expires_at {
             r.finish(self.locale, State::Expired);
             return self.save_card(r);
         }
@@ -335,7 +335,7 @@ impl Shared {
             }
             (facts, decision)
         };
-        if !r.sent && !now.recorded && Utc::now() >= r.card.expires_at {
+        if !now.recorded && Utc::now() >= r.card.expires_at {
             r.finish(self.locale, State::Expired);
             return self.save_card(r);
         }
