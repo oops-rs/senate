@@ -241,6 +241,19 @@ pub trait DispatchCheck: Send + Sync {
 /// so a route here would answer to every node.
 #[async_trait]
 pub trait PersonalDesk: Send + Sync {
+    /// Local control plane only, after Speaker confirmation and reader admission.
+    async fn enable_appointed_authority(&self) -> Result<(), PersonalError> {
+        Err(PersonalError::Disabled)
+    }
+    /// The host must distinguish the person from sessions sharing their identity.
+    async fn appoint_chair(
+        &self,
+        _committee: &CommitteeId,
+        _chair: SenatorName,
+    ) -> Result<crate::api::ChairInfo, PersonalError> {
+        Err(PersonalError::Disabled)
+    }
+
     /// A dismissed secretary can no longer read the team item. Let the
     /// desk check whether the original source needs an ended notice.
     async fn unavailable(&self, _actor: &SenatorName, _intent: &DispatchIntent) {}

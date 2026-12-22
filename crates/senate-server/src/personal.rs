@@ -158,6 +158,7 @@ impl Known {
 }
 
 pub struct Personal {
+    pub(crate) governance: Option<Arc<crate::Admin>>,
     replies: Arc<replies::Replies>,
     ops: ops::Context,
     identity: LocalIdentity,
@@ -176,6 +177,7 @@ pub struct Personal {
 impl Clone for Personal {
     fn clone(&self) -> Self {
         Self {
+            governance: self.governance.clone(),
             ops: self.ops.clone(),
             replies: self.replies.clone(),
             identity: self.identity.clone(),
@@ -199,6 +201,7 @@ impl Personal {
         observer: Arc<sins::engine::host::Observation>,
     ) -> Self {
         Self {
+            governance: None,
             replies: Arc::new(replies::Replies::new(observer)),
             ops,
             identity,
@@ -1039,6 +1042,37 @@ async fn finish<T: Send + 'static>(
 
 #[async_trait]
 impl PersonalDesk for Personal {
+    async fn enable_appointed_authority(&self) -> Result<(), PersonalError> {
+        let person = self.person()?;
+        let me = ops::me(&self.ops, &person, None)
+            .await
+            .map_err(|e| PersonalError::Refused(e.message().to_owned()))?;
+        if !me.office.is_some_and(|o| {
+            o.speaker.name().name() == &me.person && o.kind == sins::SenatorKind::Person
+        }) || self.reader_blocker.is_some()
+        {
+            return Err(PersonalError::Refused(
+                "Only the local Speaker can enable appointments / 仅本机议长可启用任命".into(),
+            ));
+        }
+        self.governance
+            .as_ref()
+            .ok_or(PersonalError::Disabled)?
+            .set_appointed_authority(true)
+            .await
+            .map_err(|e| PersonalError::Refused(e.to_string()))
+    }
+
+    async fn appoint_chair(
+        &self,
+        committee: &CommitteeId,
+        chair: SenatorName,
+    ) -> Result<sins::api::ChairInfo, PersonalError> {
+        ops::roles::appoint_chair(&self.ops, &self.person()?, committee, chair)
+            .await
+            .map_err(|e| PersonalError::Refused(e.message().to_owned()))
+    }
+
     async fn unavailable(&self, actor: &SenatorName, intent: &DispatchIntent) {
         if let Err(error) = self
             .dispatch_status(
