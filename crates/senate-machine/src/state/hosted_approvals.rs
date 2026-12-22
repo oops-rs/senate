@@ -4,7 +4,7 @@
 use rusqlite::{Connection, OptionalExtension, params};
 use senate_core::EventId;
 
-use crate::host_approval::HostApprovalState;
+use crate::host_approval::{HostApprovalState, OpenClaude};
 
 use super::{Store, StoreError, parse_host_id};
 
@@ -87,9 +87,54 @@ fn save(db: &Connection, id: &str, state: HostApprovalState) -> Result<(), Store
 }
 
 fn from_json(raw: &str) -> Result<HostApprovalState, StoreError> {
+    let mut state = parse(raw)?;
+    // Saved before open requests were kept. Which ones were open is unknown,
+    // so one of no name stands for them until the turn or the dialog ends.
+    if state.claude_open.is_empty()
+        && let Some(saved) = &state.claude
+    {
+        let at = saved.at;
+        state.claude_open.push(OpenClaude {
+            fingerprint: String::new(),
+            at,
+        });
+    }
+    Ok(state)
+}
+
+fn parse(raw: &str) -> Result<HostApprovalState, StoreError> {
     serde_json::from_str(raw).map_err(json_error)
 }
 
 fn json_error(error: serde_json::Error) -> StoreError {
     StoreError::Corrupt(format!("invalid hosted approval state: {error}"))
+}
+
+#[cfg(test)]
+#[test]
+fn a_claude_request_saved_without_the_open_ones_is_never_the_sole_one() {
+    let saved = serde_json::json!({
+        "session_id": "work",
+        "claude": {"tool": "Bash", "fingerprint": "old", "at": 5},
+        "notices": [],
+    });
+    let mut state = from_json(&saved.to_string()).unwrap();
+    assert!(state.sole_claude().is_none(), "others may have been open");
+    // Typing in the terminal drops the candidate, then the next one comes.
+    state.claude = None;
+    let mut state = from_json(&serde_json::to_string(&state).unwrap()).unwrap();
+    state.claude_open.push(OpenClaude {
+        fingerprint: "new".into(),
+        at: 9,
+    });
+    state.claude = Some(crate::host_approval::ClaudeCandidate {
+        tool: "Bash".into(),
+        fingerprint: "new".into(),
+        at: 9,
+        confirmation_label: None,
+    });
+    assert!(state.sole_claude().is_none(), "the old dialog may be shown");
+    // The turn ended or the dialog went away.
+    state.claude_open.retain(|open| open.at > 5);
+    assert!(state.sole_claude().is_some());
 }

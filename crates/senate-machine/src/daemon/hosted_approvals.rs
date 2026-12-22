@@ -127,16 +127,6 @@ impl Shared {
                     } => {
                         let newer = at > last_request;
                         state.claude_request_at = last_request.max(at);
-                        // Saved before open requests were kept: it may still
-                        // be the one on the screen.
-                        if state.claude_open.is_empty()
-                            && let Some(old) = &state.claude
-                        {
-                            state.claude_open.push(OpenClaude {
-                                fingerprint: old.fingerprint.clone(),
-                                at: old.at,
-                            });
-                        }
                         state.claude_open.push(OpenClaude {
                             fingerprint: fingerprint.clone(),
                             at,
