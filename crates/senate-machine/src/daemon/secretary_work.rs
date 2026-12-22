@@ -358,7 +358,12 @@ impl Front {
             return Err(error);
         }
         let selector = approval_guard::session_selector(&request)
-            .filter(|_| approval_guard::requires_role_proof(&request))
+            .filter(|_| {
+                matches!(
+                    request,
+                    Request::PersonalGrants { .. } | Request::PersonalDispatch { .. }
+                )
+            })
             .ok_or_else(|| IpcError::bad_request("personal work requires a session"))?;
         let _binding = shared.session_bindings.read().await;
         let process = peer
@@ -671,7 +676,10 @@ mod tests {
             intent,
         };
         for request in [list.clone(), send(intent.clone())] {
-            assert!(approval_guard::requires_role_proof(&request));
+            assert_eq!(
+                approval_guard::missing_session_code(&request),
+                ipc::codes::NO_SESSION
+            );
             assert!(managed_acp::refusal(&request).is_some());
             #[cfg(target_os = "macos")]
             assert!(matches!(
@@ -700,13 +708,14 @@ mod tests {
                 .store
                 .set_session_state("secretary", SessionState::Live)?;
         }
-        assert!(!approval_guard::requires_role_proof(
-            &Request::SecretaryWork {
+        assert_eq!(
+            approval_guard::missing_session_code(&Request::SecretaryWork {
                 session: session.clone(),
                 principal: None,
                 operation: SecretaryWorkOp::Members
-            }
-        ));
+            }),
+            ipc::codes::BAD_REQUEST
+        );
         for denied in [
             SessionSelector::default(),
             crate::a2a_secretary::selector(&actor),

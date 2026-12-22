@@ -2342,13 +2342,17 @@ impl Shared {
     /// session selector names a bound session), so the server isolates private
     /// committees from outside-committee agents owned by the same person.
     pub(crate) fn api_for(&self, selector: &SessionSelector) -> ApiClient {
-        if selector != &SessionSelector::default()
-            && let Ok(session) = self.resolve(selector)
-            && let Ok(committee) = self.bound(&session)
-        {
-            return self.api.for_committee(committee);
+        let session = (selector != &SessionSelector::default())
+            .then(|| self.resolve(selector).ok())
+            .flatten();
+        self.api_for_session(session.as_ref())
+    }
+
+    fn api_for_session(&self, session: Option<&Session>) -> ApiClient {
+        match session.and_then(|s| s.committee()) {
+            Some(committee) => self.api.for_committee(committee.clone()),
+            None => self.api.clone(),
         }
-        self.api.clone()
     }
 
     /// The Speaker's seat of this Senate, as last heard.

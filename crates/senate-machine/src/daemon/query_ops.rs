@@ -122,9 +122,9 @@ impl Shared {
         {
             return self.conference_thread(selector, room, thread).await;
         }
-        let (_, committee) = self.session_and_committee(selector, committee)?;
+        let (session, committee) = self.session_and_committee(selector, committee)?;
         // Every page, including root resolution, observes the reader's current seat.
-        let api = self.api_for(selector);
+        let api = self.api_for_session(session.as_ref());
         let event = self.fetch_event_via(&api, &committee, thread).await?;
         let root = match event.thread {
             Some(seq) if seq != thread => self.fetch_event_via(&api, &committee, seq).await?,
@@ -162,6 +162,7 @@ impl Shared {
         all: bool,
     ) -> Result<InboxReply, IpcError> {
         let (session, committee) = self.session_and_committee(selector, committee)?;
+        let api = self.api_for_session(session.as_ref());
         let for_person = session.is_none();
         let agents = match (session, agent) {
             (Some(s), _) => vec![s.agent],
@@ -170,11 +171,7 @@ impl Shared {
             }
             (None, None) => self.agents_on(&committee),
         };
-        let page = self
-            .api_for(selector)
-            .threads(&committee, None)
-            .await
-            .map_err(server_error)?;
+        let page = api.threads(&committee, None).await.map_err(server_error)?;
         let person = &self.config.person;
         let chairs = for_person
             && self

@@ -1290,26 +1290,24 @@ pub(super) async fn serve_connection(
                             | Request::PersonalGrants { .. }
                             | Request::AcpVerify { .. }
                             | Request::SessionContext { .. }
+                            | Request::Whoami { .. }
                             | Request::AcpUsage { .. })
                     )
                 {
+                    // Whoami proves ownership once, on the snapshot it describes.
                     // Context verifies a live owner in its local-only arm below.
                     // Generic verification can revive a stale Codex registration.
                     None
                 } else {
                     decoded.as_mut().ok().and_then(|request| {
-                        let role_proof = approval_guard::requires_role_proof(request);
+                        let missing = approval_guard::missing_session_code(request);
                         if !approval_guard::request_effect(request).requires_operator()
                             && let Some(selector) = front::selector_mut(request)
                                 .filter(|selector| **selector != SessionSelector::default())
                         {
-                            let verified = if role_proof {
-                                shared.verify_bound_selector(session_peer, selector)
-                            } else {
-                                shared.verify_selector_owner(session_peer, selector)
-                            };
-                            return match verified {
-                                Ok(session_id) => {
+                            return match shared.verified_session(session_peer, selector, missing) {
+                                Ok((_, session)) => {
+                                    let session_id = session.session_id;
                                     *selector = SessionSelector {
                                         session_id: Some(session_id),
                                         claude_pid: None,
@@ -1615,19 +1613,14 @@ pub(super) async fn serve_connection(
                     }
                     Ok(Request::CallerSession) => (wrap(shared.caller_session(session_peer)), false),
                     Ok(Request::Whoami { session }) => {
-                        let reply = Box::pin(shared.whoami(session_peer, &session))
-                            .await
-                            .map(|identity| {
-                                let capabilities = crate::capabilities::for_identity(
-                                    &identity,
-                                    shared.primary().locale,
-                                );
-                                crate::ipc::WhoamiReply {
-                                    identity,
-                                    capabilities,
-                                    seat: shared.seat_status(&session),
-                                }
-                            });
+                        // Explicit selectors formerly failed at the generic
+                        // check first. Preserve its error code for old clients.
+                        let missing = if fixture || session == SessionSelector::default() {
+                            codes::NO_SESSION
+                        } else {
+                            codes::BAD_REQUEST
+                        };
+                        let reply = Box::pin(shared.whoami(session_peer, &session, missing)).await;
                         (wrap(reply), false)
                     }
                     Ok(Request::Sessions) => {

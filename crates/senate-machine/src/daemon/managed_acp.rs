@@ -848,7 +848,8 @@ mod tests {
         );
         assert_eq!(
             front
-                .verify_bound_selector(Some(child_pid), &selector)
+                .verified_session(Some(child_pid), &selector, crate::ipc::codes::NO_SESSION)
+                .map(|(_, s)| s.session_id)
                 .unwrap(),
             session_id
         );

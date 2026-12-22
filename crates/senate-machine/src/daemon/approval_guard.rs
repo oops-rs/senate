@@ -889,10 +889,10 @@ pub(crate) fn operator_only(request: &Request) -> bool {
     }
 }
 
-/// A role-bearing request must prove the live session instance, even if an
-/// old registration remains eligible for ordinary legacy session reads.
-pub(super) fn requires_role_proof(request: &Request) -> bool {
-    matches!(
+/// Historical missing-selector codes. Both groups require the same live
+/// owner proof. Role checks belong to the individual handlers.
+pub(super) fn missing_session_code(request: &Request) -> &'static str {
+    if matches!(
         request,
         Request::PersonalHandover { .. }
             | Request::PersonalGrants { .. }
@@ -922,7 +922,11 @@ pub(super) fn requires_role_proof(request: &Request) -> bool {
             | Request::ChairEscalate { .. }
             | Request::DeskSessionItem { .. }
             | Request::DeskRespond { .. }
-    )
+    ) {
+        codes::NO_SESSION
+    } else {
+        codes::BAD_REQUEST
+    }
 }
 
 /// Every explicit session selector carries the authority of its runtime,
@@ -2216,7 +2220,7 @@ mod tests {
         assert!(!crate::app_confirmation::required(&request));
         // No session selector: nothing a session could lend it.
         assert_eq!(session_selector(&request), None);
-        assert!(!requires_role_proof(&request));
+        assert_eq!(missing_session_code(&request), codes::BAD_REQUEST);
         // An agent is refused, told to propose instead.
         for locale in [Locale::En, Locale::Zh] {
             let guidance = person_only_in(&request, locale).expect("person-only");
@@ -2291,7 +2295,7 @@ mod tests {
         for request in host_actions(&hosted) {
             assert_eq!(request_effect(&request), RequestEffect::SessionOrRead);
             assert!(!operator_only(&request));
-            assert!(requires_role_proof(&request));
+            assert_eq!(missing_session_code(&request), codes::NO_SESSION);
         }
         // Nothing else is served on the claim: every other request stays a
         // session's, which no process can prove for a virtual session.
@@ -2318,7 +2322,9 @@ mod tests {
         let orca = crate::a2a_secretary::selector(&"orca".parse().unwrap());
         let me = Some(std::process::id());
         for refused in [
-            front.verify_bound_selector(me, &orca),
+            front
+                .verified_session(me, &orca, codes::NO_SESSION)
+                .map(|(_, s)| s.session_id),
             front.verify_selector_owner(me, &orca),
         ] {
             assert!(refused.is_err(), "{refused:?}");
@@ -2505,6 +2511,12 @@ mod tests {
         assert_eq!(stale.state, SessionState::Stale);
         for peer in [None, Some(other_pid)] {
             assert!(front.verify_selector_owner(peer, &selector).is_err());
+            let refused = front
+                .whoami(peer, &selector, codes::BAD_REQUEST)
+                .await
+                .unwrap_err();
+            assert_eq!(refused.code, codes::BAD_REQUEST);
+            assert!(!refused.message.contains("codex-thread"));
         }
         assert_eq!(state(), stale);
         assert_eq!(
@@ -2602,11 +2614,21 @@ mod tests {
         for (locale, text) in [(Locale::En, "not registered"), (Locale::Zh, "没有可验证")] {
             let dir = tempfile::tempdir().unwrap();
             let front = test_front(dir.path(), Some(false), locale).await;
-            for error in [
-                front.verify_selector_owner(None, &selector).unwrap_err(),
-                front.verify_bound_selector(None, &selector).unwrap_err(),
-                front.whoami(None, &selector).await.unwrap_err(),
-            ] {
+            for (expected, error) in [codes::BAD_REQUEST, codes::NO_SESSION, codes::NO_SESSION]
+                .into_iter()
+                .zip([
+                    front.verify_selector_owner(None, &selector).unwrap_err(),
+                    front
+                        .verified_session(None, &selector, codes::NO_SESSION)
+                        .err()
+                        .unwrap(),
+                    front
+                        .whoami(None, &selector, codes::NO_SESSION)
+                        .await
+                        .unwrap_err(),
+                ])
+            {
+                assert_eq!(error.code, expected);
                 assert_eq!(
                     serde_json::to_value(&error).unwrap()["reason"],
                     "unregistered"
@@ -3439,7 +3461,7 @@ mod tests {
             person_confirmed_for_agent(&batch),
             person_confirmed_for_agent(&single)
         );
-        assert_eq!(requires_role_proof(&batch), requires_role_proof(&single));
+        assert_eq!(missing_session_code(&batch), missing_session_code(&single));
         assert!(session_selector(&batch).is_none());
         #[cfg(target_os = "macos")]
         assert_eq!(
@@ -3491,7 +3513,7 @@ mod tests {
             },
             true,
         );
-        assert!(requires_role_proof(&peer));
+        assert_eq!(missing_session_code(&peer), codes::NO_SESSION);
         assert!(!person_confirmed_for_agent(&peer));
     }
 

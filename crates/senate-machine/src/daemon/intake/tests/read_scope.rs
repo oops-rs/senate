@@ -317,3 +317,96 @@ async fn convening_needs_the_actual_origin() -> anyhow::Result<()> {
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn scoped_reads_keep_the_callers_committee_when_targeting_another() -> anyhow::Result<()> {
+    let home = tempfile::tempdir()?;
+    let (_server, s, caller, _, project) = fixture(home.path()).await?;
+    let thread = || s.on_thread(&caller, Some(project.clone()), Seq(1), false);
+    let inbox = || s.on_inbox(&caller, Some(project.clone()), None, false);
+    let directory = || {
+        s.dispatch(Request::Directory {
+            session: caller.clone(),
+            query: None,
+            committee: Some(project.clone()),
+        })
+    };
+    thread().await?;
+    inbox().await?;
+    assert_eq!(
+        directory().await.result.unwrap()["committees"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    s.on_set_committee_visibility(
+        project.clone(),
+        ipc::CommitteeVisibilityOp::MakePrivate,
+        None,
+    )
+    .await?;
+    assert!(thread().await.is_err());
+    assert!(inbox().await.is_err());
+    assert_eq!(
+        directory().await.result.unwrap()["committees"],
+        serde_json::json!([])
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn whoami_verifies_one_snapshot_without_naming_other_sessions() -> anyhow::Result<()> {
+    let home = tempfile::tempdir()?;
+    let (_server, s, caller, office, _) = fixture(home.path()).await?;
+    let front = Front::new(s.clone(), s.relay.clone(), s.watch.clone(), Arc::default());
+    let pid = std::process::id();
+    let owner =
+        kernel_process::BoundProcess::capture(kernel_process::inspect(pid).unwrap().identity)
+            .unwrap();
+    let id = caller.session_id.as_deref().unwrap();
+    s.store.claim_native_process(id, &owner, false)?;
+    let verified = front.whoami(Some(pid), &caller, codes::BAD_REQUEST).await?;
+    assert_eq!(verified.identity.caller.committee, Some(office.clone()));
+    assert_eq!(verified.identity.reason, None);
+    let mut other = conference_session(home.path(), &"unbound".parse()?, &office);
+    other.inferred_committee = None;
+    other.session_id = "unbound-secret".into();
+    s.store.upsert_session(&other)?;
+    s.store
+        .claim_native_process(&other.session_id, &owner, false)?;
+    let error = front.caller_session(Some(pid)).unwrap_err();
+    assert_eq!(error.reason, Some(ipc::IdentityReason::Ambiguous));
+    assert!(error.message.contains("Retry"));
+    let denied = front
+        .whoami(None, &caller, codes::BAD_REQUEST)
+        .await
+        .unwrap_err();
+    assert_eq!(denied.reason, Some(ipc::IdentityReason::Unregistered));
+    for err in [denied, error] {
+        let json = serde_json::to_string(&err)?;
+        for private in [office.as_str(), id, &other.session_id] {
+            assert!(!json.contains(private));
+        }
+    }
+    let explicit = SessionSelector {
+        session_id: Some(other.session_id),
+        claude_pid: None,
+    };
+    let identity = front
+        .whoami(Some(pid), &explicit, codes::BAD_REQUEST)
+        .await?
+        .identity;
+    assert_eq!(identity.reason, Some(ipc::IdentityReason::Unbound));
+    assert!(identity.next_step.unwrap().contains("join(committee)"));
+    s.store
+        .set_joined_committee(explicit.session_id.as_deref().unwrap(), Some(&office))?;
+    let permission = s.chairing(&explicit).await.err().unwrap();
+    assert_eq!(permission.code, codes::NOT_CHAIRING);
+    assert_eq!(
+        permission.reason,
+        Some(ipc::IdentityReason::PermissionDenied)
+    );
+    Ok(())
+}

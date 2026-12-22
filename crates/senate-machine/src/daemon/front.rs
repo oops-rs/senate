@@ -189,23 +189,21 @@ impl Front {
         peer: Option<u32>,
         selector: &SessionSelector,
     ) -> Result<String, IpcError> {
-        let (_, session) = self
-            .locate_with_activity(selector, false)
-            .ok_or_else(|| self.no_session_authority(codes::BAD_REQUEST))?;
-        self.verify_session_instance(peer, &session)?;
-        Ok(session.session_id)
+        self.verified_session(peer, selector, codes::BAD_REQUEST)
+            .map(|(_, s)| s.session_id)
     }
 
-    pub(super) fn verify_bound_selector(
+    pub(super) fn verified_session(
         &self,
         peer: Option<u32>,
         selector: &SessionSelector,
-    ) -> Result<String, IpcError> {
-        let (_, session) = self
+        missing: &'static str,
+    ) -> Result<(Arc<Shared>, Session), IpcError> {
+        let located = self
             .locate_with_activity(selector, false)
-            .ok_or_else(|| self.no_session_authority(codes::NO_SESSION))?;
-        self.verify_session_instance(peer, &session)?;
-        Ok(session.session_id)
+            .ok_or_else(|| self.no_session_authority(missing))?;
+        self.verify_session_instance(peer, &located.1)?;
+        Ok(located)
     }
 
     pub(super) fn no_session_authority(&self, code: &'static str) -> IpcError {
@@ -317,21 +315,13 @@ impl Front {
         }
     }
 
-    /// How messages reach the calling session's seat ([`ipc::SeatStatus`]).
-    pub(super) fn seat_status(&self, selector: &SessionSelector) -> Option<ipc::SeatStatus> {
-        let (shared, session) = self.locate_with_activity(selector, false)?;
-        Some(shared.seat_status(&session))
-    }
-
     pub(super) async fn whoami(
         &self,
         peer: Option<u32>,
         selector: &SessionSelector,
-    ) -> Result<ipc::SessionIdentity, IpcError> {
-        let (shared, session) = self
-            .locate_with_activity(selector, false)
-            .ok_or_else(|| self.no_session_authority(codes::NO_SESSION))?;
-        self.verify_session_instance(peer, &session)?;
+        missing: &'static str,
+    ) -> Result<ipc::WhoamiReply, IpcError> {
+        let (shared, session) = self.verified_session(peer, selector, missing)?;
         let caller = Self::caller_info(&session);
         let me = shared.verified_me().await?;
         let desk = (!Shared::is_managed_acp(&session))
@@ -372,7 +362,7 @@ impl Front {
             .committee
             .is_none()
             .then_some(ipc::IdentityReason::Unbound);
-        Ok(ipc::SessionIdentity {
+        let identity = ipc::SessionIdentity {
             reason,
             next_step: reason.map(|r| r.guidance(shared.locale).to_owned()),
             member,
@@ -382,6 +372,11 @@ impl Front {
             alias,
             duty,
             seat_duty_policy: me.seat_duty_policy,
+        };
+        Ok(ipc::WhoamiReply {
+            capabilities: crate::capabilities::for_identity(&identity, self.primary().locale),
+            identity,
+            seat: Some(shared.seat_status(&session)),
         })
     }
 
@@ -951,8 +946,18 @@ impl Front {
                 }
             }
             other => {
+                // Routing is a lookup. These handlers already record activity
+                // once on the selected Senate, after resolving the caller.
+                let touch = !matches!(
+                    &other,
+                    Request::Thread { .. }
+                        | Request::Inbox { .. }
+                        | Request::Directory { .. }
+                        | Request::FederationMemory { .. }
+                        | Request::Conference(_)
+                );
                 let target = selector_of(&other)
-                    .and_then(|selector| self.locate(selector))
+                    .and_then(|selector| self.locate_with_activity(selector, touch))
                     .map(|(shared, _)| shared)
                     .unwrap_or_else(|| self.primary().clone());
                 on_heap(|| target.dispatch(other)).await
