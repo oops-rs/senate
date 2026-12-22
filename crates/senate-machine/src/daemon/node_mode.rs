@@ -414,7 +414,21 @@ impl NodeHandler for FrontNode {
                 if caller_is_agent {
                     Box::pin(front.primary().dispatch(request)).await
                 } else {
-                    Box::pin(front.dispatch_authorized(request)).await
+                    if front.chair_confirmation_needed(&request)
+                        && !user_verified
+                        && front.user_presence_auth
+                    {
+                        return Reply::err(IpcError::new(
+                            codes::NOT_A_PERSON,
+                            "Chair confirmation required",
+                        ));
+                    }
+                    machines::USER_VERIFIED
+                        .scope(
+                            user_verified,
+                            Box::pin(front.dispatch_confirmed_host(request)),
+                        )
+                        .await
                 }
             },
         ))

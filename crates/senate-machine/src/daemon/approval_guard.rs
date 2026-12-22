@@ -1253,7 +1253,7 @@ impl Front {
         let require_touch = (answers_a_prompt(&request)
             && crate::app_confirmation::macos::approvals_require_touch(home))
             || always_requires_touch(&request)
-            || (self.requires_appointed_reader() && matches!(&request, Request::SetChair { .. }));
+            || self.chair_confirmation_needed(&request);
         if peer.signed_app && !session_action && pin_change.is_none() && !require_touch {
             return self
                 .dispatch_app_confirmation(
@@ -1593,7 +1593,7 @@ impl Front {
         if let Some(reply) = self.confirmed_chair_action(&request).await {
             return reply;
         }
-        Box::pin(self.dispatch_authorized(request)).await
+        Box::pin(self.dispatch_confirmed_host(request)).await
     }
 
     /// A desk worker's request for an execution authorization it cannot

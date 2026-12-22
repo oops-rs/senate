@@ -615,6 +615,7 @@ pub(crate) fn request_reason(
             format!("授权执行已转发请求 {committee} #{seq}"),
             format!("Authorize execution of forwarded request {committee} #{seq}"),
         ),
+        Request::Replace{..}|Request::ReplaceTo{..}=>locale.pick("替换会话，若原席位为主席则任命新主席".into(),"Replace the session and appoint its successor if it held the chair".into()),
         Request::DeskOpenCommittee { committee, .. } => locale.pick(
             format!("开启委员会 {committee} 并启动其主席"),
             format!("Open committee {committee} and start its chair"),

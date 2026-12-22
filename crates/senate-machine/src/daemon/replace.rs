@@ -226,6 +226,15 @@ impl Shared {
             None => self.begin_replacement(name, prompt, successor).await?,
         };
         auth.check_target(&record.committee, false)?;
+        if record.chair
+            && self.machines.require_appointed.load(Ordering::SeqCst)
+            && !auth.confirmed_speaker()
+        {
+            return Err(IpcError::new(
+                codes::NOT_A_PERSON,
+                "Confirm the successor as chair / 请确认继任主席",
+            ));
+        }
         {
             let _gate = self.sleep_gates.enter(&record.old).await;
             if self
@@ -525,13 +534,9 @@ impl Shared {
                         .into());
                 }
                 let new = record.new_seat()?.senator.clone();
-                self.on_set_chair(
-                    &SessionSelector::default(),
-                    Some(record.committee.clone()),
-                    new.clone(),
-                    auth.acted_by.as_ref(),
-                )
-                .await?;
+                let id = self.id_for(record, "chair".into())?;
+                self.name_hosted_chair(auth, &record.committee, &new, id)
+                    .await?;
                 Ok(Address::senator(&new).in_text())
             }
             ReplaceStep::Handover => self.replace_handover(record, auth).await,

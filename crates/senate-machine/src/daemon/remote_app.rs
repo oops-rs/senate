@@ -36,6 +36,12 @@ impl Front {
             ));
         }
         let call = approval_guard::VERIFIED_ORIGIN.scope(REMOTE_APP, async {
+            if !user_verified && self.chair_confirmation_needed(&request) {
+                return Reply::err(IpcError::new(
+                    codes::NOT_A_PERSON,
+                    "Confirm the chair appointment / 请确认主席任命",
+                ));
+            }
             if user_verified
                 && matches!(request, Request::SetChair { .. })
                 && let Some(reply) = self.confirmed_chair_action(&request).await
@@ -48,7 +54,7 @@ impl Front {
                 Request::Sessions => {
                     self.with_node_sessions(wrap(self.primary().on_sessions(true).await), true)
                 }
-                request => Box::pin(self.dispatch_authorized(request)).await,
+                request => Box::pin(self.dispatch_confirmed_host(request)).await,
             }
         });
         machines::USER_VERIFIED.scope(user_verified, call).await

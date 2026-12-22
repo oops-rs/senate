@@ -1416,7 +1416,7 @@ pub(super) async fn serve_connection(
                         (reply, false)
                     }
                     Ok(request)
-                        if crate::app_confirmation::required(&request)
+                        if (crate::app_confirmation::required(&request)||shared.chair_confirmation_needed(&request))
                             && !approval_guard::advisory_host_action(&request)
                             && (!fixture
                                 || crate::app_confirmation::fixture_requires_confirmation(

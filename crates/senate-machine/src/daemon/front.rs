@@ -640,7 +640,8 @@ impl Front {
 
     pub(crate) async fn dispatch(self: &Arc<Self>, request: Request) -> Reply {
         if self.user_presence_auth
-            && crate::app_confirmation::required(&request)
+            && (crate::app_confirmation::required(&request)
+                || self.chair_confirmation_needed(&request))
             && !approval_guard::advisory_host_action(&request)
             && (!self.scope_fixture
                 || crate::app_confirmation::fixture_requires_confirmation(&request))
@@ -1060,7 +1061,7 @@ impl Front {
                 {
                     return Reply::err(error);
                 }
-                Box::pin(self.dispatch_authorized(request)).await
+                Box::pin(self.dispatch_confirmed_host(request)).await
             }
         }
     }

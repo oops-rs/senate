@@ -51,7 +51,9 @@ impl Shared {
         chair: ChairOrder,
     ) -> Result<DeskOpenReply, IpcError> {
         let auth = self.authorize_host_action(selector).await?;
-        if auth.sender != Address::Speaker || auth.acted_by.is_none() {
+        let confirmed_person =
+            self.machines.require_appointed.load(Ordering::SeqCst) && auth.confirmed_speaker();
+        if !confirmed_person && (auth.sender != Address::Speaker || auth.acted_by.is_none()) {
             return Err(IpcError::new(
                 codes::NOT_PRESIDING,
                 self.locale.pick(

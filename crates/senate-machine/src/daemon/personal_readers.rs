@@ -16,7 +16,43 @@ impl Drop for LegacyReader<'_> {
     }
 }
 
+tokio::task_local! {
+    pub(super) static CONFIRMED_CHAIR: (Option<Arc<node_mode::HubLink>>,bool);
+}
+
 impl Front {
+    pub(super) fn chair_confirmation_needed(&self, request: &Request) -> bool {
+        self.requires_appointed_reader()
+            && match request {
+                Request::SetChair { session, .. }
+                | Request::Spawn {
+                    session,
+                    chair: true,
+                    ..
+                }
+                | Request::DeskOpenCommittee { session, .. } => {
+                    session == &SessionSelector::default()
+                }
+                Request::Replace { .. } | Request::ReplaceTo { .. } => true,
+                _ => false,
+            }
+    }
+
+    pub(super) async fn dispatch_confirmed_host(self: &Arc<Self>, request: Request) -> Reply {
+        if self.chair_confirmation_needed(&request) {
+            let verified = machines::USER_VERIFIED
+                .try_with(|v| *v)
+                .unwrap_or(self.user_presence_auth);
+            return CONFIRMED_CHAIR
+                .scope(
+                    (self.hub.clone(), verified),
+                    Box::pin(self.dispatch_authorized(request)),
+                )
+                .await;
+        }
+        Box::pin(self.dispatch_authorized(request)).await
+    }
+
     pub(super) fn legacy_reader(&self) -> LegacyReader<'_> {
         let count = &self.primary().machines.legacy_clients;
         count.fetch_add(1, Ordering::SeqCst);

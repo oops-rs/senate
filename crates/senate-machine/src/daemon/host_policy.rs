@@ -54,6 +54,14 @@ pub(super) fn unknown_committee(committee: &CommitteeId, locale: Locale) -> Stri
 }
 
 impl HostAuthority {
+    pub(super) fn confirmed_speaker(&self) -> bool {
+        self.may_appoint
+            && self.caller_session.is_none()
+            && super::personal_readers::CONFIRMED_CHAIR
+                .try_with(|_| ())
+                .is_ok()
+    }
+
     pub(super) fn desk_holder(&self) -> String {
         role_holder(self.desk.as_ref(), self.locale)
     }
@@ -526,6 +534,16 @@ impl Shared {
             return Err(IpcError::bad_request("choose either chair or secretary"));
         }
         auth.check_target(&committee, appoint_chair || appoint_secretary)?;
+        if appoint_chair
+            && auth.caller_session.is_none()
+            && self.machines.require_appointed.load(Ordering::SeqCst)
+            && !auth.confirmed_speaker()
+        {
+            return Err(IpcError::new(
+                codes::NOT_A_PERSON,
+                "Confirm the chair appointment / 请确认主席任命",
+            ));
+        }
         if auth.appointment.is_some() && prompt.as_deref().is_none_or(|s| s.trim().is_empty()) {
             return Err(IpcError::bad_request(self.locale.pick(
                 "请提供执行者的首项任务。",
@@ -687,6 +705,18 @@ impl Shared {
         }
         if appoint_chair {
             self.appoint_hosted_chair(auth, &reply).await?;
+            if auth.caller_session.is_some()
+                && self.machines.require_appointed.load(Ordering::SeqCst)
+            {
+                reply.warnings.push(
+                    self.locale
+                        .pick(
+                            "主席仅负责协调，未授予执行权限。",
+                            "This chair coordinates only and has no execution authority.",
+                        )
+                        .into(),
+                );
+            }
         }
         if let Some(desk) = desk {
             self.appoint_hosted_secretary(auth, &reply, desk).await?;
@@ -1325,6 +1355,66 @@ impl Shared {
         }
     }
 
+    pub(super) async fn name_hosted_chair(
+        &self,
+        auth: &HostAuthority,
+        c: &CommitteeId,
+        senator: &SenatorName,
+        id: EventId,
+    ) -> Result<(), IpcError> {
+        if self.machines.require_appointed.load(Ordering::SeqCst) && auth.caller_session.is_none() {
+            if !auth.may_appoint {
+                return Err(IpcError::new(
+                    codes::NOT_PRESIDING,
+                    "Speaker required / 需要议长身份",
+                ));
+            }
+            let (hub, verified) = super::personal_readers::CONFIRMED_CHAIR
+                .try_with(Clone::clone)
+                .map_err(|_| {
+                    IpcError::new(
+                        codes::NOT_A_PERSON,
+                        "Confirm the chair appointment / 请确认主席任命",
+                    )
+                })?;
+            if let Some(hub) = hub {
+                let request = Request::SetChair {
+                    session: SessionSelector::default(),
+                    committee: Some(c.clone()),
+                    senator: senator.clone(),
+                };
+                let reply = machines::USER_VERIFIED
+                    .scope(verified, hub.call(&request, false))
+                    .await;
+                if !reply.ok {
+                    return Err(reply
+                        .error
+                        .unwrap_or_else(|| IpcError::internal("Unconfirmed chair")));
+                }
+            } else {
+                let _guard = self.chair_change(c).await;
+                let expected = self.verified_chair_info(c).await?.state();
+                self.appoint_confirmed(api::AppointChair {
+                    id,
+                    committee: c.clone(),
+                    senator: senator.clone(),
+                    acted_by: None,
+                    expected: Some(expected),
+                })
+                .await?;
+            }
+        } else {
+            self.on_set_chair(
+                &SessionSelector::default(),
+                Some(c.clone()),
+                senator.clone(),
+                auth.acted_by.as_ref(),
+            )
+            .await?;
+        }
+        Ok(())
+    }
+
     /// After the launch is audited, appoint the chair on the spawner's
     /// authority. A missing HTTP acknowledgement may hide a successful
     /// appointment, so the caller keeps this registered host running.
@@ -1337,13 +1427,8 @@ impl Shared {
         let result = tokio::time::timeout(AUDIT_TIMEOUT, async {
             // The local hook can register before the stream seats the agent.
             self.heartbeat(&reply.senator, &reply.committee).await;
-            self.on_set_chair(
-                &SessionSelector::default(),
-                Some(reply.committee.clone()),
-                reply.senator.clone(),
-                auth.acted_by.as_ref(),
-            )
-            .await
+            self.name_hosted_chair(auth, &reply.committee, &reply.senator, EventId::new())
+                .await
         })
         .await
         .unwrap_or(Err(timeout));

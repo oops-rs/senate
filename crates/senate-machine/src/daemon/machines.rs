@@ -1214,7 +1214,16 @@ impl Front {
                     if caller_is_agent {
                         Box::pin(self.primary().dispatch(request)).await
                     } else {
-                        Box::pin(self.dispatch_authorized(request)).await
+                        if self.chair_confirmation_needed(&request)
+                            && self.user_presence_auth
+                            && !user_verified
+                        {
+                            return Reply::err(IpcError::new(
+                                codes::NOT_A_PERSON,
+                                "Confirm the chair appointment / 请确认主席任命",
+                            ));
+                        }
+                        Box::pin(self.dispatch_confirmed_host(request)).await
                     }
                 }
                 request => Box::pin(self.dispatch_authorized(request)).await,
