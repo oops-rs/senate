@@ -541,6 +541,7 @@ pub(crate) fn request_effect(request: &Request) -> RequestEffect {
         | Request::CatchUp { .. }
         | Request::Join { .. }
         | Request::ArchivedCommittees
+        | Request::HandoffStatus { .. }
         | Request::FindSession { .. }
         | Request::DefaultSecretary
         | Request::Roster
@@ -677,16 +678,18 @@ fn routine_operator_action(request: &Request) -> bool {
     ) {
         return true;
     }
-    matches!(request, Request::FindSession { .. })
-        || matches!(request,
-            Request::Escalate { session, .. }
-            | Request::Checkpoint { session, .. }
-            | Request::Join { session, .. }
-            | Request::JoinAs { session, .. }
-            | Request::Inbox { session, .. }
-            | Request::CatchUp { session, .. }
-            if session == &SessionSelector::default()
-        )
+    matches!(
+        request,
+        Request::FindSession { .. } | Request::HandoffStatus { .. }
+    ) || matches!(request,
+        Request::Escalate { session, .. }
+        | Request::Checkpoint { session, .. }
+        | Request::Join { session, .. }
+        | Request::JoinAs { session, .. }
+        | Request::Inbox { session, .. }
+        | Request::CatchUp { session, .. }
+        if session == &SessionSelector::default()
+    )
 }
 
 /// What only the person does, and what to tell an agent that asks: `None`
@@ -698,6 +701,7 @@ pub(crate) fn person_only(request: &Request) -> Option<&'static str> {
 
 pub(super) fn person_only_in(request: &Request, locale: Locale) -> Option<&'static str> {
     Some(match request {
+        Request::HandoffStatus { .. } => locale.pick("请在本人的终端查看状态。", "Read status from your own terminal."),
         Request::AppointmentDesk {..} => locale.pick("请由 Speaker 在本人的终端或应用中处理。","Use the Speaker’s terminal or app."),
         Request::VerifyHostOperator => {
             "Manage the host service or configuration from your own terminal"
@@ -1368,8 +1372,17 @@ impl Front {
         } else {
             None
         };
-        let approval_target = if let Request::ApproveSession { senator, decision } = &request {
-            match self.primary().pending_hosted_approval(senator).await {
+        let approval_target = if let Request::ApproveSession {
+            senator,
+            decision,
+            notice,
+        } = &request
+        {
+            match self
+                .primary()
+                .pending_hosted_approval(senator, notice.as_ref())
+                .await
+            {
                 Ok(target) => {
                     let subject: String = target
                         .description
@@ -1549,12 +1562,15 @@ impl Front {
             return wrap(self.primary().grant_confirmed(&plan).await);
         }
         if let Some(target) = approval_target {
-            let Request::ApproveSession { decision, .. } = approved.into_request() else {
+            let Request::ApproveSession {
+                decision, notice, ..
+            } = approved.into_request()
+            else {
                 unreachable!("presence request is sealed to its original payload");
             };
             return wrap(
                 self.primary()
-                    .answer_confirmed_hosted_prompt(&target, decision)
+                    .answer_confirmed_hosted_prompt(&target, notice.as_ref(), decision)
                     .await,
             );
         }
@@ -2862,6 +2878,7 @@ mod tests {
             Request::ApproveSession {
                 senator: bare.clone(),
                 decision: crate::approvals::Decision::Allow,
+                notice: None,
             },
             Request::RemoteControl {
                 command: crate::remote::Control::PrepareEnable {

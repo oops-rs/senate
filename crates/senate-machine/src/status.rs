@@ -263,23 +263,24 @@ pub async fn collect_for(
     }
     if let Some(roles) = view.roles.as_mut() {
         use futures::{StreamExt, stream};
-        // One bounded round for all visible committees, even when disconnected.
+        // Mark the entire round first, including jobs the timeout might prevent starting.
+        for chair in &mut roles.chairs {
+            chair.handoffs_unavailable = chair.appointed_authority;
+        }
         let reads = stream::iter(roles.chairs.iter_mut().filter(|c| c.appointed_authority))
             .for_each_concurrent(4, |chair| async move {
-                if let Ok(inbox) = ipc::request::<ipc::InboxReply>(
+                if let Ok(handoffs) = ipc::request(
                     &paths.socket(),
-                    &Request::Inbox {
-                        session: Default::default(),
-                        committee: Some(chair.committee.clone()),
-                        agent: None,
-                        all: false,
+                    &Request::HandoffStatus {
+                        committee: chair.committee.clone(),
                     },
                     Duration::from_millis(500),
                     Duration::from_secs(2),
                 )
                 .await
                 {
-                    chair.handoffs = inbox.handoffs;
+                    chair.handoffs = handoffs;
+                    chair.handoffs_unavailable = false;
                 }
             });
         let _ = tokio::time::timeout(Duration::from_secs(2), reads).await;

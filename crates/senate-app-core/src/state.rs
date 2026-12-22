@@ -306,6 +306,10 @@ pub struct HostedSession {
     /// a Codex or Claude Code permission prompt, not a choice only seen on
     /// the screen.
     pub prompt_answerable: bool,
+    /// Which prompt that is, to send back with the answer, so that it never
+    /// reaches a later one.
+    #[uniffi(default = None)]
+    pub prompt_notice: Option<String>,
     /// Recorded paused (`senate session stop`): resume brings it back
     /// where it was.
     pub paused: bool,
@@ -390,6 +394,11 @@ impl From<&SessionRow> for HostedSession {
             typed_secs_ago: r.typed_secs_ago,
             prompt_tool: r.prompt.as_ref().and_then(|p| p.tool.clone()),
             prompt_since: r.prompt.as_ref().map(|p| p.since.into()),
+            prompt_notice: r
+                .prompt
+                .as_ref()
+                .and_then(|p| p.notice_id.as_ref())
+                .map(ToString::to_string),
             prompt_answerable: r.prompt.as_ref().is_some_and(|p| !p.screen)
                 && matches!(r.runtime, Runtime::Claude | Runtime::Codex),
             paused: r.paused,
@@ -1871,6 +1880,7 @@ pub(crate) mod inbox_fixtures {
             prompt_tool: Some("Bash".to_string()),
             prompt_since: Some(ts(secs)),
             prompt_answerable: true,
+            prompt_notice: None,
             paused: false,
             hibernated: false,
             host_warning: None,

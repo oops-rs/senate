@@ -741,6 +741,7 @@ pub enum Action {
     ApproveSession {
         senator: AliasName,
         decision: Decision,
+        notice: Option<senate_core::EventId>,
     },
     /// Resume a paused hosted session where it was (`senate session
     /// resume`): restored, and pointed at its last checkpoint.
@@ -863,9 +864,15 @@ impl Action {
                 senator,
                 model: Default::default(),
             },
-            Action::ApproveSession { senator, decision } => {
-                Request::ApproveSession { senator, decision }
-            }
+            Action::ApproveSession {
+                senator,
+                decision,
+                notice,
+            } => Request::ApproveSession {
+                senator,
+                decision,
+                notice,
+            },
             Action::ResumeSession { senator } => Request::Resume { senator },
             Action::PauseSession { senator } => Request::Pause {
                 senator,

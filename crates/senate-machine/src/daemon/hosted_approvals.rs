@@ -259,35 +259,34 @@ impl Shared {
         Ok(())
     }
 
-    /// The Claude permission request a hosted session's hook reported and
-    /// no result or typing has settled: its tool and fingerprint.
-    pub(super) fn claude_candidate(
+    /// The Claude request an answer from outside the terminal goes to: the
+    /// only one open, so the only one its screen can show, and the one of
+    /// `notice` when the person answered that. None when none waits.
+    pub(super) fn claude_target(
         &self,
         host_id: &EventId,
         session_id: &str,
-    ) -> Result<Option<ClaudeCandidate>, StoreError> {
-        Ok(self
-            .store
-            .hosted_approval_states()?
+        notice: Option<&EventId>,
+    ) -> Result<Option<ClaudeCandidate>, IpcError> {
+        let states = self.store.hosted_approval_states().map_err(internal)?;
+        let Some((_, state)) = states
             .into_iter()
             .find(|(id, state)| id == host_id && state.session_id == session_id)
-            .and_then(|(_, state)| state.claude))
-    }
-
-    /// Whether the request made at `at` is the only one that can be on the
-    /// screen now.
-    pub(super) fn sole_claude_request(
-        &self,
-        host_id: &EventId,
-        session_id: &str,
-        at: u64,
-    ) -> Result<bool, StoreError> {
-        Ok(self
-            .store
-            .hosted_approval_states()?
-            .into_iter()
-            .find(|(id, state)| id == host_id && state.session_id == session_id)
-            .is_some_and(|(_, state)| state.sole_claude().is_some_and(|c| c.at == at)))
+        else {
+            return Ok(None);
+        };
+        let sole = state.sole_claude().is_some_and(|c| {
+            notice.is_none_or(|id| {
+                state
+                    .notices
+                    .iter()
+                    .any(|n| &n.id == id && n.archive.is_none() && n.prompt == c.fingerprint)
+            })
+        });
+        if state.claude.is_some() && !sole {
+            return Err(self.not_on_screen());
+        }
+        Ok(state.claude)
     }
 
     /// A person answered the prompt from outside the terminal
@@ -307,11 +306,7 @@ impl Shared {
                     candidate.at == answered.at && candidate.fingerprint == answered.fingerprint
                 })
                 .is_some();
-            // With several open, the answer went to whichever was on the
-            // screen. Only what follows can tell.
-            if state.claude_open.len() == 1 {
-                state.claude_open.retain(|open| open.at != answered.at);
-            }
+            state.claude_open.retain(|open| open.at != answered.at);
             let next_request = state.claude.as_ref().map(|candidate| candidate.at);
             let applies = |n: &ApprovalNotice| {
                 !n.screen

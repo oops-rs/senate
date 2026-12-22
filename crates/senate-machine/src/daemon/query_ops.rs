@@ -25,6 +25,23 @@ fn hidden_room(id: &ConferenceId) -> IpcError {
 const CONFERENCE_READ_CAP: usize = 500;
 
 impl Shared {
+    pub(super) async fn handoff_status(
+        &self,
+        committee: &CommitteeId,
+    ) -> Result<Vec<(Seq, senate_core::api::HandoffView)>, IpcError> {
+        if !self.machines.require_appointed.load(Ordering::SeqCst) {
+            return Ok(Vec::new());
+        }
+        self.api
+            .handoff_status(committee, Self::handoff_cutoff())
+            .await
+            .map_err(server_error)
+    }
+
+    fn handoff_cutoff() -> i64 {
+        (chrono::Utc::now() - chrono::TimeDelta::hours(24)).timestamp()
+    }
+
     /// How far the person had seen each of `roots` before they spoke.
     pub(super) fn seen_before(
         &self,
@@ -185,7 +202,7 @@ impl Shared {
             (None, None) => self.agents_on(&committee),
         };
         let page = if self.machines.require_appointed.load(Ordering::SeqCst) {
-            let since = (chrono::Utc::now() - chrono::TimeDelta::hours(24)).timestamp();
+            let since = Self::handoff_cutoff();
             api.inbox_page(
                 &committee,
                 since,

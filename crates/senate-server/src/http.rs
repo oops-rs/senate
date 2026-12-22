@@ -642,25 +642,41 @@ async fn handoff_view(
     })
 }
 
+#[derive(serde::Deserialize)]
+struct InboxQuery {
+    agent: Option<sins::SenatorName>,
+    #[serde(default)]
+    handoffs_only: bool,
+}
+
 async fn handoff_inbox(
     State(state): State<AppState>,
     person: Person,
     caller: CallerCommittee,
     path: Result<Path<String>, PathRejection>,
-    params: Result<Query<ThreadsQuery>, QueryRejection>,
+    params: Result<Query<InboxQuery>, QueryRejection>,
     body: Result<Json<i64>, JsonRejection>,
 ) -> Result<Json<senate_core::api::InboxPage>, ApiFailure> {
     let committee = committee_path(path)?;
     let since = json_body(body)?;
-    let agent = query(params)?.agent;
-    let page = crate::ops::threads(
-        &state,
-        &person,
-        caller.0.as_ref(),
-        committee.clone(),
-        Ok(Default::default()),
-    )
-    .await?;
+    let InboxQuery {
+        agent,
+        handoffs_only,
+    } = query(params)?;
+    // ReadHandoffs checks the same person, committee and caller scope.
+    let mut threads = if handoffs_only {
+        Vec::new()
+    } else {
+        crate::ops::threads(
+            &state,
+            &person,
+            caller.0.as_ref(),
+            committee.clone(),
+            Ok(Default::default()),
+        )
+        .await?
+        .threads
+    };
     use sins::api::HandoffDirection::{Received, Sent};
     let since = chrono::DateTime::from_timestamp(since, 0)
         .ok_or_else(|| ApiFailure::bad_request("invalid handoff time"))?;
@@ -674,7 +690,6 @@ async fn handoff_inbox(
         },
     )
     .await?;
-    let mut threads = page.threads;
     let ordinary: std::collections::BTreeSet<_> = threads
         .iter()
         .filter(|t| t.state != sins::StatusState::Archived)

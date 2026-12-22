@@ -52,12 +52,17 @@ impl Store {
         args: impl rusqlite::Params,
     ) -> Result<Vec<Record>, IpcError> {
         let conn = self.conn();
-        conn.execute_batch("CREATE TABLE IF NOT EXISTS appointments(
+        // The connection lock serializes initialization. Keep unused homes
+        // untouched and only mark the schema ready after all indexes exist.
+        if self.appointment_schema.get().is_none() {
+            conn.execute_batch("CREATE TABLE IF NOT EXISTS appointments(
             id TEXT PRIMARY KEY, pending INTEGER NOT NULL, refused_at INTEGER, record TEXT NOT NULL);
             CREATE INDEX IF NOT EXISTS appointment_pending ON appointments(pending,refused_at);
             CREATE INDEX IF NOT EXISTS appointment_refused ON appointments(refused_at) WHERE refused_at IS NOT NULL;
             CREATE INDEX IF NOT EXISTS appointment_block ON appointments(json_extract(record,'$.requester.id'),refused_at)
              WHERE pending=1 AND refused_at IS NOT NULL;").map_err(IpcError::internal)?;
+            let _ = self.appointment_schema.set(());
+        }
         let mut query = conn.prepare_cached(sql).map_err(IpcError::internal)?;
         let rows = query
             .query_map(args, |r| r.get::<_, String>(0))
@@ -130,4 +135,28 @@ impl Store {
             )
             .unwrap()
     }
+}
+
+#[test]
+fn appointment_schema_is_lazy_and_retries_after_failure() -> anyhow::Result<()> {
+    let store = Store::in_memory()?;
+    assert!(!store.has_appointment_table());
+    store.conn().execute_batch("PRAGMA query_only = ON")?;
+    assert!(store.active_appointments().is_err());
+    assert!(!store.has_appointment_table());
+    store.conn().execute_batch("PRAGMA query_only = OFF")?;
+    assert!(store.active_appointments()?.is_empty());
+    assert!(store.has_appointment_table());
+    // A second list must not try to recreate the index.
+    store
+        .conn()
+        .execute_batch("DROP INDEX appointment_pending")?;
+    assert!(store.active_appointments()?.is_empty());
+    assert!(
+        !store
+            .conn()
+            .prepare("SELECT 1 FROM sqlite_master WHERE name='appointment_pending'")?
+            .exists([])?
+    );
+    Ok(())
 }

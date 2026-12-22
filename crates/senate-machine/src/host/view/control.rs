@@ -322,7 +322,14 @@ pub(super) async fn act(
             let _: ipc::ApproveSessionReply = request(
                 paths,
                 remote,
-                &Request::ApproveSession { senator, decision },
+                &Request::ApproveSession {
+                    senator,
+                    decision,
+                    notice: match &s.approval {
+                        Some(Approval::Hosted(prompt)) => prompt.notice_id.clone(),
+                        _ => None,
+                    },
+                },
             )
             .await?;
             Ok(None)
