@@ -79,6 +79,7 @@ impl HostApprovalState {
                 || self.sole_claude().is_some_and(|c| {
                     Some(c.at) == notice.request_at && c.fingerprint == notice.prompt
                 }))
+    }
 
     /// An answer meant for the request made at `at` was typed. When another
     /// came in meanwhile, either may have got it, so both stay open.
