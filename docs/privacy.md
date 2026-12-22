@@ -4,6 +4,17 @@ Senate keeps everything on your machine by default. It has **no telemetry, produ
 
 This page lists every network endpoint Senate itself can contact. Each one happens only because of something you ran or configured. Your coding agents (Claude Code, Codex, agy) contact their own providers as they always do; Senate does not change that.
 
+## Outside handover
+
+The local socket accepts a claimed name, operation key, secretary and goal.
+A paired node uses its existing authenticated connection to the control
+plane, which supplies the machine identity. No additional endpoint is opened.
+The desk keeps the goal, receipt and results. The appointed secretary receives
+the goal and writes accepted work and reports to team history. Programs under
+the same account on the originating machine can look up results by claimed
+name and key even after grants end. Keep sensitive information out of reports.
+Command lines, shell history and an agent's transcript may retain inputs.
+
 ## Conference creation and invitation delivery
 
 The CLI and MCP send the room request to the configured Senate through the daemon. The server receives `PUT /v1/conferences/by-key/{key}` and retains the key and request with the room. Use random keys without personal or confidential data. The key can appear in command history, stderr, tool results and HTTP access logs. It grants no access. The legacy `POST /v1/conferences` remains available to older clients and creates a separate room on every call.

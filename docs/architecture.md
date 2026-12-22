@@ -270,101 +270,88 @@ independent enforcement before use outside isolated fixtures.
 
 #### Handing a goal to a personal secretary
 
-Personal dispatch must be enabled. The source list defaults to empty, including
-for old batches. On the control plane, add one `--source MACHINE,SESSION` per
-outside session to `senate personal issue --line …`. Use the exact registered
-primary name. Check the machine and folder beside it in the confirmation.
-Each listed source may hand work to the secretaries covered by that batch.
-This grants no team access and consumes no dispatch slot.
+Outside intake defaults to off. On the control plane use `senate personal issue`
+with the usual grant lines and one `--outside MACHINE` per allowed machine.
+This includes the local machine only when explicitly named. Check the machine
+and secretary in the confirmation. The grant lines still specify the project
+committees, chairs, quotas and expiry. Intake has no committee.
 
-From a registered outside Claude session, use
-`senate handover --secretary codex-secretary --key ticket-42 'Review the patch'`.
-MCP clients can call
-`handover(secretary="codex-secretary", key="ticket-42", goal="Review the patch")`.
-Outside Codex sessions require MCP. Keys must contain a non-whitespace
-character and at most 128 Unicode scalar values. Control characters are
-forbidden. Each goal can use up to 8192 bytes. Each machine and session
-pair can have up to 16 outstanding decisions.
-The source committee must be public and the intended audience must be able to
-see the goal and all public reports. Keep private data out of them.
+Any program under your account on an allowed machine can submit under
+any claimed name and look up results using that name and key. Senate refuses
+known hosted callers to keep its own workers and secretaries from feeding
+themselves goals, but allows unknown scopes and does not protect against
+other programs on the account. A name conveys no identity or authority.
+A local program can impersonate a caller, preempt a key, read a guessed
+result, or fill the 16 open places per machine and secretary. An accepted
+goal can consume work within confirmed limits. Use distinct keys and keep
+confidential data out of externally readable results.
 
-The JSON receipt identifies the created question by committee, thread, event
-and digest. An unknown result calls for looking up that operation by repeating
-the same inputs, including the key. A changed target or goal conflicts.
-An unsupported peer cannot fall back to an ordinary question.
-If the node already knows the control plane is offline, it reports that the
-handover was never sent. A lost reply after sending means the outcome is
-unknown. Neither case queues a new operation. Retry with the same inputs.
-A hosted session cannot act as a source or acquire a thread claim through
-the source check.
-Read the original thread for delivery, acceptance or refusal, dispatch roots,
-ended grants and reports. A secretary's answer leaves requester acceptance
-to the requester. No message approves a proposal, grant, quota increase,
-merge, push, release or deployment.
+```sh
+senate handover --name editor --secretary codex-secretary --key ticket-42 'Review the patch'
+senate handover-result --name editor --key ticket-42
+```
 
-The hosted secretary receives a private reminder with a digest and source
-thread, including after waking. Read the original goal and check it before
-calling `secretary_work` with `action="accept_handover"` or
-`action="refuse_handover"`, `committee`, `thread`, `digest` and a refusal
-reason in `text` when refusing. Retrying completes the same decision.
-The desk checks the immutable source attribution, target, digest, appointment
-and registered grants. Acceptance creates one linked team item.
-The original batch must still cover an undecided goal. The existing reminder
-pass closes expired or revoked goals, even after delivery or an interrupted
-acceptance, and records one ended answer on the original public thread.
-A later batch cannot revive them. For a completed acceptance a later batch
-can fund dispatch if it also names the source.
-The kernel's grant list is a snapshot. Dispatch still needs its own current
-grant from a batch naming the source, a free slot and a fresh permit for execution.
-Use the returned item with `action="dispatch"`. For a public update use
-`action="report_handover"` with the same committee, thread and digest, a
-stable ULID in `id`, `state` of `progress`, `blocked` or `answered`, and
-`text` giving public roots, conference ID, blockers or evidence. Keep team
-records and grant receipts private. Reuse the change ID only for identical text
-and state. Revocation keeps the existing thread and ends new work under the grant.
+A plain `senate mcp` client can call
+`handover(name="editor", secretary="codex-secretary", key="ticket-42", goal="Review the patch")`
+and `handover_result(name="editor", key="ticket-42")` without joining a committee.
+The goal can contain up to 8192 UTF-8 bytes. The key and claimed name use
+1–128 Unicode scalar values, excluding controls and all-blank strings.
+Two callers on one machine using the same name and key share one operation.
+Identical submissions return the original creation receipt. Changing the
+secretary or goal conflicts. Keep the name and key across restarts.
+An offline node queues nothing. After a lost reply the outcome is unknown
+(CLI exit 6). Look up the operation or repeat the same inputs on that machine.
+Older peers refuse unsupported requests without sending an ordinary question.
 
-After natural expiry of the original batch, the same currently appointed
-secretary can still report on a completed acceptance, including after
-dismissal and reappointment. Until expiry, a live grant in that batch is
-required. Revoking any line of the batch blocks reports, even after expiry.
-Reporting adds no team entry, grant slot or dispatch root.
+The desk stores the operation, goal, digest and original batch in its registry.
+`senate personal view` includes open and refused goals. No committee message or
+seat is created. A private reminder presents the claimed name, machine and
+untrusted goal. The secretary reviews it and calls `secretary_work` with
+`action="accept_handover"` or `action="refuse_handover"`, the `operation` and
+`digest`, and a refusal reason in `text` when declining. The original grant
+batch must still cover this machine and secretary. The reminder pass ends
+undecided work once that coverage ends. A later batch cannot revive it.
 
-On a paired machine the node daemon verifies the session. The control plane
-authenticates the node and trusts it for the session and committee on that
-machine. It checks the exact machine and session against the person's grants.
-There is no personal desk HTTP route. The source uses the existing node link.
+Acceptance creates one team item under the secretary's name with the
+operation ID. Stable note IDs let an interrupted acceptance finish on retry.
+If the original batch ends while acceptance is incomplete, the desk closes
+the goal and tries once to annotate and archive any partial item as the same
+secretary. Dismissal or a failed write can leave the item visible, but only
+the desk determines acceptance and the item cannot be dispatched.
 
-Codex supplies both thread IDs in MCP metadata. They must agree. The daemon
-requires a live registered runtime as the helper's direct parent and binds
-one live helper process instance to one thread in memory. A single shell
-command can replace the shell. **Any process started under the runtime can
-pass as a thread whose real helper is not running or has not yet spoken.**
-Two clients on one thread are indistinguishable. This residual risk still
-awaits human acceptance. Leave the source list empty until then.
+Acceptance uses no slot. Each dispatch requires a current grant whose batch
+names the machine, a free slot and an execution permit. Existing person-only
+approvals still apply. A later matching batch may fund an accepted item.
 
-If another helper holds the thread, close the conflicting helper, keep one
-Senate MCP entry and restart the conversation. Setup maintains
-`mcp_servers.senate` and preserves unrelated names. `senate doctor` can
-warn about duplicate enabled Senate commands in the Codex config it reads.
-Check separately for a plugin that also starts Senate.
+To share results, use `action="report_handover"` with the operation and digest,
+a stable ULID in `id`, `state` of `progress`, `blocked` or `answered`, and
+`text` of up to 8192 UTF-8 bytes. Reuse an ID only for identical content.
+The secretary writes the report to the item. The desk returns only the receipt
+and typed status history, including published evidence. Prior results stay
+readable after expiry or revocation. Any revoked line in the original batch
+blocks reports. Before expiry the original batch needs a live grant. After
+natural expiry the same currently appointed acceptor may report, even after
+dismissal and reappointment. Reporting grants no execution rights.
 
-#### 外部会话交办
+#### 外部程序交办
 
-默认不允许任何会话交办。在控制面使用 `senate personal issue` 时可重复指定
-`--source 机器名,会话主名`，确认前核对机器、会话和目录。共享 Codex 只能通过
-MCP 交办。同一运行时下启动的进程能冒充尚未发言或助手未运行的会话，
-此风险仍待本人接受。请保持来源列表为空。如提示助手冲突，检查插件和
-Codex 配置，仅保留一个 Senate MCP 入口并重启对话。
+默认关闭。在控制面用 `senate personal issue` 时可重复指定 `--outside 机器名`。
+确认时核对机器、秘书和各项授权。该机器上同一账户下的程序都能用任意自称发起交办，
+按自称和键查询结果，或占满每台机器对每位秘书的 16 个待处理名额。
+为防托管秘书和工作人员自行交办，系统拒绝已知托管范围的调用，范围未知时允许，
+不能防范同一账户下的其他程序。无需加入委员会或提供客户端元数据。
 
-用 `handover` 发送目标。操作键不能全为空白，最多 128 个 Unicode 标量值，不含控制字符。
-控制面已离线时不发送也不排队。若发送后失去响应，结果未知，请用原键和内容核对。
-回执只表示已创建。原批次结束后未接手的目标会关闭，新授权不能恢复旧目标。
-在原公开线程查看送达、接手、拒绝、派单、结果与证据。秘书核对原文和摘要后用
-`secretary_work` 的 `accept_handover`、`refuse_handover` 或
-`report_handover` 操作。接手不消耗额度，派单另验本人授权和执行许可。
-消息本身不能批准敏感操作。撤权后保留原记录。
-原批次自然到期后，已接手的秘书只要当前在任，即使曾被免职再任命，也可回报结果。
-批次中任何一项被撤销都不可再回报。回报不授予派单权限。
+用 `handover` 发送目标，用 `handover_result` 查询。目标最多 8192 字节。
+自称和键各最多 128 个 Unicode 标量值，不含控制字符且不能全为空白。
+同一机器、自称和键对应同一操作，改变目标或秘书会冲突。结果未知时用原参数核对。
+交办不创建公开问题。本人可用 `senate personal view` 查看待处理和已拒绝的目标。
+秘书核对目标后用 `secretary_work` 的 `accept_handover` 或 `refuse_handover` 操作，
+提供 `operation` 和 `digest`，拒绝时在 `text` 说明原因。接手后创建团队事项。
+若接手中断且原批次已结束，系统先结束交办，再以原秘书身份尝试一次备注和归档。
+秘书被免职或写入失败时，事项可能保留，但交办仍未接手，不能派单。
+用 `report_handover` 记录可对外分享的结果，普通团队笔记不对外提供。
+接手不占额度，派单另验当前授权和执行许可。原批次自然到期后，当前在任的原接手秘书
+即使曾被免职再任命也可回报。撤销其中任何一项都会阻止回报，已有结果仍可查询。
 
 #### Replies to personal dispatches
 
