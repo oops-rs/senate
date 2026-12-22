@@ -700,8 +700,7 @@ mod tests {
         let review = Request::PersonalHandover {
             session: session.clone(),
             review: senate_core::handover::Review {
-                committee: committee.clone(),
-                thread: Seq(1),
+                operation: EventId::new(),
                 digest: "0".repeat(64),
                 action: senate_core::handover::Decision::Accept,
             },

@@ -740,7 +740,6 @@ pub(crate) struct Shared {
     resyncs: watch::Sender<u64>,
     /// A manual rebind waits for pushes and hooks using the previous seat to finish.
     session_bindings: RwLock<()>,
-    handover_helpers: Mutex<Vec<(kernel_process::BoundProcess, String)>>,
     sleep_gates: hibernation::Gates,
     hosts: hosts::Launches,
     worktree_lifecycle: RwLock<()>,
@@ -1739,7 +1738,6 @@ impl Shared {
             generation: RwLock::new(0),
             resyncs,
             session_bindings: RwLock::new(()),
-            handover_helpers: Mutex::default(),
             sleep_gates: Default::default(),
             hosts: hosts::Launches::default(),
             worktree_lifecycle: RwLock::new(()),

@@ -339,7 +339,6 @@ fn trust_exact_hooks(doc: &mut DocumentMut, exe: &str, path: &Path) -> anyhow::R
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CodexPlan {
-    pub(crate) duplicate_mcp: bool,
     pub path: PathBuf,
     pub existed: bool,
     pub after: String,
@@ -393,36 +392,11 @@ pub fn plan(path: &Path, exe: &str) -> anyhow::Result<CodexPlan> {
             path.display()
         )
     })?;
-    // Check the original, before merge adds a proposed canonical entry.
-    let duplicate_mcp = doc
-        .get("mcp_servers")
-        .and_then(Item::as_table_like)
-        .is_some_and(|servers| {
-            servers
-                .iter()
-                .filter(|(_, entry)| {
-                    entry.get("enabled").and_then(Item::as_bool) != Some(false)
-                        && entry
-                            .get("command")
-                            .and_then(Item::as_str)
-                            .is_some_and(super::senate_name)
-                        && entry
-                            .get("args")
-                            .and_then(Item::as_array)
-                            .and_then(|args| args.get(0))
-                            .and_then(Value::as_str)
-                            == Some("mcp")
-                })
-                .take(2)
-                .count()
-                == 2
-        });
     let mut changes = merge(&mut doc, exe).map_err(anyhow::Error::msg)?;
     let trusts = trust_exact_hooks(&mut doc, exe, &std::path::absolute(path)?)?;
     let trust_changed = !trusts.is_empty();
     changes.extend(trusts);
     Ok(CodexPlan {
-        duplicate_mcp,
         path: path.to_path_buf(),
         existed,
         trust_changed,

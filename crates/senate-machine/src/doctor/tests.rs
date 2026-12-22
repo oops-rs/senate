@@ -1327,25 +1327,3 @@ fn doctor_flags_an_exact_but_disabled_agy_server() {
     assert!(agy.found.contains("mcpServers.senate"));
     assert!(agy.fix.is_none());
 }
-
-#[test]
-fn duplicate_codex_helpers_can_block_handover() {
-    let tmp = tempfile::tempdir().unwrap();
-    let opts = options(tmp.path());
-    installed(&opts);
-    let path = opts.codex_config.as_ref().unwrap();
-    let original = std::fs::read_to_string(path).unwrap();
-    let extra = "\n[mcp_servers.old_senate]\ncommand = 'senate'\nargs = ['mcp']\n";
-    std::fs::write(path, format!("{original}{extra}")).unwrap();
-    let checks = install_checks(&opts, EN);
-    assert_eq!(
-        by_id(&checks, "install.codex.duplicate").status,
-        Status::Warn
-    );
-    std::fs::write(path, format!("{original}{extra}enabled=false\n")).unwrap();
-    assert!(
-        !install_checks(&opts, EN)
-            .iter()
-            .any(|c| c.id == "install.codex.duplicate")
-    );
-}

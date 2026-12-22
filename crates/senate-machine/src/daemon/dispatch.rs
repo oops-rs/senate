@@ -174,7 +174,7 @@ impl Shared {
                 on_heap(|| self.on_set_secretary_session(target_session, senator, principal, appointed)).await,
             ),
             Request::Desk { set } => wrap(on_heap(|| self.on_desk(set)).await),
-            Request::Handover { .. }
+            Request::OutsideHandover { .. } | Request::HandoverResult { .. }
             | Request::PersonalDispatch { .. }
             | Request::PersonalHandover { .. }
             | Request::PersonalGrants { .. } =>
@@ -1287,7 +1287,8 @@ pub(super) async fn serve_connection(
                 } else if fixture
                     || matches!(
                         decoded,
-                        Ok(Request::Handover { .. }
+                        Ok(Request::OutsideHandover { .. }
+                            | Request::HandoverResult { .. }
                             | Request::PersonalDispatch { .. }
                             | Request::PersonalHandover { .. }
                             | Request::PersonalGrants { .. }
@@ -1360,9 +1361,24 @@ pub(super) async fn serve_connection(
                     Ok(request @ (Request::PersonalDispatch { .. } | Request::PersonalHandover { .. } | Request::PersonalGrants { .. })) =>
                         (wrap(on_heap(|| shared.personal_work(session_peer, request)).await), false),
                     Ok(_) if let Some(error) = identity_refusal => (Reply::err(error), false),
-                    Ok(Request::Handover { metadata, session, goal, verified: None }) if !remote_operator && same_owner =>
-                        (on_heap(|| shared.send_handover(session_peer, session, metadata, goal)).await, false),
-                    Ok(Request::Handover { .. }) => (Reply::err(IpcError::bad_request("Handover requires a local session / 交办需要本机会话")), false),
+                    Ok(request @ (Request::OutsideHandover { .. } | Request::HandoverResult { .. })) => {
+                        // Exclude known hosted scopes. An unknown scope says nothing
+                        // about the claimed name or the caller's right to approve.
+                        #[cfg(target_os = "macos")]
+                        let hosted = shared.scope.as_ref().is_some_and(|scope| {
+                            peer.is_some_and(|pid| scope.contains_process(pid))
+                        });
+                        #[cfg(target_os = "linux")]
+                        let hosted = linux_peer.as_ref().and_then(crate::linux_scope::Peer::classify)
+                            .is_some_and(|(_, hosted)| hosted);
+                        #[cfg(windows)]
+                        let hosted = shared.scope.as_ref().is_some_and(|scope| {
+                            peer.is_some_and(|pid| scope.contains_process(pid).unwrap_or(false))
+                        });
+                        #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
+                        let hosted = false;
+                        (on_heap(|| shared.outside(request, same_owner && !remote_operator, hosted)).await, false)
+                    }
                     Ok(Request::Personal(_)) if remote_operator || !same_owner => (Reply::err(approval_guard::behind_ssh_refusal()), false),
                     Ok(request)
                         if shared.user_presence_auth

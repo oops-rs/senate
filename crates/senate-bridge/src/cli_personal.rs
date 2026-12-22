@@ -62,6 +62,28 @@ pub(super) fn run(cmd: PersonalCmd) -> anyhow::Result<()> {
         PersonalCmd::View => PersonalRequest::View,
         PersonalCmd::Revoke { grant } => PersonalRequest::Revoke { grant },
     };
+    if matches!(action, PersonalRequest::View) {
+        let (lines, goals): (Vec<GrantReceipt>, Vec<senate_core::handover::Intake>) =
+            runtime(false)?.block_on(daemon_call(&paths, &Request::Personal(action)))?;
+        print!("{}", history(&lines, locale));
+        for row in goals {
+            let h = row.handover;
+            println!(
+                "{} · {} · {} {:?} · {} → {} · {:?} · {:?}",
+                row.operation,
+                locale.pick("交办", "Handover"),
+                locale.pick("自称", "Claimed name"),
+                h.source.name,
+                h.source.machine,
+                h.secretary,
+                h.goal,
+                row.refusal
+                    .as_deref()
+                    .unwrap_or(locale.pick("待处理", "Open"))
+            );
+        }
+        return Ok(());
+    }
     let issuing = matches!(
         action,
         PersonalRequest::Issue { .. } | PersonalRequest::Resume { .. }

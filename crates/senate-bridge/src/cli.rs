@@ -194,14 +194,23 @@ enum Cmd {
     Secretary(cli_secretary::PromptArgs),
     #[command(about = cli_help::locale().pick("向秘书交办目标，不授予执行权。", "Hand one goal to a secretary without execution rights."))]
     Handover {
+        #[arg(long,help=cli_help::locale().pick("自称，未经验证。","Claimed name, unverified."))]
+        name: String,
         #[arg(long, help = cli_help::locale().pick("已任命的秘书会话主名。", "Primary session name of the appointed secretary."))]
         secretary: senate_core::SenatorName,
         #[arg(long, help = cli_help::locale().pick("操作键，最多 128 个 Unicode 标量值，不含控制字符。结果未知时用原键和内容核对。", "Operation key, up to 128 Unicode scalar values without controls. Retry unknown outcomes with identical inputs."))]
         key: String,
-        #[arg(help = cli_help::locale().pick("公开线程中的目标，最多 8192 字节。Codex 请使用 MCP。", "Goal for the public thread, up to 8192 bytes. Codex requires MCP."))]
+        #[arg(help = cli_help::locale().pick("目标，最多 8192 字节。", "Goal, up to 8192 bytes."))]
         goal: String,
     },
 
+    #[command(about=cli_help::locale().pick("按自称和键读取本机交办结果。","Read a handover result on this machine by claimed name and key."))]
+    HandoverResult {
+        #[arg(long)]
+        name: String,
+        #[arg(long)]
+        key: String,
+    },
     /// Check for a newer Senate release and install it.
     ///
     /// Reads the latest release (or the one --version names) from GitHub,
@@ -984,33 +993,37 @@ fn run(command: Cmd, output: Output) -> anyhow::Result<()> {
         Cmd::Hook { .. } => Ok(()),
         Cmd::Watch(args) => run_watch(args, output),
         Cmd::Handover {
+            name,
             secretary,
             key,
             goal,
         } => {
             let paths = Paths::from_env()?;
             let receipt: senate_core::handover::HandoverReceipt =
-                runtime(false)?.block_on(async {
-                    let session = ipc::caller_selector(&paths.socket()).await?;
-                    ipc::request_handover(
-                        &paths.socket(),
-                        &Request::Handover {
-                            metadata: false,
-                            session,
-                            verified: None,
-                            goal: senate_core::handover::Goal {
-                                secretary,
-                                key,
-                                goal,
-                            },
+                runtime(false)?.block_on(ipc::request_handover(
+                    &paths.socket(),
+                    &Request::OutsideHandover {
+                        name,
+                        goal: senate_core::handover::Goal {
+                            secretary,
+                            key,
+                            goal,
                         },
-                        Duration::from_secs(20),
-                        1,
-                        cli_locale(),
-                    )
-                    .await
-                })?;
+                    },
+                    Duration::from_secs(20),
+                    1,
+                    cli_locale(),
+                ))?;
             print_json(&receipt)
+        }
+        Cmd::HandoverResult { name, key } => {
+            let result: senate_core::handover::HandoverResult = runtime(false)?
+                .block_on(daemon_call(
+                    &Paths::from_env()?,
+                    &Request::HandoverResult { name, key },
+                ))
+                .map_err(|e| anyhow::anyhow!(senate_core::handover::describe_error(e)))?;
+            print_json(&result)
         }
         Cmd::Secretary(args) => cli_secretary::run_prompt(args, output),
         Cmd::Context {

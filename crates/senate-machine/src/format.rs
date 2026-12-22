@@ -854,33 +854,7 @@ pub fn dated_header(event: &Event, locale: Locale) -> String {
 /// One event as a search hit: [`dated_header`] and the fenced `body`. No
 /// footer: a hit is something to read, not a prompt to reply.
 pub fn render_hit(event: &Event, body: &str, locale: Locale) -> String {
-    let mut out = format!("{}\n{}", dated_header(event, locale), fence(body));
-    if let Some(extra) = handover_label(event, locale) {
-        out.push('\n');
-        out.push_str(&extra)
-    }
-    out
-}
-
-// Labels are informational. Only the desk can validate a handover.
-fn handover_label(event: &Event, l: Locale) -> Option<String> {
-    use senate_core::handover::{Handover, HandoverStatus, ROOT, STATUS};
-    if event.kind == Kind::Question && event.thread.is_none() {
-        let h: Handover = serde_json::from_value(event.meta.get(ROOT)?.clone()).ok()?;
-        if h.digest.len() != 64 || !h.digest.bytes().all(|b| b.is_ascii_hexdigit()) {
-            return None;
-        }
-        return Some(l.pick(format!("↳ 交办，不授予执行权。请核对原文，再用 secretary_work 接手或拒绝。摘要 {}",h.digest),format!("↳ Handover, no execution rights. Check the goal before secretary_work accept_handover or refuse_handover. Digest {}",h.digest)));
-    }
-    if event.kind == Kind::Answer && event.thread.is_some() {
-        let s: HandoverStatus = serde_json::from_value(event.meta.get(STATUS)?.clone()).ok()?;
-        return Some(format!(
-            "↳ {} {}",
-            l.pick("交办状态", "Handover status"),
-            serde_json::to_string(&s.state).ok()?
-        ));
-    }
-    None
+    format!("{}\n{}", dated_header(event, locale), fence(body))
 }
 
 /// Where `answer(thread=…)` sends a reply to `event`: the principal of a
@@ -1066,9 +1040,6 @@ pub fn footer(event: &Event, me: &Reader, locale: Locale) -> Option<String> {
         );
     }
     let root = event.thread.unwrap_or(event.seq);
-    if let Some(label) = handover_label(event, locale) {
-        return Some(label);
-    }
     let answer = format!("mcp__senate__answer(thread={root})");
     let back = posted_back(event, locale);
     if event.kind == Kind::Question && event.source.as_ref().is_some_and(|s| s.sender_is_bot) {

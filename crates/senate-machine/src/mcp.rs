@@ -307,7 +307,15 @@ fn filing_next(result: &ipc::FilingResult, attempt: &str, locale: Locale) -> Str
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 #[schemars(crate = "rmcp::schemars")]
 #[serde(deny_unknown_fields)]
+pub struct ResultParams {
+    pub name: String,
+    pub key: String,
+}
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[schemars(crate = "rmcp::schemars")]
+#[serde(deny_unknown_fields)]
 pub struct HandoverParams {
+    pub name: String,
     pub secretary: String,
     /// Up to 128 Unicode scalar values without controls. 最多 128 个 Unicode 标量值，不含控制字符。
     pub key: String,
@@ -1694,7 +1702,6 @@ pub struct SenateMcp {
     locale: Locale,
     runtime: Runtime,
     legacy_discovery: bool,
-    handover_metadata: bool,
     tool_router: ToolRouter<Self>,
 }
 
@@ -2326,7 +2333,6 @@ impl SenateMcp {
             locale: Locale::default(),
             runtime: Runtime::Claude,
             legacy_discovery: false,
-            handover_metadata: false,
             tool_router: Self::tool_router(),
         }
     }
@@ -2432,7 +2438,7 @@ impl SenateMcp {
     async fn call_appending<T: DeserializeOwned>(&self, request: &Request) -> Result<T, String> {
         if matches!(
             request,
-            Request::Handover { .. } | Request::PersonalHandover { .. }
+            Request::OutsideHandover { .. } | Request::PersonalHandover { .. }
         ) {
             return ipc::request_handover(
                 &self.daemon_socket,
@@ -2586,15 +2592,13 @@ impl SenateMcp {
 
     #[tool(
         name = "handover",
-        description = "Send one goal to an appointed secretary. No execution authority. For an unknown result repeat the identical key and goal. 交办一个目标，不授予执行权。结果未知时用原键和内容重试。"
+        description = "Send one goal to an appointed secretary. No execution authority. For an unknown result repeat the identical name, key and goal. 交办一个目标，不授予执行权。结果未知时用原键和内容重试。"
     )]
     async fn handover(&self, params: Parameters<HandoverParams>) -> Result<String, String> {
         let p = params.0;
         let receipt: senate_core::handover::HandoverReceipt = self
-            .call_appending(&Request::Handover {
-                metadata: self.handover_metadata,
-                session: self.selector.clone(),
-                verified: None,
+            .call_appending(&Request::OutsideHandover {
+                name: p.name,
                 goal: senate_core::handover::Goal {
                     secretary: parse_senator(&p.secretary)?,
                     key: p.key,
@@ -2603,6 +2607,21 @@ impl SenateMcp {
             })
             .await?;
         serde_json::to_string_pretty(&receipt).map_err(|e| e.to_string())
+    }
+    #[tool(
+        name = "handover_result",
+        description = "Read the receipt and public results by claimed name and key on this machine. 本机按自称和键读取交办回执和结果。"
+    )]
+    async fn handover_result(&self, params: Parameters<ResultParams>) -> Result<String, String> {
+        let p = params.0;
+        let result: senate_core::handover::HandoverResult = self
+            .call(&Request::HandoverResult {
+                name: p.name,
+                key: p.key,
+            })
+            .await
+            .map_err(|e| senate_core::handover::describe_error(describe(e, self.locale)))?;
+        serde_json::to_string_pretty(&result).map_err(|e| e.to_string())
     }
     #[tool(name = "ask", description = ASK)]
     async fn ask(&self, params: Parameters<AskParams>) -> Result<String, String> {
@@ -5199,33 +5218,6 @@ pub fn codex_thread(meta: &serde_json::Map<String, serde_json::Value>) -> Option
         .map(str::to_owned)
 }
 
-fn handover_metadata(meta: &serde_json::Map<String, serde_json::Value>) -> bool {
-    meta.contains_key("threadId")
-        && meta
-            .get("x-codex-turn-metadata")
-            .and_then(|v| v.get("thread_id"))
-            .is_some()
-        && codex_thread(meta).is_some()
-}
-#[test]
-fn handover_requires_both_matching_codex_ids() {
-    use serde_json::json;
-    for (value, expected) in [
-        (json!({}), false),
-        (json!({"threadId":"a"}), false),
-        (json!({"x-codex-turn-metadata":{"thread_id":"a"}}), false),
-        (
-            json!({"threadId":"a","x-codex-turn-metadata":{"thread_id":"b"}}),
-            false,
-        ),
-        (
-            json!({"threadId":"a","x-codex-turn-metadata":{"thread_id":"a"}}),
-            true,
-        ),
-    ] {
-        assert_eq!(value.as_object().is_some_and(handover_metadata), expected);
-    }
-}
 /// agy advertises the root conversation even for a call from a subagent;
 /// fall back to `conversation_id` if a call carries only that key.
 fn agy_session_from_meta(meta: &serde_json::Map<String, serde_json::Value>) -> Option<String> {
@@ -5266,7 +5258,6 @@ impl SenateMcp {
         };
         let mut this = self.clone();
         this.runtime = runtime;
-        this.handover_metadata = runtime == Runtime::Codex && handover_metadata(&context.meta);
         this.selector = SessionSelector {
             session_id,
             claude_pid: None,
@@ -5295,15 +5286,12 @@ impl ServerHandler for SenateMcp {
         request: rmcp::model::CallToolRequestParams,
         context: RequestContext<RoleServer>,
     ) -> Result<rmcp::model::CallToolResponse, McpError> {
+        if matches!(request.name.as_ref(), "handover" | "handover_result") {
+            let call = rmcp::handler::server::tool::ToolCallContext::new(self, request, context);
+            return self.tool_router.call(call).await;
+        }
         let scoped = self.resolve_for_request(&context).await;
         let this = scoped.as_ref().unwrap_or(self);
-        if request.name == "handover" && this.runtime == Runtime::Codex && !this.handover_metadata {
-            let message=this.locale.pick("无法确定当前对话。请恢复原对话并通过 MCP 重试。","Cannot tell which conversation this is. Resume the original conversation and retry through MCP.");
-            return Ok(
-                rmcp::model::CallToolResult::error(vec![rmcp::model::ContentBlock::text(message)])
-                    .into(),
-            );
-        }
         if (this.runtime == Runtime::Agy && this.selector.session_id.is_none())
             || this.selector == SessionSelector::default()
             || (this.runtime == Runtime::Claude
@@ -7445,6 +7433,7 @@ mod tests {
                 "duty",
                 "escalate",
                 "handover",
+                "handover_result",
                 "inbox",
                 "join",
                 "joint",

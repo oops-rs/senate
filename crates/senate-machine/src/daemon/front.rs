@@ -1353,7 +1353,6 @@ macro_rules! request_selector {
             | Request::Checkpoint { session, .. }
             | Request::Send { session, .. }
             | Request::Secretaries { session, .. }
-            | Request::Handover { session, .. }
             | Request::PersonalDispatch { session, .. }
             | Request::PersonalHandover { session, .. }
             | Request::PersonalGrants { session, .. }
@@ -1490,6 +1489,8 @@ macro_rules! request_selector {
             | Request::DeskApproveBatch { .. }
             | Request::RecordDecision { .. }
             | Request::BatchGrant { .. }
+            | Request::OutsideHandover { .. }
+            | Request::HandoverResult { .. }
             | Request::Personal(_)
             | Request::BatchRevoke { .. }
             | Request::SeatGrant { .. }

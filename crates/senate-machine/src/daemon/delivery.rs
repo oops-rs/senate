@@ -1235,8 +1235,7 @@ impl Shared {
             Request::Checkpoint { session, .. } => ("checkpoint", session),
             Request::Send { session, .. } => ("send", session),
             Request::Secretaries { session, .. } => ("secretaries", session),
-            Request::Handover { session, .. }
-            | Request::PersonalDispatch { session, .. }
+            Request::PersonalDispatch { session, .. }
             | Request::PersonalHandover { session, .. }
             | Request::PersonalGrants { session, .. }
             | Request::SecretaryWork { session, .. } => ("secretary_work", session),

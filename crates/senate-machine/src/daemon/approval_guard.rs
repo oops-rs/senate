@@ -570,7 +570,8 @@ pub(crate) fn request_effect(request: &Request) -> RequestEffect {
         | Request::ChairCover { .. }
         | Request::SecretaryCover { .. }
         | Request::ChairEscalate { .. }
-        | Request::Handover { .. }
+        | Request::OutsideHandover { .. }
+        | Request::HandoverResult { .. }
         | Request::PersonalDispatch { .. }
         | Request::PersonalHandover { .. }
         | Request::PersonalGrants { .. }
@@ -896,7 +897,6 @@ pub(super) fn missing_session_code(request: &Request) -> &'static str {
         request,
         Request::PersonalHandover { .. }
             | Request::PersonalGrants { .. }
-            | Request::Handover { .. }
             | Request::PersonalDispatch { .. }
             | Request::Spawn { .. }
             | Request::Restore { .. }
@@ -1182,6 +1182,7 @@ impl Front {
             .await
         {
             Ok(()) => match request {
+                Request::Personal(ipc::PersonalRequest::View) => wrap(self.personal_view().await),
                 Request::Personal(action) => wrap(self.personal(action).await),
                 _ => self.dispatch(request).await,
             },

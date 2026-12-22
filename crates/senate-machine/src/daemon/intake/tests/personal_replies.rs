@@ -69,14 +69,14 @@ async fn hibernation_case(handover: bool) -> anyhow::Result<()> {
     let alice: Name = "alice".parse()?;
     let source = senate_core::handover::HandoverSource {
         machine: "laptop".into(),
-        session: "codex-external".parse()?,
+        name: "outside".into(),
     };
     let roster = RosterConfig {
         speaker: Some("senator::alice".parse().unwrap()),
         secretaries: Default::default(),
         execution_proxies: Default::default(),
         principals: vec![Principal::new(alice.clone())],
-        agents: [actor.clone(), chair.clone(), source.session.clone()]
+        agents: [actor.clone(), chair.clone(), "codex-external".parse()?]
             .map(|agent| SeatedAgent::new(agent, alice.clone()))
             .into(),
     };
@@ -173,7 +173,7 @@ async fn hibernation_case(handover: bool) -> anyhow::Result<()> {
                 NewEvent::new(
                     project.clone(),
                     Kind::Question,
-                    Address::senator(&source.session),
+                    Address::senator(&"codex-external".parse()?),
                     "plain",
                 )
                 .to(Address::senator(&actor)),
@@ -183,7 +183,6 @@ async fn hibernation_case(handover: bool) -> anyhow::Result<()> {
         let saved = desk
             .handover(
                 source.clone(),
-                project.clone(),
                 senate_core::handover::Goal {
                     goal: "review".into(),
                     secretary: actor.clone(),
@@ -209,15 +208,14 @@ async fn hibernation_case(handover: bool) -> anyhow::Result<()> {
         let pushed = lock(&pushes.0).clone();
         assert_eq!(pushed.len(), 1);
         assert!(pushed[0].contains(&saved.digest));
-        assert!(pushed[0].contains(&format!("project #{}", saved.thread)));
-        let events = admin.thread(&project, saved.thread).await?;
-        assert!(events.iter().any(|e| {
-            e.meta
-                .get(senate_core::handover::STATUS)
-                .is_some_and(|m| m["state"] == "delivered")
-        }));
+        assert!(pushed[0].contains(&saved.operation.to_string()) && pushed[0].contains("review"));
+        let result = desk.handover_result(source, "external".into()).await?;
+        assert_eq!(
+            result.statuses[0].state,
+            senate_core::handover::HandoverState::Delivered
+        );
         let outsider = SecretaryWorkRequest {
-            actor: source.session,
+            actor: "codex-external".parse()?,
             principal: Some("alice".parse()?),
             operation: SecretaryWorkOp::Read { item, offset: 0 },
         };

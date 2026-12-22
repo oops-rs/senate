@@ -2962,13 +2962,14 @@ pub enum Request {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         set: Option<Vec<SenatorName>>,
     },
-    /// Local socket only. The session supplies neither an actor nor a destination.
-    Handover {
-        metadata: bool,
-        session: SessionSelector,
+    /// The daemon supplies the machine. The name is only a claim.
+    OutsideHandover {
+        name: String,
         goal: senate_core::handover::Goal,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        verified: Option<(SenatorName, CommitteeId)>,
+    },
+    HandoverResult {
+        name: String,
+        key: String,
     },
     PersonalHandover {
         session: SessionSelector,
@@ -5308,8 +5309,7 @@ pub(crate) fn proof_kind(request: &Request) -> Option<(crate::mac_scope::ProofKi
     use crate::mac_scope::ProofKind;
     if matches!(
         request,
-        Request::Handover { .. }
-            | Request::PersonalDispatch { .. }
+        Request::PersonalDispatch { .. }
             | Request::PersonalHandover { .. }
             | Request::PersonalGrants { .. }
     ) {
@@ -5829,13 +5829,13 @@ pub async fn request_handover<T: DeserializeOwned>(
     locale: Locale,
 ) -> Result<T, ClientError> {
     let guidance = match request {
-        Request::Handover { .. } => locale.pick(
-            "交办结果未知。请在原会话中用相同的键和目标核对。",
-            "Handover outcome unknown. Look it up in the original session with the same key and goal.",
+        Request::OutsideHandover { .. } => locale.pick(
+            "交办结果未知。请在原机器上用相同的名称、键和目标核对。",
+            "Handover outcome unknown. Look it up on the same machine and name with the same key and goal.",
         ),
         Request::PersonalHandover { .. } => locale.pick(
-            "交办操作结果未知。请使用原线程、操作和相同参数核对。",
-            "Handover outcome unknown. Repeat only the same action on the same thread with identical inputs.",
+            "交办操作结果未知。请使用原交办编号、操作和相同参数核对。",
+            "Handover outcome unknown. Repeat only the same action on the same handover with identical inputs.",
         ),
         _ => return Err(ClientError::Protocol("expected a handover".into())),
     };

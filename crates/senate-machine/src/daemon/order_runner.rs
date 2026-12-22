@@ -386,7 +386,7 @@ pub(super) fn order_run_forbids(request: &Request, committee: &CommitteeId) -> O
         Request::Joint(_) => what("使用联席授权", "use joint mandates"),
         Request::Conference(_) => what("召集或参加会议", "convene or join conferences"),
         Request::Terminal { .. } => what("使用临时终端", "drive scratch terminals"),
-        Request::Handover { .. }
+        Request::OutsideHandover { .. }
         | Request::PersonalHandover { .. }
         | Request::PersonalDispatch { .. }
         | Request::Ask { request: true, .. } => what("发出执行请求", "send requests"),

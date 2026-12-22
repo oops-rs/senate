@@ -4039,10 +4039,8 @@ async fn personal_reader_gate_rechecks_pairings_and_replaced_tunnels() {
     let (first, ..) = registry
         .register(&device.id, &device.name, hello(true))
         .unwrap();
-    let request = Request::Handover {
-        session: SessionSelector::default(),
-        metadata: true,
-        verified: Some((external.clone(), grant.committee.clone())),
+    let request = Request::OutsideHandover {
+        name: "claim".into(),
         goal: senate_core::handover::Goal {
             secretary: secretary.clone(),
             key: "paired".into(),
@@ -4069,13 +4067,26 @@ async fn personal_reader_gate_rechecks_pairings_and_replaced_tunnels() {
     assert!(reply.ok, "{:?}", reply.error);
     let saved: senate_core::handover::HandoverReceipt =
         serde_json::from_value(reply.result.unwrap()).unwrap();
-    let events = admin.thread(&grant.committee, saved.thread).await.unwrap();
-    let root = events.iter().find(|e| e.seq == saved.thread).unwrap();
+    let lookup = Request::HandoverResult {
+        name: "claim".into(),
+        key: "paired".into(),
+    };
+    let read = client.node_call(&lookup, false, true, WAIT).await.unwrap();
+    let result: senate_core::handover::HandoverResult =
+        serde_json::from_value(read.result.unwrap()).unwrap();
+    assert_eq!(saved, result.receipt);
     assert_eq!(
-        root.meta[senate_core::handover::ROOT]["source"]["machine"],
+        desk.intake().await.unwrap()[0].handover.source.machine,
         "laptop"
     );
-    assert_eq!(root.from, Address::senator(&external));
+    assert!(
+        !front
+            .node_up_call("other", lookup, false, true)
+            .await
+            .unwrap()
+            .ok
+    );
+    assert!(!front.outside(request.clone(), true, true).await.ok);
     assert!(
         !front
             .node_up_call("other", request.clone(), false, true)

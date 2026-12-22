@@ -25,6 +25,17 @@ impl Front {
             })
     }
 
+    pub(super) async fn personal_view(
+        &self,
+    ) -> Result<(Vec<GrantReceipt>, Vec<senate_core::handover::Intake>), IpcError> {
+        let grants = self.personal(PersonalRequest::View).await?;
+        let intake = self
+            .personal_desk()?
+            .intake()
+            .await
+            .map_err(|e| invalid(e.to_string()))?;
+        Ok((grants, intake))
+    }
     pub(super) async fn personal(
         &self,
         action: PersonalRequest,

@@ -144,7 +144,7 @@ impl HubLink {
     pub(super) async fn call(&self, request: &Request, caller_is_agent: bool) -> Reply {
         if !self.online() {
             let mut error = self.offline();
-            if matches!(request, Request::Handover { .. }) {
+            if matches!(request, Request::OutsideHandover { .. }) {
                 error.message = format!(
                     "{} · Handover not sent. Retry with the same key when connected / 控制面离线，交办未发送。重新连接后请用原键重试。",
                     error.message
@@ -171,10 +171,12 @@ impl HubLink {
             Ok(reply) => reply,
             Err(error) => match error.downcast_ref::<crate::remote::Refused>() {
                 Some(refused) => Reply::err(IpcError::bad_request(refused.0.clone())),
-                None if matches!(request, Request::Handover { .. }) => Reply::err(IpcError::new(
-                    codes::HANDOVER_UNKNOWN,
-                    "Control plane did not answer. Outcome unknown. Retry with the same key and goal / 控制面未响应，结果未知。请用原键和目标核对。",
-                )),
+                None if matches!(request, Request::OutsideHandover { .. }) => {
+                    Reply::err(IpcError::new(
+                        codes::HANDOVER_UNKNOWN,
+                        "Control plane did not answer. Outcome unknown. Retry with the same key and goal / 控制面未响应，结果未知。请用原键和目标核对。",
+                    ))
+                }
                 None => {
                     tracing::debug!(error = %format!("{error:#}"), "the control plane did not answer");
                     Reply::err(self.offline())

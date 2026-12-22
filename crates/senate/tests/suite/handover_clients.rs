@@ -10,6 +10,8 @@ use tokio::{
 
 const HANDOVER: &[&str] = &[
     "handover",
+    "--name",
+    "outside",
     "--key",
     "ticket",
     "--secretary",
@@ -48,10 +50,18 @@ async fn client(
         .stderr(Stdio::piped());
     let mut frames = Vec::new();
     if let Some((name, arguments)) = tool {
-        cmd.args(["mcp", "--runtime", "codex"]);
+        cmd.arg("mcp");
+        let outside = matches!(name, "handover" | "handover_result");
+        if !outside {
+            cmd.args(["--runtime", "codex"]);
+        }
         frames.push(json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"test","version":"1"}}}));
         frames.push(json!({"jsonrpc":"2.0","method":"notifications/initialized"}));
-        frames.push(json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"_meta":{"threadId":"external","x-codex-turn-metadata":{"thread_id":"external"}},"name":name,"arguments":arguments}}));
+        if outside {
+            frames.push(json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":name,"arguments":arguments}}));
+        } else {
+            frames.push(json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"_meta":{"threadId":"external","x-codex-turn-metadata":{"thread_id":"external"}},"name":name,"arguments":arguments}}));
+        }
     } else {
         cmd.args(args);
     }
@@ -78,7 +88,7 @@ async fn client(
         }
         let mut last = None;
         let mut responses = replies;
-        if frames.is_empty() {
+        if frames.is_empty() && !matches!(args.first(), Some(&"handover" | &"handover-result")) {
             responses.insert(0,json!({"ok":true,"result":{"session_id":"external","senator":"claude-external","committee":"alpha"}}));
         }
         for reply in responses {
@@ -134,7 +144,7 @@ async fn handover(replies: Vec<Value>) -> String {
         &[],
         Some((
             "handover",
-            json!({"secretary":"codex-secretary","key":"ticket","goal":"review"}),
+            json!({"name":"outside","secretary":"codex-secretary","key":"ticket","goal":"review"}),
         )),
         "en",
         replies,
@@ -162,7 +172,7 @@ async fn lost_then_offline_is_unknown_but_a_desk_answer_settles_it() {
             "{text}"
         );
     }
-    let text=handover(vec![Value::Null,json!({"ok":true,"result":{"committee":"alpha","thread":42,"event":senate_core::EventId::new(),"digest":"test","state":"created"}})]).await;
+    let text=handover(vec![Value::Null,json!({"ok":true,"result":{"operation":senate_core::EventId::new(),"digest":"test","state":"created"}})]).await;
     assert!(text.contains("created"), "{text}");
 }
 
@@ -251,8 +261,8 @@ async fn keyed_work_and_conference_lost_replies_stay_unknown() {
 }
 #[tokio::test]
 async fn missing_review_fields_are_bilingual() {
-    for field in ["id", "state", "text", "committee", "thread", "digest"] {
-        let mut args = json!({"action":"report_handover","state":"blocked","id":senate_core::EventId::new(),"text":"waiting","committee":"alpha","thread":1,"digest":"test"});
+    for field in ["id", "state", "text", "operation", "digest"] {
+        let mut args = json!({"action":"report_handover","state":"blocked","id":senate_core::EventId::new(),"text":"waiting","operation":senate_core::EventId::new(),"digest":"test"});
         args.as_object_mut().unwrap().remove(field);
         let (_, text) = client(&[], Some(("secretary_work", args)), "zh", vec![]).await;
         assert!(
@@ -260,4 +270,36 @@ async fn missing_review_fields_are_bilingual() {
             "{field}: {text}"
         );
     }
+}
+
+#[tokio::test]
+async fn lookup_uses_no_session_and_old_peers_refuse() {
+    let saved = json!({"ok":true,"result":{"receipt":{"operation":senate_core::EventId::new(),"digest":"test","state":"created"},"statuses":[]}});
+    let (_, mcp) = client(
+        &[],
+        Some(("handover_result", json!({"name":"outside","key":"ticket"}))),
+        "en",
+        vec![saved.clone()],
+    )
+    .await;
+    let (code, cli) = client(
+        &["handover-result", "--name", "outside", "--key", "ticket"],
+        None,
+        "en",
+        vec![saved],
+    )
+    .await;
+    assert_eq!(code, 0, "{cli}");
+    assert!(
+        cli.contains("created") && mcp.contains("created"),
+        "{cli} {mcp}"
+    );
+    assert!(
+        handover(vec![refusal(
+            "bad_request",
+            "unreadable request: unknown variant outside_handover"
+        )])
+        .await
+        .contains("not supported")
+    );
 }

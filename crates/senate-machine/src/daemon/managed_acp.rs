@@ -392,7 +392,7 @@ pub(super) fn refusal(request: &Request) -> Option<IpcError> {
         | Request::SpeakerUnseat { .. }
         | Request::SetChair { .. }
         | Request::Secretaries { .. }
-        | Request::Handover { .. }
+        | Request::OutsideHandover { .. } | Request::HandoverResult { .. }
         | Request::PersonalDispatch { .. }
         | Request::PersonalHandover { .. }
         | Request::PersonalGrants { .. }

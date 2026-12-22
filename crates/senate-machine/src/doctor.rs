@@ -697,9 +697,6 @@ fn registration_checks(
         )));
     }
     let codex_found = existing.codex.is_some_and(|c| c.found());
-    if plan.codex.as_ref().is_some_and(|c| c.duplicate_mcp) {
-        checks.push(Check::warn("install.codex.duplicate",l.pick("多个 Senate MCP 配置会使交办身份不明确。仅保留一项并重启对话。","Multiple Senate MCP entries can block handover. Keep one entry and restart the conversation."),None::<String>));
-    }
     match &plan.codex {
         _ if shared && !codex_found => checks.push(Check::warn(
             "install.codex", l.pick(

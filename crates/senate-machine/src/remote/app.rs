@@ -546,10 +546,12 @@ mod tests {
             claude_pid: None,
         };
         for request in [
-            Request::Handover {
-                session: session.clone(),
-                metadata: true,
-                verified: None,
+            Request::HandoverResult {
+                name: "outside".into(),
+                key: "k".into(),
+            },
+            Request::OutsideHandover {
+                name: "outside".into(),
                 goal: senate_core::handover::Goal {
                     key: "k".into(),
                     secretary: "codex-secretary".parse().unwrap(),
@@ -559,8 +561,7 @@ mod tests {
             Request::PersonalHandover {
                 session: session.clone(),
                 review: senate_core::handover::Review {
-                    committee: "alpha".parse().unwrap(),
-                    thread: senate_core::Seq(1),
+                    operation: senate_core::EventId::new(),
                     digest: "fake".into(),
                     action: senate_core::handover::Decision::Accept,
                 },
