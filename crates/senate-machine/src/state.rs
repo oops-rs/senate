@@ -629,6 +629,7 @@ pub(crate) enum ClaimDecision {
 
 pub struct Store {
     conn: Mutex<Connection>,
+    pub(crate) followup_added: tokio::sync::Notify,
     appointment_schema: std::sync::OnceLock<()>,
     has_host_id: bool,
     has_incarnation: bool,
@@ -1209,6 +1210,7 @@ impl Store {
             .exists([])?;
         Ok(Self {
             conn: Mutex::new(conn),
+            followup_added: Default::default(),
             appointment_schema: Default::default(),
             has_incarnation,
             has_host_id,
@@ -1375,6 +1377,7 @@ impl Store {
         delivery_progress::install(&conn)?;
         Ok(Self {
             conn: Mutex::new(conn),
+            followup_added: Default::default(),
             appointment_schema: Default::default(),
             has_host_id: true,
             has_incarnation: true,
@@ -4493,7 +4496,15 @@ impl Store {
             params![id, committee.as_str()],
         )?;
         tx.commit()?;
+        self.followup_added.notify_one();
         Ok(true)
+    }
+
+    pub(crate) fn has_followups(&self) -> Result<bool, StoreError> {
+        Ok(self
+            .conn()
+            .prepare_cached("SELECT 1 FROM spawn_followups LIMIT 1")?
+            .exists([])?)
     }
 
     pub(crate) fn advance_spawn_attempt(
