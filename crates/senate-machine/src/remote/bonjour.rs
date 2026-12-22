@@ -219,7 +219,7 @@ mod tests {
     fn the_record_names_the_version_and_a_pin_prefix() {
         let record = txt(&"ab".repeat(32));
         let version = format!("v={}", super::super::VERSION);
-        assert_eq!(version, "v=13");
+        assert_eq!(version, "v=14");
         let pin = 1 + version.len();
         assert_eq!(record[0] as usize, version.len());
         assert_eq!(&record[1..pin], version.as_bytes());

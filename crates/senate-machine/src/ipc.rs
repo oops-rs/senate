@@ -1772,6 +1772,10 @@ pub struct PersonalLine {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub enum PersonalRequest {
+    Chairs,
+    EnableChairs {
+        reviewed: Vec<senate_core::api::ChairInfo>,
+    },
     Issue {
         lines: Vec<PersonalLine>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -2858,6 +2862,12 @@ pub enum Request {
     /// ([`crate::chair_ledger`]).
     ChairLedger {
         session: SessionSelector,
+    },
+    /// Answer one recorded permission prompt from a worker this chair launched.
+    ChairPrompt {
+        session: SessionSelector,
+        seq: Seq,
+        allow: bool,
     },
     /// The chair routes an item to one member.
     ChairRoute {
@@ -3996,10 +4006,44 @@ pub struct SessionIdentity {
     pub seat_duty_policy: senate_core::SeatDutyPolicy,
 }
 
+/// Additional governance facts alongside the kernel brief. Old readers
+/// ignore this field and old replies still decode.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CommitteeBrief {
+    #[serde(flatten)]
+    pub brief: senate_core::Brief,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chair_authority: Option<senate_core::api::ChairInfo>,
+}
+
+pub fn chair_authority(info: &senate_core::api::ChairInfo, locale: senate_core::Locale) -> String {
+    if let Some(term) = info.appointment() {
+        locale.pick(
+            format!(
+                "{} 由 {} 于 #{} 任命，可批准本委员会工作。",
+                term.chair, term.by, term.since
+            ),
+            format!(
+                "{} can approve work here, appointed by {} at #{}.",
+                term.chair, term.by, term.since
+            ),
+        )
+    } else {
+        locale
+            .pick(
+                "目前没有可批准工作的主席。",
+                "No chair can approve work here.",
+            )
+            .to_owned()
+    }
+}
+
 /// Reply to `whoami`: the session's verified identity plus its role-scoped
 /// capabilities derived from [`crate::capabilities::CAPABILITIES`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WhoamiReply {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub chair_authority: Vec<senate_core::api::ChairInfo>,
     #[serde(flatten)]
     pub identity: SessionIdentity,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -5396,11 +5440,20 @@ fn should_request_proof(
     required || kind != crate::mac_scope::ProofKind::Operator || !known_agent
 }
 
+pub(crate) const OLD_CHAIR_READER: &str =
+    "Upgrade this client to read appointed chair work / 请升级客户端以读取主席派工";
+pub(crate) const READER_FIELD: &str = ",\"reads_appointed_requests\":true}";
+
 /// Encode a request, with a one-time macOS scope proof for person operations.
 /// A request the daemon only serves with a proof of its caller is not sent
 /// without one: the error says at which stage the proof failed.
 pub async fn request_line(socket: &Path, request: &Request) -> Result<Vec<u8>, ClientError> {
-    let body = serde_json::to_vec(request).map_err(|e| ClientError::Protocol(e.to_string()))?;
+    let mut body = serde_json::to_vec(request).map_err(|e| ClientError::Protocol(e.to_string()))?;
+    // The proof covers the capability as well as the operation. Personal's
+    // strict inner schema is decoded after removing this transport field.
+    debug_assert_eq!(body.last(), Some(&b'}'));
+    body.pop();
+    body.extend_from_slice(READER_FIELD.as_bytes());
     let mut frame = Vec::new();
     #[cfg(feature = "fake-proofs")]
     if fake_proofs::on() {

@@ -404,6 +404,7 @@ pub(super) fn refusal(request: &Request) -> Option<IpcError> {
         | Request::OpenCommittee { .. }
         | Request::ChairDocket { .. }
         | Request::ChairLedger { .. }
+        | Request::ChairPrompt { .. }
         | Request::ChairRoute { .. }
         | Request::ChairCover { .. }
         | Request::ChairEscalate { .. } => Some(desk_denied()),

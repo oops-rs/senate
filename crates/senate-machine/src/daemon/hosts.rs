@@ -231,6 +231,7 @@ async fn stop_child(child: &mut Child) -> Result<(), IpcError> {
 /// alias, where it runs, with which model, and the host limit it counts
 /// against.
 pub(super) struct HostLaunch<'a> {
+    pub(super) appointment: Option<EventId>,
     pub(super) runtime: HostedRuntime,
     pub(super) committee: CommitteeId,
     pub(super) alias: Option<SenatorName>,
@@ -1065,9 +1066,14 @@ impl Shared {
             tokio::task::spawn_blocking(move || restore_trust(recorded, person, &cwd))
                 .await
                 .map_err(IpcError::internal)?;
+        let appointment = self
+            .store
+            .worker_term(&session.session_id, &target.committee, &session.agent)
+            .map_err(internal)?;
         on_heap(|| {
             self.launch_host(
                 HostLaunch {
+                    appointment,
                     runtime: target.runtime,
                     committee: target.committee,
                     alias: None,
@@ -1451,6 +1457,7 @@ impl Shared {
         Fut: std::future::Future<Output = Result<(), IpcError>> + Send,
     {
         let HostLaunch {
+            appointment,
             runtime,
             committee,
             alias,
@@ -1658,6 +1665,9 @@ impl Shared {
         let restoring = resume.is_some();
         // agy runs its effort as part of its model's name.
         let mut folded_effort = None;
+        let _term = self
+            .check_appointment(&committee, appointment.as_ref())
+            .await?;
         let mut session_id = match runtime {
             HostedRuntime::Claude => resume.unwrap_or_else(|| uuid::Uuid::new_v4().to_string()),
             // Until its first hook names it, a new agy's session is only
@@ -1893,6 +1903,10 @@ impl Shared {
             facts.committee_file.as_deref(),
             self.convention.as_ref(),
         );
+        drop(_term);
+        let _term = self
+            .check_appointment(&committee, appointment.as_ref())
+            .await?;
         let mut start_terminal = |cwd: &Path| {
             // A standing order's confined run gets no outbound credentials.
             let confined = self.confines_launch(cwd).then(|| self.empty_gh_config());
@@ -2078,7 +2092,7 @@ impl Shared {
                 None => None,
             };
             self.store
-                .register_hosted_session(&SessionUpsert {
+                .register_hosted_launch(&SessionUpsert {
                         session_id: session_id.clone(),
                         cwd,
                         git_root: facts.toplevel,
@@ -2092,7 +2106,7 @@ impl Shared {
                         runtime: session_runtime,
                         agent: reply.senator.clone(),
                         agent_source: AgentSource::Session,
-                    }, &id, &reply.committee, crate::state::HostedRegistration { cursor: cursor.map(|(_, seqs)| seqs), model: &recorded_model, review_mode, private_codex: codex_backend.is_some(), project })
+                    }, &id, &reply.committee, crate::state::HostedRegistration { cursor: cursor.map(|(_, seqs)| seqs), model: &recorded_model, review_mode, private_codex: codex_backend.is_some(), project }, if restoring { None } else { appointment.as_ref() })
                 .map_err(internal)?;
             if !restoring {
                 staged = Some(cursor.is_some());

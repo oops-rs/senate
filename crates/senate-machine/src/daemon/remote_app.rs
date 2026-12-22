@@ -36,6 +36,12 @@ impl Front {
             ));
         }
         let call = approval_guard::VERIFIED_ORIGIN.scope(REMOTE_APP, async {
+            if user_verified
+                && matches!(request, Request::SetChair { .. })
+                && let Some(reply) = self.confirmed_chair_action(&request).await
+            {
+                return reply;
+            }
             match request {
                 // The person's own listing, transcript titles included,
                 // and each compute node's.

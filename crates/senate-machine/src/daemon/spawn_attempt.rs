@@ -21,6 +21,8 @@ enum Phase {
 
 #[derive(Deserialize, Serialize)]
 struct Record {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    appointment: Option<EventId>,
     actor: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     input: Option<SpawnInput>,
@@ -152,7 +154,7 @@ impl Shared {
                             })
                     }
                 };
-                if record.actor != actor || !same_input {
+                if record.appointment != auth.appointment || record.actor != actor || !same_input {
                     return Err(IpcError::bad_request(
                         "this spawn attempt ID belongs to a different caller or spawn order",
                     ));
@@ -170,6 +172,7 @@ impl Shared {
             }
             None => {
                 let record = Record {
+                    appointment: auth.appointment.clone(),
                     actor,
                     order: self.resolve_spawn_order(input.clone())?,
                     input: Some(input),

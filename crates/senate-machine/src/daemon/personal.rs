@@ -49,7 +49,9 @@ impl Front {
                     .revoke_personal_roots(&receipt.grant.committee, &receipt.root_events);
                 vec![receipt]
             }),
-            PersonalRequest::Issue { .. } => {
+            PersonalRequest::Chairs
+            | PersonalRequest::EnableChairs { .. }
+            | PersonalRequest::Issue { .. } => {
                 return Err(invalid("Personal grants require local confirmation"));
             }
             PersonalRequest::Resume { batch } => {

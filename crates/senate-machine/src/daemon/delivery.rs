@@ -1245,6 +1245,7 @@ impl Shared {
             Request::Joint(ipc::JointRequest::Propose { session, .. }) => {
                 ("joint(propose)", session)
             }
+            Request::ChairPrompt { session, .. } => ("chair(prompt)", session),
             Request::ChairRoute { session, .. } => ("chair(route)", session),
             Request::ChairCover { session, .. } => ("chair(cover)", session),
             Request::SecretaryCover { session, .. } => ("secretary_cover", session),

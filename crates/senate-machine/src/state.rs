@@ -173,6 +173,12 @@ CREATE TABLE IF NOT EXISTS session_ancestors (
     pid        INTEGER NOT NULL,
     PRIMARY KEY (session_id, pid)
 );
+CREATE TABLE IF NOT EXISTS appointed_workers (
+    session_id TEXT PRIMARY KEY,
+    committee TEXT NOT NULL,
+    worker TEXT NOT NULL,
+    appointment TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS hosted_approvals (
     host_id TEXT PRIMARY KEY,
     state   TEXT NOT NULL
@@ -588,6 +594,7 @@ pub(crate) struct HostedRegistration<'a> {
 }
 
 struct HostedBinding<'a> {
+    appointment: Option<&'a EventId>,
     project: HostedProject<'a>,
     id: &'a EventId,
     committee: &'a CommitteeId,
@@ -1112,6 +1119,21 @@ fn retire_hosted(
     )?;
     tx.execute(
         "UPDATE hosted_projects SET session_id = ?2 WHERE session_id = ?1",
+        params![first.session_id, next],
+    )?;
+    // Carry the original authority across native ID changes. A repair
+    // that changes senator cannot transfer this worker's authority.
+    if !same_seat
+        && tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM appointed_workers WHERE session_id=?1)",
+            [&first.session_id],
+            |r| r.get::<_, bool>(0),
+        )?
+    {
+        return Err(StoreError::HostedNativeConflict);
+    }
+    tx.execute(
+        "UPDATE appointed_workers SET session_id=?2 WHERE session_id=?1",
         params![first.session_id, next],
     )?;
     // The same TUI runs on: so does its model.
@@ -1963,12 +1985,24 @@ impl Store {
         self.upsert(s, None)
     }
 
+    #[cfg(test)]
     pub(crate) fn register_hosted_session(
         &self,
         s: &SessionUpsert,
         id: &EventId,
         committee: &CommitteeId,
         registration: HostedRegistration<'_>,
+    ) -> Result<Session, StoreError> {
+        self.register_hosted_launch(s, id, committee, registration, None)
+    }
+
+    pub(crate) fn register_hosted_launch(
+        &self,
+        s: &SessionUpsert,
+        id: &EventId,
+        committee: &CommitteeId,
+        registration: HostedRegistration<'_>,
+        appointment: Option<&EventId>,
     ) -> Result<Session, StoreError> {
         let HostedRegistration {
             cursor,
@@ -1980,6 +2014,7 @@ impl Store {
         self.upsert(
             s,
             Some(HostedBinding {
+                appointment,
                 project,
                 id,
                 committee,
@@ -2256,6 +2291,10 @@ impl Store {
         )?;
         if changed != 0 {
             tx.execute(
+                "DELETE FROM appointed_workers WHERE session_id=?1",
+                [&launch.session_id],
+            )?;
+            tx.execute(
                 "DELETE FROM hosted_projects WHERE session_id=?1",
                 [&launch.session_id],
             )?;
@@ -2327,6 +2366,7 @@ impl Store {
         self.upsert(
             next,
             Some(HostedBinding {
+                appointment: None,
                 id,
                 committee,
                 cursor: None,
@@ -2704,6 +2744,18 @@ impl Store {
             }
             if let Some(binding) = &hosted {
                 if binding.transition.is_none() {
+                    if let Some(term) = binding.appointment {
+                        tx.execute(
+                            "INSERT INTO appointed_workers(session_id,committee,worker,appointment)
+                                    VALUES (?1,?2,?3,?4)",
+                            params![
+                                s.session_id,
+                                binding.committee.as_str(),
+                                s.agent.to_string(),
+                                term.to_string()
+                            ],
+                        )?;
+                    }
                     let json = binding
                         .project
                         .worktree
@@ -4201,6 +4253,49 @@ impl Store {
 
     // ---- hosted spawn attempts -------------------------------------------
 
+    #[cfg(test)]
+    pub(crate) fn record_worker(
+        &self,
+        session: &str,
+        committee: &CommitteeId,
+        worker: &SenatorName,
+        appointment: &EventId,
+    ) -> Result<(), StoreError> {
+        self.conn().execute("INSERT INTO appointed_workers(session_id,committee,worker,appointment) VALUES (?1,?2,?3,?4)",params![session,committee.as_str(),worker.to_string(),appointment.to_string()])?;
+        Ok(())
+    }
+
+    pub(crate) fn worker_term(
+        &self,
+        session: &str,
+        committee: &CommitteeId,
+        worker: &SenatorName,
+    ) -> Result<Option<EventId>, StoreError> {
+        let row = self
+            .conn()
+            .query_row(
+                "SELECT committee, worker, appointment FROM appointed_workers WHERE session_id=?1",
+                [session],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                    ))
+                },
+            )
+            .optional()?;
+        let Some((bound, agent, term)) = row else {
+            return Ok(None);
+        };
+        if bound != committee.as_str() || agent != worker.to_string() {
+            return Err(StoreError::Corrupt(
+                "appointed worker binding changed".into(),
+            ));
+        }
+        parse_host_id(&term).map(Some)
+    }
+
     pub(crate) fn spawn_attempt(&self, id: &str) -> Result<Option<String>, StoreError> {
         Ok(self
             .conn()
@@ -5365,8 +5460,9 @@ mod tests {
         let store = Store::in_memory().unwrap();
         let host = EventId::new();
         let committee = committee();
+        let term = EventId::new();
         let first = store
-            .register_hosted_session(
+            .register_hosted_launch(
                 &upsert("old"),
                 &host,
                 &committee,
@@ -5381,6 +5477,7 @@ mod tests {
                     private_codex: false,
                     project: Default::default(),
                 },
+                Some(&term),
             )
             .unwrap();
         let next = upsert("new");
@@ -5395,6 +5492,14 @@ mod tests {
             .switch_hosted_session(&first, &next, &host, &notice)
             .unwrap();
 
+        assert_eq!(
+            store.worker_term("new", &committee, &first.agent).unwrap(),
+            Some(term)
+        );
+        assert_eq!(
+            store.worker_term("old", &committee, &first.agent).unwrap(),
+            None
+        );
         assert_eq!(replacement.committee(), Some(&committee));
         assert_eq!(
             store.session("old").unwrap().unwrap().state,

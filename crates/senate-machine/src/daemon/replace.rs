@@ -581,6 +581,7 @@ impl Shared {
                     duty: None,
                     keep_alias: false,
                 };
+                let _guard = self.chair_change(&record.committee).await;
                 timed(self.api.set_committee_seat(&record.committee, &request)).await?;
                 self.forget_aliases();
                 self.seed_chair(&record.committee).await;

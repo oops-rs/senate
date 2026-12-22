@@ -26,6 +26,11 @@ pub(super) struct Desk {
 
 #[derive(Subcommand)]
 enum Action {
+    #[command(about = super::cli_help::locale().pick("查看各委员会的主席权限。", "Review chair authority on each committee."))]
+    Chairs {
+        #[arg(long, help = super::cli_help::locale().pick("确认列出的显式指定主席并启用任命权限。","Confirm explicitly chosen chairs and enable appointments."))]
+        enable: bool,
+    },
     /// Issue or revoke scoped desk-worker credentials on this machine.
     Worker {
         #[command(subcommand)]
@@ -139,6 +144,59 @@ pub(super) fn run(args: Desk) -> anyhow::Result<()> {
     let rt = runtime(false)?;
     let action = args.action.unwrap_or(Action::List { json: false });
     let (item, decision, wanted) = match action {
+        Action::Chairs { enable } => {
+            use crate::ipc::PersonalRequest;
+            let reviewed: Vec<senate_core::api::ChairInfo> = rt.block_on(daemon_call(
+                &paths,
+                &Request::Personal(PersonalRequest::Chairs),
+            ))?;
+            for info in &reviewed {
+                let state = if info.appointment().is_some() {
+                    locale.pick("已任命", "appointed")
+                } else if info.source == Some(senate_core::ChairSource::Set) {
+                    locale.pick("待确认", "will appoint")
+                } else {
+                    locale.pick("仅协调", "coordinates only")
+                };
+                println!(
+                    "{}  {}  {state}",
+                    info.committee,
+                    info.chair
+                        .as_ref()
+                        .map(ToString::to_string)
+                        .unwrap_or_else(|| "—".into())
+                );
+                println!("  {}", crate::ipc::chair_authority(info, locale));
+            }
+            if enable {
+                println!("{}",locale.pick("输入 yes 启用主席权限并确认清单中所有待任命主席。","Type yes to enable chair authority and confirm every chair marked will appoint."));
+                let mut answer = String::new();
+                std::io::stdin().read_line(&mut answer)?;
+                anyhow::ensure!(
+                    answer.trim() == "yes",
+                    "{}",
+                    locale.pick("已取消", "Cancelled")
+                );
+                let skipped: Vec<CommitteeId> = rt.block_on(daemon_call(
+                    &paths,
+                    &Request::Personal(PersonalRequest::EnableChairs { reviewed }),
+                ))?;
+                for committee in skipped {
+                    eprintln!(
+                        "{committee} {}",
+                        locale.pick(
+                            "未确认任命，请核对",
+                            "appointment unconfirmed, review before retrying"
+                        )
+                    );
+                }
+                println!(
+                    "{}",
+                    locale.pick("已启用主席权限", "Chair authority enabled")
+                );
+            }
+            return Ok(());
+        }
         Action::Worker { command } => return super::run_desk_worker(command),
         Action::Secretary(args) => return super::cli_secretary::run(args),
         Action::List { json } => {

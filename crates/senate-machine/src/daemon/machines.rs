@@ -84,6 +84,8 @@ struct Nodes {
 
 /// The compute nodes connected to this control plane.
 pub(crate) struct MachineRegistry {
+    pub(super) require_appointed: AtomicBool,
+    pub(super) legacy_clients: std::sync::atomic::AtomicUsize,
     local: String,
     watch: broadcast::Sender<WatchEvent>,
     state: Mutex<Nodes>,
@@ -182,6 +184,8 @@ impl MachineRegistry {
             local,
             watch,
             state: Mutex::new(Nodes::default()),
+            require_appointed: AtomicBool::new(false),
+            legacy_clients: Default::default(),
             next: AtomicU64::new(1),
             #[cfg(test)]
             listings_read: AtomicU64::new(0),
@@ -208,6 +212,10 @@ impl MachineRegistry {
             .last_reader
             .retain(|id, _| devices.iter().any(|d| d.id == *id));
         for (name, node) in &state.nodes {
+            if self.require_appointed.load(Ordering::SeqCst) && !node.hello.reads_appointed_requests
+            {
+                return Err(format!("node {name}: {}", ipc::OLD_CHAIR_READER));
+            }
             if !node.hello.reads_personal_requests {
                 return Err(format!(
                     "node {name} has not announced personal request support"
@@ -312,6 +320,7 @@ impl MachineRegistry {
             os,
             arch,
             version,
+            reads_appointed_requests,
             reads_personal_requests,
             profiles,
             trusted_repos,
@@ -345,6 +354,10 @@ impl MachineRegistry {
         }
         let kick = Arc::new(Notify::new());
         let mut state = lock(&self.state);
+        if self.require_appointed.load(Ordering::SeqCst) && !reads_appointed_requests {
+            tracing::warn!(node = name, "{}", ipc::OLD_CHAIR_READER);
+            return None;
+        }
         if let Some(previous) = state.nodes.get(name) {
             if previous.device_id != device_id {
                 return None;
@@ -371,6 +384,7 @@ impl MachineRegistry {
                     os,
                     arch,
                     version,
+                    reads_appointed_requests,
                     reads_personal_requests,
                     profiles,
                     trusted_repos,

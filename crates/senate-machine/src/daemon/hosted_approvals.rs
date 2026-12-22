@@ -522,11 +522,31 @@ impl Shared {
         Ok(())
     }
 
-    async fn approval_recipient(&self, notice: &ApprovalNotice) -> Result<Address, ApiClientError> {
+    async fn approval_recipient(
+        &self,
+        native: &str,
+        notice: &ApprovalNotice,
+    ) -> Result<Address, ApiClientError> {
         let (chair, docket) = tokio::try_join!(
             self.api.chair(&notice.committee),
             self.api.docket(&notice.committee),
         )?;
+        if self.machines.require_appointed.load(Ordering::SeqCst) {
+            let term = self
+                .store
+                .worker_term(native, &notice.committee, &notice.agent)
+                .ok()
+                .flatten();
+            if !chair
+                .appointment()
+                .is_some_and(|a| Some(&a.id) == term.as_ref() && a.chair != notice.agent)
+                || notice.screen
+            {
+                return Ok(Address::senior(&self.config.person));
+            }
+            // A disconnected chair can collect the notice on reconnect.
+            return Ok(Address::Chair);
+        }
         let connected = chair.chair.is_some_and(|chair| {
             chair != notice.agent
                 && docket
@@ -771,7 +791,7 @@ impl Shared {
                 }
                 let recipient = match &notice.recipient {
                     Some(address) => address.clone(),
-                    None => self.approval_recipient(notice).await?,
+                    None => self.approval_recipient(native, notice).await?,
                 };
                 let relay_thread = if notice.append_attempted || notice.relay_thread.is_some() {
                     notice.relay_thread
@@ -802,15 +822,17 @@ impl Shared {
                 if !started {
                     return Ok(());
                 }
-                let mut event = NewEvent::new(
-                    notice.committee.clone(),
-                    Kind::Question,
-                    sender,
-                    approval_body(notice, self.locale),
-                )
-                .with_id(notice.id.clone())
-                .to(recipient)
-                .with_meta(meta::HOSTED_APPROVAL, serde_json::json!(true));
+                let mut body = approval_body(notice, self.locale);
+                if recipient == Address::Chair
+                    && self.machines.require_appointed.load(Ordering::SeqCst)
+                {
+                    body.push_str(self.locale.pick("\n本任期启动该执行者的主席可用 chair 和本提示的序号选择 allow_once 或 deny。","\nThe chair who started this worker this term can use chair with this notice’s seq and allow_once or deny."));
+                }
+                let mut event =
+                    NewEvent::new(notice.committee.clone(), Kind::Question, sender, body)
+                        .with_id(notice.id.clone())
+                        .to(recipient)
+                        .with_meta(meta::HOSTED_APPROVAL, serde_json::json!(true));
                 if let Some(thread) = relay_thread {
                     let label =
                         notice.tool.as_deref().map(tool_label).unwrap_or_else(|| {
@@ -1026,7 +1048,7 @@ fn relayed(runtime: Runtime) -> bool {
     matches!(runtime, Runtime::Codex | Runtime::Acp)
 }
 
-fn open_notice(
+pub(super) fn open_notice(
     state: &mut HostApprovalState,
     session: &Session,
     at: u64,

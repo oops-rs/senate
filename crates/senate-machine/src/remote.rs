@@ -57,7 +57,10 @@ use senate_keystore::private::{create_private_dir, durable, owned_by_me, read, s
 
 /// Version 13 permits the optional sleep phase on strict listing rows.
 const SLEEP_LIST: u8 = 13;
-const VERSION: u8 = SLEEP_LIST;
+// Independent node API connections can precede the registration hello.
+// Their envelope must identify a reader of the same generation.
+const APPOINTED_READER: u8 = 14;
+const VERSION: u8 = APPOINTED_READER;
 /// The enrollment protocol and the calls from before the app's: unchanged
 /// since version 4, which both sides still speak for them.
 const PAIRING: u8 = 4;
@@ -217,6 +220,8 @@ enum Call {
     /// own id ([`session`]); `gzip` (v9): its long frames packed both ways.
     AppSession {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        reads_appointed_requests: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         reads_personal_requests: bool,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         gzip: bool,
@@ -343,6 +348,17 @@ impl Envelope {
 }
 
 impl Call {
+    fn node_reader(&self) -> bool {
+        matches!(
+            self,
+            Self::NodeSession {}
+                | Self::NodeRequest { .. }
+                | Self::NodeApi {}
+                | Self::NodeApiPool { .. }
+                | Self::NodeApiMux { .. }
+        )
+    }
+
     /// The oldest protocol version with this call.
     fn version(&self) -> u8 {
         match self {
@@ -1401,7 +1417,7 @@ struct PendingEnrollment {
 struct State {
     // Concurrent app sessions may be running different builds. A new
     // session cannot vouch for an older one using the same pairing.
-    app_readers: BTreeMap<String, Vec<std::sync::Weak<bool>>>,
+    app_readers: BTreeMap<String, Vec<std::sync::Weak<(bool, bool)>>>,
     offer: Option<Offer>,
     devices: BTreeMap<String, Device>,
     generation: u64,
@@ -1580,7 +1596,7 @@ impl Service {
         self.changes.send_replace(());
     }
 
-    fn app_reader(&self, id: &str, capable: bool) -> Arc<bool> {
+    fn app_reader(&self, id: &str, capable: (bool, bool)) -> Arc<(bool, bool)> {
         let reader = Arc::new(capable);
         let mut state = locked(&self.state);
         let sessions = state.app_readers.entry(id.to_owned()).or_default();
@@ -1591,7 +1607,7 @@ impl Service {
 
     /// Re-read the administrator's pairings even between listener refreshes.
     /// No device record, credential or approval digest is rewritten.
-    pub(crate) fn personal_devices(&self) -> Result<Vec<Device>, String> {
+    pub(crate) fn personal_devices(&self, appointed: bool) -> Result<Vec<Device>, String> {
         let profile = if self.fixed_authority {
             None
         } else {
@@ -1617,6 +1633,17 @@ impl Service {
             .collect();
         for device in &devices {
             let scopes = &device.scopes;
+            if appointed
+                && state
+                    .app_readers
+                    .get(&device.id)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(std::sync::Weak::upgrade)
+                    .any(|r| !r.1)
+            {
+                return Err(format!("{}: {}", device.name, crate::ipc::OLD_CHAIR_READER));
+            }
             if scopes.node && !scopes.app_read && !scopes.app_control && !scopes.app_speaker {
                 continue;
             }
@@ -1627,9 +1654,11 @@ impl Service {
                 .flatten()
                 .filter_map(std::sync::Weak::upgrade)
                 .peekable();
-            if sessions.peek().is_none() || !sessions.all(|capable| *capable) {
+            if sessions.peek().is_none()
+                || !sessions.all(|capable| capable.0 && (!appointed || capable.1))
+            {
                 return Err(format!(
-                    "paired client {} is offline or lacks personal request support",
+                    "paired client {} is offline or lacks personal request support or chair appointment support",
                     device.name
                 ));
             }
@@ -2419,7 +2448,25 @@ impl Client {
         timeout: Duration,
     ) -> anyhow::Result<(RemoteStream, Reply)> {
         let version = call.version();
-        self.call_at(call, version, pairing, timeout).await
+        if !call.node_reader() {
+            return self.call_at(call, version, pairing, timeout).await;
+        }
+        // Retry only an empty handshake on an older control plane. An
+        // operation with an unknown outcome must never be submitted twice.
+        let legacy = match &call {
+            Call::NodeSession {} => Some(Call::NodeSession {}),
+            Call::NodeApi {} => Some(Call::NodeApi {}),
+            Call::NodeApiPool { gzip } => Some(Call::NodeApiPool { gzip: *gzip }),
+            Call::NodeApiMux { gzip } => Some(Call::NodeApiMux { gzip: *gzip }),
+            _ => None,
+        };
+        match self.call_at(call, APPOINTED_READER, pairing, timeout).await {
+            Err(error) if error.is::<Closed>() && legacy.is_some() => {
+                self.call_at(legacy.expect("empty handshake"), version, pairing, timeout)
+                    .await
+            }
+            result => result,
+        }
     }
 
     /// `call` in an envelope of `version` (at least the call's own).
@@ -2949,6 +2996,7 @@ impl Client {
             .call(
                 Call::AppSession {
                     gzip: true,
+                    reads_appointed_requests: false,
                     reads_personal_requests: false,
                 },
                 false,
@@ -2967,10 +3015,11 @@ impl Client {
         if !self.before_pack_app() {
             // Older hosts reject unknown fields. Only negotiate the empty
             // session twice on a clean close, never replay an app request.
-            let open = async |reads_personal_requests| {
+            let open = async |reads_personal_requests, reads_appointed_requests| {
                 self.call(
                     Call::AppSession {
                         gzip: true,
+                        reads_appointed_requests,
                         reads_personal_requests,
                     },
                     false,
@@ -2978,8 +3027,11 @@ impl Client {
                 )
                 .await
             };
-            let opened = match open(true).await {
-                Err(error) if error.is::<Closed>() => open(false).await,
+            let opened = match open(true, true).await {
+                Err(error) if error.is::<Closed>() => match open(true, false).await {
+                    Err(error) if error.is::<Closed>() => open(false, false).await,
+                    other => other,
+                },
                 other => other,
             };
             match opened {
@@ -2999,6 +3051,7 @@ impl Client {
             .call(
                 Call::AppSession {
                     gzip: false,
+                    reads_appointed_requests: false,
                     reads_personal_requests: false,
                 },
                 false,
@@ -3384,7 +3437,17 @@ impl Service {
             tokio::time::timeout(HANDSHAKE, send(wire, &value)).await?
         }
 
-        // A v6 client reads the blank keepalive lines of a long stream.
+        let _legacy = (request.node_reader() && version < APPOINTED_READER)
+            .then(|| self.app_reader(&device.id, (true, false)));
+        if _legacy.is_some() && front.requires_appointed_reader() {
+            return reply(
+                &mut wire,
+                Reply::Refused {
+                    message: crate::ipc::OLD_CHAIR_READER.into(),
+                },
+            )
+            .await;
+        }
         let keepalive = version >= SESSION;
         let stream = match request {
             Call::List { attention: watch } => {
@@ -3421,7 +3484,16 @@ impl Service {
                 request,
                 user_verified,
             } => {
-                let _reader = self.app_reader(&device.id, false);
+                let _reader = self.app_reader(&device.id, (false, false));
+                if front.requires_appointed_reader() && !_reader.1 {
+                    return reply(
+                        &mut wire,
+                        Reply::Refused {
+                            message: crate::ipc::OLD_CHAIR_READER.into(),
+                        },
+                    )
+                    .await;
+                }
                 let kind = app::kind(&request);
                 let answer = match app::admit(&request, &device.scopes, user_verified) {
                     Ok(scope) => {
@@ -3481,10 +3553,18 @@ impl Service {
             }
             Call::AppSession {
                 gzip,
+                reads_appointed_requests,
                 reads_personal_requests,
             } => {
                 return self
-                    .app_session(wire, front, device, peer, gzip, reads_personal_requests)
+                    .app_session(
+                        wire,
+                        front,
+                        device,
+                        peer,
+                        gzip,
+                        (reads_personal_requests, reads_appointed_requests),
+                    )
                     .await;
             }
             Call::NodeSession {} => return self.node_session(wire, front, device, peer).await,
@@ -4114,7 +4194,7 @@ impl Service {
         device: &Device,
         peer: SocketAddr,
         gzip: bool,
-        reads_personal_requests: bool,
+        readers: (bool, bool),
     ) -> anyhow::Result<()> {
         let scopes = &device.scopes;
         if !(scopes.app_read || scopes.app_control || scopes.app_speaker) {
@@ -4124,7 +4204,19 @@ impl Service {
             return tokio::time::timeout(HANDSHAKE, send(&mut wire, &Reply::Refused { message }))
                 .await?;
         }
-        let _reader = self.app_reader(&device.id, reads_personal_requests);
+        let _reader = self.app_reader(&device.id, readers);
+        if front.requires_appointed_reader() && !_reader.1 {
+            return tokio::time::timeout(
+                HANDSHAKE,
+                send(
+                    &mut wire,
+                    &Reply::Refused {
+                        message: crate::ipc::OLD_CHAIR_READER.into(),
+                    },
+                ),
+            )
+            .await?;
+        }
         self.audit.record(device, "app_session", Some(peer), None);
         tokio::time::timeout(HANDSHAKE, send(&mut wire, &Reply::Stream)).await??;
         let (reader, writer) = tokio::io::split(wire);
@@ -4306,7 +4398,8 @@ mod tests {
         assert!(parse(r#"{"version":11,"call":{"op":"list"}}"#)?.supported());
         assert!(parse(r#"{"version":12,"call":{"op":"list"}}"#)?.supported());
         assert!(parse(r#"{"version":13,"call":{"op":"list"}}"#)?.supported());
-        assert!(!parse(r#"{"version":14,"call":{"op":"list"}}"#)?.supported());
+        assert!(parse(r#"{"version":14,"call":{"op":"list"}}"#)?.supported());
+        assert!(!parse(r#"{"version":15,"call":{"op":"list"}}"#)?.supported());
         // A drop or a file read is a v10 call: a v9 envelope does not have it.
         let drop = r#"{"op":"session_drop","session_id":"s","name":"a.png","kind":"file","wire_size":1,"gzip":false,"from_terminal":true}"#;
         assert!(!parse(&format!(r#"{{"version":9,"call":{drop}}}"#))?.supported());
@@ -4342,6 +4435,7 @@ mod tests {
         assert_eq!(
             Call::AppSession {
                 gzip: false,
+                reads_appointed_requests: false,
                 reads_personal_requests: false
             }
             .version(),
@@ -4374,6 +4468,7 @@ mod tests {
         assert_eq!(
             Call::AppSession {
                 gzip: false,
+                reads_appointed_requests: false,
                 reads_personal_requests: false
             }
             .version(),
@@ -4413,6 +4508,7 @@ mod tests {
             (
                 Call::AppSession {
                     gzip: false,
+                    reads_appointed_requests: false,
                     reads_personal_requests: false,
                 },
                 r#"{"op":"app_session"}"#,
@@ -4430,6 +4526,7 @@ mod tests {
             activity(true),
             Call::AppSession {
                 gzip: true,
+                reads_appointed_requests: false,
                 reads_personal_requests: false,
             },
         ] {
@@ -4448,7 +4545,7 @@ mod tests {
         assert!(!parse(r#"{"version":6,"call":{"op":"app_watch","gzip":true}}"#)?.supported());
         assert!(parse(r#"{"version":9,"call":{"op":"app_session","gzip":true}}"#)?.supported());
         assert!(parse(r#"{"version":9,"call":{"op":"app_session"}}"#)?.supported());
-        assert_eq!(VERSION, SLEEP_LIST);
+        assert_eq!(VERSION, APPOINTED_READER);
         Ok(())
     }
 

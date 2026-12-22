@@ -279,6 +279,7 @@ pub(super) fn run_senator(command: SenatorCmd, output: Output) -> anyhow::Result
                     locale,
                 )
             );
+            println!("{}", ipc::chair_authority(&info, locale));
             Ok(())
         }
         SenatorCmd::Unalias { alias } => {

@@ -20,9 +20,9 @@
 //!   ([`host::prompt::trust_keys`]), and types nothing when it does not.
 //!
 //! Any other choice the host only saw on the screen is not answered this
-//! way. Only a person asks: the connection is refused from
+//! way. The person path refuses connections from
 //! inside a coding session's process tree ([`super::approval_guard`]). Each
-//! answer is a note in the committee log from the person, naming the
+//! answer is a note in the committee log from the actor, naming the
 //! session, the tool and the choice, and a line in the daemon's log.
 
 use super::host_policy::HostAuthority;
@@ -51,6 +51,94 @@ pub(super) struct HostedApprovalTarget {
 }
 
 impl Shared {
+    pub(super) async fn chair_prompt(
+        &self,
+        selector: &SessionSelector,
+        seq: Seq,
+        allow: bool,
+    ) -> Result<ApproveSessionReply, IpcError> {
+        let denied = || {
+            IpcError::new(
+                codes::NOT_PRESIDING,
+                self.locale.pick(
+                    "仅可回应本任期启动的执行者当前的权限提示。",
+                    "Only a pending prompt from your own worker in this term can be answered.",
+                ),
+            )
+        };
+        if *selector == SessionSelector::default() {
+            return Err(denied());
+        }
+        let caller = self.resolve(selector)?;
+        let committee = self.bound(&caller)?;
+        let auth = self.authorize_host_action(selector).await?;
+        let term = auth.appointment.as_ref().ok_or_else(denied)?;
+        let (host, state) = self
+            .store
+            .hosted_approval_states()
+            .map_err(internal)?
+            .into_iter()
+            .find(|(_, state)| {
+                state
+                    .notices
+                    .iter()
+                    .any(|n| n.committee == committee && n.seq == Some(seq))
+            })
+            .ok_or_else(denied)?;
+        let notice = state
+            .notices
+            .iter()
+            .find(|n| {
+                n.committee == committee
+                    && n.seq == Some(seq)
+                    && !n.screen
+                    && !n.dismissed
+                    && !n.unseated
+                    && n.archive.is_none()
+                    && n.answer.is_none()
+            })
+            .ok_or_else(denied)?;
+        let session = &state.session_id;
+        let (live, worker) = self
+            .approval_host(session)
+            .map_err(internal)?
+            .ok_or_else(denied)?;
+        if live != host
+            || worker.agent != notice.agent
+            || worker.agent == caller.agent
+            || worker.committee() != Some(&committee)
+            || self
+                .store
+                .worker_term(session, &committee, &worker.agent)
+                .map_err(internal)?
+                .as_ref()
+                != Some(term)
+        {
+            return Err(denied());
+        }
+        let prompt = match worker.runtime {
+            Runtime::Codex | Runtime::Acp => PendingPrompt::Codex(notice.prompt.clone()),
+            Runtime::Claude => PendingPrompt::Claude {
+                fingerprint: notice.prompt.clone(),
+                at: notice.at,
+            },
+            Runtime::Agy => return Err(denied()),
+        };
+        // Match launch ordering: chair lock before session bindings.
+        let _guard = self.check_appointment(&committee, Some(term)).await?;
+        self.approve_hosted(
+            &auth,
+            session,
+            Some(&prompt),
+            if allow {
+                Decision::Allow
+            } else {
+                Decision::Deny
+            },
+        )
+        .await
+    }
+
     pub(super) async fn on_approve_session(
         &self,
         senator: &AliasName,
@@ -163,6 +251,21 @@ impl Shared {
             .cloned()
             .ok_or_else(|| IpcError::bad_request(format!("no committee is recorded for {who}")))?;
         auth.check_target(&committee, false)?;
+
+        if let Some(term) = &auth.appointment {
+            let me = self.verified_me().await?;
+            if !me.agents.contains(&session.agent)
+                || self.seat_is_unseated(&committee, &session.agent).await?
+                || self
+                    .store
+                    .worker_term(session_id, &committee, &session.agent)
+                    .map_err(internal)?
+                    .as_ref()
+                    != Some(term)
+            {
+                return Err(IpcError::bad_request("Worker changed / 执行者已变更"));
+            }
+        }
         let tool = match session.runtime {
             Runtime::Codex | Runtime::Acp => {
                 let approval = self

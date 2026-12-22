@@ -174,6 +174,8 @@ mod a2a_secretaries;
 mod acp_approvals;
 mod activity;
 mod agy_bootstrap;
+#[cfg(test)]
+mod appointed_tests;
 pub mod approval_guard;
 mod auto_resume;
 mod batch;
@@ -740,6 +742,7 @@ pub(crate) struct Shared {
     resyncs: watch::Sender<u64>,
     /// A manual rebind waits for pushes and hooks using the previous seat to finish.
     session_bindings: RwLock<()>,
+    chair_changes: hibernation::Gates<CommitteeId>,
     sleep_gates: hibernation::Gates,
     hosts: hosts::Launches,
     worktree_lifecycle: RwLock<()>,
@@ -1738,6 +1741,7 @@ impl Shared {
             generation: RwLock::new(0),
             resyncs,
             session_bindings: RwLock::new(()),
+            chair_changes: Default::default(),
             sleep_gates: Default::default(),
             hosts: hosts::Launches::default(),
             worktree_lifecycle: RwLock::new(()),
@@ -1826,6 +1830,9 @@ async fn verify_person(shared: &Shared) -> anyhow::Result<()> {
             shared.note_office(&me);
             shared.note_speaker(me.speaker);
             Ok(())
+        }
+        _ if shared.personal.is_some() => {
+            bail!("Cannot verify local reader policy / 无法核实本机读取策略")
         }
         Ok(Err(e)) if e.status() == Some(401) => bail!("the server rejected the token: {e}"),
         Ok(Err(e)) => {
@@ -2286,6 +2293,11 @@ impl Shared {
         me: &senate_core::api::Me,
         confirmed: Option<senate_core::PrincipalKind>,
     ) {
+        if me.appointed_authority {
+            self.machines
+                .require_appointed
+                .store(true, Ordering::SeqCst);
+        }
         self.note_seat_duty_policy(me.seat_duty_policy);
         lock(&self.server_managed).clone_from(&me.managed_senators);
         *lock(&self.server_own_agents) = me.agents.iter().cloned().collect();

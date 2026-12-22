@@ -925,9 +925,16 @@ fn desk_line(
 fn chairs_line(chairs: &[senate_core::api::ChairInfo], l: Locale) -> String {
     let list: Vec<String> = chairs
         .iter()
-        .map(|c| match &c.chair {
-            Some(chair) => format!("{} {}", c.committee, Address::senator(chair).in_text()),
-            None => format!("{} {}", c.committee, l.pick("（无）", "(none)")),
+        .map(|c| {
+            format!(
+                "{} {} · {}",
+                c.committee,
+                c.chair
+                    .as_ref()
+                    .map(|chair| Address::senator(chair).in_text())
+                    .unwrap_or_else(|| l.pick("（无）", "(none)").into()),
+                crate::ipc::chair_authority(c, l)
+            )
         })
         .collect();
     match l {

@@ -330,13 +330,17 @@ impl Front {
         let desk = (!Shared::is_managed_acp(&session))
             .then(|| shared.desk_role_for(&session.agent, me.office.as_ref(), me.speaker.as_ref()))
             .flatten();
-        let chairs = futures::stream::iter(me.committees)
+        let chair_authority: Vec<_> = futures::stream::iter(me.committees)
             .map(|committee| {
                 let shared = &shared;
                 let senator = &session.agent;
+                let bound = session.committee();
                 async move {
-                    let chair = shared.verified_chair(&committee).await?;
-                    Ok::<_, IpcError>((chair.as_ref() == Some(senator)).then_some(committee))
+                    let info = shared.verified_chair_info(&committee).await?;
+                    Ok::<_, IpcError>(
+                        (info.chair.as_ref() == Some(senator) || bound == Some(&committee))
+                            .then_some(info),
+                    )
                 }
             })
             .buffered(8)
@@ -370,13 +374,18 @@ impl Front {
             next_step: reason.map(|r| r.guidance(shared.locale).to_owned()),
             member,
             caller,
-            chairs,
+            chairs: chair_authority
+                .iter()
+                .filter(|info| info.chair.as_ref() == Some(&session.agent))
+                .map(|i| i.committee.clone())
+                .collect(),
             desk,
             alias,
             duty,
             seat_duty_policy: me.seat_duty_policy,
         };
         Ok(ipc::WhoamiReply {
+            chair_authority,
             capabilities: crate::capabilities::for_identity(&identity, self.primary().locale),
             identity,
             seat: Some(shared.seat_status(&session)),
@@ -1005,7 +1014,11 @@ impl Front {
         request: crate::app_confirmation::ConfirmedRequest,
         session_peer: Option<u32>,
     ) -> Reply {
-        match request.into_request() {
+        let request = request.into_request();
+        if let Some(reply) = self.confirmed_chair_action(&request).await {
+            return reply;
+        }
+        match request {
             Request::ObserveAdmin {
                 command: senate_observe::AdminRequest::Create { grant },
             } if grant.scope == senate_observe::Scope::Lines => {
@@ -1360,6 +1373,7 @@ macro_rules! request_selector {
             | Request::SessionContext { session, .. }
             | Request::ChairDocket { session, .. }
             | Request::ChairLedger { session, .. }
+            | Request::ChairPrompt { session, .. }
             | Request::ChairRoute { session, .. }
             | Request::ChairCover { session, .. }
             | Request::SecretaryCover { session, .. }
