@@ -652,6 +652,7 @@ pub fn render_unified_inbox_with_appointments(
     if filter == InboxViewFilter::Threads
         && !sectioned.iter().any(|(s, _)| filter.shows(*s))
         && others.is_empty()
+        && !mcp::has_receipts(reply)
     {
         let c = &reply.committee;
         sections.push(match locale {
@@ -695,7 +696,7 @@ pub fn render_unified_inbox_with_appointments(
 
     let how = if all { ShowAll::Flag } else { ShowAll::Param };
     if matches!(filter, InboxViewFilter::All | InboxViewFilter::Threads) {
-        if others.is_empty() {
+        if others.is_empty() && !mcp::has_receipts(reply) {
             if sections.is_empty() {
                 let c = &reply.committee;
                 let mut empty = match locale {
@@ -914,7 +915,7 @@ fn render_person_inbox(
             out.push_str(&commission_line(reply, t, bucket, locale, &display_byline));
         }
     }
-    if others.is_empty() {
+    if others.is_empty() && !mcp::has_receipts(reply) {
         if let Some(line) = mcp::settled_line(reply.settled, how, locale) {
             out.push('\n');
             out.push_str(&line);

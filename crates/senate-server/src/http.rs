@@ -635,7 +635,11 @@ async fn handoff_view(
             }
         }
     }
-    Ok(senate_core::api::HandoffView { info, refusal })
+    Ok(senate_core::api::HandoffView {
+        info,
+        refusal,
+        listing: None,
+    })
 }
 
 async fn handoff_inbox(
@@ -643,10 +647,12 @@ async fn handoff_inbox(
     person: Person,
     caller: CallerCommittee,
     path: Result<Path<String>, PathRejection>,
+    params: Result<Query<ThreadsQuery>, QueryRejection>,
     body: Result<Json<i64>, JsonRejection>,
 ) -> Result<Json<senate_core::api::InboxPage>, ApiFailure> {
     let committee = committee_path(path)?;
     let since = json_body(body)?;
+    let agent = query(params)?.agent;
     let page = crate::ops::threads(
         &state,
         &person,
@@ -655,92 +661,82 @@ async fn handoff_inbox(
         Ok(Default::default()),
     )
     .await?;
-    waiting_and_recent(
+    use sins::api::HandoffDirection::{Received, Sent};
+    let since = chrono::DateTime::from_timestamp(since, 0)
+        .ok_or_else(|| ApiFailure::bad_request("invalid handoff time"))?;
+    let entries = procedure::invoke(
         &state,
         &person,
         caller.0.as_ref(),
-        committee,
-        page.threads,
-        since,
-    )
-    .await
-    .map(Json)
-}
-
-async fn waiting_and_recent(
-    state: &AppState,
-    person: &Person,
-    caller: Option<&CommitteeId>,
-    committee: CommitteeId,
-    mut threads: Vec<sins::ThreadSummary>,
-    since: i64,
-) -> Result<senate_core::api::InboxPage, ApiFailure> {
-    // Temporary until SINS indexes both directions and outcome times. Received
-    // roots come from ordinary tasks. Sending receipts can only be found on
-    // the newest discussion page, with last activity as a proxy for lapse time.
-    let recent = crate::ops::threads(
-        state,
-        person,
-        caller,
-        committee.clone(),
-        Ok(ThreadsQuery {
-            include_discussions: true,
-            include_archived: true,
-            limit: Some(101),
-            ..Default::default()
-        }),
+        sins::engine::procedure::ReadHandoffs {
+            committee: committee.clone(),
+            since,
+        },
     )
     .await?;
+    let mut threads = page.threads;
+    let ordinary: std::collections::BTreeSet<_> = threads
+        .iter()
+        .filter(|t| t.state != sins::StatusState::Archived)
+        .map(|t| t.root)
+        .collect();
     let mut handoffs = Vec::new();
-    threads.retain(|t| t.state != sins::StatusState::Archived);
-    let mut tasks: std::collections::BTreeMap<_, _> =
-        threads.into_iter().map(|t| (t.root, t)).collect();
-    for thread in recent.threads {
-        if thread.kind == sins::Kind::Request
-            && thread.from.as_senator().is_some()
-            && (thread.to.is_empty() || thread.state == sins::StatusState::Archived)
-        {
-            tasks.entry(thread.root).or_insert(thread);
+    let mut ended = std::collections::BTreeSet::new();
+    for entry in entries {
+        let root = entry.root;
+        let local_sender = entry.direction == Sent || entry.peer.is_none();
+        let for_sender = local_sender && agent.as_ref().is_none_or(|a| a == &entry.from);
+        if entry.direction == Sent && !for_sender {
+            continue;
         }
-    }
-    let mut threads = Vec::new();
-    for (root, thread) in tasks {
-        let ordinary = !thread.to.is_empty() && thread.state != sins::StatusState::Archived;
-        if thread.kind == sins::Kind::Request
-            && let Some(info) = procedure::invoke(
-                state,
-                person,
-                caller,
-                sins::engine::procedure::ReadHandoff(committee.clone(), root),
-            )
-            .await?
-        {
-            let decided = info.accepted.or_else(|| {
-                info.lapsed.map(|_| {
-                    thread
-                        .activity
-                        .as_ref()
-                        .map_or(thread.since_ts, |a| a.last_at)
-                })
-            });
-            if decided.is_none()
-                || (thread.from.as_senator().is_some()
-                    && decided.is_some_and(|at| at.timestamp() >= since))
+        if entry.settled.is_some() {
+            if entry.direction == Received && entry.info.accepted.is_none() {
+                ended.insert(root);
+            }
+            // Accepted work stays on the ordinary board. Closing it later
+            // does not notify the sender of the same acceptance again.
+            if !for_sender
+                || (entry.info.accepted.is_some()
+                    && entry.info.lapsed == Some(sins::HandoffLapse::Closed))
             {
-                handoffs.push((root, handoff_view(state, &committee, root, info).await?));
-                threads.push(thread);
-                continue;
-            }
-            if info.accepted.is_none() {
                 continue;
             }
         }
-        if ordinary {
-            threads.push(thread);
+        if !entry.info.delivered {
+            // SINS deliberately retains missing copies for retries even
+            // after the sender has closed its own discussion.
+            let events = state
+                .store
+                .thread(&committee, root)
+                .await
+                .map_err(|e| ApiFailure::new(500u16, "store", e.to_string()))?;
+            if events.iter().any(|e| {
+                sins::StatusPayload::of(e).is_some_and(|s| s.state == sins::StatusState::Archived)
+            }) {
+                continue;
+            }
         }
+        let mut view = if entry.info.lapsed == Some(sins::HandoffLapse::Closed) {
+            handoff_view(&state, &committee, root, entry.info).await?
+        } else {
+            senate_core::api::HandoffView {
+                info: entry.info,
+                refusal: None,
+                listing: None,
+            }
+        };
+        view.listing = Some(senate_core::api::HandoffListing {
+            standalone: !ordinary.contains(&root) || ended.contains(&root),
+            direction: entry.direction,
+            peer: entry.peer,
+            from: entry.from,
+            title: entry.title,
+            settled: entry.settled,
+        });
+        handoffs.push((root, view));
     }
-    threads.sort_by_key(|t| (t.since, t.root));
-    Ok(senate_core::api::InboxPage { threads, handoffs })
+    threads.retain(|t| t.state != sins::StatusState::Archived && !ended.contains(&t.root));
+    Ok(Json(senate_core::api::InboxPage { threads, handoffs }))
 }
 
 // Mirrors SINS chair_discussion::copy_id. The copy carries the source

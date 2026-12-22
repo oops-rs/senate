@@ -1341,6 +1341,38 @@ pub fn reason_block(t: &senate_core::ThreadSummary, locale: Locale) -> String {
 /// the settled ones left out; with `all` in the reply, every open thread,
 /// the settled ones marked.
 pub fn render_inbox(reply: &InboxReply, locale: Locale, how: ShowAll) -> String {
+    if !has_receipts(reply) {
+        return render_tasks(reply, locale, how);
+    }
+    let mut lines = Vec::new();
+    if !reply.threads.is_empty() {
+        lines.push(render_tasks(reply, locale, how));
+    } else if let Some(line) = settled_line(reply.settled, how, locale) {
+        lines.push(line);
+    }
+    for (root, view) in &reply.handoffs {
+        if let Some(list) = &view.listing
+            && list.standalone
+        {
+            lines.push(format!(
+                "- {}#{root} · {} · {}",
+                reply.committee,
+                format::one_line(&list.title),
+                ipc::handoff_label(view, locale)
+            ));
+        }
+    }
+    lines.join("\n")
+}
+
+pub(crate) fn has_receipts(reply: &InboxReply) -> bool {
+    reply
+        .handoffs
+        .iter()
+        .any(|(_, view)| view.listing.as_ref().is_some_and(|list| list.standalone))
+}
+
+fn render_tasks(reply: &InboxReply, locale: Locale, how: ShowAll) -> String {
     let whose = reply
         .agents
         .iter()

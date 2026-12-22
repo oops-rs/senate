@@ -1253,11 +1253,13 @@ impl ApiClient {
         &self,
         committee: &CommitteeId,
         decided_since: i64,
+        agent: Option<&SenatorName>,
     ) -> Result<api::InboxPage, ApiClientError> {
         let _permit = self.short_request().await;
         let path = format!("/v1/committees/{committee}/handoffs/inbox");
         let resp = self
             .authed(self.http.post(self.url(&path)))
+            .query(&[("agent", agent)])
             .json(&decided_since)
             .send()
             .await?;
