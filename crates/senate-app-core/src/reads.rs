@@ -621,6 +621,7 @@ pub enum AppointmentStatus {
 pub enum AppointmentBy {
     Person {
         speaker: String,
+        machine: Option<String>,
         presence_checked: bool,
     },
     Session {
@@ -637,9 +638,11 @@ impl From<senate_machine::ipc::AppointmentActor> for AppointmentBy {
         match actor {
             A::Person {
                 speaker,
+                machine,
                 presence_checked,
             } => Self::Person {
                 speaker: speaker.to_string(),
+                machine,
                 presence_checked,
             },
             A::Session {

@@ -55,6 +55,10 @@ pub enum AppointmentState {
 pub enum AppointmentActor {
     Person {
         speaker: SenatorName,
+        /// Authenticated answering machine or paired device. Older records
+        /// have no attribution and must not be assigned to the local machine.
+        #[serde(default)]
+        machine: Option<String>,
         presence_checked: bool,
     },
     Session {

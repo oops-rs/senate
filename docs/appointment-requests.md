@@ -61,8 +61,12 @@ decision. Display `quoted_alias` and `quoted_note` separately as plain text
 without interpreting Markdown, escapes or links. Both include localized
 labels identifying the session as the author. Show
 `recent_refusal` as a warning. Only `Open` has approve and refuse buttons.
-Show the recorded actor and decision time, including whether presence was
-checked for a person. A session decision always names the agent, session,
+Show the recorded actor and decision time. For a person, show
+`decided_by.machine` beside `presence_checked` and use the same fields for
+`retry_allowed_by`. The daemon records its local name, the authenticated
+node name or the paired app's device name. Older decisions can omit this
+field. Leave it unknown in that case. The card's top-level `machine`
+identifies the requester. A session decision always names the agent, session,
 generation and machine.
 
 | State | English | 中文 |

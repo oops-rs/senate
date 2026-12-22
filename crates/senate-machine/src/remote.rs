@@ -3430,7 +3430,9 @@ impl Service {
                     front.user_presence_auth,
                 ) {
                     Ok(scope) => {
-                        let answer = front.remote_app_call(*request, user_verified).await;
+                        let answer = front
+                            .remote_app_call(*request, user_verified, &device.name)
+                            .await;
                         let outcome = if answer.ok { "ok" } else { "failed" };
                         self.audit.app_call(
                             device,
@@ -4146,7 +4148,9 @@ impl Service {
                     front.user_presence_auth,
                 ) {
                     Ok(scope) => {
-                        let answer = front.remote_app_call(*request, user_verified).await;
+                        let answer = front
+                            .remote_app_call(*request, user_verified, &device.name)
+                            .await;
                         let outcome = if answer.ok { "ok" } else { "failed" };
                         self.audit.app_call(
                             device,

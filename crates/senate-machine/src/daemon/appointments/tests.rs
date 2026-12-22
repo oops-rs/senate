@@ -126,6 +126,13 @@ pub(in crate::daemon) fn enable_fake(front: &Front) {
     enable(front, Fake::default())
 }
 
+fn local_person(checked: bool) -> Caller {
+    Caller::Person {
+        checked,
+        machine: Some("studio".into()),
+    }
+}
+
 fn session(s: &Shared, id: &str, agent: &str) -> Caller {
     let row = s.store.upsert_session(&registration(s, id, agent)).unwrap();
     identity(s, row)
@@ -213,7 +220,7 @@ async fn one_question_one_answer_two_devices_and_a_lost_reply() {
             *note = Some("changed".into())
         }
         assert!(!s.appointment_call(who.clone(), different).await.ok);
-        let person = Caller::Person(true);
+        let person = local_person(true);
         let (a, b) = tokio::join!(
             one(&s, &person, answer(&card, first)),
             one(&s, &person, answer(&card, second))
@@ -237,7 +244,7 @@ async fn refusal_blocks_every_role_until_the_speaker_allows_a_new_request() {
     lock(&fake.0).managed = names(&["sins", "agentamer"]);
     let card = one(&s, &who, ask()).await;
     assert_eq!(card.committees, names(&["senate"]));
-    let person = Caller::Person(false);
+    let person = local_person(false);
     let refused = one(&s, &person, answer(&card, false)).await;
     assert!(matches!(
         refused.decided_by,
@@ -269,7 +276,7 @@ async fn expiry_races_an_answer_and_a_reused_session_cannot_inherit_an_open_requ
     let dir = tempfile::tempdir().unwrap();
     let fake = Fake::default();
     let (s, who) = setup(&dir, fake.clone()).await;
-    let person = Caller::Person(true);
+    let person = local_person(true);
     let c = one(&s, &who, ask()).await;
     let mut r = s.record(&c.id).unwrap();
     r.card.expires_at = Utc::now();
@@ -321,7 +328,7 @@ async fn private_unknown_out_of_scope_and_revoked_authority() {
     let card = one(&s, &who, ask()).await;
     lock(&fake.0).removed = true;
     assert_eq!(
-        one(&s, &Caller::Person(true), answer(&card, true))
+        one(&s, &local_person(true), answer(&card, true))
             .await
             .state,
         State::Superseded
@@ -349,7 +356,7 @@ async fn restart_before_apply_and_after_unknown_result_never_restores_a_removed_
             lock(&fake.0).lost = lost;
             lock(&fake.0).interrupted = !lost;
             assert_eq!(
-                one(&s, &Caller::Person(true), answer(&card, true))
+                one(&s, &local_person(true), answer(&card, true))
                     .await
                     .state,
                 State::Approved
@@ -382,7 +389,7 @@ async fn an_intervening_change_supersedes_the_unapplied_request() {
     let (s, who) = setup(&dir, fake.clone()).await;
     let c = one(&s, &who, chair()).await;
     lock(&fake.0).interrupted = true;
-    one(&s, &Caller::Person(false), answer(&c, true)).await;
+    one(&s, &local_person(false), answer(&c, true)).await;
     lock(&fake.0).changes.push((
         EventId::new(),
         Change {
@@ -407,8 +414,8 @@ async fn only_the_current_session_speaker_can_answer_as_an_agent() {
     let judge = session(&s, "judge-run", "judge");
     for caller in [
         who,
-        Caller::Person(true),
-        Caller::Person(false),
+        local_person(true),
+        local_person(false),
         session(&s, "sec", "secretary"),
     ] {
         assert!(!s.appointment_call(caller, answer(&c, true)).await.ok);
@@ -468,7 +475,7 @@ async fn feature_off_keeps_old_messages_and_stores_usable() {
     let list = Request::AppointmentDesk {
         decision: Decision::List,
     };
-    assert!(!front.remote_app_call(list, true).await.ok);
+    assert!(!front.remote_app_call(list, true, "phone").await.ok);
     assert!(!shared.store.has_appointment_table());
     assert!(shared.store.session("run").unwrap().is_some());
     enable_fake(&front);
@@ -495,20 +502,25 @@ async fn paired_devices_get_the_same_result_and_withdraw_the_card() {
     let refuse = desk(Decision::Refuse {
         id: card.id.clone(),
     });
-    assert!(!front.remote_app_call(approve.clone(), false).await.ok);
+    assert!(
+        !front
+            .remote_app_call(approve.clone(), false, "phone")
+            .await
+            .ok
+    );
     let (a, b) = tokio::join!(
-        front.remote_app_call(approve, true),
-        front.remote_app_call(refuse, true)
+        front.remote_app_call(approve, true, "phone"),
+        front.remote_app_call(refuse, true, "tablet")
     );
     assert!(a.ok && b.ok);
     assert_eq!(a.result, b.result);
     let result = front
-        .remote_app_call(desk(Decision::Show { id: card.id }), false)
+        .remote_app_call(desk(Decision::Show { id: card.id }), false, "phone")
         .await;
     assert_eq!(a.result, result.result);
     assert_eq!(
         front
-            .remote_app_call(desk(Decision::List), false)
+            .remote_app_call(desk(Decision::List), false, "phone")
             .await
             .result,
         Some(serde_json::json!([]))
@@ -532,7 +544,7 @@ async fn removal_without_a_new_appointment_id_also_supersedes_a_pending_write() 
         ));
         let card = one(&s, &who, action).await;
         lock(&fake.0).interrupted = true;
-        one(&s, &Caller::Person(true), answer(&card, true)).await;
+        one(&s, &local_person(true), answer(&card, true)).await;
         lock(&fake.0).ended = true;
         lock(&fake.0).managed.clear();
         lock(&fake.0).interrupted = false;
@@ -550,7 +562,7 @@ async fn recovery_stops_when_the_agent_has_been_removed_from_the_roster() {
     let c = one(&s, &who, ask()).await;
     lock(&fake.0).interrupted = true;
     assert_eq!(
-        one(&s, &Caller::Person(true), answer(&c, true)).await.state,
+        one(&s, &local_person(true), answer(&c, true)).await.state,
         State::Approved
     );
     lock(&fake.0).unseated = true;
@@ -567,7 +579,7 @@ async fn refusal_survives_a_new_process() {
     let dir = tempfile::tempdir().unwrap();
     let (s, who) = setup(&dir, Fake::default()).await;
     let c = one(&s, &who, ask()).await;
-    one(&s, &Caller::Person(true), answer(&c, false)).await;
+    one(&s, &local_person(true), answer(&c, false)).await;
     s.store
         .set_session_state("run", SessionState::Ended)
         .unwrap();
@@ -590,7 +602,7 @@ async fn appointment_while_paused_or_restarting() {
         s.store.set_session_state("run", state).unwrap();
         s.recover_appointments().await.unwrap();
         assert_eq!(
-            one(&s, &Caller::Person(true), answer(&c, true)).await.state,
+            one(&s, &local_person(true), answer(&c, true)).await.state,
             State::Applied
         );
         assert_eq!(lock(&fake.0).applied, [c.id]);
@@ -615,7 +627,7 @@ async fn chair_change_since_display_invalidates_approval() {
     replace("previous");
     let c = one(&s, &who, chair()).await;
     replace("successor");
-    let result = one(&s, &Caller::Person(true), answer(&c, true)).await;
+    let result = one(&s, &local_person(true), answer(&c, true)).await;
     assert_eq!(result.state, State::Superseded);
     assert!(c.question.contains("replaces previous"));
     assert!(result.question.contains("successor"));
@@ -667,7 +679,7 @@ async fn sleeping_host_can_receive_an_appointment_and_wake_with_the_same_request
         }
         assert!(!s.appointment_call(who, ask()).await.ok);
         assert_eq!(
-            one(&s, &Caller::Person(true), answer(&card, true))
+            one(&s, &local_person(true), answer(&card, true))
                 .await
                 .state,
             State::Applied
@@ -732,7 +744,7 @@ async fn appointment_listing_does_not_probe_and_sweep_only_reads_active_work() {
     s.store
         .set_session_state("run", SessionState::Ended)
         .unwrap();
-    let person = Caller::Person(true);
+    let person = local_person(true);
     assert_eq!(
         one(
             &s,
@@ -791,4 +803,20 @@ async fn an_explicit_stop_or_removed_seat_ends_an_open_appointment() {
         s.recover_appointments().await.unwrap();
         assert_eq!(s.record(&card.id).unwrap().card.state, State::SessionEnded);
     }
+}
+
+#[test]
+fn old_person_decision_has_no_invented_machine() {
+    let actor: Actor = serde_json::from_value(serde_json::json!({
+        "kind":"person","speaker":"alice","presence_checked":true
+    }))
+    .unwrap();
+    assert!(matches!(
+        actor,
+        Actor::Person {
+            machine: None,
+            presence_checked: true,
+            ..
+        }
+    ));
 }

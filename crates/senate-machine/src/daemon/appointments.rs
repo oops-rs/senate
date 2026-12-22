@@ -217,16 +217,21 @@ impl dyn AppointmentGrant + '_ {
             Err(e) if e.code == codes::NOT_PRESIDING => return Ok(Outcome::Superseded),
             Err(e) => return Err(e),
         };
-        let actor = r.approving_session.as_ref().map_or(
-            Caller::Person(matches!(
-                r.card.decided_by,
+        let actor = match (&r.approving_session, &r.card.decided_by) {
+            (Some(ai), Some(Actor::Session { .. })) => Caller::Session(ai.clone()),
+            (
+                None,
                 Some(Actor::Person {
-                    presence_checked: true,
+                    presence_checked,
+                    machine,
                     ..
-                })
-            )),
-            |ai| Caller::Session(ai.clone()),
-        );
+                }),
+            ) => Caller::Person {
+                checked: *presence_checked,
+                machine: machine.clone(),
+            },
+            _ => return Ok(Outcome::Superseded),
+        };
         if !facts.valid(r)
             || facts.actor(&actor) != r.card.decided_by
             || !shared.current(&r.requester).await?
@@ -275,7 +280,10 @@ pub(super) struct Probe {
 
 #[derive(Clone)]
 enum Caller {
-    Person(bool),
+    Person {
+        checked: bool,
+        machine: Option<String>,
+    },
     Session(Identity),
 }
 
@@ -296,7 +304,11 @@ impl Front {
         // after origin verification and before asking for human presence.
         let card = if self.hub.is_some() {
             let reply = self
-                .person_appointment(Decision::Show { id: id.clone() }, false)
+                .person_appointment(
+                    Decision::Show { id: id.clone() },
+                    false,
+                    shared.machines.local(),
+                )
                 .await;
             if let Some(e) = reply.error {
                 return Err(e);
@@ -361,17 +373,19 @@ impl Front {
         let origin = approval_guard::VERIFIED_ORIGIN
             .try_with(|o| *o)
             .unwrap_or("");
-        let checked = match origin {
-            "app" | "person-terminal" => self.user_presence_auth,
-            remote_app::REMOTE_APP if self.hub.is_none() => {
-                machines::USER_VERIFIED.try_with(|v| *v).unwrap_or(false)
-            }
-            _ => return Reply::err(shared.appointment_denied()),
-        };
-        self.person_appointment(decision, checked).await
+        if !matches!(origin, "app" | "person-terminal") {
+            return Reply::err(shared.appointment_denied());
+        }
+        self.person_appointment(decision, self.user_presence_auth, shared.machines.local())
+            .await
     }
 
-    pub(super) async fn person_appointment(&self, decision: Decision, checked: bool) -> Reply {
+    pub(super) async fn person_appointment(
+        &self,
+        decision: Decision,
+        checked: bool,
+        machine: &str,
+    ) -> Reply {
         let shared = self.primary();
         if !checked
             && self.user_presence_auth
@@ -388,7 +402,13 @@ impl Front {
                 .await;
         }
         shared
-            .appointment_call(Caller::Person(checked), Action::Desk { decision })
+            .appointment_call(
+                Caller::Person {
+                    checked,
+                    machine: Some(quote(machine)),
+                },
+                Action::Desk { decision },
+            )
             .await
     }
 }
@@ -891,7 +911,8 @@ impl Authority {
     fn actor(&self, caller: &Caller) -> Option<Actor> {
         let speaker = self.speaker.clone();
         match caller {
-            Caller::Person(checked) if !self.agent_speaker => Some(Actor::Person {
+            Caller::Person { checked, machine } if !self.agent_speaker => Some(Actor::Person {
+                machine: machine.clone(),
                 speaker,
                 presence_checked: *checked,
             }),

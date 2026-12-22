@@ -1061,7 +1061,7 @@ impl Front {
             if self.hub.is_some() || caller_is_agent || node == self.machines.local() {
                 return Err("invalid appointment origin".into());
             }
-            return Ok(self.person_appointment(decision, user_verified).await);
+            return Ok(self.person_appointment(decision, user_verified, node).await);
         }
         if let Request::AppointmentRelay {
             session_id,
