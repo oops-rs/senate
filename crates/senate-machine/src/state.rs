@@ -237,6 +237,10 @@ CREATE TABLE IF NOT EXISTS hosted_auto_resume (
     detail     TEXT,
     dropped    TEXT NOT NULL DEFAULT '[]'
 );
+CREATE TABLE IF NOT EXISTS worker_queue (
+    singleton INTEGER PRIMARY KEY CHECK(singleton = 1),
+    record TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS spawn_attempts (
     id      TEXT PRIMARY KEY,
     record  TEXT NOT NULL,
@@ -4200,6 +4204,25 @@ impl Store {
     }
 
     // ---- hosted spawn attempts -------------------------------------------
+
+    pub(crate) fn worker_queue(&self) -> Result<Option<String>, StoreError> {
+        Ok(self
+            .conn()
+            .query_row(
+                "SELECT record FROM worker_queue WHERE singleton=1",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?)
+    }
+
+    pub(crate) fn save_worker_queue(&self, record: &str) -> Result<(), StoreError> {
+        self.conn().execute(
+            "INSERT OR REPLACE INTO worker_queue VALUES (1, ?1)",
+            [record],
+        )?;
+        Ok(())
+    }
 
     pub(crate) fn spawn_attempt(&self, id: &str) -> Result<Option<String>, StoreError> {
         Ok(self
