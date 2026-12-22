@@ -24,6 +24,9 @@ pub(crate) enum Expected {
 pub(crate) struct Record {
     pub card: AppointmentCard,
     pub requester: Option<Identity>,
+    /// Distinguish removing the last committee from removing all.
+    #[serde(default)]
+    pub removal_target: Option<CommitteeId>,
     #[serde(default)]
     pub note: Option<String>,
     #[serde(default)]

@@ -471,12 +471,23 @@ impl Shared {
         self.save_card(r)
     }
 
+    async fn sweep_open_card(&self, r: &mut Record) -> Result<(), IpcError> {
+        if r.card.removal && Utc::now() < r.card.expires_at {
+            let grant = self.appointments.grant();
+            let facts = grant.authority(self, None).await?;
+            let current = grant.snapshot(self, &r.card, &facts).await?;
+            self.refresh_removal(r, &facts, &current.expected)?;
+            return Ok(());
+        }
+        self.refresh_card(r).await
+    }
+
     pub(super) async fn recover_appointments(&self) -> Result<(), IpcError> {
         let _guard = self.appointments.writer.lock().await;
         for mut r in self.store.active_appointments()? {
             let result = match r.card.state {
                 State::Approved => self.apply_card(&mut r).await,
-                State::Open => self.refresh_card(&mut r).await,
+                State::Open => self.sweep_open_card(&mut r).await,
                 _ => continue,
             };
             if let Err(e) = result
@@ -578,6 +589,8 @@ impl Shared {
         // read nor a refusal depends on a live requester. Expiry still wins.
         if approve {
             self.refresh_card(&mut r).await?;
+        } else if r.card.removal {
+            self.sweep_open_card(&mut r).await?;
         } else if Utc::now() >= r.card.expires_at {
             r.card.state = State::Expired;
             self.save_card(&r)?;
@@ -799,6 +812,7 @@ impl Shared {
             note,
             alias,
             requester: Some(who),
+            removal_target: None,
             owner: facts.owner,
             term: facts.term,
             before: before.expected,
@@ -806,6 +820,22 @@ impl Shared {
         };
         self.save_card(&record)?;
         Ok(record.display(l))
+    }
+
+    fn refresh_removal(
+        &self,
+        r: &mut Record,
+        facts: &Authority,
+        expected: &Expected,
+    ) -> Result<(), IpcError> {
+        if Utc::now() >= r.card.expires_at {
+            r.card.state = State::Expired;
+        } else if !facts.valid(r) || r.before != *expected {
+            r.supersede(self.locale, expected);
+        } else {
+            return Ok(());
+        }
+        self.save_card(r)
     }
 
     async fn review_removal(
@@ -828,6 +858,20 @@ impl Shared {
         let Expected::Secretary(scope) = &snapshot.expected else {
             return Err(self.appointment_denied());
         };
+        // Check every target for this secretary before returning a match,
+        // even when the new scope no longer has anything to remove.
+        let mut existing = None;
+        for mut r in self.store.active_appointments()? {
+            if r.card.removal && r.card.state == State::Open && r.card.senator == card.senator {
+                self.refresh_removal(&mut r, facts, &snapshot.expected)?;
+                if r.card.state == State::Open && r.removal_target.as_ref() == committee {
+                    existing = Some(r.card);
+                }
+            }
+        }
+        if let Some(existing) = existing {
+            return Ok(existing);
+        }
         // Replacing the scope cancels outstanding work. A single-target
         // removal must never silently cancel work on a different committee.
         if committee.is_some_and(|target| snapshot.pending.iter().any(|c| c != target)) {
@@ -866,6 +910,7 @@ impl Shared {
         let record = Record {
             card,
             requester: None,
+            removal_target: committee.cloned(),
             note: None,
             alias: None,
             owner: facts.owner.clone(),

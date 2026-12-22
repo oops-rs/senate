@@ -865,3 +865,36 @@ fn older_wire_card_has_no_removals_or_progress() {
     assert!(old.retained.is_empty() && old.completed.is_empty() && old.pending.is_empty());
     assert!(old.reason.is_none());
 }
+
+#[tokio::test]
+async fn removal_reviews_reuse_the_open_target_and_retire_stale_states() {
+    let dir = tempfile::tempdir().unwrap();
+    let fake = Fake::default();
+    let (s, _) = setup(&dir, fake.clone()).await;
+    lock(&fake.0).managed = names(&["senate"]);
+    assert!(!s.store.has_appointment_table());
+    let person = local_person(true);
+    let review = |committee| Action::Desk {
+        decision: Decision::ReviewRemoval {
+            senator: "worker".parse().unwrap(),
+            committee,
+        },
+    };
+    let (a, b) = tokio::join!(
+        one(&s, &person, review(None)),
+        one(&s, &person, review(None))
+    );
+    assert_eq!(a.id, b.id);
+    let single = one(&s, &person, review(Some("senate".parse().unwrap()))).await;
+    assert_ne!(single.id, a.id);
+    lock(&fake.0).generation = Some(EventId::new());
+    let fresh = one(&s, &person, review(None)).await;
+    assert_ne!(fresh.id, a.id);
+    assert_eq!(s.store.active_appointments().unwrap().len(), 1);
+    for id in [&a.id, &single.id] {
+        assert_eq!(s.record(id).unwrap().card.state, State::Superseded);
+    }
+    lock(&fake.0).managed.clear();
+    s.recover_appointments().await.unwrap();
+    assert_eq!(s.record(&fresh.id).unwrap().card.state, State::Superseded);
+}
