@@ -4566,10 +4566,7 @@ impl SenateMcp {
                         ),
                     });
                 };
-                let key = senate_core::conference::ConferenceCreateKey::new(raw_key).map_err(|e| match self.locale {
-                    Locale::Zh => "幂等键须为 1–128 个字符，以英文字母或数字开头，仅限 A-Z a-z 0-9 . _ : ~ -".to_string(),
-                    Locale::En => e.to_string(),
-                })?;
+                let key = ipc::conference_key(raw_key, self.locale)?;
                 let reply: senate_core::conference::KeyedConference = self
                     .call(&Request::Conference(ipc::ConferenceRequest::ConveneByKey {
                         idempotency_key: key.clone(),

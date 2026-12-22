@@ -3178,6 +3178,18 @@ pub fn new_conference_key() -> String {
     uuid::Uuid::new_v4().to_string()
 }
 
+pub fn conference_key(
+    raw: String,
+    locale: Locale,
+) -> Result<senate_core::conference::ConferenceCreateKey, String> {
+    senate_core::conference::ConferenceCreateKey::new(raw).map_err(|error| match locale {
+        Locale::Zh => {
+            "幂等键须为 1–128 个字符，以英文字母或数字开头，仅限 A-Z a-z 0-9 . _ : ~ -".to_string()
+        }
+        Locale::En => error.to_string(),
+    })
+}
+
 pub fn conference_unknown(
     key: &senate_core::conference::ConferenceCreateKey,
     locale: Locale,

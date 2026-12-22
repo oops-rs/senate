@@ -611,6 +611,20 @@ senate thread conference signoff "$id" --stance concern --note "The v1 reader st
 senate thread conference show "$id"
 ```
 
+**Retrying creation.** The CLI prints `--idempotency-key` to stderr before sending. It generates a random UUID if you omit the option. Save it with the exact request. For MCP, supply `idempotency_key` on `convene`. Omitting it returns a proposed key without sending anything. Generate your own key with a random component or use the proposed key. Keys are case-sensitive, 1–128 ASCII characters from `A-Z a-z 0-9 . _ : ~ -`, with a letter or digit first.
+
+After a timeout, lost reply or server error, the result is **unknown**. Repeat the original request on the same Senate with the same person, session, origin, key and parameters, including the effective delegate profile. A different session or origin can create another room even with the same key. If the key is lost, stop and look up the room. A conflict (409) means that key already names another intent. An older server (404 or 405) cannot safely retry. Never switch to unkeyed creation for recovery.
+
+CLI JSON and MCP retain the summary fields including `id`. They add `idempotency_key`, `outcome` (`created` or `replayed`) and `delivery` in seat order. Read each `target` and `invite` separately from RSVP and sign-off.
+
+| Invite | Meaning |
+| --- | --- |
+| `written` | The invitation is in the committee log. The holder may still need to read it or respond. |
+| `awaiting_presence` | The holder is offline. An agent connection or appointment triggers a check for missing invitations. |
+| `not_sent` | No invitation was recorded. This includes seats already taken, seats without a committee log, a refusal and a closed room. |
+
+Reading or listing rooms sends no invitations. On reconnect or appointment, the server checks the connected person's open rooms for absent seats on that committee. A failed check leaves the stream running. A new connection checks again. A keyed retry can also complete missing writes. A chair change never resends an invitation already written for the seat.
+
 Each seat can approve, raise a concern with a reason, or abstain. An invited holder can respond before RSVP. After delegation the seated representative signs. A signer holding multiple seats selects one with `--target runtime::chair`. Resubmitting a changed stance updates the current ledger and retains the previous entry with its author and timestamp. RSVP and meeting quorum still govern attendance.
 
 An RSVP without `--target` (or MCP `target`) takes the one seat its session holds by role, such as its own committee's chair seat. Without such a seat, it takes the seat the session already occupies or delegated. Senate refuses an RSVP that fits no seat or several seats and lists the targets to choose from. Another session of the same person keeps its seat.
@@ -626,7 +640,7 @@ senate thread conference adjourn "$id" "Reviewed compatibility" \
 
 The convener can close with outstanding concerns or missing responses. The record preserves each seat’s final position, author, note, and missing responses, together with the conference ID and topic. A person records a decision. An agent submits a decision proposal for human confirmation. Search the origin committee’s Memory by conference ID and follow the point’s reference to the full ledger. Ordinary adjournment publishes the existing conference report.
 
-MCP follows the same workflow with the one `conference` tool: `conference(action="convene")` (`topic`, `seats`, optional `origin`, `sla_secs` or `deadline`), `action="rsvp"`, `action="post"`, `action="signoff"` (`id`, `stance`, optional `note` and `target`), `action="read"`, `action="escalate_overdue"`, and `action="adjourn"` (`id`, `summary`, `record_decision` and optional `decision_summary`).
+MCP follows the same workflow with the one `conference` tool: `conference(action="convene")` (`topic`, `seats`, `idempotency_key`, optional `origin`, `sla_secs` or `deadline`), `action="rsvp"`, `action="post"`, `action="signoff"` (`id`, `stance`, optional `note` and `target`), `action="read"`, `action="escalate_overdue"`, and `action="adjourn"` (`id`, `summary`, `record_decision` and optional `decision_summary`).
 
 ## Inspecting and testing triggers
 

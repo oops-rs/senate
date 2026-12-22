@@ -339,30 +339,50 @@ async fn review_from_cli_and_stdio_mcp_reaches_committee_memory() {
         review["signoffs"][1]["current"]["note"],
         "Keep legacy decoding"
     );
-    let call = json!({
-        "jsonrpc":"2.0", "id":3, "method":"tools/call",
-        "params":{"name":"conference", "arguments":{
-            "action":"convene", "idempotency_key":"d1ad3d56-a19d-47eb-b95e-39ad317ad216", "topic":"Delegate profile roundtrip", "profile":"reviewer",
-            "seats":[format!("senator::{BOB_CLAUDE}")],
-        }},
+    let mut arguments = json!({
+        "action":"convene", "topic":"Delegate profile roundtrip", "profile":"reviewer",
+        "seats":[format!("senator::{BOB_CLAUDE}")],
     });
-    input
-        .write_all(format!("{call}\n").as_bytes())
-        .await
-        .unwrap();
-    let reply: Value = serde_json::from_str(
-        &tokio::time::timeout(WAIT, lines.next_line())
+    let mut room = Value::Null;
+    for (rpc, expected) in [(30, None), (31, Some("created")), (32, Some("replayed"))] {
+        let call = json!({
+            "jsonrpc":"2.0", "id":rpc, "method":"tools/call",
+            "params":{"name":"conference", "arguments":arguments},
+        });
+        input
+            .write_all(format!("{call}\n").as_bytes())
             .await
-            .unwrap()
-            .unwrap()
-            .unwrap(),
-    )
-    .unwrap();
-    let text = reply["result"]["content"][0]["text"].as_str().unwrap();
-    let review: Value = serde_json::from_str(text).unwrap_or_else(|_| panic!("{reply}"));
-    assert_eq!(review["profile"], "reviewer");
-    assert_eq!(review["outcome"], "created");
-    assert_eq!(review["delivery"][0]["invite"], "not_sent");
+            .unwrap();
+        let reply: Value = serde_json::from_str(
+            &tokio::time::timeout(WAIT, lines.next_line())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap(),
+        )
+        .unwrap();
+        let text = reply["result"]["content"][0]["text"].as_str().unwrap();
+        let Some(expected) = expected else {
+            assert_eq!(reply["result"]["isError"], true, "{reply}");
+            let key = text
+                .split_once("idempotency_key=")
+                .unwrap()
+                .1
+                .get(..36)
+                .unwrap();
+            arguments["idempotency_key"] = json!(key);
+            continue;
+        };
+        let review: Value = serde_json::from_str(text).unwrap_or_else(|_| panic!("{reply}"));
+        assert_eq!(review["profile"], "reviewer");
+        assert_eq!(review["outcome"], expected);
+        assert_eq!(review["delivery"][0]["invite"], "not_sent");
+        if room.is_null() {
+            room = review["id"].clone();
+        } else {
+            assert_eq!(review["id"], room);
+        }
+    }
     // `read` with `after` returns only newer events and where to go on.
     let mut next_after = 0;
     for (rpc, after) in [(4, None), (5, Some(()))] {

@@ -219,10 +219,18 @@ pub(super) fn run(args: Conference) -> anyhow::Result<()> {
                     .map(|t| parse_linked_thread(&t))
                     .collect::<anyhow::Result<Vec<_>>>()?;
                 use crate::ipc::{self, ClientError};
-                let key = senate_core::conference::ConferenceCreateKey::new(
-                    idempotency_key.unwrap_or_else(ipc::new_conference_key)
-                ).map_err(|_| anyhow::anyhow!(locale.pick("幂等键须为 1–128 个字符，以英文字母或数字开头，仅限 A-Z a-z 0-9 . _ : ~ -", "Use 1–128 characters from A-Z a-z 0-9 . _ : ~ - starting with a letter or digit")))?;
-                eprintln!("{} --idempotency-key {}",locale.pick("如需重试，请使用原会话、原委员会、相同参数和", "To retry, use the same session, origin and parameters with"),key.as_str());
+                let key = ipc::conference_key(
+                    idempotency_key.unwrap_or_else(ipc::new_conference_key),
+                    locale,
+                ).map_err(anyhow::Error::msg)?;
+                eprintln!(
+                    "{} --idempotency-key {}",
+                    locale.pick(
+                        "如需重试，请使用原会话、原委员会、相同参数和",
+                        "To retry, use the same session, origin and parameters with",
+                    ),
+                    key.as_str(),
+                );
                 let reply: senate_core::conference::KeyedConference = daemon_call(
                     &paths,
                     &Request::Conference(ipc::ConferenceRequest::ConveneByKey {
@@ -230,7 +238,11 @@ pub(super) fn run(args: Conference) -> anyhow::Result<()> {
                         idempotency_key: key.clone(),
                         body: senate_core::CreateConferenceRequest {
                             profile,
-                            review: ConferenceReview {origin, sla_secs: sla, deadline},
+                            review: ConferenceReview {
+                                origin,
+                                sla_secs: sla,
+                                deadline,
+                            },
                             from: None,
                             topic,
                             seats: parsed_seats,
@@ -238,7 +250,8 @@ pub(super) fn run(args: Conference) -> anyhow::Result<()> {
                         },
                     }),
                 )
-                .await.map_err(|error| match error.downcast_ref::<ClientError>() {
+                .await
+                .map_err(|error| match error.downcast_ref::<ClientError>() {
                     Some(ClientError::Timeout | ClientError::Io(_) | ClientError::Protocol(_)) =>
                         anyhow::anyhow!(ipc::conference_unknown(&key, locale)),
                     _ => error,

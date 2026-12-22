@@ -669,7 +669,8 @@ Use `mcp__senate__spawn` with `action: \"spawn\"` and worktree parameters when a
 
 Conference rooms (`conf-<ulid>`) let multiple committees align and record formal sign-offs without synchronous meetings:
 
-1. **Convene**: `conference(action=\"convene\")` with `topic`, invited `seats` (`<committee>::chair` or `senator::<name>`), optional `linked_threads`, and `sla_secs` / `deadline`.
+1. **Convene**: `conference(action=\"convene\")` with `idempotency_key` (include a random component), `topic`, invited `seats` (`<committee>::chair` or `senator::<name>`), optional `linked_threads`, and `sla_secs` / `deadline`.
+   Omit the key to get a proposed key without sending. Save the key before calling. If the outcome is unknown, repeat only with the original person, session, origin, key and parameters. Never open a replacement room. Check `outcome` and each `delivery` entry. A written invitation is a log entry. An offline seat waits for its holder to connect. Reading does not send invitations.
 2. **RSVP**: Invited seats respond via `conference(action=\"rsvp\")` with `id` and `response: \"attend\"` or `\"delegate\"` (with a scoped brief).
 3. **Discuss**: Use `conference(action=\"post\")` and `conference(action=\"read\")`. A person's post opens a round; the floor then gives agents one turn. Name a peer in `to` to notify it: each agent gets at most 3 such notifications per round, and the post's reply lists who it reached (`addressed`) and who not (`held`). Catch up with `read` and `after` (the last `next_after`) instead of re-reading the room; `thread` with the room id reads it from a seq.
 4. **Sign-off**: Record each seat's position with `conference(action=\"signoff\")` (`stance: \"approve\"`, `\"concern\"` with `note`, or `\"abstain\"`). The convener can nudge overdue seats once with `conference(action=\"escalate_overdue\")`.
