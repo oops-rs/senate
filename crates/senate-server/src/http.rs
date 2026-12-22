@@ -682,6 +682,34 @@ async fn handoff_inbox(
         .collect();
     let mut handoffs = Vec::new();
     let mut ended = std::collections::BTreeSet::new();
+    // One that ended before `since` is not among the entries, but its task
+    // may still look open on the board.
+    let listed: std::collections::BTreeSet<_> = entries.iter().map(|e| e.root).collect();
+    for t in &threads {
+        if t.kind != sins::Kind::Request
+            || t.state == sins::StatusState::Archived
+            || listed.contains(&t.root)
+        {
+            continue;
+        }
+        let root = state
+            .store
+            .get(&committee, t.root)
+            .await
+            .map_err(|e| ApiFailure::new(500u16, "store", e.to_string()))?;
+        if root.is_some_and(|e| sins::Handoff::of(&e).is_some())
+            && procedure::invoke(
+                &state,
+                &person,
+                caller.0.as_ref(),
+                sins::engine::procedure::ReadHandoff(committee.clone(), t.root),
+            )
+            .await?
+            .is_some_and(|info| info.accepted.is_none() && info.lapsed.is_some())
+        {
+            ended.insert(t.root);
+        }
+    }
     for entry in entries {
         let root = entry.root;
         let local_sender = entry.direction == Sent || entry.peer.is_none();

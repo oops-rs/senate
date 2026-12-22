@@ -932,6 +932,20 @@ async fn handoff_review_assigned_waiting() {
         .on_inbox(&caller("worker"), None, None, false)
         .await
         .unwrap();
+    // The chair's secretary no longer manages both: nobody waits for it any
+    // more, however long ago that was.
+    cover(&server, vec![here()]).await;
+    for since in [0, chrono::Utc::now().timestamp() + 1] {
+        let page = s
+            .api
+            .inbox_page(&there(), since, Some(&seat("worker")))
+            .await
+            .unwrap();
+        assert!(
+            page.threads.iter().all(|t| t.root != root),
+            "{since}: {page:?}"
+        );
+    }
     server.shutdown().await.unwrap();
     assert!(assigned.handoffs.is_empty());
     assert!(assigned.threads.iter().any(|t| t.root == root));

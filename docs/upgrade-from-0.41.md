@@ -68,8 +68,9 @@ First arrivals only coordinate. Check skipped chairs. Repeat the command
 to resume an unfinished list.
 
 The Speaker appoints chairs. Secretaries work through their assigned chairs.
-Between committees sharing a secretary or a Joint, the receiving chair
-decides. Other cross-committee requests go to the Speaker. Appointed chairs
+A request sent to the chair of another committee is decided by that chair if
+both are appointed and the committees share a secretary or a Joint that covers
+the request. All other cross-committee requests go to the Speaker. Appointed chairs
 start workers, assign tasks and answer eligible prompts for their committee's
 workers started under an appointment. Workers get only assigned tasks.
 Removal or replacement ends the chair's authority and its term's permits.
