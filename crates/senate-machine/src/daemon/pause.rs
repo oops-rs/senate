@@ -368,6 +368,20 @@ impl Shared {
         let target = self.resolve_restore(senator, None).await?;
         let primary = target.session.agent.clone();
         let paused = self.store.paused(&primary).map_err(internal)?;
+        let mut model = model;
+        if let Some(at) = cause.automatic_pause() {
+            if !paused
+                .as_ref()
+                .is_some_and(|p| p.phase.is_none() && p.paused_at.timestamp_millis() == at)
+            {
+                return Err(IpcError::bad_request("Pause changed / 暂停记录已变更"));
+            }
+            if !self.config.resume_keep_permission_skips
+                && let Some((acp, _)) = auto_resume::without_permission_skips(&target.model.acp)
+            {
+                model.acp = acp;
+            }
+        }
         if paused.as_ref().is_some_and(|p| p.phase.is_some()) {
             return self
                 .wake(&AliasName::bare(primary), hibernation::Trigger::Manual)

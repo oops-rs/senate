@@ -21,8 +21,18 @@ pub(super) enum Source {
 #[derive(Clone, Copy)]
 pub(super) enum RestoreCause<'a> {
     Direct,
-    AutoResume,
+    AutoResume(i64),
     Queued(&'a Restore),
+}
+
+impl RestoreCause<'_> {
+    pub(super) fn automatic_pause(self) -> Option<i64> {
+        match self {
+            Self::AutoResume(at) => Some(at),
+            Self::Queued(saved) => saved.automatic_pause,
+            Self::Direct => None,
+        }
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -34,6 +44,8 @@ pub(super) struct Restore {
     session: String,
     incarnation: u64,
     model: ipc::HostedModel,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    automatic_pause: Option<i64>,
 }
 
 #[derive(Default)]
@@ -946,16 +958,6 @@ impl Shared {
         model: &ipc::HostedModel,
         cause: RestoreCause<'_>,
     ) -> Result<Permit<'_>, IpcError> {
-        if matches!(cause, RestoreCause::AutoResume) {
-            return self
-                .reserve_worker(
-                    committee,
-                    &ipc::new_spawn_attempt_id(),
-                    auth.actor(),
-                    Source::Automatic,
-                )
-                .await;
-        }
         let retry = if let RestoreCause::Queued(saved) = cause {
             Some(saved)
         } else {
@@ -970,7 +972,21 @@ impl Shared {
                 "Restore target or chair changed / 恢复目标或主席已变更",
             ));
         }
-        let person = *selector == SessionSelector::default() && retry.is_none();
+        let person =
+            *selector == SessionSelector::default() && matches!(cause, RestoreCause::Direct);
+        let automatic_pause = cause.automatic_pause();
+        if let Some(at) = automatic_pause
+            && (!self.config.resume_on_start
+                || !self
+                    .store
+                    .paused(&session.agent)
+                    .map_err(internal)?
+                    .is_some_and(|p| p.phase.is_none() && p.paused_at.timestamp_millis() == at))
+        {
+            return Err(IpcError::bad_request(
+                "Automatic resume disabled or pause changed / 自动恢复已关闭或暂停记录已变更",
+            ));
+        }
         let id = retry.map_or_else(|| format!("restore-{}", EventId::new()), |r| r.id.clone());
         if !person && retry.is_none() {
             let intent = Restore {
@@ -981,6 +997,7 @@ impl Shared {
                 session: session.session_id.clone(),
                 incarnation: session.incarnation,
                 model: model.clone(),
+                automatic_pause,
             };
             let record = serde_json::to_string(&intent).map_err(IpcError::internal)?;
             self.store
@@ -1024,22 +1041,43 @@ impl Shared {
         let saved = self.store.spawn_attempt(&entry.id).map_err(internal)?;
         if let Some(intent) = saved.and_then(|s| serde_json::from_str::<Restore>(&s).ok()) {
             let name = AliasName::bare(intent.agent.clone());
-            let result = self
-                .restore_inner(
+            let cause = RestoreCause::Queued(&intent);
+            let result = if intent.automatic_pause.is_some() {
+                self.resume_with(&name, intent.model.clone(), cause)
+                    .await
+                    .map(|_| ())
+            } else {
+                let caller = self.queued_caller(
                     &intent.selector,
-                    &name,
-                    intent.model.clone(),
-                    None,
-                    RestoreCause::Queued(&intent),
-                )
-                .await;
-            if let Err(error) = result {
-                if matches!(
-                    error.code.as_str(),
+                    &entry.committee,
+                    intent.term.as_ref().map(|t| &t.0),
+                )?;
+                self.restore_inner(&caller, &name, intent.model.clone(), None, cause)
+                    .await
+                    .map(|_| ())
+            };
+            if result.as_ref().is_err_and(|e| {
+                matches!(
+                    e.code.as_str(),
                     "worker_waiting" | codes::MACHINE_OFFLINE | codes::SERVER
-                ) {
-                    return Ok(());
-                }
+                )
+            }) {
+                return Ok(());
+            }
+            if let Some(at) = intent.automatic_pause
+                && let Some(mut record) = self.store.auto_resume(&intent.agent).map_err(internal)?
+                && record.paused_at.timestamp_millis() == at
+            {
+                record.at = chrono::Utc::now();
+                record.outcome = if result.is_ok() {
+                    ipc::AutoResumeOutcome::Resumed
+                } else {
+                    ipc::AutoResumeOutcome::Failed
+                };
+                record.detail = result.as_ref().err().map(|e| e.message.clone());
+                self.store.record_auto_resume(&record).map_err(internal)?;
+            }
+            if let Err(error) = result {
                 let note = NewEvent::new(
                     entry.committee,
                     Kind::Note,

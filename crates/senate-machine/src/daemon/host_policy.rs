@@ -821,7 +821,13 @@ impl Shared {
         waking: Option<&str>,
         cause: workers::RestoreCause<'_>,
     ) -> Result<SpawnReply, IpcError> {
-        let auth = self.authorize_host_action(selector).await?;
+        let auth = self
+            .authorize_spawn_inner(
+                selector,
+                None,
+                matches!(cause, workers::RestoreCause::Queued(_)),
+            )
+            .await?;
         let target = self
             .resolve_restore(senator, auth.committee_scope.as_ref())
             .await?;

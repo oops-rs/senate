@@ -12,7 +12,8 @@
 //!   that was tried, whatever came of it (even a daemon that died
 //!   mid-launch), is never tried again by a later start: it is reported
 //!   `already_attempted` and waits for `senate session resume`. A later
-//!   pause of the same session is a new one.
+//!   pause of the same session is a new one. A queued try continues from
+//!   its saved intent without claiming the pause again.
 //! - **No permission skips unasked.** The relaunch leaves out the launch
 //!   record's permission-skipping flags ([`strip_permission_skips`]) unless
 //!   `resume_keep_permission_skips`, and records each it left out.
@@ -241,10 +242,23 @@ impl Shared {
             _ => (HostedModel::default(), Vec::new()),
         };
         match self
-            .resume_with(&name, model, workers::RestoreCause::AutoResume)
+            .resume_with(
+                &name,
+                model,
+                workers::RestoreCause::AutoResume(paused.paused_at.timestamp_millis()),
+            )
             .await
         {
             Ok(_) => Some(record(AutoResumeOutcome::Resumed, None, dropped)),
+            Err(error) if error.code == "worker_waiting" => Some(record(
+                AutoResumeOutcome::AlreadyAttempted,
+                Some(
+                    self.locale
+                        .pick("正在等待执行者名额", "Waiting for a worker place")
+                        .into(),
+                ),
+                dropped,
+            )),
             Err(error) => Some(record(
                 AutoResumeOutcome::Failed,
                 Some(summary(&error.message)),

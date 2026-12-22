@@ -1341,6 +1341,11 @@ exec "$7" --exact daemon::machines::tests::node_runtime_fixture 3>&1 >&2
                 }
                 ("GET", "/v1/committee-aliases") => json!({}),
                 ("PUT", path) if path.starts_with("/v1/aliases/") => json!("claude1"),
+                ("GET", path)
+                    if path == senate_core::api::committee_seat_path(&"west".parse().unwrap()) =>
+                {
+                    json!({"unseated":false})
+                }
                 ("GET", "/v1/committees/west/delegation") => {
                     let events = history.as_ref().unwrap();
                     json!({"event_id":events[0].id,"grant_id":events[1].id,"seat":chair,"owner":"alice","expires_at":chrono::Utc::now()+chrono::Duration::hours(1)})
@@ -1383,7 +1388,8 @@ exec "$7" --exact daemon::machines::tests::node_runtime_fixture 3>&1 >&2
             Ok(http::Response::new(body.to_string()).into())
         })
     });
-    let front = test_front_configured(dir.path(), "studio", Some(local), |common, _| {
+    let front = test_front_configured(dir.path(), "studio", Some(local), |common, cfg| {
+        cfg.resume_on_start = true;
         common.scope_fixture = true;
         #[cfg(target_os = "macos")]
         {
@@ -4746,4 +4752,106 @@ async fn worker_limit_person_offline_and_capability() -> anyhow::Result<()> {
             .is_err()
     );
     Ok(())
+}
+
+#[cfg(unix)]
+async fn queued_restore(automatic: bool) -> anyhow::Result<()> {
+    let dir = crate::testenv::short_tempdir()?;
+    let (front, _) = receiving_front_with_chair(&dir, "claude-lead").await?;
+    let shared = front.primary();
+    let c: CommitteeId = "west".parse()?;
+    let chair: SenatorName = "claude-lead".parse()?;
+    let register =
+        |shared: &Shared, id: &str, chair: SenatorName| -> anyhow::Result<SessionSelector> {
+            shared.store.upsert_session(&SessionUpsert {
+                session_id: id.into(),
+                cwd: dir.path().into(),
+                git_root: None,
+                branch: None,
+                inferred_committee: None,
+                socket: None,
+                token: None,
+                claude_pid: None,
+                transcript_path: None,
+                ancestor_pids: vec![],
+                runtime: Runtime::Claude,
+                agent: chair.clone(),
+                agent_source: if id == "worker" {
+                    AgentSource::Session
+                } else {
+                    AgentSource::Harness
+                },
+            })?;
+            shared.store.join_session(id, &c)?;
+            Ok(SessionSelector {
+                session_id: Some(id.into()),
+                claude_pid: None,
+            })
+        };
+
+    let original = register(shared, "original", chair.clone())?;
+    let worker: SenatorName = "claude-worker".parse()?;
+    register(shared, "worker", worker.clone())?;
+    shared
+        .store
+        .mark_paused(&worker, &c, chrono::Utc::now(), None)?;
+    let mut held = Vec::new();
+    for i in 0..8 {
+        held.push(
+            shared
+                .reserve_worker(&c, &i.to_string(), "lead".into(), workers::Source::Agent)
+                .await?,
+        );
+    }
+    if automatic {
+        Box::pin(shared.auto_resume_on_start()).await;
+        Box::pin(shared.auto_resume_on_start()).await;
+        let record = shared.store.auto_resume(&worker)?.unwrap();
+        assert_eq!(record.detail.as_deref(), Some("Waiting for a worker place"));
+    } else {
+        let error = Box::pin(shared.restore_inner(
+            &original,
+            &AliasName::bare(worker.clone()),
+            Default::default(),
+            None,
+            workers::RestoreCause::Direct,
+        ))
+        .await
+        .err()
+        .unwrap();
+        assert_eq!(error.code, "worker_waiting", "{error:?}");
+    }
+    let queue = shared
+        .worker_queue(&original, Some(c.clone()), None, None)
+        .await?;
+    let waiting = queue["waiting"].as_array().unwrap();
+    assert_eq!(waiting.len(), 1);
+    let id = waiting[0]["id"].as_str().unwrap();
+    shared
+        .store
+        .set_session_state("original", SessionState::Ended)?;
+    register(shared, "replacement", chair)?;
+    drop(held);
+    Box::pin(shared.drain_workers()).await?;
+    assert_eq!(shared.store.spawn_attempt(id)?.as_deref(), Some("null"));
+    if automatic {
+        let record = shared.store.auto_resume(&worker)?.unwrap();
+        assert_eq!(
+            record.outcome,
+            ipc::AutoResumeOutcome::Resumed,
+            "{record:?}"
+        );
+    }
+    assert!(shared.store.session_host("worker")?.is_some());
+    Ok(())
+}
+#[cfg(unix)]
+#[tokio::test]
+async fn worker_limit_automatic_resume_queues() -> anyhow::Result<()> {
+    queued_restore(true).await
+}
+#[cfg(unix)]
+#[tokio::test]
+async fn worker_limit_restore_after_chair_restart() -> anyhow::Result<()> {
+    queued_restore(false).await
 }
