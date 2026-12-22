@@ -2117,6 +2117,7 @@ fn first_task_input(home: &std::path::Path) -> anyhow::Result<super::host_policy
     })
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn review_chair_current_watch() -> anyhow::Result<()> {
     let dir = tempfile::tempdir()?;
@@ -2254,26 +2255,32 @@ async fn recover_launch(interrupt: bool, duplicate_duty: bool) -> anyhow::Result
     Ok(())
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn review_cf_413() -> anyhow::Result<()> {
     Box::pin(review_cf_queue(1)).await
 }
+#[cfg(unix)]
 #[tokio::test]
 async fn review_cf_lost() -> anyhow::Result<()> {
     Box::pin(review_cf_queue(2)).await
 }
+#[cfg(unix)]
 #[tokio::test]
 async fn review_cf_switch() -> anyhow::Result<()> {
     Box::pin(review_cf_queue(3)).await
 }
+#[cfg(unix)]
 #[tokio::test]
 async fn review_cf_return() -> anyhow::Result<()> {
     Box::pin(review_cf_queue(4)).await
 }
+#[cfg(unix)]
 #[tokio::test]
 async fn review_cf_bound() -> anyhow::Result<()> {
     Box::pin(review_cf_queue(5)).await
 }
+#[cfg(unix)]
 async fn review_cf_queue(case: u8) -> anyhow::Result<()> {
     let dir = crate::testenv::short_tempdir()?;
     let (server, front) = Box::pin(rig(dir.path(), Arc::new(senate_log::MemoryStore::new()))).await;
@@ -2548,34 +2555,41 @@ async fn review_cf_queue(case: u8) -> anyhow::Result<()> {
     }
     Ok(())
 }
+#[cfg(unix)]
 #[tokio::test]
 async fn review_cf_waiting_json() -> anyhow::Result<()> {
     Box::pin(review_cf_queue(6)).await
 }
 
 tokio::task_local! {static CF_HOLD: Arc<(&'static str,tokio::sync::Notify,tokio::sync::Notify)>;}
+#[cfg(unix)]
 #[tokio::test]
 async fn review_cf_start_swap() -> anyhow::Result<()> {
     Box::pin(review_cf_queue(7)).await
 }
+#[cfg(unix)]
 #[tokio::test]
 async fn review_cf_after_duty() -> anyhow::Result<()> {
     Box::pin(review_cf_queue(8)).await
 }
+#[cfg(unix)]
 #[tokio::test]
 async fn review_cf_off_refusals() -> anyhow::Result<()> {
     Box::pin(review_cf_queue(9)).await
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn review_cf_publication_pending() -> anyhow::Result<()> {
     Box::pin(review_cf_queue(10)).await
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn review_cf_sleep_during_followup() -> anyhow::Result<()> {
     Box::pin(review_cf_queue(11)).await
 }
+#[cfg(unix)]
 #[tokio::test]
 async fn review_cf_expired_followup_respects_backoff() -> anyhow::Result<()> {
     Box::pin(review_cf_queue(12)).await
@@ -2741,6 +2755,7 @@ async fn single_task_approval_from_mac_paired_app_and_compute_node() -> anyhow::
     Ok(())
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn failed_sleep_stops_followup_and_notifies_once() -> anyhow::Result<()> {
     Box::pin(review_cf_queue(13)).await
