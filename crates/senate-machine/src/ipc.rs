@@ -5455,12 +5455,36 @@ pub(crate) const READER_FIELD: &str = ",\"reads_appointed_requests\":true}";
 /// A request the daemon only serves with a proof of its caller is not sent
 /// without one: the error says at which stage the proof failed.
 pub async fn request_line(socket: &Path, request: &Request) -> Result<Vec<u8>, ClientError> {
+    // Older personal requests use a strict, flattened schema.
+    request_line_with_reader(
+        socket,
+        request,
+        !matches!(
+            request,
+            Request::Personal(
+                PersonalRequest::View
+                    | PersonalRequest::Issue { .. }
+                    | PersonalRequest::Resume { .. }
+                    | PersonalRequest::Revoke { .. }
+            )
+        ),
+    )
+    .await
+}
+
+async fn request_line_with_reader(
+    socket: &Path,
+    request: &Request,
+    mark: bool,
+) -> Result<Vec<u8>, ClientError> {
     let mut body = serde_json::to_vec(request).map_err(|e| ClientError::Protocol(e.to_string()))?;
     // The proof covers the capability as well as the operation. Personal's
     // strict inner schema is decoded after removing this transport field.
     debug_assert_eq!(body.last(), Some(&b'}'));
-    body.pop();
-    body.extend_from_slice(READER_FIELD.as_bytes());
+    if mark {
+        body.pop();
+        body.extend_from_slice(READER_FIELD.as_bytes());
+    }
     let mut frame = Vec::new();
     #[cfg(feature = "fake-proofs")]
     if fake_proofs::on() {
@@ -5547,6 +5571,7 @@ pub mod fake_proofs {
 
 /// One connection to the daemon.
 pub struct IpcClient {
+    reader_required: bool,
     socket: PathBuf,
     reader: BufReader<OwnedReadHalf>,
     writer: OwnedWriteHalf,
@@ -5571,6 +5596,7 @@ impl IpcClient {
     pub(crate) fn from_stream(path: &Path, stream: crate::local::Stream) -> Self {
         let (r, w) = stream.into_split();
         Self {
+            reader_required: false,
             socket: path.to_path_buf(),
             reader: BufReader::new(r),
             writer: w,
@@ -5593,10 +5619,31 @@ impl IpcClient {
         written: &mut bool,
     ) -> Result<T, ClientError> {
         let exchange = async {
-            let line = request_line(&self.socket, request).await?;
+            // Ordinary calls keep their original frame until this daemon
+            // asks for the reader capability. Enabling checks its own readers.
+            let marked = self.reader_required
+                || matches!(
+                    request,
+                    Request::Personal(PersonalRequest::EnableChairs { .. })
+                        | Request::Join { .. }
+                        | Request::JoinAs { .. }
+                );
+            let line = request_line_with_reader(&self.socket, request, marked).await?;
             self.writer.write_all(&line).await?;
             *written = true;
-            self.read_reply().await
+            let result = self.read_reply().await;
+            // Only the reader gate's pre-dispatch refusal is safe to retry.
+            if !marked
+                && matches!(&result,Err(ClientError::Remote(e)) if e.code==codes::BAD_REQUEST && e.message==OLD_CHAIR_READER)
+            {
+                *written = false;
+                self.reader_required = true;
+                let marked = request_line_with_reader(&self.socket, request, true).await?;
+                self.writer.write_all(&marked).await?;
+                *written = true;
+                return self.read_reply().await;
+            }
+            result
         };
         tokio::time::timeout(timeout, exchange)
             .await
