@@ -134,6 +134,7 @@ impl ChairCache {
             .filter(|a| enabled && a.ended.is_none() && Some(&a.chair) == chair.as_ref())
             .cloned();
         Some(ipc::ChairStatus {
+            handoffs: Vec::new(),
             committee: committee.clone(),
             chair,
             appointed_authority: enabled,
@@ -695,6 +696,27 @@ impl Shared {
             .map_err(server_error)?;
         self.note_chair(&info);
         Ok(info)
+    }
+
+    pub(super) async fn on_chair_handoff(
+        &self,
+        selector: &SessionSelector,
+        root: Seq,
+        refusal: Option<&str>,
+    ) -> Result<Posted, IpcError> {
+        let (session, committee) = self.chairing(selector).await?;
+        if !self.verified_me().await?.appointed_authority {
+            return Err(IpcError::bad_request(
+                self.locale
+                    .pick("未启用任命权限。", "Appointed authority is disabled."),
+            ));
+        }
+        let result = self
+            .api
+            .decide_handoff(&committee, root, &session.agent, refusal)
+            .await
+            .map_err(server_error)?;
+        Ok(self.posted(result).await)
     }
 
     pub(super) async fn chairing(
@@ -1499,6 +1521,7 @@ impl Shared {
                     .await
                     .map_err(|e| self.refusal(e))?;
                 Posted {
+                    handoff: None,
                     intended: None,
                     notes: Vec::new(),
                     committee: r.event.committee,
@@ -2042,12 +2065,23 @@ impl Shared {
             // Validate a question to the chair against the actual holder, while
             // keeping the role address in the log for handover and delivery.
             if to.contains(&Address::Chair)
-                && let Some(holder) = self.verified_chair(&committee).await?
+                && let info = self.verified_chair_info(&committee).await?
+                && let Some(holder) = info.chair.as_ref()
             {
+                // A secretary hands work to an appointed person. Ordinary
+                // questions keep the role address across changes of chair.
+                if kind == SayKind::Request
+                    && to == [Address::Chair]
+                    && self.machines.require_appointed.load(Ordering::SeqCst)
+                    && info.secretary(&session.agent).is_some()
+                    && info.appointment().is_some()
+                {
+                    to = vec![Address::senator(holder)];
+                }
                 let recipients = to
                     .iter()
                     .map(|address| match address {
-                        Address::Chair => Address::senator(&holder),
+                        Address::Chair => Address::senator(holder),
                         other => other.clone(),
                     })
                     .collect::<Vec<_>>();

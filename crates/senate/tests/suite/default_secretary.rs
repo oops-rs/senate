@@ -255,6 +255,7 @@ async fn headless_secretary_streams_progress_and_continues_its_thread() {
             assert!(body.contains(&dir.path().canonicalize().unwrap().display().to_string()));
             assert!(body.ends_with(prompt));
             ipc::Reply::ok(&ipc::Posted {
+                handoff: None,
                 committee: office(),
                 seq,
                 thread,
@@ -286,6 +287,7 @@ async fn headless_secretary_streams_progress_and_continues_its_thread() {
             assert_eq!(committee, Some(office()));
             assert_eq!(thread, seq);
             ipc::Reply::ok(&ipc::ThreadReply {
+                handoff: None,
                 committee: office(),
                 root,
                 events: events.clone(),
@@ -316,6 +318,7 @@ async fn headless_secretary_streams_progress_and_continues_its_thread() {
         exchange(&listener, |request| {
             assert!(matches!(request, Request::Thread { thread, .. } if thread == seq));
             ipc::Reply::ok(&ipc::ThreadReply {
+                handoff: None,
                 committee: office(),
                 root,
                 events: events.clone(),

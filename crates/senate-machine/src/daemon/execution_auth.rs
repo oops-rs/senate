@@ -296,6 +296,7 @@ fn is_forwarded_root(event: &Event) -> bool {
 
 fn posted_of(event: &Event, duplicate: bool) -> Posted {
     Posted {
+        handoff: None,
         committee: event.committee.clone(),
         seq: event.seq,
         to: event.to.clone(),

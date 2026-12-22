@@ -485,6 +485,11 @@ stdin.")]
         #[arg(long)]
         json: bool,
     },
+    /// Accept or refuse a request as the appointed chair.
+    Chair {
+        #[command(subcommand)]
+        action: ChairAction,
+    },
     /// Say something in an existing thread.
     ///
     /// You speak as yourself: a follow-up or a correction, to whoever took part in the thread.
@@ -1147,6 +1152,7 @@ fn run(command: Cmd, output: Output) -> anyhow::Result<()> {
                 idempotency_key,
             )
         }
+        Cmd::Chair { action } => run_chair_handoff(action, output),
         Cmd::Reply {
             thread,
             text,

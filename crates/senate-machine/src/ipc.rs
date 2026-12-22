@@ -2902,6 +2902,13 @@ pub enum Request {
         committee: Option<CommitteeId>,
         senator: SenatorName,
     },
+    /// Decide a received request under the current appointment. A refusal requires a reason.
+    ChairHandoff {
+        session: SessionSelector,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        refusal: Option<String>,
+        seq: Seq,
+    },
     /// What awaits the chair of the session's committee.
     ChairDocket {
         session: SessionSelector,
@@ -3501,7 +3508,91 @@ pub fn work_unknown(l: Locale) -> &'static str {
     )
 }
 
+pub fn decided(posted: &Posted, seq: Seq, refused: bool, l: Locale) -> String {
+    if refused {
+        let c = &posted.committee;
+        return l.pick(format!("已拒绝 {c}#{seq}。"), format!("Refused {c}#{seq}."));
+    }
+    let c = &posted.committee;
+    l.pick(
+        format!("已接手 {c}#{seq}。"),
+        format!("Accepted {c}#{seq}."),
+    )
+}
+
+pub fn handoff_label(info: &senate_core::api::HandoffView, l: Locale) -> String {
+    use senate_core::{HandoffBasis as Basis, HandoffLapse as Lapse};
+    let via = match &info.handoff.basis {
+        Basis::Secretary { secretary, .. } => l.pick(
+            format!("秘书 {secretary}"),
+            format!("secretary {secretary}"),
+        ),
+        Basis::Joint { name } => format!("Joint {name}"),
+        _ => l.pick("直接", "direct").to_string(),
+    };
+    let state = if let Some(reason) = &info.refusal {
+        let reason = crate::format::one_line(reason);
+        l.pick(format!("已拒绝（{reason}）"), format!("refused ({reason})"))
+    } else if let Some(reason) = &info.lapsed {
+        let zh = match reason {
+            Lapse::ChairReplaced => "主席已换任",
+            Lapse::SecretaryRemoved => "秘书已不再管辖该委员会",
+            Lapse::JointEnded => "Joint 已结束",
+            Lapse::Closed => "线程已关闭",
+            Lapse::Archived => "委员会已归档",
+            Lapse::Private => "委员会为私有",
+            Lapse::Ineligible => "主席无权接手",
+            Lapse::SwitchedOff => "任命权限已关闭",
+            _ => "任命已失效",
+        };
+        l.pick(format!("已失效（{zh}）"), format!("lapsed ({reason})"))
+    } else if !info.delivered {
+        l.pick(
+            "未送达，请用原 ID 重试",
+            "undelivered, retry with the same ID",
+        )
+        .to_string()
+    } else if info.accepted.is_some() {
+        l.pick("已送达，已接手", "delivered, accepted").to_string()
+    } else {
+        l.pick("已送达，等待主席接手", "delivered, waiting for the chair")
+            .to_string()
+    };
+    let chair = &info.chair;
+    l.pick(
+        format!("直达主席 {chair}（{via}） · {state}"),
+        format!("direct to chair {chair} via {via} · {state}"),
+    )
+}
+
+impl ChairStatus {
+    pub fn handoff_lines(&self, l: Locale) -> String {
+        self.handoffs
+            .iter()
+            .map(|(root, info)| {
+                format!("\n  {}#{root} · {}", self.committee, handoff_label(info, l))
+            })
+            .collect()
+    }
+}
+
 pub fn work_created(posted: &Posted, l: Locale) -> String {
+    if let Some(info) = &posted.handoff {
+        return format!(
+            "{}#{} · {}",
+            posted.committee,
+            posted.seq,
+            handoff_label(info, l)
+        );
+    }
+    if posted.to.contains(&Address::Speaker) && posted.intended.is_some() {
+        return format!(
+            "{}#{} · {}",
+            posted.committee,
+            posted.seq,
+            l.pick("已交议长", "sent to the Speaker")
+        );
+    }
     let c = &posted.committee;
     let n = posted.seq;
     l.pick(
@@ -3812,6 +3903,8 @@ pub struct ChairDocketReply {
 /// Current chair and active term for status. Omit both new fields when disabled.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChairStatus {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub handoffs: Vec<(Seq, senate_core::api::HandoffView)>,
     pub committee: CommitteeId,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub chair: Option<SenatorName>,
@@ -4030,6 +4123,8 @@ pub struct ConferencePosted {
 /// One thread's events, root first.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ThreadReply {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handoff: Option<senate_core::api::HandoffView>,
     pub committee: CommitteeId,
     pub root: Seq,
     pub events: Vec<Event>,
@@ -4333,6 +4428,8 @@ pub struct CheckpointReply {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct InboxReply {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub handoffs: Vec<(Seq, senate_core::api::HandoffView)>,
     pub committee: CommitteeId,
     /// The agents whose inbox this is: the calling session's one.
     pub agents: Vec<SenatorName>,
@@ -4491,6 +4588,8 @@ pub enum TaskReceipt {
 /// An event the daemon appended on the agent's behalf.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Posted {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handoff: Option<Box<senate_core::api::HandoffView>>,
     pub committee: CommitteeId,
     pub seq: Seq,
     pub to: Vec<Address>,
@@ -6669,6 +6768,7 @@ mod delegation_wire_tests {
     #[test]
     fn old_and_new_posted_read_each_other() {
         let new = Posted {
+            handoff: None,
             committee: "refund-v2".parse().unwrap(),
             seq: Seq(17),
             to: vec![Address::senator(&"worker".parse().unwrap())],

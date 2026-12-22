@@ -311,6 +311,7 @@ pub(crate) fn desk_item_view(
         item: thread_event(&detail.item, me.as_ref(), locale),
         thread: thread_view(
             ThreadReply {
+                handoff: None,
                 committee: detail.item.committee,
                 root: detail.item.thread.unwrap_or(detail.item.seq),
                 events: detail.events,
@@ -767,6 +768,7 @@ mod tests {
         let alice = Name::new("alice").unwrap();
         let claude: SenatorName = "claude".parse().unwrap();
         let reply = ThreadReply {
+            handoff: None,
             committee: CommitteeId::new("refund-v2").unwrap(),
             root: Seq(1),
             events: vec![
@@ -785,6 +787,7 @@ mod tests {
 
         let zh = thread_view(
             ThreadReply {
+                handoff: None,
                 committee: CommitteeId::new("refund-v2").unwrap(),
                 root: Seq(1),
                 events: vec![event(1, Kind::Question, Address::senator(&claude), "?")],
@@ -871,6 +874,7 @@ mod tests {
         let events = forwarded_thread();
         let view = thread_view(
             ThreadReply {
+                handoff: None,
                 committee: CommitteeId::new("senate").unwrap(),
                 root: Seq(1),
                 events: events.clone(),
@@ -899,6 +903,7 @@ mod tests {
 
         let zh = thread_view(
             ThreadReply {
+                handoff: None,
                 committee: CommitteeId::new("senate").unwrap(),
                 root: Seq(1),
                 events,
@@ -1057,6 +1062,7 @@ mod tests {
         taken.takeover = Some(alice.clone());
         let by = Address::senator(&agent);
         let reply = ThreadReply {
+            handoff: None,
             committee: CommitteeId::new("refund-v2").unwrap(),
             root: Seq(1),
             events: vec![
@@ -1123,6 +1129,7 @@ mod tests {
 
         let zh = thread_view(
             ThreadReply {
+                handoff: None,
                 committee: CommitteeId::new("refund-v2").unwrap(),
                 root: Seq(1),
                 events: vec![
@@ -1144,6 +1151,7 @@ mod tests {
     fn a_status_without_a_payload_is_not_shown() {
         let agent: SenatorName = "announceseats".parse().unwrap();
         let reply = ThreadReply {
+            handoff: None,
             committee: CommitteeId::new("refund-v2").unwrap(),
             root: Seq(1),
             events: vec![
@@ -1198,6 +1206,7 @@ mod tests {
             ..event(11, Kind::Request, Address::Speaker, "Plain forward.")
         };
         let reply = ThreadReply {
+            handoff: None,
             committee: CommitteeId::new("refund-v2").unwrap(),
             root: Seq(10),
             events: vec![forwarded, control],
@@ -1238,6 +1247,7 @@ mod tests {
             ..event(12, Kind::Note, Address::Speaker, "Now authorized.")
         };
         let reply = ThreadReply {
+            handoff: None,
             committee: CommitteeId::new("senate").unwrap(),
             root: Seq(10),
             events: vec![root, grant],

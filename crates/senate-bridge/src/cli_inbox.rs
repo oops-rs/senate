@@ -361,6 +361,10 @@ pub(super) fn speak_new(
                 for status in ["delivered", "taken_up", "accepted_by_requester"] {
                     receipt[status] = "unknown".into();
                 }
+                if let Some(info) = &sent.posted.handoff {
+                    receipt["delivered"] = info.delivered.into();
+                    receipt["taken_up"] = info.accepted.is_some().into();
+                }
                 if wait.is_none() {
                     return print_json(&receipt);
                 }
@@ -543,6 +547,48 @@ pub(super) fn run_reply(
             output.print(&text);
             Ok(())
         }
+    })
+}
+
+#[derive(Subcommand)]
+pub(super) enum ChairAction {
+    /// Refuse a waiting request and tell the sender why.
+    Refuse {
+        /// The receiving committee's request number.
+        seq: u64,
+        /// Why you cannot accept.
+        reason: String,
+    },
+    /// Accept a delivered request by its local thread number.
+    Accept {
+        /// The receiving committee's request number.
+        seq: u64,
+    },
+}
+
+pub(super) fn run_chair_handoff(action: ChairAction, output: Output) -> anyhow::Result<()> {
+    let (seq, refusal) = match action {
+        ChairAction::Accept { seq } => (Seq(seq), None),
+        ChairAction::Refuse { seq, reason } => (Seq(seq), Some(reason)),
+    };
+    let refused = refusal.is_some();
+    let paths = Paths::from_env()?;
+    let locale = cli_locale();
+    runtime(false)?.block_on(async {
+        let caller = ipc::caller_session(&paths.socket()).await?.ok_or_else(|| {
+            anyhow::anyhow!(locale.pick("请使用主席会话。", "Use the chair session."))
+        })?;
+        let posted: Posted = daemon_call(
+            &paths,
+            &Request::ChairHandoff {
+                refusal,
+                session: caller.selector(),
+                seq,
+            },
+        )
+        .await?;
+        output.print(&ipc::decided(&posted, seq, refused, locale));
+        Ok(())
     })
 }
 

@@ -24,7 +24,10 @@ pub(super) struct SayMessage {
 fn work_difference(a: &NewEvent, b: &Event, l: Locale) -> Option<&'static str> {
     if a.kind != b.kind || a.from != b.from || a.committee != b.committee || a.id != b.id {
         Some(l.pick("操作", "operation"))
-    } else if a.to != b.to || a.meta.get(meta::INTENDED) != b.meta.get(meta::INTENDED) {
+    } else if (a.to != b.to
+        && !(a.to == [Address::Speaker] && b.to.is_empty() && b.is_chair_discussion()))
+        || a.meta.get(meta::INTENDED) != b.meta.get(meta::INTENDED)
+    {
         Some(l.pick("目标", "target"))
     } else if a.body != b.body {
         Some(l.pick("正文", "text"))
@@ -291,6 +294,16 @@ impl Shared {
             );
         }
         Posted {
+            handoff: if senate_core::Handoff::of(&r.event).is_some() {
+                self.api
+                    .handoffs(&r.event.committee, &[r.event.seq])
+                    .await
+                    .ok()
+                    .and_then(|mut v| v.pop())
+                    .map(|(_, info)| Box::new(info))
+            } else {
+                None
+            },
             intended: senate_core::locator::intended(&r.event),
             notes: if include_notes {
                 self.recipient_notes(&r.event).await
@@ -1623,6 +1636,7 @@ impl Shared {
         }
         let r = above.append(&event).await.map_err(server_error)?;
         Ok(Posted {
+            handoff: None,
             intended: None,
             notes: Vec::new(),
             committee: r.event.committee,
