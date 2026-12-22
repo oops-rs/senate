@@ -21,6 +21,11 @@ pub enum AppointmentAction {
     Status {
         id: EventId,
     },
+    /// A secretary names the chair of a committee it manages.
+    Chair {
+        committee: CommitteeId,
+        senator: SenatorName,
+    },
     Desk {
         decision: AppointmentDecision,
     },

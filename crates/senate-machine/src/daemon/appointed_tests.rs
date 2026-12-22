@@ -2098,7 +2098,9 @@ async fn appointed_review_detects_a_new_term_for_the_same_name_and_an_added_secr
 }
 
 #[cfg(unix)]
-fn first_task_input(home: &std::path::Path) -> anyhow::Result<super::host_policy::SpawnInput> {
+pub(super) fn first_task_input(
+    home: &std::path::Path,
+) -> anyhow::Result<super::host_policy::SpawnInput> {
     let repo = home.join("repo");
     assert!(
         std::process::Command::new("git")

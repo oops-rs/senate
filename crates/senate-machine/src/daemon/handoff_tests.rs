@@ -308,6 +308,47 @@ async fn handoff_node_sender() -> anyhow::Result<()> {
 }
 
 #[tokio::test]
+async fn a_secretary_on_a_node_replaces_the_chair() -> anyhow::Result<()> {
+    let dir = crate::testenv::short_tempdir()?;
+    let (server, front) = rig(dir.path(), Arc::new(senate_log::MemoryStore::new())).await;
+    chairs(&front, dir.path()).await;
+    cover(&server, vec![here()]).await;
+    let front = Arc::new(front);
+    let (node, stop) = super::appointed_tests::paired(&server, front.clone(), dir.path()).await?;
+    for shared in [front.primary(), node.primary()] {
+        shared
+            .machines
+            .require_appointed
+            .store(true, Ordering::SeqCst);
+    }
+    join(node.primary(), "worker", &here(), dir.path());
+    let session = node.primary().resolve(&caller("worker"))?;
+    let name = |committee| ipc::Request::AppointmentRelay {
+        session_id: session.session_id.clone(),
+        incarnation: session.incarnation,
+        action: ipc::AppointmentAction::Chair {
+            committee,
+            senator: seat("next"),
+        },
+    };
+    let hub = node.hub.clone().unwrap();
+    // `there` is not in its scope.
+    assert!(!hub.call(&name(there()), true).await.ok);
+    let reply = hub.call(&name(here()), true).await;
+    assert!(reply.ok, "{:?}", reply.error);
+    let info = front.primary().verified_chair_info(&here()).await?;
+    let term = info.appointment().unwrap();
+    assert_eq!(term.chair, seat("next"));
+    assert!(matches!(
+        &term.basis,
+        senate_core::AppointmentBasis::Secretary { secretary, .. } if secretary == &seat("worker")
+    ));
+    stop.send(true)?;
+    server.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn handoff_secretary_automatic_tasks_are_term_bound() {
     use senate_core::secretary_work::{
         IntelligentTaskKind as Task, IntelligentTaskSubmission as Submission,

@@ -67,7 +67,9 @@ chairs marked **will appoint** together. Complete any presence check.
 First arrivals only coordinate. Check skipped chairs. Repeat the command
 to resume an unfinished list.
 
-The Speaker appoints chairs. Secretaries work through their assigned chairs.
+The Speaker appoints secretaries for named committees. The Speaker or a
+secretary of the committee appoints its chair. Secretaries work through
+those chairs.
 An appointed chair decides on requests from another committee in two cases:
 its secretary also manages that committee, and the secretary or that
 committee's appointed chair asks. Or a Joint covers the request. A Joint for

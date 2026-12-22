@@ -197,10 +197,14 @@ pub struct AppointmentParams {
 #[schemars(crate = "rmcp::schemars")]
 #[serde(deny_unknown_fields)]
 pub struct AppointmentReview {
-    /// status (asker), list, show, approve, refuse or allow_retry (Speaker).
+    /// status (asker), chair (secretary), list, show, approve, refuse or allow_retry (Speaker).
     pub action: String,
     #[schemars(with = "Option<String>")]
     pub id: Option<EventId>,
+    /// For `chair`: the committee you manage.
+    pub committee: Option<String>,
+    /// For `chair`: who will chair it.
+    pub senator: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
@@ -2428,11 +2432,32 @@ impl SenateMcp {
 
     #[tool(
         name = "appointment",
-        description = "Read your appointment status by id. Only the current AI Speaker may list, show, approve, refuse or allow_retry. 查询申请状态。只有 AI Speaker 会话可审阅或答复。"
+        description = "Read your appointment status by id. A secretary uses `chair` with committee and senator to appoint or replace the chair of a committee it manages, without asking the person. Only the current AI Speaker may list, show, approve, refuse or allow_retry. 查询申请状态。秘书可用 chair 任命或更换所管委员会的主席。只有 AI Speaker 会话可审阅或答复。"
     )]
     async fn appointment(&self, params: Parameters<AppointmentReview>) -> Result<String, String> {
         use ipc::{AppointmentAction as A, AppointmentDecision as D};
-        let action = match (params.0.action.as_str(), params.0.id) {
+        let p = params.0;
+        let naming = p.committee.is_some() || p.senator.is_some();
+        if p.action == "chair" && p.id.is_none() {
+            let info: senate_core::api::ChairInfo = self
+                .call(&Request::Appointment {
+                    session: self.selector.clone(),
+                    action: A::Chair {
+                        committee: committee_arg(p.committee)?
+                            .ok_or("`committee` is required for `chair`")?,
+                        senator: parse_senator(
+                            &p.senator.ok_or("`senator` is required for `chair`")?,
+                        )?,
+                    },
+                })
+                .await
+                .map_err(|e| describe(e, self.locale))?;
+            return Ok(render_chair_set(&info, self.locale));
+        }
+        let action = match (p.action.as_str(), p.id.filter(|_| !naming)) {
+            ("list", None) if naming => {
+                return Err("`committee` and `senator` are for `chair`".into());
+            }
             ("status", Some(id)) => A::Status { id },
             ("list", None) => A::Desk { decision: D::List },
             ("show", Some(id)) => A::Desk {
