@@ -18,7 +18,7 @@ func L(_ key: String, _ args: CVarArg...) -> String {
 }
 
 @main struct AppointmentSnapshots {
-    @MainActor static func main() throws {
+    @MainActor static func main() async throws {
         let out = URL(fileURLWithPath: CommandLine.arguments[1])
         for locale in ["en", "zh-Hans"] {
             language = locale
@@ -53,6 +53,7 @@ func L(_ key: String, _ args: CVarArg...) -> String {
                     recentRefusal: false, expiresAt: time, state: answered ? .applied : partial ? .approved : .open,
                     decidedBy: answered || partial ? .person(speaker: "alex", machine: "iPhone", presenceChecked: partial) : nil,
                     decidedAt: answered || partial ? time : nil, retryAllowedBy: nil)
+                if name == "request" { try await checkDecision(card) }
                 try render(name, AppointmentDetail(card: card) { _ in fatalError() })
             }
             let review = AppointmentReview(snapshot: "", pending: false, enabled: false,
@@ -63,5 +64,36 @@ func L(_ key: String, _ args: CVarArg...) -> String {
                 presenceRequired: true, enabled: false, pending: false, scopes: [])
             try render("review", AppointmentReviewDetail(review: review, overview: overview) { fatalError() })
         }
+    }
+
+    @MainActor static func checkDecision(_ card: AppointmentView) async throws {
+        enum Lost: Error { case reply }
+        for required in [true, false] {
+            var calls: [AppointmentChoice] = []
+            var proofs: [Bool] = []
+            var prompts = 0
+            var warnings = 0
+            let approve = AppointmentChoice.approve(id: card.id)
+            let result = try await AppointmentSubmission.perform(
+                choice: approve, card: card, presence: required,
+                verify: { question in
+                    precondition(question.contains(card.question))
+                    prompts += 1
+                    return true
+                },
+                stillCurrent: { true }, uncertain: { warnings += 1 },
+                call: { choice, checked in
+                    calls.append(choice)
+                    proofs.append(checked)
+                    if choice == approve { throw Lost.reply }
+                    return [card]
+                })
+            precondition(calls == [approve, .show(id: card.id)] && proofs == [required, false])
+            precondition(result == card && warnings == 1 && prompts == (required ? 1 : 0))
+        }
+        let cancelled = try await AppointmentSubmission.perform(
+            choice: .refuse(id: card.id), card: card, presence: true, verify: { _ in true },
+            stillCurrent: { false }, uncertain: { fatalError() }, call: { _, _ in fatalError() })
+        precondition(cancelled == nil)
     }
 }

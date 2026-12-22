@@ -66,8 +66,28 @@ replacing the scope would discard that outstanding work.
 
 ## Mac and iPhone contract
 
-The private list sits beside the ordinary docket. Use the existing link
-and this async UniFFI method.
+The private list sits beside the ordinary docket in both inboxes.
+The Swift calls use the existing authenticated link.
+
+- `appointmentOverview()` returns the control plane `machine`, `enabled`,
+  `pending`, `canEnable`, `presenceRequired` and `scopes`. Each scope names
+  its `senator`, active `committees` and `pending` writes. The app stores
+  one notice flag in UserDefaults when the notice appears in an active
+  window. Its `key` identifies this Senate, log epoch and person. CLI
+  status shows the outstanding review on every read and stores nothing.
+- `appointmentReview()` returns the same list as the CLI. It includes
+  each committee’s chair, authority and active secretaries, active Joints,
+  the rollout flags and an opaque `snapshot`. Keep this snapshot unchanged
+  while the person reviews it.
+- `enableAppointments(snapshot:)` accepts the snapshot on the local path
+  only. Submit it when the person confirms. The control plane daemon
+  compares the terms, sources, secretaries and Joints under the rollout
+  lock and rejects a changed list. Reload it for fresh confirmation. A
+  pending plan continues from the saved decision. A node or paired device
+  shows where to confirm. Neither can enable the rules.
+- `appointmentDesk(choice:userVerified:)` reads and decides individual
+  cards. Local Mac confirmation runs in the daemon. Paired apps perform
+  the requested check on their own device.
 
 ```rust
 AppCore::appointment_desk(choice: AppointmentChoice, user_verified: bool)
@@ -178,8 +198,9 @@ outcome leaves the original decision pending for the next sweep.
 Before writing, the daemon saves a sent marker and an unknown result.
 It must check the ID before closing that card. The local desk runs
 inside this process. An owned task keeps the writer and chair locks
-until the write, lookup and save
-finish, even if a sweep times out or the client leaves. A missing ID with
+until the write, lookup and save finish, even if a sweep times out or
+the client leaves. SINS has its own 30-second writer timeout, so a
+stalled write can still commit after the lookup if that timeout fires. A missing ID with
 unchanged state after the deadline means Expired, even for a sent card.
 An active appointment for the requesting chair needs no new card. A
 coordinating chair without an appointment may still ask. Chair history

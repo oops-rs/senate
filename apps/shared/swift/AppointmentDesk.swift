@@ -28,6 +28,7 @@ extension AppointmentBy {
 }
 
 struct AppointmentDetail: View {
+    @Environment(\.locale) private var locale
     let card: AppointmentView
     let decide: (AppointmentChoice) -> Void
 
@@ -54,13 +55,13 @@ struct AppointmentDetail: View {
             if let by = card.decidedBy {
                 Divider()
                 Text(L("ap.by", by.attribution)).font(.callout.weight(.medium))
-                if let date = card.decidedAt { Text(date.formatted()).font(.caption) }
+                if let date = card.decidedAt { Text(date, format: .dateTime.year().month().day().hour().minute()).font(.caption) }
             }
             if !card.completed.isEmpty { Text(L("ap.done", card.completed.joined(separator: ", "))) }
             if !card.pending.isEmpty { Text(L("ap.pending", card.pending.joined(separator: ", "))) }
             if let reason = card.reason { Text(verbatim: reason) }
             if card.state == .open {
-                Text(L("ap.until", card.expiresAt.formatted())).foregroundStyle(.secondary)
+                Text(L("ap.until", card.expiresAt.formatted(.dateTime.year().month().day().hour().minute().locale(locale)))).foregroundStyle(.secondary)
                 HStack {
                     Button(L("ap.no"), role: .destructive) { decide(.refuse(id: card.id)) }
                         .buttonStyle(.bordered)
@@ -156,6 +157,7 @@ struct AppointmentDesk: View {
                 Text(L("ap.offline")).font(.callout).foregroundStyle(.secondary)
             }
         }
+        .onDisappear { hasWork = false }
         .task(id: phase) {
             guard phase == .active else { return }
             while !Task.isCancelled {
@@ -259,6 +261,7 @@ struct AppointmentDesk: View {
                 review = nil
             }
             if o.enabled { notice = false }
+            if message == L("ap.offline") { message = nil }
             overview = o
             cards = rows
             hasWork = !rows.isEmpty || !o.enabled || o.pending
@@ -267,7 +270,7 @@ struct AppointmentDesk: View {
                 if start == revision && !Task.isCancelled { selected = result.first }
             }
         } catch {
-            if !Task.isCancelled && start == revision { message = L("ap.offline") }
+            if !Task.isCancelled && start == revision && message == nil { message = L("ap.offline") }
         }
     }
 
@@ -305,27 +308,46 @@ struct AppointmentDesk: View {
         guard !busy, let overview else { return }
         busy = true
         defer { busy = false }
-        let checked: Bool
+        message = nil
+        do {
+            let result = try await AppointmentSubmission.perform(
+                choice: choice, card: card, presence: overview.presenceRequired, verify: verify,
+                stillCurrent: { selected?.id == card.id && selected?.state == card.state },
+                uncertain: { message = L("ap.unknown") },
+                call: { try await core.appointmentDesk(choice: $0, userVerified: $1) })
+            if let result, selected?.id == result.id {
+                revision += 1
+                selected = result
+            }
+        } catch { message = describe(error) }
+        await refresh()
+    }
+}
+
+// Exactly one write per button press. Even when the reply is lost the
+// only automatic follow-up uses Show, which never resumes an approval.
+@MainActor
+enum AppointmentSubmission {
+    static func perform(
+        choice: AppointmentChoice, card: AppointmentView, presence: Bool,
+        verify: @MainActor (String) async throws -> Bool,
+        stillCurrent: () -> Bool,
+        uncertain: () -> Void,
+        call: @MainActor (AppointmentChoice, Bool) async throws -> [AppointmentView]
+    ) async throws -> AppointmentView? {
         let verb: String
         switch choice {
         case .refuse: verb = L("ap.no")
         case .allowRetry: verb = L("ap.allow")
         default: verb = L("ap.yes")
         }
-        do { checked = overview.presenceRequired ? try await verify(L("ap.verify", verb, card.question)) : false }
-        catch { message = describe(error); return }
-        guard selected?.id == card.id, selected?.state == card.state else { return }
-        revision += 1
+        let checked = presence ? try await verify(L("ap.verify", verb, card.question)) : false
+        guard stillCurrent() else { return nil }
         do {
-            selected = try await core.appointmentDesk(choice: choice, userVerified: checked).first
-            message = nil
+            return try await call(choice, checked).first
         } catch {
-            message = L("ap.unknown")
-            if let row = try? await core.appointmentDesk(choice: .show(id: card.id), userVerified: false).first {
-                selected = row
-            }
+            uncertain()
+            return try? await call(.show(id: card.id), false).first
         }
-        revision += 1
-        await refresh()
     }
 }
