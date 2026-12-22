@@ -144,6 +144,11 @@ impl HubLink {
     pub(super) async fn call(&self, request: &Request, caller_is_agent: bool) -> Reply {
         if !self.online() {
             let mut error = self.offline();
+            if request.appointment_decision_id().is_some() {
+                error
+                    .message
+                    .push_str(" · Decision not sent. / 答复未发送。");
+            }
             if matches!(request, Request::OutsideHandover { .. }) {
                 error.message = format!(
                     "{} · Handover not sent. Retry with the same key when connected / 控制面离线，交办未发送。重新连接后请用原键重试。",
@@ -179,7 +184,11 @@ impl HubLink {
                 }
                 None => {
                     tracing::debug!(error = %format!("{error:#}"), "the control plane did not answer");
-                    Reply::err(self.offline())
+                    Reply::err(
+                        request
+                            .appointment_unknown()
+                            .unwrap_or_else(|| self.offline()),
+                    )
                 }
             },
         }
@@ -332,6 +341,14 @@ impl NodeHandler for FrontNode {
         user_verified: bool,
         caller_is_agent: bool,
     ) -> Result<Reply, String> {
+        if let Request::AppointmentProbe { session_id } = request {
+            return Ok(wrap(
+                self.front
+                    .primary()
+                    .appointment_probe(&session_id)
+                    .map(|session| appointments::ProbeReply { session }),
+            ));
+        }
         if !node_admits(&request) {
             return Err("this request is not served for a control plane".into());
         }

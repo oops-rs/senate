@@ -308,6 +308,27 @@ fn filing_next(result: &ipc::FilingResult, attempt: &str, locale: Locale) -> Str
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 #[schemars(crate = "rmcp::schemars")]
 #[serde(deny_unknown_fields)]
+pub struct AppointmentParams {
+    #[schemars(with = "String")]
+    pub role: ipc::AppointmentRole,
+    #[schemars(with = "Vec<String>")]
+    pub committees: Vec<CommitteeId>,
+    pub note: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[schemars(crate = "rmcp::schemars")]
+#[serde(deny_unknown_fields)]
+pub struct AppointmentReview {
+    /// status (asker), list, show, approve, refuse or allow_retry (Speaker).
+    pub action: String,
+    #[schemars(with = "Option<String>")]
+    pub id: Option<EventId>,
+}
+
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[schemars(crate = "rmcp::schemars")]
+#[serde(deny_unknown_fields)]
 pub struct ResultParams {
     pub name: String,
     pub key: String,
@@ -2345,7 +2366,14 @@ impl SenateMcp {
             locale: Locale::default(),
             runtime: Runtime::Claude,
             legacy_discovery: false,
-            tool_router: Self::tool_router(),
+            tool_router: {
+                let mut router = Self::tool_router();
+                if !ipc::APPOINTMENTS_ENABLED {
+                    router.remove_route("request_appointment");
+                    router.remove_route("appointment");
+                }
+                router
+            },
         }
     }
 
@@ -2608,6 +2636,68 @@ impl SenateMcp {
             worker,
             result,
         })
+    }
+
+    #[tool(
+        name = "request_appointment",
+        description = "Ask the Speaker to appoint this session as secretary for committees or chair for one committee. Use role secretary or chair. 申请担任所列委员会的秘书，或一个委员会的主席。"
+    )]
+    async fn request_appointment(
+        &self,
+        params: Parameters<AppointmentParams>,
+    ) -> Result<String, String> {
+        let p = params.0;
+        self.appointment_call(ipc::AppointmentAction::Request {
+            role: p.role,
+            committees: p.committees,
+            note: p.note,
+        })
+        .await
+    }
+
+    #[tool(
+        name = "appointment",
+        description = "Read your appointment status by id. Only the current AI Speaker may list, show, approve, refuse or allow_retry. 查询申请状态。只有 AI Speaker 会话可审阅或答复。"
+    )]
+    async fn appointment(&self, params: Parameters<AppointmentReview>) -> Result<String, String> {
+        use ipc::{AppointmentAction as A, AppointmentDecision as D};
+        let action = match (params.0.action.as_str(), params.0.id) {
+            ("status", Some(id)) => A::Status { id },
+            ("list", None) => A::Desk { decision: D::List },
+            ("show", Some(id)) => A::Desk {
+                decision: D::Show { id },
+            },
+            ("approve", Some(id)) => A::Desk {
+                decision: D::Approve { id },
+            },
+            ("refuse", Some(id)) => A::Desk {
+                decision: D::Refuse { id },
+            },
+            ("allow_retry", Some(id)) => A::Desk {
+                decision: D::AllowRetry { id },
+            },
+            _ => {
+                return Err(self
+                    .locale
+                    .pick(
+                        "请列出申请，或指定操作和申请 ID。",
+                        "Use list or supply an action and request ID.",
+                    )
+                    .into());
+            }
+        };
+        self.appointment_call(action).await
+    }
+
+    async fn appointment_call(&self, action: ipc::AppointmentAction) -> Result<String, String> {
+        let cards: Vec<ipc::AppointmentCard> = self
+            .call(&Request::Appointment {
+                session: self.selector.clone(),
+                action,
+            })
+            .await
+            .map_err(|e| describe(e, self.locale))?;
+        serde_json::to_string_pretty(&cards).map_err(|e| e.to_string())
     }
 
     #[tool(
@@ -5909,6 +5999,27 @@ mod tests {
         fn p<T: DeserializeOwned>(value: serde_json::Value) -> Parameters<T> {
             Parameters(serde_json::from_value(value).unwrap())
         }
+        assert!(
+            !mcp.tools()
+                .iter()
+                .any(|t| matches!(t.name.as_ref(), "appointment" | "request_appointment"))
+        );
+        let _ = mcp
+            .request_appointment(p(
+                json!({"role":"secretary","committees":["senate","sins","agentamer"]}),
+            ))
+            .await;
+        let appointment = serde_json::from_str::<Request>(&seen.recv().await.unwrap()).unwrap();
+        assert!(
+            matches!(appointment,Request::Appointment{session,action:ipc::AppointmentAction::Request{committees,..}} if session==selector && committees.len()==3)
+        );
+        assert!(
+            serde_json::from_value::<AppointmentParams>(
+                json!({"role":"chair","committees":["senate"],"session":"forged"})
+            )
+            .is_err()
+        );
+
         // Refused before anything is sent.
         let err = mcp
             .proposal(p(json!({"action":"revise","title":"t","resolution":"r"})))

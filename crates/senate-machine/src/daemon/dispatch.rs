@@ -508,6 +508,7 @@ impl Shared {
                 "the machine list is served by the daemon's front",
             )),
             Request::CallerSession | Request::Whoami { .. }
+            | Request::Appointment {..} | Request::AppointmentDesk {..} | Request::AppointmentRelay { .. } | Request::AppointmentProbe { .. }
             | Request::DeskSessionItem { .. } | Request::DeskRespond { .. } | Request::DeskItem { .. }
             | Request::DeskDecide { .. }
             | Request::DeskApproveBatch { .. }
@@ -1361,6 +1362,8 @@ pub(super) async fn serve_connection(
                 let counted = decoded.as_ref().is_ok_and(super::update::counts_as_write);
                 let _write = counted.then(|| shared.update.write());
                 match decoded {
+                    Ok(Request::Appointment {..} | Request::AppointmentDesk {..} | Request::AppointmentRelay { .. } | Request::AppointmentProbe { .. }) if !shared.primary().appointments.enabled() =>
+                        (Reply::err(appointments::unavailable(shared.primary().locale)),false),
                     Ok(_) if counted && shared.update.restarting() => {
                         (Reply::err(super::update::restarting_refusal()), false)
                     }
@@ -1369,6 +1372,8 @@ pub(super) async fn serve_connection(
                     Ok(request @ (Request::PersonalDispatch { .. } | Request::PersonalHandover { .. } | Request::PersonalGrants { .. })) =>
                         (wrap(on_heap(|| shared.personal_work(session_peer, request)).await), false),
                     Ok(_) if let Some(error) = identity_refusal => (Reply::err(error), false),
+                    Ok(Request::Appointment { session, action }) =>
+                        (Box::pin(shared.appointment_session(session_peer, session, action)).await,false),
                     Ok(request @ (Request::OutsideHandover { .. } | Request::HandoverResult { .. })) => {
                         // Exclude known hosted scopes. An unknown scope says nothing
                         // about the claimed name or the caller's right to approve.

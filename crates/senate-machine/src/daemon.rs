@@ -174,6 +174,7 @@ mod a2a_secretaries;
 mod acp_approvals;
 mod activity;
 mod agy_bootstrap;
+mod appointments;
 pub mod approval_guard;
 mod auto_resume;
 mod batch;
@@ -713,6 +714,7 @@ pub(crate) struct Shared {
     /// Who holds this Senate's Speaker's seat, as `/v1/me` last said.
     speaker: Mutex<Option<SpeakerSeat>>,
     pub(crate) store: Arc<Store>,
+    appointments: appointments::Desk,
     pub(crate) api: ApiClient,
     observe: Option<Arc<senate_observe::Registry>>,
     /// The Senate above, when the machine's Senate is a child of it
@@ -1565,9 +1567,19 @@ async fn start_bridge(
             }));
         }
         shared.sweep_once();
+        if front.hub.is_none()
+            && shared.appointments.enabled()
+            && let Err(error) = shared.recover_appointments().await
+        {
+            tracing::warn!(code=%error.code,"recovering appointments");
+        }
         tasks.push(tokio::spawn(supervise(shared.clone(), rx.clone())));
         tasks.push(tokio::spawn(batcher(shared.clone(), rx.clone())));
-        tasks.push(tokio::spawn(sweeper(shared.clone(), rx.clone())));
+        tasks.push(tokio::spawn(sweeper(
+            shared.clone(),
+            rx.clone(),
+            front.hub.is_none(),
+        )));
         tasks.push(tokio::spawn(host_notices(shared.clone(), rx.clone())));
         tasks.push(tokio::spawn(checkpointer(shared.clone(), rx.clone())));
         // A compute node runs what its control plane hands it; the machine
@@ -1730,6 +1742,7 @@ impl Shared {
             speaker: Mutex::new(None),
             config,
             store,
+            appointments: appointments::Desk::default(),
             api,
             observe: common.observe.clone(),
             uplink,
@@ -3112,7 +3125,7 @@ async fn checkpointer(shared: Arc<Shared>, mut shutdown: watch::Receiver<bool>) 
     }
 }
 
-async fn sweeper(shared: Arc<Shared>, mut shutdown: watch::Receiver<bool>) {
+async fn sweeper(shared: Arc<Shared>, mut shutdown: watch::Receiver<bool>, control_plane: bool) {
     let mut tick = tokio::time::interval(shared.timing.sweep);
     tick.tick().await;
     loop {
@@ -3125,6 +3138,9 @@ async fn sweeper(shared: Arc<Shared>, mut shutdown: watch::Receiver<bool>) {
                     tracing::warn!(%error,"recovering interrupted hibernation");
                 }
                 shared.sweep_once();
+                if control_plane && shared.appointments.enabled() && let Err(error)=shared.recover_appointments().await {
+                    tracing::warn!(code=%error.code,"recovering appointments");
+                }
                 shared.auto_hibernate().await;
                 shared.reconcile_approvals();
                 shared.publish_status();

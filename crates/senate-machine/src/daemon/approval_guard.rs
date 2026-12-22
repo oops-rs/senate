@@ -146,6 +146,13 @@ pub(crate) fn request_effect(request: &Request) -> RequestEffect {
     use RequestEffect::{Operator, PersonWrite, Presence, SessionOrRead};
 
     match request {
+        Request::AppointmentDesk {
+            decision: ipc::AppointmentDecision::List | ipc::AppointmentDecision::Show { .. },
+        } => Operator,
+        Request::AppointmentDesk { .. } => Presence,
+        Request::Appointment { .. }
+        | Request::AppointmentRelay { .. }
+        | Request::AppointmentProbe { .. } => SessionOrRead,
         Request::ThreadMutate {
             session, operation, ..
         } => {
@@ -686,6 +693,7 @@ pub(crate) fn person_only(request: &Request) -> Option<&'static str> {
 
 pub(super) fn person_only_in(request: &Request, locale: Locale) -> Option<&'static str> {
     Some(match request {
+        Request::AppointmentDesk {..} => locale.pick("请由 Speaker 在本人的终端或应用中处理。","Use the Speaker’s terminal or app."),
         Request::VerifyHostOperator => {
             "Manage the host service or configuration from your own terminal"
         }
@@ -968,7 +976,7 @@ pub(crate) fn always_requires_touch(request: &Request) -> bool {
     }
     matches!(
         request,
-        Request::DeskDecide {
+        Request::AppointmentDesk {..} | Request::DeskDecide {
             decision: ipc::DeskDecision::ForwardAndAuthorize { .. },
             ..
         } | Request::DeskApproveBatch { .. }
@@ -1321,6 +1329,12 @@ impl Front {
             *operation = senate_core::api::ThreadOperation::ConfirmAuthorization { preview };
         }
         let mut reason = crate::app_confirmation::request_reason(&request, &requester, locale);
+        if let Request::AppointmentDesk { decision } = &request {
+            reason = match self.appointment_reason(decision).await {
+                Ok(reason) => format!("{reason} — {requester}"),
+                Err(error) => return Reply::err(error),
+            };
+        }
         let relay_prompt = if let Request::Approve { id, decision } = &request {
             let Some(approval) = self
                 .primary()
@@ -4124,6 +4138,43 @@ mod tests {
                 Some(codes::NOT_A_PERSON)
             );
         }
+
+        // The same process proofs apply to appointment decisions, even
+        // if the CLI presents itself as the signed app or as an SSH caller.
+        let checked = test_front(dir.path(), Some(true), Locale::En).await;
+        for desk in [&front, &checked] {
+            appointments::tests::enable_fake(desk);
+            for blocked in [None, Some(agent_pid), Some(joined.0), Some(backend.0)] {
+                for signed_app in [true, false] {
+                    let request = Request::AppointmentDesk {
+                        decision: ipc::AppointmentDecision::Approve { id: EventId::new() },
+                    };
+                    assert!(
+                        crate::app_confirmation::required(&request)
+                            && always_requires_touch(&request)
+                    );
+                    let mut reader = tokio::io::BufReader::new(tokio::io::empty());
+                    let reply = VERIFIED_ORIGIN
+                        .scope(
+                            "person-terminal",
+                            desk.app_confirmed_dispatch(
+                                PresencePeer {
+                                    operator: blocked,
+                                    session: blocked,
+                                    signed_app,
+                                    remote_operator: !signed_app,
+                                },
+                                request,
+                                &mut reader,
+                                rx.clone(),
+                            ),
+                        )
+                        .await;
+                    assert_eq!(reply.error.unwrap().code, codes::NOT_A_PERSON);
+                }
+            }
+        }
+        drop(checked);
 
         // 4. Non-agent operator (including remote_operator = true / SSH) dispatches
         //    without Touch ID and can toggle unsafe_ignore_execution_auth via senate desk unsafe.

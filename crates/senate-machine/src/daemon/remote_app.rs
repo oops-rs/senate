@@ -23,6 +23,7 @@ impl Front {
         self: &Arc<Self>,
         request: Request,
         user_verified: bool,
+        device_name: &str,
     ) -> Reply {
         if matches!(
             request,
@@ -37,6 +38,12 @@ impl Front {
         }
         let call = approval_guard::VERIFIED_ORIGIN.scope(REMOTE_APP, async {
             match request {
+                // Device attribution comes from the authenticated pairing,
+                // never from the app's request or the local machine name.
+                Request::AppointmentDesk { decision } if self.hub.is_none() => {
+                    self.person_appointment(decision, user_verified, device_name)
+                        .await
+                }
                 // The person's own listing, transcript titles included,
                 // and each compute node's.
                 Request::Sessions => {

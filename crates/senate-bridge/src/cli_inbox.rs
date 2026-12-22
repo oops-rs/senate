@@ -116,7 +116,23 @@ pub(super) async fn inbox(
     } else {
         drop_idle_seats(&mut docket)
     };
-    let mut out = person::render_unified_inbox(
+    let appointments = if ipc::APPOINTMENTS_ENABLED
+        && matches!(
+            filter,
+            person::InboxViewFilter::All | person::InboxViewFilter::Approvals
+        ) {
+        daemon_call::<Vec<ipc::AppointmentCard>>(
+            paths,
+            &Request::AppointmentDesk {
+                decision: ipc::AppointmentDecision::List,
+            },
+        )
+        .await
+        .ok()
+    } else {
+        Some(Vec::new())
+    };
+    let mut out = person::render_unified_inbox_with_appointments(
         person::UnifiedInbox {
             reply: &threads,
             approvals: &approvals_reply.approvals,
@@ -132,6 +148,7 @@ pub(super) async fn inbox(
             verbose,
             terminal,
         },
+        appointments.as_deref(),
     );
     if matches!(
         filter,

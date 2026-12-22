@@ -11,6 +11,22 @@ use clap::{Command, CommandFactory, FromArgMatches, error::ErrorKind};
 
 use super::Cli;
 
+// The last command is absent until appointment requests ship.
+const RESOURCES: &[&str] = &[
+    "committee",
+    "directory",
+    "thread",
+    "session",
+    "context",
+    "senator",
+    "desk",
+    "personal",
+    "batch",
+    "seat",
+    "app",
+    "appointment",
+];
+
 /// Every visible command, once, under its heading.
 const GROUPS: &[(&str, &str, &[&str])] = &[
     (
@@ -33,19 +49,11 @@ const GROUPS: &[(&str, &str, &[&str])] = &[
     (
         "资源",
         "Resources",
-        &[
-            "committee",
-            "directory",
-            "thread",
-            "session",
-            "context",
-            "senator",
-            "desk",
-            "personal",
-            "batch",
-            "seat",
-            "app",
-        ],
+        if crate::ipc::APPOINTMENTS_ENABLED {
+            RESOURCES
+        } else {
+            RESOURCES.split_at(RESOURCES.len() - 1).0
+        },
     ),
     (
         "治理",

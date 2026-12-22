@@ -71,6 +71,7 @@ use crate::agent::AgentSource;
 use crate::session::{CommitteeSource, Runtime, Session, SessionState};
 use crate::{host, paths::Paths};
 
+pub(crate) mod appointments;
 mod attention;
 mod delivery_progress;
 mod hibernation;

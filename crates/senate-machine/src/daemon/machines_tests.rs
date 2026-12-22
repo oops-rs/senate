@@ -98,8 +98,12 @@ impl Hub {
 
     /// A control plane whose Senate server is `local`.
     async fn start_with(local: Option<crate::client::LocalTransport>) -> Self {
+        Self::with_presence(local, true).await
+    }
+    async fn with_presence(local: Option<crate::client::LocalTransport>, checked: bool) -> Self {
         let dir = tempfile::tempdir().unwrap();
-        let front = test_front_with(&dir.path().join("home"), "studio", local).await;
+        let mut front = test_front_with(&dir.path().join("home"), "studio", local).await;
+        front.user_presence_auth = checked;
         let (service, listener) = Service::for_test(&dir.path().join("remote")).await.unwrap();
         assert!(front.remote.set(service.clone()).is_ok());
         let front = Arc::new(front);
@@ -808,7 +812,10 @@ async fn machines_a_node_registers_lists_its_sessions_and_leaves_cleanly() {
     assert_eq!(sessions.rows[0].machine.as_deref(), Some("macbook"));
     // Not the person's own listing: no transcript title.
     assert_eq!(sessions.rows[0].title, None);
-    let person = hub.front.remote_app_call(Request::Sessions, false).await;
+    let person = hub
+        .front
+        .remote_app_call(Request::Sessions, false, "phone")
+        .await;
     let person: SessionsReply = serde_json::from_value(person.result.unwrap()).unwrap();
     assert_eq!(person.rows[0].title.as_deref(), Some("a transcript title"));
     // A paired device's listing names the machine only at version 7.
@@ -1511,7 +1518,7 @@ async fn remote_chair_is_verified_and_authors_every_event_in_both_directions() -
         let refused: Reply = serde_json::from_str(&line)?;
         assert!(refused.error.unwrap().message.contains("remote_caller"));
         assert!(!front.dispatch_authorized(valid.clone()).await.ok);
-        assert!(!front.remote_app_call(valid.clone(), true).await.ok);
+        assert!(!front.remote_app_call(valid.clone(), true, "phone").await.ok);
         assert_eq!(
             call(request(chair, "east", &repo))
                 .await
@@ -5134,4 +5141,290 @@ async fn review_limit_reconnect_to_old_control_plane() -> anyhow::Result<()> {
         .reserve_worker(&c, "after-rollback", "lead".into(), workers::Source::Agent)
         .await?;
     Ok(())
+}
+
+#[tokio::test]
+async fn appointment_on_a_node_uses_its_own_authenticated_session_and_only_the_hub_journal() {
+    use super::super::appointments::tests::{ask, enable_fake};
+    senate_keystore::keychain::use_fake();
+    let hub = Hub::start().await;
+    enable_fake(&hub.front);
+    let (_other, _other_stop) = hub.connect("desk", TestNode::new());
+    let dir = tempfile::tempdir().unwrap();
+    let (laptop, link, stop) = node_daemon(&hub, dir.path()).await;
+    enable_fake(&laptop);
+    hub.until("both online", |h| {
+        h.front.machines().online("desk") && h.front.machines().online("laptop")
+    })
+    .await;
+    until_linked(&link, true).await;
+    local_session(&laptop, "laptop-run");
+    let generation = laptop
+        .primary()
+        .store
+        .session("laptop-run")
+        .unwrap()
+        .unwrap()
+        .incarnation;
+    let request = |id: &str| Request::AppointmentRelay {
+        session_id: id.into(),
+        incarnation: generation,
+        action: ask(),
+    };
+    let stale = Request::AppointmentRelay {
+        session_id: "laptop-run".into(),
+        incarnation: generation + 1,
+        action: ask(),
+    };
+    assert!(!link.call(&stale, true).await.ok);
+    assert!(!link.call(&request("node-session-1"), true).await.ok);
+    let reply = link.call(&request("laptop-run"), true).await;
+    assert!(reply.ok, "{:?}", reply.error);
+    let card = serde_json::from_value::<Vec<ipc::AppointmentCard>>(reply.result.unwrap())
+        .unwrap()
+        .remove(0);
+    assert_eq!(card.machine, "laptop");
+    assert_eq!(card.senator.to_string(), "claude");
+    let shared = hub.front.primary();
+    let read = || shared.store.appointment(&card.id).unwrap().unwrap().card;
+    assert_eq!(read(), card);
+    local_session(&laptop, "second");
+    let ended = link.call(&request("second"), true).await;
+    assert!(ended.ok);
+    laptop
+        .primary()
+        .store
+        .set_session_state("second", SessionState::Ended)
+        .unwrap();
+    shared.recover_appointments().await.unwrap();
+    let second = serde_json::from_value::<Vec<ipc::AppointmentCard>>(ended.result.unwrap())
+        .unwrap()
+        .remove(0);
+    assert_eq!(
+        shared
+            .store
+            .appointment(&second.id)
+            .unwrap()
+            .unwrap()
+            .card
+            .state,
+        ipc::AppointmentState::SessionEnded
+    );
+    stop.send(true).unwrap();
+    until_linked(&link, false).await;
+    hub.until("disconnected", |h| !h.front.machines().online("laptop"))
+        .await;
+    shared.recover_appointments().await.unwrap();
+    assert_eq!(read(), card);
+    assert_eq!(
+        link.call(&request("laptop-run"), true)
+            .await
+            .error
+            .unwrap()
+            .code,
+        codes::MACHINE_OFFLINE
+    );
+    assert!(!laptop.primary().store.has_appointment_table());
+}
+
+#[tokio::test]
+async fn appointment_node_person_preserves_presence() {
+    use super::super::appointments::tests::{ask, enable_fake};
+    use ipc::{AppointmentActor, AppointmentCard, AppointmentDecision as D};
+    senate_keystore::keychain::use_fake();
+    for checked in [true, false] {
+        let hub = Hub::with_presence(None, checked).await;
+        enable_fake(&hub.front);
+        let dir = tempfile::tempdir().unwrap();
+        let (laptop, link, _stop) = node_daemon(&hub, dir.path()).await;
+        enable_fake(&laptop);
+        hub.until("online", |h| h.front.machines().online("laptop"))
+            .await;
+        until_linked(&link, true).await;
+        let request_card = async |id: &str| {
+            local_session(&laptop, id);
+            let incarnation = laptop
+                .primary()
+                .store
+                .session(id)
+                .unwrap()
+                .unwrap()
+                .incarnation;
+            let reply = link
+                .call(
+                    &Request::AppointmentRelay {
+                        session_id: id.into(),
+                        incarnation,
+                        action: ask(),
+                    },
+                    true,
+                )
+                .await;
+            serde_json::from_value::<Vec<AppointmentCard>>(reply.result.unwrap())
+                .unwrap()
+                .remove(0)
+        };
+        let c = request_card("run").await;
+        let mut person = test_front_with(&dir.path().join("person"), "laptop", None).await;
+        person.user_presence_auth = checked;
+        person.hub = Some(link.clone());
+        enable_fake(&person);
+        let desk = |origin, decision| {
+            approval_guard::VERIFIED_ORIGIN.scope(origin, person.appointment_desk(decision))
+        };
+        let approve = D::Approve { id: c.id.clone() };
+        assert!(!desk("session", approve.clone()).await.ok);
+        assert!(
+            !link
+                .call(
+                    &Request::AppointmentDesk {
+                        decision: approve.clone()
+                    },
+                    true
+                )
+                .await
+                .ok
+        );
+        #[cfg(target_os = "macos")]
+        assert!(
+            person
+                .appointment_reason(&approve)
+                .await
+                .unwrap()
+                .contains(&c.question)
+        );
+        if checked {
+            let req = Request::AppointmentDesk {
+                decision: approve.clone(),
+            };
+            assert!(!USER_VERIFIED.scope(false, link.call(&req, false)).await.ok);
+        }
+        let list = desk("person-terminal", D::List).await;
+        assert!(list.ok, "{:?}", list.error);
+        assert_eq!(
+            serde_json::from_value::<Vec<AppointmentCard>>(list.result.unwrap()).unwrap(),
+            [c]
+        );
+        let result = desk("app", approve).await;
+        assert!(result.ok, "{:?}", result.error);
+        let card = serde_json::from_value::<Vec<AppointmentCard>>(result.result.unwrap())
+            .unwrap()
+            .remove(0);
+        assert_eq!(card.state, ipc::AppointmentState::Applied);
+        assert!(
+            matches!(&card.decided_by, Some(AppointmentActor::Person { presence_checked, machine:Some(name), .. }) if *presence_checked==checked && name=="laptop")
+        );
+        assert!(!person.primary().store.has_appointment_table());
+        let (_, phone) = hub.device(
+            "phone",
+            Scopes {
+                app_speaker: true,
+                ..app_scopes()
+            },
+        );
+        let session = crate::remote::AppSession::new(phone.clone());
+        for (id, machine) in [
+            ("second", "studio"),
+            ("third", "phone"),
+            ("fourth", "tablet"),
+        ] {
+            let pending = request_card(id).await;
+            let decision = D::Approve {
+                id: pending.id.clone(),
+            };
+            let req = Request::AppointmentDesk {
+                decision: decision.clone(),
+            };
+            let answer = match machine {
+                "studio" => {
+                    approval_guard::VERIFIED_ORIGIN
+                        .scope("person-terminal", hub.front.appointment_desk(decision))
+                        .await
+                }
+                "phone" => phone.app_call(&req, checked, WAIT).await.unwrap(),
+                _ => {
+                    let (_, tablet) = hub.device(
+                        "tablet",
+                        Scopes {
+                            app_speaker: true,
+                            ..app_scopes()
+                        },
+                    );
+                    crate::remote::AppSession::new(tablet)
+                        .call(&req, checked, WAIT)
+                        .await
+                        .unwrap()
+                }
+            };
+            assert!(answer.ok, "{:?}", answer.error);
+            let replay = session.call(&req, checked, WAIT).await.unwrap();
+            assert_eq!(answer.result, replay.result);
+            let result = serde_json::from_value::<Vec<AppointmentCard>>(answer.result.unwrap())
+                .unwrap()
+                .remove(0);
+            assert_eq!(result.machine, "laptop");
+            assert!(
+                matches!(&result.decided_by, Some(AppointmentActor::Person { presence_checked, machine:Some(name), .. }) if *presence_checked==checked && name==machine)
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn appointment_node_lost_reply_points_to_the_committed_decision() {
+    use super::super::appointments::tests::{ask, disconnect_after_decision, enable_fake};
+    use ipc::{AppointmentCard, AppointmentDecision as D, AppointmentState};
+    senate_keystore::keychain::use_fake();
+    for checked in [true, false] {
+        let hub = Hub::with_presence(None, checked).await;
+        let release = disconnect_after_decision(&hub.front, hub._stop.clone());
+        let dir = tempfile::tempdir().unwrap();
+        let (laptop, link, _stop) = node_daemon(&hub, dir.path()).await;
+        enable_fake(&laptop);
+        hub.until("online", |h| h.front.machines().online("laptop"))
+            .await;
+        until_linked(&link, true).await;
+        local_session(&laptop, "run");
+        let incarnation = laptop
+            .primary()
+            .store
+            .session("run")
+            .unwrap()
+            .unwrap()
+            .incarnation;
+        let reply = link
+            .call(
+                &Request::AppointmentRelay {
+                    session_id: "run".into(),
+                    incarnation,
+                    action: ask(),
+                },
+                true,
+            )
+            .await;
+        let id = serde_json::from_value::<Vec<AppointmentCard>>(reply.result.unwrap())
+            .unwrap()
+            .remove(0)
+            .id;
+        let req = Request::AppointmentDesk {
+            decision: D::Approve { id: id.clone() },
+        };
+        let answer = within(USER_VERIFIED.scope(checked, link.call(&req, false))).await;
+        release.notify_one();
+        let error = answer.error.unwrap();
+        assert_eq!(error.code, codes::APPOINTMENT_UNKNOWN);
+        assert!(
+            error
+                .message
+                .contains(&format!("senate appointment show {id}"))
+        );
+        assert!(error.message.contains("may have been recorded"));
+        assert!(!error.message.contains("not sent"));
+        let saved = hub.front.primary().store.appointment(&id).unwrap().unwrap();
+        assert_eq!(saved.card.state, AppointmentState::Approved);
+        until_linked(&link, false).await;
+        let offline = link.call(&req, false).await.error.unwrap();
+        assert_eq!(offline.code, codes::MACHINE_OFFLINE);
+        assert!(offline.message.contains("not sent"));
+    }
 }

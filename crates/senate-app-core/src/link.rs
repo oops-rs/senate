@@ -297,13 +297,14 @@ impl Link {
                     .session
                     .call(request, verified, CONNECT_TIMEOUT + timeout)
                     .await
-                    .map_err(|e| remote_error(at, e))?;
+                    .map_err(|e| request.appointment_transport_error(remote_error(at, e)))?;
                 match (reply.ok, reply.result, reply.error) {
                     (true, result, _) => serde_json::from_value(result.unwrap_or(Value::Null))
                         .map_err(|e| ClientError::Protocol(e.to_string())),
                     (false, _, Some(e)) => Err(ClientError::Remote(e)),
                     (false, _, None) => Err(ClientError::Protocol("error without detail".into())),
                 }
+                .map_err(|e| request.appointment_transport_error(e))
             }
         }
     }
