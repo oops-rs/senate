@@ -1423,8 +1423,8 @@ impl Front {
             reason = format!("{notice}\n{reason}");
         }
         let personal_plan =
-            if let Request::Personal(ipc::PersonalRequest::Issue { lines }) = &request {
-                match self.plan_personal(lines, &requester).await {
+            if let Request::Personal(ipc::PersonalRequest::Issue { lines, sources }) = &request {
+                match self.plan_personal(lines, sources, &requester).await {
                     Ok((plan, table)) => {
                         reason = table;
                         Some(plan)

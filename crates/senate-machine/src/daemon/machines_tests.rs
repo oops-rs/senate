@@ -3979,6 +3979,7 @@ async fn personal_reader_gate_rechecks_pairings_and_replaced_tunnels() {
         max_children: 0,
     };
     desk.issue(GrantBatch {
+        sources: vec![],
         id: EventId::new(),
         confirmed_at: chrono::Utc::now(),
         lines: vec![grant.clone()],

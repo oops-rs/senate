@@ -581,6 +581,7 @@ mod tests {
         let foreign_id = foreign.id.clone();
         for line in [grant.clone(), foreign] {
             desk.issue(GrantBatch {
+                sources: vec![],
                 id: EventId::new(),
                 confirmed_at: chrono::Utc::now(),
                 seen: [(line.committee.clone(), Seq::ZERO)].into(),
@@ -764,6 +765,7 @@ mod tests {
         for action in [
             ipc::PersonalRequest::View,
             ipc::PersonalRequest::Issue {
+                sources: vec![],
                 lines: vec![ipc::PersonalLine {
                     secretary: actor.clone(),
                     committee: committee.clone(),

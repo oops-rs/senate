@@ -715,7 +715,10 @@ mod tests {
 
         for action in [
             crate::ipc::PersonalRequest::View,
-            crate::ipc::PersonalRequest::Issue { lines: vec![] },
+            crate::ipc::PersonalRequest::Issue {
+                sources: vec![],
+                lines: vec![],
+            },
             crate::ipc::PersonalRequest::Resume {
                 batch: senate_core::EventId::new(),
             },

@@ -139,6 +139,7 @@ async fn personal_replies_survive_hibernation_push_restart_hook_and_revocation()
         max_children: 1,
     };
     desk.issue(GrantBatch {
+        sources: vec![],
         id: EventId::new(),
         confirmed_at: chrono::Utc::now(),
         lines: vec![grant.clone()],
@@ -409,6 +410,7 @@ async fn handoff_case(moment: &str, child: bool, hook: bool) -> anyhow::Result<(
         max_children: 1,
     };
     desk.issue(GrantBatch {
+        sources: vec![],
         id: EventId::new(),
         confirmed_at: chrono::Utc::now(),
         lines: vec![grant.clone()],

@@ -92,6 +92,7 @@ async fn send(
     }
     let issued = desk
         .issue(GrantBatch {
+            sources: vec![],
             id: EventId::new(),
             confirmed_at: chrono::Utc::now(),
             seen: lines

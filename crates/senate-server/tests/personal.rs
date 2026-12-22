@@ -454,6 +454,7 @@ fn line(committee: &str, requests: u32, children: u8) -> SecretaryGrant {
 fn batch(lines: impl Into<Vec<SecretaryGrant>>) -> GrantBatch {
     let lines = lines.into();
     GrantBatch {
+        sources: vec![],
         id: EventId::new(),
         confirmed_at: Utc::now(),
         seen: lines
@@ -1732,4 +1733,22 @@ async fn handover_is_one_question_with_a_durable_receipt() {
         first.digest
     );
     assert!(rig.roots(&c).await.is_empty());
+}
+
+#[tokio::test]
+async fn handover_sources_are_immutable_and_absent_in_legacy_receipts() {
+    let rig = open(Arc::new(MemoryStore::new()), on()).await;
+    rig.prepare().await;
+    let mut terms = batch([line("alpha", 1, 0)]);
+    let legacy = serde_json::to_value(&terms).unwrap();
+    assert!(legacy.get("sources").is_none());
+    assert_eq!(serde_json::from_value::<GrantBatch>(legacy).unwrap(), terms);
+    terms.sources.push(outside());
+    rig.desk.issue(terms.clone()).await.unwrap();
+    assert_eq!(rig.desk.receipts().await.unwrap()[0].sources, terms.sources);
+    terms.sources[0].machine = "studio".into();
+    assert!(matches!(
+        rig.desk.issue(terms).await,
+        Err(PersonalError::Conflict(_))
+    ));
 }

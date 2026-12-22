@@ -1769,10 +1769,18 @@ pub struct PersonalLine {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub enum PersonalRequest {
-    Issue { lines: Vec<PersonalLine> },
-    Resume { batch: EventId },
+    Issue {
+        lines: Vec<PersonalLine>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        sources: Vec<senate_core::handover::HandoverSource>,
+    },
+    Resume {
+        batch: EventId,
+    },
     View,
-    Revoke { grant: EventId },
+    Revoke {
+        grant: EventId,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

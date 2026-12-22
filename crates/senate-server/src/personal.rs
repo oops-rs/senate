@@ -282,6 +282,15 @@ impl Personal {
         if batch.lines.is_empty() || batch.lines.len() > MAX_LINES {
             return invalid("a confirmation covers 1 to 20 grants");
         }
+        if batch.sources.iter().enumerate().any(|(i, s)| {
+            s.machine.trim().is_empty()
+                || s.machine.chars().any(char::is_control)
+                || !s.session.is_session_name()
+                || batch.sources[..i].contains(s)
+                || batch.lines.iter().any(|g| g.secretary == s.session)
+        }) {
+            return invalid("Invalid or duplicate outside session / 外部会话无效或重复");
+        }
         let owner = self.person()?.into_name();
         let now = Utc::now();
         let longest = now + TimeDelta::days(self.policy.max_days.into());
@@ -459,6 +468,11 @@ impl Personal {
             }
         };
         Ok(GrantReceipt {
+            sources: self
+                .batch(&line.batch)
+                .await?
+                .ok_or_else(|| PersonalError::Unknown("Missing grant batch".into()))?
+                .sources,
             batch: line.batch,
             grant,
             line: line.line,

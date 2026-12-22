@@ -145,6 +145,7 @@ async fn run() -> anyhow::Result<()> {
         max_children: 0,
     };
     desk.issue(GrantBatch {
+        sources: vec![],
         id: EventId::new(),
         confirmed_at: chrono::Utc::now(),
         lines: vec![grant.clone()],

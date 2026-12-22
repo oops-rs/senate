@@ -1331,6 +1331,7 @@ mod tests {
                 .ok_or_else(|| anyhow::anyhow!("missing personal desk"))?;
             let empty = desk
                 .issue(GrantBatch {
+                    sources: vec![],
                     id: senate_core::EventId::new(),
                     confirmed_at: chrono::Utc::now(),
                     lines: Vec::new(),

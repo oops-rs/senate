@@ -227,6 +227,7 @@ impl Front {
     pub(super) async fn plan_personal(
         &self,
         lines: &[PersonalLine],
+        sources: &[senate_core::handover::HandoverSource],
         requester: &str,
     ) -> Result<(Plan, String), IpcError> {
         self.personal_desk()?;
@@ -237,6 +238,7 @@ impl Front {
         }
         let now = Utc::now();
         let mut batch = GrantBatch {
+            sources: sources.to_vec(),
             id: EventId::new(),
             confirmed_at: now,
             lines: vec![],
@@ -282,7 +284,36 @@ impl Front {
             });
         }
         let machine = crate::remote::local_machine_name(&Paths::new(&shared.home));
-        let table = confirmation(&batch, lines.len(), &machine, requester, shared.locale)?;
+        let mut context = requester.to_string();
+        if !sources.is_empty() {
+            let mut sessions = shared.on_sessions(false).await?;
+            self.merge_node_sessions(&mut sessions, false);
+            for source in sources {
+                let mut matches = sessions
+                    .local_rows
+                    .iter()
+                    .filter(|r| r.primary == source.session);
+                let row = matches
+                    .next()
+                    .filter(|r| {
+                        matches.next().is_none()
+                            && r.machine.as_deref().unwrap_or(self.machines.local())
+                                == source.machine
+                            && agent::session_name(r.runtime, &r.session_id) == source.session
+                    })
+                    .ok_or_else(|| {
+                        invalid("Unknown or ambiguous outside session / 未知或不唯一的外部会话")
+                    })?;
+                context.push_str(&format!(
+                    "\n{} {:?} / {} / {:?}",
+                    shared.locale.pick("交办来源", "Handover source"),
+                    source.machine,
+                    source.session,
+                    row.dir
+                ));
+            }
+        }
+        let table = confirmation(&batch, lines.len(), &machine, &context, shared.locale)?;
         let owners = self.check_personal(&batch).await?;
         Ok((Plan { batch, owners }, table))
     }
@@ -383,6 +414,7 @@ mod tests {
             let batch = lock(&self.0)[0].clone();
             assert_eq!(id, &batch.lines[0].id);
             Ok(GrantReceipt {
+                sources: vec![],
                 batch: batch.id.clone(),
                 grant: batch.lines[0].clone(),
                 line: senate_core::personal::LineState::Revoked { at: Utc::now() },
@@ -428,6 +460,7 @@ mod tests {
     #[test]
     fn personal_confirmation_covers_all_terms_and_refuses_a_cut_table() {
         let mut batch = GrantBatch {
+            sources: vec![],
             id: EventId::new(),
             confirmed_at: Utc::now(),
             lines: vec![],
@@ -520,6 +553,7 @@ mod tests {
             grant: grant.id.clone(),
         };
         let desk = Arc::new(Desk(Mutex::new(vec![GrantBatch {
+            sources: vec![],
             id: EventId::new(),
             confirmed_at: Utc::now(),
             lines: vec![grant],
@@ -617,9 +651,14 @@ mod tests {
         let process = kernel_process::inspect(std::process::id()).unwrap();
         let owner = kernel_process::BoundProcess::capture(process.identity).unwrap();
         store.claim_native_process("local", &owner, false).unwrap();
-        assert!(front.plan_personal(&[line()], "fixture").await.is_err());
+        assert!(
+            front
+                .plan_personal(&[line()], &[], "fixture")
+                .await
+                .is_err()
+        );
         roster();
-        let refused = async || match front.plan_personal(&[line()], "fixture").await {
+        let refused = async || match front.plan_personal(&[line()], &[], "fixture").await {
             Ok(_) => panic!("offered a grant nobody could use"),
             Err(error) => error.message,
         };
@@ -657,6 +696,7 @@ mod tests {
         for mode in [1, 2, 3, 0] {
             let lines = vec![line()];
             let request = Request::Personal(PersonalRequest::Issue {
+                sources: vec![],
                 lines: lines.clone(),
             });
             let wire = serde_json::to_string(&request).unwrap();
@@ -667,7 +707,7 @@ mod tests {
                 &request
             ));
             assert!(managed_acp::refusal(&request).is_some());
-            let (plan, table) = front.plan_personal(&lines, "fixture").await.unwrap();
+            let (plan, table) = front.plan_personal(&lines, &[], "fixture").await.unwrap();
             let queue = &front.app_confirmations;
             assert_eq!(queue.pending_fixture(), 0);
             let mut ticket = queue.enqueue(request, &table).unwrap();
@@ -709,7 +749,10 @@ mod tests {
             }
         }
         // The chair's host stops while the person reads the table.
-        let (plan, _) = front.plan_personal(&[line()], "fixture").await.unwrap();
+        let (plan, _) = front
+            .plan_personal(&[line()], &[], "fixture")
+            .await
+            .unwrap();
         drop(chair_lock);
         let refused = front.issue_personal(plan).await.unwrap_err();
         assert!(refused.message.contains("requires chair lead hosted"));

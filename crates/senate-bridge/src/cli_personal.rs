@@ -15,6 +15,8 @@ pub(super) enum PersonalCmd {
             "可重复：委员会,秘书主名,RFC3339 到期时间,根额度[,每根子额度]。子额度默认 0。",
             "Repeat COMMITTEE,SECRETARY,RFC3339,ROOTS[,CHILDREN]. Use the secretary's primary name. Children per root default to zero."))]
         lines: Vec<crate::ipc::PersonalLine>,
+        #[arg(long="source",value_parser=parse_source,help=cli_help::locale().pick("可重复：交办来源机器,会话主名。默认不允许。","Repeat MACHINE,SESSION to allow handovers. Default nobody."))]
+        sources: Vec<senate_core::handover::HandoverSource>,
     },
     #[command(about=cli_help::locale().pick("用原授权 ID 恢复中断的批次。","Resume an interrupted batch with its original grant ids."))]
     Resume {
@@ -30,6 +32,13 @@ pub(super) enum PersonalCmd {
     },
 }
 
+fn parse_source(value: &str) -> Result<senate_core::handover::HandoverSource, String> {
+    let (machine, session) = value.split_once(',').ok_or("expected MACHINE,SESSION")?;
+    Ok(senate_core::handover::HandoverSource {
+        machine: machine.to_owned(),
+        session: session.parse().map_err(|_| "invalid session")?,
+    })
+}
 fn parse_line(value: &str) -> Result<crate::ipc::PersonalLine, String> {
     let fields: Vec<_> = value.split(',').collect();
     let [committee, secretary, expiry, roots, rest @ ..] = fields.as_slice() else {
@@ -55,7 +64,7 @@ pub(super) fn run(cmd: PersonalCmd) -> anyhow::Result<()> {
     let paths = Paths::from_env()?;
     let locale = BridgeConfig::locale_at(&paths.config());
     let action = match cmd {
-        PersonalCmd::Issue { lines } => PersonalRequest::Issue { lines },
+        PersonalCmd::Issue { lines, sources } => PersonalRequest::Issue { lines, sources },
         PersonalCmd::Resume { batch } => PersonalRequest::Resume { batch },
         PersonalCmd::View => PersonalRequest::View,
         PersonalCmd::Revoke { grant } => PersonalRequest::Revoke { grant },
@@ -91,6 +100,15 @@ fn history(lines: &[GrantReceipt], l: Locale) -> String {
         )
     );
     for r in lines {
+        for source in &r.sources {
+            let _ = writeln!(
+                out,
+                "{} {} / {}",
+                l.pick("交办来源", "Handover source"),
+                source.machine,
+                source.session
+            );
+        }
         let g = &r.grant;
         let state = match &r.line {
             LineState::NotTried => l.pick("未尝试", "not tried"),
@@ -161,6 +179,7 @@ mod tests {
             LineState::NotTried,
         ]
         .map(|line| GrantReceipt {
+            sources: vec![],
             batch: batch.clone(),
             line,
             standing: Standing::Unverified,
