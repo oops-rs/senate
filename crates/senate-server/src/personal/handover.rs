@@ -839,6 +839,9 @@ impl Personal {
         Ok(choice)
     }
     pub(super) async fn delivered(&self, reply: &PersonalReply) -> Result<(), PersonalError> {
+        // Keep the decision lookup and append in the same order as review
+        // and closure. A late acknowledgement cannot undo either status.
+        let _writing = self.handovers.lock().await;
         let choice = self.reminder_choice(reply).await?;
         if self
             .store

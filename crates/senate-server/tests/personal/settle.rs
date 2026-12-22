@@ -6,18 +6,18 @@ use tokio::sync::Notify;
 /// Holds the store once at a named point until the test lets go.
 #[derive(Default)]
 pub(super) struct Pause {
-    point: std::sync::Mutex<Option<&'static str>>,
+    point: std::sync::Mutex<Option<String>>,
     reached: Notify,
     resume: Notify,
 }
 
 impl Pause {
-    fn arm(&self, point: &'static str) {
-        *self.point.lock().unwrap() = Some(point);
+    fn arm(&self, point: &str) {
+        *self.point.lock().unwrap() = Some(point.to_owned());
     }
 
     pub(super) async fn at(&self, point: &str) {
-        let hit = self.point.lock().unwrap().take_if(|p| *p == point);
+        let hit = self.point.lock().unwrap().take_if(|p| p == point);
         if hit.is_some() {
             self.reached.notify_one();
             self.resume.notified().await;
@@ -628,4 +628,57 @@ async fn bind_errors_preserve_ordinary_work_and_retry_after_restart() {
         assert_eq!(permit(&next, alpha, sent.root).await, Some(true));
         assert_eq!(next.roots(alpha).await.len(), 1);
     }
+}
+
+#[tokio::test]
+async fn handover_late_ack_cannot_follow_a_decision() {
+    let rig = open(Arc::new(MemoryStore::new()), on()).await;
+    let (_, review) = requested(&rig).await;
+    let actor = path(SECRETARY);
+    let pending = rig
+        .desk
+        .replies(std::slice::from_ref(&actor))
+        .await
+        .unwrap();
+    let delivery = rig
+        .desk
+        .claim_reply(&pending[0], Some(&at("beta")))
+        .await
+        .unwrap()
+        .unwrap();
+    let root = rig
+        .store
+        .get(&review.committee, review.thread)
+        .await
+        .unwrap()
+        .unwrap();
+    let decision =
+        senate_core::derived_ids::derived_event_id(&["handover-decision", &root.id.to_string()]);
+    rig.store.pause.arm(&decision.to_string());
+    let ack = tokio::spawn(delivery.acknowledge());
+    rig.store.pause.reached.notified().await;
+    // Freeze after the decision lookup. Run the review until it completes
+    // or parks behind delivery. Virtual time advances only once idle.
+    tokio::time::pause();
+    let mut accept = rig.desk.review(&actor, review.clone(), Arc::new(Allow));
+    let ready = tokio::time::timeout(std::time::Duration::from_secs(1), &mut accept).await;
+    rig.store.pause.resume.notify_one();
+    ack.await.unwrap().unwrap();
+    let saved = match ready {
+        Ok(result) => result,
+        Err(_) => accept.await,
+    }
+    .unwrap();
+    let events = rig
+        .store
+        .thread(&review.committee, review.thread)
+        .await
+        .unwrap();
+    let states: Vec<_> = events
+        .iter()
+        .filter_map(|e| e.meta.get(senate_core::handover::STATUS))
+        .map(|s| s["state"].as_str().unwrap())
+        .collect();
+    assert_eq!(states, ["delivered", "accepted"]);
+    assert_eq!(events.last().unwrap().seq, saved.answer);
 }

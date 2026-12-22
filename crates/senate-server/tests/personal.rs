@@ -112,7 +112,9 @@ impl LogStore for Faulty {
         if take(&self.unreadable_decision) {
             return Err(down());
         }
-        self.inner.get_by_id(c, id).await
+        let result = self.inner.get_by_id(c, id).await;
+        self.pause.at(&id.to_string()).await;
+        result
     }
     async fn head(&self, c: &CommitteeId) -> Result<Seq, LogError> {
         self.reads.fetch_add(1, Ordering::SeqCst);
