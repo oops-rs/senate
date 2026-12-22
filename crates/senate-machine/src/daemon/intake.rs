@@ -3160,7 +3160,9 @@ mod tests {
                     "/v1/committees/office/agendas" => {
                         r#"{"committee":"office","agendas":[]}"#.to_owned()
                     }
-                    "/v1/committees/project/chair" => r#"{"committee":"project"}"#.to_owned(),
+                    "/v1/committees/project/chair" => {
+                        r#"{"committee":"project","chair":"lead"}"#.to_owned()
+                    }
                     "/v1/committee-aliases" => "{}".to_owned(),
                     "/v1/me" => {
                         let gate = lock(&mock.checking_proxy).take();
@@ -3179,6 +3181,11 @@ mod tests {
                     }
                     "/v1/committees/project/seat-grants" => lock(&mock.seat_grants).to_string(),
                     "/v1/committees/project/events" => {
+                        assert_eq!(
+                            request.method(),
+                            reqwest::Method::GET,
+                            "unexpected event append"
+                        );
                         let after = request
                             .url()
                             .query_pairs()
@@ -3274,6 +3281,100 @@ mod tests {
                 .status,
             ItemStatus::Cancelled
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn personal_chair_requires_local_host_or_wakeable_sleep() -> anyhow::Result<()> {
+        use crate::ipc::Hibernation::{Failed, Hibernated};
+        let home = tempfile::tempdir()?;
+        let (shared, _, _) = auth_recheck_fixture(home.path(), Timing::default());
+        let chair: SenatorName = "lead".parse()?;
+        let c: CommitteeId = "project".parse()?;
+        let check = || shared.personal_chair_is_local(&c, &chair);
+        assert!(check().is_err());
+        let (session, host, owner) = hosted_session(home.path(), &shared, &chair, &c)?;
+        check()?;
+        assert!(
+            shared
+                .personal_chair_is_local(&"other".parse()?, &chair)
+                .is_err()
+        );
+        assert!(shared.store.begin_hibernation(&session, &host)?);
+        drop(owner);
+        shared.store.mark_host_gone(&session.session_id, &host)?;
+        let paused = shared.store.paused(&chair)?.unwrap();
+        assert!(shared.store.transition_sleep(&paused, Some(Hibernated))?);
+        check()?;
+        let paused = shared.store.paused(&chair)?.unwrap();
+        assert!(
+            shared
+                .store
+                .transition_sleep(&paused, Some(crate::ipc::Hibernation::Waking))?
+        );
+        let paused = shared.store.paused(&chair)?.unwrap();
+        assert!(shared.store.transition_sleep(&paused, Some(Failed))?);
+        assert!(check().is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn personal_child_requires_a_hosted_worker() -> anyhow::Result<()> {
+        let home = tempfile::tempdir()?;
+        let (shared, _, mock) = auth_recheck_fixture(home.path(), Timing::default());
+        let c: CommitteeId = "project".parse()?;
+        let chair: SenatorName = "lead".parse()?;
+        let worker: SenatorName = "worker".parse()?;
+        let (session, _, _owner) = hosted_session(home.path(), &shared, &chair, &c)?;
+        let mut outside = conference_session(home.path(), &worker, &c);
+        outside.session_id = "unhosted".into();
+        shared.store.upsert_session(&outside)?;
+        let now = chrono::Utc::now();
+        let expires_at = now + chrono::Duration::hours(1);
+        let secretary: SenatorName = "secretary".parse()?;
+        let auth = senate_core::ExecutionAuthPayload {
+            authorized_by: "alice".parse()?,
+            target_event_id: None,
+            note: None,
+            mode: senate_core::ExecutionAuthMode::PersonalSecretary {
+                secretary: secretary.clone(),
+                grant_id: EventId::new(),
+                slot: 0,
+            },
+        };
+        let root = NewEvent::new(
+            c.clone(),
+            Kind::Request,
+            Address::senator(&secretary),
+            "review",
+        )
+        .to(Address::senator(&chair))
+        .with_meta(meta::EXECUTION_AUTH, auth.value())
+        .with_meta(
+            meta::DELEGATION_BUDGET,
+            serde_json::json!({"limit":1,"expires_at":expires_at}),
+        )
+        .into_event(Seq(1), now);
+        *lock(&mock.delegation) = serde_json::json!({"event_id":root.id,"grant_id":root.id,"seat":session.agent,"owner":"alice","expires_at":expires_at});
+        lock(&mock.events).push(root);
+        let result = shared
+            .delegate(
+                c,
+                &chair,
+                Seq(1),
+                EventId::new(),
+                api::ThreadOperation::Delegate {
+                    worker,
+                    body: "review".into(),
+                },
+            )
+            .await;
+        let err = result.err().expect("unhosted worker");
+        assert!(
+            err.message.contains("hosted") || err.message.contains("本机"),
+            "{err:?}"
+        );
+        assert!(err.denial.is_some());
         Ok(())
     }
 

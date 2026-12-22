@@ -66,6 +66,7 @@ pub(super) enum Lapse {
     },
     /// The server refused this worker under an active grant.
     Worker,
+    WorkerNotLocal,
     /// The server refused for a reason the log does not show.
     Server {
         message: String,
@@ -86,6 +87,7 @@ impl Lapse {
             | Self::NotChair
             | Self::NoPermit { .. }
             | Self::Worker
+            | Self::WorkerNotLocal
             | Self::Server { .. } => DenialReason::OutOfScope,
         }
     }
@@ -162,6 +164,10 @@ impl Lapse {
             Self::Server { message } => locale.pick(
                 format!("服务器拒绝了 #{parent} 下的这个子请求：{message}"),
                 format!("the server refused this child under #{parent}: {message}"),
+            ),
+            Self::WorkerNotLocal => locale.pick(
+                format!("个人授权 #{parent} 只能委派给本机托管且在线或可唤醒的 worker"),
+                format!("personal grant #{parent} requires a worker hosted by this daemon, live or wakeable"),
             ),
             Self::Worker => locale.pick(
                 format!(
@@ -360,6 +366,65 @@ pub(super) fn outcome(child: &Event, history: &[Event]) -> Option<DelegationOutc
 }
 
 impl Shared {
+    fn hosted_here(&self, committee: &CommitteeId, agent: &SenatorName) -> Result<bool, IpcError> {
+        if let Some(paused) = self.store.paused(agent).map_err(internal)? {
+            return Ok(&paused.committee == committee
+                && paused.phase == Some(crate::ipc::Hibernation::Hibernated)
+                && paused.sleep_host.is_some()
+                && paused.is_message_wakeable(self.config.hibernation.wake_on_message));
+        }
+        let paths = Paths::new(&self.home);
+        for (session, host) in self.store.hosted_sessions().map_err(internal)? {
+            if &session.agent == agent
+                && session.committee() == Some(committee)
+                && session.is_live()
+                && crate::host::running(&paths, &host).map_err(IpcError::internal)?
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    pub(super) fn personal_chair_is_local(
+        &self,
+        committee: &CommitteeId,
+        chair: &SenatorName,
+    ) -> Result<(), IpcError> {
+        if self.hosted_here(committee, chair)? {
+            return Ok(());
+        }
+        Err(IpcError::bad_request(self.locale.pick(
+            format!("个人授权要求主席 {chair} 由本机托管且在线或可唤醒"),
+            format!(
+                "personal dispatch requires chair {chair} hosted by this daemon, live or wakeable"
+            ),
+        )))
+    }
+
+    async fn check_personal_hosts(
+        &self,
+        committee: &CommitteeId,
+        chair: &SenatorName,
+        parent: Seq,
+        grant: Seq,
+        operation: &api::ThreadOperation,
+    ) -> Result<(), IpcError> {
+        // decision() accepts only the personal root itself or a separate
+        // Direct note. Use the already verified decision, never caller metadata.
+        if grant == parent
+            && let api::ThreadOperation::Delegate { worker, .. } = operation
+        {
+            if !self.hosted_here(committee, worker)? {
+                return Err(self
+                    .denial(committee, parent, &Lapse::WorkerNotLocal, None)
+                    .await);
+            }
+            self.personal_chair_is_local(committee, chair)?;
+        }
+        Ok(())
+    }
+
     /// [`Request::DelegationCheck`].
     pub(super) async fn on_delegation_check(
         &self,
@@ -641,8 +706,8 @@ impl Shared {
         id: EventId,
         operation: api::ThreadOperation,
     ) -> Result<Posted, IpcError> {
-        match self.parent_standing(&committee, chair, parent).await? {
-            Ok(_) => {}
+        let grant = match self.parent_standing(&committee, chair, parent).await? {
+            Ok(standing) => standing.grant,
             Err(lapse) => {
                 // A retry after a lost reply: the slot the first attempt
                 // took is its own, even once the budget is used up. Any
@@ -651,14 +716,19 @@ impl Shared {
                     Some(grant) => self.delegated_child(&committee, grant, &id).await?,
                     None => None,
                 };
-                let reuse = matches!(lapse, Lapse::Exhausted { .. }) && prior.is_some();
-                if !reuse {
+                if let Lapse::Exhausted { grant, .. } = &lapse
+                    && prior.is_some()
+                {
+                    grant.seq
+                } else {
                     return Err(self
                         .denial(&committee, parent, &lapse, prior.map(|p| p.seq))
                         .await);
                 }
             }
-        }
+        };
+        self.check_personal_hosts(&committee, chair, parent, grant, &operation)
+            .await?;
         let command =
             operation.append_command(committee.clone(), Address::senator(chair), parent, id);
         let stored = match self.append_raw(command).await? {
