@@ -331,6 +331,14 @@ impl NodeHandler for FrontNode {
         user_verified: bool,
         caller_is_agent: bool,
     ) -> Result<Reply, String> {
+        if let Request::AppointmentProbe { session_id } = request {
+            return Ok(wrap(
+                self.front
+                    .primary()
+                    .appointment_probe(&session_id)
+                    .map(|session| appointments::ProbeReply { session }),
+            ));
+        }
         if !node_admits(&request) {
             return Err("this request is not served for a control plane".into());
         }

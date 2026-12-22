@@ -1789,6 +1789,24 @@ pub enum PersonalRequest {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum Request {
+    Appointment {
+        session: SessionSelector,
+        action: AppointmentAction,
+    },
+    AppointmentDesk {
+        decision: AppointmentDecision,
+    },
+    /// A node relays the verified local caller. The control plane asks
+    /// that same node for the record and checks this generation.
+    AppointmentRelay {
+        session_id: String,
+        incarnation: u64,
+        action: AppointmentAction,
+    },
+    /// Only served on an authenticated control-plane to node call.
+    AppointmentProbe {
+        session_id: String,
+    },
     Personal(PersonalRequest),
     #[doc(hidden)]
     RemoteControl {
@@ -3551,6 +3569,9 @@ pub struct SendReply {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub senate: Option<senate_core::SenatePath>,
 }
+
+mod appointment;
+pub use appointment::*;
 
 impl SendReply {
     /// Put to the Speaker's desk rather than delivered.

@@ -3423,7 +3423,12 @@ impl Service {
             } => {
                 let _reader = self.app_reader(&device.id, false);
                 let kind = app::kind(&request);
-                let answer = match app::admit(&request, &device.scopes, user_verified) {
+                let answer = match app::admit_with_presence(
+                    &request,
+                    &device.scopes,
+                    user_verified,
+                    front.user_presence_auth,
+                ) {
                     Ok(scope) => {
                         let answer = front.remote_app_call(*request, user_verified).await;
                         let outcome = if answer.ok { "ok" } else { "failed" };
@@ -4134,7 +4139,12 @@ impl Service {
             (KEEPALIVE, SILENCE_LIMIT, gzip),
             |request, user_verified| async move {
                 let kind = app::kind(&request);
-                match app::admit(&request, scopes, user_verified) {
+                match app::admit_with_presence(
+                    &request,
+                    scopes,
+                    user_verified,
+                    front.user_presence_auth,
+                ) {
                     Ok(scope) => {
                         let answer = front.remote_app_call(*request, user_verified).await;
                         let outcome = if answer.ok { "ok" } else { "failed" };

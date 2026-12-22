@@ -31,7 +31,7 @@ pub(crate) struct Front {
     pub(super) scope: Option<Arc<crate::mac_scope::Scope>>,
     #[cfg(windows)]
     pub(super) scope: Option<Arc<crate::win_scope::Scope>>,
-    pub(super) user_presence_auth: bool,
+    pub(crate) user_presence_auth: bool,
     pub(super) scope_fixture: bool,
     pub(super) context_readers: tokio::sync::Semaphore,
     pub(super) snapshot_peers: Mutex<BTreeSet<u32>>,
@@ -732,6 +732,12 @@ impl Front {
                 restart,
                 machines,
             } => wrap(Box::pin(self.on_update_apply(version, restart, machines)).await),
+            Request::AppointmentDesk { decision } => {
+                Box::pin(self.appointment_desk(decision)).await
+            }
+            Request::Appointment { .. }
+            | Request::AppointmentRelay { .. }
+            | Request::AppointmentProbe { .. } => Reply::err(self.primary().desk_no_authority()),
             Request::DeskDecide {
                 committee,
                 seq,
@@ -1371,6 +1377,7 @@ macro_rules! request_selector {
             | Request::ChatSend { session, .. }
             | Request::ChatThread { session, .. }
             | Request::Thread { session, .. }
+            | Request::Appointment { session, .. }
             | Request::DeskSessionItem { session, .. }
             | Request::DeskRespond { session, .. }
             | Request::Whoami { session }
@@ -1484,6 +1491,9 @@ macro_rules! request_selector {
             | Request::Receipt { .. }
             | Request::SetCommitteeSeat { .. }
             | Request::Seen { .. }
+            | Request::AppointmentDesk { .. }
+            | Request::AppointmentRelay { .. }
+            | Request::AppointmentProbe { .. }
             | Request::DeskItem { .. }
             | Request::DeskDecide { .. }
             | Request::DeskApproveBatch { .. }

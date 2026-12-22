@@ -202,7 +202,8 @@ pub(crate) fn required_scope(request: &Request) -> Option<AppScope> {
         | Request::OrderRunNow { .. }
         | Request::OrderMatterDelete { .. } => Control,
 
-        Request::DeskDecide { .. }
+        Request::AppointmentDesk { .. }
+        | Request::DeskDecide { .. }
         | Request::DeskApproveBatch { .. }
         | Request::Forward { .. }
         | Request::Authorize { .. }
@@ -255,16 +256,37 @@ pub(crate) fn required_scope(request: &Request) -> Option<AppScope> {
 }
 
 /// Whether a paired device with `scopes` may make `request`.
+#[cfg(any(test, feature = "fake-proofs"))]
 pub(crate) fn admit(
     request: &Request,
     scopes: &Scopes,
     user_verified: bool,
 ) -> Result<AppScope, Refusal> {
+    admit_with_presence(request, scopes, user_verified, true)
+}
+
+pub(crate) fn admit_with_presence(
+    request: &Request,
+    scopes: &Scopes,
+    user_verified: bool,
+    presence_enabled: bool,
+) -> Result<AppScope, Refusal> {
     let scope = required_scope(request).ok_or(Refusal::NotRemote)?;
     if !scope.granted(scopes) {
         return Err(Refusal::NoGrant(scope));
     }
-    if scope == AppScope::Speaker && !user_verified {
+    let needs_presence = match request {
+        Request::AppointmentDesk { decision } => {
+            presence_enabled
+                && !matches!(
+                    decision,
+                    crate::ipc::AppointmentDecision::List
+                        | crate::ipc::AppointmentDecision::Show { .. }
+                )
+        }
+        _ => true,
+    };
+    if scope == AppScope::Speaker && needs_presence && !user_verified {
         return Err(Refusal::Unverified);
     }
     Ok(scope)
@@ -294,6 +316,30 @@ mod tests {
             app_control: true,
             app_speaker: true,
             ..Scopes::default()
+        }
+    }
+
+    #[test]
+    fn appointment_presence_is_separate_from_the_speaker_grant() {
+        let request = Request::AppointmentDesk {
+            decision: crate::ipc::AppointmentDecision::Approve {
+                id: senate_core::EventId::new(),
+            },
+        };
+        for enabled in [true, false] {
+            assert!(admit_with_presence(&request, &Scopes::default(), true, enabled).is_err());
+            assert!(admit_with_presence(&request, &all(), true, enabled).is_ok());
+            assert_eq!(
+                admit_with_presence(&request, &all(), false, enabled).is_ok(),
+                !enabled
+            );
+            let session = Request::Appointment {
+                session: SessionSelector::default(),
+                action: crate::ipc::AppointmentAction::Desk {
+                    decision: crate::ipc::AppointmentDecision::List,
+                },
+            };
+            assert!(admit_with_presence(&session, &all(), true, enabled).is_err());
         }
     }
 

@@ -479,6 +479,13 @@ impl MachineRegistry {
         !lock(&self.state).nodes.is_empty()
     }
 
+    pub(super) fn appointment_device(&self, name: &str) -> Option<String> {
+        lock(&self.state)
+            .nodes
+            .get(name)
+            .map(|node| node.device_id.clone())
+    }
+
     /// Whether `name` is connected now.
     pub(crate) fn online(&self, name: &str) -> bool {
         lock(&self.state).nodes.contains_key(name)
@@ -1050,6 +1057,23 @@ impl Front {
         user_verified: bool,
         caller_is_agent: bool,
     ) -> Result<Reply, String> {
+        if let Request::AppointmentRelay {
+            session_id,
+            incarnation,
+            action,
+        } = request
+        {
+            if self.hub.is_some() || !caller_is_agent || node == self.machines.local() {
+                return Err("invalid appointment origin".into());
+            }
+            return Ok(Box::pin(self.primary().node_appointment(
+                node,
+                session_id,
+                incarnation,
+                action,
+            ))
+            .await);
+        }
         if matches!(
             request,
             Request::OutsideHandover { .. } | Request::HandoverResult { .. }

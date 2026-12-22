@@ -505,6 +505,7 @@ pub(super) fn refusal(request: &Request) -> Option<IpcError> {
         | Request::Receipt { .. }
         | Request::SetCommitteeSeat { .. }
         | Request::Seen { .. }
+        | Request::Appointment {..} | Request::AppointmentDesk {..} | Request::AppointmentRelay { .. } | Request::AppointmentProbe { .. }
         | Request::DeskItem { .. }
         | Request::DeskDecide { .. }
         | Request::DeskApproveBatch { .. }

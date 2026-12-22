@@ -4183,3 +4183,93 @@ async fn personal_reader_gate_blocks_a_configured_token() {
 #[cfg(all(target_os = "macos", debug_assertions))]
 #[path = "acceptance.rs"]
 pub(in crate::daemon) mod acceptance;
+
+#[tokio::test]
+async fn appointment_on_a_node_uses_its_own_authenticated_session_and_only_the_hub_journal() {
+    use super::super::appointments::tests::{ask, enable_fake};
+    senate_keystore::keychain::use_fake();
+    let hub = Hub::start().await;
+    enable_fake(&hub.front);
+    let (_other, _other_stop) = hub.connect("desk", TestNode::new());
+    let dir = tempfile::tempdir().unwrap();
+    let (laptop, link, stop) = node_daemon(&hub, dir.path()).await;
+    enable_fake(&laptop);
+    hub.until("both online", |h| {
+        h.front.machines().online("desk") && h.front.machines().online("laptop")
+    })
+    .await;
+    until_linked(&link, true).await;
+    local_session(&laptop, "laptop-run");
+    let generation = laptop
+        .primary()
+        .store
+        .session("laptop-run")
+        .unwrap()
+        .unwrap()
+        .incarnation;
+    let request = |id: &str| Request::AppointmentRelay {
+        session_id: id.into(),
+        incarnation: generation,
+        action: ask(),
+    };
+    let stale = Request::AppointmentRelay {
+        session_id: "laptop-run".into(),
+        incarnation: generation + 1,
+        action: ask(),
+    };
+    assert!(!link.call(&stale, true).await.ok);
+    assert!(!link.call(&request("node-session-1"), true).await.ok);
+    let reply = link.call(&request("laptop-run"), true).await;
+    assert!(reply.ok, "{:?}", reply.error);
+    let card = serde_json::from_value::<Vec<ipc::AppointmentCard>>(reply.result.unwrap())
+        .unwrap()
+        .remove(0);
+    assert_eq!(card.machine, "laptop");
+    assert_eq!(card.senator.to_string(), "claude");
+    let shared = hub.front.primary();
+    let read = || {
+        shared
+            .store
+            .appointment_records(Some(&card.id), 0)
+            .unwrap()
+            .remove(0)
+            .card
+    };
+    assert_eq!(read(), card);
+    local_session(&laptop, "second");
+    let ended = link.call(&request("second"), true).await;
+    assert!(ended.ok);
+    laptop
+        .primary()
+        .store
+        .set_session_state("second", SessionState::Ended)
+        .unwrap();
+    shared.recover_appointments().await.unwrap();
+    let second = serde_json::from_value::<Vec<ipc::AppointmentCard>>(ended.result.unwrap())
+        .unwrap()
+        .remove(0);
+    assert_eq!(
+        shared
+            .store
+            .appointment_records(Some(&second.id), 0)
+            .unwrap()[0]
+            .card
+            .state,
+        ipc::AppointmentState::SessionEnded
+    );
+    stop.send(true).unwrap();
+    until_linked(&link, false).await;
+    hub.until("disconnected", |h| !h.front.machines().online("laptop"))
+        .await;
+    shared.recover_appointments().await.unwrap();
+    assert_eq!(read(), card);
+    assert_eq!(
+        link.call(&request("laptop-run"), true)
+            .await
+            .error
+            .unwrap()
+            .code,
+        codes::MACHINE_OFFLINE
+    );
+    assert!(!laptop.primary().store.has_appointment_table());
+}
