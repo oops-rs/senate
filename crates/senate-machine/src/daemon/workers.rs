@@ -50,11 +50,26 @@ pub(super) struct Restore {
 
 #[derive(Default)]
 pub(super) struct Workers {
+    #[cfg(test)]
+    pub(super) legacy_fixture: std::sync::atomic::AtomicBool,
     pub(super) hub: std::sync::OnceLock<Arc<node_mode::HubLink>>,
-    supported: std::sync::OnceLock<()>,
-    serial: tokio::sync::Mutex<Option<EventId>>,
+    serial: tokio::sync::Mutex<Connection>,
     starting: Mutex<Counts>,
     ledger: Mutex<Option<Ledger>>,
+}
+
+#[derive(Default)]
+struct Connection {
+    version: Option<EventId>,
+    supported: bool,
+}
+
+impl Workers {
+    pub(super) async fn reconnect(&self) {
+        // Serialize with in-flight probes so a late answer from the old
+        // tunnel cannot set the capability for its successor.
+        *self.serial.lock().await = Connection::default();
+    }
 }
 
 pub(super) struct Permit<'a>(&'a Workers, CommitteeId, pub(super) Option<Link>);
@@ -115,6 +130,10 @@ pub(super) struct Entry {
 struct Ledger {
     #[serde(skip)]
     offline: BTreeSet<String>,
+    // Every name in this snapshot refers to this particular pairing.
+    // Compare before accepting a new report, even across a daemon restart.
+    #[serde(default)]
+    devices: BTreeMap<String, String>,
     nodes: BTreeMap<String, Counts>,
     #[serde(default)]
     unreported: BTreeSet<String>,
@@ -461,7 +480,7 @@ impl Shared {
     fn decide(
         &self,
         node: &str,
-        report: Option<(Option<EventId>, Counts)>,
+        report: Option<(&str, Option<EventId>, Counts)>,
         action: Action,
     ) -> Result<Outcome, IpcError> {
         if matches!(
@@ -498,23 +517,34 @@ impl Shared {
             service
                 .node_devices()
                 .into_iter()
-                .map(|d| d.name)
-                .collect::<BTreeSet<_>>()
+                .map(|d| (d.name, d.id))
+                .collect::<BTreeMap<_, _>>()
         });
-        let valid = |n: &str| n == local_name || paired.as_ref().is_none_or(|set| set.contains(n));
-        if remote && !valid(node) {
-            return Err(IpcError::bad_request(
-                "Machine no longer paired / 机器已取消配对",
-            ));
-        }
-        if let Some((previous, _)) = &report
-            && previous.as_ref() != current.versions.get(node)
-        {
-            return Ok(Outcome {
-                resync: true,
-                version: current.versions.get(node).cloned(),
-                ..Default::default()
-            });
+        let valid = |name: &str| {
+            name == local_name
+                || paired.as_ref().is_none_or(|devices| {
+                    devices
+                        .get(name)
+                        .is_some_and(|id| current.devices.get(name).is_none_or(|old| old == id))
+                })
+        };
+        if let Some((device, previous, _)) = &report {
+            if paired
+                .as_ref()
+                .is_some_and(|devices| devices.get(node).map(String::as_str) != Some(*device))
+            {
+                return Err(IpcError::bad_request(
+                    "Machine no longer paired / 机器已取消配对",
+                ));
+            }
+            let expected = current.versions.get(node).filter(|_| valid(node));
+            if previous.as_ref() != expected {
+                return Ok(Outcome {
+                    resync: true,
+                    version: expected.cloned(),
+                    ..Default::default()
+                });
+            }
         }
         let brief_valid = |b: &Brief| {
             (b.origin.is_empty() || valid(&b.origin)) && b.target.as_deref().is_none_or(valid)
@@ -536,7 +566,10 @@ impl Shared {
             && current.cancelled.is_empty()
             && report
                 .as_ref()
-                .is_none_or(|(_, counts)| current.nodes.get(node) == Some(counts))
+                .is_none_or(|(_, _, counts)| current.nodes.get(node) == Some(counts))
+            && paired
+                .as_ref()
+                .is_none_or(|devices| devices == &current.devices)
             && current.nodes.keys().all(|name| valid(name))
             && current.briefs.values().all(brief_valid)
         {
@@ -547,10 +580,8 @@ impl Shared {
             });
         }
         let mut next = current.clone();
-        if let Some((_, snapshot)) = report {
-            next.nodes.insert(node.into(), snapshot);
-        }
-        if let Some(names) = &paired {
+        if let Some(devices) = &paired {
+            next.devices.clone_from(devices);
             next.nodes.retain(|n, _| valid(n));
             next.versions.retain(|n, _| valid(n));
             next.line
@@ -560,12 +591,17 @@ impl Shared {
             next.claimed
                 .retain(|id| next.line.iter().any(|e| &e.id == id));
             next.briefs.retain(|_, b| brief_valid(b));
-            next.unreported = names
-                .iter()
-                .filter(|n| !next.nodes.contains_key(*n))
-                .cloned()
-                .collect();
         }
+        if let Some((device, _, snapshot)) = report {
+            next.devices.insert(node.into(), device.into());
+            next.nodes.insert(node.into(), snapshot);
+        }
+        next.unreported = next
+            .devices
+            .keys()
+            .filter(|n| !next.nodes.contains_key(*n))
+            .cloned()
+            .collect();
         let online = if next.line.is_empty() {
             Vec::new()
         } else {
@@ -602,8 +638,8 @@ impl Shared {
             for row in self.machines.sessions().0 {
                 if let (Some(name), Some(c)) = (row.machine, row.committee)
                     && next.unreported.contains(&name)
+                    && self.machines.connected_device(&name, &next.devices[&name])
                     && row.state == ipc::HostState::Running
-                    && row.hibernation.is_none()
                     && !row.chair
                     && !self.worker_exempt(&c, &row.primary)
                 {
@@ -669,12 +705,12 @@ impl Shared {
         Ok(reply)
     }
 
-    pub(super) fn node_admission(&self, node: &str, operation: Value) -> Reply {
+    pub(super) fn node_admission(&self, node: &str, device_id: &str, operation: Value) -> Reply {
         wrap(
             serde_json::from_value(operation)
                 .map_err(|e| IpcError::bad_request(e.to_string()))
                 .and_then(|(report, action): ((Option<EventId>, Counts), Action)| {
-                    self.decide(node, Some(report), action)
+                    self.decide(node, Some((device_id, report.0, report.1)), action)
                 }),
         )
     }
@@ -691,8 +727,8 @@ impl Shared {
             }
         );
         let result = async {
-            let mut version = self.workers.serial.lock().await;
-            let outcome = self.remote_admission(hub, &mut version, &action).await?;
+            let mut connection = self.workers.serial.lock().await;
+            let outcome = self.remote_admission(hub, &mut connection, &action).await?;
             if outcome.waiting.is_empty()
                 && let Action::Start { committee, .. } = &action
             {
@@ -718,13 +754,13 @@ impl Shared {
     async fn remote_admission(
         &self,
         hub: &node_mode::HubLink,
-        version: &mut Option<EventId>,
+        connection: &mut Connection,
         action: &Action,
     ) -> Result<Outcome, IpcError> {
-        if self.workers.supported.get().is_none() {
+        if !connection.supported {
             let reply = hub.call(&Request::Machines, true).await;
             if worker_support(reply)? {
-                let _ = self.workers.supported.set(());
+                connection.supported = true;
             } else {
                 return match action {
                     Action::Start {
@@ -744,6 +780,7 @@ impl Shared {
                 };
             }
         }
+        let version = &mut connection.version;
         // A new daemon, or a lost response, can leave our last version
         // behind. A mismatch never applies the action. Resample once.
         let mut refreshed = false;
@@ -1179,65 +1216,6 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn worker_limit_pause_in_progress_still_counts() -> anyhow::Result<()> {
-        use crate::state::{HostedRegistration, SessionUpsert};
-        let dir = tempfile::tempdir()?;
-        let front = machines::tests::test_front_with(dir.path(), "studio", None).await;
-        let shared = front.primary();
-        let c: CommitteeId = "west".parse()?;
-        let mut hosts = Vec::new();
-        for i in 0..8 {
-            let id = EventId::new();
-            let path = crate::host::directory(&Paths::new(dir.path()), &id);
-            std::fs::create_dir_all(&path)?;
-            crate::fsmode::set_mode(path.parent().unwrap(), 0o700)?;
-            crate::fsmode::set_mode(&path, 0o700)?;
-            let owner = std::fs::File::create_new(path.join("owner"))?;
-            owner.lock()?;
-            let s = shared.store.register_hosted_session(
-                &SessionUpsert {
-                    session_id: format!("worker-{i}"),
-                    cwd: dir.path().into(),
-                    git_root: None,
-                    branch: None,
-                    inferred_committee: None,
-                    socket: None,
-                    token: None,
-                    claude_pid: None,
-                    transcript_path: None,
-                    ancestor_pids: vec![],
-                    runtime: Runtime::Claude,
-                    agent: format!("claude-worker-{i}").parse()?,
-                    agent_source: AgentSource::Harness,
-                },
-                &id,
-                &c,
-                HostedRegistration {
-                    cursor: None,
-                    model: &Default::default(),
-                    review_mode: None,
-                    private_codex: false,
-                    project: Default::default(),
-                },
-            )?;
-            hosts.push((owner, id, s));
-        }
-        assert_eq!(shared.occupancy()?[&c], 8);
-        let agent = &hosts[0].2.agent;
-        shared
-            .store
-            .mark_paused(agent, &c, chrono::Utc::now(), None)?;
-        let ninth = shared
-            .reserve_worker(&c, "ninth", "lead".into(), Source::Agent)
-            .await;
-        // stop_audited failed while the owner lock remained held.
-        shared.store.clear_paused(agent)?;
-        assert_eq!(shared.occupancy()?[&c], 8);
-        assert!(matches!(ninth, Err(e) if e.code == "worker_waiting"));
-        Ok(())
-    }
-
-    #[tokio::test]
     async fn review_limit_unknown() -> anyhow::Result<()> {
         let dir = tempfile::tempdir()?;
         let front = machines::tests::test_front_with(dir.path(), "studio", None).await;
@@ -1418,6 +1396,65 @@ mod tests {
         assert!(!list.briefs.contains_key(&id));
         Ok(())
     }
+    #[tokio::test]
+    async fn worker_limit_pause_in_progress_still_counts() -> anyhow::Result<()> {
+        use crate::state::{HostedRegistration, SessionUpsert};
+        let dir = tempfile::tempdir()?;
+        let front = machines::tests::test_front_with(dir.path(), "studio", None).await;
+        let shared = front.primary();
+        let c: CommitteeId = "west".parse()?;
+        let mut hosts = Vec::new();
+        for i in 0..8 {
+            let id = EventId::new();
+            let path = crate::host::directory(&Paths::new(dir.path()), &id);
+            std::fs::create_dir_all(&path)?;
+            crate::fsmode::set_mode(path.parent().unwrap(), 0o700)?;
+            crate::fsmode::set_mode(&path, 0o700)?;
+            let owner = std::fs::File::create_new(path.join("owner"))?;
+            owner.lock()?;
+            let s = shared.store.register_hosted_session(
+                &SessionUpsert {
+                    session_id: format!("worker-{i}"),
+                    cwd: dir.path().into(),
+                    git_root: None,
+                    branch: None,
+                    inferred_committee: None,
+                    socket: None,
+                    token: None,
+                    claude_pid: None,
+                    transcript_path: None,
+                    ancestor_pids: vec![],
+                    runtime: Runtime::Claude,
+                    agent: format!("claude-worker-{i}").parse()?,
+                    agent_source: AgentSource::Harness,
+                },
+                &id,
+                &c,
+                HostedRegistration {
+                    cursor: None,
+                    model: &Default::default(),
+                    review_mode: None,
+                    private_codex: false,
+                    project: Default::default(),
+                },
+            )?;
+            hosts.push((owner, id, s));
+        }
+        assert_eq!(shared.occupancy()?[&c], 8);
+        let agent = &hosts[0].2.agent;
+        shared
+            .store
+            .mark_paused(agent, &c, chrono::Utc::now(), None)?;
+        let ninth = shared
+            .reserve_worker(&c, "ninth", "lead".into(), Source::Agent)
+            .await;
+        // stop_audited failed while the owner lock remained held.
+        shared.store.clear_paused(agent)?;
+        assert_eq!(shared.occupancy()?[&c], 8);
+        assert!(matches!(ninth, Err(e) if e.code == "worker_waiting"));
+        Ok(())
+    }
+
     #[tokio::test]
     async fn worker_limit_poll_during_launch_preserves_delegated_brief() -> anyhow::Result<()> {
         let dir = tempfile::tempdir()?;
@@ -1768,14 +1805,18 @@ mod tests {
         let front = machines::tests::test_front_with(dir.path(), "studio", None).await;
         let granted = front.primary().decide(
             "east",
-            Some((None, Counts::new())),
+            Some(("device-east", None, Counts::new())),
             start("job", false, false, false),
         )?;
         assert!(granted.version.is_some());
         drop(front);
         let front = machines::tests::test_front_with(dir.path(), "studio", None).await;
         let s = front.primary();
-        let stale = s.decide("east", Some((None, Counts::new())), Action::Poll)?;
+        let stale = s.decide(
+            "east",
+            Some(("device-east", None, Counts::new())),
+            Action::Poll,
+        )?;
         assert!(stale.resync);
         assert_eq!(stale.version, granted.version);
         let list = || Action::Inspect {
@@ -1802,8 +1843,12 @@ mod tests {
         assert!(front.remote.set(service).is_ok());
         assert!(!s.admission(list()).await?.held.contains_key("east"));
         assert!(
-            s.decide("east", Some((granted.version, Counts::new())), Action::Poll)
-                .is_err()
+            s.decide(
+                "east",
+                Some(("device-east", granted.version, Counts::new())),
+                Action::Poll
+            )
+            .is_err()
         );
         Ok(())
     }

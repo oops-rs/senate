@@ -414,7 +414,13 @@ async fn piped_node_with(
         reads_personal_requests: false,
         profiles: Vec::new(),
         trusted_repos: Vec::new(),
-        sessions: vec![row("piped-1", "claude-piped", "writer")],
+        sessions: vec![{
+            let mut r = row("piped-1", "claude-piped", "writer");
+            if name == "going-to-sleep" {
+                r.hibernation = Some(ipc::Hibernation::Hibernating);
+            }
+            r
+        }],
         local_sessions: Vec::new(),
         hardware: None,
         // A node from before packed listings (protocol v7) unless told.
@@ -4589,16 +4595,25 @@ async fn worker_limit_delegated_launch_follows_chair_restart_and_rechecks_parent
 
 #[tokio::test]
 async fn worker_limit_unreported_counts_only_connected_hosts() -> anyhow::Result<()> {
+    check_unreported("old").await
+}
+
+#[tokio::test]
+async fn review_limit_hibernating() -> anyhow::Result<()> {
+    check_unreported("going-to-sleep").await
+}
+
+async fn check_unreported(name: &str) -> anyhow::Result<()> {
     senate_keystore::keychain::use_fake();
     let hub = Hub::start().await;
     let (device, _) = hub.device(
-        "old",
+        name,
         Scopes {
             node: true,
             ..Default::default()
         },
     );
-    let (read, write, serving) = piped_node(hub.front.machines(), &device.id, "old").await;
+    let (read, write, serving) = piped_node(hub.front.machines(), &device.id, name).await;
     hub.until("listed", |h| !h.front.machines().sessions().0.is_empty())
         .await;
     let s = hub.front.primary();
@@ -4611,11 +4626,11 @@ async fn worker_limit_unreported_counts_only_connected_hosts() -> anyhow::Result
         );
     }
     assert!(
-        matches!(s.reserve_worker(&c,"next","lead".into(),workers::Source::Agent).await,Err(e) if e.code=="worker_waiting" && e.message.contains("older version, not limited") && e.message.contains("\"old\":1"))
+        matches!(s.reserve_worker(&c,"next","lead".into(),workers::Source::Agent).await,Err(e) if e.code=="worker_waiting" && e.message.contains("older version, not limited") && e.message.contains(&format!("\"{name}\":1")))
     );
     drop((read, write));
     tokio::time::timeout(WAIT, serving).await??;
-    hub.until("offline", |h| !h.front.machines().online("old"))
+    hub.until("offline", |h| !h.front.machines().online(name))
         .await;
     let later = s
         .reserve_worker(&c, "later", "lead".into(), workers::Source::Agent)
@@ -4854,4 +4869,130 @@ async fn worker_limit_automatic_resume_queues() -> anyhow::Result<()> {
 #[tokio::test]
 async fn worker_limit_restore_after_chair_restart() -> anyhow::Result<()> {
     queued_restore(false).await
+}
+
+#[tokio::test]
+async fn review_limit_reuse() -> anyhow::Result<()> {
+    use workers::Source::*;
+    senate_keystore::keychain::use_fake();
+    let hub = Hub::start().await;
+    let (front, link, stop) = node_daemon(&hub, &hub.dir.path().join("node")).await;
+    until_linked(&link, true).await;
+    let node = front.primary();
+    assert!(node.workers.hub.set(link.clone()).is_ok());
+    node.drain_workers().await?;
+    let local = hub.front.primary();
+    let c = "west".parse()?;
+    let mut held = Vec::new();
+    for i in 0..8 {
+        held.push(
+            local
+                .reserve_worker(&c, &i.to_string(), "lead".into(), Agent)
+                .await?,
+        );
+    }
+    for (s, id, source) in [
+        (node, "first", Agent),
+        (local, "second", Message),
+        (local, "third", Agent),
+    ] {
+        assert!(
+            matches!(s.reserve_worker(&c,id,"lead".into(),source).await,Err(e) if e.code=="worker_waiting")
+        );
+    }
+    drop(stop);
+    hub.until("offline", |h| !h.front.machines().online("laptop"))
+        .await;
+    held.pop();
+    local.drain_workers().await?; // no pending mail, so Poll must discard second
+    let grant = local
+        .reserve_worker(&c, "third", "lead".into(), Queued)
+        .await?;
+    local.remove_waiter("third".into()).await?;
+    let (_stop, shutdown) = watch::channel(false);
+    tokio::spawn(
+        NodeConnector::new(link.client.clone(), TestNode::new())
+            .with_status(link.connected.clone())
+            .run(shutdown),
+    );
+    hub.until("online", |h| h.front.machines().online("laptop"))
+        .await;
+    until_linked(&link, true).await;
+    drop(grant);
+    assert!(
+        matches!(local.reserve_worker(&c,"later","lead".into(),Agent).await,Err(e) if e.code=="worker_waiting")
+    );
+    let _grant = node
+        .reserve_worker(&c, "first", "lead".into(), Queued)
+        .await?;
+    let device = hub
+        .service
+        .node_devices()
+        .into_iter()
+        .find(|d| d.name == "laptop")
+        .unwrap();
+    hub.service.revoke_for_test(&device.id);
+    drop(_stop);
+    hub.until("offline", |h| !h.front.machines().online("laptop"))
+        .await;
+    let (new_device, _) = hub.device(
+        "laptop",
+        Scopes {
+            node: true,
+            ..Default::default()
+        },
+    );
+    assert_ne!(device.id, new_device.id);
+    let _later = local
+        .reserve_worker(&c, "later", "lead".into(), Queued)
+        .await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn review_limit_reconnect_to_old_control_plane() -> anyhow::Result<()> {
+    senate_keystore::keychain::use_fake();
+    let hub = Hub::start().await;
+    let (front, link, stop) = node_daemon(&hub, &hub.dir.path().join("node")).await;
+    until_linked(&link, true).await;
+    let node = front.primary();
+    assert!(node.workers.hub.set(link.clone()).is_ok());
+    node.drain_workers().await?;
+    drop(stop);
+    until_linked(&link, false).await;
+    hub.until("disconnected", |h| !h.front.machines().online("laptop"))
+        .await;
+    let c = "west".parse()?;
+    assert!(
+        node.reserve_worker(&c, "offline", "lead".into(), workers::Source::Agent)
+            .await
+            .is_err()
+    );
+    // Simulate rollback on the same authenticated endpoint. The legacy
+    // server omits the capability and refuses the unknown operation.
+    hub.front
+        .primary()
+        .workers
+        .legacy_fixture
+        .store(true, Ordering::SeqCst);
+    let (_stop, shutdown) = watch::channel(false);
+    let handler = Arc::new(node_mode::FrontNode::new(front.clone(), "studio".into()));
+    tokio::spawn(
+        NodeConnector::new(link.client.clone(), handler)
+            .with_status(link.connected.clone())
+            .run(shutdown),
+    );
+    until_linked(&link, true).await;
+    assert!(
+        link.call(&Request::Machines, true)
+            .await
+            .result
+            .unwrap()
+            .get("worker_admission")
+            .is_none()
+    );
+    let _permit = node
+        .reserve_worker(&c, "after-rollback", "lead".into(), workers::Source::Agent)
+        .await?;
+    Ok(())
 }

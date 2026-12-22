@@ -607,6 +607,13 @@ impl MachineRegistry {
             .map(|node| (node.hello.version.clone(), node.hello.update))
     }
 
+    pub(super) fn connected_device(&self, name: &str, id: &str) -> bool {
+        lock(&self.state)
+            .nodes
+            .get(name)
+            .is_some_and(|n| n.device_id == id)
+    }
+
     pub(super) fn older_worker_nodes(&self) -> BTreeSet<String> {
         lock(&self.state)
             .nodes
@@ -1049,23 +1056,44 @@ impl Front {
             .map_err(|error| error.to_string())
     }
 
+    #[cfg(test)]
+    pub(crate) async fn node_up_call(
+        self: &Arc<Self>,
+        node: &str,
+        request: Request,
+        user_verified: bool,
+        caller_is_agent: bool,
+    ) -> Result<Reply, String> {
+        self.node_up_call_from(node, "fixture", request, user_verified, caller_is_agent)
+            .await
+    }
+
     /// One of compute node `node`'s own requests (`node_call`): what its
     /// person (or, for a spawn and the listings, one of its agents) asks of
     /// every machine: the machines, every machine's sessions, a spawn on
     /// another machine, a request about a session the node does not have.
     /// `Err` refuses it.
-    pub(crate) async fn node_up_call(
+    pub(crate) async fn node_up_call_from(
         self: &Arc<Self>,
         node: &str,
+        device_id: &str,
         mut request: Request,
         user_verified: bool,
         caller_is_agent: bool,
     ) -> Result<Reply, String> {
+        #[cfg(test)]
+        if self.primary().workers.legacy_fixture.load(Ordering::SeqCst) {
+            match request {
+                Request::Machines => return Ok(wrap(self.on_machines().await)),
+                Request::WorkerAdmission { .. } => return Err("unknown request".into()),
+                _ => {}
+            }
+        }
         if let Request::WorkerAdmission { operation } = request {
             if node == self.machines.local() || !caller_is_agent {
                 return Err("invalid worker admission origin".into());
             }
-            return Ok(self.primary().node_admission(node, operation));
+            return Ok(self.primary().node_admission(node, device_id, operation));
         }
         if matches!(
             request,

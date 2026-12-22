@@ -293,6 +293,7 @@ pub(crate) fn node_admits(request: &Request) -> bool {
 
 impl NodeHandler for FrontNode {
     async fn hello(&self) -> NodeHello {
+        self.front.primary().workers.reconnect().await;
         self.front
             .on_machines()
             .await

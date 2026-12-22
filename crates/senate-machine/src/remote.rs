@@ -3857,7 +3857,13 @@ impl Service {
         if device.scopes.node {
             let kind = app::kind(&request);
             match front
-                .node_up_call(&device.name, request, user_verified, caller_is_agent)
+                .node_up_call_from(
+                    &device.name,
+                    &device.id,
+                    request,
+                    user_verified,
+                    caller_is_agent,
+                )
                 .await
             {
                 Ok(reply) => {
