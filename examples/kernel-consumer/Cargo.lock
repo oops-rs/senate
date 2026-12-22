@@ -1734,6 +1734,7 @@ checksum = "3a219298ac11a56ea9a6d2120044824d6f01aeb034955e7af7bc16858527deea"
 [[package]]
 name = "sins"
 version = "0.6.0-alpha.5"
+source = "git+https://github.com/oops-rs/sins?rev=f4409ded1aa33d68d3b3c4723562802f7bdeaa58#f4409ded1aa33d68d3b3c4723562802f7bdeaa58"
 dependencies = [
  "anyhow",
  "async-trait",

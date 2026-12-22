@@ -34,3 +34,7 @@ lto = "thin"
 codegen-units = 1
 opt-level = "s"
 strip = "symbols"
+
+# CI only, until SINS 0.6.0 is on crates.io.
+[patch.crates-io]
+sins = { git = "https://github.com/oops-rs/sins", rev = "f4409ded1aa33d68d3b3c4723562802f7bdeaa58" }
