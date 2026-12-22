@@ -182,7 +182,7 @@ pub(crate) fn request(
                 || e.meta.contains_key(meta::EXECUTION_REFUSED))
     });
     let (state, decided) = if root.meta.contains_key(meta::EXECUTION_AUTH) {
-        let state = if revoked(root, parent_events) {
+        let state = if revoked(root, parent_events) || personal_ended(root, events) {
             ExecutionState::Revoked
         } else {
             ExecutionState::Authorized
@@ -298,6 +298,23 @@ fn revoked(root: &Event, parent_events: Option<&[Event]>) -> bool {
             .get(DELEGATION_REVOKED)
             .and_then(serde_json::Value::as_str)
             == Some(grant)
+    })
+}
+
+/// Whether a personal secretary's root was ended. It is its own grant, so
+/// the note naming it is in its own thread.
+fn personal_ended(root: &Event, events: &[Event]) -> bool {
+    ExecutionAuthPayload::of(root).is_some_and(|auth| {
+        matches!(
+            auth.mode,
+            senate_core::ExecutionAuthMode::PersonalSecretary { .. }
+        )
+    }) && events.iter().any(|e| {
+        e.thread == Some(root.seq)
+            && e.meta
+                .get(DELEGATION_REVOKED)
+                .and_then(serde_json::Value::as_str)
+                == Some(root.id.to_string().as_str())
     })
 }
 
@@ -501,6 +518,34 @@ mod tests {
 
     fn state(events: &[Event]) -> Option<ExecutionState> {
         request(events, Seq(1), None, Locale::En).map(|r| r.state)
+    }
+
+    #[test]
+    fn an_ended_personal_request_no_longer_reads_as_authorized() {
+        let mut root = event(1, Kind::Request, &["codex"]);
+        root.meta.insert(
+            meta::EXECUTION_AUTH.into(),
+            ExecutionAuthPayload {
+                authorized_by: Name::new("alice").unwrap(),
+                mode: ExecutionAuthMode::PersonalSecretary {
+                    secretary: "lead".parse().unwrap(),
+                    grant_id: EventId::new(),
+                    slot: 0,
+                },
+                note: None,
+                target_event_id: None,
+            }
+            .value(),
+        );
+        assert_eq!(
+            state(std::slice::from_ref(&root)),
+            Some(ExecutionState::Authorized)
+        );
+        let mut note = event(2, Kind::Note, &[]);
+        note.thread = Some(root.seq);
+        note.meta
+            .insert(DELEGATION_REVOKED.into(), serde_json::json!(root.id));
+        assert_eq!(state(&[root, note]), Some(ExecutionState::Revoked));
     }
 
     #[test]

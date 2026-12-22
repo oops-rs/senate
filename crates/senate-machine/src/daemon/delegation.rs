@@ -190,6 +190,26 @@ fn ends(e: &Event, grant: &Event, owner: &Name, chair: &SenatorName) -> bool {
             }))
 }
 
+/// The decision a parent's delegation stands on: the person's follow-up
+/// authorization, or a personal secretary's root, which carries its own.
+/// Read the way the server's `Mandate::read` does.
+fn decision(history: &[Event]) -> Option<(&Event, ExecutionAuthPayload)> {
+    let root = history.first()?;
+    if let Some(auth) = ExecutionAuthPayload::of(root)
+        && let ExecutionAuthMode::PersonalSecretary { secretary, .. } = &auth.mode
+    {
+        return (root.from == Address::senator(secretary) && auth.target_event_id.is_none())
+            .then_some((root, auth));
+    }
+    history
+        .iter()
+        .find_map(|e| ExecutionAuthPayload::grant_of(e).map(|auth| (e, auth)))
+}
+
+fn budget_of(grant: &Event) -> Option<DelegationBudget> {
+    serde_json::from_value(grant.meta.get(meta::DELEGATION_BUDGET)?.clone()).ok()
+}
+
 /// The parent's standing from its own thread, `history` root first.
 pub(super) fn assess(
     chair: &SenatorName,
@@ -206,10 +226,7 @@ pub(super) fn assess(
     if root.thread.is_some() || root.kind != Kind::Request || root.to != [Address::senator(chair)] {
         return Assessment::Denied(Lapse::NotYours);
     }
-    let found = history
-        .iter()
-        .find_map(|e| ExecutionAuthPayload::grant_of(e).map(|auth| (e, auth)));
-    let Some((grant, auth)) = found else {
+    let Some((grant, auth)) = decision(history) else {
         if history
             .iter()
             .any(|e| e.meta.contains_key(meta::EXECUTION_REFUSED))
@@ -226,14 +243,14 @@ pub(super) fn assess(
             Lapse::NoGrant
         });
     };
-    if auth.mode != ExecutionAuthMode::Direct || auth.target_event_id.as_ref() != Some(&root.id) {
+    let personal = grant.id == root.id;
+    if !personal
+        && (auth.mode != ExecutionAuthMode::Direct
+            || auth.target_event_id.as_ref() != Some(&root.id))
+    {
         return Assessment::Denied(Lapse::Ordinary);
     }
-    let Some(budget) = grant
-        .meta
-        .get(meta::DELEGATION_BUDGET)
-        .and_then(|v| serde_json::from_value::<DelegationBudget>(v.clone()).ok())
-    else {
+    let Some(budget) = budget_of(grant) else {
         return Assessment::Denied(Lapse::Ordinary);
     };
     let grant_id = serde_json::json!(grant.id);
@@ -259,6 +276,10 @@ pub(super) fn assess(
                 Lapse::Closed
             },
         );
+    }
+    // A personal root is executable without a single child.
+    if personal && budget.limit == 0 && now < budget.expires_at {
+        return Assessment::Denied(Lapse::Ordinary);
     }
     if budget.limit == 0 || grant.ts >= budget.expires_at || now >= budget.expires_at {
         return Assessment::Denied(Lapse::Expired {
@@ -305,11 +326,7 @@ pub(super) fn outcome(child: &Event, history: &[Event]) -> Option<DelegationOutc
             .meta
             .get(meta::DELEGATION)
             .and_then(|v| serde_json::from_value::<senate_core::Delegation>(v.clone()).ok());
-        let budget = history.iter().find_map(|e| {
-            ExecutionAuthPayload::grant_of(e)?;
-            serde_json::from_value::<DelegationBudget>(e.meta.get(meta::DELEGATION_BUDGET)?.clone())
-                .ok()
-        });
+        let budget = decision(history).and_then(|(grant, _)| budget_of(grant));
         let limit = budget.map(|b| b.limit);
         return Some(DelegationOutcome::Assigned {
             parent,
@@ -780,6 +797,75 @@ mod tests {
             panic!("active")
         };
         assert_eq!((budget.limit, used), (8, 2));
+    }
+
+    /// A personal secretary's root, which carries its own budget.
+    fn personal(limit: u8, expires: DateTime<Utc>) -> Vec<Event> {
+        let secretary: SenatorName = "codex-secretary".parse().unwrap();
+        let auth = ExecutionAuthPayload {
+            authorized_by: "alice".parse().unwrap(),
+            mode: ExecutionAuthMode::PersonalSecretary {
+                secretary: secretary.clone(),
+                grant_id: EventId::new(),
+                slot: 0,
+            },
+            note: None,
+            target_event_id: None,
+        };
+        vec![
+            NewEvent::new(
+                committee(),
+                Kind::Request,
+                Address::senator(&secretary),
+                "split the work",
+            )
+            .to(Address::senator(&lead()))
+            .with_meta(meta::EXECUTION_AUTH, auth.value())
+            .with_meta(
+                meta::DELEGATION_BUDGET,
+                json!(DelegationBudget {
+                    limit,
+                    expires_at: expires
+                }),
+            )
+            .into_event(Seq(10), now()),
+        ]
+    }
+
+    #[test]
+    fn a_personal_root_is_its_own_grant_until_it_ends() {
+        let assessed = |history: &[Event]| assess(&lead(), Seq(10), history, now());
+        let root = personal(2, later());
+        let mut history = root.clone();
+        let Assessment::Active { grant, used, .. } = assessed(&history) else {
+            panic!("active")
+        };
+        assert_eq!((&grant.id, used), (&root[0].id, 0));
+        // Zero children is a complete authorization, not an expired one.
+        assert_eq!(
+            assessed(&personal(0, later())),
+            Assessment::Denied(Lapse::Ordinary)
+        );
+        assert!(matches!(
+            assessed(&personal(2, now())),
+            Assessment::Denied(Lapse::Expired { .. })
+        ));
+        // Someone else's event with the secretary's envelope is no mandate.
+        let mut forged = root.clone();
+        forged[0].from = Address::senator(&"worker".parse().unwrap());
+        assert_eq!(assessed(&forged), Assessment::Denied(Lapse::NoGrant));
+        history.push(
+            NewEvent::new(committee(), Kind::Note, alice(), "Delegation revoked.")
+                .in_thread(Seq(10))
+                .with_meta(meta::DELEGATION_REVOKED, json!(root[0].id))
+                .into_event(Seq(11), now()),
+        );
+        assert_eq!(
+            assessed(&history).clone(),
+            Assessment::Denied(Lapse::Revoked {
+                grant: root[0].clone()
+            })
+        );
     }
 
     #[test]
