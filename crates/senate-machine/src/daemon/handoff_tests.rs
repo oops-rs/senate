@@ -323,17 +323,22 @@ async fn a_secretary_on_a_node_replaces_the_chair() -> anyhow::Result<()> {
     }
     join(node.primary(), "worker", &here(), dir.path());
     let session = node.primary().resolve(&caller("worker"))?;
-    let name = |committee| ipc::Request::AppointmentRelay {
+    let id = EventId::new();
+    let from = |incarnation, committee| ipc::Request::AppointmentRelay {
         session_id: session.session_id.clone(),
-        incarnation: session.incarnation,
+        incarnation,
         action: ipc::AppointmentAction::Chair {
+            id: id.clone(),
             committee,
             senator: seat("next"),
         },
     };
+    let name = |committee| from(session.incarnation, committee);
     let hub = node.hub.clone().unwrap();
-    // `there` is not in its scope.
+    // `there` is not in its scope, and another run of the session has none.
     assert!(!hub.call(&name(there()), true).await.ok);
+    let stale = from(session.incarnation + 1, here());
+    assert!(!hub.call(&stale, true).await.ok);
     let reply = hub.call(&name(here()), true).await;
     assert!(reply.ok, "{:?}", reply.error);
     let info = front.primary().verified_chair_info(&here()).await?;
@@ -343,6 +348,22 @@ async fn a_secretary_on_a_node_replaces_the_chair() -> anyhow::Result<()> {
         &term.basis,
         senate_core::AppointmentBasis::Secretary { secretary, .. } if secretary == &seat("worker")
     ));
+    // The reply was lost and the Speaker has decided otherwise since. The
+    // late retry returns what stands now and changes nothing.
+    let s = front.primary();
+    let decision = ChairDecision::Person { verified: true };
+    s.appoint_current(&here(), &seat("lead"), decision).await?;
+    let before = s.verified_chair_info(&here()).await?;
+    let retry = hub.call(&name(here()), true).await;
+    assert!(retry.ok, "{:?}", retry.error);
+    let after = s.verified_chair_info(&here()).await?;
+    assert_eq!(after.chair, Some(seat("lead")));
+    assert_eq!(after.appointments, before.appointments);
+    // An ended session appoints nobody.
+    node.primary()
+        .store
+        .set_session_state(&session.session_id, crate::session::SessionState::Ended)?;
+    assert!(!hub.call(&name(here()), true).await.ok);
     stop.send(true)?;
     server.shutdown().await?;
     Ok(())

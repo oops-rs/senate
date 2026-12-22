@@ -486,9 +486,18 @@ impl Shared {
         let shared = self.clone();
         tokio::spawn(async move {
             match (caller, action) {
-                (Caller::Session(who), Action::Chair { committee, senator }) => {
-                    wrap(shared.secretary_appoints(&who, &committee, senator).await)
-                }
+                (
+                    Caller::Session(who),
+                    Action::Chair {
+                        id,
+                        committee,
+                        senator,
+                    },
+                ) => wrap(
+                    shared
+                        .secretary_appoints(&who, id, &committee, &senator)
+                        .await,
+                ),
                 (caller, action) => wrap(shared.handle_appointment(caller, action).await),
             }
         })
@@ -718,12 +727,15 @@ impl Shared {
     }
 
     /// The secretary's own appointment is the permission, so nobody is
-    /// asked. SINS checks that appointment again where it writes.
+    /// asked. SINS checks that appointment again where it writes, keeps the
+    /// term of a chair named again and answers a repeated `id` with what
+    /// the first call did.
     async fn secretary_appoints(
         &self,
         who: &Identity,
+        id: EventId,
         committee: &CommitteeId,
-        senator: SenatorName,
+        senator: &SenatorName,
     ) -> Result<senate_core::api::ChairInfo, IpcError> {
         let (_guard, probes, _) = self.prepare(Some(who), None, None, false).await?;
         let _chair = self.chair_change(committee).await;
@@ -738,17 +750,11 @@ impl Shared {
                 ),
             ));
         }
-        let senator = self.primary_on(committee, senator).await?;
-        // A repeat must not start a new term, which would end the permits
-        // of work already under way.
-        if info.appointment().is_some_and(|a| a.chair == senator) {
-            return Ok(info);
-        }
         Ok(self
             .appoint_confirmed(
-                EventId::new(),
+                id,
                 committee,
-                &senator,
+                senator,
                 info.state(),
                 ChairDecision::Session(who.senator.clone()),
             )

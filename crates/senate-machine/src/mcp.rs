@@ -199,6 +199,7 @@ pub struct AppointmentParams {
 pub struct AppointmentReview {
     /// status (asker), chair (secretary), list, show, approve, refuse or allow_retry (Speaker).
     pub action: String,
+    /// The request. For `chair` only to retry, with the id its error named.
     #[schemars(with = "Option<String>")]
     pub id: Option<EventId>,
     /// For `chair`: the committee you manage.
@@ -2438,11 +2439,13 @@ impl SenateMcp {
         use ipc::{AppointmentAction as A, AppointmentDecision as D};
         let p = params.0;
         let naming = p.committee.is_some() || p.senator.is_some();
-        if p.action == "chair" && p.id.is_none() {
+        if p.action == "chair" {
+            let id = p.id.unwrap_or_else(EventId::new);
             let info: senate_core::api::ChairInfo = self
-                .call(&Request::Appointment {
+                .call_appending(&Request::Appointment {
                     session: self.selector.clone(),
                     action: A::Chair {
+                        id: id.clone(),
                         committee: committee_arg(p.committee)?
                             .ok_or("`committee` is required for `chair`")?,
                         senator: parse_senator(
@@ -2451,7 +2454,12 @@ impl SenateMcp {
                     },
                 })
                 .await
-                .map_err(|e| describe(e, self.locale))?;
+                .map_err(|e| {
+                    self.locale.pick(
+                        format!("{e} 若要重试，请使用 id={id}。"),
+                        format!("{e} To retry, use id={id}."),
+                    )
+                })?;
             return Ok(render_chair_set(&info, self.locale));
         }
         let action = match (p.action.as_str(), p.id.filter(|_| !naming)) {

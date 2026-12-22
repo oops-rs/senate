@@ -1676,7 +1676,7 @@ impl Shared {
 
     /// `senator` as written on `committee`: the primary an alias there
     /// stands for, else the name itself.
-    pub(super) async fn primary_on(
+    async fn primary_on(
         &self,
         committee: &CommitteeId,
         senator: SenatorName,

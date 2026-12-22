@@ -21,8 +21,10 @@ pub enum AppointmentAction {
     Status {
         id: EventId,
     },
-    /// A secretary names the chair of a committee it manages.
+    /// A secretary names the chair of a committee it manages. Reuse `id` to
+    /// retry: it returns what the first call did and appoints nobody again.
     Chair {
+        id: EventId,
         committee: CommitteeId,
         senator: SenatorName,
     },
