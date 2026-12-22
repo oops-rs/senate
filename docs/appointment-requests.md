@@ -158,6 +158,14 @@ identifies the requester. The two `AppointmentBy` variants are
 | Superseded | Circumstances changed. Review progress before requesting again. | 情况已变，请核对进度后重新申请 |
 | GrantRefused | Appointment declined by the writer | 任命未获系统接受 |
 
+After saving a new session request, the control plane posts one best-effort
+desktop alert with the role and committees. It omits the session identity
+and note. Setting `[notify] desktop = false` disables it. Repeated requests,
+recovery and Speaker-initiated removals post nothing. The Mac app does
+not post a second notification. Both apps refresh the open count with
+the docket, even when the inbox is closed. An approved card can still
+show pending work without counting toward `needsMe`.
+
 The iPhone client reconnects in the foreground. A suspended or terminated
 app has no wake path here. Timely delivery would require a separately
 approved notification mechanism, including device registration and a sender.

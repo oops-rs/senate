@@ -319,6 +319,7 @@ pub struct World {
     activity_seq: u64,
     pub approvals: Vec<Approval>,
     pub docket: DocketReply,
+    pub appointments: Vec<senate_machine::ipc::AppointmentState>,
     desk_receipts: std::collections::BTreeMap<EventId, DeskOutcome>,
     pub desk_sources: std::collections::BTreeMap<(CommitteeId, Seq), Event>,
     /// Threads as the server holds them, by root seq on refund-v2: what
@@ -423,6 +424,7 @@ impl World {
             sessions: SessionsReply::default(),
             long: Default::default(),
             docket: docket(),
+            appointments: vec![],
             desk_receipts: Default::default(),
             desk_sources: Default::default(),
             execution: Default::default(),
@@ -1199,6 +1201,14 @@ fn handle(world: &Mutex<World>, events: &broadcast::Sender<WatchEvent>, request:
             w.desk_receipts.insert(id, receipt.clone());
             Reply::ok(&receipt)
         }
+        Request::AppointmentDesk {
+            decision: senate_machine::ipc::AppointmentDecision::List,
+        } => Reply::ok(
+            &w.appointments
+                .iter()
+                .map(|s| serde_json::json!({"state":s}))
+                .collect::<Vec<_>>(),
+        ),
         Request::Docket { session, committee } => {
             assert_eq!(
                 session,

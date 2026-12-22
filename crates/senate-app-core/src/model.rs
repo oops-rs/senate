@@ -201,6 +201,8 @@ pub struct Model {
     pub inboxes: BTreeMap<(SenatorName, CommitteeId), InboxReply>,
     /// What awaits the Speaker, while one of the person's agents presides.
     pub docket: Option<DocketReply>,
+    /// Private cards stay outside the ordinary inbox and its thread actions.
+    pub open_appointments: usize,
     /// This machine's hosted sessions, as last read; `None` until first
     /// read. Kept across a reconnect to the same daemon (shown until the
     /// next read replaces them), dropped for another one.

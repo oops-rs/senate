@@ -440,6 +440,9 @@ pub struct Counts {
     /// Open proposals awaiting a person's vote.
     #[uniffi(default = 0)]
     pub proposals: u32,
+    /// Open private cards for the person, outside the committee docket.
+    #[uniffi(default = 0)]
+    pub open_appointments: u32,
 }
 
 /// One Senate the daemon serves, and who the person is in it.
@@ -991,7 +994,16 @@ impl AppState {
             (a.opened_at, &a.committee, a.root_seq).cmp(&(b.opened_at, &b.committee, b.root_seq))
         });
         let for_person = waiting.iter().filter(|w| w.for_person).count();
+        let open_appointments = if model.online
+            && !hide_private
+            && model.status.as_ref().is_some_and(speaker_is_person)
+        {
+            model.open_appointments
+        } else {
+            0
+        };
         let counts = Counts {
+            open_appointments: count(open_appointments),
             proposals: count(open_proposals.len()),
             threads: count(waiting.len()),
             for_person: count(for_person),
@@ -1000,7 +1012,12 @@ impl AppState {
             docket: count(docket_items),
             prompts: count(prompts),
             pending: count(
-                for_person + approvals.len() + prompts + docket_items + open_proposals.len(),
+                for_person
+                    + approvals.len()
+                    + prompts
+                    + docket_items
+                    + open_proposals.len()
+                    + open_appointments,
             ),
         };
         let offline_reason = model.offline.as_ref().map(|o| o.text(locale));
@@ -1009,7 +1026,7 @@ impl AppState {
             &senates,
             for_person,
             approvals.len(),
-            docket_items,
+            docket_items + open_appointments,
             prompts,
             offline_reason.as_deref(),
         );

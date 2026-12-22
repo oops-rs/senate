@@ -542,10 +542,11 @@ impl AppState {
                     .count(),
             )
         };
+        let open_appointments = self.counts.open_appointments;
         InboxFeed {
             counts: InboxCounts {
-                all: count(items.len()),
-                needs_me: total(InboxFilter::NeedsMe),
+                all: count(items.len()).saturating_add(open_appointments),
+                needs_me: total(InboxFilter::NeedsMe).saturating_add(open_appointments),
                 sent: total(InboxFilter::Sent),
                 gates: total(InboxFilter::Gates),
                 proposals: count(

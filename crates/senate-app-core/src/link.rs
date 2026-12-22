@@ -1360,6 +1360,31 @@ impl<S: Sink> Driver<S> {
     }
 
     async fn refresh_docket(&self) {
+        // Both a new card and a decision publish Roles. Status refreshes
+        // cover reconnects and nodes that missed the control plane event.
+        let person = self
+            .model()
+            .status
+            .as_ref()
+            .is_some_and(|s| !s.appointment_review && crate::state::speaker_is_person(s));
+        let open = if person {
+            #[derive(serde::Deserialize)]
+            struct Card {
+                state: ipc::AppointmentState,
+            }
+            self.link
+                .call::<Vec<Card>>(&Request::AppointmentDesk {
+                    decision: ipc::AppointmentDecision::List,
+                })
+                .await
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|card| card.state == ipc::AppointmentState::Open)
+                .count()
+        } else {
+            0
+        };
+        self.model().open_appointments = open;
         if !self.model().presiding() {
             self.model().set_docket(None);
             return;

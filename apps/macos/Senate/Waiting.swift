@@ -168,9 +168,10 @@ extension AppModel {
     }
 
     /// How many things wait on the person: the number beside the menu bar
-    /// icon, and the length of `waiting`.
+    /// icon, including the private cards shown beside the thread list.
     var waitingCount: Int {
         prompts.count + state.approvals.count + personThreads.count + docketEntries.count
+            + Int(state.counts.openAppointments)
     }
 
     /// Everything waiting on the person, the most pressing first: what

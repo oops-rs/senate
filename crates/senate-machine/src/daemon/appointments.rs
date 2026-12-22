@@ -899,6 +899,26 @@ impl Shared {
             approving_session: None,
         };
         self.save_card(&record)?;
+        // Only creation reaches here. Replays, sweeps and Speaker removals
+        // must never announce a request on behalf of a session.
+        if let Some(notifications) = &self.notifications {
+            let committees = joined(l, &record.card.committees);
+            let body = match role {
+                Role::Chair => l.pick(
+                    format!("有会话申请担任 {committees} 的主席。"),
+                    format!("A session asks to chair {committees}."),
+                ),
+                Role::Secretary => l.pick(
+                    format!("有会话申请担任秘书，管理 {committees}。"),
+                    format!("A session asks to manage {committees} as secretary."),
+                ),
+            };
+            notifications.appointment(
+                l.pick("Senate · 任命申请", "Senate · Appointment request")
+                    .into(),
+                body,
+            );
+        }
         Ok(record.display(l))
     }
 
