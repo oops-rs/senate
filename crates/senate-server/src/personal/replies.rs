@@ -108,6 +108,11 @@ impl Index {
             index.changes = Some(observer.changes(Some(&index.projects.keys().cloned().collect())));
             index.refresh(desk, true).await?;
         }
+        for reply in desk.pending_handovers().await? {
+            index
+                .pending
+                .insert((reply.committee.clone(), reply.seq), reply);
+        }
         Ok(index)
     }
 
@@ -152,6 +157,7 @@ impl Index {
                 let mut reminder = state.reminder.clone();
                 reminder.id = event.id;
                 let reply = PersonalReply {
+                    handover_digest: None,
                     reminder,
                     committee: committee.clone(),
                     root,
@@ -250,6 +256,9 @@ impl Replies {
                 done.push(id.clone());
                 continue;
             }
+            if reply.change == ReplyChange::Handover && !desk.handover_pending(reply).await? {
+                continue;
+            }
             found.insert(to);
             if Self::appointed(desk, &reply.reminder).await? {
                 result.push(reply.clone());
@@ -310,7 +319,14 @@ impl Replies {
         if !Self::appointed(desk, &reply.reminder).await? {
             return Ok(None);
         }
+        if reply.change == ReplyChange::Handover
+            && (!readable || !desk.handover_pending(reply).await?)
+        {
+            return Ok(None);
+        }
         Ok(Some(Box::new(Delivery {
+            handover: (reply.change == ReplyChange::Handover)
+                .then(|| (desk.clone(), reply.clone())),
             readable,
             key,
             accepted,
@@ -320,6 +336,7 @@ impl Replies {
 }
 
 struct Delivery {
+    handover: Option<(Personal, PersonalReply)>,
     readable: bool,
     key: String,
     accepted: OwnedMutexGuard<Option<String>>,
@@ -347,6 +364,9 @@ impl ReplyDelivery for Delivery {
         self.readable
     }
     async fn acknowledge(mut self: Box<Self>) -> Result<(), PersonalError> {
+        if let Some((desk, reply)) = self.handover {
+            desk.delivered(&reply).await?;
+        }
         *self.accepted = Some(self.key);
         flush(&self.store, &mut self.accepted).await
     }

@@ -42,12 +42,18 @@ impl Handover {
     }
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Creation {
+    Created,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HandoverReceipt {
     pub committee: CommitteeId,
     pub thread: Seq,
     pub event: EventId,
     pub digest: String,
-    pub state: String,
+    pub state: Creation,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -101,4 +107,34 @@ pub struct HandoverStatus {
     pub root: EventId,
     #[serde(flatten)]
     pub state: HandoverState,
+}
+
+/// A previous daemon may reject the new request during decoding. Never
+/// translate it into an ordinary question or retry it without the same key.
+pub fn describe_error(error: impl std::fmt::Display) -> String {
+    let detail = error.to_string();
+    if detail.contains("unknown variant")
+        || detail.contains("unknown field `sources`")
+        || detail.contains("the request did not read")
+        || detail.contains("not served for a compute node")
+    {
+        "Handover not supported by this peer / 对端不支持交办".into()
+    } else {
+        format!(
+            "{detail}. If unknown, look up the original operation by repeating the same key and inputs / 结果未知时请使用原键和内容核对"
+        )
+    }
+}
+
+#[test]
+fn handover_old_local_and_node_decoders_refuse_without_falling_back() {
+    for refusal in [
+        "unreadable request: unknown variant `handover`",
+        "unknown field `sources`",
+        "the request did not read",
+        "this request is not served for a compute node",
+    ] {
+        assert!(describe_error(refusal).contains("not supported"));
+    }
+    assert!(describe_error("connection closed").contains("look up"));
 }

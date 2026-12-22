@@ -2580,7 +2580,8 @@ impl SenateMcp {
                     goal: p.goal,
                 },
             })
-            .await?;
+            .await
+            .map_err(senate_core::handover::describe_error)?;
         serde_json::to_string_pretty(&receipt).map_err(|e| e.to_string())
     }
     #[tool(name = "ask", description = ASK)]
@@ -4384,6 +4385,8 @@ impl SenateMcp {
         let reply: serde_json::Value = self.call_appending(&request).await.map_err(|error| {
             if let Request::PersonalDispatch { intent, .. } = &request {
                 format!("Attempted operation {}: {error}. If the result is unknown, retry only this ID with the identical item, grant and text.", intent.operation)
+            } else if matches!(request, Request::PersonalHandover { .. }) {
+                senate_core::handover::describe_error(error)
             } else { error }
         })?;
         serde_json::to_string_pretty(&reply).map_err(|e| e.to_string())
@@ -5156,6 +5159,33 @@ pub fn codex_thread(meta: &serde_json::Map<String, serde_json::Value>) -> Option
         .map(str::to_owned)
 }
 
+fn handover_metadata(meta: &serde_json::Map<String, serde_json::Value>) -> bool {
+    meta.contains_key("threadId")
+        && meta
+            .get("x-codex-turn-metadata")
+            .and_then(|v| v.get("thread_id"))
+            .is_some()
+        && codex_thread(meta).is_some()
+}
+#[test]
+fn handover_requires_both_matching_codex_ids() {
+    use serde_json::json;
+    for (value, expected) in [
+        (json!({}), false),
+        (json!({"threadId":"a"}), false),
+        (json!({"x-codex-turn-metadata":{"thread_id":"a"}}), false),
+        (
+            json!({"threadId":"a","x-codex-turn-metadata":{"thread_id":"b"}}),
+            false,
+        ),
+        (
+            json!({"threadId":"a","x-codex-turn-metadata":{"thread_id":"a"}}),
+            true,
+        ),
+    ] {
+        assert_eq!(value.as_object().is_some_and(handover_metadata), expected);
+    }
+}
 /// agy advertises the root conversation even for a call from a subagent;
 /// fall back to `conversation_id` if a call carries only that key.
 fn agy_session_from_meta(meta: &serde_json::Map<String, serde_json::Value>) -> Option<String> {
@@ -5196,14 +5226,7 @@ impl SenateMcp {
         };
         let mut this = self.clone();
         this.runtime = runtime;
-        this.handover_metadata = runtime == Runtime::Codex
-            && session_id.is_some()
-            && context.meta.contains_key("threadId")
-            && context
-                .meta
-                .get("x-codex-turn-metadata")
-                .and_then(|v| v.get("thread_id"))
-                .is_some();
+        this.handover_metadata = runtime == Runtime::Codex && handover_metadata(&context.meta);
         this.selector = SessionSelector {
             session_id,
             claude_pid: None,
@@ -5234,6 +5257,13 @@ impl ServerHandler for SenateMcp {
     ) -> Result<rmcp::model::CallToolResponse, McpError> {
         let scoped = self.resolve_for_request(&context).await;
         let this = scoped.as_ref().unwrap_or(self);
+        if request.name == "handover" && this.runtime == Runtime::Codex && !this.handover_metadata {
+            let message=this.locale.pick("无法确定当前对话。请恢复原对话并通过 MCP 重试。","Cannot tell which conversation this is. Resume the original conversation and retry through MCP.");
+            return Ok(
+                rmcp::model::CallToolResult::error(vec![rmcp::model::ContentBlock::text(message)])
+                    .into(),
+            );
+        }
         if this.runtime == Runtime::Agy && this.selector.session_id.is_none() {
             let reason = this.locale.pick(
                 "此调用缺少 Antigravity 的会话身份。",

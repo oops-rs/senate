@@ -545,6 +545,25 @@ mod tests {
             claude_pid: None,
         };
         for request in [
+            Request::Handover {
+                session: session.clone(),
+                metadata: true,
+                verified: None,
+                goal: senate_core::handover::Goal {
+                    key: "k".into(),
+                    secretary: "codex-secretary".parse().unwrap(),
+                    goal: "review".into(),
+                },
+            },
+            Request::PersonalHandover {
+                session: session.clone(),
+                review: senate_core::handover::Review {
+                    committee: "alpha".parse().unwrap(),
+                    thread: senate_core::Seq(1),
+                    digest: "fake".into(),
+                    action: senate_core::handover::Decision::Accept,
+                },
+            },
             Request::PersonalGrants {
                 session: session.clone(),
             },

@@ -53,18 +53,30 @@ fn machine(home: &Path, bridge: LocalBridge, pushes: Option<Arc<Pushes>>) -> Arc
 #[tokio::test]
 async fn personal_replies_survive_hibernation_push_restart_hook_and_revocation()
 -> anyhow::Result<()> {
+    hibernation_case(false).await
+}
+#[tokio::test]
+async fn handover_reaches_a_hibernated_secretary_outside_the_source_committee() -> anyhow::Result<()>
+{
+    hibernation_case(true).await
+}
+async fn hibernation_case(handover: bool) -> anyhow::Result<()> {
     let home = tempfile::tempdir()?;
     let office: CommitteeId = "office".parse()?;
     let project: CommitteeId = "project".parse()?;
     let actor = agent::session_name(Runtime::Claude, "conference-session");
     let chair: SenatorName = "lead".parse()?;
     let alice: Name = "alice".parse()?;
+    let source = senate_core::handover::HandoverSource {
+        machine: "laptop".into(),
+        session: "codex-external".parse()?,
+    };
     let roster = RosterConfig {
         speaker: Some("senator::alice".parse().unwrap()),
         secretaries: Default::default(),
         execution_proxies: Default::default(),
         principals: vec![Principal::new(alice.clone())],
-        agents: [actor.clone(), chair.clone()]
+        agents: [actor.clone(), chair.clone(), source.session.clone()]
             .map(|agent| SeatedAgent::new(agent, alice.clone()))
             .into(),
     };
@@ -139,13 +151,80 @@ async fn personal_replies_survive_hibernation_push_restart_hook_and_revocation()
         max_children: 1,
     };
     desk.issue(GrantBatch {
-        sources: vec![],
+        sources: if handover {
+            vec![source.clone()]
+        } else {
+            vec![]
+        },
         id: EventId::new(),
         confirmed_at: chrono::Utc::now(),
         lines: vec![grant.clone()],
         seen: [(grant.committee.clone(), Seq::ZERO)].into(),
     })
     .await?;
+    if handover {
+        assert!(shared.store.begin_hibernation(&session, &host)?);
+        drop(owner);
+        shared.recover_hibernation()?;
+        let paused = shared.store.paused(&actor)?.unwrap();
+        assert_eq!(paused.phase, Some(crate::ipc::Hibernation::Hibernated));
+        admin
+            .append(
+                NewEvent::new(
+                    project.clone(),
+                    Kind::Question,
+                    Address::senator(&source.session),
+                    "plain",
+                )
+                .to(Address::senator(&actor)),
+            )
+            .await?;
+        assert!(desk.replies(std::slice::from_ref(&actor)).await?.is_empty());
+        let saved = desk
+            .handover(
+                source.clone(),
+                project.clone(),
+                senate_core::handover::Goal {
+                    goal: "review".into(),
+                    secretary: actor.clone(),
+                    key: "external".into(),
+                },
+            )
+            .await?;
+        shared
+            .push_secretary_reminders(&mut BTreeSet::new())
+            .await?;
+        assert!(lock(&pushes.0).is_empty());
+        assert!(shared.store.transition_sleep(&paused, None)?);
+        drop(shared);
+        let shared = machine(home.path(), bridge.clone(), Some(pushes.clone()));
+        let row = conference_session(home.path(), &actor, &office);
+        shared.store.upsert_session(&row)?;
+        shared
+            .push_secretary_reminders(&mut BTreeSet::new())
+            .await?;
+        shared
+            .push_secretary_reminders(&mut BTreeSet::new())
+            .await?;
+        let pushed = lock(&pushes.0).clone();
+        assert_eq!(pushed.len(), 1);
+        assert!(pushed[0].contains(&saved.digest));
+        assert!(pushed[0].contains(&format!("project #{}", saved.thread)));
+        let events = admin.thread(&project, saved.thread).await?;
+        assert!(events.iter().any(|e| {
+            e.meta
+                .get(senate_core::handover::STATUS)
+                .is_some_and(|m| m["state"] == "delivered")
+        }));
+        let outsider = SecretaryWorkRequest {
+            actor: source.session,
+            principal: Some("alice".parse()?),
+            operation: SecretaryWorkOp::Read { item, offset: 0 },
+        };
+        assert!(shared.api.secretary_work(&outsider).await.is_err());
+        server.shutdown().await?;
+        return Ok(());
+    }
     let receipt = desk
         .dispatch(
             &actor,

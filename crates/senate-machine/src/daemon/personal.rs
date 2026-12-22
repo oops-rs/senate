@@ -286,9 +286,21 @@ impl Front {
         let machine = crate::remote::local_machine_name(&Paths::new(&shared.home));
         let mut context = requester.to_string();
         if !sources.is_empty() {
-            let mut sessions = shared.on_sessions(false).await?;
+            let mut sessions = shared.session_rows(false, None).await?;
             self.merge_node_sessions(&mut sessions, false);
-            for source in sources {
+            for (index, source) in sources.iter().enumerate() {
+                if !source.session.is_session_name()
+                    || sources[..index].contains(source)
+                    || sessions
+                        .rows
+                        .iter()
+                        .any(|row| row.primary == source.session)
+                    || batch.lines.iter().any(|g| g.secretary == source.session)
+                {
+                    return Err(invalid(
+                        "Expected a unique outside session / 请指定唯一的外部会话",
+                    ));
+                }
                 let mut matches = sessions
                     .local_rows
                     .iter()
@@ -693,6 +705,35 @@ mod tests {
             &ops,
         )
         .unwrap();
+        let outside = senate_core::handover::HandoverSource {
+            machine: front.machines.local().to_owned(),
+            session: "codex-external".parse().unwrap(),
+        };
+        assert!(
+            front
+                .plan_personal(&[line()], std::slice::from_ref(&outside), "fixture")
+                .await
+                .is_err()
+        );
+        let external = SessionUpsert {
+            session_id: "external".into(),
+            agent: outside.session.clone(),
+            ..native.clone()
+        };
+        store.upsert_session(&external).unwrap();
+        let (plan, table) = front
+            .plan_personal(&[line()], std::slice::from_ref(&outside), "fixture")
+            .await
+            .unwrap();
+        assert_eq!(
+            plan.batch.sources.as_slice(),
+            std::slice::from_ref(&outside)
+        );
+        assert!(
+            table.contains("codex-external")
+                && table.contains(&outside.machine)
+                && table.contains(&home.path().display().to_string())
+        );
         for mode in [1, 2, 3, 0] {
             let lines = vec![line()];
             let request = Request::Personal(PersonalRequest::Issue {

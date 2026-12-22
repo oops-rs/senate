@@ -251,7 +251,7 @@ impl SecretaryWorkParams {
                         text: self.text.ok_or("provide the handoff note")?,
                     },
                     _ => return Err(
-                        "action is list_grants, dispatch, members, list, read, create, claim, assign, progress, note, handoff, list_tasks, claim_task, submit_task or fail_task"
+                        "action is accept_handover, refuse_handover, report_handover, list_grants, dispatch, members, list, read, create, claim, assign, progress, note, handoff, list_tasks, claim_task, submit_task or fail_task"
                             .into(),
                     ),
                 };
@@ -275,6 +275,29 @@ impl SecretaryWorkParams {
 mod tests {
     use super::*;
 
+    #[test]
+    fn handover_cannot_authorize_sensitive_operations() {
+        let session = SessionSelector {
+            session_id: Some("outside".into()),
+            claude_pid: None,
+        };
+        for action in [
+            "approve_grant",
+            "approve_proposal",
+            "expand_quota",
+            "merge",
+            "push",
+            "release",
+            "deploy",
+        ] {
+            let p: SecretaryWorkParams = serde_json::from_value(
+                serde_json::json!({"action":action,"committee":"one","thread":1,"digest":"fake"}),
+            )
+            .unwrap();
+            assert!(p.request(session.clone()).is_err());
+            assert!(serde_json::from_value::<senate_core::handover::Goal>(serde_json::json!({"key":"one","secretary":"codex-secretary","goal":"review","action":action})).is_err());
+        }
+    }
     #[test]
     fn a_tool_needs_a_session_and_links_the_qualified_source_thread() {
         let params = || -> SecretaryWorkParams {

@@ -3886,9 +3886,10 @@ async fn personal_reader_gate_rechecks_pairings_and_replaced_tunnels() {
     let secretary: SenatorName = "codex-secretary".parse().unwrap();
     let chair: SenatorName = "lead".parse().unwrap();
     let committee: CommitteeId = "studio".parse().unwrap();
+    let external: SenatorName = "codex-external".parse().unwrap();
     let roster = RosterConfig {
         principals: vec![Principal::new(person.clone())],
-        agents: [secretary.clone(), chair.clone()]
+        agents: [secretary.clone(), chair.clone(), external.clone()]
             .map(|id| SeatedAgent::new(id, person.clone()))
             .into(),
         ..Default::default()
@@ -3935,6 +3936,7 @@ async fn personal_reader_gate_rechecks_pairings_and_replaced_tunnels() {
         Some(local),
         |common, config| {
             config.token.clear();
+            config.personal_dispatch.enabled = true;
             common.personal = Some(Arc::new(desk.clone()));
         },
     )
@@ -3979,7 +3981,10 @@ async fn personal_reader_gate_rechecks_pairings_and_replaced_tunnels() {
         max_children: 0,
     };
     desk.issue(GrantBatch {
-        sources: vec![],
+        sources: vec![senate_core::handover::HandoverSource {
+            machine: "laptop".into(),
+            session: external.clone(),
+        }],
         id: EventId::new(),
         confirmed_at: chrono::Utc::now(),
         lines: vec![grant.clone()],
@@ -4015,7 +4020,7 @@ async fn personal_reader_gate_rechecks_pairings_and_replaced_tunnels() {
         .map_err(|e| IpcError::bad_request(e.to_string()))?;
         Ok::<_, IpcError>(())
     };
-    let (device, _) = service
+    let (device, credentials) = service
         .grant_for_test(
             "laptop",
             Scopes {
@@ -4037,6 +4042,47 @@ async fn personal_reader_gate_rechecks_pairings_and_replaced_tunnels() {
     let (first, ..) = registry
         .register(&device.id, &device.name, hello(true))
         .unwrap();
+    let request = Request::Handover {
+        session: SessionSelector::default(),
+        metadata: true,
+        verified: Some((external.clone(), grant.committee.clone())),
+        goal: senate_core::handover::Goal {
+            secretary: secretary.clone(),
+            key: "paired".into(),
+            goal: "review".into(),
+        },
+    };
+    let client = Client::from_credentials(&credentials).unwrap();
+    let reply = client.node_call(&request, false, true, WAIT).await.unwrap();
+    assert!(reply.ok, "{:?}", reply.error);
+    let saved: senate_core::handover::HandoverReceipt =
+        serde_json::from_value(reply.result.unwrap()).unwrap();
+    let events = admin.thread(&grant.committee, saved.thread).await.unwrap();
+    let root = events.iter().find(|e| e.seq == saved.thread).unwrap();
+    assert_eq!(
+        root.meta[senate_core::handover::ROOT]["source"]["machine"],
+        "laptop"
+    );
+    assert_eq!(root.from, Address::senator(&external));
+    assert!(
+        !front
+            .node_up_call("other", request.clone(), false, true)
+            .await
+            .unwrap()
+            .ok
+    );
+    assert!(
+        front
+            .node_up_call("studio", request.clone(), false, true)
+            .await
+            .is_err()
+    );
+    assert!(
+        front
+            .node_up_call("laptop", request, false, false)
+            .await
+            .is_err()
+    );
     dispatch().await.unwrap();
     // A new tunnel for the same device replaces the first. Its legacy
     // hello omits the bit. A late disconnect cannot restore the old value.

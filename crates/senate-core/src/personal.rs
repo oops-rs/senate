@@ -204,10 +204,12 @@ pub struct PersonalReply {
     pub root: Seq,
     pub seq: Seq,
     pub change: ReplyChange,
+    pub handover_digest: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ReplyChange {
+    Handover,
     TakenUp,
     Blocked,
     Revised,

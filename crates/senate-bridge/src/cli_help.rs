@@ -21,6 +21,7 @@ const GROUPS: &[(&str, &str, &[&str])] = &[
             "inbox",
             "watch",
             "secretary",
+            "handover",
             "ask",
             "reply",
             "spawn",

@@ -1064,7 +1064,14 @@ impl PersonalDesk for Personal {
         committee: CommitteeId,
         goal: senate_core::handover::Goal,
     ) -> Result<senate_core::handover::HandoverReceipt, PersonalError> {
-        self.send_goal(source, committee, goal).await
+        let desk = self.clone();
+        finish(async move {
+            let result = desk.send_goal(source, committee, goal).await;
+            // Even an uncertain append may have reached the writer.
+            desk.replies.invalidate().await;
+            result
+        })
+        .await
     }
     async fn position(&self, committee: &CommitteeId) -> Result<Seq, PersonalError> {
         self.store.head(committee).await.map_err(stored)
@@ -1156,10 +1163,14 @@ impl PersonalDesk for Personal {
             let result = desk.clone().dispatch_now(actor.clone(), intent.clone(), check).await;
             // Even an unknown outcome may have appended a root.
             desk.replies.invalidate().await;
- if let Err(e)=desk.dispatch_status(&actor,&intent,&result).await && result.is_ok(){
- return Err(PersonalError::Unknown(format!("Dispatch recorded. Source status unknown, retry this operation only / 派单已记录，请用原操作补发状态: {e}")))
- }
- result
+            if let Err(e) = desk.dispatch_status(&actor, &intent, &result).await
+                && result.is_ok()
+            {
+                return Err(PersonalError::Unknown(format!(
+                    "Dispatch recorded. Source status unknown, retry this operation only / 派单已记录，请用原操作补发状态: {e}"
+                )));
+            }
+            result
         })
         .await
     }

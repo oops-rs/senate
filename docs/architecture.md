@@ -268,6 +268,82 @@ parentage. Ordinary checkpoints remain available. This check covers Senate's
 Git handoff only. External shells, Git credentials and deployment tools need
 independent enforcement before use outside isolated fixtures.
 
+#### Handing a goal to a personal secretary
+
+Personal dispatch must be enabled. The source list defaults to empty, including
+for old batches. On the control plane, add one `--source MACHINE,SESSION` per
+outside session to `senate personal issue --line …`. Use the exact registered
+primary name. Check the machine and folder beside it in the confirmation.
+Each listed source may hand work to the secretaries covered by that batch.
+This grants no team access and consumes no dispatch slot.
+
+From a registered outside Claude session, use
+`senate handover --secretary codex-secretary --key ticket-42 'Review the patch'`.
+MCP clients can call
+`handover(secretary="codex-secretary", key="ticket-42", goal="Review the patch")`.
+Outside Codex sessions require MCP. A key is at most 128 bytes, a goal at most
+8192 bytes, with up to 16 outstanding decisions per machine and session.
+The source committee must be public and the intended audience must be able to
+see the goal and all public reports. Keep private data out of them.
+
+The JSON receipt identifies the created question by committee, thread, event
+and digest. An unknown result calls for looking up that operation by repeating
+the same inputs, including the key. A changed target or goal conflicts.
+An unsupported peer cannot fall back to an ordinary question.
+Read the original thread for delivery, acceptance or refusal, dispatch roots,
+ended grants and reports. A secretary's answer leaves requester acceptance
+to the requester. No message approves a proposal, grant, quota increase,
+merge, push, release or deployment.
+
+The hosted secretary receives a private reminder with a digest and source
+thread, including after waking. Read the original goal and check it before
+calling `secretary_work` with `action="accept_handover"` or
+`action="refuse_handover"`, `committee`, `thread`, `digest` and a refusal
+reason in `text` when refusing. Retrying completes the same decision.
+The desk checks the immutable source attribution, target, digest, appointment
+and registered grants. Acceptance creates one linked team item.
+The kernel's grant list is a snapshot. Dispatch still needs its own current
+grant from a batch naming the source, a free slot and a fresh permit for execution.
+Use the returned item with `action="dispatch"`. For a public update use
+`action="report_handover"` with the same committee, thread and digest, a
+stable ULID in `id`, `state` of `progress`, `blocked` or `answered`, and
+`text` giving public roots, conference ID, blockers or evidence. Keep team
+records and grant receipts private. Reuse the change ID only for identical text
+and state. Revocation keeps the existing thread and ends new work under the grant.
+
+On a paired machine the node daemon verifies the session. The control plane
+authenticates the node and trusts it for the session and committee on that
+machine. It checks the exact machine and session against the person's grants.
+There is no personal desk HTTP route. The source uses the existing node link.
+
+Codex supplies both thread IDs in MCP metadata. They must agree. The daemon
+requires a live registered runtime as the helper's direct parent and binds
+one live helper process instance to one thread in memory. A single shell
+command can replace the shell. **Any process started under the runtime can
+pass as a thread whose real helper is not running or has not yet spoken.**
+Two clients on one thread are indistinguishable. This residual risk still
+awaits human acceptance. Leave the source list empty until then.
+
+If another helper holds the thread, close the conflicting helper, keep one
+Senate MCP entry and restart the conversation. Setup maintains
+`mcp_servers.senate` and preserves unrelated names. `senate doctor` can
+warn about duplicate enabled Senate commands in the Codex config it reads.
+Check separately for a plugin that also starts Senate.
+
+#### 外部会话交办
+
+默认不允许任何会话交办。在控制面使用 `senate personal issue` 时可重复指定
+`--source 机器名,会话主名`，确认前核对机器、会话和目录。共享 Codex 只能通过
+MCP 交办。同一运行时下启动的进程能冒充尚未发言或助手未运行的会话，
+此风险仍待本人接受。请保持来源列表为空。如提示助手冲突，检查插件和
+Codex 配置，仅保留一个 Senate MCP 入口并重启对话。
+
+用 `handover` 发送目标，结果未知时用原键和原内容核对。回执只表示已创建。
+在原公开线程查看送达、接手、拒绝、派单、结果与证据。秘书核对原文和摘要后用
+`secretary_work` 的 `accept_handover`、`refuse_handover` 或
+`report_handover` 操作。接手不消耗额度，派单另验本人授权和执行许可。
+消息本身不能批准敏感操作。撤权后保留原记录。
+
 #### Replies to personal dispatches
 
 With personal dispatch enabled, the local bridge follows the original

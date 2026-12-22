@@ -73,8 +73,16 @@ pub(super) fn run(cmd: PersonalCmd) -> anyhow::Result<()> {
         action,
         PersonalRequest::Issue { .. } | PersonalRequest::Resume { .. }
     );
-    let lines: Vec<GrantReceipt> =
-        runtime(false)?.block_on(daemon_call(&paths, &Request::Personal(action)))?;
+    let named = matches!(&action, PersonalRequest::Issue { sources, .. } if !sources.is_empty());
+    let lines: Vec<GrantReceipt> = runtime(false)?
+        .block_on(daemon_call(&paths, &Request::Personal(action)))
+        .map_err(|e| {
+            if named && e.to_string().contains("unknown field `sources`") {
+                anyhow::anyhow!(senate_core::handover::describe_error(e))
+            } else {
+                e
+            }
+        })?;
     print!("{}", history(&lines, locale));
     if issuing && lines.iter().any(|r| r.line != LineState::Issued) {
         anyhow::bail!(

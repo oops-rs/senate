@@ -389,7 +389,7 @@ impl Front {
                 let reviewed = desk
                     .review(&actor, review.clone(), Arc::new(guard))
                     .await
-                    .map_err(|e| IpcError::bad_request(e.to_string()))?;
+                    .map_err(super::handover::handover_error)?;
                 Ok(json!(reviewed))
             }
             Request::PersonalGrants { .. } => {

@@ -7,7 +7,9 @@ fn denied() -> PersonalError {
     PersonalError::Refused("Invalid or unauthorized handover / 交办无效或未获授权".into())
 }
 fn failed(e: ApiFailure) -> PersonalError {
-    if refused(&e) {
+    if e.status() == 409 {
+        PersonalError::Conflict(e.message().to_owned())
+    } else if refused(&e) {
         PersonalError::Refused(e.message().to_owned())
     } else {
         PersonalError::Unknown(format!(
@@ -64,15 +66,54 @@ impl Personal {
         }
         let h = Handover::new(source, &goal);
         let id = self.root_id(&committee, &h).await?;
-        if self
-            .store
-            .get_by_id(&committee, &id)
-            .await
-            .map_err(stored)?
-            .is_none()
+        let pending = Pending {
+            committee: committee.clone(),
+            event: id.clone(),
+            handover: h.clone(),
+        };
+        let key = pending.open_key();
         {
             let _turn = self.turn.lock().await;
-            self.authorized(&h).await?;
+            let proof = pending.proof_key();
+            let recorded = self.store.registry_value(&proof).await.map_err(stored)?;
+            if let Some(prior) = recorded.as_ref()
+                && prior != &encode(&pending)?
+            {
+                return Err(PersonalError::Conflict(
+                    "Operation key already used with other content / 操作键内容冲突".into(),
+                ));
+            }
+            if self
+                .store
+                .get_by_id(&committee, &id)
+                .await
+                .map_err(stored)?
+                .is_none()
+            {
+                self.authorized(&h).await?;
+                let open = self
+                    .store
+                    .registry(&pending.prefix())
+                    .await
+                    .map_err(stored)?;
+                if open.len() >= 16 && !open.iter().any(|(k, _)| k == &key) {
+                    return Err(PersonalError::Refused(
+                        "16 open handovers for this session / 当前会话已有 16 个待处理交办".into(),
+                    ));
+                }
+                // Record attribution before writing. A crash after append leaves
+                // enough information to deliver without a caller retry.
+                if !self
+                    .store
+                    .bind_registry(&[(proof, encode(&pending)?), (key.clone(), encode(&pending)?)])
+                    .await
+                    .map_err(stored)?
+                {
+                    return Err(denied());
+                }
+            } else if recorded.is_none() {
+                return Err(denied());
+            }
         }
         let event = NewEvent::new(
             committee.clone(),
@@ -97,19 +138,8 @@ impl Personal {
             thread: saved.seq,
             event: id,
             digest: h.digest,
-            state: "created".into(),
+            state: Creation::Created,
         };
-        if !self
-            .store
-            .bind_registry(&[(
-                format!("{PREFIX}handover:{}", receipt.event),
-                encode(&receipt)?,
-            )])
-            .await
-            .map_err(stored)?
-        {
-            return Err(denied());
-        }
         Ok(receipt)
     }
 }
@@ -157,13 +187,17 @@ impl Personal {
         .map_err(failed)
     }
 
-    // Caller holds the desk turn. Historical receipts alone cannot prove authority.
+    // Decisions hold the desk turn. Reminder checks are advisory only.
     async fn authorized(&self, h: &Handover) -> Result<SecretaryGrant, PersonalError> {
         if !self.policy.enabled {
             return Err(PersonalError::Disabled);
         }
-        if !matches!(self.team(&h.secretary,SecretaryWorkOp::Members).await?,SecretaryWorkReply::Members{members,..} if members.contains(&h.secretary)&&!members.contains(&h.source.session))
-        {
+        let SecretaryWorkReply::Members { members, .. } =
+            self.team(&h.secretary, SecretaryWorkOp::Members).await?
+        else {
+            return Err(denied());
+        };
+        if !members.contains(&h.secretary) || members.contains(&h.source.session) {
             return Err(denied());
         }
         // This snapshot checks registration only. A dispatch still needs its
@@ -220,19 +254,17 @@ impl Personal {
         {
             return Err(denied());
         }
-        let receipt = HandoverReceipt {
+        let pending = Pending {
             committee: review.committee.clone(),
-            thread: review.thread,
             event: root.id.clone(),
-            digest: h.digest.clone(),
-            state: "created".into(),
+            handover: h.clone(),
         };
         if self
             .store
-            .registry_value(&format!("{PREFIX}handover:{}", root.id))
+            .registry_value(&pending.proof_key())
             .await
             .map_err(stored)?
-            != Some(encode(&receipt)?)
+            != Some(encode(&pending)?)
         {
             return Err(denied());
         }
@@ -255,7 +287,14 @@ impl Personal {
         tokio::time::timeout(std::time::Duration::from_secs(2), check.before_send(&grant))
             .await
             .map_err(|_| denied())??;
-        if grant.expires_at <= Utc::now() {
+        // The process check may have yielded across a dismissal. Re-read
+        // registration before binding the decision.
+        if grant.expires_at <= Utc::now()
+            || !ops::secretary_work::list_grants(&self.ops, &self.person()?)
+                .await
+                .map_err(failed)?
+                .contains(&grant)
+        {
             return Err(denied());
         }
         let id = choice.item();
@@ -345,6 +384,16 @@ impl Personal {
         let answer = self
             .post_status(&choice, choice.answer(), state, text)
             .await?;
+        let pending = Pending {
+            committee: review.committee,
+            event: choice.root,
+            handover: choice.handover,
+        };
+        self.store
+            .put_registry(&pending.open_key(), None)
+            .await
+            .map_err(stored)?;
+        self.replies.invalidate().await;
         Ok(ReviewReceipt { item, answer })
     }
 
@@ -474,6 +523,109 @@ impl Personal {
                 .is_none()
         {
             return Err(denied());
+        }
+        Ok(())
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct Pending {
+    committee: CommitteeId,
+    event: EventId,
+    handover: Handover,
+}
+impl Pending {
+    fn prefix(&self) -> String {
+        format!(
+            "{PREFIX}handover-open:{}:",
+            serde_json::to_string(&self.handover.source).expect("source contains strings")
+        )
+    }
+    fn open_key(&self) -> String {
+        format!("{}{}", self.prefix(), self.event)
+    }
+    fn proof_key(&self) -> String {
+        format!("{PREFIX}handover:{}", self.event)
+    }
+}
+impl Personal {
+    pub(super) async fn pending_handovers(&self) -> Result<Vec<PersonalReply>, PersonalError> {
+        if !self.policy.enabled {
+            return Ok(vec![]);
+        }
+        let mut pending = Vec::new();
+        for (_, value) in self
+            .store
+            .registry(&format!("{PREFIX}handover-open:"))
+            .await
+            .map_err(stored)?
+        {
+            let p: Pending = decode(value)?;
+            let actor = &p.handover.secretary;
+            let Some(event) = self
+                .store
+                .get_by_id(&p.committee, &p.event)
+                .await
+                .map_err(stored)?
+            else {
+                continue;
+            };
+            let reply = PersonalReply {
+                reminder: senate_core::secretary_work::SecretaryReminder {
+                    principal: SenatorName::new(self.person()?.into_name())
+                        .map_err(|_| denied())?,
+                    to: actor.clone(),
+                    item: derived_event_id(&["handover-item", &p.event.to_string()]),
+                    id: p.event,
+                },
+                committee: p.committee,
+                root: event.seq,
+                seq: event.seq,
+                change: senate_core::personal::ReplyChange::Handover,
+                handover_digest: Some(p.handover.digest.clone()),
+            };
+            pending.push(reply);
+        }
+        Ok(pending)
+    }
+    pub(super) async fn handover_pending(
+        &self,
+        reply: &PersonalReply,
+    ) -> Result<bool, PersonalError> {
+        match self.reminder_choice(reply).await {
+            Ok(choice) => Ok(self
+                .store
+                .get_by_id(&reply.committee, &choice.answer())
+                .await
+                .map_err(stored)?
+                .is_none()),
+            Err(PersonalError::Refused(_)) => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+    async fn reminder_choice(&self, reply: &PersonalReply) -> Result<Choice, PersonalError> {
+        let review = Review {
+            committee: reply.committee.clone(),
+            thread: reply.root,
+            digest: reply.handover_digest.clone().ok_or_else(denied)?,
+            action: Decision::Accept,
+        };
+        let choice = self.verify_root(&review, &reply.reminder.to).await?;
+        self.authorized(&choice.handover).await?;
+        Ok(choice)
+    }
+    pub(super) async fn delivered(&self, reply: &PersonalReply) -> Result<(), PersonalError> {
+        let choice = self.reminder_choice(reply).await?;
+        if self
+            .store
+            .get_by_id(&reply.committee, &choice.answer())
+            .await
+            .map_err(stored)?
+            .is_none()
+        {
+            let id = derived_event_id(&["handover-delivered", &choice.root.to_string()]);
+            self.post_status(&choice, id, HandoverState::Delivered, "Delivered / 已送达")
+                .await?;
         }
         Ok(())
     }
