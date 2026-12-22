@@ -306,7 +306,7 @@ impl Shared {
                     candidate.at == answered.at && candidate.fingerprint == answered.fingerprint
                 })
                 .is_some();
-            state.claude_open.retain(|open| open.at != answered.at);
+            state.answered_claude(answered.at);
             let next_request = state.claude.as_ref().map(|candidate| candidate.at);
             let applies = |n: &ApprovalNotice| {
                 !n.screen

@@ -138,3 +138,32 @@ fn a_claude_request_saved_without_the_open_ones_is_never_the_sole_one() {
     state.claude_open.retain(|open| open.at > 5);
     assert!(state.sole_claude().is_some());
 }
+
+#[cfg(test)]
+#[test]
+fn an_answer_settles_its_claude_request_only_when_no_other_came_in() {
+    let open = |at| OpenClaude {
+        fingerprint: at.to_string(),
+        at,
+    };
+    let candidate = |at: u64| crate::host_approval::ClaudeCandidate {
+        tool: "Bash".into(),
+        fingerprint: at.to_string(),
+        at,
+        confirmation_label: None,
+    };
+    let mut state = HostApprovalState {
+        claude_open: vec![open(5)],
+        ..Default::default()
+    };
+    state.answered_claude(5);
+    assert!(state.claude_open.is_empty());
+    // The next one came while the answer was typed.
+    state.claude_open = vec![open(5), open(9)];
+    state.claude = Some(candidate(9));
+    state.answered_claude(5);
+    assert!(
+        state.sole_claude().is_none(),
+        "the first may still be shown"
+    );
+}
