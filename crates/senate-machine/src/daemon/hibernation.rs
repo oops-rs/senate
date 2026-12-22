@@ -301,7 +301,11 @@ impl Shared {
             quiet: facts.quiet_for,
         };
         if !evidence.allows(chrono::Utc::now().timestamp_millis(), automatic)
-            || !self.store.begin_hibernation(s, id).map_err(internal)?
+            || (automatic.is_some() && self.store.has_spawn_followup(sid).map_err(internal)?)
+            || !self
+                .store
+                .claim_hibernation(s, id, automatic.is_some())
+                .map_err(internal)?
         {
             return Err(busy());
         }

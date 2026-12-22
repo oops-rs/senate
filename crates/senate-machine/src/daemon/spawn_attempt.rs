@@ -362,7 +362,11 @@ impl Shared {
             running
         } else {
             false
-        };
+        } || self
+            .store
+            .sleeping_phase(&reply.session_id)
+            .map_err(internal)?
+            .is_some();
         if !live {
             if let Some(id) = &attempt.record.task
                 && reply.request.is_none()
@@ -395,11 +399,11 @@ impl Shared {
         use futures::StreamExt;
         let pending = self.store.due_followups().map_err(internal)?;
         futures::stream::iter(pending)
-            .for_each_concurrent(8, |(id, committee, expires)| async move {
+            .for_each_concurrent(8, |id| async move {
                 let Some(_guard) = self.spawn_attempts.try_enter(&id) else {
                     return;
                 };
-                if let Err(error) = self.resume_one(&id, &committee, expires).await {
+                if let Err(error) = self.resume_one(&id).await {
                     tracing::warn!(%id,%error,"worker follow-up");
                     let _ = self.store.settle_followup(&id, true);
                 }
@@ -408,13 +412,12 @@ impl Shared {
         Ok(())
     }
 
-    async fn resume_one(&self, id: &str, committee: &str, expires: i64) -> Result<(), IpcError> {
+    async fn resume_one(&self, id: &str) -> Result<(), IpcError> {
+        let Some((committee, expires, saved)) = self.store.due_followup(id).map_err(internal)?
+        else {
+            return Ok(());
+        };
         let committee = committee.parse().map_err(IpcError::internal)?;
-        let saved = self
-            .store
-            .spawn_attempt(id)
-            .map_err(internal)?
-            .unwrap_or_default();
         let outcome = if expires <= chrono::Utc::now().timestamp_millis() {
             Err(expired(id))
         } else if let Ok(record) = serde_json::from_str::<Record>(&saved) {

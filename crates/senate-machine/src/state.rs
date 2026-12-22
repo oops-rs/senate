@@ -4457,12 +4457,20 @@ impl Store {
         )? == 1)
     }
 
-    pub(crate) fn due_followups(&self) -> Result<Vec<(String, String, i64)>, StoreError> {
+    pub(crate) fn due_followups(&self) -> Result<Vec<String>, StoreError> {
         let conn = self.conn();
-        let mut stmt=conn.prepare("SELECT f.id, f.committee, a.expires FROM spawn_followups f JOIN spawn_attempts a USING(id) WHERE f.due<=?1 OR a.expires<=?1 ORDER BY f.due")?;
-        stmt.query_map([now_ms()], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+        let mut stmt = conn.prepare("SELECT id FROM spawn_followups WHERE due<=?1 ORDER BY due")?;
+        stmt.query_map([now_ms()], |r| r.get(0))?
             .collect::<Result<_, _>>()
             .map_err(Into::into)
+    }
+    /// Re-read after taking the per-attempt lock. Another sweep may have
+    /// finished this row or deferred it while we were working on earlier IDs.
+    pub(crate) fn due_followup(
+        &self,
+        id: &str,
+    ) -> Result<Option<(String, i64, String)>, StoreError> {
+        Ok(self.conn().query_row("SELECT f.committee,a.expires,a.record FROM spawn_followups f JOIN spawn_attempts a USING(id) WHERE f.id=?1 AND f.due<=?2",params![id,now_ms()],|r| Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional()?)
     }
     pub(crate) fn settle_followup(&self, id: &str, retry: bool) -> Result<(), StoreError> {
         if retry {

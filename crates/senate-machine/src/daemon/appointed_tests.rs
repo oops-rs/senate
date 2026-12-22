@@ -2083,7 +2083,7 @@ async fn review_cf_queue(case: u8) -> anyhow::Result<()> {
         Box::pin(appoint(s, "lead")).await;
     }
     let db = rusqlite::Connection::open(Paths::new(dir.path()).state_db())?;
-    if matches!(case, 5 | 10) {
+    if matches!(case, 5 | 10..=12) {
         db.execute_batch("CREATE TRIGGER stop_before_created BEFORE UPDATE ON spawn_attempts WHEN NEW.record LIKE '%Created%' BEGIN SELECT RAISE(ABORT,'interrupted'); END;")?;
     }
     drop(held);
@@ -2120,6 +2120,31 @@ async fn review_cf_queue(case: u8) -> anyhow::Result<()> {
     if case == 2 {
         Box::pin(appoint(s, "next")).await;
         Box::pin(appoint(s, "lead")).await;
+    }
+    if case == 11 {
+        db.execute_batch("DROP TRIGGER stop_before_created;")?;
+        let (session, host) = s.store.hosted_sessions()?.pop().unwrap();
+        assert!(s.store.has_spawn_followup(&session.session_id)?);
+        assert!(!s.store.claim_hibernation(&session, &host, true)?);
+        assert!(s.store.claim_hibernation(&session, &host, false)?);
+        let pause = s.store.paused(&session.agent)?.unwrap();
+        s.store.mark_host_gone(&session.session_id, &host)?;
+        assert!(
+            s.store
+                .transition_sleep(&pause, Some(ipc::Hibernation::Hibernated))?
+        );
+        Box::pin(s.resume_followups()).await?;
+    }
+    if case == 12 {
+        db.execute("UPDATE spawn_attempts SET expires=1 WHERE id=?1", [&id])?;
+        assert!(s.store.due_followups()?.contains(&id));
+        s.store.settle_followup(&id, true)?;
+        assert!(!s.store.due_followups()?.contains(&id));
+        assert!(s.store.due_followup(&id)?.is_none());
+        s.store.settle_followup(&id, false)?;
+        assert!(s.store.due_followup(&id)?.is_none());
+        server.shutdown().await?;
+        return Ok(());
     }
     if case == 10 {
         db.execute_batch("DROP TRIGGER stop_before_created;")?;
@@ -2175,7 +2200,7 @@ async fn review_cf_queue(case: u8) -> anyhow::Result<()> {
     }
     server.shutdown().await?;
     match case {
-        10 => {
+        10 | 11 => {
             assert_eq!(bodies.iter().filter(|b| **b == "plain-task").count(), 1);
             assert!(
                 !bodies
@@ -2238,4 +2263,13 @@ async fn review_cf_off_refusals() -> anyhow::Result<()> {
 #[tokio::test]
 async fn review_cf_publication_pending() -> anyhow::Result<()> {
     Box::pin(review_cf_queue(10)).await
+}
+
+#[tokio::test]
+async fn review_cf_sleep_during_followup() -> anyhow::Result<()> {
+    Box::pin(review_cf_queue(11)).await
+}
+#[tokio::test]
+async fn review_cf_expired_followup_respects_backoff() -> anyhow::Result<()> {
+    Box::pin(review_cf_queue(12)).await
 }
