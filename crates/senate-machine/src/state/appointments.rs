@@ -83,7 +83,7 @@ impl Store {
     }
 
     /// Every record, settled ones too.
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(crate) fn all_appointments(&self) -> Result<Vec<Record>, IpcError> {
         self.appointment_rows("SELECT record FROM appointments ORDER BY id", [])
     }
