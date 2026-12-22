@@ -186,7 +186,13 @@ impl dyn AppointmentGrant + '_ {
         if r.before.as_ref() != Some(&self.snapshot(&r.card).await?) {
             return Ok(Outcome::Superseded);
         }
-        let facts = self.authority(shared, Some(&r.requester.senator)).await?;
+        // A definite loss of office or seat ends recovery. A transient
+        // failure to reach the roster must keep the approval pending.
+        let facts = match self.authority(shared, Some(&r.requester.senator)).await {
+            Ok(facts) => facts,
+            Err(e) if e.code == codes::NOT_PRESIDING => return Ok(Outcome::Superseded),
+            Err(e) => return Err(e),
+        };
         let actor = r.approving_session.as_ref().map_or(
             Caller::Person(matches!(
                 r.card.decided_by,

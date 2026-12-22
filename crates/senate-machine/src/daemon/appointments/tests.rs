@@ -10,6 +10,7 @@ struct Ledger {
     lost: bool,
     interrupted: bool,
     removed: bool,
+    unseated: bool,
     ended: bool,
 }
 
@@ -23,13 +24,14 @@ fn names(ids: &[&str]) -> Vec<CommitteeId> {
 #[async_trait::async_trait]
 impl AppointmentGrant for Fake {
     async fn roster(&self, _: &Shared) -> Result<senate_core::api::Me, IpcError> {
-        let ai = lock(&self.0).ai;
+        let ledger = lock(&self.0);
+        let ai = ledger.ai;
         Ok(serde_json::from_value(serde_json::json!({
             "person":"alice","epoch":"test","office":{
                 "speaker":if ai{"senator::judge"}else{"senator::alice"},
                 "kind":if ai{"agent"}else{"person"}
             },
-            "agents":["claude","judge","worker","child","secretary"],
+            "agents":if ledger.unseated{vec![]}else{vec!["claude","judge","worker","child","secretary"]},
             "committees":["senate","sins","agentamer","elsewhere","private"],
             "private":[{"committee":"private","private":true}]
         }))
@@ -531,4 +533,24 @@ async fn removal_without_a_new_appointment_id_also_supersedes_a_pending_write() 
         assert_eq!(s.record(&card.id).unwrap().card.state, State::Superseded);
         assert!(lock(&fake.0).applied.is_empty());
     }
+}
+
+#[tokio::test]
+async fn recovery_stops_when_the_agent_has_been_removed_from_the_roster() {
+    let dir = tempfile::tempdir().unwrap();
+    let fake = Fake::default();
+    let (s, who) = setup(&dir, fake.clone()).await;
+    let c = one(&s, &who, ask()).await;
+    lock(&fake.0).interrupted = true;
+    assert_eq!(
+        one(&s, &Caller::Person(true), answer(&c, true)).await.state,
+        State::Approved
+    );
+    lock(&fake.0).unseated = true;
+    lock(&fake.0).interrupted = false;
+    s.recover_appointments().await.unwrap();
+    assert_eq!(s.record(&c.id).unwrap().card.state, State::Superseded);
+    lock(&fake.0).unseated = false;
+    s.recover_appointments().await.unwrap();
+    assert!(lock(&fake.0).applied.is_empty());
 }
