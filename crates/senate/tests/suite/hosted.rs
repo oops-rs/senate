@@ -1326,8 +1326,8 @@ async fn codex_native_end_during_or_after_restore_does_not_leave_a_live_row() {
             // /new and /clear are handled by the shared app-server. Its
             // hook cannot claim this terminal from CWD or a new ID alone.
             let new = serde_json::from_value::<ipc::HookReport>(serde_json::json!({
-                "event":"session_start","runtime":"codex","source":"clear",
-                "session_id":"new-remote-thread","cwd":h.store().session(id).unwrap().unwrap().cwd
+                    "event":"session_start","runtime":"codex","source":"clear",
+                    "session_id":"new-remote-thread","cwd":h.store().session(id).unwrap().unwrap().cwd
             }))
             .unwrap();
             let reply: ipc::HookReply = call(&h, &Request::SessionHook(new)).await;
@@ -2202,10 +2202,7 @@ async fn claude_hook_changes_native_context_without_moving_the_seat_or_its_mail(
         )
         .with_meta(
             senate_core::meta::CHAIR,
-            senate_core::chair::ChairPayload {
-                senator: primary.clone(),
-            }
-            .value(),
+            senate_core::chair::ChairPayload::new(primary.clone()).value(),
         ),
     );
     let question = h.server.append(
@@ -2463,10 +2460,7 @@ async fn a_refused_notice_expires_and_a_non_chair_switch_stays_in_the_committee(
         )
         .with_meta(
             senate_core::meta::CHAIR,
-            senate_core::chair::ChairPayload {
-                senator: path("another-chair"),
-            }
-            .value(),
+            senate_core::chair::ChairPayload::new(path("another-chair")).value(),
         ),
     );
     eventually("the hosted seat to observe the new chair", TIMEOUT, || {
@@ -2558,10 +2552,7 @@ async fn a_context_notice_survives_server_errors_and_timeouts() {
         )
         .with_meta(
             senate_core::meta::CHAIR,
-            senate_core::chair::ChairPayload {
-                senator: primary.clone(),
-            }
-            .value(),
+            senate_core::chair::ChairPayload::new(primary.clone()).value(),
         ),
     );
     eventually(
@@ -6103,8 +6094,8 @@ async fn repair_a_legacy_hosted_agy_split_preserves_each_seats_authority_and_que
     // A reported PID is a hint. A request from outside the terminal cannot
     // use that PID as proof.
     let forged = serde_json::from_value::<ipc::HookReport>(serde_json::json!({
-        "event":"session_start","runtime":"agy","session_id":native,"cwd":h.dir.path(),
-        "ancestor_pids":[child],"host":host.host_id,
+            "event":"session_start","runtime":"agy","session_id":native,"cwd":h.dir.path(),
+            "ancestor_pids":[child],"host":host.host_id,
     }))
     .unwrap();
     let denied = ipc::request::<ipc::HookReply>(
@@ -6969,8 +6960,8 @@ async fn a_hosted_codex_threads_hooks_are_served_without_the_unmanaged_opt_in() 
     let hook = |thread: &str| {
         Request::SessionHook(
             serde_json::from_value::<HookReport>(serde_json::json!({
-                "event": "session_start", "runtime": "codex", "source": "startup",
-                "session_id": thread, "cwd": cwd,
+                    "event": "session_start", "runtime": "codex", "source": "startup",
+                    "session_id": thread, "cwd": cwd,
             }))
             .unwrap(),
         )

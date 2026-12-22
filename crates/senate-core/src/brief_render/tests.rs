@@ -281,15 +281,10 @@ fn the_brief_counts_copied_chair_decisions_once_before_applying_the_limit() {
     ));
     let released = "- v0.16.0 / v0.16.1 / v0.16.2 released on main";
     for agent in ["agy-first", "agy-second", "agy-third"] {
-        log.push(
-            ev(Kind::Note, "committee", "chair handover").with_meta(
-                meta::CHAIR,
-                crate::chair::ChairPayload {
-                    senator: agent.parse().unwrap(),
-                }
-                .value(),
-            ),
-        );
+        log.push(ev(Kind::Note, "committee", "chair handover").with_meta(
+            meta::CHAIR,
+            crate::chair::ChairPayload::new(agent.parse().unwrap()).value(),
+        ));
         log.push(checkpoint_with_decisions(
             &format!("senator::{agent}"),
             "Release handover",

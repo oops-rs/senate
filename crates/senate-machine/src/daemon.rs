@@ -174,6 +174,8 @@ mod a2a_secretaries;
 mod acp_approvals;
 mod activity;
 mod agy_bootstrap;
+#[cfg(test)]
+mod appointed_tests;
 mod appointments;
 pub mod approval_guard;
 mod auto_resume;
@@ -213,6 +215,7 @@ mod observe;
 mod observe_tools;
 mod pause;
 mod personal_readers;
+pub(crate) use personal_readers::ChairDecision;
 mod personal_replies;
 #[path = "daemon/stats.rs"]
 mod personal_stats;
@@ -743,6 +746,9 @@ pub(crate) struct Shared {
     resyncs: watch::Sender<u64>,
     /// A manual rebind waits for pushes and hooks using the previous seat to finish.
     session_bindings: RwLock<()>,
+    retry_chairs: Notify,
+    chair_rollout: tokio::sync::Mutex<()>,
+    chair_changes: hibernation::Gates<CommitteeId>,
     sleep_gates: hibernation::Gates,
     hosts: hosts::Launches,
     worktree_lifecycle: RwLock<()>,
@@ -750,8 +756,10 @@ pub(crate) struct Shared {
     /// One default-secretary ensure at a time, so two never start two.
     secretary_ensure: tokio::sync::Mutex<()>,
     workers: workers::Workers,
-    /// Serializes the attempt lookup, launch, and durable receipt.
-    spawn_attempts: tokio::sync::Mutex<()>,
+    /// Serializes one attempt's lookup, launch, and durable receipt.
+    /// Lock order: attempt, then `chair_changes`. The worker ledger is a
+    /// leaf, taken last and never held across a chair check.
+    spawn_attempts: hibernation::Gates<String>,
     escalations: Mutex<BTreeMap<CommitteeId, session_attention::Escalations>>,
     display_aliases: Mutex<Option<(Instant, senate_core::alias::KnownAliases)>>,
     host_notices_ready: Notify,
@@ -1450,7 +1458,7 @@ async fn start_bridge(
         codex_sessions: Arc::new(Mutex::new(BTreeMap::new())),
     };
     let shared = Shared::open(config, &paths.state_db(), 0, &common, in_process)?;
-    verify_person(&shared).await?;
+    let retry_reader = verify_person(&shared).await?;
     shared.recover_hibernation()?;
     let recovering = shared.store.begin_delivery_recovery()?;
     let mut front = Front::new(shared.clone(), relay, watch, app_clients);
@@ -1522,6 +1530,22 @@ async fn start_bridge(
             notifier,
             rx.clone(),
         )));
+    }
+    {
+        let shared = front.primary().clone();
+        let mut stop = rx.clone();
+        if retry_reader {
+            shared.retry_chairs.notify_one();
+        }
+        tasks.push(tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _=stop.wait_for(|v|*v)=>return,
+                    _=shared.retry_chairs.notified()=>{},
+                }
+                reconcile_chairs(shared.clone(), stop.clone()).await;
+            }
+        }));
     }
     tasks.push(tokio::spawn(personal_stats::warm(
         front.primary().clone(),
@@ -1757,13 +1781,16 @@ impl Shared {
             generation: RwLock::new(0),
             resyncs,
             session_bindings: RwLock::new(()),
+            retry_chairs: Notify::new(),
+            chair_rollout: Default::default(),
+            chair_changes: Default::default(),
             sleep_gates: Default::default(),
             hosts: hosts::Launches::default(),
             worktree_lifecycle: RwLock::new(()),
             spawn_aliases: tokio::sync::Mutex::new(()),
             secretary_ensure: tokio::sync::Mutex::new(()),
             workers: Default::default(),
-            spawn_attempts: tokio::sync::Mutex::new(()),
+            spawn_attempts: Default::default(),
             display_aliases: Mutex::new(None),
             escalations: Mutex::new(BTreeMap::new()),
             host_notices_ready: Notify::new(),
@@ -1828,10 +1855,37 @@ impl Shared {
     }
 }
 
+async fn reconcile_chairs(shared: Arc<Shared>, mut stop: watch::Receiver<bool>) {
+    let mut delay = Duration::from_secs(1);
+    loop {
+        tokio::select! {
+            _=stop.wait_for(|v| *v)=>return,
+            result=async {
+                let _guard=shared.chair_rollout.lock().await;
+                let me=shared.verified_me().await?;
+                if me.person!=shared.config.person {return Err(IpcError::bad_request("Wrong person"));}
+                shared.recover_chair_rollout(&me).await
+            }=>match result {
+                Ok(())=>return,
+                Err(e)=>tracing::warn!(%e,"Retrying chair policy and rollout"),
+            }
+        }
+        tokio::select! {_=stop.wait_for(|v| *v)=>return,_=tokio::time::sleep(delay)=>{}}
+        delay = (delay * 2).min(Duration::from_secs(60));
+    }
+}
+
 /// Refuse to start on a token that names someone else; tolerate an
 /// unreachable server (the streams retry). The log epoch `/v1/me` names is
 /// checked, and the Senate it serves recorded, before any stream opens.
-async fn verify_person(shared: &Shared) -> anyhow::Result<()> {
+async fn verify_person(shared: &Shared) -> anyhow::Result<bool> {
+    let (enabled, pending) = shared.store.reader_state()?;
+    if enabled || pending {
+        shared
+            .machines
+            .require_appointed
+            .store(true, Ordering::SeqCst);
+    }
     let config = &shared.config;
     match tokio::time::timeout(Duration::from_secs(5), shared.api.me_stated()).await {
         Ok(Ok((me, _))) if me.person != config.person => bail!(
@@ -1845,16 +1899,16 @@ async fn verify_person(shared: &Shared) -> anyhow::Result<()> {
             shared.note_senate(&me, confirmed);
             shared.note_office(&me);
             shared.note_speaker(me.speaker);
-            Ok(())
+            Ok(pending)
         }
         Ok(Err(e)) if e.status() == Some(401) => bail!("the server rejected the token: {e}"),
         Ok(Err(e)) => {
             tracing::warn!("could not confirm the person with the server yet: {e}");
-            Ok(())
+            Ok(true)
         }
         Err(_) => {
             tracing::warn!("the server did not answer /v1/me in time; continuing");
-            Ok(())
+            Ok(true)
         }
     }
 }
@@ -2306,6 +2360,12 @@ impl Shared {
         me: &senate_core::api::Me,
         confirmed: Option<senate_core::PrincipalKind>,
     ) {
+        if me.appointed_authority
+            && !self.machines.require_appointed.swap(true, Ordering::SeqCst)
+            && let Err(error) = self.store.remember_appointed_reader()
+        {
+            tracing::error!(%error,"Could not persist appointed reader policy");
+        }
         self.note_seat_duty_policy(me.seat_duty_policy);
         lock(&self.server_managed).clone_from(&me.managed_senators);
         *lock(&self.server_own_agents) = me.agents.iter().cloned().collect();

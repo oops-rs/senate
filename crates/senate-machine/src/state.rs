@@ -174,6 +174,17 @@ CREATE TABLE IF NOT EXISTS session_ancestors (
     pid        INTEGER NOT NULL,
     PRIMARY KEY (session_id, pid)
 );
+CREATE TABLE IF NOT EXISTS appointed_reader (id INTEGER PRIMARY KEY);
+CREATE TABLE IF NOT EXISTS chair_rollout (
+    scope TEXT PRIMARY KEY,
+    changes TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS appointed_workers (
+    session_id TEXT PRIMARY KEY,
+    committee TEXT NOT NULL,
+    worker TEXT NOT NULL,
+    appointment TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS hosted_approvals (
     host_id TEXT PRIMARY KEY,
     state   TEXT NOT NULL
@@ -589,6 +600,7 @@ pub(crate) struct HostedRegistration<'a> {
 }
 
 struct HostedBinding<'a> {
+    appointment: Option<&'a EventId>,
     project: HostedProject<'a>,
     id: &'a EventId,
     committee: &'a CommitteeId,
@@ -616,6 +628,10 @@ pub struct Store {
 }
 
 fn prune_delivery(tx: &rusqlite::Transaction<'_>, cutoff: i64) -> Result<(), StoreError> {
+    tx.execute(
+        "DELETE FROM appointed_workers WHERE session_id NOT IN (SELECT session_id FROM sessions)",
+        [],
+    )?;
     tx.execute(
         "DELETE FROM hosted_projects WHERE session_id NOT IN (SELECT session_id FROM sessions)",
         [],
@@ -1113,6 +1129,20 @@ fn retire_hosted(
     )?;
     tx.execute(
         "UPDATE hosted_projects SET session_id = ?2 WHERE session_id = ?1",
+        params![first.session_id, next],
+    )?;
+    // Carry the worker's provenance across native ID changes on the same seat.
+    if !same_seat
+        && tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM appointed_workers WHERE session_id=?1)",
+            [&first.session_id],
+            |r| r.get::<_, bool>(0),
+        )?
+    {
+        return Err(StoreError::HostedNativeConflict);
+    }
+    tx.execute(
+        "UPDATE appointed_workers SET session_id=?2 WHERE session_id=?1",
         params![first.session_id, next],
     )?;
     // The same TUI runs on: so does its model.
@@ -1976,12 +2006,24 @@ impl Store {
         self.upsert(s, None)
     }
 
+    #[cfg(test)]
     pub(crate) fn register_hosted_session(
         &self,
         s: &SessionUpsert,
         id: &EventId,
         committee: &CommitteeId,
         registration: HostedRegistration<'_>,
+    ) -> Result<Session, StoreError> {
+        self.register_hosted_launch(s, id, committee, registration, None)
+    }
+
+    pub(crate) fn register_hosted_launch(
+        &self,
+        s: &SessionUpsert,
+        id: &EventId,
+        committee: &CommitteeId,
+        registration: HostedRegistration<'_>,
+        appointment: Option<&EventId>,
     ) -> Result<Session, StoreError> {
         let HostedRegistration {
             cursor,
@@ -1993,6 +2035,7 @@ impl Store {
         self.upsert(
             s,
             Some(HostedBinding {
+                appointment,
                 project,
                 id,
                 committee,
@@ -2269,6 +2312,10 @@ impl Store {
         )?;
         if changed != 0 {
             tx.execute(
+                "DELETE FROM appointed_workers WHERE session_id=?1",
+                [&launch.session_id],
+            )?;
+            tx.execute(
                 "DELETE FROM hosted_projects WHERE session_id=?1",
                 [&launch.session_id],
             )?;
@@ -2340,6 +2387,7 @@ impl Store {
         self.upsert(
             next,
             Some(HostedBinding {
+                appointment: None,
                 id,
                 committee,
                 cursor: None,
@@ -2717,6 +2765,18 @@ impl Store {
             }
             if let Some(binding) = &hosted {
                 if binding.transition.is_none() {
+                    if let Some(term) = binding.appointment {
+                        tx.execute(
+                            "INSERT INTO appointed_workers(session_id,committee,worker,appointment)
+                                    VALUES (?1,?2,?3,?4)",
+                            params![
+                                s.session_id,
+                                binding.committee.as_str(),
+                                s.agent.to_string(),
+                                term.to_string()
+                            ],
+                        )?;
+                    }
                     let json = binding
                         .project
                         .worktree
@@ -3205,6 +3265,7 @@ impl Store {
                 "DELETE FROM hosted_native_seats WHERE session_id = ?1",
                 [id],
             )?;
+            tx.execute("DELETE FROM appointed_workers WHERE session_id = ?1", [id])?;
             tx.execute("DELETE FROM hosted_models WHERE session_id = ?1", [id])?;
         }
         tx.commit()?;
@@ -3252,6 +3313,7 @@ impl Store {
             "session_ancestors",
             "native_process_claims",
             "legacy_sessions",
+            "appointed_workers",
             "hosted_codex_backends",
         ] {
             tx.execute(&format!("DELETE FROM {table} WHERE session_id = ?1"), [id])?;
@@ -4273,6 +4335,96 @@ impl Store {
             [record],
         )?;
         Ok(())
+    }
+
+    pub(crate) fn remember_appointed_reader(&self) -> Result<(), StoreError> {
+        self.conn()
+            .execute("INSERT OR IGNORE INTO appointed_reader(id) VALUES(1)", [])?;
+        Ok(())
+    }
+    pub(crate) fn reader_state(&self) -> Result<(bool, bool), StoreError> {
+        Ok(self.conn().query_row(
+            "SELECT EXISTS(SELECT 1 FROM appointed_reader), EXISTS(SELECT 1 FROM chair_rollout)",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?)
+    }
+    pub(crate) fn save_chair_rollout(
+        &self,
+        scope: &str,
+        changes: &[senate_core::api::AppointChair],
+    ) -> Result<(), StoreError> {
+        let json =
+            serde_json::to_string(changes).map_err(|e| StoreError::Corrupt(e.to_string()))?;
+        self.conn().execute(
+            "INSERT OR REPLACE INTO chair_rollout(scope,changes) VALUES (?1,?2)",
+            params![scope, json],
+        )?;
+        Ok(())
+    }
+
+    pub(crate) fn chair_rollout(
+        &self,
+        scope: &str,
+    ) -> Result<Option<Vec<senate_core::api::AppointChair>>, StoreError> {
+        self.conn()
+            .query_row(
+                "SELECT changes FROM chair_rollout WHERE scope=?1",
+                [scope],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?
+            .map(|s| serde_json::from_str(&s).map_err(|e| StoreError::Corrupt(e.to_string())))
+            .transpose()
+    }
+
+    pub(crate) fn finish_chair_rollout(&self, scope: &str) -> Result<(), StoreError> {
+        self.conn()
+            .execute("DELETE FROM chair_rollout WHERE scope=?1", [scope])?;
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn record_worker(
+        &self,
+        session: &str,
+        committee: &CommitteeId,
+        worker: &SenatorName,
+        appointment: &EventId,
+    ) -> Result<(), StoreError> {
+        self.conn().execute("INSERT INTO appointed_workers(session_id,committee,worker,appointment) VALUES (?1,?2,?3,?4)",params![session,committee.as_str(),worker.to_string(),appointment.to_string()])?;
+        Ok(())
+    }
+
+    pub(crate) fn worker_term(
+        &self,
+        session: &str,
+        committee: &CommitteeId,
+        worker: &SenatorName,
+    ) -> Result<Option<EventId>, StoreError> {
+        let row = self
+            .conn()
+            .query_row(
+                "SELECT committee, worker, appointment FROM appointed_workers WHERE session_id=?1",
+                [session],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                    ))
+                },
+            )
+            .optional()?;
+        let Some((bound, agent, term)) = row else {
+            return Ok(None);
+        };
+        if bound != committee.as_str() || agent != worker.to_string() {
+            return Err(StoreError::Corrupt(
+                "appointed worker binding changed".into(),
+            ));
+        }
+        parse_host_id(&term).map(Some)
     }
 
     pub(crate) fn spawn_attempt(&self, id: &str) -> Result<Option<String>, StoreError> {
@@ -5463,8 +5615,9 @@ mod tests {
         let store = Store::in_memory().unwrap();
         let host = EventId::new();
         let committee = committee();
+        let term = EventId::new();
         let first = store
-            .register_hosted_session(
+            .register_hosted_launch(
                 &upsert("old"),
                 &host,
                 &committee,
@@ -5479,6 +5632,7 @@ mod tests {
                     private_codex: false,
                     project: Default::default(),
                 },
+                Some(&term),
             )
             .unwrap();
         let next = upsert("new");
@@ -5493,6 +5647,14 @@ mod tests {
             .switch_hosted_session(&first, &next, &host, &notice)
             .unwrap();
 
+        assert_eq!(
+            store.worker_term("new", &committee, &first.agent).unwrap(),
+            Some(term)
+        );
+        assert_eq!(
+            store.worker_term("old", &committee, &first.agent).unwrap(),
+            None
+        );
         assert_eq!(replacement.committee(), Some(&committee));
         assert_eq!(
             store.session("old").unwrap().unwrap().state,
@@ -5550,7 +5712,15 @@ mod tests {
                 },
             )
             .unwrap();
-        let notice = NewEvent::new(committee, Kind::Note, Address::Committee, "changed context");
+        store
+            .record_worker("old", &committee, &old.agent, &EventId::new())
+            .unwrap();
+        let notice = NewEvent::new(
+            committee.clone(),
+            Kind::Note,
+            Address::Committee,
+            "changed context",
+        );
         store
             .switch_hosted_session(&old, &upsert("current"), &host, &notice)
             .unwrap();
@@ -5562,7 +5732,22 @@ mod tests {
             )
             .unwrap();
 
+        store
+            .record_worker("orphan", &committee, &old.agent, &EventId::new())
+            .unwrap();
         store.prune(Duration::from_secs(60), &paths).unwrap();
+        assert!(
+            store
+                .worker_term("orphan", &committee, &old.agent)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            store
+                .worker_term("current", &committee, &old.agent)
+                .unwrap()
+                .is_some()
+        );
         assert!(store.session("old").unwrap().is_none());
         assert_eq!(store.hosted_native_retired("old").unwrap(), None);
         assert!(store.hosted_model("old").unwrap().is_default());
@@ -5574,6 +5759,12 @@ mod tests {
         );
         assert_eq!(store.hosted_native_retired("current").unwrap(), None);
         assert!(store.hosted_model("current").unwrap().is_default());
+        assert!(
+            store
+                .worker_term("current", &committee, &old.agent)
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[test]

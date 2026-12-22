@@ -184,6 +184,8 @@ pub struct DispatchReceipt {
 pub enum PersonalError {
     #[error("personal dispatch is turned off on this Senate")]
     Disabled,
+    #[error("{message}")]
+    Appointment { code: String, message: String },
     #[error("{0}")]
     Invalid(String),
     #[error("{0}")]
@@ -241,6 +243,18 @@ pub trait DispatchCheck: Send + Sync {
 /// so a route here would answer to every node.
 #[async_trait]
 pub trait PersonalDesk: Send + Sync {
+    /// Local control plane only, after Speaker confirmation and reader admission.
+    async fn enable_appointed_authority(&self) -> Result<(), PersonalError> {
+        Err(PersonalError::Disabled)
+    }
+    /// The host must distinguish the person from sessions sharing their identity.
+    async fn appoint_chair(
+        &self,
+        _change: crate::api::AppointChair,
+    ) -> Result<crate::api::AppointedChair, PersonalError> {
+        Err(PersonalError::Disabled)
+    }
+
     /// A dismissed secretary can no longer read the team item. Let the
     /// desk check whether the original source needs an ended notice.
     async fn unavailable(&self, _actor: &SenatorName, _intent: &DispatchIntent) {}

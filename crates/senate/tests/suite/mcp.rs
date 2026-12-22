@@ -193,6 +193,40 @@ fn git_repo(dir: &Path, branch: &str) {
     assert!(status.success());
 }
 
+#[tokio::test]
+async fn tool_listing_never_contacts_an_unresponsive_daemon() {
+    let dir = tempfile::tempdir_in("/tmp").unwrap();
+    let socket = dir.path().join("daemon.sock");
+    let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+    let mut client = McpClient::start(socket, SessionSelector::default()).await;
+    // Keep any accepted socket open without sending a reply.
+    let mut connection = None;
+    let daemon = async {
+        connection = Some(listener.accept().await.unwrap());
+        std::future::pending::<()>().await
+    };
+    let listed = tokio::select! {
+        biased;
+        () = daemon => unreachable!(),
+        reply = tokio::time::timeout(Duration::from_millis(300), client.request("tools/list", json!({}))) =>
+            reply.expect("tool discovery waited for the daemon"),
+    };
+    assert!(connection.is_none(), "tool discovery contacted the daemon");
+    let description = |name: &str| {
+        listed["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|tool| tool["name"] == name)
+            .unwrap()["description"]
+            .as_str()
+            .unwrap()
+    };
+    assert!(description("chair").contains("allow_once"));
+    assert!(description("spawn").contains("appointed"));
+    assert!(description("ask").contains("idempotency_key"));
+}
+
 fn at(text: &str, needle: &str) -> usize {
     text.find(needle)
         .unwrap_or_else(|| panic!("{needle:?} not in:\n{text}"))

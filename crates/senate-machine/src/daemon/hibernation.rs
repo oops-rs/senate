@@ -16,14 +16,22 @@ pub(super) enum Trigger<'a> {
     Secretary(&'a str),
 }
 
-#[derive(Default)]
-pub(super) struct Gates {
-    by_agent: Mutex<BTreeMap<SenatorName, std::sync::Weak<tokio::sync::Mutex<()>>>>,
+pub(super) struct Gates<K = SenatorName> {
+    by_agent: Mutex<BTreeMap<K, std::sync::Weak<tokio::sync::Mutex<()>>>>,
     pub(super) closing: AtomicBool,
 }
 
-impl Gates {
-    fn gate(&self, agent: &SenatorName) -> Arc<tokio::sync::Mutex<()>> {
+impl<K> Default for Gates<K> {
+    fn default() -> Self {
+        Self {
+            by_agent: Default::default(),
+            closing: AtomicBool::new(false),
+        }
+    }
+}
+
+impl<K: Ord + Clone> Gates<K> {
+    fn gate(&self, agent: &K) -> Arc<tokio::sync::Mutex<()>> {
         let mut gates = lock(&self.by_agent);
         gates.retain(|_, g| g.strong_count() > 0);
         gates
@@ -35,7 +43,7 @@ impl Gates {
                 gate
             })
     }
-    pub(super) async fn enter(&self, agent: &SenatorName) -> tokio::sync::OwnedMutexGuard<()> {
+    pub(super) async fn enter(&self, agent: &K) -> tokio::sync::OwnedMutexGuard<()> {
         self.gate(agent).lock_owned().await
     }
 }

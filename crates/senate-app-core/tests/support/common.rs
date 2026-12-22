@@ -114,17 +114,19 @@ pub fn status(sessions: Vec<Session>) -> StatusReply {
 /// `carol-desk`, declares its `refund-dev` seat there; this Senate is
 /// registered with the one above.
 pub fn roles() -> senate_machine::ipc::RolesReply {
-    use senate_core::{ChildSeat, ChildSenate, PresenceState, api::ChairInfo};
+    use senate_core::{ChildSeat, ChildSenate, PresenceState};
     use senate_machine::ipc::{Registration, RolesReply, UplinkStatus};
     RolesReply {
         senate: Some(SENATE.parse().unwrap()),
         office: None,
         present: Vec::new(),
-        chairs: vec![ChairInfo {
-            committee: committee(),
-            chair: Some(path("claude")),
-            source: None,
-        }],
+        chairs: vec![
+            serde_json::from_value(serde_json::json!({
+                "committee": committee(),
+                "chair": Some(path("claude"))
+            }))
+            .expect("valid fixture"),
+        ],
         children: vec![ChildSenate {
             seats: vec![ChildSeat {
                 dir: None,
@@ -159,42 +161,23 @@ pub fn status_alone(sessions: Vec<Session>) -> StatusReply {
 
 /// A thread addressed to `agent`, parked on the person.
 pub fn suspended(root: u64, title: &str, agent: &str) -> ThreadSummary {
-    ThreadSummary {
-        root: Seq(root),
-        kind: Kind::Question,
-        from: Address::Speaker,
-        on_behalf_of: Some(Address::senator(&path("copilot"))),
-        to: vec![Address::senator(&path(agent))],
-        agents: vec![path(agent)],
-        title: title.into(),
-        state: StatusState::Suspended,
-        since: Seq(root),
-        since_ts: Utc::now(),
-        updated: Seq(root),
-        activity: None,
-        steps: Vec::new(),
-        links: Vec::new(),
-        owner: None,
-        triage: Some(TriageVerdict::NeedsHuman),
-        escalated_to: None,
-        takeover: None,
-        reason: Some("a product call".into()),
-        answered: false,
-        answered_by: None,
-        reopened: false,
-        escalation: None,
-        directed: Vec::new(),
-        desk_person: None,
-        execution_auth: None,
-        origin: None,
-        answer_seq: None,
-        answer_line: None,
-        phase: None,
-        artifacts: Vec::new(),
-        next_owner: None,
-        awaiting_acceptance: false,
-        linked_downstream: None,
-    }
+    serde_json::from_value::<ThreadSummary>(serde_json::json!({
+        "root": Seq(root),
+        "kind": Kind::Question,
+        "from": Address::Speaker,
+        "on_behalf_of": Some(Address::senator(&path("copilot"))),
+        "to": vec![Address::senator(&path(agent))],
+        "agents": vec![path(agent)],
+        "title": title,
+        "state": StatusState::Suspended,
+        "since": Seq(root),
+        "since_ts": Utc::now(),
+        "updated": Seq(root),
+        "triage": Some(TriageVerdict::NeedsHuman),
+        "reason": Some("a product call"),
+        "answered": false
+    }))
+    .expect("valid fixture")
 }
 
 pub fn approval(id: &str) -> Approval {
@@ -2203,7 +2186,7 @@ pub fn execution_fixture(w: &mut World) {
         meta::EXECUTION_AUTH.into(),
         serde_json::json!({
             "authorized_by": "alice",
-            "mode": { "kind": "delegated", "grant_id": grant.id },
+            "mode": { "kind": "delegated","parent":280,"slot":0,"worker":"codex","command_id":senate_core::EventId::new(), "grant_id": grant.id },
         }),
     );
     let two = event(
@@ -2315,17 +2298,20 @@ pub fn busy_senate(w: &mut World) {
     w.aliases = Some(senate_core::alias::KnownAliases::Scoped(table));
     if let Some(roles) = w.status.roles.as_mut() {
         for (committee, chair) in [("payments", ledger), ("docs", scribe)] {
-            roles.chairs.push(senate_core::api::ChairInfo {
-                committee: c(committee),
-                chair: Some(path(chair)),
-                source: None,
-            });
+            roles.chairs.push(
+                serde_json::from_value(serde_json::json!({
+                    "committee": c(committee),
+                    "chair": Some(path(chair))
+                }))
+                .expect("valid fixture"),
+            );
         }
-        roles.chairs.push(senate_core::api::ChairInfo {
-            committee: c("infra"),
-            chair: None,
-            source: None,
-        });
+        roles.chairs.push(
+            serde_json::from_value(serde_json::json!({
+                "committee": c("infra")
+            }))
+            .expect("valid fixture"),
+        );
     }
 
     // alice's streams: live where her agents are at work, stopped where

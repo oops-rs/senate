@@ -1142,42 +1142,20 @@ pub(crate) mod tests {
     }
 
     fn thread(root: u64, agent: &str) -> ThreadSummary {
-        ThreadSummary {
-            root: Seq(root),
-            kind: Kind::Question,
-            from: Address::Speaker,
-            on_behalf_of: None,
-            to: vec![Address::senator(&path(agent))],
-            agents: vec![path(agent)],
-            title: "why?".into(),
-            state: StatusState::Suspended,
-            since: Seq(root),
-            since_ts: Utc::now(),
-            updated: Seq(root),
-            activity: None,
-            steps: Vec::new(),
-            links: Vec::new(),
-            owner: None,
-            triage: None,
-            escalated_to: None,
-            takeover: None,
-            reason: None,
-            answered: false,
-            answered_by: None,
-            reopened: false,
-            escalation: None,
-            directed: Vec::new(),
-            desk_person: None,
-            execution_auth: None,
-            origin: None,
-            answer_seq: None,
-            answer_line: None,
-            phase: None,
-            artifacts: Vec::new(),
-            next_owner: None,
-            awaiting_acceptance: false,
-            linked_downstream: None,
-        }
+        serde_json::from_value::<ThreadSummary>(serde_json::json!({
+            "root": Seq(root),
+            "kind": Kind::Question,
+            "from": Address::Speaker,
+            "to": vec![Address::senator(&path(agent))],
+            "agents": vec![path(agent)],
+            "title": "why?",
+            "state": StatusState::Suspended,
+            "since": Seq(root),
+            "since_ts": Utc::now(),
+            "updated": Seq(root),
+            "answered": false
+        }))
+        .expect("valid fixture")
     }
 
     fn inbox(agent: &str, c: &str, roots: &[u64]) -> InboxReply {

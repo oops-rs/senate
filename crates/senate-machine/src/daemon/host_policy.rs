@@ -20,8 +20,8 @@ enum CallerSession {
 }
 
 pub(super) struct HostAuthority {
+    pub(super) appointment: Option<EventId>,
     caller_session: Option<CallerSession>,
-    pub(super) term: Option<(SenatorName, Option<EventId>)>,
     pub(super) sender: Address,
     pub(super) acted_by: Option<SenatorName>,
     committee_scope: Option<CommitteeId>,
@@ -53,7 +53,25 @@ pub(super) fn unknown_committee(committee: &CommitteeId, locale: Locale) -> Stri
     }
 }
 
+/// A chair and its appointment. Old rules name no appointment.
+pub(super) type ChairTerm = Option<(SenatorName, Option<EventId>)>;
+
 impl HostAuthority {
+    /// The chair this authority speaks for. Queued work keeps it and runs
+    /// only while the same chair holds the same appointment.
+    pub(super) fn term(&self) -> ChairTerm {
+        self.committee_scope.as_ref()?;
+        Some((self.sender.as_senator()?.clone(), self.appointment.clone()))
+    }
+
+    pub(super) fn confirmed_speaker(&self) -> bool {
+        self.may_appoint
+            && self.caller_session.is_none()
+            && super::personal_readers::CONFIRMED_CHAIR
+                .try_with(|_| ())
+                .is_ok()
+    }
+
     pub(super) fn desk_holder(&self) -> String {
         role_holder(self.desk.as_ref(), self.locale)
     }
@@ -131,6 +149,11 @@ impl HostAuthority {
     /// for the Speaker's office.
     pub(super) fn event(&self, committee: CommitteeId, kind: Kind, body: String) -> NewEvent {
         let event = NewEvent::new(committee, kind, self.sender.clone(), body);
+        if event.kind == Kind::Request
+            && let Some(term) = &self.appointment
+        {
+            return event.with_meta(meta::EXPECTED_APPOINTMENT, serde_json::json!(term));
+        }
         match &self.acted_by {
             Some(actor) => event.with_meta(meta::ACTED_BY, serde_json::json!(actor)),
             None => event,
@@ -206,16 +229,6 @@ impl Shared {
         self.authorize_spawn(selector, None).await
     }
 
-    async fn chair_term(
-        &self,
-        committee: &CommitteeId,
-    ) -> Result<Option<(SenatorName, Option<EventId>)>, IpcError> {
-        Ok(self
-            .verified_chair(committee)
-            .await?
-            .map(|name| (name, None)))
-    }
-
     pub(super) async fn authorize_spawn(
         &self,
         selector: &SessionSelector,
@@ -240,7 +253,7 @@ impl Shared {
                     && !matches!(office.kind, SenatorKind::Agent | SenatorKind::BuiltIn)
             });
             return Ok(HostAuthority {
-                term: None,
+                appointment: None,
                 caller_session: None,
                 sender: Address::senior(&me.person),
                 acted_by: None,
@@ -272,7 +285,7 @@ impl Shared {
                 self.locale,
             )?;
             return Ok(HostAuthority {
-                term: None,
+                appointment: None,
                 caller_session: Some(if remote.is_some() {
                     CallerSession::Remote
                 } else {
@@ -332,7 +345,7 @@ impl Shared {
                 .is_some_and(|office| office.agent_workers().any(|worker| worker == &senator))
         {
             return Ok(HostAuthority {
-                term: None,
+                appointment: None,
                 caller_session: Some(caller),
                 sender: Address::Speaker,
                 acted_by: Some(senator),
@@ -348,13 +361,18 @@ impl Shared {
         let committee = committee
             .as_ref()
             .ok_or_else(|| not_hosting(self.locale, None, desk.as_ref()))?;
-        let term = self.chair_term(committee).await?;
-        let chair = term.as_ref().map(|(name, _)| name.clone());
-        if chair.as_ref() != Some(&senator) {
-            return Err(not_hosting(self.locale, chair.as_ref(), desk.as_ref()));
+        let info = self.verified_chair_info(committee).await?;
+        let appointment = info
+            .appointment()
+            .filter(|a| a.chair == senator && me.appointed_authority)
+            .map(|a| a.id.clone());
+        if info.chair.as_ref() != Some(&senator)
+            || (me.appointed_authority && (appointment.is_none() || !me.agents.contains(&senator)))
+        {
+            return Err(not_hosting(self.locale, info.chair.as_ref(), desk.as_ref()));
         }
         Ok(HostAuthority {
-            term,
+            appointment,
             caller_session: Some(caller),
             sender: Address::senator(&senator),
             acted_by: None,
@@ -366,6 +384,27 @@ impl Shared {
             archived: me.archived,
             locale: self.locale,
         })
+    }
+
+    /// Serialize local process starts and prompt answers with chair changes.
+    pub(super) async fn check_appointment(
+        &self,
+        committee: &CommitteeId,
+        expected: Option<&EventId>,
+    ) -> Result<Option<tokio::sync::OwnedMutexGuard<()>>, IpcError> {
+        let Some(expected) = expected else {
+            return Ok(None);
+        };
+        let guard = self.chair_change(committee).await;
+        let current = self.verified_chair_info(committee).await?;
+        if current.appointment().map(|a| &a.id) != Some(expected) {
+            return Err(IpcError::new(
+                codes::NOT_PRESIDING,
+                self.locale
+                    .pick("主席任期已结束。", "The chair’s appointment has ended."),
+            ));
+        }
+        Ok(Some(guard))
     }
 
     pub(super) fn resolve_spawn_order(&self, input: SpawnInput) -> Result<SpawnOrder, IpcError> {
@@ -536,6 +575,22 @@ impl Shared {
             return Err(IpcError::bad_request("choose either chair or secretary"));
         }
         auth.check_target(&committee, appoint_chair || appoint_secretary)?;
+        if appoint_chair
+            && auth.caller_session.is_none()
+            && self.machines.require_appointed.load(Ordering::SeqCst)
+            && !auth.confirmed_speaker()
+        {
+            return Err(IpcError::new(
+                codes::NOT_A_PERSON,
+                "Confirm the chair appointment / 请确认主席任命",
+            ));
+        }
+        if auth.appointment.is_some() && prompt.as_deref().is_none_or(|s| s.trim().is_empty()) {
+            return Err(IpcError::bad_request(self.locale.pick(
+                "请提供执行者的首项任务。",
+                "Include the worker’s first task in prompt.",
+            )));
+        }
         // The Senate's seat duty policy, before anything starts: a seat it
         // would refuse is not launched. A desk secretary is never asked.
         let duty_reminder = if appoint_secretary {
@@ -624,6 +679,7 @@ impl Shared {
         let launch = self
             .on_spawn_with(
                 super::hosts::HostLaunch {
+                    appointment: auth.appointment.clone(),
                     runtime,
                     committee,
                     alias,
@@ -690,6 +746,18 @@ impl Shared {
         }
         if appoint_chair {
             self.appoint_hosted_chair(auth, &reply).await?;
+            if auth.caller_session.is_some()
+                && self.machines.require_appointed.load(Ordering::SeqCst)
+            {
+                reply.warnings.push(
+                    self.locale
+                        .pick(
+                            "主席仅负责协调，未授予执行权限。",
+                            "This chair coordinates only and has no execution authority.",
+                        )
+                        .into(),
+                );
+            }
         }
         if let Some(desk) = desk {
             self.appoint_hosted_secretary(auth, &reply, desk).await?;
@@ -728,44 +796,70 @@ impl Shared {
             self.seat_duty_declared(&reply.senator, &reply.committee);
         }
         if let Some(prompt) = prompt {
-            // The seat is published: an ordinary request reaches it through
-            // its bridge like any other, held for triage as any other.
-            let event = auth
-                .event(reply.committee.clone(), Kind::Request, prompt)
-                .to(Address::senator(&reply.senator));
-            let posted = tokio::time::timeout(AUDIT_TIMEOUT, self.post(event))
-                .await
-                .map_err(|_| {
-                    IpcError::new(
-                        codes::SERVER,
-                        format!(
-                            "{} started, but its prompt was not acknowledged",
-                            Address::senator(&reply.senator).in_text()
-                        ),
-                    )
-                })?
-                .map_err(|e| {
-                    IpcError::new(
-                        &e.code,
-                        format!(
-                            "{} started, but its prompt was not sent: {}",
-                            Address::senator(&reply.senator).in_text(),
-                            e.message
-                        ),
-                    )
-                })?;
-            reply.request = Some(posted.seq);
-            if self
-                .chair_prompt_parked(&auth.sender, &reply.committee, posted.seq)
-                .await
-            {
-                reply.warnings.push(chair_route_hint(self.locale));
-            }
+            self.post_spawn_task(
+                auth,
+                &mut reply,
+                prompt,
+                attempt.as_deref().and_then(SpawnAttempt::task_id),
+            )
+            .await?;
         }
         if let Some(attempt) = attempt {
             attempt.record_created(&self.store, &reply)?;
         }
         Ok(reply)
+    }
+
+    pub(super) async fn post_spawn_task(
+        &self,
+        auth: &HostAuthority,
+        reply: &mut SpawnReply,
+        prompt: String,
+        task: Option<EventId>,
+    ) -> Result<(), IpcError> {
+        if auth.appointment.is_some() {
+            // The writer stamps only requests for a seated worker. The
+            // first stream may not have reached the server yet.
+            self.heartbeat(&reply.senator, &reply.committee).await;
+        }
+        // The seat is published: an ordinary request reaches it through
+        // its bridge like any other, held for triage as any other.
+        let mut event = auth
+            .event(reply.committee.clone(), Kind::Request, prompt)
+            .to(Address::senator(&reply.senator));
+        if let Some(id) = task {
+            event = event.with_id(id);
+        }
+        let posted = tokio::time::timeout(AUDIT_TIMEOUT, self.post(event))
+            .await
+            .map_err(|_| {
+                IpcError::new(
+                    codes::SERVER,
+                    format!(
+                        "{} started, but its prompt was not acknowledged",
+                        Address::senator(&reply.senator).in_text()
+                    ),
+                )
+            })?
+            .map_err(|e| {
+                IpcError::new(
+                    &e.code,
+                    format!(
+                        "{} started, but its prompt was not sent: {}",
+                        Address::senator(&reply.senator).in_text(),
+                        e.message
+                    ),
+                )
+            })?;
+        reply.request = Some(posted.seq);
+        if auth.appointment.is_none()
+            && self
+                .chair_prompt_parked(&auth.sender, &reply.committee, posted.seq)
+                .await
+        {
+            reply.warnings.push(chair_route_hint(self.locale));
+        }
+        Ok(())
     }
 
     /// Whether the chair's spawn prompt was parked on a person: a new
@@ -920,6 +1014,7 @@ impl Shared {
         let launch = self
             .on_restore_with(
                 target,
+                auth.appointment.as_ref(),
                 person,
                 model,
                 self.config.hosted_session_limit,
@@ -1353,6 +1448,66 @@ impl Shared {
         }
     }
 
+    pub(super) async fn name_hosted_chair(
+        &self,
+        auth: &HostAuthority,
+        c: &CommitteeId,
+        senator: &SenatorName,
+        id: EventId,
+    ) -> Result<(), IpcError> {
+        if self.machines.require_appointed.load(Ordering::SeqCst) && auth.caller_session.is_none() {
+            if !auth.may_appoint {
+                return Err(IpcError::new(
+                    codes::NOT_PRESIDING,
+                    "Speaker required / 需要议长身份",
+                ));
+            }
+            let (hub, verified) = super::personal_readers::CONFIRMED_CHAIR
+                .try_with(Clone::clone)
+                .map_err(|_| {
+                    IpcError::new(
+                        codes::NOT_A_PERSON,
+                        "Confirm the chair appointment / 请确认主席任命",
+                    )
+                })?;
+            if let Some(hub) = hub {
+                let request = Request::SetChair {
+                    session: SessionSelector::default(),
+                    committee: Some(c.clone()),
+                    senator: senator.clone(),
+                };
+                let reply = machines::USER_VERIFIED
+                    .scope(verified, hub.call(&request, false))
+                    .await;
+                if !reply.ok {
+                    return Err(reply
+                        .error
+                        .unwrap_or_else(|| IpcError::internal("Unconfirmed chair")));
+                }
+            } else {
+                let _guard = self.chair_change(c).await;
+                let expected = self.verified_chair_info(c).await?.state();
+                self.appoint_confirmed(
+                    id,
+                    c,
+                    senator,
+                    expected,
+                    ChairDecision::Person { verified },
+                )
+                .await?;
+            }
+        } else {
+            self.on_set_chair(
+                &SessionSelector::default(),
+                Some(c.clone()),
+                senator.clone(),
+                auth.acted_by.as_ref(),
+            )
+            .await?;
+        }
+        Ok(())
+    }
+
     /// After the launch is audited, appoint the chair on the spawner's
     /// authority. A missing HTTP acknowledgement may hide a successful
     /// appointment, so the caller keeps this registered host running.
@@ -1365,13 +1520,8 @@ impl Shared {
         let result = tokio::time::timeout(AUDIT_TIMEOUT, async {
             // The local hook can register before the stream seats the agent.
             self.heartbeat(&reply.senator, &reply.committee).await;
-            self.on_set_chair(
-                &SessionSelector::default(),
-                Some(reply.committee.clone()),
-                reply.senator.clone(),
-                auth.acted_by.as_ref(),
-            )
-            .await
+            self.name_hosted_chair(auth, &reply.committee, &reply.senator, EventId::new())
+                .await
         })
         .await
         .unwrap_or(Err(timeout));
@@ -1538,7 +1688,7 @@ note="review"
     fn authority(a2a_allowed: Option<&[&str]>, locale: Locale) -> HostAuthority {
         let a2a = a2a_allowed.is_some();
         HostAuthority {
-            term: None,
+            appointment: None,
             caller_session: a2a.then(|| CallerSession::Local("a2a:secretary-orca".to_owned())),
             sender: Address::Speaker,
             acted_by: Some("orca".parse().unwrap()),

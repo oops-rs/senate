@@ -892,9 +892,14 @@ async fn assignment_expiry_is_exclusive_at_handoff() {
         &child,
         &path("existing"),
         &permit.owner,
-        permit.expires_at - Duration::milliseconds(1)
+        permit.expires_at.unwrap() - Duration::milliseconds(1)
     ));
-    assert!(!permit.allows(&child, &path("existing"), &permit.owner, permit.expires_at));
+    assert!(!permit.allows(
+        &child,
+        &path("existing"),
+        &permit.owner,
+        permit.expires_at.unwrap()
+    ));
 }
 
 #[tokio::test]

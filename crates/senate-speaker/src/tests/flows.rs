@@ -1242,10 +1242,7 @@ async fn chaired_by(hub: &MemoryHub, chair: &senate_core::SenatorName) {
     hub.append(
         NewEvent::new(refund(), Kind::Note, Address::Committee, "chair").with_meta(
             senate_core::ChairPayload::META_KEY,
-            senate_core::ChairPayload {
-                senator: chair.clone(),
-            }
-            .value(),
+            senate_core::ChairPayload::new(chair.clone()).value(),
         ),
     )
     .await

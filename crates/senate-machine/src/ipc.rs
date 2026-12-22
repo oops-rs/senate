@@ -344,6 +344,13 @@ pub enum RemoteSpawnCaller {
     A2aSecretary(SenatorName),
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChairRelay {
+    pub committee: CommitteeId,
+    pub chair: SenatorName,
+    pub appointment: EventId,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionSelector {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1771,8 +1778,21 @@ pub struct PersonalLine {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ChairReview {
+    #[serde(default)]
+    pub pending: bool,
+    pub enabled: bool,
+    pub chairs: Vec<senate_core::api::ChairInfo>,
+    pub joints: Vec<senate_core::joint::JointInfo>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub enum PersonalRequest {
+    Chairs,
+    EnableChairs {
+        reviewed: ChairReview,
+    },
     Issue {
         lines: Vec<PersonalLine>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -2891,6 +2911,15 @@ pub enum Request {
     ChairLedger {
         session: SessionSelector,
     },
+    /// Answer one pending permission prompt from an appointed worker.
+    ChairPrompt {
+        /// Only accepted between authenticated nodes.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        relay: Option<Box<ChairRelay>>,
+        session: SessionSelector,
+        seq: Seq,
+        allow: bool,
+    },
     /// The chair routes an item to one member.
     ChairRoute {
         session: SessionSelector,
@@ -3780,6 +3809,18 @@ pub struct ChairDocketReply {
     pub checkpoints: Vec<senate_core::CheckpointRecord>,
 }
 
+/// Current chair and active term for status. Omit both new fields when disabled.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChairStatus {
+    pub committee: CommitteeId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chair: Option<SenatorName>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub appointed_authority: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub appointment: Option<senate_core::Appointment>,
+}
+
 /// The Speaker's office, the chairs and the child Senates, as `senate
 /// status` shows them.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -3793,7 +3834,7 @@ pub struct RolesReply {
     pub present: Vec<SenatorName>,
     /// Each committee's chair.
     #[serde(default)]
-    pub chairs: Vec<senate_core::api::ChairInfo>,
+    pub chairs: Vec<ChairStatus>,
     #[serde(default)]
     pub children: Vec<senate_core::api::ChildSenate>,
     /// The Senate above, when this machine's Senate is a child of it: its
@@ -4031,10 +4072,68 @@ pub struct SessionIdentity {
     pub seat_duty_policy: senate_core::SeatDutyPolicy,
 }
 
+/// Additional governance facts alongside the kernel brief. Old readers
+/// ignore this field and old replies still decode.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CommitteeBrief {
+    #[serde(flatten)]
+    pub brief: senate_core::Brief,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chair_authority: Option<senate_core::api::ChairInfo>,
+}
+
+pub fn chair_authority(info: &senate_core::api::ChairInfo, locale: senate_core::Locale) -> String {
+    term_description(info.appointment(), locale)
+}
+pub fn term_description(
+    term: Option<&senate_core::Appointment>,
+    locale: senate_core::Locale,
+) -> String {
+    if let Some(term) = term {
+        if matches!(
+            &term.basis,
+            senate_core::AppointmentBasis::Speaker {
+                unverified: true,
+                ..
+            }
+        ) {
+            return locale.pick(
+                format!(
+                    "{} 由 {} 于 #{} 任命，未验证本人在场，可批准本委员会工作。",
+                    term.chair, term.by, term.since
+                ),
+                format!(
+                    "{} can approve work here, appointed without a human check by {} at #{}.",
+                    term.chair, term.by, term.since
+                ),
+            );
+        }
+        locale.pick(
+            format!(
+                "{} 由 {} 于 #{} 任命，可批准本委员会工作。",
+                term.chair, term.by, term.since
+            ),
+            format!(
+                "{} can approve work here, appointed by {} at #{}.",
+                term.chair, term.by, term.since
+            ),
+        )
+    } else {
+        locale
+            .pick(
+                "目前没有可批准工作的主席。",
+                "No chair can approve work here.",
+            )
+            .to_owned()
+    }
+}
+
 /// Reply to `whoami`: the session's verified identity plus its role-scoped
 /// capabilities derived from [`crate::capabilities::CAPABILITIES`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WhoamiReply {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub chair_authority: Vec<senate_core::api::ChairInfo>,
     #[serde(flatten)]
     pub identity: SessionIdentity,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -5431,11 +5530,44 @@ fn should_request_proof(
     required || kind != crate::mac_scope::ProofKind::Operator || !known_agent
 }
 
+pub(crate) const OLD_CHAIR_READER: &str =
+    "Upgrade this client to read appointed chair work / 请升级客户端以读取主席派工";
+pub(crate) const READER_FIELD: &str = ",\"reads_appointed_requests\":true}";
+
 /// Encode a request, with a one-time macOS scope proof for person operations.
 /// A request the daemon only serves with a proof of its caller is not sent
 /// without one: the error says at which stage the proof failed.
 pub async fn request_line(socket: &Path, request: &Request) -> Result<Vec<u8>, ClientError> {
-    let body = serde_json::to_vec(request).map_err(|e| ClientError::Protocol(e.to_string()))?;
+    // Older personal requests use a strict, flattened schema.
+    request_line_with_reader(
+        socket,
+        request,
+        !matches!(
+            request,
+            Request::Personal(
+                PersonalRequest::View
+                    | PersonalRequest::Issue { .. }
+                    | PersonalRequest::Resume { .. }
+                    | PersonalRequest::Revoke { .. }
+            )
+        ),
+    )
+    .await
+}
+
+async fn request_line_with_reader(
+    socket: &Path,
+    request: &Request,
+    mark: bool,
+) -> Result<Vec<u8>, ClientError> {
+    let mut body = serde_json::to_vec(request).map_err(|e| ClientError::Protocol(e.to_string()))?;
+    // The proof covers the capability as well as the operation. Personal's
+    // strict inner schema is decoded after removing this transport field.
+    debug_assert_eq!(body.last(), Some(&b'}'));
+    if mark {
+        body.pop();
+        body.extend_from_slice(READER_FIELD.as_bytes());
+    }
     let mut frame = Vec::new();
     #[cfg(feature = "fake-proofs")]
     if fake_proofs::on() {
@@ -5522,6 +5654,7 @@ pub mod fake_proofs {
 
 /// One connection to the daemon.
 pub struct IpcClient {
+    reader_required: bool,
     socket: PathBuf,
     reader: BufReader<OwnedReadHalf>,
     writer: OwnedWriteHalf,
@@ -5546,6 +5679,7 @@ impl IpcClient {
     pub(crate) fn from_stream(path: &Path, stream: crate::local::Stream) -> Self {
         let (r, w) = stream.into_split();
         Self {
+            reader_required: false,
             socket: path.to_path_buf(),
             reader: BufReader::new(r),
             writer: w,
@@ -5568,10 +5702,31 @@ impl IpcClient {
         written: &mut bool,
     ) -> Result<T, ClientError> {
         let exchange = async {
-            let line = request_line(&self.socket, request).await?;
+            // Ordinary calls keep their original frame until this daemon
+            // asks for the reader capability. Enabling checks its own readers.
+            let marked = self.reader_required
+                || matches!(
+                    request,
+                    Request::Personal(PersonalRequest::EnableChairs { .. })
+                        | Request::Join { .. }
+                        | Request::JoinAs { .. }
+                );
+            let line = request_line_with_reader(&self.socket, request, marked).await?;
             self.writer.write_all(&line).await?;
             *written = true;
-            self.read_reply().await
+            let result = self.read_reply().await;
+            // Only the reader gate's pre-dispatch refusal is safe to retry.
+            if !marked
+                && matches!(&result,Err(ClientError::Remote(e)) if e.code==codes::BAD_REQUEST && e.message==OLD_CHAIR_READER)
+            {
+                *written = false;
+                self.reader_required = true;
+                let marked = request_line_with_reader(&self.socket, request, true).await?;
+                self.writer.write_all(&marked).await?;
+                *written = true;
+                return self.read_reply().await;
+            }
+            result
         };
         let result = tokio::time::timeout(timeout, exchange)
             .await

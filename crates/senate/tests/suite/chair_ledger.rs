@@ -35,10 +35,7 @@ fn appoint(h: &Harness, agent: &str) {
     h.server.append(
         NewEvent::new(committee(), Kind::Note, Address::Committee, "chair set").with_meta(
             meta::CHAIR,
-            senate_core::chair::ChairPayload {
-                senator: path(agent),
-            }
-            .value(),
+            senate_core::chair::ChairPayload::new(path(agent)).value(),
         ),
     );
 }

@@ -85,6 +85,8 @@ struct Nodes {
 
 /// The compute nodes connected to this control plane.
 pub(crate) struct MachineRegistry {
+    pub(super) require_appointed: AtomicBool,
+    pub(super) legacy_clients: std::sync::atomic::AtomicUsize,
     local: String,
     watch: broadcast::Sender<WatchEvent>,
     state: Mutex<Nodes>,
@@ -183,6 +185,8 @@ impl MachineRegistry {
             local,
             watch,
             state: Mutex::new(Nodes::default()),
+            require_appointed: AtomicBool::new(false),
+            legacy_clients: Default::default(),
             next: AtomicU64::new(1),
             #[cfg(test)]
             listings_read: AtomicU64::new(0),
@@ -209,6 +213,10 @@ impl MachineRegistry {
             .last_reader
             .retain(|id, _| devices.iter().any(|d| d.id == *id));
         for (name, node) in &state.nodes {
+            if self.require_appointed.load(Ordering::SeqCst) && !node.hello.reads_appointed_requests
+            {
+                return Err(format!("node {name}: {}", ipc::OLD_CHAIR_READER));
+            }
             if !node.hello.reads_personal_requests {
                 return Err(format!(
                     "node {name} has not announced personal request support"
@@ -313,6 +321,7 @@ impl MachineRegistry {
             os,
             arch,
             version,
+            reads_appointed_requests,
             reads_personal_requests,
             profiles,
             trusted_repos,
@@ -347,6 +356,10 @@ impl MachineRegistry {
         }
         let kick = Arc::new(Notify::new());
         let mut state = lock(&self.state);
+        if self.require_appointed.load(Ordering::SeqCst) && !reads_appointed_requests {
+            tracing::warn!(node = name, "{}", ipc::OLD_CHAIR_READER);
+            return None;
+        }
         if let Some(previous) = state.nodes.get(name) {
             if previous.device_id != device_id {
                 return None;
@@ -374,6 +387,7 @@ impl MachineRegistry {
                     os,
                     arch,
                     version,
+                    reads_appointed_requests,
                     reads_personal_requests,
                     profiles,
                     trusted_repos,
@@ -1080,6 +1094,48 @@ impl Front {
     /// every machine: the machines, every machine's sessions, a spawn on
     /// another machine, a request about a session the node does not have.
     /// `Err` refuses it.
+    /// A chair on another machine answers a prompt.
+    async fn node_chair_prompt(
+        &self,
+        node: &str,
+        session: SessionSelector,
+        proof: ipc::ChairRelay,
+        seq: Seq,
+        allow: bool,
+    ) -> Result<Reply, String> {
+        // Re-resolve on the authenticated originating machine. No
+        // assertion in a node request alone identifies a live chair.
+        let check = self
+            .machines
+            .call_node(
+                node,
+                Request::ChairPrompt {
+                    session,
+                    seq,
+                    allow,
+                    relay: None,
+                },
+                (false, true),
+                CALL_TIMEOUT,
+            )
+            .await
+            .map_err(|e| e.message)?;
+        if !check.ok
+            || check
+                .result
+                .and_then(|v| serde_json::from_value::<ipc::ChairRelay>(v).ok())
+                .as_ref()
+                != Some(&proof)
+        {
+            return Err("Chair session or appointment changed".into());
+        }
+        Ok(
+            on_heap(|| self.deliver_chair_prompt(self.primary(), proof, seq, allow))
+                .await
+                .unwrap_or_else(Reply::err),
+        )
+    }
+
     pub(crate) async fn node_up_call_from(
         self: &Arc<Self>,
         node: &str,
@@ -1106,7 +1162,7 @@ impl Front {
             if self.hub.is_some() || caller_is_agent || node == self.machines.local() {
                 return Err("invalid appointment origin".into());
             }
-            return Ok(self.person_appointment(decision, user_verified, node).await);
+            return Ok(on_heap(|| self.person_appointment(decision, user_verified, node)).await);
         }
         if let Request::AppointmentRelay {
             session_id,
@@ -1117,12 +1173,10 @@ impl Front {
             if self.hub.is_some() || !caller_is_agent || node == self.machines.local() {
                 return Err("invalid appointment origin".into());
             }
-            return Ok(Box::pin(self.primary().node_appointment(
-                node,
-                session_id,
-                incarnation,
-                action,
-            ))
+            return Ok(on_heap(|| {
+                self.primary()
+                    .node_appointment(node, session_id, incarnation, action)
+            })
             .await);
         }
         if matches!(
@@ -1133,6 +1187,35 @@ impl Front {
                 return Err("invalid handover origin".into());
             }
             return Ok(self.outside_at(node, request).await);
+        }
+        if let Request::ChairPrompt {
+            session,
+            seq,
+            allow,
+            relay: Some(proof),
+        } = request
+        {
+            if !caller_is_agent
+                || user_verified
+                || self.hub.is_some()
+                || session == SessionSelector::default()
+            {
+                return Err("Invalid chair relay".into());
+            }
+            return on_heap(|| self.node_chair_prompt(node, session, *proof, seq, allow)).await;
+        }
+        if let Request::SetChair { session, .. } = &request {
+            if caller_is_agent
+                || session != &SessionSelector::default()
+                || (!user_verified && self.user_presence_auth)
+                || self.hub.is_some()
+            {
+                return Err("Speaker confirmation required on the control plane".into());
+            }
+            return self
+                .confirmed_chair_action(user_verified, &request)
+                .await
+                .ok_or_else(|| "Chair authority is off".into());
         }
         let admitted = match &request {
             Request::Machines | Request::Sessions | Request::Spawn { .. } => true,
@@ -1223,7 +1306,16 @@ impl Front {
                     if caller_is_agent {
                         Box::pin(self.primary().dispatch(request)).await
                     } else {
-                        Box::pin(self.dispatch_authorized(request)).await
+                        if self.chair_confirmation_needed(&request)
+                            && self.user_presence_auth
+                            && !user_verified
+                        {
+                            return Reply::err(IpcError::new(
+                                codes::NOT_A_PERSON,
+                                "Confirm the chair appointment / 请确认主席任命",
+                            ));
+                        }
+                        on_heap(|| self.dispatch_confirmed_host(request, user_verified)).await
                     }
                 }
                 request => Box::pin(self.dispatch_authorized(request)).await,

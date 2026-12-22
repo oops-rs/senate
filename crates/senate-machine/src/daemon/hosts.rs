@@ -231,6 +231,7 @@ async fn stop_child(child: &mut Child) -> Result<(), IpcError> {
 /// alias, where it runs, with which model, and the host limit it counts
 /// against.
 pub(super) struct HostLaunch<'a> {
+    pub(super) appointment: Option<EventId>,
     pub(super) runtime: HostedRuntime,
     pub(super) committee: CommitteeId,
     pub(super) alias: Option<SenatorName>,
@@ -982,6 +983,7 @@ impl Shared {
     pub(super) async fn on_restore_with<Fut>(
         &self,
         target: RestoreTarget,
+        caller_term: Option<&EventId>,
         person: bool,
         model: HostedModel,
         limit: Option<usize>,
@@ -1065,9 +1067,13 @@ impl Shared {
             tokio::task::spawn_blocking(move || restore_trust(recorded, person, &cwd))
                 .await
                 .map_err(IpcError::internal)?;
+        // Provenance belongs to the worker. Only the caller's live term
+        // constrains a restore. Person and authorized delivery have none.
+        let appointment = caller_term.cloned();
         on_heap(|| {
             self.launch_host(
                 HostLaunch {
+                    appointment,
                     runtime: target.runtime,
                     committee: target.committee,
                     alias: None,
@@ -1451,6 +1457,7 @@ impl Shared {
         Fut: std::future::Future<Output = Result<(), IpcError>> + Send,
     {
         let HostLaunch {
+            appointment,
             runtime,
             committee,
             alias,
@@ -1627,6 +1634,11 @@ impl Shared {
                         "hosted Codex uses its own app-server; codex.listen applies to native sessions"
                     );
                 }
+                // A dedicated backend starts its own process. Release the
+                // guard before catalogue reads and recheck at thread start.
+                let _guard = self
+                    .check_appointment(&committee, appointment.as_ref())
+                    .await?;
                 Some(
                     host::codex_backend::Unpublished::start(
                         &self.config,
@@ -1730,6 +1742,9 @@ impl Shared {
                             if delay_ms > 0 {
                                 tokio::time::sleep(Duration::from_millis(delay_ms)).await;
                             }
+                            let _guard = self
+                                .check_appointment(&committee, appointment.as_ref())
+                                .await?;
                             // The first load of the thread: it takes the
                             // review mode's settings with it.
                             match tokio::time::timeout(
@@ -1789,6 +1804,9 @@ impl Shared {
                     }
                     id
                 } else {
+                    let guard = self
+                        .check_appointment(&committee, appointment.as_ref())
+                        .await?;
                     if let Some(attempt) = attempt.as_deref_mut() {
                         attempt.begin_launch(&self.store)?;
                     }
@@ -1801,6 +1819,7 @@ impl Shared {
                         IpcError::new(codes::SERVER, "timed out creating the Codex thread")
                     })?
                     .map_err(IpcError::internal)?;
+                    drop(guard);
                     fallbacks.extend(warning);
                     let seeded =
                         tokio::time::timeout(CODEX_PUSH_TIMEOUT, server.seed_hosted_thread(&id))
@@ -1893,6 +1912,7 @@ impl Shared {
             facts.committee_file.as_deref(),
             self.convention.as_ref(),
         );
+
         let mut start_terminal = |cwd: &Path| {
             // A standing order's confined run gets no outbound credentials.
             let confined = self.confines_launch(cwd).then(|| self.empty_gh_config());
@@ -1934,8 +1954,10 @@ impl Shared {
             if unnamed {
                 // A new agy names its conversation only once it runs: start
                 // it, then wait for verified conversation evidence.
+                let guard=self.check_appointment(&committee,appointment.as_ref()).await?;
                 let (child, errors) = start_terminal(&cwd)?;
                 let (ready, ack) = await_ready(child, errors).await?;
+                drop(guard);
                 process = Some(ready);
                 publication = Some(ack);
                 // Keep the hook live throughout the original deadline. A
@@ -1987,8 +2009,10 @@ impl Shared {
                 Some((generation, (delivered, reported)))
             };
             if !unnamed {
+                let guard=self.check_appointment(&committee,appointment.as_ref()).await?;
                 let (child, errors) = start_terminal(&cwd)?;
                 let (ready, ack) = await_ready(child, errors).await?;
+                drop(guard);
                 process = Some(ready);
                 publication = Some(ack);
                 if runtime == HostedRuntime::Acp {
@@ -2078,7 +2102,7 @@ impl Shared {
                 None => None,
             };
             self.store
-                .register_hosted_session(&SessionUpsert {
+                .register_hosted_launch(&SessionUpsert {
                         session_id: session_id.clone(),
                         cwd,
                         git_root: facts.toplevel,
@@ -2092,7 +2116,7 @@ impl Shared {
                         runtime: session_runtime,
                         agent: reply.senator.clone(),
                         agent_source: AgentSource::Session,
-                    }, &id, &reply.committee, crate::state::HostedRegistration { cursor: cursor.map(|(_, seqs)| seqs), model: &recorded_model, review_mode, private_codex: codex_backend.is_some(), project })
+                    }, &id, &reply.committee, crate::state::HostedRegistration { cursor: cursor.map(|(_, seqs)| seqs), model: &recorded_model, review_mode, private_codex: codex_backend.is_some(), project }, if restoring { None } else { appointment.as_ref() })
                 .map_err(internal)?;
             if !restoring {
                 staged = Some(cursor.is_some());

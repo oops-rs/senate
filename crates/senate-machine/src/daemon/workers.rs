@@ -39,7 +39,7 @@ impl RestoreCause<'_> {
 pub(super) struct Restore {
     id: String,
     selector: SessionSelector,
-    term: Option<(SenatorName, Option<EventId>)>,
+    term: host_policy::ChairTerm,
     agent: SenatorName,
     session: String,
     incarnation: u64,
@@ -130,6 +130,17 @@ pub(super) struct Entry {
     pub position: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub link: Option<Link>,
+}
+
+impl Entry {
+    /// The senator who asked, from the actor's text form.
+    pub(super) fn asker(&self) -> Option<SenatorName> {
+        self.actor
+            .strip_prefix("[senator::")?
+            .strip_suffix(']')?
+            .parse()
+            .ok()
+    }
 }
 
 #[derive(Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -1025,7 +1036,7 @@ impl Shared {
             None
         };
         if let Some(saved) = retry
-            && (saved.term != auth.term
+            && (saved.term != auth.term()
                 || session.session_id != saved.session
                 || session.incarnation != saved.incarnation)
         {
@@ -1063,7 +1074,7 @@ impl Shared {
             let intent = Restore {
                 id: id.clone(),
                 selector: selector.clone(),
-                term: auth.term.clone(),
+                term: auth.term(),
                 agent: session.agent.clone(),
                 session: session.session_id.clone(),
                 incarnation: session.incarnation,
@@ -1280,7 +1291,7 @@ mod tests {
         );
         drop(held);
         // Freeze a caller retry between begin_launch and record_created.
-        let guard = s.spawn_attempts.lock().await;
+        let guard = s.spawn_attempts.enter(&id).await;
         let _permit = s
             .reserve_worker(&c, &id, actor.clone(), Source::Queued)
             .await?;
@@ -1571,7 +1582,7 @@ mod tests {
         );
         drop(held);
         // Freeze a caller retry between begin_launch and record_created.
-        let guard = s.spawn_attempts.lock().await;
+        let guard = s.spawn_attempts.enter(&id).await;
         let _permit = s
             .reserve_worker(&c, &id, actor.clone(), Source::Queued)
             .await?;

@@ -531,6 +531,7 @@ impl Shared {
             } => wrap(on_heap(|| self.on_set_chair(&session, committee, senator, None)).await),
             Request::ChairDocket { session } => wrap(on_heap(|| self.on_chair_docket(&session)).await),
             Request::ChairLedger { session } => wrap(on_heap(|| self.on_chair_ledger(&session)).await),
+            Request::ChairPrompt {..} => Reply::err(IpcError::bad_request("Chair prompt requires a verified local session")),
             Request::ChairRoute {
                 session,
                 seq,
@@ -1257,7 +1258,10 @@ pub(super) async fn serve_connection(
                 #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
                 let (line, person_peer, session_peer, signed_app, remote_operator) =
                     (line.as_str(), peer, peer, false, false);
-                let mut decoded = serde_json::from_str::<Request>(line);
+                let current = line.trim_end().strip_suffix(ipc::READER_FIELD);
+                let _legacy = current.is_none().then(|| shared.legacy_reader());
+                let body = current.map(|prefix| format!("{prefix}}}"));
+                let mut decoded = serde_json::from_str::<Request>(body.as_deref().unwrap_or(line));
                 #[cfg(target_os = "macos")]
                 let person_peer = if decoded
                     .as_ref()
@@ -1364,6 +1368,7 @@ pub(super) async fn serve_connection(
                 match decoded {
                     Ok(Request::Appointment {..} | Request::AppointmentDesk {..} | Request::AppointmentRelay { .. } | Request::AppointmentProbe { .. }) if !shared.primary().appointments.enabled() =>
                         (Reply::err(appointments::unavailable(shared.primary().locale)),false),
+                    Ok(_) if current.is_none() && shared.requires_appointed_reader() => (Reply::err(IpcError::bad_request(ipc::OLD_CHAIR_READER)),false),
                     Ok(_) if counted && shared.update.restarting() => {
                         (Reply::err(super::update::restarting_refusal()), false)
                     }
@@ -1424,7 +1429,7 @@ pub(super) async fn serve_connection(
                         (reply, false)
                     }
                     Ok(request)
-                        if crate::app_confirmation::required(&request)
+                        if (crate::app_confirmation::required(&request)||shared.chair_confirmation_needed(&request))
                             && !approval_guard::advisory_host_action(&request)
                             && (!fixture
                                 || crate::app_confirmation::fixture_requires_confirmation(

@@ -375,7 +375,7 @@ pub(super) fn run_brief(
     let l = cli_locale();
     let rt = runtime(false)?;
     let committee = rt.block_on(committee_here(committee))?;
-    let brief: senate_core::Brief = rt.block_on(daemon_call(
+    let brief: crate::ipc::CommitteeBrief = rt.block_on(daemon_call(
         &paths,
         &Request::Brief {
             session: SessionSelector::default(),
@@ -385,8 +385,11 @@ pub(super) fn run_brief(
     if json {
         return print_json(&brief);
     }
+    if let Some(info) = &brief.chair_authority {
+        output.print(&format!("{}\n", crate::ipc::chair_authority(info, l)));
+    }
     output.print(&brief_text(
-        &brief,
+        &brief.brief,
         super::cli_agenda::office_agendas(&paths, &committee).as_ref(),
         l,
     ));

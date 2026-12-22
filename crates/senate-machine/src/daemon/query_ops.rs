@@ -761,12 +761,21 @@ impl Shared {
         &self,
         selector: &SessionSelector,
         committee: Option<CommitteeId>,
-    ) -> Result<Brief, IpcError> {
+    ) -> Result<ipc::CommitteeBrief, IpcError> {
         let committee = self.target(selector, committee)?;
-        self.api_for(selector)
+        let brief = self
+            .api_for(selector)
             .brief(&committee)
             .await
-            .map_err(server_error)
+            .map_err(server_error)?;
+        Ok(ipc::CommitteeBrief {
+            brief,
+            chair_authority: if self.machines.require_appointed.load(Ordering::SeqCst) {
+                Some(self.verified_chair_info(&committee).await?)
+            } else {
+                None
+            },
+        })
     }
 
     fn conference_actor(&self, selector: &SessionSelector) -> Result<Address, IpcError> {

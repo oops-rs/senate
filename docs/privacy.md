@@ -251,3 +251,11 @@ committee log. See [worker limits](setup.md#committee-worker-limits).
 - The machine daemon's socket, session records, cursors and logs under `~/.senate`.
 - The hooks and MCP server run the local `senate` binary and talk only to the local daemon. Hosted Claude Code, native agy and dedicated Codex receive these at launch. For agy, temporary files under `.senate/runtime/agy/` contain the executable and Senate home paths. Remove optional global registrations with [`senate setup uninstall`](setup.md#uninstall).
 - The macOS app's Scenes and Observe views read the daemon over loopback only.
+
+## Chair appointment compatibility
+
+[Chair appointments](chair-authority.md) use existing local IPC, paired app
+sessions and compute node connections. Readers declare support for appointed
+requests. Node API connections use protocol 14 for this capability. The
+review and worker bindings stay in local state. The committee log records
+appointments, assignment terms and prompt answers. No new endpoint is used.

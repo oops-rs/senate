@@ -2824,13 +2824,16 @@ mod tests {
                     },
                 };
                 event.meta.insert(meta::EXECUTION_AUTH.into(), auth.value());
-                *lock(&api.delegation) = Some(senate_core::DelegationPermit {
-                    event_id: event.id.clone(),
-                    grant_id,
-                    seat: seat.clone(),
-                    owner: auth.authorized_by,
-                    expires_at: chrono::Utc::now() + chrono::Duration::hours(1),
-                });
+                *lock(&api.delegation) = Some(
+                    serde_json::from_value::<senate_core::DelegationPermit>(serde_json::json!({
+                        "event_id": event.id.clone(),
+                        "grant_id": grant_id,
+                        "seat": seat.clone(),
+                        "owner": auth.authorized_by,
+                        "expires_at": chrono::Utc::now() + chrono::Duration::hours(1)
+                    }))
+                    .expect("valid fixture"),
+                );
                 event
             }
             Delivery::SeatGrant => collab,

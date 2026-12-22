@@ -1178,6 +1178,7 @@ fn join_status_line(
 fn senate_join_ends_with_the_seats_status_line() {
     let c = CommitteeId::new("refund-v2").unwrap();
     let reply = |alias: Option<&str>, seat| ipc::WhoamiReply {
+        chair_authority: vec![],
         identity: ipc::SessionIdentity {
             caller: ipc::CallerSession {
                 session_id: "s-1".into(),

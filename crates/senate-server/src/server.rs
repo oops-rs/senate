@@ -270,14 +270,16 @@ impl ServerBuilder {
         } = hosted;
         let observer = Arc::new(observer);
         let personal = local.clone().map(|identity| {
-            crate::Personal::new(
+            let mut desk = crate::Personal::new(
                 ops.clone(),
                 identity,
                 store.clone(),
                 personal,
                 reader_blocker,
                 observer.clone(),
-            )
+            );
+            desk.governance = admin.clone();
+            desk
         });
         let dispatched = match &personal {
             Some(desk) => desk.load_known().await,

@@ -181,21 +181,13 @@ pub(crate) fn request(
             && (ExecutionAuthPayload::grant_of(e).is_some()
                 || e.meta.contains_key(meta::EXECUTION_REFUSED))
     });
-    let (state, decided) = if root.meta.contains_key(meta::EXECUTION_AUTH) {
+    let (state, decided) = if let Some(auth) = ExecutionAuthPayload::of(root) {
         let state = if revoked(root, parent_events) || personal_ended(root, events) {
             ExecutionState::Revoked
         } else {
             ExecutionState::Authorized
         };
-        let badge = ExecutionAuthPayload::of(root).map_or_else(
-            || {
-                locale
-                    .pick("经父请求授权", "authorized through its parent")
-                    .to_string()
-            },
-            |auth| auth.badge(locale),
-        );
-        (state, Some(badge))
+        (state, Some(auth.badge(locale)))
     } else if let Some(e) = decision {
         let state = if e.meta.contains_key(meta::EXECUTION_REFUSED) {
             ExecutionState::Refused
@@ -609,13 +601,22 @@ mod tests {
             state(&[root.clone(), forged]),
             Some(ExecutionState::Pending)
         );
-        // An authorization this build cannot read is still one.
+        // Preserve unknown stamps for display without authorizing work.
         let mut carried = root;
         carried.meta.insert(
             meta::EXECUTION_AUTH.into(),
-            serde_json::json!({ "mode": { "kind": "from-the-future" } }),
+            serde_json::json!({ "authorized_by":"alice","mode": { "kind": "from-the-future" } }),
         );
-        assert_eq!(state(&[carried]), Some(ExecutionState::Authorized));
+        assert_eq!(
+            state(std::slice::from_ref(&carried)),
+            Some(ExecutionState::Pending)
+        );
+        assert_eq!(
+            crate::reads::thread_event(&carried, None, Locale::En)
+                .execution_auth_mode
+                .as_deref(),
+            Some("unknown")
+        );
     }
 
     #[test]
@@ -641,7 +642,7 @@ mod tests {
 
         root.meta.insert(
             meta::EXECUTION_AUTH.into(),
-            serde_json::json!({ "authorized_by": "alice", "mode": { "kind": "delegated", "grant_id": "g1" } }),
+            serde_json::json!({ "authorized_by": "alice", "mode": { "kind": "delegated","parent":7,"slot":0,"worker":"codex","command_id":senate_core::EventId::new(), "grant_id": "01ARZ3NDEKTSV4RRFFQ69G5FAV" } }),
         );
         let reply = ThreadReply {
             committee: root.committee.clone(),
@@ -650,9 +651,10 @@ mod tests {
         };
         assert_eq!(parent_to_check(&reply), Some(Seq(7)));
         let mut revocation = event(9, Kind::Note, &[]);
-        revocation
-            .meta
-            .insert(DELEGATION_REVOKED.into(), serde_json::json!("g1"));
+        revocation.meta.insert(
+            DELEGATION_REVOKED.into(),
+            serde_json::json!("01ARZ3NDEKTSV4RRFFQ69G5FAV"),
+        );
         let other = {
             let mut e = revocation.clone();
             e.meta

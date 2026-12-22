@@ -35,8 +35,8 @@ pub fn render_terminal(
         0,
     );
     let chair_label = l.pick("主席", "Chair");
-    let chair_name = |info: &senate_core::api::ChairInfo| {
-        info.chair.as_ref().map_or_else(
+    let chair_name = |info: &crate::ipc::ChairStatus| {
+        let mut name = info.chair.as_ref().map_or_else(
             || l.pick("暂无", "none").to_owned(),
             |chair| {
                 if full_ids {
@@ -45,7 +45,12 @@ pub fn render_terminal(
                     view.display(chair, Some(&info.committee), false)
                 }
             },
-        )
+        );
+        if info.appointed_authority {
+            name.push_str(" · ");
+            name.push_str(&crate::ipc::term_description(info.appointment.as_ref(), l));
+        }
+        name
     };
     if let Some(committee) = scope {
         let chair = roles

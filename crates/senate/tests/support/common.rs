@@ -675,11 +675,13 @@ async fn set_chair(
     }
     inner.chair = Some((request.senator.clone(), true));
     drop(inner);
-    Json(senate_core::api::ChairInfo {
-        committee,
-        chair: Some(request.senator),
-        source: None,
-    })
+    Json(
+        serde_json::from_value::<senate_core::api::ChairInfo>(serde_json::json!({
+            "committee": committee,
+            "chair": Some(request.senator)
+        }))
+        .expect("valid fixture"),
+    )
     .into_response()
 }
 
@@ -727,6 +729,7 @@ async fn me(State(st): St, headers: HeaderMap) -> Response {
         Ok(h) => {
             let inner = st.inner.lock().unwrap();
             Json(Me {
+                appointed_authority: false,
                 seat_duty_policy: Default::default(),
                 managed_senators: vec![],
                 private: vec![],
@@ -1356,11 +1359,13 @@ async fn chair(State(st): St, UrlPath(committee): UrlPath<String>, headers: Head
     }
     let inner = st.inner.lock().unwrap();
     // As the server: no chair is `chair: null`, not an error.
-    Json(senate_core::api::ChairInfo {
-        committee: CommitteeId::new(committee).unwrap(),
-        chair: inner.chair.as_ref().map(|(chair, _)| chair.clone()),
-        source: None,
-    })
+    Json(
+        serde_json::from_value::<senate_core::api::ChairInfo>(serde_json::json!({
+            "committee": CommitteeId::new(committee).unwrap(),
+            "chair": inner.chair.as_ref().map(|(chair, _)| chair.clone())
+        }))
+        .expect("valid fixture"),
+    )
     .into_response()
 }
 

@@ -568,7 +568,10 @@ pub(crate) fn thread_event(e: &Event, me: Option<&Address>, locale: Locale) -> T
         .as_ref()
         .and_then(|c| c.execution_auth.as_ref())
         .cloned()
-        .or_else(|| senate_core::ExecutionAuthPayload::of(e));
+        // Display even an unknown stamp. Execution decisions use Payload::of.
+        .or_else(|| {
+            serde_json::from_value(e.meta.get(senate_core::meta::EXECUTION_AUTH)?.clone()).ok()
+        });
     let (by, via) = if let Some(c) = carried {
         (c.author.clone(), Some(c.line(locale)))
     } else if let Some((author, via)) = committee_origin {

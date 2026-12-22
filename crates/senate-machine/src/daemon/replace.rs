@@ -226,6 +226,15 @@ impl Shared {
             None => self.begin_replacement(name, prompt, successor).await?,
         };
         auth.check_target(&record.committee, false)?;
+        if record.chair
+            && self.machines.require_appointed.load(Ordering::SeqCst)
+            && !auth.confirmed_speaker()
+        {
+            return Err(IpcError::new(
+                codes::NOT_A_PERSON,
+                "Confirm the successor as chair / 请确认继任主席",
+            ));
+        }
         {
             let _gate = self.sleep_gates.enter(&record.old).await;
             if self
@@ -525,13 +534,9 @@ impl Shared {
                         .into());
                 }
                 let new = record.new_seat()?.senator.clone();
-                self.on_set_chair(
-                    &SessionSelector::default(),
-                    Some(record.committee.clone()),
-                    new.clone(),
-                    auth.acted_by.as_ref(),
-                )
-                .await?;
+                let id = self.id_for(record, "chair".into())?;
+                self.name_hosted_chair(auth, &record.committee, &new, id)
+                    .await?;
                 Ok(Address::senator(&new).in_text())
             }
             ReplaceStep::Handover => self.replace_handover(record, auth).await,
@@ -581,6 +586,7 @@ impl Shared {
                     duty: None,
                     keep_alias: false,
                 };
+                let _guard = self.chair_change(&record.committee).await;
                 timed(self.api.set_committee_seat(&record.committee, &request)).await?;
                 self.forget_aliases();
                 self.seed_chair(&record.committee).await;
@@ -1318,6 +1324,32 @@ mod tests {
 
     /// A record as a daemon before `--runtime` and `--with` wrote it,
     /// partway: spawned, alias moved.
+    #[tokio::test]
+    async fn appointed_replacement_records_the_check() -> anyhow::Result<()> {
+        use crate::daemon::appointed_tests::{check_presence, enable, rig};
+        for verified in [true, false] {
+            let home = tempfile::tempdir()?;
+            let (server, front) = rig(home.path(), Arc::new(senate_log::MemoryStore::new())).await;
+            enable(&front).await;
+            let shared = front.primary();
+            let auth = shared
+                .authorize_host_action(&SessionSelector::default())
+                .await?;
+            let mut record = older_record();
+            record.committee = "studio".parse()?;
+            record.new.as_mut().unwrap().senator = "next".parse()?;
+            crate::daemon::personal_readers::CONFIRMED_CHAIR
+                .scope(
+                    (None, verified),
+                    Box::pin(shared.run_step(ReplaceStep::Chair, &mut record, &auth)),
+                )
+                .await?;
+            check_presence(shared, &record.committee, verified).await?;
+            server.shutdown().await?;
+        }
+        Ok(())
+    }
+
     fn older_record() -> Record {
         serde_json::from_value(serde_json::json!({
             "old": "claude-5bde5f64",

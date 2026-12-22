@@ -177,9 +177,15 @@ pub(crate) fn request_effect(request: &Request) -> RequestEffect {
 
         // A person's batch plan grants agents execution authority: on the
         // person's own confirmation only. Revoking one only takes it away.
-        Request::Personal(ipc::PersonalRequest::Issue { .. }) | Request::BatchGrant { .. } => {
-            Presence
+        // Resume only a durable, already confirmed plan. Never take new
+        // rows from this request when the pending flag is set.
+        Request::Personal(ipc::PersonalRequest::EnableChairs { reviewed }) if reviewed.pending => {
+            Operator
         }
+        Request::Personal(
+            ipc::PersonalRequest::Issue { .. } | ipc::PersonalRequest::EnableChairs { .. },
+        )
+        | Request::BatchGrant { .. } => Presence,
         Request::Personal(_) | Request::BatchRevoke { .. } => Operator,
 
         // A person's seat grant lets a collaborator (and optionally their
@@ -563,6 +569,7 @@ pub(crate) fn request_effect(request: &Request) -> RequestEffect {
         | Request::Refer { .. }
         | Request::ChairDocket { .. }
         | Request::ChairLedger { .. }
+        | Request::ChairPrompt { .. }
         | Request::ChairRoute { .. }
         | Request::ChairCover { .. }
         | Request::SecretaryCover { .. }
@@ -916,6 +923,7 @@ pub(super) fn missing_session_code(request: &Request) -> &'static str {
             | Request::Joint(ipc::JointRequest::Propose { .. })
             | Request::ChairDocket { .. }
             | Request::ChairLedger { .. }
+            | Request::ChairPrompt { .. }
             | Request::ChairRoute { .. }
             | Request::ChairCover { .. }
             | Request::ChairEscalate { .. }
@@ -980,7 +988,7 @@ pub(crate) fn always_requires_touch(request: &Request) -> bool {
             decision: ipc::DeskDecision::ForwardAndAuthorize { .. },
             ..
         } | Request::DeskApproveBatch { .. }
-            | Request::Personal(ipc::PersonalRequest::Issue { .. })
+            | Request::Personal(ipc::PersonalRequest::Issue { .. } | ipc::PersonalRequest::EnableChairs { .. })
             | Request::BatchGrant { .. }
             | Request::SeatGrant { .. }
             | Request::Authorize { .. }
@@ -1181,6 +1189,18 @@ impl Front {
             .await
         {
             Ok(()) => match request {
+                Request::Personal(ipc::PersonalRequest::Chairs) => wrap(self.chair_review().await),
+                Request::Personal(ipc::PersonalRequest::EnableChairs { reviewed })
+                    if reviewed.pending =>
+                {
+                    wrap(
+                        self.enable_chairs(
+                            &reviewed,
+                            super::personal_readers::ReviewDecision::Resume,
+                        )
+                        .await,
+                    )
+                }
                 Request::Personal(ipc::PersonalRequest::View) => wrap(self.personal_view().await),
                 Request::Personal(action) => wrap(self.personal(action).await),
                 _ => self.dispatch(request).await,
@@ -1244,6 +1264,7 @@ impl Front {
                 .dispatch_app_confirmation(
                     self.app_confirmations.accept_signed_app(request),
                     peer.session,
+                    false,
                 )
                 .await;
         }
@@ -1252,12 +1273,14 @@ impl Front {
             .and_then(|process| kernel_process::BoundProcess::capture(process.identity).ok());
         let require_touch = (answers_a_prompt(&request)
             && crate::app_confirmation::macos::approvals_require_touch(home))
-            || always_requires_touch(&request);
+            || always_requires_touch(&request)
+            || self.chair_confirmation_needed(&request);
         if peer.signed_app && !session_action && pin_change.is_none() && !require_touch {
             return self
                 .dispatch_app_confirmation(
                     self.app_confirmations.accept_signed_app(request),
                     peer.session,
+                    false,
                 )
                 .await;
         }
@@ -1327,6 +1350,17 @@ impl Front {
                 Err(error) => return Reply::err(server_error(error)),
             };
             *operation = senate_core::api::ThreadOperation::ConfirmAuthorization { preview };
+        }
+        if self.requires_appointed_reader()
+            && matches!(&request, Request::ThreadMutate{operation:senate_core::api::ThreadOperation::ConfirmAuthorization{preview},..} if preview.budget.is_some())
+        {
+            return Reply::err(IpcError::new(
+                senate_core::api::code::STATE_CHANGED,
+                locale.pick(
+                    "权限规则已变更，请重新查看授权。",
+                    "Authorization rules changed. Review the new approval.",
+                ),
+            ));
         }
         let mut reason = crate::app_confirmation::request_reason(&request, &requester, locale);
         if let Request::AppointmentDesk { decision } = &request {
@@ -1552,7 +1586,8 @@ impl Front {
                     .await,
             );
         }
-        self.dispatch_app_confirmation(approved, peer.session).await
+        self.dispatch_app_confirmation(approved, peer.session, true)
+            .await
     }
 
     #[cfg(not(target_os = "macos"))]
@@ -1584,7 +1619,10 @@ impl Front {
                 return Reply::err(error);
             }
         }
-        Box::pin(self.dispatch_authorized(request)).await
+        if let Some(reply) = self.confirmed_chair_action(false, &request).await {
+            return reply;
+        }
+        Box::pin(self.dispatch_confirmed_host(request, false)).await
     }
 
     /// A desk worker's request for an execution authorization it cannot

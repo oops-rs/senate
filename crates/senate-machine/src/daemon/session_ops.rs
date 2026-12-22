@@ -449,6 +449,7 @@ impl Shared {
         committee: &CommitteeId,
         request: &api::SetCommitteeSeat,
     ) -> Result<api::CommitteeSeatInfo, IpcError> {
+        let _guard = self.chair_change(committee).await;
         let info = self
             .api
             .set_committee_seat(committee, request)
@@ -1373,6 +1374,15 @@ impl Shared {
                 brief.is_some_and(|b| !b.groups.is_empty()),
                 self.locale,
             );
+            if let Some(info) = self.cached_chair_info(&committee)
+                && info.appointed_authority
+            {
+                line.push('\n');
+                line.push_str(&ipc::term_description(
+                    info.appointment.as_ref(),
+                    self.locale,
+                ));
+            }
             if let Some(nudge) = brief.and_then(|b| duty_nudge(b, agent, self.locale)) {
                 line.push_str("\n\n");
                 line.push_str(&nudge);

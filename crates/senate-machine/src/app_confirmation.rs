@@ -615,10 +615,15 @@ pub(crate) fn request_reason(
             format!("授权执行已转发请求 {committee} #{seq}"),
             format!("Authorize execution of forwarded request {committee} #{seq}"),
         ),
+        Request::Replace{..}|Request::ReplaceTo{..}=>locale.pick("替换会话，若原席位为主席则任命新主席".into(),"Replace the session and appoint its successor if it held the chair".into()),
         Request::DeskOpenCommittee { committee, .. } => locale.pick(
             format!("开启委员会 {committee} 并启动其主席"),
             format!("Open committee {committee} and start its chair"),
         ),
+        Request::Personal(crate::ipc::PersonalRequest::EnableChairs { reviewed }) => {
+            let names = reviewed.chairs.iter().filter(|c| c.source==Some(senate_core::chair::ChairSource::Set)).filter_map(|c| Some(format!("{} = {}",c.committee,c.chair.as_ref()?))).collect::<Vec<_>>().join(", ");
+            locale.pick(format!("启用主席权限，任命清单 [{names}]"),format!("Enable chair authority and appoint [{names}]"))
+        }
         Request::SetChair {
             committee, senator, ..
         } => match committee {
@@ -2941,6 +2946,29 @@ mod tests {
                 reason.contains(quota) && reason.contains(&deadline.to_rfc3339()),
                 "{reason}"
             );
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn appointed_preview_offers_only_one_task() {
+        let request = Request::ThreadMutate {
+            session: Default::default(),
+            committee: "test".parse().unwrap(),
+            thread: senate_core::Seq(21),
+            id: EventId::new(),
+            operation: senate_core::api::ThreadOperation::ConfirmAuthorization {
+                preview: senate_core::delegation::AuthorizationPreview {
+                    root_id: EventId::new(),
+                    budget: None,
+                },
+            },
+        };
+        for (locale, expected) in [
+            (Locale::En, "Authorize only test #21"),
+            (Locale::Zh, "仅授权执行 test #21"),
+        ] {
+            assert!(request_reason(&request, "operator", locale).contains(expected));
         }
     }
 

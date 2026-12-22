@@ -26,6 +26,11 @@ pub(super) struct Desk {
 
 #[derive(Subcommand)]
 enum Action {
+    #[command(about = super::cli_help::locale().pick("查看各委员会的主席权限。", "Review chair authority on each committee."))]
+    Chairs {
+        #[arg(long, help = super::cli_help::locale().pick("确认列出的显式指定主席并启用任命权限。","Confirm explicitly chosen chairs and enable appointments."))]
+        enable: bool,
+    },
     /// Issue or revoke scoped desk-worker credentials on this machine.
     Worker {
         #[command(subcommand)]
@@ -139,6 +144,102 @@ pub(super) fn run(args: Desk) -> anyhow::Result<()> {
     let rt = runtime(false)?;
     let action = args.action.unwrap_or(Action::List { json: false });
     let (item, decision, wanted) = match action {
+        Action::Chairs { enable } => {
+            use crate::ipc::PersonalRequest;
+            let reviewed: crate::ipc::ChairReview = rt.block_on(daemon_call(
+                &paths,
+                &Request::Personal(PersonalRequest::Chairs),
+            ))?;
+            println!(
+                "{}",
+                if reviewed.enabled {
+                    locale.pick("主席权限已启用", "Chair authority is enabled")
+                } else {
+                    locale.pick("主席权限未启用", "Chair authority is off")
+                }
+            );
+            for info in &reviewed.chairs {
+                let state = if info.appointment().is_some() {
+                    locale.pick("已任命", "appointed")
+                } else if !reviewed.enabled && info.source == Some(senate_core::ChairSource::Set) {
+                    locale.pick("待确认", "will appoint")
+                } else {
+                    locale.pick("仅协调", "coordinates only")
+                };
+                println!(
+                    "{}  {}  {state}",
+                    info.committee,
+                    info.chair
+                        .as_ref()
+                        .map(ToString::to_string)
+                        .unwrap_or_else(|| "—".into())
+                );
+                println!("  {}", crate::ipc::chair_authority(info, locale));
+                for term in info.secretaries.iter().filter(|t| t.ended.is_none()) {
+                    println!(
+                        "  {} {} · {} #{}",
+                        locale.pick("秘书", "Secretary"),
+                        term.secretary,
+                        term.by,
+                        term.since
+                    );
+                }
+            }
+            if !reviewed.joints.is_empty() {
+                println!("{}",locale.pick("有效的 Joint 协议如下。启用后协议本身不授权执行，请求由接收方获任命主席接受。","Active Joint agreements follow. Once enabled, a Joint request needs acceptance by the receiving appointed chair. The agreement alone grants no permission."));
+                for j in &reviewed.joints {
+                    let m = &j.joint.mandate;
+                    println!(
+                        "  {}  {}",
+                        m.name,
+                        m.committees
+                            .iter()
+                            .map(ToString::to_string)
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    );
+                }
+            }
+            if reviewed.pending {
+                println!(
+                    "{}",
+                    locale.pick(
+                        "已确认的清单尚未完成。用 --enable 继续。",
+                        "Confirmed list unfinished. Use --enable to resume."
+                    )
+                );
+            }
+            if enable && (!reviewed.enabled || reviewed.pending) {
+                if !reviewed.pending {
+                    println!("{}",locale.pick("输入 yes 启用主席权限并确认清单中所有待任命主席。","Type yes to enable chair authority and confirm every chair marked will appoint."));
+                    let mut answer = String::new();
+                    std::io::stdin().read_line(&mut answer)?;
+                    anyhow::ensure!(
+                        answer.trim() == "yes",
+                        "{}",
+                        locale.pick("已取消", "Cancelled")
+                    );
+                }
+                let skipped: Vec<CommitteeId> = rt.block_on(daemon_call(
+                    &paths,
+                    &Request::Personal(PersonalRequest::EnableChairs { reviewed }),
+                ))?;
+                for committee in skipped {
+                    eprintln!(
+                        "{committee} {}",
+                        locale.pick(
+                            "未确认任命，请核对",
+                            "appointment unconfirmed, review before retrying"
+                        )
+                    );
+                }
+                println!(
+                    "{}",
+                    locale.pick("已启用主席权限", "Chair authority enabled")
+                );
+            }
+            return Ok(());
+        }
         Action::Worker { command } => return super::run_desk_worker(command),
         Action::Secretary(args) => return super::cli_secretary::run(args),
         Action::List { json } => {

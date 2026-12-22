@@ -349,6 +349,24 @@ impl NodeHandler for FrontNode {
                     .map(|session| appointments::ProbeReply { session }),
             ));
         }
+        if let Request::ChairPrompt {
+            session,
+            seq,
+            allow,
+            relay,
+        } = request
+        {
+            if !caller_is_agent || user_verified {
+                return Err("Invalid chair relay".into());
+            }
+            return Ok(match relay {
+                None => wrap(Box::pin(self.front.primary().chair_relay(&session)).await),
+                Some(proof) if session == SessionSelector::default() => wrap(
+                    Box::pin(self.front.primary().answer_chair_prompt(&proof, seq, allow)).await,
+                ),
+                _ => return Err("Invalid chair session".into()),
+            });
+        }
         if !node_admits(&request) {
             return Err("this request is not served for a control plane".into());
         }
@@ -414,7 +432,21 @@ impl NodeHandler for FrontNode {
                 if caller_is_agent {
                     Box::pin(front.primary().dispatch(request)).await
                 } else {
-                    Box::pin(front.dispatch_authorized(request)).await
+                    if front.chair_confirmation_needed(&request)
+                        && !user_verified
+                        && front.user_presence_auth
+                    {
+                        return Reply::err(IpcError::new(
+                            codes::NOT_A_PERSON,
+                            "Chair confirmation required",
+                        ));
+                    }
+                    machines::USER_VERIFIED
+                        .scope(
+                            user_verified,
+                            Box::pin(front.dispatch_confirmed_host(request, user_verified)),
+                        )
+                        .await
                 }
             },
         ))

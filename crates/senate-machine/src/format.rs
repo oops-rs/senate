@@ -474,6 +474,13 @@ fn crossing(event: &Event, me: &Reader, locale: Locale) -> String {
             Locale::En => format!(" · meant for {to}"),
         });
     }
+    if let Some(value) = event.meta.get(meta::EXECUTION_AUTH)
+        && let Ok(stamp) =
+            <senate_core::ExecutionAuthPayload as serde::Deserialize>::deserialize(value)
+        && matches!(stamp.mode, senate_core::ExecutionAuthMode::Unknown(_))
+    {
+        out.push_str(&format!(" · {}", stamp.badge(locale)));
+    }
     let auth = if event.thread.is_none() && Origin::of(event).is_some() {
         verified_execution_auth(event, me)
     } else {
@@ -901,7 +908,12 @@ fn verified_for(
     me: &Reader,
 ) -> Option<senate_core::ExecutionAuthPayload> {
     let authorized_senator = senate_core::SenatorName::new(auth.authorized_by.clone()).ok()?;
-    if !me.people.is_empty() && !me.people.is_person(&authorized_senator) {
+    // The writer can also name an AI Speaker or a scoped secretary as
+    // appointer. Delivery validates the live appointment separately.
+    if !matches!(auth.mode, senate_core::ExecutionAuthMode::Appointed { .. })
+        && !me.people.is_empty()
+        && !me.people.is_person(&authorized_senator)
+    {
         return None;
     }
     if let (Some(office), senate_core::ExecutionAuthMode::SecretaryProxy { secretary }) =
@@ -921,9 +933,6 @@ fn execution_auth_words(
 ) -> (String, String) {
     let who = Address::senior(&auth.authorized_by).in_text();
     let via = match &auth.mode {
-        senate_core::ExecutionAuthMode::Joint { .. }
-        | senate_core::ExecutionAuthMode::PersonalSecretary { .. }
-        | senate_core::ExecutionAuthMode::Delegated { .. } => auth.badge(locale),
         senate_core::ExecutionAuthMode::Direct => match locale {
             Locale::Zh => format!("已由 {who} 当面确认授权执行"),
             Locale::En => format!("execution authorized directly by {who}"),
@@ -935,6 +944,7 @@ fn execution_auth_words(
                 Locale::En => format!("execution authorized by {who} via secretary proxy {sec}"),
             }
         }
+        _ => auth.badge(locale),
     };
     let note = auth
         .note
@@ -1103,7 +1113,11 @@ pub fn footer(event: &Event, me: &Reader, locale: Locale) -> Option<String> {
         });
     }
     if let Some(auth) = verified_execution_auth(event, me)
-        && matches!(auth.mode, senate_core::ExecutionAuthMode::Delegated { .. })
+        && matches!(
+            auth.mode,
+            senate_core::ExecutionAuthMode::Delegated { .. }
+                | senate_core::ExecutionAuthMode::Appointed { .. }
+        )
     {
         let badge = auth.badge(locale);
         return Some(locale.pick(
@@ -3587,6 +3601,19 @@ mod tests {
             ),
             "{en}"
         );
+
+        forwarded.meta.insert(
+            meta::EXECUTION_AUTH.into(),
+            serde_json::json!({
+                "authorized_by":"alice","mode":{"kind":"future"}
+            }),
+        );
+        let unknown = render_event(&forwarded, &alices_agent(), EN);
+        assert!(
+            unknown.contains("unknown kind of authorization"),
+            "{unknown}"
+        );
+        assert!(!unknown.contains("Proceed directly"), "{unknown}");
 
         // Forward-only control (without execution_auth) keeps confirmation gate.
         forwarded.meta.remove("execution_auth");

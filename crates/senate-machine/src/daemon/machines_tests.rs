@@ -415,6 +415,7 @@ async fn piped_node_with(
         os: "testos".into(),
         arch: "testarch".into(),
         version: "1".into(),
+        reads_appointed_requests: false,
         reads_personal_requests: false,
         profiles: Vec::new(),
         trusted_repos: Vec::new(),
@@ -1309,6 +1310,20 @@ fn node_runtime_fixture() -> anyhow::Result<()> {
 }
 
 #[cfg(unix)]
+pub(in crate::daemon) fn fixture_binary(home: &std::path::Path) -> anyhow::Result<PathBuf> {
+    let binary = home.join("senate");
+    std::fs::write(
+        &binary,
+        r#"#!/bin/sh
+export SENATE_TEST_NODE_RUNTIME="$SENATE_HOME/hosts/$2"
+exec "$7" --exact daemon::machines::tests::node_runtime_fixture 3>&1 >&2
+"#,
+    )?;
+    crate::fsmode::set_mode(&binary, 0o700)?;
+    Ok(binary)
+}
+
+#[cfg(unix)]
 async fn receiving_front(
     dir: &tempfile::TempDir,
 ) -> anyhow::Result<(Arc<Front>, Arc<Mutex<Vec<senate_core::NewEvent>>>)> {
@@ -1330,15 +1345,7 @@ async fn receiving_front_with_parent(
     history: Option<Arc<Vec<Event>>>,
 ) -> anyhow::Result<(Arc<Front>, Arc<Mutex<Vec<senate_core::NewEvent>>>)> {
     use serde_json::json;
-    let binary = dir.path().join("senate");
-    std::fs::write(
-        &binary,
-        r#"#!/bin/sh
-export SENATE_TEST_NODE_RUNTIME="$SENATE_HOME/hosts/$2"
-exec "$7" --exact daemon::machines::tests::node_runtime_fixture 3>&1 >&2
-"#,
-    )?;
-    crate::fsmode::set_mode(&binary, 0o700)?;
+    let binary = fixture_binary(dir.path())?;
     let audits = Arc::new(Mutex::new(Vec::new()));
     let log = audits.clone();
     let local: crate::client::LocalTransport = Arc::new(move |request| {
@@ -4209,6 +4216,16 @@ async fn personal_reader_gate_rechecks_pairings_and_replaced_tunnels() {
     let app = crate::remote::AppSession::new(client.clone());
     assert!(app.call(&Request::Ping, false, WAIT).await.unwrap().ok);
     check().unwrap();
+    shared
+        .machines
+        .require_appointed
+        .store(true, Ordering::SeqCst);
+    check().unwrap();
+    assert!(client.legacy_app_session().await.is_err());
+    shared
+        .machines
+        .require_appointed
+        .store(false, Ordering::SeqCst);
     let _older = client.legacy_app_session().await.unwrap();
     assert!(reason().contains("tablet"));
     service.revoke_for_test(&device.id);
@@ -4446,6 +4463,10 @@ async fn worker_limit_release_restarts_fifo_and_replays_receipt() -> anyhow::Res
         if replaced {
             let log = lock(&audits);
             assert!(log[0].body.contains("dropped"), "{log:?}");
+            assert_eq!(
+                log[0].to,
+                [Address::senator(&"claude-lead".parse().unwrap())]
+            );
             assert!(
                 shared
                     .store
@@ -5426,5 +5447,41 @@ async fn appointment_node_lost_reply_points_to_the_committed_decision() {
         let offline = link.call(&req, false).await.error.unwrap();
         assert_eq!(offline.code, codes::MACHINE_OFFLINE);
         assert!(offline.message.contains("not sent"));
+    }
+}
+
+#[test]
+fn appointed_reader_admission_rejects_old_node_after_activation() {
+    let (watch, _) = broadcast::channel(8);
+    let registry = MachineRegistry::new("studio".into(), watch);
+    let hello = |capable| {
+        serde_json::from_value(serde_json::json!({"type":"hello","os":"macos","arch":"arm64","version":"0.41.0","reads_personal_requests":true,"reads_appointed_requests":capable})).unwrap()
+    };
+    let (first, ..) = registry.register("id", "node", hello(false)).unwrap();
+    registry.require_appointed.store(true, Ordering::SeqCst);
+    assert!(registry.check_personal_nodes(&[]).is_err());
+    registry.unregister("node", first);
+    assert!(registry.register("id", "node", hello(false)).is_none());
+    assert!(registry.register("id", "node", hello(true)).is_some());
+    registry.check_personal_nodes(&[]).unwrap();
+}
+
+#[tokio::test]
+async fn appointed_legacy_node_request() {
+    for version in [7, 11, 12, 13, 14] {
+        let hub = Hub::start().await;
+        hub.service.speak_at_most(version);
+        let (_, client) = hub.device(
+            "laptop",
+            Scopes {
+                node: true,
+                ..Default::default()
+            },
+        );
+        let reply = client
+            .node_call(&Request::Machines, true, false, Duration::from_secs(5))
+            .await
+            .unwrap();
+        assert!(reply.ok, "{version} {:?}", reply.error);
     }
 }

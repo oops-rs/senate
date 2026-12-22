@@ -51,7 +51,9 @@ impl Shared {
         chair: ChairOrder,
     ) -> Result<DeskOpenReply, IpcError> {
         let auth = self.authorize_host_action(selector).await?;
-        if auth.sender != Address::Speaker || auth.acted_by.is_none() {
+        let confirmed_person =
+            self.machines.require_appointed.load(Ordering::SeqCst) && auth.confirmed_speaker();
+        if !confirmed_person && (auth.sender != Address::Speaker || auth.acted_by.is_none()) {
             return Err(IpcError::new(
                 codes::NOT_PRESIDING,
                 self.locale.pick(
@@ -119,13 +121,12 @@ impl Shared {
             self.refresh_me().await;
             (Some(posted.seq), attempt)
         };
-        let existing = self
-            .api
-            .chair(&committee)
-            .await
-            .map_err(server_error)?
-            .chair;
-        if let Some(existing) = existing {
+        let existing = self.api.chair(&committee).await.map_err(server_error)?;
+        // A person's opening note makes its author the implicit creator.
+        // That fallback must not suppress the chair they just confirmed.
+        if let Some(existing) = existing.chair.filter(|_| {
+            !confirmed_person || existing.source != Some(senate_core::ChairSource::Creator)
+        }) {
             return Ok(DeskOpenReply {
                 committee,
                 opened,

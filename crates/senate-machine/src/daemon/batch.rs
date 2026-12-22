@@ -254,7 +254,7 @@ impl Shared {
             checks.parents.insert(item.key(), parent);
             checks
                 .grants
-                .insert(item.key(), (permit.grant_id, Some(permit.expires_at)));
+                .insert(item.key(), (permit.grant_id, permit.expires_at));
             return Ok(Recheck::Deliver);
         }
 

@@ -304,7 +304,7 @@ fn a_revoked_or_expired_grant_is_never_shown_as_authorized_or_reauthorized_by_li
         .with_meta(meta::DELEGATION_REVOKED, serde_json::json!(EventId::new()));
     log.put(revoke);
     let t = log.thread(child);
-    assert!(t.execution_auth.is_some());
+    assert!(t.is_authorized());
     assert!(!authorizable_request(&t, &alice()), "already carries one");
     assert_eq!(section(&log, child, Seq::ZERO), None, "nothing put to her");
 
@@ -421,5 +421,24 @@ fn sections_are_ordered_and_named_in_both_languages() {
         InboxSection::Authorization
             .action(senate_core::Locale::En)
             .contains("nothing is granted until you act")
+    );
+}
+
+#[test]
+fn unknown_stamp_survives_summary_replay_without_authorizing_work() {
+    let mut log = Log::new();
+    let root = log.put(
+        log.event(Kind::Request, "senator::lead", "work")
+            .to(addr("senator::worker")),
+    );
+    let mut wire = serde_json::to_value(log.thread(root)).unwrap();
+    let stamp = serde_json::json!({"authorized_by":"alice","mode":{"kind":"future","detail":7}});
+    wire["execution_auth"] = stamp.clone();
+    let thread: ThreadSummary = serde_json::from_value(wire).unwrap();
+    assert!(!thread.is_authorized());
+    assert!(authorizable_request(&thread, &alice()));
+    assert_eq!(
+        serde_json::to_value(&thread).unwrap()["execution_auth"],
+        stamp
     );
 }

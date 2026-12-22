@@ -43,6 +43,33 @@ impl Shared {
         event: NewEvent,
         id: Option<ipc::MessageId>,
     ) -> Result<(Posted, Option<senate_core::joint::JointProvenance>), IpcError> {
+        // Only a plain, local task from this chair may carry its term.
+        // The writer compares it with the active appointment at first commit.
+        let mut event = event;
+        if event.kind == Kind::Request
+            && self.machines.require_appointed.load(Ordering::SeqCst)
+            && !event.meta.contains_key(meta::INTENDED)
+            && let [Address::Senator(_)] = event.to.as_slice()
+            && let Some(actor) = event.from.as_senator()
+            && !event.meta.contains_key(meta::EXPECTED_APPOINTMENT)
+        {
+            let info = match self.cached_chair_info(&event.committee) {
+                Some(info) => info.appointment,
+                None => self
+                    .verified_chair_info(&event.committee)
+                    .await?
+                    .appointment()
+                    .cloned(),
+            };
+            if let Some(term) = info
+                && &term.chair == actor
+            {
+                event.meta.insert(
+                    meta::EXPECTED_APPOINTMENT.into(),
+                    serde_json::json!(term.id),
+                );
+            }
+        }
         let (key, source) = match id {
             None => return self.post_receipt(event).await,
             Some(ipc::MessageId::Event(id)) => return self.post_receipt(event.with_id(id)).await,
@@ -413,14 +440,14 @@ impl Shared {
         // A follow-up goes in its thread's root: it reopens an answered
         // thread, where an `answer` from its opener would settle it.
         let root = match thread {
-            Some(seq) => Some(self.task_root(&committee, seq).await?.seq),
+            Some(seq) => Some(self.task_root(&committee, seq).await?),
             None => None,
         };
         let mut event = NewEvent::new(committee, kind, me, body)
             .with_to(to)
             .with_refs(refs);
         if let Some(root) = root {
-            event = event.in_thread(root);
+            event = event.in_thread(root.seq);
         }
         Ok(self.post_message(event, id).await?.0)
     }
