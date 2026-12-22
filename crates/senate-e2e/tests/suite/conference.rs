@@ -339,6 +339,35 @@ async fn review_from_cli_and_stdio_mcp_reaches_committee_memory() {
         review["signoffs"][1]["current"]["note"],
         "Keep legacy decoding"
     );
+    // An invited agent reads the room's posts only once it has a seat.
+    let read = json!({"action":"read", "id": id});
+    let attend = json!({"action":"rsvp", "id": id, "response":"attend"});
+    for (rpc, arguments, posts) in [(20, &read, false), (21, &attend, false), (22, &read, true)] {
+        let call = json!({"jsonrpc":"2.0", "id":rpc, "method":"tools/call",
+            "params":{"name":"conference", "arguments":arguments}});
+        input
+            .write_all(format!("{call}\n").as_bytes())
+            .await
+            .unwrap();
+        let reply: Value = serde_json::from_str(
+            &tokio::time::timeout(WAIT, lines.next_line())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_ne!(reply["result"]["isError"], true, "{reply}");
+        if arguments["action"] == "read" {
+            let text = reply["result"]["content"][0]["text"].as_str().unwrap();
+            let room: Value = serde_json::from_str(text).unwrap_or_else(|_| panic!("{reply}"));
+            assert_eq!(
+                !room["events"].as_array().unwrap().is_empty(),
+                posts,
+                "{room}"
+            );
+        }
+    }
     let mut arguments = json!({
         "action":"convene", "topic":"Delegate profile roundtrip", "profile":"reviewer",
         "seats":[format!("senator::{BOB_CLAUDE}")],
@@ -869,7 +898,7 @@ async fn addressed_room_posts_are_bounded_deduplicated_and_read_incrementally() 
     assert_eq!(room.events[0].seq, last);
     assert_eq!(room.events.len(), 4);
 
-    // Someone else's session is refused, by the server.
+    // Someone else's session is refused, and not told that the room exists.
     let mut c = world.laptop("carol");
     std::fs::write(c.work.join(".senate/committee"), "alpha\n").unwrap();
     c.open().await;
@@ -885,7 +914,7 @@ async fn addressed_room_posts_are_bounded_deduplicated_and_read_incrementally() 
         .await
         .unwrap_err()
         .to_string();
-    assert!(refused.contains("403"), "{refused}");
+    assert!(refused.contains("no such conference"), "{refused}");
     let refused = c
         .try_ipc::<ConferenceCatchUp>(Request::Conference(ConferenceRequest::Read {
             session: Laptop::session("c"),
@@ -895,7 +924,7 @@ async fn addressed_room_posts_are_bounded_deduplicated_and_read_incrementally() 
         .await
         .unwrap_err()
         .to_string();
-    assert!(refused.contains("403"), "{refused}");
+    assert!(refused.contains("no such conference"), "{refused}");
 
     // Adjourned: read-only replay still serves the attendee.
     let _: ConferenceSummary = a

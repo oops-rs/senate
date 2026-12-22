@@ -988,7 +988,7 @@ async fn an_agents_process_cannot_grant_or_revoke_a_batch_plan() {
         let stderr = String::from_utf8_lossy(&out.stderr);
         assert!(!out.status.success(), "{args:?} was accepted: {stderr}");
         assert!(
-            stderr.contains("process tree") && stderr.contains("senate batch"),
+            stderr.contains("进程树") && stderr.contains("senate batch"),
             "refused as an agent's process, with what to do instead: {stderr}"
         );
     }
@@ -1244,7 +1244,7 @@ async fn an_agents_process_cannot_grant_or_revoke_a_seat_grant() {
             "expected Refused (NOT_A_PERSON) exit code 5 for {args:?}: {stderr}"
         );
         assert!(
-            stderr.contains("process tree") && stderr.contains("senate seat"),
+            stderr.contains("进程树") && stderr.contains("senate seat"),
             "refused as an agent's process, with what to do instead: {stderr}"
         );
     }

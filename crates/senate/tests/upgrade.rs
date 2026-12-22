@@ -129,7 +129,7 @@ async fn sessions_from_0_12_3_fail_closed_and_rollback_can_open_the_home() {
     for session in ["old-native", "old-hosted"] {
         let (text, error) = mcp_call(&root, &home, session, "inbox");
         assert!(
-            error && text.contains("resume the conversation, and try again"),
+            error && text.contains("Resume the original session"),
             "{session}: {text}"
         );
     }
@@ -138,7 +138,7 @@ async fn sessions_from_0_12_3_fail_closed_and_rollback_can_open_the_home() {
     insert_session(&db, "new-unbound", Some(std::process::id()), None, &cwd);
     let (text, error) = mcp_call(&root, &home, "new-unbound", "inbox");
     assert!(
-        error && text.contains("resume the conversation, and try again"),
+        error && text.contains("Resume the original session"),
         "{text}"
     );
 

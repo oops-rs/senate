@@ -6011,7 +6011,7 @@ async fn hosted_agy_session_start_moves_the_conversation_and_can_resume_the_prev
     })
     .await;
     assert!(guarded.contains("process tree"));
-    assert!(guarded.contains(seat.senator.as_str()));
+    assert!(!guarded.contains(seat.senator.as_str()));
     // An ordinary turn on the switched conversation must clear Working on Stop
     // so the next queued message wakes the terminal promptly.
     attach(&h, "switcher", b"after-switch\r\x1d").await;
@@ -6195,7 +6195,8 @@ async fn repair_a_legacy_hosted_agy_split_preserves_each_seats_authority_and_que
             std::fs::read_to_string(before.rows[0].dir.join(".fixture-guard")).ok()
         })
         .await;
-        assert!(guarded.contains(selected.as_str()));
+        assert!(guarded.contains("process tree"));
+        assert!(!guarded.contains(selected.as_str()));
         h.stop().await;
     }
 }

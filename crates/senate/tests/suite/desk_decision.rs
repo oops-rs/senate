@@ -181,7 +181,9 @@ async fn an_agent_peer_is_refused_even_when_its_person_is_speaker() {
             .await
             .unwrap_err();
             assert!(matches!(err, ipc::ClientError::Remote(error)
-                if error.code == ipc::codes::NOT_A_PERSON && error.message.contains("senator::claude")));
+                if error.code == ipc::codes::NOT_A_PERSON
+                    && error.message.contains("process tree")
+                    && !error.message.contains("senator::claude")));
         }
         return;
     }
@@ -561,8 +563,9 @@ async fn hosted_session_caller_is_refused_for_speaker_and_prompt_free_requests()
             .expect_err(&format!("hosted session must be refused for {request:?}"));
         assert_eq!(error.code, ipc::codes::NOT_A_PERSON, "{request:?}");
         assert!(
-            error.message.contains("senator::claude-hosted"),
-            "refusal should name the hosted session for {request:?}: {}",
+            error.message.contains("process tree")
+                && !error.message.contains("senator::claude-hosted"),
+            "refusal should give the reason and name no session for {request:?}: {}",
             error.message
         );
         let lower = error.message.to_ascii_lowercase();
