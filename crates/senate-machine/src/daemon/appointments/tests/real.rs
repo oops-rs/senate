@@ -152,6 +152,239 @@ async fn off_then_mac_and_terminal_replace_only_the_displayed_chair() {
     server.shutdown().await.unwrap();
 }
 
+async fn name_chair(
+    s: &Arc<Shared>,
+    who: &Caller,
+    committee: &str,
+    senator: &str,
+) -> Result<senate_core::api::ChairInfo, IpcError> {
+    let action = Action::Chair {
+        committee: committee.parse().unwrap(),
+        senator: senator.parse().unwrap(),
+    };
+    let reply = s.appointment_call(who.clone(), action).await;
+    match reply.error {
+        Some(error) => Err(error),
+        None => Ok(serde_json::from_value(reply.result.unwrap()).unwrap()),
+    }
+}
+
+#[tokio::test]
+async fn a_secretary_appoints_chairs_only_where_it_is_appointed() {
+    let dir = tempfile::tempdir().unwrap();
+    let (server, mut front) = start(dir.path(), Arc::new(MemoryStore::new()), "alice").await;
+    front.user_presence_auth = false;
+    let front = Arc::new(front);
+    let s = front.primary();
+    heartbeat(s, &["api", "web"]).await;
+    let secretary = session(s, "run", "worker");
+    let other = session(s, "other", "lead");
+
+    // Nobody's secretary yet, so nobody appoints.
+    assert!(name_chair(s, &secretary, "api", "lead").await.is_err());
+    let card = one(s, &secretary, request(Role::Secretary, &["api"])).await;
+    let done = device(&front, "app", approve(&card)).await;
+    assert_eq!(done.state, State::Applied);
+
+    for (who, committee, chair, why) in [
+        (&secretary, "web", "lead", "a committee it does not manage"),
+        (&secretary, "api", "worker", "itself"),
+        (&other, "api", "next", "not a secretary"),
+        (&other, "api", "lead", "not a secretary, naming itself"),
+    ] {
+        let refused = name_chair(s, who, committee, chair).await;
+        assert!(refused.is_err(), "{why}: {refused:?}");
+        let info = s
+            .verified_chair_info(&committee.parse().unwrap())
+            .await
+            .unwrap();
+        assert!(info.appointment().is_none(), "{why}: {info:?}");
+    }
+
+    let first = name_chair(s, &secretary, "api", "lead").await.unwrap();
+    let term = first.appointment().unwrap().clone();
+    assert!(matches!(
+        &term.basis,
+        senate_core::AppointmentBasis::Secretary { secretary, appointment }
+            if secretary == &"worker".parse::<SenatorName>().unwrap() && appointment == &card.id
+    ));
+    // Repeating it keeps the term, and with it the work under way.
+    let again = name_chair(s, &secretary, "api", "lead").await.unwrap();
+    assert_eq!(again.appointment().unwrap().id, term.id);
+    // Being chair does not let it name the next one.
+    assert!(name_chair(s, &other, "api", "next").await.is_err());
+    // Replacing the chair ends the first term.
+    let next = name_chair(s, &secretary, "api", "next").await.unwrap();
+    assert_ne!(next.appointment().unwrap().id, term.id);
+
+    // Once removed, it appoints nobody. The chair it named stays.
+    let review = Decision::ReviewRemoval {
+        senator: "worker".parse().unwrap(),
+        committee: None,
+    };
+    let removal = device(&front, "app", review).await;
+    let removed = device(&front, "app", approve(&removal)).await;
+    assert_eq!(removed.state, State::Applied);
+    assert!(name_chair(s, &secretary, "api", "lead").await.is_err());
+    let left = s
+        .verified_chair_info(&"api".parse().unwrap())
+        .await
+        .unwrap();
+    assert_eq!(
+        left.appointment().unwrap().chair,
+        "next".parse::<SenatorName>().unwrap()
+    );
+    server.shutdown().await.unwrap();
+}
+
+/// What the model is for: a session asks for three committees at once and the
+/// person confirms once. The secretary then appoints chairs and hands them
+/// goals, and each chair starts a worker and gives it more work. Nothing in
+/// between waits for the person.
+#[cfg(unix)]
+#[tokio::test]
+async fn one_confirmation_carries_three_committees_to_the_follow_up_work() -> anyhow::Result<()> {
+    let dir = crate::testenv::short_tempdir()?;
+    let (server, mut front) = start(dir.path(), Arc::new(MemoryStore::new()), "alice").await;
+    front.user_presence_auth = false;
+    let front = Arc::new(front);
+    let s = front.primary();
+    let all = ["api", "studio", "web"];
+    heartbeat(s, &all).await;
+    let secretary = session(s, "run", "worker");
+    s.store.join_session("run", &"studio".parse()?)?;
+    let by = |id: &str| SessionSelector {
+        session_id: Some(id.into()),
+        claude_pid: None,
+    };
+
+    let card = one(s, &secretary, request(Role::Secretary, &all)).await;
+    let confirmed = device(&front, "app", approve(&card)).await;
+    assert_eq!(confirmed.state, State::Applied, "{confirmed:?}");
+    assert_eq!(confirmed.completed, names(&all));
+
+    let mut input = crate::daemon::appointed_tests::first_task_input(dir.path())?;
+    for (name, chair) in [("api", "lead"), ("studio", "lead"), ("web", "next")] {
+        let c: CommitteeId = name.parse()?;
+        let who: SenatorName = chair.parse()?;
+        let seat = format!("{chair}-{name}");
+        session(s, &seat, chair);
+        s.store.join_session(&seat, &c)?;
+        s.api
+            .heartbeat(
+                &c,
+                &senate_core::api::Heartbeat {
+                    dir: None,
+                    branch: None,
+                    hosted: None,
+                    paused: false,
+                    agent: who.clone(),
+                    sessions: 1,
+                    cursor: Seq::ZERO,
+                    left: false,
+                },
+            )
+            .await?;
+        // The secretary appoints the chair, in its own name.
+        let info = name_chair(s, &secretary, name, chair).await?;
+        let term = info.appointment().expect("an appointed chair").clone();
+        assert_eq!(term.by, "worker".parse::<SenatorName>()?);
+
+        // It hands over the goal, and the chair takes it.
+        let sent = Box::pin(s.on_send(
+            &by("run"),
+            crate::daemon::roles::SendMessage {
+                kind: ipc::SayKind::Request,
+                to: vec![],
+                at: Some(format!("{name}::chair").parse()?),
+                body: format!("goal for {name}"),
+                refs: None,
+                id: Some(ipc::MessageId::new_work(Some(name.into()), None)),
+            },
+        ))
+        .await?;
+        assert!(!sent.on_the_desk(), "{name}: the goal waits for the person");
+        let goal = s.on_inbox(&by(&seat), None, None, true).await?.handoffs;
+        assert_eq!(goal.len(), 1, "{name}: {goal:?}");
+        Box::pin(s.on_chair_handoff(&by(&seat), goal[0].0, None)).await?;
+
+        // The chair starts a worker with a first task and adds two more.
+        input.committee = c.clone();
+        input.prompt = Some(format!("first task for {name}"));
+        let caller = ipc::RemoteSpawnCaller::Session {
+            senator: who.clone(),
+            committee: Some(c.clone()),
+            managed_acp: false,
+        };
+        let started = Box::pin(s.on_spawn_attempt(
+            &by(&seat),
+            Some(&caller),
+            input.clone(),
+            &ipc::new_spawn_attempt_id(),
+        ))
+        .await?;
+        let mut work = vec![started.request.expect("the first task was sent")];
+        for body in ["second", "third"] {
+            let more = crate::daemon::committee_ops::AskMessage {
+                to: vec![Address::senator(&started.senator)],
+                body: format!("{body} task for {name}"),
+                refs: None,
+                id: None,
+                request: true,
+                thread: started.request,
+            };
+            work.push(Box::pin(s.on_ask(&by(&seat), more)).await?.seq);
+        }
+        for seq in work {
+            let event = s.fetch_event(&c, seq).await?;
+            assert_eq!(event.from, Address::senator(&who));
+            assert_eq!(
+                senate_core::delegation::grant_id(&event),
+                Some(term.id.clone())
+            );
+            let permit = s.api.delegation(&c, seq).await?.expect("a live permit");
+            assert!(
+                permit.allows(
+                    &event,
+                    &started.senator,
+                    &s.config.person,
+                    chrono::Utc::now()
+                ),
+                "{name}: task {seq} waits for the person"
+            );
+        }
+    }
+
+    // The one thing the person ever said is that confirmation.
+    let list = front
+        .person_appointment(Decision::List, false, s.machines.local())
+        .await;
+    let cards: Vec<Card> = serde_json::from_value(list.result.unwrap())?;
+    assert!(
+        cards
+            .iter()
+            .all(|c| c.id == card.id && c.state == State::Applied),
+        "{cards:?}"
+    );
+    for c in names(&all) {
+        let page = s.api.events(&c, Seq::ZERO, None).await?;
+        // Every trace of the person, as the author or inside a record.
+        let traces: Vec<_> = page
+            .events
+            .iter()
+            .filter(|event| event.to_string().contains("alice"))
+            .collect();
+        assert_eq!(traces.len(), 1, "{c}: the person acted again: {traces:#?}");
+        assert!(
+            traces[0].to_string().contains(&card.id.to_string()),
+            "{c}: not the confirmed appointment: {:#}",
+            traces[0]
+        );
+    }
+    server.shutdown().await?;
+    Ok(())
+}
+
 #[tokio::test]
 async fn real_scope_resumes_partial_writes_and_only_speaker_removes() {
     let dir = tempfile::tempdir().unwrap();

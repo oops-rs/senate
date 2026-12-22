@@ -21,7 +21,11 @@ A refused duty no longer blocks the first task.
    Use `senate senator chair NAME --committee COMMITTEE` to appoint a chair
    individually, including from a paired compute node. The human Speaker
    can also confirm an appointment when starting or replacing a chair.
-   The AI Speaker uses its own session to appoint a chair. An agent that
+   The AI Speaker uses its own session to appoint a chair. A secretary
+   appoints or replaces the chair of a committee it manages with
+   `appointment(action="chair", committee=…, senator=…)` or
+   `senate appointment chair COMMITTEE SENATOR`, also from a paired node. The
+   person is not asked. It cannot appoint itself. Any other agent that
    starts a chair gives it coordination only.
 
 The switch is persistent. An interrupted migration resumes with the reviewed
@@ -74,7 +78,10 @@ Joint 协议。请先升级并重新连接配对应用和计算节点，关闭�
 需要单独任命时，也可从配对的计算节点使用
 `senate senator chair NAME --committee COMMITTEE`。先到的主席只能协调。
 本人启动或替换主席时也可确认任命。AI 议长只能用自己的会话决定任命。
-代理启动的新主席仅负责协调。
+秘书可用 `appointment(action="chair", committee=…, senator=…)` 或
+`senate appointment chair COMMITTEE SENATOR` 任命或更换所管委员会的主席，
+无需本人确认，在配对节点上也可以，但不能任命自己。
+其他代理启动的新主席仅负责协调。
 
 状态、简报和 `whoami` 会显示任命人和任期开始的日志序号。主席通过
 `prompt` 交代首项任务，后续直接向本委员会同一人名下的执行者发送请求。

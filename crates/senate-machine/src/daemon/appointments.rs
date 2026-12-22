@@ -485,9 +485,11 @@ impl Shared {
         // A dropped socket must not cancel an in-flight write and release the lock.
         let shared = self.clone();
         tokio::spawn(async move {
-            match shared.handle_appointment(caller, action).await {
-                Ok(cards) => Reply::ok(&cards),
-                Err(e) => Reply::err(e),
+            match (caller, action) {
+                (Caller::Session(who), Action::Chair { committee, senator }) => {
+                    wrap(shared.secretary_appoints(&who, &committee, senator).await)
+                }
+                (caller, action) => wrap(shared.handle_appointment(caller, action).await),
             }
         })
         .await
@@ -593,6 +595,7 @@ impl Shared {
                 self.refresh_card(&mut r, &probes).await?;
                 return Ok(vec![r.display(self.locale)]);
             }
+            Action::Chair { .. } => return Err(self.appointment_denied()),
             Action::Desk { decision } => decision,
         };
         let grant = self.appointments.grant();
@@ -712,6 +715,45 @@ impl Shared {
             return Ok(vec![self.record(&id)?.display(self.locale)]);
         }
         Ok(vec![r.display(self.locale)])
+    }
+
+    /// The secretary's own appointment is the permission, so nobody is
+    /// asked. SINS checks that appointment again where it writes.
+    async fn secretary_appoints(
+        &self,
+        who: &Identity,
+        committee: &CommitteeId,
+        senator: SenatorName,
+    ) -> Result<senate_core::api::ChairInfo, IpcError> {
+        let (_guard, probes, _) = self.prepare(Some(who), None, None, false).await?;
+        let _chair = self.chair_change(committee).await;
+        probes.live(self, who)?;
+        let info = self.verified_chair_info(committee).await?;
+        if info.secretary(&who.senator).is_none() {
+            return Err(IpcError::new(
+                codes::NOT_PRESIDING,
+                self.locale.pick(
+                    "仅本委员会的现任秘书可以这样任命主席。",
+                    "Only a current secretary of this committee can appoint its chair this way.",
+                ),
+            ));
+        }
+        let senator = self.primary_on(committee, senator).await?;
+        // A repeat must not start a new term, which would end the permits
+        // of work already under way.
+        if info.appointment().is_some_and(|a| a.chair == senator) {
+            return Ok(info);
+        }
+        Ok(self
+            .appoint_confirmed(
+                EventId::new(),
+                committee,
+                &senator,
+                info.state(),
+                ChairDecision::Session(who.senator.clone()),
+            )
+            .await?
+            .chair)
     }
 
     async fn request_card(

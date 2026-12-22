@@ -22,6 +22,13 @@ pub(super) enum Operation {
         #[arg(long, help = cli_help::locale().pick("附上单独显示的说明。", "Include a separately displayed note."))]
         note: Option<String>,
     },
+    #[command(about = cli_help::locale().pick("由秘书任命或更换所管委员会的主席。", "Appoint or replace a chair, as a secretary of the committee."))]
+    Chair {
+        #[arg(help = cli_help::locale().pick("委员会名称。", "Committee you manage."))]
+        committee: CommitteeId,
+        #[arg(help = cli_help::locale().pick("担任主席的成员名。", "Senator who will chair it."))]
+        senator: senate_core::SenatorName,
+    },
     #[command(about = cli_help::locale().pick("查看本会话的申请。", "Check your session’s request."))]
     Status {
         #[arg(help = cli_help::locale().pick("申请 ID。", "Request ID."))]
@@ -77,6 +84,7 @@ impl Operation {
                 committees,
                 note,
             },
+            Self::Chair { committee, senator } => Action::Chair { committee, senator },
             Self::Status { id } => Action::Status { id },
             Self::List => Action::Desk {
                 decision: Decision::List,
@@ -107,6 +115,21 @@ pub(super) fn run(Commands::Appointment { action }: Commands) -> anyhow::Result<
     let paths = Paths::from_env()?;
     runtime(false)?.block_on(async {
         let session = ipc::caller_selector(&paths.socket()).await?;
+        if matches!(action, Operation::Chair { .. }) {
+            if session == SessionSelector::default() {
+                anyhow::bail!(
+                    "{}",
+                    cli_help::locale().pick(
+                        "此命令供秘书的会话使用。本人请用 `senate senator chair`。",
+                        "This command is for a secretary's session. As the person, use `senate senator chair`.",
+                    )
+                );
+            }
+            let info: senate_core::api::ChairInfo =
+                daemon_call(&paths, &action.request(session)).await?;
+            println!("{}", ipc::chair_authority(&info, cli_help::locale()));
+            return Ok(());
+        }
         let removal = matches!(action, Operation::Remove { .. });
         let cards: Vec<ipc::AppointmentCard> =
             daemon_call(&paths, &action.request(session.clone())).await?;
