@@ -2406,7 +2406,7 @@ checksum = "8a7852d02fc848982e0c167ef163aaff9cd91dc640ba85e263cb1ce46fae51cd"
 
 [[package]]
 name = "senate-a2a"
-version = "0.40.1"
+version = "0.41.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2426,7 +2426,7 @@ dependencies = [
 
 [[package]]
 name = "senate-core"
-version = "0.40.1"
+version = "0.41.0"
 dependencies = [
  "async-trait",
  "chrono",
@@ -2440,7 +2440,7 @@ dependencies = [
 
 [[package]]
 name = "senate-ipc"
-version = "0.40.1"
+version = "0.41.0"
 dependencies = [
  "agentamer",
  "anyhow",
@@ -2461,7 +2461,7 @@ dependencies = [
 
 [[package]]
 name = "senate-keystore"
-version = "0.40.1"
+version = "0.41.0"
 dependencies = [
  "agentamer",
  "anyhow",
@@ -2478,14 +2478,14 @@ dependencies = [
 
 [[package]]
 name = "senate-log"
-version = "0.40.1"
+version = "0.41.0"
 dependencies = [
  "sins",
 ]
 
 [[package]]
 name = "senate-machine"
-version = "0.40.1"
+version = "0.41.0"
 dependencies = [
  "agentamer",
  "anyhow",
@@ -2545,7 +2545,7 @@ dependencies = [
 
 [[package]]
 name = "senate-markdown"
-version = "0.40.1"
+version = "0.41.0"
 dependencies = [
  "markstride",
  "senate-core",
@@ -2556,7 +2556,7 @@ dependencies = [
 
 [[package]]
 name = "senate-observe"
-version = "0.40.1"
+version = "0.41.0"
 dependencies = [
  "async-trait",
  "axum",
@@ -2582,7 +2582,7 @@ dependencies = [
 
 [[package]]
 name = "senate-observe-protocol"
-version = "0.40.1"
+version = "0.41.0"
 dependencies = [
  "chrono",
  "schemars",
@@ -2592,7 +2592,7 @@ dependencies = [
 
 [[package]]
 name = "senate-remote-admin"
-version = "0.40.1"
+version = "0.41.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -2609,7 +2609,7 @@ dependencies = [
 
 [[package]]
 name = "senate-server"
-version = "0.40.1"
+version = "0.41.0"
 dependencies = [
  "async-trait",
  "axum",
@@ -2633,7 +2633,7 @@ dependencies = [
 
 [[package]]
 name = "senate-speaker"
-version = "0.40.1"
+version = "0.41.0"
 dependencies = [
  "async-trait",
  "basis",
@@ -2656,7 +2656,7 @@ dependencies = [
 
 [[package]]
 name = "senate-work"
-version = "0.40.1"
+version = "0.41.0"
 dependencies = [
  "async-trait",
  "senate-core",
@@ -2670,7 +2670,7 @@ dependencies = [
 
 [[package]]
 name = "senated"
-version = "0.40.1"
+version = "0.41.0"
 dependencies = [
  "anyhow",
  "async-trait",
