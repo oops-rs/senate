@@ -78,11 +78,15 @@ The Swift calls use the existing authenticated link.
 - `appointmentReview()` returns the same list as the CLI. It includes
   each committee’s chair, authority and active secretaries, active Joints,
   the rollout flags and an opaque `snapshot`. Keep this snapshot unchanged
-  while the person reviews it.
+  while the person reviews it. During a pending rollout, both the CLI
+  and app show the saved nominees from `ChairReview.plan`. A changed
+  term is marked skipped with the current chair and a reminder to make
+  a separate appointment.
 - `enableAppointments(snapshot:)` accepts the snapshot on the local path
   only. Submit it when the person confirms. The control plane daemon
   compares the terms, sources, secretaries and Joints under the rollout
-  lock and rejects a changed list. Reload it for fresh confirmation. A
+  lock and checks committee membership again on the second `Me` read.
+  Reload a changed list for fresh confirmation. A
   pending plan continues from the saved decision. A node or paired device
   shows where to confirm. Neither can enable the rules.
 - `appointmentDesk(choice:userVerified:)` reads and decides individual
@@ -116,6 +120,11 @@ display the recorded outcome. Never infer a win from the button tapped.
 If the connection breaks after sending a decision, the result may already
 be recorded. Run `senate appointment show ID` with the same request ID or
 call `Show` when reconnected. An unavailable list leaves the inbox incomplete.
+
+Only `CoreError.AppointmentUnknown` triggers automatic lookup after a
+decision. Show definite errors directly. Clear the uncertainty message
+when the result arrives. Discard outstanding responses when the Senate,
+Speaker or selected item changes, or the desk disappears.
 
 On each `AppointmentView`, keep `id` for retries. Show `senator`,
 `session_id`, `machine` and `expires_at` (SystemTime). Speaker-initiated

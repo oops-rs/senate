@@ -185,13 +185,13 @@ struct InboxView: View {
                     }
 
                     if store.canSpeak, !store.hidePrivate, let core = store.core,
-                       state.senates.contains(where: { $0.primary && $0.speakerIsYou }) {
+                       let primary = state.senates.first(where: { $0.primary && $0.speakerIsYou }) {
                         Section {
                             AppointmentDesk(core: core, verify: { reason in
                                 try await BiometricAuth.verify(reason: reason)
                                 return true
                             }, hasWork: $appointmentWork)
-                            .id(ObjectIdentifier(core as AnyObject))
+                            .id(ObjectIdentifier(core as AnyObject)).id(primary.key).id(primary.speaker)
                         }
                     }
                     if sections.deskBatch.count >= 2 {

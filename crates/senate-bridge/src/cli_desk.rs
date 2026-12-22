@@ -159,21 +159,7 @@ pub(super) fn run(args: Desk) -> anyhow::Result<()> {
                 }
             );
             for info in &reviewed.chairs {
-                let state = if info.appointment().is_some() {
-                    locale.pick("已任命", "appointed")
-                } else if !reviewed.enabled && info.source == Some(senate_core::ChairSource::Set) {
-                    locale.pick("待确认", "will appoint")
-                } else {
-                    locale.pick("仅协调", "coordinates only")
-                };
-                println!(
-                    "{}  {}  {state}",
-                    info.committee,
-                    info.chair
-                        .as_ref()
-                        .map(ToString::to_string)
-                        .unwrap_or_else(|| "—".into())
-                );
+                println!("{}  {}", info.committee, reviewed.chair_line(info, locale));
                 println!("  {}", crate::ipc::chair_authority(info, locale));
                 for term in info.secretaries.iter().filter(|t| t.ended.is_none()) {
                     println!(

@@ -63,11 +63,16 @@ func L(_ key: String, _ args: CVarArg...) -> String {
             let overview = AppointmentOverview(key: "demo", machine: "Studio", canEnable: !zh,
                 presenceRequired: true, enabled: false, pending: false, scopes: [])
             try render("review", AppointmentReviewDetail(review: review, overview: overview) { fatalError() })
+            var pending = review
+            pending.pending = true
+            pending.committees[0].chair = zh
+                ? "Orion · 跳过。现任：Nova，需另行任命。"
+                : "Orion · skipped. Current chair: Nova. A separate appointment is needed."
+            try render("resume", AppointmentReviewDetail(review: pending, overview: overview) { fatalError() })
         }
     }
 
     @MainActor static func checkDecision(_ card: AppointmentView) async throws {
-        enum Lost: Error { case reply }
         for required in [true, false] {
             var calls: [AppointmentChoice] = []
             var proofs: [Bool] = []
@@ -85,7 +90,7 @@ func L(_ key: String, _ args: CVarArg...) -> String {
                 call: { choice, checked in
                     calls.append(choice)
                     proofs.append(checked)
-                    if choice == approve { throw Lost.reply }
+                    if choice == approve { throw CoreError.AppointmentUnknown(message: "lost") }
                     return [card]
                 })
             precondition(calls == [approve, .show(id: card.id)] && proofs == [required, false])
@@ -95,5 +100,62 @@ func L(_ key: String, _ args: CVarArg...) -> String {
             choice: .refuse(id: card.id), card: card, presence: true, verify: { _ in true },
             stillCurrent: { false }, uncertain: { fatalError() }, call: { _, _ in fatalError() })
         precondition(cancelled == nil)
+        let panel = AppointmentPanel()
+        let first = AppointmentOverview(key: "one", machine: "Studio", canEnable: true,
+            presenceRequired: false, enabled: true, pending: false, scopes: [])
+        var second = first
+        second.key = "two"
+        let review = AppointmentReview(snapshot: "old", pending: false, enabled: false, committees: [], joints: [])
+        panel.overview = first
+        await panel.loadReview {
+            panel.clear()
+            return review
+        }
+        precondition(panel.review == nil && !panel.busy)
+        panel.overview = first
+        await panel.remove {
+            panel.reset()
+            return card
+        }
+        precondition(panel.selected == nil)
+        panel.select(card)
+        let approve = AppointmentChoice.approve(id: card.id)
+        let noPrompt: (String) async throws -> Bool = { _ in fatalError() }
+        await panel.decide(approve, on: card, verify: noPrompt) { choice, _ in
+            precondition(choice == approve)
+            throw CoreError.Failed(message: "permission denied")
+        }
+        precondition(panel.message == "permission denied" && !panel.checking)
+        var final = card
+        final.state = .applied
+        await panel.decide(approve, on: card, verify: noPrompt) { choice, _ in
+            if choice == approve { throw CoreError.AppointmentUnknown(message: "lost") }
+            precondition(panel.checking && choice == .show(id: card.id))
+            return [final]
+        }
+        precondition(panel.selected == final && !panel.checking && panel.message == nil)
+        panel.select(card)
+        await panel.decide(approve, on: card, verify: noPrompt) { choice, _ in
+            panel.clear()
+            return [final]
+        }
+        precondition(panel.selected == nil && !panel.busy)
+        panel.overview = first
+        panel.cards = [card]
+        panel.review = review
+        await panel.refresh(overview: { second }, desk: { _ in throw CoreError.Failed(message: "offline") })
+        precondition(panel.overview?.key == second.key && panel.cards.isEmpty && panel.review == nil)
+        await panel.refresh(overview: { second }, desk: { _ in
+            panel.clear()
+            return [card]
+        })
+        precondition(panel.overview == nil && panel.cards.isEmpty)
+        panel.overview = first
+        panel.review = review
+        await panel.enable(review, write: { _ in
+            panel.clear()
+            return []
+        }, reload: { fatalError() })
+        precondition(panel.review == nil && panel.message == nil)
     }
 }

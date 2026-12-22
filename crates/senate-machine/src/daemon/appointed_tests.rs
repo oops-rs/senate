@@ -65,7 +65,7 @@ pub(super) async fn rig_counted(
             .map(String::from_utf8_lossy)
             .unwrap_or_default();
         if let Ok(pair) = CF_HOLD.try_with(Clone::clone)
-            && text.contains(pair.0)
+            && (text.contains(pair.0) || request.url().path() == pair.0)
         {
             let routes = routes.clone();
             return Box::pin(async move {
@@ -2295,4 +2295,117 @@ async fn review_cf_off_refusals() -> anyhow::Result<()> {
 #[tokio::test]
 async fn review_cf_publication_pending() -> anyhow::Result<()> {
     Box::pin(review_cf_queue(10)).await
+}
+
+#[tokio::test]
+async fn review_app_pending() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (server, front) = rig(dir.path(), Arc::new(senate_log::MemoryStore::new())).await;
+    let s = front.primary();
+    let admin = server.admin().unwrap();
+    admin.set_chair(&project(), agent("lead")).await?;
+    let change = appointment_request(s, "lead").await;
+    let me = s.verified_me().await?;
+    s.store.save_chair_rollout(
+        &format!("{}:{}:{}", me.senate, me.person, me.epoch),
+        &[change],
+    )?;
+    let pending = front.chair_review().await?;
+    assert!(
+        pending
+            .chair_line(&pending.chairs[0], Locale::En)
+            .contains("lead · will appoint as confirmed")
+    );
+    admin.set_chair(&project(), agent("next")).await?;
+    let reviewed = front.chair_review().await?;
+    assert!(reviewed.pending && !reviewed.enabled);
+    assert_eq!(reviewed.chairs[0].chair, Some(agent("next")));
+    let line = reviewed.chair_line(&reviewed.chairs[0], Locale::En);
+    assert!(
+        line.contains("lead · skipped")
+            && line.contains("next")
+            && line.contains("separate appointment"),
+        "{line}"
+    );
+    assert_eq!(
+        reviewed.chairs[0].source,
+        Some(senate_core::ChairSource::Set)
+    );
+    let reply = front
+        .confirmed_chair_action(
+            true,
+            &Request::Personal(ipc::PersonalRequest::EnableChairs { reviewed }),
+        )
+        .await
+        .unwrap();
+    assert!(reply.ok, "{:?}", reply.error);
+    assert_eq!(reply.result, Some(serde_json::json!([project()])));
+    assert!(
+        s.verified_chair_info(&project())
+            .await?
+            .appointment()
+            .is_none()
+    );
+    server.shutdown().await?;
+    Ok(())
+}
+#[tokio::test]
+async fn review_app_late_committee() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (server, front) = rig(dir.path(), Arc::new(senate_log::MemoryStore::new())).await;
+    let s = front.primary();
+    let admin = server.admin().unwrap();
+    admin.set_chair(&project(), agent("lead")).await?;
+    let reviewed = front.chair_review().await?;
+    assert_eq!(reviewed.chairs.len(), 1);
+    let request = Request::Personal(ipc::PersonalRequest::EnableChairs { reviewed });
+    let pair = Arc::new((
+        "/v1/joints",
+        tokio::sync::Notify::new(),
+        tokio::sync::Notify::new(),
+    ));
+    let other: CommitteeId = "second".parse()?;
+    let add = async {
+        pair.1.notified().await;
+        s.api
+            .heartbeat(
+                &other,
+                &senate_core::api::Heartbeat {
+                    agent: agent("next"),
+                    dir: None,
+                    branch: None,
+                    hosted: None,
+                    paused: false,
+                    sessions: 1,
+                    cursor: Seq::ZERO,
+                    left: false,
+                },
+            )
+            .await
+            .unwrap();
+        admin.set_chair(&other, agent("next")).await.unwrap();
+        assert!(s.verified_me().await.unwrap().committees.contains(&other));
+        pair.2.notify_one();
+    };
+    let (r, ()) = tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::join!(
+            CF_HOLD.scope(
+                pair.clone(),
+                Box::pin(front.confirmed_chair_action(true, &request))
+            ),
+            add
+        )
+    })
+    .await?;
+    let r = r.unwrap();
+    assert!(r.error.unwrap().message.contains("Chair list changed"));
+    assert!(s.verified_chair_info(&other).await?.appointment().is_none());
+    assert!(
+        s.verified_chair_info(&project())
+            .await?
+            .appointment()
+            .is_none()
+    );
+    server.shutdown().await?;
+    Ok(())
 }

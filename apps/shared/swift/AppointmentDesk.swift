@@ -127,19 +127,13 @@ struct AppointmentDesk: View {
     let verify: @MainActor (String) async throws -> Bool
     @Binding var hasWork: Bool
     @Environment(\.scenePhase) private var phase
-    @State private var overview: AppointmentOverview?
-    @State private var cards: [AppointmentView] = []
-    @State private var selected: AppointmentView?
-    @State private var review: AppointmentReview?
+    @State private var panel = AppointmentPanel()
     @State private var showing = false
-    @State private var busy = false
-    @State private var message: String?
     @State private var notice = false
-    @State private var revision = 0
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            if let overview {
+            if let overview = panel.overview {
                 if notice && phase == .active {
                     Text(L("ap.notice")).font(.callout)
                         #if os(iOS)
@@ -155,20 +149,25 @@ struct AppointmentDesk: View {
                 }
                 Button {
                     showing = true
-                    if !overview.enabled || overview.pending { Task { await loadReview() } }
+                    if !overview.enabled || overview.pending { loadReview() }
                 } label: {
                     HStack {
                         Label(L(overview.enabled ? "ap.title" : "ap.review"), systemImage: "person.badge.key")
                         Spacer()
-                        if !cards.isEmpty { Text(L("ap.count", String(cards.count))).bold() }
+                        if !panel.cards.isEmpty { Text(L("ap.count", String(panel.cards.count))).bold() }
                         Image(systemName: "chevron.right").accessibilityHidden(true)
                     }.contentShape(Rectangle())
                 }.buttonStyle(.plain)
-            } else if message != nil {
+            } else if panel.message != nil {
                 Text(L("ap.offline")).font(.callout).foregroundStyle(.secondary)
             }
         }
-        .onDisappear { hasWork = false }
+        .onChange(of: panel.hasWork) { _, value in hasWork = value }
+        .onDisappear {
+            showing = false
+            panel.clear()
+            hasWork = false
+        }
         .task(id: phase) {
             guard phase == .active else { return }
             while !Task.isCancelled {
@@ -179,32 +178,39 @@ struct AppointmentDesk: View {
         .sheet(isPresented: $showing, onDismiss: reset) {
             VStack(spacing: 0) {
                 HStack {
-                    if selected != nil || review != nil {
-                        Button(L("ap.back"), action: reset).disabled(busy)
+                    if panel.selected != nil || panel.review != nil {
+                        Button(L("ap.back"), action: reset).disabled(panel.busy)
                     }
                     Spacer()
-                    if busy { ProgressView().controlSize(.small) }
-                    Button(L("ap.close")) { showing = false }.keyboardShortcut(.cancelAction).disabled(busy)
+                    if panel.busy { ProgressView().controlSize(.small) }
+                    Button(L("ap.close")) { showing = false }.keyboardShortcut(.cancelAction).disabled(panel.busy)
                 }.padding()
                 Divider()
                 ScrollView {
                     VStack(alignment: .leading, spacing: 16) {
-                        if let message { Label(message, systemImage: "info.circle").foregroundStyle(.secondary) }
-                        if let selected {
+                        if let message = panel.checking ? L("ap.unknown") : panel.message { Label(message, systemImage: "info.circle").foregroundStyle(.secondary) }
+                        if let selected = panel.selected {
                             AppointmentDetail(card: selected) { choice in
-                                Task { await decide(choice, on: selected) }
+                                launch {
+                                    await panel.decide(choice, on: selected, verify: verify) {
+                                        try await core.appointmentDesk(choice: $0, userVerified: $1)
+                                    }
+                                }
                             }
-                        } else if let review, let overview {
+                        } else if let review = panel.review, let overview = panel.overview {
                             AppointmentReviewDetail(review: review, overview: overview) {
-                                Task { await enable(review) }
+                                launch {
+                                    await panel.enable(review, write: { try await core.enableAppointments(snapshot: $0) },
+                                                       reload: { try await core.appointmentReview() })
+                                }
                             }
-                        } else if let overview {
+                        } else if let overview = panel.overview {
                             menu(overview)
                         }
-                    }.frame(maxWidth: .infinity, alignment: .leading).padding(20).disabled(busy)
+                    }.frame(maxWidth: .infinity, alignment: .leading).padding(20).disabled(panel.busy)
                 }
             }
-            .interactiveDismissDisabled(busy)
+            .interactiveDismissDisabled(panel.busy)
             #if os(macOS)
             .frame(width: 530, height: 540)
             #endif
@@ -213,11 +219,10 @@ struct AppointmentDesk: View {
 
     @ViewBuilder private func menu(_ o: AppointmentOverview) -> some View {
         Text(L("ap.title")).font(.title2.bold())
-        ForEach(cards, id: \.id) { card in
+        ForEach(panel.cards, id: \.id) { card in
             Button {
-                revision += 1
-                selected = card
-                Task { await refresh() }
+                panel.select(card)
+                launch()
             } label: {
                 VStack(alignment: .leading, spacing: 5) {
                     Text(card.state.title).font(.caption.weight(.medium)).foregroundStyle(.secondary)
@@ -227,111 +232,200 @@ struct AppointmentDesk: View {
             Divider()
         }
         if !o.enabled { Text(L("ap.notice")) }
-        Button(L("ap.review")) { Task { await loadReview() } }
+        Button(L("ap.review")) { loadReview() }
         ForEach(o.scopes, id: \.senator) { scope in
             Divider()
             Text(L("ap.secretary", scope.senator)).font(.headline)
             if !scope.pending.isEmpty { Text(L("ap.pending", scope.pending.joined(separator: ", "))) }
             ForEach(scope.committees, id: \.self) { committee in
-                Button(L("ap.remove", committee)) { Task { await remove(scope, committee) } }
+                Button(L("ap.remove", committee)) { remove(scope, committee) }
             }
-            Button(L("ap.all"), role: .destructive) { Task { await remove(scope, nil) } }
+            Button(L("ap.all"), role: .destructive) { remove(scope, nil) }
                 .accessibilityLabel(L("ap.all") + " · " + scope.senator)
         }
     }
 
-    private func describe(_ error: Error) -> String {
-        if let e = error as? CoreError {
-            switch e {
-            case let .Invalid(message), let .Failed(message), let .Setup(message), let .Stale(message): return message
-            default: break
-            }
-        }
-        return error.localizedDescription
-    }
-
     private func reset() {
-        revision += 1
-        selected = nil
-        review = nil
-        message = nil
+        panel.reset()
         notice = false
     }
 
     nonisolated private func noticeKey(_ o: AppointmentOverview) -> String { "appointment.review." + o.key }
 
-    private func refresh() async {
-        let start = revision
-        do {
-            let o = try await core.appointmentOverview()
-            let rows = o.enabled ? try await core.appointmentDesk(choice: .list, userVerified: false) : []
-            guard start == revision, !Task.isCancelled else { return }
-            if overview?.key != o.key {
-                notice = !UserDefaults.standard.bool(forKey: noticeKey(o))
-                selected = nil
-                review = nil
-            }
-            if o.enabled || o.pending { notice = false }
-            if message == L("ap.offline") { message = nil }
-            overview = o
-            cards = rows
-            hasWork = !rows.isEmpty || !o.enabled || o.pending
-            if let card = selected, card.state == .open || card.state == .approved {
-                let result = try await core.appointmentDesk(choice: .show(id: card.id), userVerified: false)
-                if start == revision && !Task.isCancelled { selected = result.first }
-            }
-        } catch {
-            if !Task.isCancelled && start == revision && message == nil { message = L("ap.offline") }
+    private func loadReview() {
+        launch { await panel.loadReview { try await core.appointmentReview() } }
+    }
+
+    private func launch(_ action: @escaping @MainActor () async -> Void = {}) {
+        let start = panel.revision
+        let key = panel.overview?.key
+        Task {
+            guard panel.current(start), showing else { return }
+            await action()
+            guard showing, panel.overview?.key == key else { return }
+            await refresh()
         }
     }
 
-    private func loadReview() async {
-        guard !busy else { return }
-        busy = true
-        defer { busy = false }
-        do { review = try await core.appointmentReview() }
-        catch { message = describe(error) }
+    private func refresh() async {
+        let oldKey = panel.overview?.key
+        await panel.refresh(overview: { try await core.appointmentOverview() },
+                            desk: { try await core.appointmentDesk(choice: $0, userVerified: false) })
+        guard let overview = panel.overview, !Task.isCancelled else { return }
+        if overview.key != oldKey {
+            notice = !UserDefaults.standard.bool(forKey: noticeKey(overview))
+        }
+        if overview.enabled || overview.pending { notice = false }
     }
 
-    private func enable(_ current: AppointmentReview) async {
-        guard !busy, overview?.canEnable == true else { return }
-        busy = true
-        defer { busy = false }
-        do {
-            let skipped = try await core.enableAppointments(snapshot: current.snapshot)
-            message = skipped.isEmpty ? L("ap.enabled") : L("ap.skipped", skipped.joined(separator: ", "))
-        } catch { message = describe(error) }
-        review = try? await core.appointmentReview()
-        await refresh()
+    private func remove(_ scope: SecretaryCoverage, _ committee: String?) {
+        launch {
+            await panel.remove {
+                let choice = AppointmentChoice.reviewRemoval(senator: scope.senator, committee: committee)
+                return try await core.appointmentDesk(choice: choice, userVerified: false).first
+            }
+        }
+    }
+}
+
+// A response belongs to the Senate, Speaker and item that started it.
+// Invalidate outstanding reads before exposing a new identity or selection.
+@MainActor @Observable
+final class AppointmentPanel {
+    var overview: AppointmentOverview?
+    var cards: [AppointmentView] = []
+    var selected: AppointmentView?
+    var review: AppointmentReview?
+    var message: String?
+    var checking = false
+    var busy = false
+    private(set) var revision = 0
+
+    var hasWork: Bool {
+        guard let overview else { return false }
+        return !cards.isEmpty || !overview.enabled || overview.pending
     }
 
-    private func remove(_ scope: SecretaryCoverage, _ committee: String?) async {
-        guard !busy else { return }
-        busy = true
-        defer { busy = false }
-        do {
-            let choice = AppointmentChoice.reviewRemoval(senator: scope.senator, committee: committee)
-            selected = try await core.appointmentDesk(choice: choice, userVerified: false).first
-        } catch { message = describe(error) }
-    }
-
-    private func decide(_ choice: AppointmentChoice, on card: AppointmentView) async {
-        guard !busy, let overview else { return }
-        busy = true
-        defer { busy = false }
+    func reset() {
+        revision += 1
+        selected = nil
+        review = nil
         message = nil
+        checking = false
+        busy = false
+    }
+
+    func clear() {
+        reset()
+        overview = nil
+        cards = []
+    }
+
+    func select(_ card: AppointmentView?) {
+        reset()
+        selected = card
+    }
+
+    func current(_ start: Int) -> Bool { revision == start && !Task.isCancelled }
+
+    func refresh(overview read: () async throws -> AppointmentOverview,
+                 desk: (AppointmentChoice) async throws -> [AppointmentView]) async {
+        var start = revision
         do {
+            let o = try await read()
+            guard current(start) else { return }
+            if overview?.key != o.key {
+                clear()
+                start = revision
+            }
+            overview = o
+            let rows = o.enabled ? try await desk(.list) : []
+            guard current(start) else { return }
+            cards = rows
+            if message == L("ap.offline") { message = nil }
+            if let card = selected, checking || card.state == .open || card.state == .approved {
+                let result = try await desk(.show(id: card.id)).first
+                guard current(start), let result, result.id == card.id else { return }
+                if result != card || checking { select(result) }
+            }
+        } catch {
+            if current(start) && message == nil && !checking { message = L("ap.offline") }
+        }
+    }
+
+    func run(_ operation: (Int) async throws -> Void) async {
+        guard !busy, overview != nil else { return }
+        revision += 1
+        let start = revision
+        busy = true
+        message = nil
+        checking = false
+        defer {
+            if start == revision {
+                busy = false
+                revision += 1
+            }
+        }
+        do { try await operation(start) }
+        catch {
+            guard current(start) else { return }
+            switch error {
+            case let CoreError.Invalid(text), let CoreError.Failed(text),
+                 let CoreError.Setup(text), let CoreError.Stale(text):
+                message = text
+            default: message = error.localizedDescription
+            }
+        }
+    }
+
+    func loadReview(_ read: () async throws -> AppointmentReview) async {
+        await run { start in
+            let result = try await read()
+            guard current(start) else { return }
+            review = result
+        }
+    }
+
+    func remove(_ read: () async throws -> AppointmentView?) async {
+        await run { start in
+            let result = try await read()
+            guard current(start) else { return }
+            select(result)
+        }
+    }
+
+    func enable(_ saved: AppointmentReview, write: (String) async throws -> [String],
+                reload: () async throws -> AppointmentReview) async {
+        guard overview?.canEnable == true, review?.snapshot == saved.snapshot else { return }
+        await run { start in
+            do {
+                let skipped = try await write(saved.snapshot)
+                guard current(start) else { return }
+                message = skipped.isEmpty ? L("ap.enabled") : L("ap.skipped", skipped.joined(separator: ", "))
+            } catch {
+                guard current(start) else { return }
+                if case let CoreError.Failed(text) = error { message = text }
+                else { message = error.localizedDescription }
+            }
+            review = nil
+            let fresh = try? await reload()
+            guard current(start) else { return }
+            review = fresh
+        }
+    }
+
+    func decide(_ choice: AppointmentChoice, on card: AppointmentView,
+                verify: @MainActor (String) async throws -> Bool,
+                call: @MainActor (AppointmentChoice, Bool) async throws -> [AppointmentView]) async {
+        guard let overview, selected == card else { return }
+        await run { start in
             let result = try await AppointmentSubmission.perform(
                 choice: choice, card: card, presence: overview.presenceRequired, verify: verify,
-                stillCurrent: { selected?.id == card.id && selected?.state == card.state },
-                uncertain: { message = L("ap.unknown") },
-                call: { try await core.appointmentDesk(choice: $0, userVerified: $1) })
-            if let result, selected?.id == result.id {
-                revision += 1
-                selected = result
-            }
-        } catch { message = describe(error) }
-        await refresh()
+                stillCurrent: { self.current(start) },
+                uncertain: { self.checking = true }, call: call)
+            guard current(start), let result, result.id == card.id else { return }
+            select(result)
+        }
     }
 }
 
@@ -355,10 +449,13 @@ enum AppointmentSubmission {
         let checked = presence ? try await verify(L("ap.verify", verb, card.question)) : false
         guard stillCurrent() else { return nil }
         do {
-            return try await call(choice, checked).first
-        } catch {
+            let result = try await call(choice, checked).first
+            return stillCurrent() ? result : nil
+        } catch CoreError.AppointmentUnknown {
+            guard stillCurrent() else { return nil }
             uncertain()
-            return try? await call(.show(id: card.id), false).first
+            let result = try? await call(.show(id: card.id), false).first
+            return stillCurrent() ? result : nil
         }
     }
 }

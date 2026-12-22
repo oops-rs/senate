@@ -1779,11 +1779,68 @@ pub struct PersonalLine {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ChairReview {
+    /// Display only. Resume always uses the journal's own plan.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub plan: std::collections::BTreeMap<CommitteeId, PlannedChair>,
     #[serde(default)]
     pub pending: bool,
     pub enabled: bool,
     pub chairs: Vec<senate_core::api::ChairInfo>,
     pub joints: Vec<senate_core::joint::JointInfo>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PlannedChair {
+    pub senator: SenatorName,
+    pub skipped: bool,
+    pub applied: bool,
+}
+
+impl ChairReview {
+    pub fn chair_line(&self, info: &senate_core::api::ChairInfo, l: senate_core::Locale) -> String {
+        let current = info
+            .chair
+            .as_ref()
+            .map(ToString::to_string)
+            .unwrap_or_else(|| l.pick("暂无主席", "No chair").into());
+        if self.pending
+            && let Some(row) = self.plan.get(&info.committee)
+        {
+            let saved = &row.senator;
+            if row.skipped {
+                return l.pick(
+                    format!("{saved} · 跳过。现任：{current}，需另行任命。"),
+                    format!(
+                        "{saved} · skipped. Current chair: {current}. A separate appointment is needed."
+                    ),
+                );
+            }
+            if row.applied {
+                return l.pick(
+                    format!("{saved} · 已执行。现任：{current}"),
+                    format!("{saved} · applied. Current chair: {current}"),
+                );
+            }
+            return l.pick(
+                format!("{saved} · 将按已确认的清单任命"),
+                format!("{saved} · will appoint as confirmed"),
+            );
+        }
+        if info.chair.is_none() {
+            return current;
+        }
+        let state = if info.appointment().is_some() {
+            l.pick("已任命", "appointed")
+        } else if !self.enabled
+            && !self.pending
+            && info.source == Some(senate_core::ChairSource::Set)
+        {
+            l.pick("待确认", "will appoint")
+        } else {
+            l.pick("仅协调", "coordinates only")
+        };
+        format!("{current} · {state}")
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

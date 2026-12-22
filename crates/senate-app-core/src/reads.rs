@@ -1386,29 +1386,16 @@ impl AppointmentReview {
         let committees = r
             .chairs
             .iter()
-            .map(|info| {
-                let state = if info.appointment().is_some() {
-                    locale.pick("已任命", "appointed")
-                } else if !r.enabled && info.source == Some(senate_core::ChairSource::Set) {
-                    locale.pick("待确认", "will appoint")
-                } else {
-                    locale.pick("仅协调", "coordinates only")
-                };
-                CommitteeReview {
-                    committee: info.committee.to_string(),
-                    chair: info
-                        .chair
-                        .as_ref()
-                        .map(|c| format!("{c} · {state}"))
-                        .unwrap_or_else(|| locale.pick("暂无主席", "No chair").into()),
-                    authority: senate_machine::ipc::chair_authority(info, locale),
-                    secretaries: info
-                        .secretaries
-                        .iter()
-                        .filter(|s| s.ended.is_none())
-                        .map(|s| format!("{} · {} #{}", s.secretary, s.by, s.since))
-                        .collect(),
-                }
+            .map(|info| CommitteeReview {
+                committee: info.committee.to_string(),
+                chair: r.chair_line(info, locale),
+                authority: senate_machine::ipc::chair_authority(info, locale),
+                secretaries: info
+                    .secretaries
+                    .iter()
+                    .filter(|s| s.ended.is_none())
+                    .map(|s| format!("{} · {} #{}", s.secretary, s.by, s.since))
+                    .collect(),
             })
             .collect();
         let joints = r

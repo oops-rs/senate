@@ -63,6 +63,20 @@ pub enum CoreError {
     /// app's language.
     #[error("{message}")]
     Stale { message: String },
+    /// The decision may have reached the writer. Only Show is safe to automate.
+    #[error("{message}")]
+    AppointmentUnknown { message: String },
+}
+
+fn appointment_error(error: senate_machine::ipc::ClientError) -> CoreError {
+    use senate_machine::ipc::{ClientError, codes};
+    let message = crate::model::message(&error);
+    match error {
+        ClientError::Remote(e) if e.code == codes::APPOINTMENT_UNKNOWN => {
+            CoreError::AppointmentUnknown { message }
+        }
+        _ => CoreError::Failed { message },
+    }
 }
 
 /// Told how a file transfer goes, on the core's threads: the bytes moved
@@ -902,9 +916,13 @@ impl AppCore {
         };
         let cards: Vec<AppointmentCard> = self
             .on_runtime_as(user_verified, move |driver| async move {
-                driver.read(&Request::AppointmentDesk { decision }).await
+                Ok(driver
+                    .link()
+                    .call(&Request::AppointmentDesk { decision })
+                    .await)
             })
-            .await?;
+            .await?
+            .map_err(appointment_error)?;
         Ok(cards.into_iter().map(Into::into).collect())
     }
 
@@ -2360,6 +2378,26 @@ impl Sink for ListenerSink {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn appointment_only_marks_an_uncertain_write_for_lookup() {
+        use senate_machine::ipc::{AppointmentDecision, ClientError, IpcError};
+        let req = Request::AppointmentDesk {
+            decision: AppointmentDecision::Approve { id: EventId::new() },
+        };
+        let lost = req.appointment_transport_error(ClientError::Timeout);
+        assert!(matches!(
+            appointment_error(lost),
+            CoreError::AppointmentUnknown { .. }
+        ));
+        let refused = ClientError::Remote(IpcError::bad_request("refused"));
+        assert_eq!(
+            appointment_error(refused),
+            CoreError::Failed {
+                message: "refused".into()
+            }
+        );
+    }
 
     #[test]
     fn appointment_list_requires_a_running_desk() {

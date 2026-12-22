@@ -5326,6 +5326,7 @@ async fn appointment_node_person_preserves_presence() {
         person.hub = Some(link.clone());
         enable_fake(&person);
         let reviewed = ipc::ChairReview {
+            plan: Default::default(),
             enabled: false,
             pending: false,
             chairs: vec![],

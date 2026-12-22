@@ -67,9 +67,9 @@ struct InboxView: View {
         VStack(spacing: 0) {
             if store.state.online, !store.hidePrivate, let core = store.core,
                store.app.remote?.verifiesOnThisMac != false,
-               store.state.senates.contains(where: { $0.primary && $0.speakerIsYou }) {
+               let primary = store.state.senates.first(where: { $0.primary && $0.speakerIsYou }) {
                 AppointmentDesk(core: core, verify: { try await store.app.verifyUser($0) }, hasWork: $appointmentWork)
-                    .id(ObjectIdentifier(core as AnyObject))
+                    .id(ObjectIdentifier(core as AnyObject)).id(primary.key).id(primary.speaker)
                     .padding()
             }
             if items.isEmpty && appointmentWork {
