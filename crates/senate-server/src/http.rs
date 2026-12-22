@@ -6,6 +6,7 @@ mod compression;
 mod conference;
 mod discovery;
 mod governance;
+mod invitations;
 mod joint;
 mod orders;
 mod roles;
@@ -44,6 +45,7 @@ use failure::HttpFailure as ApiFailure;
 /// dereferences to), and what only the HTTP routes use.
 #[derive(Clone)]
 pub(crate) struct AppState {
+    pub(crate) invitations: invitations::Invitations,
     pub(crate) store: Arc<dyn sins::storage::LogStore>,
     pub(crate) ops: Context,
     pub(crate) dispatched: crate::personal::Known,
@@ -578,26 +580,42 @@ async fn stream(
     path: Result<Path<String>, PathRejection>,
     params: Result<Query<StreamQuery>, QueryRejection>,
     headers: HeaderMap,
+    local: Option<axum::Extension<LocalIdentity>>,
 ) -> Result<Response, ApiFailure> {
     let committee = committee_path(path)?;
     let watch_conferences = headers
         .get(sins::api::WATCH_CONFERENCES_HEADER)
         .is_some_and(|value| value == "1");
+    let params = query(params).map_err(Into::into);
+    let agent = params.as_ref().ok().and_then(|p| p.senator.clone());
     let feed = procedure::invoke(
         &state,
         &person,
         caller.0.as_ref(),
         procedure::Open(
-            committee,
+            committee.clone(),
             procedure::Subscribe {
-                params: query(params).map_err(Into::into),
+                params,
                 last_event_id: last_event_id(&headers).map_err(Into::into),
                 watch_conferences,
             },
         ),
     )
     .await?;
-    Ok(sse_response(feed))
+    let owner = person.into_name();
+    let Some(agent) = agent.filter(|a| a.name() != &owner) else {
+        return Ok(sse_response(feed));
+    };
+    let connection = invitations::Connection {
+        ctx: state.ops,
+        owner,
+        committee,
+        local: local.map(|identity| identity.0),
+        authorization: headers.get(header::AUTHORIZATION).cloned(),
+    };
+    Ok(sse_response(
+        feed.inspect(connection.watch(&state.invitations, agent)),
+    ))
 }
 
 /// A stream's frames as an SSE response, each as `sins::api` names
