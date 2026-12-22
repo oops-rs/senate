@@ -773,7 +773,7 @@ impl Shared {
             chair_authority: if self.machines.require_appointed.load(Ordering::SeqCst) {
                 Some(self.verified_chair_info(&committee).await?)
             } else {
-                self.cached_chair_info(&committee)
+                None
             },
         })
     }

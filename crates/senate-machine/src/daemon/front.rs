@@ -385,7 +385,11 @@ impl Front {
             seat_duty_policy: me.seat_duty_policy,
         };
         Ok(ipc::WhoamiReply {
-            chair_authority,
+            chair_authority: if me.appointed_authority {
+                chair_authority
+            } else {
+                Vec::new()
+            },
             capabilities: crate::capabilities::for_identity(&identity, self.primary().locale),
             identity,
             seat: Some(shared.seat_status(&session)),

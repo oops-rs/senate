@@ -922,18 +922,25 @@ fn desk_line(
 }
 
 /// Each committee's chair.
-fn chairs_line(chairs: &[senate_core::api::ChairInfo], l: Locale) -> String {
+fn chairs_line(chairs: &[crate::ipc::ChairStatus], l: Locale) -> String {
     let list: Vec<String> = chairs
         .iter()
         .map(|c| {
             format!(
-                "{} {} · {}",
+                "{} {}{}",
                 c.committee,
                 c.chair
                     .as_ref()
                     .map(|chair| Address::senator(chair).in_text())
                     .unwrap_or_else(|| l.pick("（无）", "(none)").into()),
-                crate::ipc::chair_authority(c, l)
+                if c.appointed_authority {
+                    format!(
+                        " · {}",
+                        crate::ipc::term_description(c.appointment.as_ref(), l)
+                    )
+                } else {
+                    String::new()
+                }
             )
         })
         .collect();
@@ -1445,7 +1452,7 @@ mod tests {
             }),
             present: present.iter().map(|p| name(p)).collect(),
             chairs: vec![
-                serde_json::from_value::<senate_core::api::ChairInfo>(serde_json::json!({
+                serde_json::from_value::<crate::ipc::ChairStatus>(serde_json::json!({
                     "committee": CommitteeId::new("refund-v2").unwrap(),
                     "chair": Some(name("codex"))
                 }))

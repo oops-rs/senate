@@ -52,14 +52,23 @@ impl Shared {
             && let [Address::Senator(_)] = event.to.as_slice()
             && let Some(actor) = event.from.as_senator()
             && !event.meta.contains_key(meta::EXPECTED_APPOINTMENT)
-            && let Some(info) = self.cached_chair_info(&event.committee)
-            && let Some(term) = info.appointment()
-            && &term.chair == actor
         {
-            event.meta.insert(
-                meta::EXPECTED_APPOINTMENT.into(),
-                serde_json::json!(term.id),
-            );
+            let info = match self.cached_chair_info(&event.committee) {
+                Some(info) => info.appointment,
+                None => self
+                    .verified_chair_info(&event.committee)
+                    .await?
+                    .appointment()
+                    .cloned(),
+            };
+            if let Some(term) = info
+                && &term.chair == actor
+            {
+                event.meta.insert(
+                    meta::EXPECTED_APPOINTMENT.into(),
+                    serde_json::json!(term.id),
+                );
+            }
         }
         let (key, source) = match id {
             None => return self.post_receipt(event).await,
@@ -439,14 +448,6 @@ impl Shared {
             .with_refs(refs);
         if let Some(root) = root {
             event = event.in_thread(root.seq);
-            // A returning chair must never adopt work from its previous term.
-            if request
-                && root.from == event.from
-                && let Some(senate_core::ExecutionAuthMode::Appointed { appointment, .. }) =
-                    senate_core::ExecutionAuthPayload::of(&root).map(|auth| auth.mode)
-            {
-                event = event.with_meta(meta::EXPECTED_APPOINTMENT, serde_json::json!(appointment));
-            }
         }
         Ok(self.post_message(event, id).await?.0)
     }

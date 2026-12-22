@@ -114,14 +114,14 @@ pub fn status(sessions: Vec<Session>) -> StatusReply {
 /// `carol-desk`, declares its `refund-dev` seat there; this Senate is
 /// registered with the one above.
 pub fn roles() -> senate_machine::ipc::RolesReply {
-    use senate_core::{ChildSeat, ChildSenate, PresenceState, api::ChairInfo};
+    use senate_core::{ChildSeat, ChildSenate, PresenceState};
     use senate_machine::ipc::{Registration, RolesReply, UplinkStatus};
     RolesReply {
         senate: Some(SENATE.parse().unwrap()),
         office: None,
         present: Vec::new(),
         chairs: vec![
-            serde_json::from_value::<ChairInfo>(serde_json::json!({
+            serde_json::from_value(serde_json::json!({
                 "committee": committee(),
                 "chair": Some(path("claude"))
             }))
@@ -2299,7 +2299,7 @@ pub fn busy_senate(w: &mut World) {
     if let Some(roles) = w.status.roles.as_mut() {
         for (committee, chair) in [("payments", ledger), ("docs", scribe)] {
             roles.chairs.push(
-                serde_json::from_value::<senate_core::api::ChairInfo>(serde_json::json!({
+                serde_json::from_value(serde_json::json!({
                     "committee": c(committee),
                     "chair": Some(path(chair))
                 }))
@@ -2307,7 +2307,7 @@ pub fn busy_senate(w: &mut World) {
             );
         }
         roles.chairs.push(
-            serde_json::from_value::<senate_core::api::ChairInfo>(serde_json::json!({
+            serde_json::from_value(serde_json::json!({
                 "committee": c("infra")
             }))
             .expect("valid fixture"),

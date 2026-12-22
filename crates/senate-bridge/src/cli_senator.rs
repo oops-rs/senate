@@ -150,7 +150,11 @@ pub(super) async fn show_identity(
     )
     .await?;
     if json {
-        return print_json(&reply);
+        return if reply.chair_authority.is_empty() {
+            print_json(&reply.identity)
+        } else {
+            print_json(&reply)
+        };
     }
     let identity = reply.identity;
     println!(
@@ -287,7 +291,9 @@ pub(super) fn run_senator(command: SenatorCmd, output: Output) -> anyhow::Result
                     locale,
                 )
             );
-            println!("{}", ipc::chair_authority(&info, locale));
+            if !info.appointments.is_empty() {
+                println!("{}", ipc::chair_authority(&info, locale));
+            }
             Ok(())
         }
         SenatorCmd::Unalias { alias } => {

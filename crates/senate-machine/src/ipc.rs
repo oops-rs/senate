@@ -3764,6 +3764,17 @@ pub struct ChairDocketReply {
 
 /// The Speaker's office, the chairs and the child Senates, as `senate
 /// status` shows them.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChairStatus {
+    pub committee: CommitteeId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chair: Option<SenatorName>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub appointed_authority: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub appointment: Option<senate_core::Appointment>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct RolesReply {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -3775,7 +3786,7 @@ pub struct RolesReply {
     pub present: Vec<SenatorName>,
     /// Each committee's chair.
     #[serde(default)]
-    pub chairs: Vec<senate_core::api::ChairInfo>,
+    pub chairs: Vec<ChairStatus>,
     #[serde(default)]
     pub children: Vec<senate_core::api::ChildSenate>,
     /// The Senate above, when this machine's Senate is a child of it: its
@@ -4024,7 +4035,13 @@ pub struct CommitteeBrief {
 }
 
 pub fn chair_authority(info: &senate_core::api::ChairInfo, locale: senate_core::Locale) -> String {
-    if let Some(term) = info.appointment() {
+    term_description(info.appointment(), locale)
+}
+pub fn term_description(
+    term: Option<&senate_core::Appointment>,
+    locale: senate_core::Locale,
+) -> String {
+    if let Some(term) = term {
         locale.pick(
             format!(
                 "{} 由 {} 于 #{} 任命，可批准本委员会工作。",

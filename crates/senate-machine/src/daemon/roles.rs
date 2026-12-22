@@ -47,7 +47,7 @@ const ROLE_TIMEOUT: Duration = Duration::from_secs(2);
 /// What this side knows of one committee's chair.
 #[derive(Debug, Default)]
 pub(crate) struct ChairCache {
-    appointments: Vec<senate_core::Appointment>,
+    latest: Option<senate_core::Appointment>,
     /// As the server said (`GET .../chair`), kept current from the log.
     known: Option<(SenatorName, ChairSource)>,
     /// The log as this side saw it.
@@ -69,7 +69,7 @@ impl ChairCache {
         self.fold.observe(event);
         if let Some(change) = CommitteeSeatChange::of(event)
             && change.action == CommitteeSeatAction::Unseat
-            && let Some(term) = self.appointments.last_mut()
+            && let Some(term) = self.latest.as_mut()
             && term.ended.is_none()
             && term.chair == change.senator
             && term.since < event.seq
@@ -77,15 +77,15 @@ impl ChairCache {
             term.ended = Some(event.seq);
         }
         if ChairPayload::of(event).is_some()
-            && self.appointments.last().is_none_or(|a| a.since < event.seq)
+            && self.latest.as_ref().is_none_or(|a| a.since < event.seq)
         {
-            if let Some(term) = self.appointments.last_mut()
+            if let Some(term) = self.latest.as_mut()
                 && term.ended.is_none()
             {
                 term.ended = Some(event.seq);
             }
             if let Some(term) = self.fold.appointment() {
-                self.appointments.push(term.clone());
+                self.latest = Some(term.clone());
             }
         }
         if let Some(change) = CommitteeSeatChange::of(event) {
@@ -123,13 +123,22 @@ impl ChairCache {
         self.held.replace(now).is_some()
     }
 
-    fn snapshot(&self, committee: &CommitteeId) -> Option<ChairInfo> {
+    fn snapshot(&self, committee: &CommitteeId, enabled: bool) -> Option<ipc::ChairStatus> {
         let chair = self.chair();
-        if chair.is_none() && self.appointments.is_empty() {
+        if chair.is_none() && (!enabled || self.latest.is_none()) {
             return None;
         }
-        // SINS ChairInfo is non-exhaustive and has no public constructor.
-        serde_json::from_value(serde_json::json!({"committee":committee,"chair":chair,"source":self.known.as_ref().map(|(_,s)|s),"appointments":self.appointments})).ok()
+        let appointment = self
+            .latest
+            .as_ref()
+            .filter(|a| enabled && a.ended.is_none() && Some(&a.chair) == chair.as_ref())
+            .cloned();
+        Some(ipc::ChairStatus {
+            committee: committee.clone(),
+            chair,
+            appointed_authority: enabled,
+            appointment,
+        })
     }
 
     fn chair(&self) -> Option<SenatorName> {
@@ -446,7 +455,7 @@ impl Shared {
             let mut chairs = lock(&self.chairs);
             let cache = chairs.entry(event.committee.clone()).or_default();
             let before = cache.chair();
-            let prior_term = cache.appointments.last().cloned();
+            let prior_term = cache.latest.clone();
             let seats_changed = cache.observe(event);
             if cache.handed_over() {
                 lock(&self.chair_moved).insert(event.committee.clone());
@@ -454,7 +463,7 @@ impl Shared {
             }
             (
                 seats_changed,
-                cache.chair() != before || cache.appointments.last() != prior_term.as_ref(),
+                cache.chair() != before || cache.latest.as_ref() != prior_term.as_ref(),
             )
         };
         if moved {
@@ -480,8 +489,8 @@ impl Shared {
             let mut chairs = lock(&self.chairs);
             let cache = chairs.entry(info.committee.clone()).or_default();
             let before = cache.chair();
-            let authority_changed = cache.appointments != info.appointments;
-            cache.appointments.clone_from(&info.appointments);
+            let authority_changed = cache.latest.as_ref() != info.appointments.last();
+            cache.latest = info.appointments.last().cloned();
             cache.known = info
                 .chair
                 .clone()
@@ -2226,8 +2235,11 @@ impl Shared {
     /// The roles as this side knows them now, with no request: the office
     /// and the children `/v1/me` last named, the chairs known from the
     /// log, and the registration with the Senate above.
-    pub(super) fn cached_chair_info(&self, committee: &CommitteeId) -> Option<ChairInfo> {
-        lock(&self.chairs).get(committee)?.snapshot(committee)
+    pub(super) fn cached_chair_info(&self, committee: &CommitteeId) -> Option<ipc::ChairStatus> {
+        lock(&self.chairs).get(committee)?.snapshot(
+            committee,
+            self.machines.require_appointed.load(Ordering::SeqCst),
+        )
     }
 
     pub(crate) fn roles_now(&self) -> RolesReply {
@@ -2237,7 +2249,9 @@ impl Shared {
             present: self.present_workers(),
             chairs: lock(&self.chairs)
                 .iter()
-                .filter_map(|(c, cache)| cache.snapshot(c))
+                .filter_map(|(c, cache)| {
+                    cache.snapshot(c, self.machines.require_appointed.load(Ordering::SeqCst))
+                })
                 .collect(),
             children: lock(&self.children).clone(),
             uplink: self.uplink_status(),
