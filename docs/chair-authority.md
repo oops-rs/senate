@@ -4,6 +4,11 @@ The switch starts off, including after an upgrade. Use `senate desk chairs`
 to review chairs and active Joint agreements. The desk is where the Speaker
 makes decisions that affect a running Senate. Setup does not change roles.
 
+Even with the switch off, chairs queue at the worker limit. A person can
+start a worker immediately and that worker counts toward the limit. Once
+a worker starts, it leaves the queue. Unfinished steps resume separately.
+A refused duty no longer blocks the first task.
+
 1. Upgrade and reconnect paired apps and compute nodes. Close older clients.
    The daemon checks the same readers and external access as a personal
    write. Offline paired apps and unverifiable readers block the change.
@@ -58,6 +63,9 @@ chair to accept it. The agreement itself grants no execution rights.
 新装和升级后默认关闭。议长可用 `senate desk chairs` 查看各委员会主席和有效的
 Joint 协议。请先升级并重新连接配对应用和计算节点，关闭旧客户端。无法核实的
 读取方或离线的配对应用会阻止启用。
+
+开关关闭时主席也要在执行者名额满时排队。本人可直接启动，启动后计入名额。
+执行者一旦启动就离开队列，其余步骤单独恢复。职责被拒绝不影响首项任务。
 
 在控制面运行 `senate desk chairs --enable`，核对所有标为「待确认」的主席。
 仅在同意全部任命时输入 `yes`。关闭系统现场验证也会检查操作者身份。

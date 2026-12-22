@@ -793,7 +793,9 @@ fn launch_request(
         .transpose()?;
     let request = Request::Spawn {
         remote_caller: None,
-        attempt_id: Some(attempt_id.unwrap_or_else(ipc::new_spawn_attempt_id)),
+        attempt_id: Some(ipc::canonical_spawn_id(
+            attempt_id.unwrap_or_else(ipc::new_spawn_attempt_id),
+        )),
         session,
         runtime,
         profile,

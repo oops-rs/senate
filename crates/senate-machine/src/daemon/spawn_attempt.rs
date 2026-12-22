@@ -98,10 +98,12 @@ impl SpawnAttempt {
         // The listener may have been restarted while its old connection
         // handler was still active. Only the handler that claims Prepared
         // durably can cross the creation boundary.
-        if !store
-            .advance_spawn_attempt(&self.id, &self.saved, &next)
-            .map_err(internal)?
-        {
+        let saved = if matches!(self.record.phase, Phase::Bound(_)) {
+            store.bind_spawn_attempt(&self.id, &self.saved, &next, &self.record.order.committee)
+        } else {
+            store.advance_spawn_attempt(&self.id, &self.saved, &next)
+        };
+        if !saved.map_err(internal)? {
             return Err(changed(&self.id));
         }
         self.saved = next;
@@ -247,18 +249,12 @@ impl Shared {
         Ok(caller)
     }
 
-    async fn queued_authority(
-        &self,
-        entry: &workers::Entry,
-        record: &Record,
-    ) -> Result<HostAuthority, IpcError> {
-        if entry.committee != record.order.committee || entry.actor != record.actor {
-            return Err(appointment_changed());
-        }
+    async fn saved_authority(&self, record: &Record) -> Result<HostAuthority, IpcError> {
+        let committee = &record.order.committee;
         let auth = if let Some(caller) = &record.caller {
             let selector = self.queued_caller(
                 &caller.selector,
-                &entry.committee,
+                committee,
                 caller
                     .term
                     .as_ref()
@@ -273,23 +269,176 @@ impl Shared {
             }
             auth
         } else {
-            // Older Created receipts only deferred appointed tasks.
-            if record.appointment.is_none() {
+            if record.appointment.is_some() {
                 return Err(appointment_changed());
             }
-            self.authorize_spawn_inner(
-                &SessionSelector::default(),
-                Some(&ipc::RemoteSpawnCaller::Session {
-                    senator: entry.asker().ok_or_else(appointment_changed)?,
-                    committee: Some(entry.committee.clone()),
-                    managed_acp: false,
-                }),
-                true,
-            )
-            .await?
+            self.authorize_spawn_inner(&SessionSelector::default(), None, true)
+                .await?
         };
-        auth.check_target(&entry.committee, false)?;
+        auth.check_target(committee, false)?;
         Ok(auth)
+    }
+
+    async fn task_receipt(
+        &self,
+        committee: &CommitteeId,
+        id: &EventId,
+    ) -> Result<Option<Seq>, IpcError> {
+        let id = id.to_string();
+        let mut after = Seq::ZERO;
+        loop {
+            let page = self
+                .api
+                .events(committee, after, Some(api::MAX_PAGE))
+                .await
+                .map_err(server_error)?;
+            for value in &page.events {
+                if value["id"].as_str() == Some(id.as_str()) {
+                    return client::seq_of(value)
+                        .map(Some)
+                        .ok_or_else(|| IpcError::new(codes::SERVER, "Unknown task receipt"));
+                }
+            }
+            if !page.has_more {
+                return Ok(None);
+            }
+            after = page
+                .events
+                .iter()
+                .filter_map(client::seq_of)
+                .max()
+                .filter(|s| *s > after)
+                .ok_or_else(|| IpcError::new(codes::SERVER, "Incomplete task history"))?;
+        }
+    }
+
+    async fn followup_notice(
+        &self,
+        committee: &CommitteeId,
+        id: &str,
+        body: String,
+    ) -> Result<(), IpcError> {
+        let note = NewEvent::new(committee.clone(), Kind::Note, self.person(), body)
+            .with_id(EventId::derived(0, &format!("spawn-task-refused-{id}")))
+            .to(Address::Chair);
+        self.store.queue_host_notice(&note).map_err(internal)?;
+        self.flush_host_notices().await;
+        Ok(())
+    }
+
+    async fn resume_worker(
+        &self,
+        attempt: &mut SpawnAttempt,
+        auth: Result<&HostAuthority, IpcError>,
+    ) -> Result<SpawnReply, IpcError> {
+        let mut reply = match &attempt.record.phase {
+            Phase::Bound(r) => r.as_ref().clone(),
+            Phase::Created(r)
+                if attempt.record.duty.is_some()
+                    || (attempt.record.task.is_some() && r.request.is_none()) =>
+            {
+                r.as_ref().clone()
+            }
+            Phase::Created(r) => return Ok(r.as_ref().clone()),
+            _ => return Err(spawn_outcome_unknown(&attempt.id, "missing worker binding")),
+        };
+        let paths = Paths::new(&self.home);
+        let live = if let Some(host) = self
+            .store
+            .session_host(&reply.session_id)
+            .map_err(internal)?
+        {
+            let running = crate::host::running(&paths, &host).map_err(IpcError::internal)?;
+            // The unit fixture exits on acknowledgement instead of hosting a terminal.
+            #[cfg(test)]
+            let running = running || self.scope_fixture;
+            running && !crate::host::awaiting_publication(&paths, &host)
+        } else {
+            false
+        };
+        if !live {
+            if let Some(id) = &attempt.record.task
+                && reply.request.is_none()
+            {
+                reply.request = self.task_receipt(&reply.committee, id).await?;
+            }
+            let body = if reply.request.is_some() {
+                self.locale.pick(
+                    format!("{} 的任务已提交，执行者已停止。", reply.senator),
+                    format!("{} stopped after its task was sent.", reply.senator),
+                )
+            } else {
+                self.locale.pick(
+                    format!("{} 在首项任务前已停止。", reply.senator),
+                    format!("{} stopped before its first task.", reply.senator),
+                )
+            };
+            self.followup_notice(&reply.committee, &attempt.id, body.clone())
+                .await?;
+            reply.warnings.push(body);
+            attempt.record.task = None;
+            attempt.record.duty = None;
+            attempt.record_created(&self.store, &reply)?;
+            return Ok(reply);
+        }
+        self.finish_worker(attempt, auth).await
+    }
+
+    pub(super) async fn resume_followups(&self) -> Result<(), IpcError> {
+        use futures::StreamExt;
+        let pending = self.store.due_followups().map_err(internal)?;
+        futures::stream::iter(pending)
+            .for_each_concurrent(8, |(id, committee, expires)| async move {
+                let Some(_guard) = self.spawn_attempts.try_enter(&id) else {
+                    return;
+                };
+                if let Err(error) = self.resume_one(&id, &committee, expires).await {
+                    tracing::warn!(%id,%error,"worker follow-up");
+                    let _ = self.store.settle_followup(&id, true);
+                }
+            })
+            .await;
+        Ok(())
+    }
+
+    async fn resume_one(&self, id: &str, committee: &str, expires: i64) -> Result<(), IpcError> {
+        let committee = committee.parse().map_err(IpcError::internal)?;
+        let saved = self
+            .store
+            .spawn_attempt(id)
+            .map_err(internal)?
+            .unwrap_or_default();
+        let outcome = if expires <= chrono::Utc::now().timestamp_millis() {
+            Err(expired(id))
+        } else if let Ok(record) = serde_json::from_str::<Record>(&saved) {
+            let mut attempt = SpawnAttempt {
+                id: id.into(),
+                record,
+                expires,
+                saved,
+            };
+            let auth = self.saved_authority(&attempt.record).await;
+            Box::pin(self.resume_worker(&mut attempt, auth.as_ref().map_err(Clone::clone)))
+                .await
+                .map(|_| ())
+        } else {
+            Err(IpcError::internal("corrupt launch record"))
+        };
+        if let Err(error) = outcome {
+            if matches!(error.code.as_str(), codes::SERVER | codes::MACHINE_OFFLINE) {
+                return Err(error);
+            }
+            self.followup_notice(
+                &committee,
+                id,
+                self.locale.pick(
+                    format!("启动 {id} 的后续步骤已停止，请核对任务。{error}"),
+                    format!("Follow-up for launch {id} stopped. Check the task. {error}"),
+                ),
+            )
+            .await?;
+        }
+        self.store.settle_followup(id, false).map_err(internal)
     }
 
     /// The same continuation runs at publication, on a same-ID retry and
@@ -386,7 +535,7 @@ impl Shared {
                 .ok_or_else(|| spawn_outcome_unknown(&attempt.id, "missing task"))?;
             let sent = match auth {
                 Some(auth) => {
-                    self.post_spawn_task(auth, &mut reply, prompt, Some(id))
+                    self.post_spawn_task(auth, &mut reply, prompt, Some(id.clone()))
                         .await
                 }
                 None => Err(appointment_changed()),
@@ -395,33 +544,35 @@ impl Shared {
                 if error.code != codes::BAD_REQUEST {
                     return Err(error);
                 }
+                if let Some(seq) = self
+                    .task_receipt(&reply.committee, &id)
+                    .await
+                    .map_err(|e| {
+                        IpcError::new(
+                            codes::SERVER,
+                            format!("Task receipt uncertain / 任务回执未确认: {e}"),
+                        )
+                    })?
+                {
+                    reply.request = Some(seq);
+                    attempt.record_created(&self.store, &reply)?;
+                    return Ok(reply);
+                }
                 let worker = Address::senator(&reply.senator).in_text();
+                let reason = error
+                    .message
+                    .split_once("its prompt was not sent: ")
+                    .map_or(error.message.as_str(), |(_, reason)| reason);
                 let body = self.locale.pick(
-                    format!("{worker} 已启动，但首项任务未提交。{}", error.message),
-                    format!(
-                        "{worker} started, but its first task was not sent. {}",
-                        error.message
-                    ),
+                    format!("{worker} 的首项任务未提交。{reason}"),
+                    format!("{worker}’s first task was not sent. {reason}"),
                 );
-                let note = NewEvent::new(
-                    reply.committee.clone(),
-                    Kind::Note,
-                    self.person(),
-                    body.clone(),
-                )
-                .with_id(EventId::derived(
-                    0,
-                    &format!("spawn-task-refused-{}", attempt.id),
-                ))
-                .to(Address::Chair);
-                self.store.queue_host_notice(&note).map_err(internal)?;
+                self.followup_notice(&reply.committee, &attempt.id, body.clone())
+                    .await?;
                 reply.warnings.push(body);
                 attempt.record.task = None;
             }
             attempt.record_created(&self.store, &reply)?;
-            if reply.request.is_none() {
-                self.flush_host_notices().await;
-            }
         }
         Ok(reply)
     }
@@ -445,28 +596,10 @@ impl Shared {
         let Ok(mut record) = serde_json::from_str::<Record>(&json) else {
             return;
         };
-        if matches!(record.phase, Phase::Bound(_) | Phase::Created(_)) {
-            let mut attempt = SpawnAttempt {
-                id: entry.id.clone(),
-                expires: i64::MAX,
-                record,
-                saved: json,
-            };
-            let auth = self.queued_authority(&entry, &attempt.record).await;
-            // An unknown result leaves the entry for the next poll.
-            match self
-                .finish_worker(&mut attempt, auth.as_ref().map_err(Clone::clone))
-                .await
-            {
-                Ok(reply) => {
-                    let _ = self
-                        .report_worker_start(&entry.id, &reply, entry.link.as_ref())
-                        .await;
-                }
-                Err(error) => {
-                    tracing::warn!(attempt_id=%entry.id, %error, "worker follow-up pending")
-                }
-            }
+        if let Phase::Bound(reply) | Phase::Created(reply) = &record.phase {
+            let _ = self
+                .report_worker_start(&entry.id, reply, entry.link.as_ref())
+                .await;
             return;
         }
         drop(guard);
@@ -547,9 +680,10 @@ impl Shared {
         input: SpawnInput,
         id: &str,
     ) -> Result<SpawnReply, IpcError> {
-        self.run_spawn_attempt(selector, remote, input, id, false)
+        let id = ipc::canonical_spawn_id(id.to_owned());
+        self.run_spawn_attempt(selector, remote, input, &id, false)
             .await
-            .map_err(|error| error.with_spawn_attempt(id))
+            .map_err(|error| error.with_spawn_attempt(&id))
     }
 
     async fn run_spawn_attempt(
@@ -649,7 +783,11 @@ impl Shared {
                             record,
                             saved: json,
                         };
-                        return self.finish_worker(&mut attempt, Ok(&auth)).await;
+                        let reply = self.resume_worker(&mut attempt, Ok(&auth)).await?;
+                        self.store
+                            .settle_followup(&attempt.id, false)
+                            .map_err(internal)?;
+                        return Ok(reply);
                     }
                 }
             }
@@ -732,14 +870,18 @@ impl Shared {
         let result = self
             .spawn_authorized(&auth, attempt.record.order.clone(), Some(&mut attempt))
             .await;
-        // A queued worker still without its first task keeps its entry, so
-        // the next poll posts it.
-        if (link.is_some() || retry)
-            && result.is_ok()
-            && let Phase::Created(reply) = &attempt.record.phase
-            && let Err(error) = self.report_worker_start(&attempt.id, reply, link).await
-        {
-            tracing::warn!(%error,"queued launch notice pending");
+        if let Phase::Bound(reply) = &attempt.record.phase {
+            if (retry || link.is_some())
+                && let Err(error) = self.report_worker_start(&attempt.id, reply, link).await
+            {
+                tracing::warn!(%error,"queued launch notice pending");
+            }
+            drop(permit);
+            let reply = self.finish_worker(&mut attempt, Ok(&auth)).await?;
+            self.store
+                .settle_followup(&attempt.id, false)
+                .map_err(internal)?;
+            return Ok(reply);
         }
         match result {
             Err(error)

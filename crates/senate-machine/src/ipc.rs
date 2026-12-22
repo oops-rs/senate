@@ -6059,9 +6059,25 @@ pub fn new_spawn_attempt_id() -> String {
     uuid::Uuid::now_v7().to_string()
 }
 
+pub fn canonical_spawn_id(id: String) -> String {
+    uuid::Uuid::parse_str(&id)
+        .map(|v| v.to_string())
+        .unwrap_or(id)
+}
+
 impl IpcError {
     pub(crate) fn with_spawn_attempt(mut self, id: &str) -> Self {
-        if uuid::Uuid::parse_str(id).is_ok() && !self.message.contains(id) {
+        if self.code == "worker_waiting"
+            || matches!(
+                self.message.trim_start().as_bytes().first(),
+                Some(b'{' | b'[')
+            ) && serde_json::from_str::<serde_json::Value>(&self.message).is_ok()
+        {
+            return self;
+        }
+        if let Ok(id) = uuid::Uuid::parse_str(id)
+            && !self.message.contains(&id.to_string())
+        {
             self.message.push_str(&format!(" (attempt_id: {id})"));
         }
         self

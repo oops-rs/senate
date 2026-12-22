@@ -43,6 +43,10 @@ impl<K: Ord + Clone> Gates<K> {
                 gate
             })
     }
+    pub(super) fn try_enter(&self, agent: &K) -> Option<tokio::sync::OwnedMutexGuard<()>> {
+        self.gate(agent).try_lock_owned().ok()
+    }
+
     pub(super) async fn enter(&self, agent: &K) -> tokio::sync::OwnedMutexGuard<()> {
         self.gate(agent).lock_owned().await
     }

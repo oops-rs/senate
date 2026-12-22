@@ -728,12 +728,8 @@ impl Shared {
         };
         drop(_lifecycle);
         let mut reply = launch.finish();
-        if !appoint_chair
-            && !appoint_secretary
-            && let Some(attempt) = attempt
-        {
-            drop(alias_guard);
-            return self.finish_worker(attempt, Ok(auth)).await;
+        if !appoint_chair && !appoint_secretary && attempt.is_some() {
+            return Ok(reply);
         }
         reply.warnings.extend(duty_reminder);
         if let Some(attempt) = attempt.as_deref_mut() {
@@ -796,7 +792,7 @@ impl Shared {
     async fn append_spawn_step(&self, event: NewEvent) -> Result<ipc::Posted, IpcError> {
         match self.append_raw(event).await? {
             Ok(response) => Ok(self.posted(response).await),
-            Err(error) if matches!(error.status(), Some(400 | 403 | 404 | 409 | 410 | 422)) => {
+            Err(error) if matches!(error.status(), Some(code) if (400..500).contains(&code) && !matches!(code,401|408|429)) => {
                 Err(IpcError::bad_request(error.to_string()))
             }
             Err(error) => Err(server_error(error)),

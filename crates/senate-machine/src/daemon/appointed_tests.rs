@@ -59,6 +59,51 @@ async fn rig_counted(
     let desk = routes.personal().unwrap().clone();
     let fail_once = AtomicBool::new(true);
     let local: crate::client::LocalTransport = Arc::new(move |request| {
+        let text = request
+            .body()
+            .and_then(|b| b.as_bytes())
+            .map(String::from_utf8_lossy)
+            .unwrap_or_default();
+        if let Ok(pair) = CF_HOLD.try_with(Clone::clone)
+            && text.contains(pair.0)
+        {
+            let routes = routes.clone();
+            return Box::pin(async move {
+                pair.1.notify_one();
+                pair.2.notified().await;
+                routes.send(request).await
+            });
+        }
+        if text.contains("fixture-refuse") {
+            return Box::pin(async {
+                Ok(http::Response::builder()
+                    .status(409)
+                    .body(String::new())
+                    .unwrap()
+                    .into())
+            });
+        }
+        if text.contains("reject-too-large") {
+            return Box::pin(async {
+                Ok(http::Response::builder()
+                    .status(413)
+                    .body(String::new())
+                    .unwrap()
+                    .into())
+            });
+        }
+        if text.contains("lost-after-commit") && fail_once.swap(false, Ordering::SeqCst) {
+            let routes = routes.clone();
+            return Box::pin(async move {
+                let response = routes.send(request).await?;
+                assert!(response.status().is_success());
+                Ok(http::Response::builder()
+                    .status(503)
+                    .body(String::new())
+                    .unwrap()
+                    .into())
+            });
+        }
         if request
             .body()
             .and_then(|b| b.as_bytes())
@@ -1910,4 +1955,260 @@ async fn recover_launch(interrupt: bool, duplicate_duty: bool) -> anyhow::Result
     }
     server.shutdown().await?;
     Ok(())
+}
+
+#[tokio::test]
+async fn review_cf_413() -> anyhow::Result<()> {
+    Box::pin(review_cf_queue(1)).await
+}
+#[tokio::test]
+async fn review_cf_lost() -> anyhow::Result<()> {
+    Box::pin(review_cf_queue(2)).await
+}
+#[tokio::test]
+async fn review_cf_switch() -> anyhow::Result<()> {
+    Box::pin(review_cf_queue(3)).await
+}
+#[tokio::test]
+async fn review_cf_return() -> anyhow::Result<()> {
+    Box::pin(review_cf_queue(4)).await
+}
+#[tokio::test]
+async fn review_cf_bound() -> anyhow::Result<()> {
+    Box::pin(review_cf_queue(5)).await
+}
+async fn review_cf_queue(case: u8) -> anyhow::Result<()> {
+    let dir = crate::testenv::short_tempdir()?;
+    let (server, front) = Box::pin(rig(dir.path(), Arc::new(senate_log::MemoryStore::new()))).await;
+    let s = front.primary();
+    let c = project();
+    let selector = SessionSelector::default();
+    if case == 3 || case == 9 {
+        Box::pin(s.on_set_chair(&selector, Some(c.clone()), agent("lead"), None)).await?;
+    } else {
+        Box::pin(enable(&front)).await;
+        Box::pin(appoint(s, "lead")).await;
+    }
+    let caller = ipc::RemoteSpawnCaller::Session {
+        senator: agent("lead"),
+        committee: Some(c.clone()),
+        managed_acp: false,
+    };
+    let mut input = first_task_input(dir.path())?;
+    input.duty = None;
+    input.prompt = Some(
+        match case {
+            1 => "reject-too-large",
+            2 => "lost-after-commit",
+            _ => "plain-task",
+        }
+        .into(),
+    );
+    let file = Paths::new(dir.path()).senate_toml();
+    let config = std::fs::read_to_string(&file)?;
+    std::fs::write(
+        file,
+        config.replace(
+            "[worktrees]",
+            "allow_agent_spawn_from = [\"studio\"]\n[worktrees]",
+        ),
+    )?;
+    if case == 8 {
+        input.duty = Some(
+            "Check the release candidate against the acceptance tests and report regressions."
+                .into(),
+        );
+    }
+    if case == 9 {
+        input.duty=Some("fixture-refuse check every build and all the acceptance reports for the release candidate.".into());
+        input.prompt = Some("fixture-refuse task".into());
+        for who in [None, Some(&caller)] {
+            let id = ipc::new_spawn_attempt_id();
+            let reply = Box::pin(s.on_spawn_attempt(&selector, who, input.clone(), &id)).await?;
+            assert!(
+                reply
+                    .warnings
+                    .iter()
+                    .map(|w| w.matches("started").count())
+                    .sum::<usize>()
+                    <= 1
+            );
+            assert_eq!(reply.warnings.len(), 2);
+            assert_eq!(
+                Box::pin(s.on_spawn_attempt(&selector, who, input.clone(), &id)).await?,
+                reply
+            );
+        }
+        server.shutdown().await?;
+        return Ok(());
+    }
+    let mut held = vec![];
+    for n in 0..8 {
+        held.push(
+            s.reserve_worker(&c, &n.to_string(), "lead".into(), workers::Source::Agent)
+                .await?,
+        );
+    }
+    let id = ipc::new_spawn_attempt_id();
+    let later = ipc::new_spawn_attempt_id();
+    let id = if case == 6 { id.to_uppercase() } else { id };
+    let first = Box::pin(s.on_spawn_attempt(&selector, Some(&caller), input.clone(), &id))
+        .await
+        .unwrap_err();
+    assert_eq!(first.code, "worker_waiting");
+    if case == 6 {
+        server.shutdown().await?;
+        assert!(
+            serde_json::from_str::<serde_json::Value>(&first.message).is_ok(),
+            "{}",
+            first.message
+        );
+        return Ok(());
+    }
+    if case == 1 {
+        input.prompt = Some("second-task".into());
+        assert_eq!(
+            Box::pin(s.on_spawn_attempt(&selector, Some(&caller), input.clone(), &later))
+                .await
+                .unwrap_err()
+                .code,
+            "worker_waiting"
+        );
+    }
+    if case == 3 {
+        Box::pin(enable(&front)).await;
+    }
+    if case == 4 {
+        Box::pin(appoint(s, "next")).await;
+        Box::pin(appoint(s, "lead")).await;
+    }
+    let db = rusqlite::Connection::open(Paths::new(dir.path()).state_db())?;
+    if case == 5 {
+        db.execute_batch("CREATE TRIGGER stop_before_created BEFORE UPDATE ON spawn_attempts WHEN NEW.record LIKE '%Created%' BEGIN SELECT RAISE(ABORT,'interrupted'); END;")?;
+    }
+    drop(held);
+    if case == 7 || case == 8 {
+        let pair = Arc::new((
+            if case == 7 { " spawned " } else { "plain-task" },
+            tokio::sync::Notify::new(),
+            tokio::sync::Notify::new(),
+        ));
+        let swap = async {
+            pair.1.notified().await;
+            assert_eq!(
+                s.store.hosted_sessions().unwrap().len(),
+                usize::from(case == 8)
+            );
+            Box::pin(appoint(s, "next")).await;
+            Box::pin(appoint(s, "lead")).await;
+            pair.2.notify_one();
+        };
+        let (result, ()) = tokio::time::timeout(Duration::from_secs(12), async {
+            tokio::join!(
+                CF_HOLD.scope(pair.clone(), Box::pin(s.drain_workers())),
+                Box::pin(swap)
+            )
+        })
+        .await?;
+        result?;
+    } else {
+        Box::pin(s.drain_workers()).await?;
+    }
+    let record = || -> anyhow::Result<serde_json::Value> {
+        Ok(serde_json::from_str(&s.store.spawn_attempt(&id)?.unwrap())?)
+    };
+    if case == 2 {
+        Box::pin(appoint(s, "next")).await;
+        Box::pin(appoint(s, "lead")).await;
+    }
+    if case == 5 {
+        assert!(record()?["phase"]["Bound"].is_object());
+        db.execute_batch("DROP TRIGGER stop_before_created;")?;
+        let (session, host) = s.store.hosted_sessions()?.pop().unwrap();
+        let paths = Paths::new(dir.path());
+        assert!(!crate::host::running(&paths, &host)?);
+        std::fs::write(
+            crate::host::directory(&paths, &host).join("unpublished"),
+            "",
+        )?;
+        s.store.mark_host_gone(&session.session_id, &host)?;
+    }
+    for _ in 0..3 {
+        Box::pin(s.drain_workers()).await?;
+    }
+    let page = s.api.events(&c, Seq::ZERO, None).await?;
+    let bodies: Vec<_> = page
+        .events
+        .iter()
+        .filter_map(|v| v["body"].as_str())
+        .collect();
+    if case == 5 {
+        assert!(
+            bodies
+                .iter()
+                .any(|b| b.contains("stopped before its first task"))
+        );
+        assert!(!bodies.contains(&"plain-task"));
+        let retry =
+            Box::pin(s.on_spawn_attempt(&selector, Some(&caller), input.clone(), &id)).await?;
+        assert!(retry.request.is_none());
+        assert!(
+            retry
+                .warnings
+                .iter()
+                .any(|w| w.contains("stopped before its first task"))
+        );
+    }
+    server.shutdown().await?;
+    match case {
+        1 => assert!(bodies.contains(&"second-task")),
+        2 => {
+            assert!(record()?["phase"]["Created"]["request"].is_number());
+            assert!(bodies.contains(&"lost-after-commit"));
+            assert!(!bodies.iter().any(|b| b.contains("first task was not sent")));
+        }
+        3 | 4 => assert_eq!(record()?["phase"], "Withdrawn"),
+        7 | 8 => {
+            assert!(!bodies.contains(&"plain-task"));
+            assert_eq!(
+                bodies
+                    .iter()
+                    .filter(|b| b.contains("first task was not sent"))
+                    .count(),
+                1
+            );
+            assert_eq!(
+                bodies
+                    .iter()
+                    .filter(|b| b.contains("Check the release candidate"))
+                    .count(),
+                usize::from(case == 8)
+            );
+        }
+        _ => assert!(
+            !bodies.contains(&"plain-task")
+                || !record()?["phase"]["Created"]["warnings"]
+                    .as_array()
+                    .is_none_or(|a| a.is_empty())
+        ),
+    }
+    Ok(())
+}
+#[tokio::test]
+async fn review_cf_waiting_json() -> anyhow::Result<()> {
+    Box::pin(review_cf_queue(6)).await
+}
+
+tokio::task_local! {static CF_HOLD: Arc<(&'static str,tokio::sync::Notify,tokio::sync::Notify)>;}
+#[tokio::test]
+async fn review_cf_start_swap() -> anyhow::Result<()> {
+    Box::pin(review_cf_queue(7)).await
+}
+#[tokio::test]
+async fn review_cf_after_duty() -> anyhow::Result<()> {
+    Box::pin(review_cf_queue(8)).await
+}
+#[tokio::test]
+async fn review_cf_off_refusals() -> anyhow::Result<()> {
+    Box::pin(review_cf_queue(9)).await
 }
