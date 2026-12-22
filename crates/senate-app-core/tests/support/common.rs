@@ -2186,7 +2186,7 @@ pub fn execution_fixture(w: &mut World) {
         meta::EXECUTION_AUTH.into(),
         serde_json::json!({
             "authorized_by": "alice",
-            "mode": { "kind": "delegated", "grant_id": grant.id },
+            "mode": { "kind": "delegated","parent":280,"slot":0,"worker":"codex","command_id":senate_core::EventId::new(), "grant_id": grant.id },
         }),
     );
     let two = event(
