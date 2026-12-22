@@ -118,7 +118,7 @@ pub(super) async fn rig_counted(
                     .into())
             });
         }
-        if request.method().as_str() == "GET" {
+        if request.method().as_str() == "GET" || request.url().path().contains("/handoffs") {
             reads.fetch_add(1, Ordering::SeqCst);
         }
         let routes = routes.clone();
@@ -862,7 +862,7 @@ async fn appointed_prompt_chair_on_node() -> anyhow::Result<()> {
 }
 
 #[cfg(unix)]
-async fn paired(
+pub(super) async fn paired(
     server: &senate_server::Running,
     front: Arc<Front>,
     dir: &std::path::Path,

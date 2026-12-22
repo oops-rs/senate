@@ -192,6 +192,16 @@ impl Clone for Personal {
 }
 
 impl Personal {
+    #[cfg(feature = "test-support")]
+    pub async fn fixture_secretary_scope(
+        &self,
+        change: sins::api::SetSecretaryScope,
+    ) -> Result<sins::api::SecretaryScope, PersonalError> {
+        ops::roles::set_secretary_scope(&self.ops, &self.person()?, change)
+            .await
+            .map_err(|e| PersonalError::Refused(e.to_string()))
+    }
+
     pub(crate) fn new(
         ops: ops::Context,
         identity: LocalIdentity,

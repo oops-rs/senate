@@ -172,6 +172,9 @@ pub fn render_sent(
 ) -> String {
     let c = &posted.committee;
     let seq = posted.seq;
+    if posted.handoff.is_some() {
+        return ipc::work_created(posted, locale);
+    }
     let to = to_phrase(wrote, posted, locale);
     let k = word(kind);
     let mut out = match (locale, kind) {
@@ -368,6 +371,9 @@ pub fn render_thread_with(
             reply.root, reply.committee
         ),
     };
+    if let Some(info) = &reply.handoff {
+        out.push_str(&format!("\n{}", ipc::handoff_label(info, locale)));
+    }
     for e in &reply.events {
         let mut head = format!(
             "\n\n[seq {}] {} · {} · {}",
@@ -916,6 +922,7 @@ mod tests {
             "[speaker::claude] 接管 在 thread 4 里回答：\ndone"
         );
         let reply = ThreadReply {
+            handoff: None,
             committee: c,
             root: Seq(4),
             events: vec![question, status, answer],
@@ -1001,6 +1008,7 @@ mod tests {
 #[test]
 fn a_message_sent_to_another_committee_names_it_in_the_commands_it_suggests() {
     let posted = Posted {
+        handoff: None,
         committee: CommitteeId::new("refund").unwrap(),
         seq: senate_core::Seq(35),
         to: Vec::new(),

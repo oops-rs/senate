@@ -134,6 +134,7 @@ impl ChairCache {
             .filter(|a| enabled && a.ended.is_none() && Some(&a.chair) == chair.as_ref())
             .cloned();
         Some(ipc::ChairStatus {
+            handoffs: Vec::new(),
             committee: committee.clone(),
             chair,
             appointed_authority: enabled,
@@ -695,6 +696,33 @@ impl Shared {
             .map_err(server_error)?;
         self.note_chair(&info);
         Ok(info)
+    }
+
+    pub(super) async fn on_chair_handoff(
+        &self,
+        selector: &SessionSelector,
+        root: Seq,
+        refusal: Option<&str>,
+    ) -> Result<Posted, IpcError> {
+        let (session, committee) = self.chairing(selector).await?;
+        if !self.verified_me().await?.appointed_authority {
+            return Err(IpcError::bad_request(
+                self.locale
+                    .pick("未启用任命权限。", "Appointed authority is disabled."),
+            ));
+        }
+        let result = self
+            .api
+            .decide_handoff(&committee, root, &session.agent, refusal)
+            .await
+            .map_err(|error| match error {
+                ApiClientError::Api{code,..} if code=="handoff_return_pending" => IpcError::new(&code,self.locale.pick(
+                    format!("{committee}#{root} 已记录拒绝，原因尚未送达。请用相同理由再次拒绝以重发。"),
+                    format!("Refusal recorded for {committee}#{root}. Repeat the refusal with the same reason to retry delivery."),
+                )),
+                other=>server_error(other)
+            })?;
+        Ok(self.posted(result).await)
     }
 
     pub(super) async fn chairing(
@@ -1499,6 +1527,7 @@ impl Shared {
                     .await
                     .map_err(|e| self.refusal(e))?;
                 Posted {
+                    handoff: None,
                     intended: None,
                     notes: Vec::new(),
                     committee: r.event.committee,
@@ -2036,18 +2065,24 @@ impl Shared {
                 other => return Err(self.unresolved(&at, other)),
             }
         }
+        // Resolve single-chair requests in post_message, after deriving any retry ID.
+        let chair_request = intended.is_none()
+            && kind == SayKind::Request
+            && to == [Address::Chair]
+            && self.machines.require_appointed.load(Ordering::SeqCst);
         if intended.is_some() {
             to = vec![Address::Speaker];
-        } else if kind != SayKind::Note {
+        } else if kind != SayKind::Note && !chair_request {
             // Validate a question to the chair against the actual holder, while
             // keeping the role address in the log for handover and delivery.
             if to.contains(&Address::Chair)
-                && let Some(holder) = self.verified_chair(&committee).await?
+                && let info = self.verified_chair_info(&committee).await?
+                && let Some(holder) = info.chair.as_ref()
             {
                 let recipients = to
                     .iter()
                     .map(|address| match address {
-                        Address::Chair => Address::senator(&holder),
+                        Address::Chair => Address::senator(holder),
                         other => other.clone(),
                     })
                     .collect::<Vec<_>>();
@@ -2076,6 +2111,9 @@ impl Shared {
             .with_refs(refs);
         if let Some(intended) = &intended {
             event = event.with_meta(meta::INTENDED, serde_json::json!(intended.to_string()));
+        }
+        if chair_request {
+            event = event.with_meta(super::committee_ops::CHAIR_TARGET, serde_json::json!(true));
         }
         let (posted, joint) = self.post_message(event, id).await?;
         let desk = posted.to.contains(&Address::Speaker);

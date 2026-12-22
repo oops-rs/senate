@@ -193,6 +193,8 @@ mod dispatch;
 mod execution_auth;
 mod front;
 mod governance;
+#[cfg(test)]
+mod handoff_tests;
 mod hibernation;
 mod host_policy;
 mod hosted_approvals;
