@@ -3193,6 +3193,27 @@ pub fn conference_key(
     })
 }
 
+/// Map only a decoder refusal for the keyed operation. A transport
+/// failure could follow a successful create and needs a keyed lookup.
+pub fn conference_error(
+    error: ClientError,
+    key: &senate_core::conference::ConferenceCreateKey,
+    locale: Locale,
+) -> ClientError {
+    let message = match &error {
+        ClientError::Remote(e) if e.code == codes::BAD_REQUEST
+            && e.message.starts_with("unreadable request: unknown variant `convene_by_key`") =>
+            locale.pick(
+                "此守护进程不支持使用幂等键建会，未创建会议，请升级守护进程。",
+                "This daemon does not support keyed conference creation, so nothing was created — please update the daemon.",
+            ).to_string(),
+        ClientError::Timeout | ClientError::Io(_) | ClientError::Protocol(_) =>
+            return ClientError::Remote(IpcError::new("conference_outcome_unknown", conference_unknown(key,locale))),
+        _ => return error,
+    };
+    ClientError::Remote(IpcError::bad_request(message))
+}
+
 pub fn conference_unknown(
     key: &senate_core::conference::ConferenceCreateKey,
     locale: Locale,

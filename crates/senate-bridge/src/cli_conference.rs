@@ -218,7 +218,7 @@ pub(super) fn run(args: Conference) -> anyhow::Result<()> {
                     .into_iter()
                     .map(|t| parse_linked_thread(&t))
                     .collect::<anyhow::Result<Vec<_>>>()?;
-                use crate::ipc::{self, ClientError};
+                use crate::ipc;
                 let key = ipc::conference_key(
                     idempotency_key.unwrap_or_else(ipc::new_conference_key),
                     locale,
@@ -251,10 +251,9 @@ pub(super) fn run(args: Conference) -> anyhow::Result<()> {
                     }),
                 )
                 .await
-                .map_err(|error| match error.downcast_ref::<ClientError>() {
-                    Some(ClientError::Timeout | ClientError::Io(_) | ClientError::Protocol(_)) =>
-                        anyhow::anyhow!(ipc::conference_unknown(&key, locale)),
-                    _ => error,
+                .map_err(|error| match error.downcast::<ipc::ClientError>() {
+                    Ok(e) => anyhow::Error::new(ipc::conference_error(e, &key, locale)),
+                    Err(other) => other,
                 })?;
                 let receipt = ipc::ConferenceReceipt::new(&reply, &key, locale);
                 let summary = receipt.summary;

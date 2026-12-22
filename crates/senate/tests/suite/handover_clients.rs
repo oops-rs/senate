@@ -89,7 +89,7 @@ async fn client(
                 .await
                 .unwrap();
             let request: Value = serde_json::from_str(&line).unwrap();
-            if request["op"] != "caller_session" {
+            if request["op"] != "caller_session" && request["op"] != "ping" {
                 if request["op"] == "conference" {
                     assert_eq!(request["do"], "convene_by_key");
                 }
@@ -184,4 +184,68 @@ async fn lost_reply_is_explicit_even_without_a_retry() {
     )
     .await;
     assert_eq!(code, 6, "{text}");
+}
+const ROOM: &[&str] = &[
+    "thread",
+    "conference",
+    "convene",
+    "review",
+    "--origin",
+    "alpha",
+    "--seat",
+    "alpha::chair",
+];
+
+#[tokio::test]
+async fn old_conference_decoder_gets_upgrade_guidance() {
+    let old = refusal(
+        "bad_request",
+        "unreadable request: unknown variant `convene_by_key`, expected one of `convene`, `list`",
+    );
+    let (_, text) = client(ROOM, None, "en", vec![old.clone()]).await;
+    assert!(
+        text.contains("does not support")
+            && text.contains("nothing was created")
+            && text.contains("update")
+            && !text.contains("unknown variant"),
+        "{text}"
+    );
+    let args = json!({"action":"convene","topic":"review","origin":"alpha","seats":["alpha::chair"],"idempotency_key":"ticket"});
+    let (_, text) = client(&[], Some(("conference", args)), "zh", vec![old]).await;
+    assert!(
+        text.contains("不支持") && text.contains("升级") && !text.contains("unknown variant"),
+        "{text}"
+    );
+}
+#[tokio::test]
+async fn keyed_work_and_conference_lost_replies_stay_unknown() {
+    let ping = json!({"ok":true,"result":{"person":"alice","locale":"en","version":"0.40.1","pid":1,"protocol":1}});
+    let (code, text) = client(
+        &[
+            "ask",
+            "--work",
+            "--committee",
+            "alpha",
+            "--idempotency-key",
+            "ticket",
+            "codex-secretary",
+            "review",
+        ],
+        None,
+        "en",
+        vec![ping, Value::Null],
+    )
+    .await;
+    assert_eq!(code, 6, "{text}");
+    assert!(text.contains("Creation unknown"), "{text}");
+    let (_,text)=client(&[],Some(("ask",json!({"to":"codex-secretary","body":"review","request":true,"idempotency_key":"ticket"}))),"en",vec![Value::Null]).await;
+    assert!(text.contains("Creation unknown"), "{text}");
+    let (_, text) = client(ROOM, None, "en", vec![Value::Null]).await;
+    assert!(text.contains("Conference outcome unknown"), "{text}");
+    let args = json!({"action":"convene","topic":"review","origin":"alpha","seats":["alpha::chair"],"idempotency_key":"ticket"});
+    let (_, text) = client(&[], Some(("conference", args)), "en", vec![Value::Null]).await;
+    assert!(
+        text.contains("Conference outcome unknown") && text.contains("ticket"),
+        "{text}"
+    );
 }

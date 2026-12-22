@@ -4614,11 +4614,8 @@ impl SenateMcp {
                         },
                     }))
                     .await
-                    .map_err(|e| match e {
-                        ClientError::Timeout | ClientError::Io(_) | ClientError::Protocol(_) => {
-                            ipc::conference_unknown(&key, self.locale)
-                        }
-                        _ => describe(e, self.locale),
+                    .map_err(|e| {
+                        describe(ipc::conference_error(e, &key, self.locale), self.locale)
                     })?;
                 serde_json::to_string_pretty(&ipc::ConferenceReceipt::new(
                     &reply,
