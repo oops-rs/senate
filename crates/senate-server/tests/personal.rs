@@ -196,7 +196,13 @@ async fn open(inner: Arc<dyn LogStore>, policy: PersonalPolicy) -> Rig {
         .start()
         .await
         .unwrap();
-    let desk = running.personal.clone().unwrap();
+    let desk = running
+        .local_bridge
+        .as_ref()
+        .unwrap()
+        .personal()
+        .unwrap()
+        .clone();
     Rig {
         running,
         desk,
@@ -486,7 +492,17 @@ async fn a_lost_reply_is_settled_on_the_same_slot_and_equal_words_can_be_two_tas
         rig.desk.dispatch(&me, altered).await,
         Err(PersonalError::Conflict(_))
     ));
+    // Until it is settled, the operation is on record without a request.
+    let kept = rig.desk.dispatched().await.unwrap();
+    assert_eq!(
+        (kept[0].item.clone(), kept[0].root),
+        (lost.item.clone(), None)
+    );
     let found = rig.desk.dispatch(&me, lost.clone()).await.unwrap();
+    assert_eq!(
+        rig.desk.dispatched().await.unwrap()[0].root,
+        Some(found.root)
+    );
     assert!(found.replayed);
     assert_eq!(found.slot, 0);
     assert_eq!(rig.roots(&at("alpha")).await.len(), 1);

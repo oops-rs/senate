@@ -15,8 +15,8 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use chrono::{TimeDelta, Utc};
 use senate_core::personal::{
-    BatchReceipt, DispatchIntent, DispatchReceipt, GrantBatch, GrantReceipt, LineState, MAX_LINES,
-    PersonalDesk, PersonalError, PersonalPolicy, Standing,
+    BatchReceipt, DispatchIntent, DispatchReceipt, DispatchRecord, GrantBatch, GrantReceipt,
+    LineState, MAX_LINES, PersonalDesk, PersonalError, PersonalPolicy, Standing,
 };
 use senate_core::secretary_work::SecretaryGrant;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -734,6 +734,37 @@ impl PersonalDesk for Personal {
     // Seeing and ending grants works while new ones are turned off.
     async fn revoke(&self, grant: &EventId) -> Result<GrantReceipt, PersonalError> {
         finish(self.clone().revoke_now(grant.clone())).await
+    }
+
+    async fn dispatched(&self) -> Result<Vec<DispatchRecord>, PersonalError> {
+        let mut all = Vec::new();
+        for (_, value) in self
+            .store
+            .registry(&format!("{PREFIX}operation:"))
+            .await
+            .map_err(stored)?
+        {
+            let binding: Binding = decode(value)?;
+            let (grant, _) = self.grant(&binding.grant).await?;
+            let key = format!("{}{}", root_prefix(&binding.grant), binding.slot);
+            let root = self
+                .store
+                .registry_value(&key)
+                .await
+                .map_err(stored)?
+                .map(decode::<Root>)
+                .transpose()?;
+            all.push(DispatchRecord {
+                actor: binding.actor,
+                item: binding.item,
+                operation: binding.operation,
+                grant: binding.grant,
+                slot: binding.slot,
+                committee: grant.committee,
+                root: root.map(|root| root.seq),
+            });
+        }
+        Ok(all)
     }
 
     async fn dispatch(

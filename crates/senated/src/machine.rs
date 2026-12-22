@@ -501,7 +501,11 @@ impl Machine {
             };
             if carries {
                 assembly = assembly
-                    .local_machine(bridge.person.clone(), local_link.clone())
+                    .local_machine(
+                        bridge.person.clone(),
+                        bridge.personal_dispatch,
+                        local_link.clone(),
+                    )
                     .component_arc(side.clone());
                 if let Some(registry) = &observe {
                     assembly = assembly.observe(registry.clone());
@@ -1161,6 +1165,9 @@ impl Component for DeveloperMachine {
                 .get()
                 .ok_or_else(|| anyhow::anyhow!("Machine-private router is unavailable"))?
                 .clone();
+            let personal = routes
+                .personal()
+                .map(|desk| Arc::new(desk.clone()) as Arc<dyn senate_core::personal::PersonalDesk>);
             let local: senate_machine::client::LocalTransport = Arc::new(move |request| {
                 let routes = routes.clone();
                 Box::pin(async move { routes.send(request).await })
@@ -1171,6 +1178,7 @@ impl Component for DeveloperMachine {
                     self.observe.clone(),
                     self.observe_consent.clone(),
                     local,
+                    personal,
                 )
                 .await?
             } else {
@@ -1179,6 +1187,7 @@ impl Component for DeveloperMachine {
                     self.observe.clone(),
                     self.observe_consent.clone(),
                     local,
+                    personal,
                 )
                 .await?
             }
@@ -1288,6 +1297,63 @@ mod tests {
             }
         }
         anyhow::bail!("observation stream closed before the committed event")
+    }
+
+    /// The person's desk follows `[personal_dispatch]`, off by default, and
+    /// a managed seat's or a stranger's HTTP call finds no route to it.
+    #[tokio::test]
+    async fn personal_dispatch_follows_its_setting_and_is_not_a_route() -> anyhow::Result<()> {
+        use senate_core::personal::{GrantBatch, PersonalDesk as _, PersonalError};
+        for (config, enabled) in [
+            ("person = \"alice\"\n", false),
+            (
+                "person = \"alice\"\n[personal_dispatch]\nenabled = true\n",
+                true,
+            ),
+        ] {
+            let dir = tempfile::tempdir()?;
+            let machine = Machine::start_with(
+                Paths::new(dir.path().join("senate")),
+                toml::from_str(config)?,
+                toml::from_str("[local]\nname = \"desk-test\"\n")?,
+                quiet(),
+            )
+            .await?;
+            let top = machine
+                .senate()
+                .ok_or_else(|| anyhow::anyhow!("no machine Senate"))?;
+            let link = top
+                .daemon
+                .local_bridge()
+                .ok_or_else(|| anyhow::anyhow!("missing local router"))?;
+            let desk = link
+                .personal()
+                .ok_or_else(|| anyhow::anyhow!("missing personal desk"))?;
+            let empty = desk
+                .issue(GrantBatch {
+                    id: senate_core::EventId::new(),
+                    confirmed_at: chrono::Utc::now(),
+                    lines: Vec::new(),
+                })
+                .await;
+            if enabled {
+                assert!(matches!(empty, Err(PersonalError::Invalid(_))), "{empty:?}");
+            } else {
+                assert_eq!(empty, Err(PersonalError::Disabled));
+            }
+            assert!(desk.receipts().await?.is_empty());
+            let http = reqwest::Client::builder().no_proxy().build()?;
+            for path in [
+                "/v1/personal",
+                "/v1/personal/grants",
+                "/v1/personal-dispatch",
+            ] {
+                let request = http.get(format!("{}{path}", top.url)).build()?;
+                assert_eq!(link.send(request).await?.status(), 404, "{path}");
+            }
+            machine.shutdown().await;
+        }
+        Ok(())
     }
 
     #[tokio::test]

@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::secretary_work::SecretaryGrant;
-use crate::{EventId, SenatorName, Seq};
+use crate::{CommitteeId, EventId, SenatorName, Seq};
 
 /// Most lines one confirmation can cover.
 pub const MAX_LINES: usize = 20;
@@ -25,6 +25,19 @@ pub struct GrantBatch {
     pub lines: Vec<SecretaryGrant>,
 }
 
+/// One operation that took a slot: who asked, for which work item, and the
+/// request it became. `root` is absent until the request is known to stand.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DispatchRecord {
+    pub actor: SenatorName,
+    pub item: EventId,
+    pub operation: EventId,
+    pub grant: EventId,
+    pub slot: u32,
+    pub committee: CommitteeId,
+    pub root: Option<Seq>,
+}
+
 /// Limits the host applies on top of the kernel's, which has no longest
 /// term and no largest count. Off unless the host turns it on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -34,6 +47,12 @@ pub struct PersonalPolicy {
     pub max_days: u16,
     pub max_requests: u32,
     pub max_children: u8,
+}
+
+impl PersonalPolicy {
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
 }
 
 impl Default for PersonalPolicy {
@@ -126,7 +145,7 @@ pub struct DispatchReceipt {
     pub operation: EventId,
     pub grant: EventId,
     pub slot: u32,
-    pub committee: crate::CommitteeId,
+    pub committee: CommitteeId,
     pub root: Seq,
     pub event: EventId,
     /// Found from an earlier attempt instead of submitted now.
@@ -160,6 +179,9 @@ pub trait PersonalDesk: Send + Sync {
     async fn issue(&self, batch: GrantBatch) -> Result<BatchReceipt, PersonalError>;
     async fn receipts(&self) -> Result<Vec<GrantReceipt>, PersonalError>;
     async fn revoke(&self, grant: &EventId) -> Result<GrantReceipt, PersonalError>;
+    /// Every operation that took a slot, whether or not its grant still
+    /// holds. An operation left without a request may have one in the log.
+    async fn dispatched(&self) -> Result<Vec<DispatchRecord>, PersonalError>;
     /// `actor` is the session the host verified, never a name from a message.
     async fn dispatch(
         &self,

@@ -273,12 +273,14 @@ impl ServerBuilder {
             .map(|(owner, identity)| {
                 let transport = LocalBridge {
                     app: app.clone().layer(axum::Extension(identity)),
+                    personal: None,
                 };
                 (owner, transport)
             })
             .collect();
         let local_bridge = local.map(|identity| LocalBridge {
             app: app.clone().layer(axum::Extension(identity)),
+            personal,
         });
         let observe_enabled = observe.is_some();
         if let Some(registry) = &observe {
@@ -312,7 +314,6 @@ impl ServerBuilder {
             managed,
             seat_transports,
             local_bridge,
-            personal,
             admin,
             local_addr,
             stop_http: Some(stop_http),
@@ -420,8 +421,6 @@ pub struct Running {
     pub managed: sins::managed::Health,
     pub seat_transports: std::collections::BTreeMap<sins::Name, LocalBridge>,
     pub local_bridge: Option<LocalBridge>,
-    /// The local person's personal desk. In process only: it is not a route.
-    pub personal: Option<crate::Personal>,
     admin: Option<Arc<Admin>>,
     pub local_addr: SocketAddr,
 
@@ -433,9 +432,16 @@ pub struct Running {
 #[derive(Clone)]
 pub struct LocalBridge {
     app: axum::Router,
+    personal: Option<crate::Personal>,
 }
 
 impl LocalBridge {
+    /// The local person's personal desk. In process only: it is not a route,
+    /// and a managed seat's link has none.
+    pub fn personal(&self) -> Option<&crate::Personal> {
+        self.personal.as_ref()
+    }
+
     pub async fn send(
         &self,
         request: reqwest::Request,

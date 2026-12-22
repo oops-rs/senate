@@ -133,6 +133,7 @@ use senate_core::alias::{AliasMatch, AliasName};
 use senate_core::api::{self, Heartbeat};
 use senate_core::conference::ConferenceSubscription;
 use senate_core::continuity::{DECISIONS_FILE, OPEN_FILE, PROGRESS_FILE};
+use senate_core::personal::PersonalDesk;
 use senate_core::{
     Address, BranchNaming, Brief, CheckpointFiles, CheckpointPayload, CheckpointTrigger,
     CommitteeId, DutyPayload, Event, EventId, Kind, Locale, Locator, Name, NewEvent,
@@ -751,6 +752,10 @@ pub(crate) struct Shared {
     /// Revocations observed during outstanding grant checks. Serialize
     /// publication with the final synchronous queue claim, never an await.
     seat_revocations: Mutex<broadcast::Sender<(CommitteeId, batch::GrantChange)>>,
+    /// The control plane's personal desk, when this daemon runs beside it.
+    /// No node, remote client or managed seat has one.
+    #[expect(dead_code, reason = "wired before its first caller")]
+    personal: Option<Arc<dyn PersonalDesk>>,
     hosted_approvals: hosted_approvals::Monitor,
     terminal_use: terminal_use::Monitor,
     hook_drops: Mutex<HookDrops>,
@@ -1103,7 +1108,18 @@ pub async fn stop(handle: DaemonHandle, reason: ExitReason) {
 pub async fn start(options: DaemonOptions) -> anyhow::Result<DaemonHandle> {
     let host_binary =
         std::env::current_exe()?.with_file_name(format!("senate{}", std::env::consts::EXE_SUFFIX));
-    start_bridge(options, host_binary, false, None, None, false, None, None).await
+    start_bridge(
+        options,
+        host_binary,
+        false,
+        None,
+        None,
+        false,
+        None,
+        None,
+        None,
+    )
+    .await
 }
 
 /// Start the bridge against the owning process's private Senate router.
@@ -1112,6 +1128,7 @@ pub async fn start_in_process(
     observe: Option<Arc<senate_observe::Registry>>,
     observe_consent: Option<Arc<senate_observe::AppConsentedGrants>>,
     local: crate::client::LocalTransport,
+    personal: Option<Arc<dyn PersonalDesk>>,
 ) -> anyhow::Result<DaemonHandle> {
     let host_binary =
         std::env::current_exe()?.with_file_name(format!("senate{}", std::env::consts::EXE_SUFFIX));
@@ -1123,6 +1140,7 @@ pub async fn start_in_process(
         observe_consent,
         false,
         Some(local),
+        personal,
         None,
     )
     .await
@@ -1136,6 +1154,7 @@ pub async fn start_in_process_fixture(
     observe: Option<Arc<senate_observe::Registry>>,
     observe_consent: Option<Arc<senate_observe::AppConsentedGrants>>,
     local: crate::client::LocalTransport,
+    personal: Option<Arc<dyn PersonalDesk>>,
 ) -> anyhow::Result<DaemonHandle> {
     let host_binary =
         std::env::current_exe()?.with_file_name(format!("senate{}", std::env::consts::EXE_SUFFIX));
@@ -1147,6 +1166,7 @@ pub async fn start_in_process_fixture(
         observe_consent,
         true,
         Some(local),
+        personal,
         None,
     )
     .await
@@ -1213,6 +1233,7 @@ pub async fn start_node_with_host_binary(
         None,
         fixture,
         Some(local),
+        None,
         Some(hub),
     )
     .await
@@ -1223,7 +1244,18 @@ pub async fn start_with_host_binary(
     options: DaemonOptions,
     host_binary: PathBuf,
 ) -> anyhow::Result<DaemonHandle> {
-    start_bridge(options, host_binary, false, None, None, true, None, None).await
+    start_bridge(
+        options,
+        host_binary,
+        false,
+        None,
+        None,
+        true,
+        None,
+        None,
+        None,
+    )
+    .await
 }
 
 fn debug_scope_fixture(home: &Path, fixture_bootstrap: bool) -> bool {
@@ -1255,6 +1287,7 @@ async fn start_bridge(
     observe_consent: Option<Arc<senate_observe::AppConsentedGrants>>,
     fixture_bootstrap: bool,
     local: Option<crate::client::LocalTransport>,
+    personal: Option<Arc<dyn PersonalDesk>>,
     hub: Option<node_mode::HubLink>,
 ) -> anyhow::Result<DaemonHandle> {
     #[cfg(not(target_os = "macos"))]
@@ -1384,6 +1417,7 @@ async fn start_bridge(
     let fixture = debug_scope_fixture(paths.home(), fixture_bootstrap);
     let common = Common {
         local,
+        personal,
         scope_fixture: fixture,
         #[cfg(target_os = "macos")]
         owned_codex_backends: scope.is_some(),
@@ -1585,6 +1619,7 @@ async fn serve_remote(
 struct Common {
     scope_fixture: bool,
     local: Option<crate::client::LocalTransport>,
+    personal: Option<Arc<dyn PersonalDesk>>,
     owned_codex_backends: bool,
     #[cfg(target_os = "macos")]
     protected_hosting: bool,
@@ -1705,6 +1740,7 @@ impl Shared {
             active_stop_notices: Mutex::new(BTreeMap::new()),
             batch_recheck: Mutex::new(None),
             seat_revocations: Mutex::new(broadcast::channel(SEAT_REVOCATION_CAPACITY).0),
+            personal: common.personal.clone(),
             hosted_approvals: hosted_approvals::Monitor::default(),
             terminal_use: terminal_use::Monitor::default(),
             hook_drops: Mutex::new(HookDrops::default()),

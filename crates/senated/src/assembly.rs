@@ -107,6 +107,13 @@ type Hands = (Arc<dyn Runner>, Option<Arc<dyn Forge>>);
 /// hands from `[work]`.
 type LocalLink = Arc<std::sync::OnceLock<senate_server::LocalBridge>>;
 
+/// The machine whose person this server's in-process link acts for.
+struct LocalMachine {
+    person: senate_core::Name,
+    personal: senate_core::personal::PersonalPolicy,
+    ready: LocalLink,
+}
+
 pub struct Assembly {
     config: SenatedConfig,
     store: Option<Arc<dyn LogStore>>,
@@ -138,7 +145,7 @@ pub struct Assembly {
     /// No built-in session, whatever the configuration says.
     without_session: bool,
     observe: Option<Arc<senate_observe::Registry>>,
-    local_machine: Option<(senate_core::Name, LocalLink)>,
+    local_machine: Option<LocalMachine>,
 }
 
 impl Assembly {
@@ -175,8 +182,17 @@ impl Assembly {
     /// The configuration was read from `file`: `secretary.toml` is read
     /// beside it ([`crate::config::secretary_dir`]), and what is shown names
     /// it.
-    pub(crate) fn local_machine(mut self, person: senate_core::Name, ready: LocalLink) -> Self {
-        self.local_machine = Some((person, ready));
+    pub(crate) fn local_machine(
+        mut self,
+        person: senate_core::Name,
+        personal: senate_core::personal::PersonalPolicy,
+        ready: LocalLink,
+    ) -> Self {
+        self.local_machine = Some(LocalMachine {
+            person,
+            personal,
+            ready,
+        });
         self
     }
 
@@ -469,14 +485,16 @@ impl Assembly {
         if let Some(registry) = observe {
             server = server.observe(registry);
         }
-        if let Some((person, _)) = &local_machine {
-            server = server.local_person(person.clone());
+        if let Some(machine) = &local_machine {
+            server = server
+                .local_person(machine.person.clone())
+                .personal_policy(machine.personal);
         }
         let running = match listener {
             Some(listener) => server.start_with_listener(listener).await?,
             None => server.start().await?,
         };
-        if let Some((_, ready)) = local_machine
+        if let Some(LocalMachine { ready, .. }) = local_machine
             && let Some(bridge) = &running.local_bridge
         {
             let _ = ready.set(bridge.clone());

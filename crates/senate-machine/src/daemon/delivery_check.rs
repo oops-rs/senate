@@ -1315,6 +1315,7 @@ mod tests {
             &Common {
                 scope_fixture: false,
                 local: Some(local),
+                personal: None,
                 owned_codex_backends: false,
                 #[cfg(target_os = "macos")]
                 protected_hosting: false,

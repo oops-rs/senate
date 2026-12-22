@@ -3531,6 +3531,7 @@ mod tests {
         let common = Common {
             scope_fixture: false,
             local: None,
+            personal: None,
             owned_codex_backends: false,
             #[cfg(target_os = "macos")]
             protected_hosting: false,

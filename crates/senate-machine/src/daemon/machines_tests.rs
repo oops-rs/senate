@@ -63,6 +63,7 @@ async fn test_front_configured(
     let mut common = Common {
         scope_fixture: false,
         local,
+        personal: None,
         owned_codex_backends: false,
         #[cfg(target_os = "macos")]
         protected_hosting: false,
