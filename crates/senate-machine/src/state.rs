@@ -237,10 +237,6 @@ CREATE TABLE IF NOT EXISTS hosted_auto_resume (
     detail     TEXT,
     dropped    TEXT NOT NULL DEFAULT '[]'
 );
-CREATE TABLE IF NOT EXISTS worker_queue (
-    singleton INTEGER PRIMARY KEY CHECK(singleton = 1),
-    record TEXT NOT NULL
-);
 CREATE TABLE IF NOT EXISTS spawn_attempts (
     id      TEXT PRIMARY KEY,
     record  TEXT NOT NULL,
@@ -1190,7 +1186,19 @@ impl Store {
 
     /// Open the database at `path`, converting one written when senators
     /// were paths first ([`flatten_names`]).
-    fn init_at(mut conn: Connection, path: Option<&Path>) -> Result<Self, StoreError> {
+    fn init_at(conn: Connection, path: Option<&Path>) -> Result<Self, StoreError> {
+        let db = Self::init_sessions(conn, path)?;
+        db.conn().execute_batch(
+            "CREATE TABLE IF NOT EXISTS worker_queue (
+    singleton INTEGER PRIMARY KEY CHECK(singleton = 1),
+    record TEXT NOT NULL
+);
+",
+        )?;
+        Ok(db)
+    }
+
+    fn init_sessions(mut conn: Connection, path: Option<&Path>) -> Result<Self, StoreError> {
         conn.busy_timeout(Duration::from_secs(5))?;
         flatten_names(&mut conn, path)?;
         // journal_mode answers with a row, so it is a query, not an update.
@@ -4205,6 +4213,34 @@ impl Store {
 
     // ---- hosted spawn attempts -------------------------------------------
 
+    /// Read only occupancy fields. Historical transcripts, process
+    /// credentials and terminal metadata have no part in admission.
+    pub(crate) fn worker_hosts(
+        &self,
+    ) -> Result<Vec<(CommitteeId, SenatorName, EventId)>, StoreError> {
+        let conn = self.conn();
+        let mut query = conn.prepare_cached(
+            "SELECT COALESCE(joined_committee,inferred_committee),agent,host_id
+             FROM sessions s WHERE host_id IS NOT NULL AND state != 'ended'
+             AND COALESCE(joined_committee,inferred_committee) IS NOT NULL
+             AND NOT EXISTS (SELECT 1 FROM hosted_native_seats n WHERE n.session_id=s.session_id AND n.retired=1)
+             AND NOT EXISTS (SELECT 1 FROM hosted_paused p WHERE p.agent=s.agent
+                 AND (phase IS NULL OR phase='hibernated'))"
+        )?;
+        let rows = query.query_map([], |row| {
+            Ok((
+                committee_col(row, 0)?,
+                agent_col(row, 1)?,
+                row.get::<_, String>(2)?,
+            ))
+        })?;
+        rows.map(|row| {
+            let (committee, agent, host) = row?;
+            Ok((committee, agent, parse_host_id(&host)?))
+        })
+        .collect()
+    }
+
     pub(crate) fn worker_queue(&self) -> Result<Option<String>, StoreError> {
         Ok(self
             .conn()
@@ -4510,6 +4546,30 @@ mod tests {
         assert_eq!(failed.phase, Some(Failed));
         reopened.mark_stopped(&claude(), Utc::now())?;
         assert!(!reopened.transition_sleep(&failed, Some(Waking))?);
+        Ok(())
+    }
+
+    #[test]
+    fn worker_limit_storage_opens_in_both_directions() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("state.db");
+        // The complete 0.41.0 initializer, before adding worker_queue.
+        let legacy = || Store::init_sessions(Connection::open(&path)?, Some(&path));
+        let old = legacy()?;
+        assert!(old.worker_queue().is_err());
+        old.upsert_session(&upsert("old"))?;
+        drop(old);
+        let current = Store::open(&path)?;
+        assert!(current.session("old")?.is_some());
+        let line = r#"{"nodes":{},"line":[]}"#;
+        current.save_worker_queue(line)?;
+        current.insert_spawn_attempt("id", r#"{"phase":"Waiting"}"#, i64::MAX)?;
+        drop(current);
+        let old = legacy()?;
+        assert!(old.session("old")?.is_some());
+        assert!(old.spawn_attempt("id")?.is_some());
+        drop(old);
+        assert_eq!(Store::open(&path)?.worker_queue()?.as_deref(), Some(line));
         Ok(())
     }
 

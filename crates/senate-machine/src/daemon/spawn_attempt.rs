@@ -18,7 +18,9 @@ enum Phase {
     Waiting {
         selector: SessionSelector,
         remote: Option<ipc::RemoteSpawnCaller>,
-        term: Option<(SenatorName, Option<EventId>)>,
+        term: ChairTerm,
+        #[serde(default)]
+        queued: bool,
     },
     Withdrawn,
     Launching,
@@ -99,20 +101,80 @@ fn changed(id: &str) -> IpcError {
     spawn_outcome_unknown(id, "the journal changed while processing this attempt")
 }
 
+type ChairTerm = Option<(SenatorName, Option<EventId>)>;
+
+fn same_term(original: &ChairTerm, current: &ChairTerm) -> bool {
+    original == current
+}
+
+#[test]
+fn worker_limit_reappointment_cannot_resume_an_old_term() {
+    let chair: SenatorName = "lead".parse().unwrap();
+    let original = Some((chair.clone(), Some(EventId::new())));
+    assert!(same_term(&original, &original));
+    assert!(!same_term(&original, &None));
+    assert!(!same_term(
+        &original,
+        &Some((chair.clone(), Some(EventId::new())))
+    ));
+    assert!(!same_term(&Some((chair, None)), &original));
+}
+
 impl Shared {
+    async fn report_worker_start(
+        &self,
+        id: &str,
+        reply: &SpawnReply,
+        link: Option<&workers::Link>,
+    ) -> Result<(), IpcError> {
+        if let Some(link) = link {
+            let worker = &reply.senator;
+            let parent = link.parent;
+            let body=self.locale.pick(
+                format!("排队任务 {id} 已启动 {worker}，父请求 #{parent}。任务尚未提交。用 spawn file 和此 attempt_id 提交。"),
+                format!("Queued launch {id} started {worker} for parent #{parent}. Task not filed. Use spawn file with this attempt_id.")
+            );
+            let mut event = NewEvent::new(reply.committee.clone(), Kind::Note, self.person(), body)
+                .to(Address::senator(&link.chair))
+                .in_thread(parent);
+            event.id = link.notice.clone();
+            self.store.queue_host_notice(&event).map_err(internal)?;
+        }
+        self.worker_started(id.to_string(), reply.senator.clone())
+            .await?;
+        if link.is_some() {
+            self.flush_host_notices().await;
+        }
+        Ok(())
+    }
+
     pub(super) async fn retry_worker(&self, entry: workers::Entry) {
-        let Ok(Some(json)) = self.store.spawn_attempt(&entry.id) else {
-            let _ = self.remove_waiter(entry.id).await;
-            return;
+        let json = match self.store.spawn_attempt(&entry.id) {
+            Ok(Some(json)) => json,
+            Ok(None) => {
+                let _ = self.remove_waiter(entry.id).await;
+                return;
+            }
+            Err(error) => {
+                tracing::warn!(%error,"reading queued worker");
+                return;
+            }
         };
         let Ok(mut record) = serde_json::from_str::<Record>(&json) else {
             return;
         };
         let Phase::Waiting {
-            selector, remote, ..
+            selector,
+            remote,
+            term,
+            ..
         } = &record.phase
         else {
-            if !matches!(record.phase, Phase::Prepared) {
+            if let Phase::Created(reply) = &record.phase {
+                let _ = self
+                    .report_worker_start(&entry.id, reply, entry.link.as_ref())
+                    .await;
+            } else if !matches!(record.phase, Phase::Prepared) {
                 let _ = self.remove_waiter(entry.id).await;
             }
             return;
@@ -120,8 +182,33 @@ impl Shared {
         let Some(input) = record.input.clone() else {
             return;
         };
+        // A restarted chair can have a new native session. Only consider
+        // a unique live replacement on this committee, then run the normal
+        // current role, term and project trust checks with that session.
+        let mut caller = selector.clone();
+        if remote.is_none()
+            && let Some((chair, _)) = term
+            && !self
+                .resolve_with_activity(selector, false)
+                .is_ok_and(|s| s.is_live() && &s.agent == chair)
+        {
+            let Ok(sessions) = self.store.live_sessions() else {
+                return;
+            };
+            let mut matching = sessions
+                .iter()
+                .filter(|s| &s.agent == chair && s.committee() == Some(&entry.committee));
+            if let Some(s) = matching.next()
+                && matching.next().is_none()
+            {
+                caller = SessionSelector {
+                    session_id: Some(s.session_id.clone()),
+                    claude_pid: None,
+                };
+            }
+        }
         if let Err(error) = self
-            .on_spawn_attempt(selector, remote.as_ref(), input, &entry.id)
+            .run_spawn_attempt(&caller, remote.as_ref(), input, &entry.id, true)
             .await
         {
             if matches!(
@@ -142,13 +229,26 @@ impl Shared {
                     format!("排队任务 {} 已取消。{}", entry.id, error.message),
                     format!("Queued worker {} dropped. {}", entry.id, error.message),
                 );
-                let event = NewEvent::new(
+                let mut event = NewEvent::new(
                     entry.committee,
                     Kind::Note,
                     Address::senior(&self.config.person),
                     body,
                 );
-                let _ = self.post(event).await;
+                if let Some(link) = entry.link {
+                    event = event
+                        .in_thread(link.parent)
+                        .to(Address::senator(&link.chair));
+                } else if let Some(name) = entry
+                    .actor
+                    .strip_prefix("senator::")
+                    .and_then(|s| s.parse().ok())
+                {
+                    event = event.to(Address::senator(&name));
+                }
+                if self.store.queue_host_notice(&event).is_ok() {
+                    self.flush_host_notices().await;
+                }
             }
         }
     }
@@ -160,6 +260,18 @@ impl Shared {
         input: SpawnInput,
         id: &str,
     ) -> Result<SpawnReply, IpcError> {
+        self.run_spawn_attempt(selector, remote, input, id, false)
+            .await
+    }
+
+    async fn run_spawn_attempt(
+        &self,
+        selector: &SessionSelector,
+        remote: Option<&ipc::RemoteSpawnCaller>,
+        input: SpawnInput,
+        id: &str,
+        from_queue: bool,
+    ) -> Result<SpawnReply, IpcError> {
         let id = Uuid::parse_str(id)
             .ok()
             .filter(|id| id.get_version() == Some(Version::SortRand))
@@ -169,13 +281,13 @@ impl Shared {
         let expires = created + LIFETIME_MS;
         let id = id.to_string();
 
-        let auth = self.authorize_spawn(selector, remote).await?;
+        let _guard = self.spawn_attempts.lock().await;
+        let auth = self
+            .authorize_spawn_inner(selector, remote, from_queue)
+            .await?;
         auth.check_target(&input.committee, input.chair || input.secretary)?;
         let actor = auth.actor();
 
-        // Wait for an in-flight launch before consulting its journal. The
-        // connection handler finishes the operation even if its client leaves.
-        let _guard = self.spawn_attempts.lock().await;
         let saved = self.store.spawn_attempt(&id).map_err(|error| {
             spawn_outcome_unknown(&id, format!("the journal could not be read: {error}"))
         })?;
@@ -188,6 +300,13 @@ impl Shared {
                 "spawn attempt ID is dated in the future",
             ));
         }
+        let person = remote.is_none() && *selector == SessionSelector::default();
+        let pending = |queued| Phase::Waiting {
+            selector: selector.clone(),
+            remote: remote.cloned(),
+            term: auth.term.clone(),
+            queued,
+        };
         let (record, saved) = match saved {
             Some(json) => {
                 let record: Record = serde_json::from_str(&json).map_err(|error| {
@@ -218,7 +337,7 @@ impl Shared {
                 }
                 match &record.phase {
                     Phase::Prepared => (record, json),
-                    Phase::Waiting { term, .. } if term == &auth.term => (record, json),
+                    Phase::Waiting { term, .. } if same_term(term, &auth.term) => (record, json),
                     Phase::Waiting { .. } | Phase::Withdrawn => {
                         return Err(IpcError::bad_request(
                             "Worker request withdrawn or chair changed / 已撤回请求或主席已换任",
@@ -238,7 +357,13 @@ impl Shared {
                     actor,
                     order: self.resolve_spawn_order(input.clone())?,
                     input: Some(input),
-                    phase: Phase::Prepared,
+                    // If the process dies after the hub queues the attempt
+                    // but before the reply, polling still has the caller.
+                    phase: if person {
+                        Phase::Prepared
+                    } else {
+                        pending(false)
+                    },
                 };
                 let json = serde_json::to_string(&record).map_err(IpcError::internal)?;
                 if !self
@@ -259,8 +384,9 @@ impl Shared {
             saved,
         };
         let order = &attempt.record.order;
-        let retry = matches!(attempt.record.phase, Phase::Waiting { .. });
-        let _permit = if order.chair || order.secretary {
+        let retry =
+            from_queue || matches!(attempt.record.phase, Phase::Waiting { queued: true, .. });
+        let permit = if order.chair || order.secretary {
             None
         } else {
             match self
@@ -269,7 +395,7 @@ impl Shared {
                     &attempt.id,
                     auth.actor(),
                     false,
-                    remote.is_none() && *selector == SessionSelector::default(),
+                    person,
                     retry,
                 )
                 .await
@@ -277,22 +403,30 @@ impl Shared {
                 Ok(permit) => Some(permit),
                 Err(error) => {
                     if error.code == "worker_waiting" && !retry {
-                        attempt.advance(
-                            &self.store,
-                            Phase::Waiting {
-                                selector: selector.clone(),
-                                remote: remote.cloned(),
-                                term: auth.term.clone(),
-                            },
-                        )?;
+                        attempt.advance(&self.store, pending(true))?;
                     }
                     return Err(error);
                 }
             }
         };
+        let link = permit.as_ref().and_then(|p| p.2.as_ref());
+        if let Some(link) = link {
+            let standing = self
+                .delegation_standing(&order.committee, &link.chair, link.parent)
+                .await?;
+            if standing.grant != link.grant || order.prompt.is_some() {
+                return Err(IpcError::bad_request("Delegation changed / 委派授权已变更"));
+            }
+        }
         let result = self
             .spawn_authorized(&auth, attempt.record.order.clone(), Some(&mut attempt))
             .await;
+        if (retry || link.is_some())
+            && let Phase::Created(reply) = &attempt.record.phase
+            && let Err(error) = self.report_worker_start(&attempt.id, reply, link).await
+        {
+            tracing::warn!(%error,"queued launch notice pending");
+        }
         match result {
             Err(error)
                 if error.code != codes::SPAWN_OUTCOME_UNKNOWN

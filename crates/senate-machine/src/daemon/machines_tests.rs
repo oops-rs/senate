@@ -1298,6 +1298,23 @@ fn node_runtime_fixture() -> anyhow::Result<()> {
 async fn receiving_front(
     dir: &tempfile::TempDir,
 ) -> anyhow::Result<(Arc<Front>, Arc<Mutex<Vec<senate_core::NewEvent>>>)> {
+    receiving_front_with_chair(dir, "claude-lead").await
+}
+
+#[cfg(unix)]
+async fn receiving_front_with_chair(
+    dir: &tempfile::TempDir,
+    chair: &'static str,
+) -> anyhow::Result<(Arc<Front>, Arc<Mutex<Vec<senate_core::NewEvent>>>)> {
+    receiving_front_with_parent(dir, chair, None).await
+}
+
+#[cfg(unix)]
+async fn receiving_front_with_parent(
+    dir: &tempfile::TempDir,
+    chair: &'static str,
+    history: Option<Arc<Vec<Event>>>,
+) -> anyhow::Result<(Arc<Front>, Arc<Mutex<Vec<senate_core::NewEvent>>>)> {
     use serde_json::json;
     let binary = dir.path().join("senate");
     std::fs::write(
@@ -1312,23 +1329,47 @@ exec "$7" --exact daemon::machines::tests::node_runtime_fixture 3>&1 >&2
     let log = audits.clone();
     let local: crate::client::LocalTransport = Arc::new(move |request| {
         let log = log.clone();
+        let history = history.clone();
         Box::pin(async move {
             let body = match (request.method().as_str(), request.url().path()) {
                 ("GET", "/v1/me") => {
                     json!({"person":"alice","people":["alice"],"committees":["west"]})
                 }
                 ("GET", "/v1/committees/west/chair") => {
-                    json!({"committee":"west","chair":"claude-lead"})
+                    json!({"committee":"west","chair":chair})
                 }
                 ("GET", "/v1/committee-aliases") => json!({}),
                 ("PUT", path) if path.starts_with("/v1/aliases/") => json!("claude1"),
-                ("GET", "/v1/committees/west/events") => json!({"events":[],"has_more":false}),
+                ("GET", "/v1/committees/west/delegation") => {
+                    let events = history.as_ref().unwrap();
+                    json!({"event_id":events[0].id,"grant_id":events[1].id,"seat":chair,"owner":"alice","expires_at":chrono::Utc::now()+chrono::Duration::hours(1)})
+                }
+                ("GET", "/v1/committees/west/events") => {
+                    let after = request
+                        .url()
+                        .query_pairs()
+                        .find(|(k, _)| k == "after")
+                        .unwrap()
+                        .1
+                        .parse::<u64>()
+                        .unwrap();
+                    let events: Vec<_> = history
+                        .iter()
+                        .flat_map(|v| v.iter())
+                        .filter(|e| e.seq.0 > after)
+                        .collect();
+                    json!({"events":events,"has_more":false})
+                }
                 ("POST", "/v1/committees/west/events") => {
                     let event: senate_core::NewEvent =
                         serde_json::from_slice(request.body().unwrap().as_bytes().unwrap())
                             .unwrap();
-                    lock(&log).push(event.clone());
-                    json!({"event":event.into_event(Seq(1), chrono::Utc::now()), "duplicate":false})
+                    let mut log = lock(&log);
+                    let duplicate = log.iter().any(|e: &NewEvent| e.id == event.id);
+                    if !duplicate {
+                        log.push(event.clone());
+                    }
+                    json!({"event":event.into_event(Seq(12), chrono::Utc::now()), "duplicate":duplicate})
                 }
                 _ => {
                     return Ok(http::Response::builder()
@@ -4247,7 +4288,7 @@ async fn worker_limit_twenty_on_two_loopback_nodes() -> anyhow::Result<()> {
 #[tokio::test]
 async fn worker_limit_release_restarts_fifo_and_replays_receipt() -> anyhow::Result<()> {
     use crate::state::{HostedRegistration, SessionUpsert};
-    for sleep in [false, true] {
+    for (sleep, replaced) in [(false, false), (true, false), (false, true)] {
         let dir = crate::testenv::short_tempdir()?;
         let (front, _) = receiving_front(&dir).await?;
         let shared = front.primary();
@@ -4323,7 +4364,15 @@ async fn worker_limit_release_restarts_fifo_and_replays_receipt() -> anyhow::Res
         assert_eq!(entry["id"], id);
         assert_eq!(entry["position"], 1);
         drop(front);
-        let (front, audits) = receiving_front(&dir).await?;
+        let (front, audits) = receiving_front_with_chair(
+            &dir,
+            if replaced {
+                "claude-other"
+            } else {
+                "claude-lead"
+            },
+        )
+        .await?;
         let shared = front.primary();
         let config = Paths::new(dir.path()).senate_toml();
         let original = std::fs::read_to_string(&config)?;
@@ -4335,7 +4384,11 @@ async fn worker_limit_release_restarts_fifo_and_replays_receipt() -> anyhow::Res
             .await
             .error
             .unwrap();
-        assert_eq!(again.message, first.message);
+        if replaced {
+            assert_eq!(again.code, codes::NOT_CHAIRING);
+        } else {
+            assert_eq!(again.message, first.message);
+        }
         let (owner, host, s) = hosts.pop().unwrap();
         if sleep {
             assert!(shared.store.begin_hibernation(&s, &host)?);
@@ -4355,9 +4408,159 @@ async fn worker_limit_release_restarts_fifo_and_replays_receipt() -> anyhow::Res
         }
         Box::pin(shared.drain_workers()).await?;
         assert_eq!(lock(&audits).len(), 1);
+        if replaced {
+            let log = lock(&audits);
+            assert!(log[0].body.contains("dropped"), "{log:?}");
+            assert!(
+                shared
+                    .store
+                    .spawn_attempt(&id)?
+                    .unwrap()
+                    .contains("Withdrawn")
+            );
+            continue;
+        }
         let replay = Box::pin(shared.dispatch(request)).await;
         assert!(replay.ok, "{replay:?}, log {:?}", *lock(&audits));
         assert_eq!(lock(&audits).len(), 1);
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn worker_limit_delegated_launch_follows_chair_restart_and_rechecks_parent()
+-> anyhow::Result<()> {
+    use senate_core::{DelegationBudget, ExecutionAuthMode, ExecutionAuthPayload};
+    let c: CommitteeId = "west".parse()?;
+    let chair: SenatorName = "claude-lead".parse()?;
+    for expired in [false, true] {
+        let dir = crate::testenv::short_tempdir()?;
+        let now = chrono::Utc::now();
+        let alice = Address::senior(&"alice".parse()?);
+        let root = NewEvent::new(c.clone(), Kind::Request, alice.clone(), "split")
+            .to(Address::senator(&chair))
+            .into_event(Seq(10), now - chrono::Duration::hours(2));
+        let auth = ExecutionAuthPayload {
+            authorized_by: "alice".parse()?,
+            mode: ExecutionAuthMode::Direct,
+            note: None,
+            target_event_id: Some(root.id.clone()),
+        };
+        let history = |expires_at| {
+            let grant = NewEvent::new(c.clone(), Kind::Note, alice.clone(), "approved")
+                .in_thread(root.seq)
+                .to(Address::senator(&chair))
+                .with_meta(meta::EXECUTION_AUTH, auth.value())
+                .with_meta(
+                    meta::DELEGATION_BUDGET,
+                    serde_json::json!(DelegationBudget {
+                        limit: 1,
+                        expires_at
+                    }),
+                )
+                .into_event(Seq(11), now - chrono::Duration::hours(1));
+            Some(Arc::new(vec![root.clone(), grant]))
+        };
+        let register = |shared: &Shared, id: &str| -> anyhow::Result<SessionSelector> {
+            shared.store.upsert_session(&SessionUpsert {
+                session_id: id.into(),
+                cwd: dir.path().into(),
+                git_root: None,
+                branch: None,
+                inferred_committee: None,
+                socket: None,
+                token: None,
+                claude_pid: None,
+                transcript_path: None,
+                ancestor_pids: vec![],
+                runtime: Runtime::Claude,
+                agent: chair.clone(),
+                agent_source: AgentSource::Harness,
+            })?;
+            shared.store.join_session(id, &c)?;
+            Ok(SessionSelector {
+                session_id: Some(id.into()),
+                claude_pid: None,
+            })
+        };
+        let (front, _) = receiving_front_with_parent(
+            &dir,
+            "claude-lead",
+            history(now + chrono::Duration::hours(1)),
+        )
+        .await?;
+        let shared = front.primary();
+        let session = register(shared, "original")?;
+        let mut permits = vec![];
+        for i in 0..8 {
+            permits.push(
+                shared
+                    .reserve_worker(&c, &i.to_string(), "lead".into(), false, false, false)
+                    .await?,
+            );
+        }
+        let id = ipc::new_spawn_attempt_id();
+        let check = Box::pin(shared.dispatch(Request::DelegationCheck {
+            session: session.clone(),
+            committee: c.clone(),
+            parent: Some(root.seq),
+            launch: Some((id.clone(), "check release".into())),
+        }))
+        .await;
+        assert!(check.ok, "{check:?}");
+        let mut req = spawn(None, session);
+        if let Request::Spawn {
+            attempt_id, cwd, ..
+        } = &mut req
+        {
+            *attempt_id = Some(id.clone());
+            *cwd = dir.path().to_path_buf().into();
+        }
+        let queued = Box::pin(shared.dispatch(req)).await;
+        assert_eq!(queued.error.unwrap().code, "worker_waiting");
+        shared
+            .store
+            .set_session_state("original", SessionState::Ended)?;
+        drop(permits);
+        drop(front);
+        let expires = if expired {
+            now - chrono::Duration::minutes(1)
+        } else {
+            now + chrono::Duration::hours(1)
+        };
+        let (front, log) =
+            receiving_front_with_parent(&dir, "claude-lead", history(expires)).await?;
+        let shared = front.primary();
+        let session = register(shared, "restarted")?;
+        Box::pin(shared.drain_workers()).await?;
+        let notices = lock(&log).clone();
+        let note = notices
+            .iter()
+            .find(|e| e.thread == Some(root.seq) && e.body.contains(&id))
+            .unwrap_or_else(|| panic!("{notices:?}"));
+        assert_eq!(note.to, [Address::senator(&chair)]);
+        if expired {
+            assert!(note.body.contains("expired"), "{note:?}");
+            assert_eq!(notices.len(), 1);
+            continue;
+        }
+        assert!(note.body.contains("Task not filed"), "{note:?}");
+        let list = shared
+            .worker_queue(&session, Some(c.clone()), None, None)
+            .await?;
+        assert_eq!(list["briefs"][&id]["prompt"], "check release");
+        assert_eq!(list["briefs"][&id]["status"], "started, task not filed");
+        for duplicate in [false, true] {
+            let receipt = shared
+                .worker_queue(&session, None, None, Some(id.clone()))
+                .await?;
+            assert_eq!(receipt["duplicate"], duplicate);
+        }
+        // The fake writer records the command before SINS expands it
+        // into a child request. Its stable command ID is the attempt UUID.
+        let command = EventId::from_bytes(*uuid::Uuid::parse_str(&id)?.as_bytes());
+        assert_eq!(lock(&log).iter().filter(|e| e.id == command).count(), 1);
     }
     Ok(())
 }

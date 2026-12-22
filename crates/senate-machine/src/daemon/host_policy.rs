@@ -221,6 +221,15 @@ impl Shared {
         selector: &SessionSelector,
         remote: Option<&RemoteSpawnCaller>,
     ) -> Result<HostAuthority, IpcError> {
+        self.authorize_spawn_inner(selector, remote, false).await
+    }
+
+    pub(super) async fn authorize_spawn_inner(
+        &self,
+        selector: &SessionSelector,
+        remote: Option<&RemoteSpawnCaller>,
+        from_queue: bool,
+    ) -> Result<HostAuthority, IpcError> {
         let me = self.verified_me().await?;
         let desk = me.office.as_ref().and_then(|o| o.desk_owner()).cloned();
         // The empty selector is the person's CLI. The MCP shim must supply
@@ -293,8 +302,15 @@ impl Shared {
             ),
             Some(RemoteSpawnCaller::A2aSecretary(_)) => unreachable!(),
             None => {
-                let session = self.resolve(selector)?;
-                if !session.is_live() {
+                let session = self.resolve_with_activity(selector, !from_queue)?;
+                if !session.is_live()
+                    && !(from_queue
+                        && self
+                            .store
+                            .sleeping_phase(&session.session_id)
+                            .map_err(internal)?
+                            == Some(ipc::Hibernation::Hibernated))
+                {
                     return Err(IpcError::new(
                         codes::NO_SESSION,
                         "the calling session is not live",

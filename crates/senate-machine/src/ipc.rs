@@ -1827,8 +1827,9 @@ pub enum Request {
     },
     WorkerQueue {
         session: SessionSelector,
-        committee: CommitteeId,
+        committee: Option<CommitteeId>,
         cancel: Option<String>,
+        file: Option<String>,
     },
     Spawn {
         /// Authenticated node links only. Never supplied by an app or CLI.
@@ -2561,6 +2562,9 @@ pub enum Request {
         committee: CommitteeId,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         parent: Option<Seq>,
+        /// Preserve the delegated brief if this launch has to wait.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        launch: Option<(String, String)>,
     },
     /// The events of one thread, root first.
     Thread {

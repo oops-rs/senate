@@ -185,7 +185,7 @@ impl Shared {
                 operation,
             } => wrap(on_heap(|| self.on_secretary_work(&session, principal, operation)).await),
             Request::WorkerAdmission { .. } => Reply::err(IpcError::bad_request("node link required")),
-            Request::WorkerQueue {session,committee,cancel} => wrap(on_heap(||self.worker_queue(&session, committee, cancel)).await),
+            Request::WorkerQueue {session,committee,cancel,file} => wrap(on_heap(||self.worker_queue(&session, committee, cancel,file)).await),
             Request::Ping => Reply::ok(&Pong {
                 protocol: ipc::PROTOCOL_VERSION,
                 pid: std::process::id(),
@@ -999,8 +999,14 @@ impl Shared {
             ),
             Request::DelegationPreview{committee,thread} =>
                 wrap(on_heap(||self.api.delegation_preview(&committee,thread)).await.map_err(server_error)),
-            Request::DelegationCheck { session, committee, parent } => wrap(
-                on_heap(|| self.on_delegation_check(&session, committee, parent)).await,
+            Request::DelegationCheck { session, committee, parent,launch } => wrap(
+                on_heap(||async {
+                    let standing=self.on_delegation_check(&session,committee,parent).await?;
+                    if let Some((id,prompt))=launch{
+                        self.stage_worker(&session,&standing,id,prompt).await?;
+                    }
+                    Ok(standing)
+                }).await,
             ),
             Request::Thread {
                 session,
