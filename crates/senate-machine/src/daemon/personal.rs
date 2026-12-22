@@ -32,7 +32,12 @@ impl Front {
         let desk = self.personal_desk()?;
         match action {
             PersonalRequest::View => desk.receipts().await,
-            PersonalRequest::Revoke { grant } => desk.revoke(&grant).await.map(|line| vec![line]),
+            PersonalRequest::Revoke { grant } => desk.revoke(&grant).await.map(|receipt| {
+                // Publish even on replay. A previous caller may have lost its reply.
+                self.primary()
+                    .revoke_personal_roots(&receipt.grant.committee, &receipt.root_events);
+                vec![receipt]
+            }),
             PersonalRequest::Issue { .. } => {
                 return Err(invalid("Personal grants require local confirmation"));
             }
@@ -355,8 +360,18 @@ mod tests {
         async fn receipts(&self) -> Result<Vec<GrantReceipt>, PersonalError> {
             Err(PersonalError::Unknown("store unavailable".into()))
         }
-        async fn revoke(&self, _: &EventId) -> Result<GrantReceipt, PersonalError> {
-            unreachable!()
+        async fn revoke(&self, id: &EventId) -> Result<GrantReceipt, PersonalError> {
+            let batch = lock(&self.0)[0].clone();
+            assert_eq!(id, &batch.lines[0].id);
+            Ok(GrantReceipt {
+                batch: batch.id.clone(),
+                grant: batch.lines[0].clone(),
+                line: senate_core::personal::LineState::Revoked { at: Utc::now() },
+                standing: senate_core::personal::Standing::Revoked,
+                bound: 2,
+                submitted: 2,
+                root_events: vec![EventId::derived(1, "a"), EventId::derived(1, "b")],
+            })
         }
         async fn dispatched(&self) -> Result<Vec<DispatchRecord>, PersonalError> {
             unreachable!()
@@ -443,6 +458,46 @@ mod tests {
                     .message
                     .contains("1/2")
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn personal_revoke_publishes_every_root_before_reply_even_on_replay() {
+        let home = tempfile::tempdir().unwrap();
+        let grant = SecretaryGrant {
+            id: EventId::new(),
+            principal: "alice".parse().unwrap(),
+            committee: line().committee,
+            chair: "lead".parse().unwrap(),
+            secretary: line().secretary,
+            expires_at: line().expires_at,
+            max_requests: 3,
+            max_children: 0,
+        };
+        let action = PersonalRequest::Revoke {
+            grant: grant.id.clone(),
+        };
+        let desk = Arc::new(Desk(Mutex::new(vec![GrantBatch {
+            id: EventId::new(),
+            confirmed_at: Utc::now(),
+            lines: vec![grant],
+        }])));
+        let front =
+            machines::tests::test_front_configured(home.path(), "studio", None, |common, _| {
+                common.personal = Some(desk)
+            })
+            .await;
+        let mut changes = lock(&front.primary().seat_revocations).subscribe();
+        for _ in 0..2 {
+            let receipt = front.personal(action.clone()).await.unwrap().remove(0);
+            for root in receipt.root_events {
+                let (committee, batch::GrantChange::Revoked(event)) = changes.try_recv().unwrap()
+                else {
+                    panic!("expected revocation")
+                };
+                assert_eq!(committee, receipt.grant.committee);
+                assert_eq!(event, root);
+            }
         }
     }
 
