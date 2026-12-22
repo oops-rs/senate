@@ -472,7 +472,7 @@ fn scenario() {
         // …and refused to a process outside it that names the same thread.
         let (text, error) = mcp_from_outside(h.dir.path(), h.paths.home(), "inbox");
         assert!(
-            error && text.contains("resume the conversation, and try again"),
+            error && text.contains(r#""reason":"unregistered""#),
             "{text}"
         );
         println!("native_codex: the same tool from outside the tree: refused ({text})");
