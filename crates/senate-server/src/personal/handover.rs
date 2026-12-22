@@ -259,10 +259,60 @@ impl Personal {
             return Err(denied());
         }
         let id = choice.item();
+        if let Decision::Report {
+            id: change,
+            progress,
+            text,
+        } = &review.action
+        {
+            if text.trim().is_empty() || text.len() > 8192 {
+                return Err(denied());
+            }
+            let Some(raw) = self
+                .store
+                .registry_value(&choice_key(&id))
+                .await
+                .map_err(stored)?
+            else {
+                return Err(denied());
+            };
+            let accepted: Choice = decode(raw)?;
+            if accepted.review.action != Decision::Accept
+                || accepted.root != choice.root
+                || self
+                    .store
+                    .get_by_id(&review.committee, &choice.answer())
+                    .await
+                    .map_err(stored)?
+                    .is_none()
+            {
+                return Err(denied());
+            }
+            drop(turn);
+            let event = derived_event_id(&[
+                "handover-report",
+                &choice.root.to_string(),
+                &change.to_string(),
+            ]);
+            let answer = self
+                .post_status(
+                    &choice,
+                    event,
+                    HandoverState::Report {
+                        progress: progress.clone(),
+                    },
+                    text,
+                )
+                .await?;
+            return Ok(ReviewReceipt {
+                item: Some(id),
+                answer,
+            });
+        }
         let (state, text) = match &review.action {
-            Decision::Accept => ("accepted", "Accepted / 已接手"),
+            Decision::Accept => (HandoverState::Accepted, "Accepted / 已接手"),
             Decision::Refuse { reason } if !reason.trim().is_empty() && reason.len() <= 2048 => {
-                ("refused", reason.as_str())
+                (HandoverState::Refused, reason.as_str())
             }
             _ => return Err(denied()),
         };
@@ -292,31 +342,105 @@ impl Personal {
             None
         };
         drop(turn);
+        let answer = self
+            .post_status(&choice, choice.answer(), state, text)
+            .await?;
+        Ok(ReviewReceipt { item, answer })
+    }
+
+    async fn post_status(
+        &self,
+        choice: &Choice,
+        id: EventId,
+        state: HandoverState,
+        text: &str,
+    ) -> Result<Seq, PersonalError> {
+        let committee = &choice.review.committee;
         let answer = NewEvent::new(
-            review.committee.clone(),
+            committee.clone(),
             Kind::Answer,
-            Address::senator(&actor),
+            Address::senator(&choice.handover.secretary),
             text,
         )
-        .with_id(choice.answer())
+        .with_id(id)
         .to(Address::senator(&choice.handover.source.session))
-        .in_thread(review.thread)
+        .in_thread(choice.review.thread)
         .with_meta(
             STATUS,
-            serde_json::json!({"root":choice.root,"state":state}),
+            encode(&HandoverStatus {
+                root: choice.root.clone(),
+                state,
+            })?,
         );
-        let saved = procedure::invoke(
+        Ok(procedure::invoke(
             &self.ops,
             &self.person()?,
             None,
-            procedure::Write(review.committee, answer),
+            procedure::Write(committee.clone(), answer),
         )
         .await
-        .map_err(failed)?;
-        Ok(ReviewReceipt {
-            item,
-            answer: saved.event.seq,
-        })
+        .map_err(failed)?
+        .event
+        .seq)
+    }
+
+    // A status is a projection of a known result. Never turn an uncertain
+    // dispatch into a refusal, and never expose team or grant identifiers.
+    pub(super) async fn dispatch_status(
+        &self,
+        actor: &SenatorName,
+        intent: &DispatchIntent,
+        result: &Result<DispatchReceipt, PersonalError>,
+    ) -> Result<(), PersonalError> {
+        let Some(raw) = self
+            .store
+            .registry_value(&choice_key(&intent.item))
+            .await
+            .map_err(stored)?
+        else {
+            return Ok(());
+        };
+        let choice: Choice = decode(raw)?;
+        if choice.review.action != Decision::Accept || &choice.handover.secretary != actor {
+            return Ok(());
+        }
+        let (tag, state, text) = match result {
+            Ok(r) if !r.ended => (
+                "sent",
+                HandoverState::Dispatched {
+                    committee: r.committee.clone(),
+                    thread: r.root,
+                },
+                format!("Dispatched / 已派单 · {} #{}", r.committee, r.root),
+            ),
+            Ok(_) => (
+                "ended",
+                HandoverState::Ended,
+                "Grant ended / 授权已结束".to_owned(),
+            ),
+            Err(PersonalError::Refused(_))
+                if matches!(
+                    self.authorized(&choice.handover).await,
+                    Err(PersonalError::Refused(_))
+                ) =>
+            {
+                (
+                    "ended",
+                    HandoverState::Ended,
+                    "Grant ended / 授权已结束".to_owned(),
+                )
+            }
+            _ => return Ok(()),
+        };
+        self.verify_root(&choice.review, actor).await?;
+        let id = derived_event_id(&[
+            "handover-dispatch",
+            &choice.root.to_string(),
+            &intent.operation.to_string(),
+            tag,
+        ]);
+        self.post_status(&choice, id, state, &text).await?;
+        Ok(())
     }
 
     pub(super) async fn check_handover_dispatch(

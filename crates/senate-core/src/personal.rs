@@ -234,6 +234,9 @@ pub trait DispatchCheck: Send + Sync {
 /// so a route here would answer to every node.
 #[async_trait]
 pub trait PersonalDesk: Send + Sync {
+    /// A dismissed secretary can no longer read the team item. Let the
+    /// desk check whether the original source needs an ended notice.
+    async fn unavailable(&self, _actor: &SenatorName, _intent: &DispatchIntent) {}
     async fn review(
         &self,
         _actor: &SenatorName,

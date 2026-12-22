@@ -62,10 +62,43 @@ pub struct Review {
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Decision {
     Accept,
-    Refuse { reason: String },
+    Report {
+        id: EventId,
+        progress: Progress,
+        text: String,
+    },
+    Refuse {
+        reason: String,
+    },
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReviewReceipt {
     pub item: Option<EventId>,
     pub answer: Seq,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Progress {
+    Progress,
+    Blocked,
+    Answered,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum HandoverState {
+    Delivered,
+    Accepted,
+    Refused,
+    Dispatched { committee: CommitteeId, thread: Seq },
+    Ended,
+    Report { progress: Progress },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HandoverStatus {
+    pub root: EventId,
+    #[serde(flatten)]
+    pub state: HandoverState,
 }

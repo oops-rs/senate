@@ -8,7 +8,7 @@ use serde::Deserialize;
 
 use super::{Request, SessionSelector, StepParam, parse_senator};
 
-pub(super) const HELP: &str = "Read or record work shared by this session's secretary team, or claim and submit delegated Senate intelligent tasks. accept_handover and refuse_handover require committee, thread, digest (and text for refusal). 接受或拒绝交办须提供委员会、线程和摘要，拒绝须说明原因。 list_grants shows your personal grant history and operation IDs, never proof of authority. dispatch takes item, grant (ID), text (full request), optional id. Only a verified native session hosted on the control plane can use these. The grant chooses the committee. Retry with exactly the same id, item, grant and text. Omit id for a stable first ID. Use repeat_of with the previous settled operation ID for another identical task. Actions are members, list, read, create, claim, assign, progress, note, handoff, list_tasks, claim_task, submit_task and fail_task. Use principal when this session belongs to several teams. For delegated tasks, use list_tasks (optional committee, task_kind, include_closed), claim_task (item, optional lease_secs), submit_task (item, attempt, submission JSON), or fail_task (item, attempt, text).";
+pub(super) const HELP: &str = "Read or record work shared by this session's secretary team, or claim and submit delegated Senate intelligent tasks. report_handover also takes a stable id, state (progress, blocked, answered) and public text with roots, conference or evidence. 状态须提供固定编号、状态及可公开的正文。 accept_handover and refuse_handover require committee, thread, digest (and text for refusal). 接受或拒绝交办须提供委员会、线程和摘要，拒绝须说明原因。 list_grants shows your personal grant history and operation IDs, never proof of authority. dispatch takes item, grant (ID), text (full request), optional id. Only a verified native session hosted on the control plane can use these. The grant chooses the committee. Retry with exactly the same id, item, grant and text. Omit id for a stable first ID. Use repeat_of with the previous settled operation ID for another identical task. Actions are members, list, read, create, claim, assign, progress, note, handoff, list_tasks, claim_task, submit_task and fail_task. Use principal when this session belongs to several teams. For delegated tasks, use list_tasks (optional committee, task_kind, include_closed), claim_task (item, optional lease_secs), submit_task (item, attempt, submission JSON), or fail_task (item, attempt, text).";
 
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 #[schemars(crate = "rmcp::schemars")]
@@ -67,7 +67,7 @@ impl SecretaryWorkParams {
             )
         };
         let operation = match self.action.as_str() {
-            "accept_handover" | "refuse_handover" => {
+            "accept_handover" | "refuse_handover" | "report_handover" => {
                 use senate_core::handover::{Decision, Review};
                 if principal.is_some()
                     || self.grant.is_some()
@@ -76,7 +76,16 @@ impl SecretaryWorkParams {
                 {
                     return Err("A handover cannot authorize an action".into());
                 }
-                let action = if self.action == "accept_handover" {
+                let action = if self.action == "report_handover" {
+                    Decision::Report {
+                        id: parse_id(self.id.as_deref().ok_or("give a stable change id")?)?,
+                        progress: serde_json::from_value(serde_json::Value::String(
+                            self.state.ok_or("give the state")?,
+                        ))
+                        .map_err(|_| "expected progress, blocked or answered")?,
+                        text: self.text.ok_or("give public result text")?,
+                    }
+                } else if self.action == "accept_handover" {
                     Decision::Accept
                 } else {
                     Decision::Refuse {

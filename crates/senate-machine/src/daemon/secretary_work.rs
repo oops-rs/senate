@@ -432,8 +432,15 @@ impl Front {
                         item: item.clone(),
                         offset: 0,
                     }))
-                    .await
-                    .map_err(server_error)?;
+                    .await;
+                let read = match read {
+                    Ok(read) => read,
+                    Err(e) => {
+                        check()?;
+                        desk.unavailable(&actor, intent).await;
+                        return Err(server_error(e));
+                    }
+                };
                 if !matches!(read,SecretaryWorkReply::History { item: found, .. } if found.id == item)
                 {
                     return Err(IpcError::bad_request("cannot read this team item"));

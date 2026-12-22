@@ -1916,3 +1916,53 @@ async fn handover_refusal_is_final_and_uses_no_slots() {
     assert!(decide(review).await.is_err());
     assert_eq!(rig.desk.receipts().await.unwrap()[0].bound, 0);
 }
+#[tokio::test]
+async fn handover_reports_and_dispatch_results_stay_on_one_thread() {
+    use senate_core::handover::{Progress, STATUS};
+    let rig = open(Arc::new(MemoryStore::new()), on()).await;
+    let (grant, review) = requested(&rig).await;
+    let actor = path(SECRETARY);
+    let decide = |r| rig.desk.review(&actor, r, Arc::new(Allow));
+    let id = EventId::new();
+    let report = |text: &str| Review {
+        action: Decision::Report {
+            id: id.clone(),
+            progress: Progress::Answered,
+            text: text.into(),
+        },
+        ..review.clone()
+    };
+    assert!(decide(report("too soon")).await.is_err());
+    let item = decide(review.clone()).await.unwrap().item.unwrap();
+    let mut what = intent(&grant, "review");
+    what.item = item;
+    let send = |op| rig.desk.dispatch(&actor, op, Arc::new(Allow));
+    send(what.clone()).await.unwrap();
+    send(what.clone()).await.unwrap();
+    let saved = decide(report("conference and evidence")).await.unwrap();
+    assert_eq!(
+        saved,
+        decide(report("conference and evidence")).await.unwrap()
+    );
+    assert!(decide(report("changed")).await.is_err());
+    rig.appoint(false).await;
+    what.operation = EventId::new();
+    what.body = "new".into();
+    assert!(send(what).await.is_err());
+    let events = rig
+        .store
+        .thread(&review.committee, review.thread)
+        .await
+        .unwrap();
+    let states: Vec<_> = events
+        .iter()
+        .filter_map(|e| e.meta.get(STATUS))
+        .map(|m| m["state"].as_str().unwrap())
+        .collect();
+    assert_eq!(states, ["accepted", "dispatched", "report", "ended"]);
+    assert!(
+        !serde_json::to_string(&events)
+            .unwrap()
+            .contains(&grant.id.to_string())
+    );
+}

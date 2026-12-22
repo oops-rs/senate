@@ -1038,6 +1038,18 @@ async fn finish<T: Send + 'static>(
 
 #[async_trait]
 impl PersonalDesk for Personal {
+    async fn unavailable(&self, actor: &SenatorName, intent: &DispatchIntent) {
+        if let Err(error) = self
+            .dispatch_status(
+                actor,
+                intent,
+                &Err(PersonalError::Refused("cannot read team item".into())),
+            )
+            .await
+        {
+            tracing::warn!(%error,"handover status unconfirmed");
+        }
+    }
     async fn review(
         &self,
         actor: &SenatorName,
@@ -1141,10 +1153,13 @@ impl PersonalDesk for Personal {
         let desk = self.clone();
         let actor = actor.clone();
         finish(async move {
-            let result = desk.clone().dispatch_now(actor, intent, check).await;
+            let result = desk.clone().dispatch_now(actor.clone(), intent.clone(), check).await;
             // Even an unknown outcome may have appended a root.
             desk.replies.invalidate().await;
-            result
+ if let Err(e)=desk.dispatch_status(&actor,&intent,&result).await && result.is_ok(){
+ return Err(PersonalError::Unknown(format!("Dispatch recorded. Source status unknown, retry this operation only / 派单已记录，请用原操作补发状态: {e}")))
+ }
+ result
         })
         .await
     }
