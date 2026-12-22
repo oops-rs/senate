@@ -4223,9 +4223,7 @@ impl Store {
             "SELECT COALESCE(joined_committee,inferred_committee),agent,host_id
              FROM sessions s WHERE host_id IS NOT NULL AND state != 'ended'
              AND COALESCE(joined_committee,inferred_committee) IS NOT NULL
-             AND NOT EXISTS (SELECT 1 FROM hosted_native_seats n WHERE n.session_id=s.session_id AND n.retired=1)
-             AND NOT EXISTS (SELECT 1 FROM hosted_paused p WHERE p.agent=s.agent
-                 AND (phase IS NULL OR phase='hibernated'))"
+             AND NOT EXISTS (SELECT 1 FROM hosted_native_seats n WHERE n.session_id=s.session_id AND n.retired=1)"
         )?;
         let rows = query.query_map([], |row| {
             Ok((
