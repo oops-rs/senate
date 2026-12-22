@@ -446,6 +446,9 @@ pub(super) fn run_status(
         ),
     };
     print!("{text}");
+    if view.appointment_review {
+        println!("{}",view.locale.pick("任命清单待确认。在控制面运行 senate desk chairs --enable。确认前每项工作都需要你本人批准。","Appointments await review. Run senate desk chairs --enable on the control plane. Until then each task needs your approval."));
+    }
     if view
         .roles
         .as_ref()

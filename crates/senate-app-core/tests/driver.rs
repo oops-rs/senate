@@ -829,3 +829,45 @@ async fn a_reconnect_keeps_the_sessions_until_the_next_read() {
 fn daemon_requests(world: &Mutex<World>) -> Vec<Request> {
     world.lock().unwrap().requests.clone()
 }
+
+#[tokio::test]
+async fn appointment_badge_tracks_open_cards_when_another_device_decides() {
+    use senate_machine::ipc::AppointmentState::{Approved, Open};
+    let (_dir, socket, world) = setup();
+    world.lock().unwrap().status.speaker = Some(senate_core::SpeakerSeat::Senator(path("alice")));
+    let daemon = FakeDaemon::start(&socket, world.clone());
+    let (driver, _) = driver(&socket, Locale::En);
+    let before = until(&driver, "base inbox", |s| {
+        s.online && s.inbox.len() == 2 && s.approvals.len() == 1
+    })
+    .await;
+    world.lock().unwrap().appointments = vec![Open, Approved];
+    daemon.emit(WatchEvent::Roles);
+    let open = until(&driver, "one open card", |s| {
+        s.counts.open_appointments == 1
+    })
+    .await;
+    assert_eq!(
+        open.inbox_feed.counts.needs_me,
+        before.inbox_feed.counts.needs_me + 1
+    );
+    assert_eq!(open.counts.pending, before.counts.pending + 1);
+    assert_eq!(open.inbox_feed.items.len(), before.inbox_feed.items.len());
+    assert_eq!(
+        AppState::from_model_with_privacy(&driver.model(), Utc::now(), true)
+            .counts
+            .open_appointments,
+        0
+    );
+    world.lock().unwrap().appointments = vec![Approved];
+    daemon.emit(WatchEvent::Roles);
+    let after = until(&driver, "answered elsewhere", |s| {
+        s.counts.open_appointments == 0
+    })
+    .await;
+    assert_eq!(
+        after.inbox_feed.counts.needs_me,
+        before.inbox_feed.counts.needs_me
+    );
+    assert_eq!(after.menu.badge, before.menu.badge);
+}

@@ -545,7 +545,7 @@ final class CoreStore {
     func describe(_ error: any Error) -> String {
         if let error = error as? CoreError {
             switch error {
-            case let .Invalid(message), let .Failed(message), let .Setup(message), let .Stale(message): return message
+            case let .Invalid(message), let .Failed(message), let .Setup(message), let .Stale(message), let .AppointmentUnknown(message): return message
             case .NotStarted, .AlreadyStarted: return String(localized: "The connection is starting.")
             }
         }

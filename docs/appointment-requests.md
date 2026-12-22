@@ -66,8 +66,32 @@ replacing the scope would discard that outstanding work.
 
 ## Mac and iPhone contract
 
-The private list sits beside the ordinary docket. Use the existing link
-and this async UniFFI method.
+The private list sits beside the ordinary docket in both inboxes.
+The Swift calls use the existing authenticated link.
+
+- `appointmentOverview()` returns the control plane `machine`, `enabled`,
+  `pending`, `canEnable`, `presenceRequired` and `scopes`. Each scope names
+  its `senator`, active `committees` and `pending` writes. The app stores
+  one notice flag in UserDefaults when the notice appears in an active
+  window. Its `key` identifies this Senate, log epoch and person. CLI
+  status shows the outstanding review on every read and stores nothing.
+- `appointmentReview()` returns the same list as the CLI. It includes
+  each committee’s chair, authority and active secretaries, active Joints,
+  the rollout flags and an opaque `snapshot`. Keep this snapshot unchanged
+  while the person reviews it. During a pending rollout, both the CLI
+  and app show the saved nominees from `ChairReview.plan`. A changed
+  term is marked skipped with the current chair and a reminder to make
+  a separate appointment.
+- `enableAppointments(snapshot:)` accepts the snapshot on the local path
+  only. Submit it when the person confirms. The control plane daemon
+  compares the terms, sources, secretaries and Joints under the rollout
+  lock and checks committee membership again on the second `Me` read.
+  Reload a changed list for fresh confirmation. A
+  pending plan continues from the saved decision. A node or paired device
+  shows where to confirm. Neither can enable the rules.
+- `appointmentDesk(choice:userVerified:)` reads and decides individual
+  cards. Local Mac confirmation runs in the daemon. Paired apps perform
+  the requested check on their own device.
 
 ```rust
 AppCore::appointment_desk(choice: AppointmentChoice, user_verified: bool)
@@ -96,6 +120,11 @@ display the recorded outcome. Never infer a win from the button tapped.
 If the connection breaks after sending a decision, the result may already
 be recorded. Run `senate appointment show ID` with the same request ID or
 call `Show` when reconnected. An unavailable list leaves the inbox incomplete.
+
+Only `CoreError.AppointmentUnknown` triggers automatic lookup after a
+decision. Show definite errors directly. Clear the uncertainty message
+when the result arrives. Discard outstanding responses when the Senate,
+Speaker or selected item changes, or the desk disappears.
 
 On each `AppointmentView`, keep `id` for retries. Show `senator`,
 `session_id`, `machine` and `expires_at` (SystemTime). Speaker-initiated
@@ -138,6 +167,14 @@ identifies the requester. The two `AppointmentBy` variants are
 | Superseded | Circumstances changed. Review progress before requesting again. | 情况已变，请核对进度后重新申请 |
 | GrantRefused | Appointment declined by the writer | 任命未获系统接受 |
 
+After saving a new session request, the control plane posts one best-effort
+desktop alert with the role and committees. It omits the session identity
+and note. Setting `[notify] desktop = false` disables it. Repeated requests,
+recovery and Speaker-initiated removals post nothing. The Mac app does
+not post a second notification. Both apps refresh the open count with
+the docket, even when the inbox is closed. An approved card can still
+show pending work without counting toward `needsMe`.
+
 The iPhone client reconnects in the foreground. A suspended or terminated
 app has no wake path here. Timely delivery would require a separately
 approved notification mechanism, including device registration and a sender.
@@ -178,9 +215,11 @@ outcome leaves the original decision pending for the next sweep.
 Before writing, the daemon saves a sent marker and an unknown result.
 It must check the ID before closing that card. The local desk runs
 inside this process. An owned task keeps the writer and chair locks
-until the write, lookup and save
-finish, even if a sweep times out or the client leaves. A missing ID with
-unchanged state after the deadline means Expired, even for a sent card.
+until the write, lookup and save finish, even if a sweep times out or
+the client leaves. SINS has its own 30-second writer timeout, so a
+stalled write can still commit after the lookup if that timeout fires.
+A missing ID with unchanged state after the deadline means Expired,
+even for a sent card.
 An active appointment for the requesting chair needs no new card. A
 coordinating chair without an appointment may still ask. Chair history
 is available during a vacancy, while a scope lookup waits for a Speaker.

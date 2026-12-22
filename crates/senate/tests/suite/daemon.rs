@@ -757,6 +757,7 @@ async fn streams_follow_sessions_and_configured_committees() {
             paused: Default::default(),
             auto_resume: Default::default(),
             daemon: Some(status.pid),
+            appointment_review: false,
             person_guard_advisory: status.person_guard_advisory.clone(),
             socket: h.socket(),
             person: Some("[senator::alice]".into()),

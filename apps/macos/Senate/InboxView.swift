@@ -48,6 +48,8 @@ struct InboxView: View {
         self.initialFilter = initialFilter
     }
 
+    @State private var appointmentWork = false
+
     var body: some View {
         let feed = store.inboxFeed
         let codex = store.state.codex
@@ -62,8 +64,17 @@ struct InboxView: View {
             matching: filter.core, committee: selectedCommittee, type: itemType,
             escalated: store.escalatedThreadKeys, codex: codex
         )
-        Group {
-            if items.isEmpty {
+        VStack(spacing: 0) {
+            if store.state.online, !store.hidePrivate, let core = store.core,
+               store.app.remote?.verifiesOnThisMac != false,
+               let primary = store.state.senates.first(where: { $0.primary && $0.speakerIsYou }) {
+                AppointmentDesk(core: core, verify: { try await store.app.verifyUser($0) }, hasWork: $appointmentWork)
+                    .id(ObjectIdentifier(core as AnyObject)).id(primary.key).id(primary.speaker)
+                    .padding()
+            }
+            if items.isEmpty && appointmentWork {
+                Spacer()
+            } else if items.isEmpty {
                 let isFiltered = !store.query.isEmpty || selectedCommittee != nil || store.agentFilter != nil
                     || itemType != .all
                 Text(verbatim: isFiltered ? L("inbox.empty.no_matches") : filter.empty)

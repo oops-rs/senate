@@ -1801,7 +1801,7 @@ func describe(_ error: Error) -> String {
         switch e {
         case .NotStarted: L("error.not_started")
         case .AlreadyStarted: L("error.already_started")
-        case let .Invalid(message), let .Failed(message), let .Setup(message), let .Stale(message): message
+        case let .Invalid(message), let .Failed(message), let .Setup(message), let .Stale(message), let .AppointmentUnknown(message): message
         }
     default:
         error.localizedDescription

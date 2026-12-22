@@ -4,8 +4,12 @@ use super::*;
 use futures::{StreamExt, TryStreamExt};
 use senate_core::api::{AppointChair, AppointedChair, Me};
 
-fn scope(me: &Me) -> String {
+pub(super) fn scope(me: &Me) -> String {
     format!("{}:{}:{}", me.senate, me.person, me.epoch)
+}
+
+fn rollout_matches(info: &senate_core::api::ChairInfo, change: &AppointChair) -> bool {
+    info.source == Some(senate_core::ChairSource::Set) && Some(info.state()) == change.expected
 }
 
 pub(super) struct LegacyReader<'a>(&'a std::sync::atomic::AtomicUsize);
@@ -99,26 +103,44 @@ impl Front {
                 "Review and enable as Speaker on the control plane / 请由议长在控制面查看并启用",
             ));
         }
-        let pending = shared
-            .store
-            .chair_rollout(&scope(&me))
-            .map_err(internal)?
-            .is_some();
+        let saved = shared.store.chair_rollout(&scope(&me)).map_err(internal)?;
+        let pending = saved.is_some();
+        let mut plan = std::collections::BTreeMap::new();
         let mut list: Vec<_> = futures::stream::iter(me.committees)
             .map(|committee| async move {
                 let mut info = shared.verified_chair_info(&committee).await?;
-                info.appointments = info.appointments.pop().into_iter().collect();
                 info.secretaries.retain(|s| s.ended.is_none());
                 Ok::<_, IpcError>(info)
             })
             .buffer_unordered(8)
             .try_collect()
             .await?;
+        let changes: std::collections::BTreeMap<_, _> = saved
+            .into_iter()
+            .flatten()
+            .map(|c| (c.committee.clone(), c))
+            .collect();
+        for info in &mut list {
+            if let Some(change) = changes.get(&info.committee) {
+                let applied = info.appointments.iter().any(|a| a.id == change.id);
+                let skipped = !applied && !rollout_matches(info, change);
+                plan.insert(
+                    info.committee.clone(),
+                    ipc::PlannedChair {
+                        senator: change.senator.clone(),
+                        skipped,
+                        applied,
+                    },
+                );
+            }
+            info.appointments = info.appointments.pop().into_iter().collect();
+        }
         list.sort_by(|a, b| a.committee.cmp(&b.committee));
         let mut joints = shared.api.joints().await.map_err(server_error)?;
         joints.retain(|j| j.status == senate_core::joint::JointStatus::Active);
         joints.sort_by(|a, b| a.joint.mandate.name.cmp(&b.joint.mandate.name));
         Ok(ipc::ChairReview {
+            plan,
             pending,
             enabled: me.appointed_authority,
             chairs: list,
@@ -204,12 +226,22 @@ impl Front {
             shared.store.remember_appointed_reader().map_err(internal)?;
             return shared.resume_chair_rollout(&scope).await;
         }
-        if current.joints != reviewed.joints
+        let mut committees = me.committees;
+        committees.sort();
+        if (!current.pending && current.chairs.iter().map(|c| &c.committee).ne(&committees))
+            || current.joints != reviewed.joints
+            || current.chairs.len() != reviewed.chairs.len()
             || current
                 .chairs
                 .iter()
-                .map(|c| &c.committee)
-                .ne(reviewed.chairs.iter().map(|c| &c.committee))
+                .zip(&reviewed.chairs)
+                .any(|(now, shown)| {
+                    now.committee != shown.committee
+                        || (!current.pending
+                            && (now.state() != shown.state()
+                                || now.source != shown.source
+                                || now.secretaries != shown.secretaries))
+                })
         {
             return Err(IpcError::bad_request(
                 "Chair list changed. Review again / 主席清单有变，请重新确认",
@@ -300,9 +332,7 @@ impl Shared {
             if now.appointments.iter().any(|a| a.id == change.id) {
                 continue;
             }
-            if now.source != Some(senate_core::ChairSource::Set)
-                || Some(now.state()) != change.expected
-            {
+            if !rollout_matches(&now, &change) {
                 skipped.push(c);
                 continue;
             }

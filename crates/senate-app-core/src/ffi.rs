@@ -63,6 +63,20 @@ pub enum CoreError {
     /// app's language.
     #[error("{message}")]
     Stale { message: String },
+    /// The decision may have reached the writer. Only Show is safe to automate.
+    #[error("{message}")]
+    AppointmentUnknown { message: String },
+}
+
+fn appointment_error(error: senate_machine::ipc::ClientError) -> CoreError {
+    use senate_machine::ipc::{ClientError, codes};
+    let message = crate::model::message(&error);
+    match error {
+        ClientError::Remote(e) if e.code == codes::APPOINTMENT_UNKNOWN => {
+            CoreError::AppointmentUnknown { message }
+        }
+        _ => CoreError::Failed { message },
+    }
 }
 
 /// Told how a file transfer goes, on the core's threads: the bytes moved
@@ -793,6 +807,77 @@ impl AppCore {
         ))
     }
 
+    pub async fn appointment_overview(&self) -> Result<reads::AppointmentOverview, CoreError> {
+        use senate_machine::ipc::{AppointmentDecision, AppointmentOverview};
+        let o: AppointmentOverview = self
+            .on_runtime_as(false, move |driver| async move {
+                driver
+                    .read(&Request::AppointmentDesk {
+                        decision: AppointmentDecision::Overview,
+                    })
+                    .await
+            })
+            .await?;
+        Ok(reads::AppointmentOverview {
+            key: o.key,
+            machine: o.machine,
+            can_enable: o.local && matches!(self.link, Link::Local(_)),
+            presence_required: o.presence_required,
+            enabled: o.enabled,
+            pending: o.pending,
+            scopes: o
+                .scopes
+                .into_iter()
+                .map(|s| reads::SecretaryCoverage {
+                    senator: s.senator.to_string(),
+                    committees: s.committees.iter().map(ToString::to_string).collect(),
+                    pending: s.pending.iter().map(ToString::to_string).collect(),
+                })
+                .collect(),
+        })
+    }
+
+    pub async fn appointment_review(&self) -> Result<reads::AppointmentReview, CoreError> {
+        let review = self
+            .on_runtime_as(false, move |driver| async move {
+                driver
+                    .read(&Request::AppointmentDesk {
+                        decision: senate_machine::ipc::AppointmentDecision::ReviewRules,
+                    })
+                    .await
+            })
+            .await?;
+        reads::AppointmentReview::new(review, self.locale()).map_err(|e| CoreError::Invalid {
+            message: e.to_string(),
+        })
+    }
+
+    /// Only the control plane Mac can submit a reviewed list. Its daemon
+    /// verifies presence and compares the saved list under the rollout lock.
+    pub async fn enable_appointments(&self, snapshot: String) -> Result<Vec<String>, CoreError> {
+        if !matches!(self.link, Link::Local(_)) {
+            return Err(CoreError::Invalid {
+                message: self
+                    .locale()
+                    .pick("请在控制面确认。", "Confirm on the control plane.")
+                    .into(),
+            });
+        }
+        let reviewed = serde_json::from_str(&snapshot).map_err(|e| CoreError::Invalid {
+            message: e.to_string(),
+        })?;
+        let skipped: Vec<CommitteeId> = self
+            .on_runtime_as(false, move |driver| async move {
+                driver
+                    .read(&Request::Personal(
+                        senate_machine::ipc::PersonalRequest::EnableChairs { reviewed },
+                    ))
+                    .await
+            })
+            .await?;
+        Ok(skipped.iter().map(ToString::to_string).collect())
+    }
+
     /// Refresh on reconnect and desk changes. List returns outstanding
     /// cards. Other actions return the authoritative card, including any
     /// earlier decision made on a different device.
@@ -831,9 +916,13 @@ impl AppCore {
         };
         let cards: Vec<AppointmentCard> = self
             .on_runtime_as(user_verified, move |driver| async move {
-                driver.read(&Request::AppointmentDesk { decision }).await
+                Ok(driver
+                    .link()
+                    .call(&Request::AppointmentDesk { decision })
+                    .await)
             })
-            .await?;
+            .await?
+            .map_err(appointment_error)?;
         Ok(cards.into_iter().map(Into::into).collect())
     }
 
@@ -2282,6 +2371,26 @@ impl Sink for ListenerSink {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn appointment_only_marks_an_uncertain_write_for_lookup() {
+        use senate_machine::ipc::{AppointmentDecision, ClientError, IpcError};
+        let req = Request::AppointmentDesk {
+            decision: AppointmentDecision::Approve { id: EventId::new() },
+        };
+        let lost = req.appointment_transport_error(ClientError::Timeout);
+        assert!(matches!(
+            appointment_error(lost),
+            CoreError::AppointmentUnknown { .. }
+        ));
+        let refused = ClientError::Remote(IpcError::bad_request("refused"));
+        assert_eq!(
+            appointment_error(refused),
+            CoreError::Failed {
+                message: "refused".into()
+            }
+        );
+    }
 
     #[test]
     fn appointment_list_requires_a_running_desk() {

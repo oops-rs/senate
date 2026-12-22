@@ -81,6 +81,8 @@ pub struct StatusView {
     /// The daemon's pid, when it answered.
     pub daemon: Option<u32>,
     pub person_guard_advisory: Option<String>,
+
+    pub appointment_review: bool,
     pub socket: PathBuf,
     /// `senator::<person>`.
     pub person: Option<String>,
@@ -166,6 +168,7 @@ impl StatusView {
             managed_senators: reply.managed_senators,
             daemon: Some(reply.pid),
             person_guard_advisory: reply.person_guard_advisory,
+            appointment_review: reply.appointment_review,
             socket,
             person: Some(Address::senior(&reply.person).in_text()),
             senate: reply.senate,
@@ -347,6 +350,7 @@ fn offline(paths: &Paths) -> anyhow::Result<StatusView> {
         aliases: None,
         daemon: None,
         person_guard_advisory,
+        appointment_review: false,
         socket: paths.socket(),
         person: config
             .as_ref()
@@ -1277,6 +1281,7 @@ mod tests {
             managed_senators: vec![],
             aliases: None,
             daemon: None,
+            appointment_review: false,
             person_guard_advisory: None,
             socket: "/h/bridge.sock".into(),
             person: Some("[senator::alice]".into()),

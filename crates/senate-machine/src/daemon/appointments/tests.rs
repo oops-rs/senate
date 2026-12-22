@@ -1060,3 +1060,73 @@ async fn a_coordinating_chair_can_still_request_an_appointment() {
     lock(&fake.0).chair = Some(worker.senator.clone());
     assert_eq!(one(&s, &who, chair()).await.state, State::Open);
 }
+
+#[tokio::test]
+async fn appointment_notification_only_on_creation_even_with_an_app_connected() {
+    use crate::daemon::machines::tests::test_front_configured;
+    use crate::notify::{Notifications, Notifier, NotifyConfig};
+    #[derive(Debug)]
+    struct FakeNotifier(tokio::sync::mpsc::UnboundedSender<(String, String)>);
+    impl Notifier for FakeNotifier {
+        fn post(&self, title: &str, body: &str) -> Result<(), String> {
+            self.0.send((title.into(), body.into())).unwrap();
+            Ok(())
+        }
+    }
+    for desktop in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let path = dir.path().join("notify.toml");
+        std::fs::write(&path, format!("[notify]\ndesktop = {desktop}\n")).unwrap();
+        let notifier = Arc::new(FakeNotifier(tx));
+        let mut original = None;
+        for _ in 0..2 {
+            let front = test_front_configured(dir.path(), "studio", None, |common, _| {
+                if NotifyConfig::load(&path).unwrap().desktop {
+                    common.notifications = Some(Notifications::spawn(
+                        notifier.clone(),
+                        Duration::ZERO,
+                        Arc::new(1.into()),
+                        Locale::En,
+                    ));
+                }
+            })
+            .await;
+            enable_fake(&front);
+            let s = front.primary();
+            let who = session(s, "private-session", "worker");
+            let other = session(s, "other-session", "child");
+            s.recover_appointments().await.unwrap();
+            one(s, &other, chair()).await;
+            let mut request = ask();
+            if let Action::Request { note, .. } = &mut request {
+                *note = Some("private words".into());
+            }
+            let card = one(s, &who, request.clone()).await;
+            assert_eq!(one(s, &who, request).await.id, card.id);
+            assert_eq!(original.get_or_insert(card.id.clone()), &card.id);
+        }
+        drop(notifier);
+        // Drain until both daemons and every posting task have dropped their senders.
+        let mut posted = vec![];
+        while let Some(pair) = rx.recv().await {
+            posted.push(pair);
+        }
+        posted.sort();
+        let expected = if desktop {
+            vec![
+                (
+                    "Senate · Appointment request".to_string(),
+                    "A session asks to chair senate.".to_string(),
+                ),
+                (
+                    "Senate · Appointment request".to_string(),
+                    "A session asks to manage agentamer, senate, sins as secretary.".to_string(),
+                ),
+            ]
+        } else {
+            vec![]
+        };
+        assert_eq!(posted, expected);
+    }
+}

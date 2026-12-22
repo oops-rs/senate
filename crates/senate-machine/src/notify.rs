@@ -321,6 +321,8 @@ pub struct News {
 #[derive(Debug, Clone)]
 pub struct Notifications {
     tx: mpsc::UnboundedSender<News>,
+    notifier: Arc<dyn Notifier>,
+    reported: Arc<AtomicBool>,
 }
 
 impl Notifications {
@@ -336,7 +338,12 @@ impl Notifications {
         locale: Locale,
     ) -> Self {
         let (tx, mut rx) = mpsc::unbounded_channel::<News>();
-        let reported = Arc::new(AtomicBool::new(false));
+        let queue = Self {
+            tx,
+            notifier: notifier.clone(),
+            reported: Arc::new(AtomicBool::new(false)),
+        };
+        let reported = queue.reported.clone();
         tokio::spawn(async move {
             while let Some(first) = rx.recv().await {
                 let mut burst = vec![first];
@@ -348,22 +355,40 @@ impl Notifications {
                     continue;
                 }
                 let (title, body) = compose(&burst, locale);
-                let notifier = notifier.clone();
-                let result =
-                    tokio::task::spawn_blocking(move || notifier.post(&title, &body)).await;
-                let error = match result {
-                    Ok(Ok(())) => continue,
-                    Ok(Err(e)) => e,
-                    Err(e) => e.to_string(),
-                };
-                if !reported.swap(true, Ordering::SeqCst) {
-                    tracing::warn!("desktop notification failed (not reported again): {error}");
-                } else {
-                    tracing::debug!("desktop notification failed: {error}");
-                }
+                Self::post(notifier.clone(), reported.clone(), title, body).await;
             }
         });
-        Self { tx }
+        queue
+    }
+
+    // Private appointment cards have no thread event. No app posts a
+    // notification for them, and each new request gets its own alert.
+    pub(crate) fn appointment(&self, title: String, body: String) {
+        tokio::spawn(Self::post(
+            self.notifier.clone(),
+            self.reported.clone(),
+            title,
+            body,
+        ));
+    }
+
+    async fn post(
+        notifier: Arc<dyn Notifier>,
+        reported: Arc<AtomicBool>,
+        title: String,
+        body: String,
+    ) {
+        let result = tokio::task::spawn_blocking(move || notifier.post(&title, &body)).await;
+        let error = match result {
+            Ok(Ok(())) => return,
+            Ok(Err(e)) => e,
+            Err(e) => e.to_string(),
+        };
+        if !reported.swap(true, Ordering::SeqCst) {
+            tracing::warn!("desktop notification failed (not reported again): {error}");
+        } else {
+            tracing::debug!("desktop notification failed: {error}");
+        }
     }
 
     pub fn push(&self, news: News) {

@@ -259,6 +259,49 @@ impl Front {
         shared.appointment_call(Caller::Session(who), action).await
     }
 
+    async fn appointment_overview(
+        &self,
+        machine: &str,
+    ) -> Result<ipc::AppointmentOverview, IpcError> {
+        let shared = self.primary();
+        let me = shared.verified_me().await?;
+        if !me.office.as_ref().is_some_and(|o| {
+            o.kind == senate_core::SenatorKind::Person && o.speaker.name().name() == &me.person
+        }) {
+            return Err(shared.appointment_denied());
+        }
+        let key = personal_readers::scope(&me);
+        let scopes = if me.appointed_authority {
+            grant::desk(shared)?
+                .list_secretary_scopes(None)
+                .await
+                .map_err(grant::scope_error)?
+                .into_iter()
+                .filter(|s| !s.committees.is_empty() || !s.pending.is_empty())
+                .map(|s| ipc::AppointmentScope {
+                    senator: s.secretary,
+                    committees: s.committees.into_iter().map(|(c, _)| c).collect(),
+                    pending: s.pending.into_iter().map(|p| p.committee).collect(),
+                })
+                .collect()
+        } else {
+            vec![]
+        };
+        Ok(ipc::AppointmentOverview {
+            pending: shared
+                .store
+                .chair_rollout(&key)
+                .map_err(internal)?
+                .is_some(),
+            key,
+            enabled: me.appointed_authority,
+            machine: shared.machines.local().into(),
+            local: machine == shared.machines.local(),
+            presence_required: self.user_presence_auth,
+            scopes,
+        })
+    }
+
     pub(super) async fn appointment_desk(&self, decision: Decision) -> Reply {
         let shared = self.primary();
         let origin = approval_guard::VERIFIED_ORIGIN
@@ -282,7 +325,11 @@ impl Front {
             && self.user_presence_auth
             && !matches!(
                 decision,
-                Decision::List | Decision::Show { .. } | Decision::ReviewRemoval { .. }
+                Decision::Overview
+                    | Decision::ReviewRules
+                    | Decision::List
+                    | Decision::Show { .. }
+                    | Decision::ReviewRemoval { .. }
             )
         {
             return Reply::err(shared.appointment_denied());
@@ -294,6 +341,11 @@ impl Front {
                     hub.call(&Request::AppointmentDesk { decision }, false),
                 )
                 .await;
+        }
+        match decision {
+            Decision::ReviewRules => return wrap(self.chair_review().await),
+            Decision::Overview => return wrap(self.appointment_overview(machine).await),
+            _ => {}
         }
         shared
             .appointment_call(
@@ -549,6 +601,7 @@ impl Shared {
             .actor(&caller)
             .ok_or_else(|| self.appointment_denied())?;
         let id = match &decision {
+            Decision::Overview | Decision::ReviewRules => return Err(self.appointment_denied()),
             Decision::ReviewRemoval { senator, committee } => {
                 return self
                     .review_removal(&facts, senator.clone(), committee.as_ref())
@@ -846,6 +899,26 @@ impl Shared {
             approving_session: None,
         };
         self.save_card(&record)?;
+        // Only creation reaches here. Replays, sweeps and Speaker removals
+        // must never announce a request on behalf of a session.
+        if let Some(notifications) = &self.notifications {
+            let committees = joined(l, &record.card.committees);
+            let body = match role {
+                Role::Chair => l.pick(
+                    format!("有会话申请担任 {committees} 的主席。"),
+                    format!("A session asks to chair {committees}."),
+                ),
+                Role::Secretary => l.pick(
+                    format!("有会话申请担任秘书，管理 {committees}。"),
+                    format!("A session asks to manage {committees} as secretary."),
+                ),
+            };
+            notifications.appointment(
+                l.pick("Senate · 任命申请", "Senate · Appointment request")
+                    .into(),
+                body,
+            );
+        }
         Ok(record.display(l))
     }
 
