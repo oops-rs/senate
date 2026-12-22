@@ -95,7 +95,8 @@ impl Shared {
             return Err(self.work_conflict(&event, Some(&response.event)));
         }
         let joint = senate_core::joint::JointProvenance::of(&response.event);
-        Ok((self.posted(response).await, joint))
+        // The append is durable. Do not delay its seq for presence lookups.
+        Ok((self.append_receipt(response, false).await, joint))
     }
 
     // Only on a conflict, through the caller's ordinary log read permission.
@@ -282,6 +283,10 @@ impl Shared {
 
     /// The receipt of an append the server took: what the agent is told.
     pub(super) async fn posted(&self, r: api::AppendResponse) -> Posted {
+        self.append_receipt(r, true).await
+    }
+
+    async fn append_receipt(&self, r: api::AppendResponse, include_notes: bool) -> Posted {
         if !r.duplicate {
             // An agent that writes in a thread has acted on what it was
             // handed there.
@@ -303,7 +308,11 @@ impl Shared {
         }
         Posted {
             intended: senate_core::locator::intended(&r.event),
-            notes: self.recipient_notes(&r.event).await,
+            notes: if include_notes {
+                self.recipient_notes(&r.event).await
+            } else {
+                Vec::new()
+            },
             committee: r.event.committee,
             seq: r.event.seq,
             to: r.event.to,
@@ -1295,7 +1304,9 @@ impl Shared {
                 .with_meta(meta::SEEN, serde_json::json!(seen_in(&seen, root).0));
         }
         let mut posted = self.post_message(event, id).await?.0;
-        posted.unseen_escalation = self.mark_after_speaking(&posted, &spoke_in, &seen).await?;
+        if !spoke_in.is_empty() {
+            posted.unseen_escalation = self.mark_after_speaking(&posted, &spoke_in, &seen).await?;
+        }
         Ok(posted)
     }
 
