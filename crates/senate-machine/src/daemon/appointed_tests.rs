@@ -599,6 +599,7 @@ async fn appointed_host_launch_and_two_followups_need_no_person() -> anyhow::Res
 /// Nine workers for eight places. The ninth starts from the queue, its
 /// first task is refused once, and the next poll posts it exactly once. A
 /// chair who left in between never posts it.
+#[cfg(unix)]
 #[tokio::test]
 async fn appointed_queue_posts_the_first_task_once() -> anyhow::Result<()> {
     for replaced in [false, true] {
@@ -1326,6 +1327,18 @@ async fn chair_answers_the_claude_request_its_notice_was_opened_for() -> anyhow:
     assert!(!reply.ok);
     assert!(line.contains("checked"), "{line}");
     assert!(state().claude.is_some(), "still open for the person");
+    end().await;
+
+    // One saved before Senate kept all that are open.
+    signal(request("saved")).await;
+    shared.store.edit_hosted_approvals(&id, |state| {
+        state.claude_open.clear();
+        true
+    })?;
+    signal(request("fresh")).await;
+    signal(ClaudeApprovalSignal::Pending).await;
+    let seq = post().await;
+    refused(seq, "the saved request may still be shown").await;
     end().await;
 
     // An older request whose hook arrives late.
