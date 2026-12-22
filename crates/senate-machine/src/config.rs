@@ -250,9 +250,6 @@ pub struct BridgeConfig {
     /// Concurrent workers by committee on the control plane. Defaults to eight.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub worker_limits: BTreeMap<String, std::num::NonZeroUsize>,
-    /// Permanently retired compute nodes. Stop their hosts before adding them.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub retired_worker_nodes: Vec<String>,
     /// On SIGTERM (a logout, a shutdown, the service stopping), pause every
     /// running hosted session as a graceful `senate session stop --all --force` does
     /// (not `--force` on the CLI: that skips the checkpoint),
@@ -1533,7 +1530,6 @@ impl BridgeConfig {
             hibernation: Default::default(),
             hosted_session_limit: None,
             worker_limits: Default::default(),
-            retired_worker_nodes: Vec::new(),
             worktrees: None,
             conference: ConferenceConfig::default(),
             personal_dispatch: PersonalPolicy::default(),

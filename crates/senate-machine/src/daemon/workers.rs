@@ -39,6 +39,7 @@ pub(super) struct Restore {
 #[derive(Default)]
 pub(super) struct Workers {
     pub(super) hub: std::sync::OnceLock<Arc<node_mode::HubLink>>,
+    supported: std::sync::OnceLock<()>,
     serial: tokio::sync::Mutex<Option<EventId>>,
     starting: Mutex<Counts>,
     ledger: Mutex<Option<Ledger>>,
@@ -59,7 +60,13 @@ struct Brief {
     committee: CommitteeId,
     #[serde(flatten)]
     link: Link,
-    prompt: String,
+    prompt: Arc<str>,
+    #[serde(default)]
+    origin: String,
+    #[serde(default)]
+    target: Option<String>,
+    #[serde(default)]
+    unknown: bool,
     worker: Option<SenatorName>,
     filed: Option<Seq>,
     expires: i64,
@@ -92,6 +99,8 @@ pub(super) struct Entry {
 
 #[derive(Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 struct Ledger {
+    #[serde(skip)]
+    offline: BTreeSet<String>,
     nodes: BTreeMap<String, Counts>,
     #[serde(default)]
     unreported: BTreeSet<String>,
@@ -112,7 +121,8 @@ struct Ledger {
 #[derive(Serialize, Deserialize)]
 enum Action {
     Stage(String, Brief),
-    Started(String, SenatorName),
+    Retired(String),
+    Finished(String, Option<SenatorName>),
     Filed(String, SenatorName, Seq),
     Start {
         id: String,
@@ -136,6 +146,10 @@ struct Outcome {
     #[serde(default)]
     resync: bool,
     waiting: Vec<Entry>,
+    #[serde(default)]
+    node_status: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    unfiled: BTreeMap<String, SenatorName>,
     held: BTreeMap<String, usize>,
     unreported: BTreeSet<String>,
     briefs: BTreeMap<String, Brief>,
@@ -161,18 +175,23 @@ impl Ledger {
                     .sum::<usize>()
         };
         let free = |committee: &CommitteeId| {
-            self.unreported.is_empty()
-                && count(committee)
-                    < config
-                        .worker_limits
-                        .get(committee.as_str())
-                        .map_or(8, |v| v.get())
+            count(committee)
+                < config
+                    .worker_limits
+                    .get(committee.as_str())
+                    .map_or(8, |v| v.get())
         };
         let missing = || IpcError::bad_request("No matching waiting worker / 没有相符的排队任务");
-        self.briefs
-            .retain(|id, b| b.expires > now || self.line.iter().any(|e| &e.id == id));
+        self.briefs.retain(|id, b| {
+            (b.filed.is_none() && (b.worker.is_some() || b.unknown))
+                || b.expires > now
+                || self.line.iter().any(|e| &e.id == id)
+        });
         match action {
-            Action::Stage(id, brief) => {
+            Action::Stage(id, mut brief) => {
+                brief.origin = node.into();
+                brief.target = None;
+                brief.unknown = false;
                 if let Some(old) = self.briefs.get(&id) {
                     if old.committee != brief.committee
                         || old.link.chair != brief.link.chair
@@ -188,12 +207,20 @@ impl Ledger {
                     self.briefs.insert(id, brief);
                 }
             }
-            Action::Started(id, worker) => {
+            Action::Retired(id) => {
+                if self.briefs.get(&id).is_some_and(|b| {
+                    b.target.as_deref() == Some(node) && b.worker.is_some() && b.filed.is_none()
+                }) {
+                    self.briefs.remove(&id);
+                }
+            }
+            Action::Finished(id, worker) => {
                 if self.claimed.contains(&id)
                     && self.line.iter().any(|e| e.node == node && e.id == id)
                 {
                     if let Some(b) = self.briefs.get_mut(&id) {
-                        b.worker = Some(worker);
+                        b.unknown = worker.is_none();
+                        b.worker = worker;
                     }
                     self.claimed.remove(&id);
                     self.line.retain(|e| e.id != id);
@@ -235,22 +262,27 @@ impl Ledger {
                 } else if retry {
                     return Err(missing());
                 }
-                let link = if let Some(b) = self.briefs.get(&id) {
+                let link = if let Some(b) = self.briefs.get_mut(&id) {
                     if b.committee != committee
                         || actor != Address::senator(&b.link.chair).in_text()
                         || b.worker.is_some()
+                        || b.unknown
                     {
                         return Err(missing());
                     }
+                    b.target = Some(node.into());
                     Some(b.link.clone())
                 } else {
                     None
                 };
-                let first = self.line.iter().position(|e| e.committee == committee);
+                let first = self
+                    .line
+                    .iter()
+                    .position(|e| e.committee == committee && !self.offline.contains(&e.node));
                 if !person && (!free(&committee) || first != found) {
                     if matches!(source, Source::Automatic) {
                         return Err(IpcError::bad_request(
-                            "No worker place available / 暂无执行者名额",
+                            "All worker places are taken / 执行者名额已满",
                         ));
                     }
                     let i = found.unwrap_or_else(|| {
@@ -316,17 +348,14 @@ impl Ledger {
                 for (id, b) in &self.briefs {
                     if b.committee == committee
                         && Address::senator(&b.link.chair).in_text() == actor
-                        && (b.worker.is_some() || reply.waiting.iter().any(|e| &e.id == id))
+                        && (b.unknown
+                            || b.worker.is_some()
+                            || reply.waiting.iter().any(|e| &e.id == id))
                     {
                         reply.briefs.insert(id.clone(), b.clone());
                     }
                 }
                 reply.unreported.clone_from(&self.unreported);
-                for (name, counts) in &self.nodes {
-                    if let Some(n) = counts.get(&committee) {
-                        reply.held.insert(name.clone(), *n);
-                    }
-                }
             }
             Action::Poll => {
                 reply
@@ -334,7 +363,8 @@ impl Ledger {
                     .extend(self.cancelled.iter().filter(|e| e.node == node).cloned());
                 let mut seen = BTreeSet::new();
                 for e in &self.line {
-                    if seen.insert(&e.committee)
+                    if !self.offline.contains(&e.node)
+                        && seen.insert(&e.committee)
                         && e.node == node
                         && (e.wake || self.claimed.contains(&e.id) || free(&e.committee))
                     {
@@ -359,6 +389,26 @@ impl Ledger {
             }
         }
         Ok(reply)
+    }
+}
+
+// Only a successful authenticated Machines reply can establish legacy
+// operation. A failed RPC never downgrades an upgraded control plane.
+fn worker_support(reply: Reply) -> Result<bool, IpcError> {
+    if let Some(error) = reply.error {
+        return Err(error);
+    }
+    let mut value = reply.result.unwrap_or_default();
+    let support = value
+        .as_object_mut()
+        .and_then(|m| m.remove("worker_admission"));
+    let _: ipc::MachinesReply = serde_json::from_value(value).map_err(IpcError::internal)?;
+    match support {
+        Some(Value::Bool(supported)) => Ok(supported),
+        None => Ok(false),
+        _ => Err(IpcError::bad_request(
+            "Invalid worker capability / 执行者限额协议无效",
+        )),
     }
 }
 
@@ -417,50 +467,130 @@ impl Shared {
             );
         }
         let current = guard.as_ref().expect("ledger loaded above");
-        let mut next = current.clone();
-        for retired in &self.config.retired_worker_nodes {
-            next.nodes.remove(retired);
-            next.versions.remove(retired);
-            next.line.retain(|e| &e.node != retired);
-            next.cancelled.retain(|e| &e.node != retired);
-            next.claimed
-                .retain(|id| next.line.iter().any(|e| &e.id == id));
-            if retired == node && report.is_some() {
-                return Err(IpcError::bad_request("Retired machine / 已停用的机器"));
-            }
-        }
         let remote = report.is_some();
-        if let Some((previous, snapshot)) = report {
-            if previous.as_ref() != current.versions.get(node) {
-                return Ok(Outcome {
-                    resync: true,
-                    version: current.versions.get(node).cloned(),
-                    ..Default::default()
-                });
-            }
-            next.nodes.insert(node.into(), snapshot);
-        }
-        // Before its first report an already paired node might still
-        // have live hosts from before the control plane was upgraded.
-        if let Some(service) = self.remote.get() {
-            next.unreported = service
+        let local_name = self.machines.local();
+        // Before the pairing service is published the persisted counts
+        // still apply. Absence of a service is not evidence of revocation.
+        let paired = self.remote.get().map(|service| {
+            service
                 .node_devices()
                 .into_iter()
                 .map(|d| d.name)
-                .filter(|n| {
-                    !next.nodes.contains_key(n) && !self.config.retired_worker_nodes.contains(n)
-                })
+                .collect::<BTreeSet<_>>()
+        });
+        let valid = |n: &str| n == local_name || paired.as_ref().is_none_or(|set| set.contains(n));
+        if remote && !valid(node) {
+            return Err(IpcError::bad_request(
+                "Machine no longer paired / 机器已取消配对",
+            ));
+        }
+        if let Some((previous, _)) = &report
+            && previous.as_ref() != current.versions.get(node)
+        {
+            return Ok(Outcome {
+                resync: true,
+                version: current.versions.get(node).cloned(),
+                ..Default::default()
+            });
+        }
+        let brief_valid = |b: &Brief| {
+            (b.origin.is_empty() || valid(&b.origin)) && b.target.as_deref().is_none_or(valid)
+        };
+        let mut unfiled = BTreeMap::new();
+        if matches!(action, Action::Poll) {
+            for (id, b) in &current.briefs {
+                if b.target.as_deref() == Some(node)
+                    && b.filed.is_none()
+                    && brief_valid(b)
+                    && let Some(worker) = &b.worker
+                {
+                    unfiled.insert(id.clone(), worker.clone());
+                }
+            }
+        }
+        if matches!(action, Action::Poll)
+            && current.line.is_empty()
+            && current.cancelled.is_empty()
+            && report
+                .as_ref()
+                .is_none_or(|(_, counts)| current.nodes.get(node) == Some(counts))
+            && current.nodes.keys().all(|name| valid(name))
+            && current.briefs.values().all(brief_valid)
+        {
+            return Ok(Outcome {
+                unfiled,
+                version: current.versions.get(node).cloned(),
+                ..Default::default()
+            });
+        }
+        let mut next = current.clone();
+        if let Some((_, snapshot)) = report {
+            next.nodes.insert(node.into(), snapshot);
+        }
+        if let Some(names) = &paired {
+            next.nodes.retain(|n, _| valid(n));
+            next.versions.retain(|n, _| valid(n));
+            next.line
+                .retain(|e| valid(&e.node) && next.briefs.get(&e.id).is_none_or(brief_valid));
+            next.cancelled
+                .retain(|e| valid(&e.node) && next.briefs.get(&e.id).is_none_or(brief_valid));
+            next.claimed
+                .retain(|id| next.line.iter().any(|e| &e.id == id));
+            next.briefs.retain(|_, b| brief_valid(b));
+            next.unreported = names
+                .iter()
+                .filter(|n| !next.nodes.contains_key(*n))
+                .cloned()
                 .collect();
         }
+        let online = if next.line.is_empty() {
+            Vec::new()
+        } else {
+            self.machines.online_names()
+        };
+        next.offline = next
+            .line
+            .iter()
+            .filter(|e| e.node != local_name && e.node != node && !online.contains(&e.node))
+            .map(|e| e.node.clone())
+            .collect();
         let start = match &action {
             Action::Start { committee, .. } => Some(committee.clone()),
             _ => None,
         };
-        let local = if start.is_some() || !next.line.is_empty() {
+        let inspect = match &action {
+            Action::Inspect { committee, .. } => Some(committee.clone()),
+            _ => None,
+        };
+        let mut local = if start.is_some() || inspect.is_some() || !next.line.is_empty() {
             self.occupancy()?
         } else {
             Counts::new()
         };
+        let mut held = BTreeMap::new();
+        let committee = start.as_ref().or(inspect.as_ref());
+        if let Some(c) = committee
+            && let Some(&n) = local.get(c)
+            && n > 0
+        {
+            held.insert(local_name.to_string(), n);
+        }
+        if !next.unreported.is_empty() {
+            for row in self.machines.sessions().0 {
+                if let (Some(name), Some(c)) = (row.machine, row.committee)
+                    && next.unreported.contains(&name)
+                    && row.state == ipc::HostState::Running
+                    && row.hibernation.is_none()
+                    && !row.chair
+                    && !self.worker_exempt(&c, &row.primary)
+                {
+                    if Some(&c) == committee {
+                        *held.entry(name).or_default() += 1;
+                    }
+                    *local.entry(c).or_default() += 1;
+                }
+            }
+        }
         let mut reply = next.apply(
             node,
             action,
@@ -468,6 +598,33 @@ impl Shared {
             &self.config,
             chrono::Utc::now().timestamp_millis(),
         )?;
+        if (inspect.is_some() || !reply.waiting.is_empty())
+            && let Some(c) = committee
+        {
+            for (name, counts) in &next.nodes {
+                if let Some(&n) = counts.get(c)
+                    && n > 0
+                {
+                    held.insert(name.clone(), n);
+                }
+            }
+            reply.held = held;
+            let older = self.machines.older_worker_nodes();
+            for name in next.unreported.iter().chain(older.iter()) {
+                reply.node_status.insert(
+                    name.clone(),
+                    if older.contains(name) {
+                        self.locale
+                            .pick("旧版本，未限制", "older version, not limited")
+                    } else {
+                        self.locale.pick("尚未上报", "not reported")
+                    }
+                    .into(),
+                );
+            }
+        }
+        reply.unfiled = unfiled;
+        next.offline.clear();
         if remote {
             if &next != current || (start.is_some() && reply.waiting.is_empty()) {
                 next.versions.insert(node.into(), EventId::new());
@@ -503,7 +660,67 @@ impl Shared {
         let Some(hub) = self.workers.hub.get() else {
             return self.decide(self.machines.local(), None, action);
         };
-        let mut version = self.workers.serial.lock().await;
+        let personal = matches!(
+            action,
+            Action::Start {
+                source: Source::Person | Source::ManualWake,
+                ..
+            }
+        );
+        let result = async {
+            let mut version = self.workers.serial.lock().await;
+            let outcome = self.remote_admission(hub, &mut version, &action).await?;
+            if outcome.waiting.is_empty()
+                && let Action::Start { committee, .. } = &action
+            {
+                *lock(&self.workers.starting)
+                    .entry(committee.clone())
+                    .or_default() += 1;
+            }
+            Ok(outcome)
+        };
+        if !personal {
+            return result.await;
+        }
+        // A lost grant is reconciled by the next versioned report.
+        if let Ok(Ok(outcome)) = tokio::time::timeout(Duration::from_secs(2), result).await {
+            return Ok(outcome);
+        }
+        if let Action::Start { committee, .. } = action {
+            *lock(&self.workers.starting).entry(committee).or_default() += 1;
+        }
+        Ok(Outcome::default())
+    }
+
+    async fn remote_admission(
+        &self,
+        hub: &node_mode::HubLink,
+        version: &mut Option<EventId>,
+        action: &Action,
+    ) -> Result<Outcome, IpcError> {
+        if self.workers.supported.get().is_none() {
+            let reply = hub.call(&Request::Machines, true).await;
+            if worker_support(reply)? {
+                let _ = self.workers.supported.set(());
+            } else {
+                return match action {
+                    Action::Start {
+                        source:
+                            Source::Agent
+                            | Source::Message
+                            | Source::Person
+                            | Source::ManualWake
+                            | Source::Automatic,
+                        ..
+                    }
+                    | Action::Stage(..)
+                    | Action::Poll => Ok(Outcome::default()),
+                    _ => Err(IpcError::bad_request(
+                        "Upgrade the control plane to manage the worker queue / 请升级控制面以管理执行者队列",
+                    )),
+                };
+            }
+        }
         // A new daemon, or a lost response, can leave our last version
         // behind. A mismatch never applies the action. Resample once.
         let mut refreshed = false;
@@ -530,11 +747,6 @@ impl Shared {
             }
             refreshed = true;
         };
-        if outcome.waiting.is_empty()
-            && let Action::Start { committee, .. } = action
-        {
-            *lock(&self.workers.starting).entry(committee).or_default() += 1;
-        }
         Ok(outcome)
     }
 
@@ -556,9 +768,27 @@ impl Shared {
         if let Some(entry) = outcome.waiting.first() {
             let mut value = serde_json::to_value(entry).map_err(IpcError::internal)?;
             value["state"] = Value::String("waiting".into());
+            value["held"] = serde_json::json!(outcome.held);
+            value["node_status"] = serde_json::json!(outcome.node_status);
+            let places = outcome
+                .held
+                .iter()
+                .map(|(name, n)| format!("{name} ({n})"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let reason = if places.is_empty() {
+                self.locale
+                    .pick("前面还有其他请求。", "Earlier requests are waiting.")
+                    .to_owned()
+            } else {
+                self.locale.pick(
+                    format!("名额占用情况为 {places}。"),
+                    format!("Worker places held by {places}."),
+                )
+            };
             value["message"] = Value::String(self.locale.pick(
-                format!("正在排队，第 {} 位。", entry.position),
-                format!("Waiting in position {}.", entry.position),
+                format!("正在排队，第 {} 位。{reason}", entry.position),
+                format!("Waiting in position {}. {reason}", entry.position),
             ));
             return Err(IpcError::new("worker_waiting", value.to_string()));
         }
@@ -586,7 +816,10 @@ impl Shared {
                 grant: standing.grant,
                 notice: EventId::new(),
             },
-            prompt,
+            prompt: prompt.into(),
+            origin: String::new(),
+            target: None,
+            unknown: false,
             worker: None,
             filed: None,
             expires,
@@ -596,12 +829,16 @@ impl Shared {
         Ok(())
     }
 
+    pub(super) async fn worker_unknown(&self, id: String) -> Result<(), IpcError> {
+        self.admission(Action::Finished(id, None)).await.map(|_| ())
+    }
+
     pub(super) async fn worker_started(
         &self,
         id: String,
         worker: SenatorName,
     ) -> Result<(), IpcError> {
-        self.admission(Action::Started(id, worker)).await?;
+        self.admission(Action::Finished(id, Some(worker))).await?;
         Ok(())
     }
 
@@ -633,6 +870,11 @@ impl Shared {
                 .briefs
                 .get(&id)
                 .ok_or_else(|| IpcError::bad_request("No saved task / 未找到任务"))?;
+            if b.unknown {
+                return Err(IpcError::bad_request(
+                    "Launch result unknown. Check the sessions before filing. / 启动结果未知，请先检查会话。",
+                ));
+            }
             let worker = b
                 .worker
                 .clone()
@@ -650,7 +892,7 @@ impl Shared {
                     command,
                     api::ThreadOperation::Delegate {
                         worker,
-                        body: b.prompt.clone(),
+                        body: b.prompt.to_string(),
                     },
                 )
                 .await?;
@@ -676,7 +918,10 @@ impl Shared {
         }
         let mut value = serde_json::to_value(&outcome).map_err(IpcError::internal)?;
         for (id, b) in outcome.briefs {
-            if b.worker.is_some() && b.filed.is_none() {
+            if b.unknown {
+                value["briefs"][&id]["status"] =
+                    serde_json::json!(self.locale.pick("结果未知", "result unknown"));
+            } else if b.worker.is_some() && b.filed.is_none() {
                 value["briefs"][&id]["status"] = serde_json::json!(
                     self.locale
                         .pick("已启动，任务尚未提交", "started, task not filed")
@@ -811,13 +1056,24 @@ impl Shared {
     }
 
     pub(super) async fn drain_workers(&self) -> Result<(), IpcError> {
-        for entry in self.admission(Action::Poll).await?.waiting {
+        let poll = self.admission(Action::Poll).await?;
+        if !poll.unfiled.is_empty() {
+            // Only the worker's own machine can confirm retirement.
+            // A stopped session with a resumable record still owns its task.
+            let sessions = self.store.current_sessions().map_err(internal)?;
+            for (id, agent) in poll.unfiled {
+                if !sessions.iter().any(|s| s.agent == agent) {
+                    self.admission(Action::Retired(id)).await?;
+                }
+            }
+        }
+        for entry in poll.waiting {
             if entry.wake {
                 let still_waiting = if let Some(sid) = entry.id.strip_prefix("wake-")
                     && let Some(s) = self.store.session(sid).map_err(internal)?
                 {
-                    self.store.sleeping_phase(sid).map_err(internal)?
-                        == Some(ipc::Hibernation::Hibernated)
+                    let phase = self.store.sleeping_phase(sid).map_err(internal)?;
+                    s.committee() == Some(&entry.committee)
                         && !self.worker_exempt(&entry.committee, &s.agent)
                         && self
                             .store
@@ -825,7 +1081,7 @@ impl Shared {
                             .map_err(internal)?
                             .iter()
                             .any(|item| {
-                                delivery::wake_item(&item.event, &item.agent, &self.people())
+                                self.may_wake(item, phase)
                                     && matches!(self.route(item, &[&s]), Ok(Route::To(_)))
                             })
                 } else {
@@ -940,6 +1196,9 @@ mod tests {
                 notice: EventId::new(),
             },
             prompt: "test".into(),
+            origin: String::new(),
+            target: None,
+            unknown: false,
             worker: None,
             filed: None,
             expires: i64::MAX,
@@ -999,6 +1258,155 @@ mod tests {
             Some(&worker)
         );
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn worker_limit_disabled_message_wake_leaves_mail_pending() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let c: CommitteeId = "west".parse()?;
+        let agent: SenatorName = "claude-mail".parse()?;
+        let front = machines::tests::test_front_configured(dir.path(), "studio", None, |_, cfg| {
+            cfg.hibernation.wake_on_message = false;
+            cfg.worker_limits
+                .insert("west".into(), 1.try_into().unwrap());
+        })
+        .await;
+        let s = front.primary();
+        let host = EventId::new();
+        let session = s.store.register_hosted_session(
+            &crate::state::SessionUpsert {
+                session_id: "mail".into(),
+                cwd: dir.path().into(),
+                git_root: None,
+                branch: None,
+                inferred_committee: None,
+                socket: None,
+                token: None,
+                claude_pid: None,
+                transcript_path: None,
+                ancestor_pids: vec![],
+                runtime: Runtime::Claude,
+                agent: agent.clone(),
+                agent_source: AgentSource::Session,
+            },
+            &host,
+            &c,
+            crate::state::HostedRegistration {
+                cursor: None,
+                model: &Default::default(),
+                review_mode: None,
+                private_codex: false,
+                project: Default::default(),
+            },
+        )?;
+        assert!(s.store.begin_hibernation(&session, &host)?);
+        let intent = s.store.paused(&agent)?.unwrap();
+        s.store.mark_host_gone(&session.session_id, &host)?;
+        assert!(
+            s.store
+                .transition_sleep(&intent, Some(ipc::Hibernation::Hibernated))?
+        );
+        let event = NewEvent::new(c.clone(), Kind::Request, Address::Speaker, "work")
+            .to(Address::senator(&agent))
+            .into_event(Seq(5), chrono::Utc::now());
+        s.store.enqueue(&agent, &event)?;
+        let held = s
+            .reserve_worker(&c, "first", "chair".into(), Source::Agent)
+            .await?;
+        assert!(
+            matches!(s.reserve_worker(&c,"wake-mail",agent.to_string(),Source::Message).await,Err(e) if e.code=="worker_waiting")
+        );
+        drop(held);
+        s.drain_workers().await?;
+        assert_eq!(s.store.pending_for(&agent, &c)?.len(), 1);
+        let _grant = s
+            .reserve_worker(&c, "next", "chair".into(), Source::Agent)
+            .await?;
+        Ok(())
+    }
+
+    #[test]
+    fn worker_limit_unfiled_or_unknown_survives_journal_expiry() -> anyhow::Result<()> {
+        let config = BridgeConfig::new("http://127.0.0.1", "test", "alice".parse()?);
+        let committee: CommitteeId = "west".parse()?;
+        let chair: SenatorName = "lead".parse()?;
+        let actor = Address::senator(&chair).in_text();
+        for unknown in [true, false] {
+            let mut q = Ledger::default();
+            let id = "job".to_string();
+            let link = Link {
+                chair: chair.clone(),
+                parent: Seq(1),
+                grant: Seq(2),
+                notice: EventId::new(),
+            };
+            q.line.push(Entry {
+                id: id.clone(),
+                node: "local".into(),
+                actor: actor.clone(),
+                committee: committee.clone(),
+                queued_ms: 1,
+                position: 1,
+                link: Some(link.clone()),
+                wake: false,
+            });
+            q.claimed.insert(id.clone());
+            q.briefs.insert(
+                id.clone(),
+                Brief {
+                    committee: committee.clone(),
+                    origin: "local".into(),
+                    target: Some("local".into()),
+                    link,
+                    prompt: "keep".into(),
+                    unknown: false,
+                    worker: None,
+                    filed: None,
+                    expires: 2,
+                },
+            );
+            let end = if unknown {
+                Action::Finished(id.clone(), None)
+            } else {
+                Action::Finished(id.clone(), Some("worker".parse()?))
+            };
+            q.apply("local", end, &Counts::new(), &config, 3)?;
+            let list = q.apply(
+                "local",
+                Action::Inspect {
+                    committee: committee.clone(),
+                    actor: actor.clone(),
+                    cancel: None,
+                },
+                &Counts::new(),
+                &config,
+                4,
+            )?;
+            assert!(list.waiting.is_empty());
+            assert_eq!(list.briefs[&id].unknown, unknown);
+            assert_eq!(&*list.briefs[&id].prompt, "keep");
+            if !unknown {
+                q.apply("local", Action::Retired(id), &Counts::new(), &config, 5)?;
+                assert!(q.briefs.is_empty());
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn worker_limit_only_a_valid_machines_reply_establishes_legacy_support() {
+        let old = serde_json::json!({"local":"studio","machines":[]});
+        assert!(!worker_support(Reply::ok(&old)).unwrap());
+        assert!(
+            worker_support(Reply::err(IpcError::new(codes::MACHINE_OFFLINE, "offline"))).is_err()
+        );
+        assert!(worker_support(Reply::ok(&serde_json::json!({}))).is_err());
+        assert!(
+            worker_support(Reply::ok(
+                &serde_json::json!({"local":"studio","machines":[],"worker_admission":"false"})
+            ))
+            .is_err()
+        );
     }
 
     fn start(id: &str, wake: bool, person: bool, retry: bool) -> Action {
@@ -1081,6 +1489,12 @@ mod tests {
                     .await?,
             );
         }
+        let order = s
+            .reserve_worker(&c, "order", "chair".into(), Source::Automatic)
+            .await
+            .err()
+            .unwrap();
+        assert!(order.message.contains("All worker places are taken"));
         let waiting = s.admission(start("held", false, false, false)).await?;
         assert_eq!(waiting.waiting[0].position, 1);
         let cancel = |actor: &str| Action::Inspect {
@@ -1127,17 +1541,25 @@ mod tests {
             cancel: None,
         };
         assert_eq!(s.admission(list()).await?.held["east"], 1);
-        drop(front);
-        let retired =
-            machines::tests::test_front_configured(dir.path(), "studio", None, |_, cfg| {
-                cfg.retired_worker_nodes.push("east".into())
-            })
-            .await;
-        assert!(retired.primary().admission(list()).await?.held.is_empty());
+        // Even before publication of the pairing service the persisted
+        // grant participates in the first admission after restart.
+        let mut permits = Vec::new();
+        for i in 0..7 {
+            permits.push(
+                s.reserve_worker(&c, &i.to_string(), "lead".into(), Source::Agent)
+                    .await?,
+            );
+        }
         assert!(
-            retired
-                .primary()
-                .decide("east", Some((granted.version, Counts::new())), Action::Poll)
+            matches!(s.reserve_worker(&c,"extra","lead".into(),Source::Agent).await,Err(e) if e.code=="worker_waiting")
+        );
+        senate_keystore::keychain::use_fake();
+        let (service, _listener) =
+            crate::remote::Service::for_test(&dir.path().join("remote")).await?;
+        assert!(front.remote.set(service).is_ok());
+        assert!(!s.admission(list()).await?.held.contains_key("east"));
+        assert!(
+            s.decide("east", Some((granted.version, Counts::new())), Action::Poll)
                 .is_err()
         );
         Ok(())

@@ -56,6 +56,7 @@ struct Node {
     binary_pack: bool,
     /// The node serves a session's drops and file reads (v10).
     drops: bool,
+    worker_admission: bool,
     sessions: Vec<SessionRow>,
     local_sessions: Vec<LocalSessionRow>,
     /// When the node last sent its sessions: each one's `typed_secs_ago`
@@ -321,6 +322,7 @@ impl MachineRegistry {
             packed,
             binary_pack,
             drops,
+            worker_admission,
             update,
             update_remote,
             update_available,
@@ -367,6 +369,7 @@ impl MachineRegistry {
                 down,
                 kick: kick.clone(),
                 pending: HashMap::new(),
+                worker_admission,
                 hello: NodeHello {
                     os,
                     arch,
@@ -604,8 +607,16 @@ impl MachineRegistry {
             .map(|node| (node.hello.version.clone(), node.hello.update))
     }
 
+    pub(super) fn older_worker_nodes(&self) -> BTreeSet<String> {
+        lock(&self.state)
+            .nodes
+            .iter()
+            .filter(|(_, n)| !n.worker_admission)
+            .map(|(name, _)| name.clone())
+            .collect()
+    }
+
     /// The names of the connected nodes.
-    #[cfg_attr(not(any(feature = "updater", test)), allow(dead_code))]
     pub(crate) fn online_names(&self) -> Vec<String> {
         lock(&self.state).nodes.keys().cloned().collect()
     }
@@ -1130,6 +1141,13 @@ impl Front {
         };
         let call = approval_guard::VERIFIED_ORIGIN.scope(origin, async {
             match request {
+                Request::Machines => {
+                    let mut reply = wrap(self.on_machines().await);
+                    if let Some(value) = &mut reply.result {
+                        value["worker_admission"] = serde_json::json!(true);
+                    }
+                    reply
+                }
                 Request::Sessions => {
                     self.with_node_sessions(wrap(self.primary().on_sessions(person).await), person)
                 }

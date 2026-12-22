@@ -148,8 +148,44 @@ impl Shared {
         Ok(())
     }
 
+    pub(super) fn queued_caller(
+        &self,
+        selector: &SessionSelector,
+        committee: &CommitteeId,
+        chair: Option<&SenatorName>,
+    ) -> Result<SessionSelector, IpcError> {
+        // A restarted chair can have a new native session. Only consider
+        // a unique live replacement on this committee, then run the normal
+        // current role, term and project trust checks with that session.
+        let mut caller = selector.clone();
+        if let Some(chair) = chair
+            && !self
+                .resolve_with_activity(selector, false)
+                .is_ok_and(|s| s.is_live() && &s.agent == chair)
+        {
+            let sessions = self.store.live_sessions().map_err(internal)?;
+            let mut matching = sessions
+                .iter()
+                .filter(|s| &s.agent == chair && s.committee() == Some(committee));
+            if let Some(s) = matching.next()
+                && matching.next().is_none()
+            {
+                caller = SessionSelector {
+                    session_id: Some(s.session_id.clone()),
+                    claude_pid: None,
+                };
+            }
+        }
+        Ok(caller)
+    }
+
     pub(super) async fn retry_worker(&self, entry: workers::Entry) {
-        let json = match self.store.spawn_attempt(&entry.id) {
+        // The launch lock covers begin_launch through durable creation.
+        // Seeing Launching under it means the writer has gone away.
+        let guard = self.spawn_attempts.lock().await;
+        let saved = self.store.spawn_attempt(&entry.id);
+        drop(guard);
+        let json = match saved {
             Ok(Some(json)) => json,
             Ok(None) => {
                 let _ = self.remove_waiter(entry.id).await;
@@ -174,6 +210,8 @@ impl Shared {
                 let _ = self
                     .report_worker_start(&entry.id, reply, entry.link.as_ref())
                     .await;
+            } else if matches!(record.phase, Phase::Launching) {
+                let _ = self.worker_unknown(entry.id).await;
             } else if !matches!(record.phase, Phase::Prepared) {
                 let _ = self.remove_waiter(entry.id).await;
             }
@@ -182,31 +220,13 @@ impl Shared {
         let Some(input) = record.input.clone() else {
             return;
         };
-        // A restarted chair can have a new native session. Only consider
-        // a unique live replacement on this committee, then run the normal
-        // current role, term and project trust checks with that session.
-        let mut caller = selector.clone();
-        if remote.is_none()
-            && let Some((chair, _)) = term
-            && !self
-                .resolve_with_activity(selector, false)
-                .is_ok_and(|s| s.is_live() && &s.agent == chair)
-        {
-            let Ok(sessions) = self.store.live_sessions() else {
-                return;
-            };
-            let mut matching = sessions
-                .iter()
-                .filter(|s| &s.agent == chair && s.committee() == Some(&entry.committee));
-            if let Some(s) = matching.next()
-                && matching.next().is_none()
-            {
-                caller = SessionSelector {
-                    session_id: Some(s.session_id.clone()),
-                    claude_pid: None,
-                };
-            }
-        }
+        let Ok(caller) = self.queued_caller(
+            selector,
+            &entry.committee,
+            term.as_ref().filter(|_| remote.is_none()).map(|t| &t.0),
+        ) else {
+            return;
+        };
         if let Err(error) = self
             .run_spawn_attempt(&caller, remote.as_ref(), input, &entry.id, true)
             .await

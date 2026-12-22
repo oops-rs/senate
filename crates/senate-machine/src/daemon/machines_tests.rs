@@ -421,6 +421,7 @@ async fn piped_node_with(
         packed,
         binary_pack,
         drops: true,
+        worker_admission: false,
         // A node from before update calls (0.37.x).
         update: false,
         update_remote: false,
@@ -4577,5 +4578,172 @@ async fn worker_limit_delegated_launch_follows_chair_restart_and_rechecks_parent
         let command = EventId::from_bytes(*uuid::Uuid::parse_str(&id)?.as_bytes());
         assert_eq!(lock(&log).iter().filter(|e| e.id == command).count(), 1);
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn worker_limit_unreported_counts_only_connected_hosts() -> anyhow::Result<()> {
+    senate_keystore::keychain::use_fake();
+    let hub = Hub::start().await;
+    let (device, _) = hub.device(
+        "old",
+        Scopes {
+            node: true,
+            ..Default::default()
+        },
+    );
+    let (read, write, serving) = piped_node(hub.front.machines(), &device.id, "old").await;
+    hub.until("listed", |h| !h.front.machines().sessions().0.is_empty())
+        .await;
+    let s = hub.front.primary();
+    let c = "west".parse()?;
+    let mut held = Vec::new();
+    for i in 0..7 {
+        held.push(
+            s.reserve_worker(&c, &i.to_string(), "lead".into(), workers::Source::Agent)
+                .await?,
+        );
+    }
+    assert!(
+        matches!(s.reserve_worker(&c,"next","lead".into(),workers::Source::Agent).await,Err(e) if e.code=="worker_waiting" && e.message.contains("older version, not limited") && e.message.contains("\"old\":1"))
+    );
+    drop((read, write));
+    tokio::time::timeout(WAIT, serving).await??;
+    hub.until("offline", |h| !h.front.machines().online("old"))
+        .await;
+    let later = s
+        .reserve_worker(&c, "later", "lead".into(), workers::Source::Agent)
+        .await
+        .err()
+        .unwrap();
+    assert!(later.message.contains("not reported"));
+    let _grant = s
+        .reserve_worker(&c, "next", "lead".into(), workers::Source::Queued)
+        .await?;
+    hub.service.revoke_for_test(&device.id);
+    Ok(())
+}
+
+#[tokio::test]
+async fn worker_limit_offline_head_keeps_priority() -> anyhow::Result<()> {
+    use workers::Source::*;
+    senate_keystore::keychain::use_fake();
+    let hub = Hub::start().await;
+    let (front, link, stop) = node_daemon(&hub, &hub.dir.path().join("node")).await;
+    until_linked(&link, true).await;
+    let node = front.primary();
+    assert!(node.workers.hub.set(link.clone()).is_ok());
+    node.drain_workers().await?;
+    let local = hub.front.primary();
+    let c = "west".parse()?;
+    let mut held = Vec::new();
+    for i in 0..8 {
+        held.push(
+            local
+                .reserve_worker(&c, &i.to_string(), "lead".into(), Agent)
+                .await?,
+        );
+    }
+    for (s, id, source) in [
+        (node, "first", Agent),
+        (local, "second", Message),
+        (local, "third", Agent),
+    ] {
+        assert!(
+            matches!(s.reserve_worker(&c,id,"lead".into(),source).await,Err(e) if e.code=="worker_waiting")
+        );
+    }
+    drop(stop);
+    hub.until("offline", |h| !h.front.machines().online("laptop"))
+        .await;
+    held.pop();
+    local.drain_workers().await?; // no pending mail, so Poll must discard second
+    let grant = local
+        .reserve_worker(&c, "third", "lead".into(), Queued)
+        .await?;
+    local.remove_waiter("third".into()).await?;
+    let (_stop, shutdown) = watch::channel(false);
+    tokio::spawn(
+        NodeConnector::new(link.client.clone(), TestNode::new())
+            .with_status(link.connected.clone())
+            .run(shutdown),
+    );
+    hub.until("online", |h| h.front.machines().online("laptop"))
+        .await;
+    until_linked(&link, true).await;
+    drop(grant);
+    assert!(
+        matches!(local.reserve_worker(&c,"later","lead".into(),Agent).await,Err(e) if e.code=="worker_waiting")
+    );
+    let _grant = node
+        .reserve_worker(&c, "first", "lead".into(), Queued)
+        .await?;
+    let device = hub
+        .service
+        .node_devices()
+        .into_iter()
+        .find(|d| d.name == "laptop")
+        .unwrap();
+    hub.service.revoke_for_test(&device.id);
+    let _later = local
+        .reserve_worker(&c, "later", "lead".into(), Queued)
+        .await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn worker_limit_person_offline_and_capability() -> anyhow::Result<()> {
+    use workers::Source::*;
+    senate_keystore::keychain::use_fake();
+    let hub = Hub::start().await;
+    let (_, client) = hub.device(
+        "node",
+        Scopes {
+            node: true,
+            ..Default::default()
+        },
+    );
+    let link = Arc::new(node_mode::HubLink::new("studio".into(), client));
+    let front = test_front_with(&hub.dir.path().join("node"), "node", None).await;
+    let s = front.primary();
+    assert!(s.workers.hub.set(link.clone()).is_ok());
+    let c = "west".parse()?;
+    let _a = s
+        .reserve_worker(&c, "direct", "person".into(), Person)
+        .await?;
+    let _b = s
+        .reserve_worker(&c, "manual", "person".into(), ManualWake)
+        .await?;
+    assert!(
+        s.reserve_worker(&c, "agent", "lead".into(), Agent)
+            .await
+            .is_err()
+    );
+    link.connected.store(true, Ordering::SeqCst);
+    let result = link.call(&Request::Machines, true).await.result.unwrap();
+    assert_eq!(result["worker_admission"], true);
+    s.drain_workers().await?;
+    link.connected.store(false, Ordering::SeqCst);
+    assert!(
+        s.reserve_worker(&c, "agent", "lead".into(), Agent)
+            .await
+            .is_err()
+    );
+    let mut held = Vec::new();
+    for i in 0..6 {
+        held.push(
+            hub.front
+                .primary()
+                .reserve_worker(&c, &i.to_string(), "lead".into(), Agent)
+                .await?,
+        );
+    }
+    assert!(
+        hub.front
+            .primary()
+            .reserve_worker(&c, "ninth", "lead".into(), Agent)
+            .await
+            .is_err()
+    );
     Ok(())
 }
