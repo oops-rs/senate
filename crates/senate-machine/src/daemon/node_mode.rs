@@ -172,7 +172,7 @@ impl HubLink {
             Err(error) => match error.downcast_ref::<crate::remote::Refused>() {
                 Some(refused) => Reply::err(IpcError::bad_request(refused.0.clone())),
                 None if matches!(request, Request::Handover { .. }) => Reply::err(IpcError::new(
-                    "handover_unknown",
+                    codes::HANDOVER_UNKNOWN,
                     "Control plane did not answer. Outcome unknown. Retry with the same key and goal / 控制面未响应，结果未知。请用原键和目标核对。",
                 )),
                 None => {

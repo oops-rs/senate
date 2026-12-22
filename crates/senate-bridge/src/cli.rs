@@ -989,11 +989,11 @@ fn run(command: Cmd, output: Output) -> anyhow::Result<()> {
             goal,
         } => {
             let paths = Paths::from_env()?;
-            let receipt: senate_core::handover::HandoverReceipt = runtime(false)?
-                .block_on(async {
+            let receipt: senate_core::handover::HandoverReceipt =
+                runtime(false)?.block_on(async {
                     let session = ipc::caller_selector(&paths.socket()).await?;
-                    daemon_call(
-                        &paths,
+                    ipc::request_handover(
+                        &paths.socket(),
                         &Request::Handover {
                             metadata: false,
                             session,
@@ -1004,10 +1004,12 @@ fn run(command: Cmd, output: Output) -> anyhow::Result<()> {
                                 goal,
                             },
                         },
+                        Duration::from_secs(20),
+                        1,
+                        cli_locale(),
                     )
                     .await
-                })
-                .map_err(|e| anyhow::anyhow!(senate_core::handover::describe_error(e)))?;
+                })?;
             print_json(&receipt)
         }
         Cmd::Secretary(args) => cli_secretary::run_prompt(args, output),
@@ -1352,6 +1354,7 @@ impl Status {
     fn of_code(code: &str) -> Self {
         use ipc::codes;
         match code {
+            codes::HANDOVER_UNKNOWN => Self::Unknown,
             codes::BAD_REQUEST => Self::Usage,
             codes::NO_SESSION | codes::AMBIGUOUS_RECIPIENT => Self::NotFound,
             codes::VIEWER_HOST_UNREACHABLE => Self::Unreachable,

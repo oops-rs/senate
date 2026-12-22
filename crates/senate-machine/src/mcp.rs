@@ -2430,6 +2430,20 @@ impl SenateMcp {
     }
 
     async fn call_appending<T: DeserializeOwned>(&self, request: &Request) -> Result<T, String> {
+        if matches!(
+            request,
+            Request::Handover { .. } | Request::PersonalHandover { .. }
+        ) {
+            return ipc::request_handover(
+                &self.daemon_socket,
+                request,
+                self.call_timeout,
+                POST_ATTEMPTS,
+                self.locale,
+            )
+            .await
+            .map_err(|e| describe(e, self.locale));
+        }
         let mut attempt = 1;
         loop {
             match self.call(request).await {
@@ -2587,8 +2601,7 @@ impl SenateMcp {
                     goal: p.goal,
                 },
             })
-            .await
-            .map_err(senate_core::handover::describe_error)?;
+            .await?;
         serde_json::to_string_pretty(&receipt).map_err(|e| e.to_string())
     }
     #[tool(name = "ask", description = ASK)]
@@ -4392,8 +4405,6 @@ impl SenateMcp {
         let reply: serde_json::Value = self.call_appending(&request).await.map_err(|error| {
             if let Request::PersonalDispatch { intent, .. } = &request {
                 format!("Attempted operation {}: {error}. If the result is unknown, retry only this ID with the identical item, grant and text.", intent.operation)
-            } else if matches!(request, Request::PersonalHandover { .. }) {
-                senate_core::handover::describe_error(error)
             } else { error }
         })?;
         serde_json::to_string_pretty(&reply).map_err(|e| e.to_string())

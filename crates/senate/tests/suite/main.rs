@@ -40,6 +40,7 @@ mod default_secretary;
 mod desk_cli;
 mod desk_decision;
 mod follow;
+mod handover_clients;
 mod hosted;
 mod hosted_approvals;
 mod isolation;

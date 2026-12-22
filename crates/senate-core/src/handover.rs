@@ -120,9 +120,7 @@ pub fn describe_error(error: impl std::fmt::Display) -> String {
     {
         "Handover not supported by this peer / 对端不支持交办".into()
     } else {
-        format!(
-            "{detail}. If unknown, look up the original operation by repeating the same key and inputs / 结果未知时请使用原键和内容核对"
-        )
+        detail
     }
 }
 
@@ -136,5 +134,5 @@ fn handover_old_local_and_node_decoders_refuse_without_falling_back() {
     ] {
         assert!(describe_error(refusal).contains("not supported"));
     }
-    assert!(describe_error("connection closed").contains("look up"));
+    assert_eq!(describe_error("not sent"), "not sent");
 }

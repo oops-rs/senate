@@ -4,12 +4,13 @@ use senate_core::personal::PersonalError;
 pub(super) fn handover_error(error: PersonalError) -> IpcError {
     match error {
         PersonalError::Unknown(reason) => IpcError::new(
-            "handover_unknown",
+            codes::HANDOVER_UNKNOWN,
             format!(
                 "Outcome unknown. Look up the original operation / 结果未知，请核对原操作: {reason}"
             ),
         ),
-        PersonalError::Conflict(reason) => IpcError::new("handover_conflict", reason),
+        PersonalError::Conflict(reason) => IpcError::new(codes::HANDOVER_CONFLICT, reason),
+        PersonalError::Refused(reason) => IpcError::new(codes::HANDOVER_REFUSED, reason),
         other => IpcError::bad_request(other.to_string()),
     }
 }

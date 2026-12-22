@@ -287,6 +287,9 @@ pub(crate) const SESSION_DROP_SETTLE: Duration = Duration::from_secs(120);
 
 /// Error codes.
 pub mod codes {
+    pub const HANDOVER_UNKNOWN: &str = "handover_unknown";
+    pub const HANDOVER_CONFLICT: &str = "handover_conflict";
+    pub const HANDOVER_REFUSED: &str = "handover_refused";
     pub const WORK_UNKNOWN: &str = "work_unknown";
     pub const VIEWER_HOST_UNREACHABLE: &str = "viewer_host_unreachable";
     /// The request was malformed or its arguments invalid.
@@ -5792,6 +5795,63 @@ pub async fn request<T: DeserializeOwned>(
         .await?
         .call(request, timeout)
         .await
+}
+
+/// The socket may close after the desk has committed. A retry can settle
+/// that uncertainty only with a receipt or a decision about this operation.
+/// A local refusal (including an offline node) covers only this attempt.
+pub async fn request_handover<T: DeserializeOwned>(
+    path: &Path,
+    request: &Request,
+    timeout: Duration,
+    attempts: u32,
+    locale: Locale,
+) -> Result<T, ClientError> {
+    let guidance = match request {
+        Request::Handover { .. } => locale.pick(
+            "交办结果未知。请在原会话中用相同的键和目标核对。",
+            "Handover outcome unknown. Look it up in the original session with the same key and goal.",
+        ),
+        Request::PersonalHandover { .. } => locale.pick(
+            "交办操作结果未知。请使用原线程、操作和相同参数核对。",
+            "Handover outcome unknown. Repeat only the same action on the same thread with identical inputs.",
+        ),
+        _ => return Err(ClientError::Protocol("expected a handover".into())),
+    };
+    let unknown = || {
+        ClientError::Remote(IpcError::new(
+            codes::HANDOVER_UNKNOWN,
+            format!("handover_unknown · {guidance}"),
+        ))
+    };
+    let mut uncertain = false;
+    let mut remaining = attempts.max(1);
+    loop {
+        remaining -= 1;
+        let mut written = false;
+        let result = match IpcClient::connect(path, Duration::from_secs(1)).await {
+            Ok(mut client) => client.call_tracked(request, timeout, &mut written).await,
+            Err(e) => Err(e),
+        };
+        match result {
+            Ok(receipt) => return Ok(receipt),
+            Err(ClientError::Remote(mut error)) => {
+                match error.code.as_str() {
+                    codes::HANDOVER_REFUSED | codes::HANDOVER_CONFLICT => {}
+                    codes::HANDOVER_UNKNOWN => return Err(unknown()),
+                    _ if uncertain => return Err(unknown()),
+                    _ => error.message = senate_core::handover::describe_error(error.message),
+                }
+                return Err(ClientError::Remote(error));
+            }
+            Err(error) => {
+                uncertain |= written;
+                if remaining == 0 || matches!(error, ClientError::Connect { .. }) {
+                    return Err(if uncertain { unknown() } else { error });
+                }
+            }
+        }
+    }
 }
 
 /// Send keyed work once. The daemon cannot dispatch a partial frame.

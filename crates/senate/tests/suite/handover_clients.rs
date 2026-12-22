@@ -1,0 +1,187 @@
+//! Real CLI and stdio shim against a private socket with scripted replies.
+#![allow(clippy::unwrap_used)]
+use serde_json::{Value, json};
+use std::{process::Stdio, time::Duration};
+use tokio::{
+    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+    net::UnixListener,
+    process::Command,
+};
+
+const HANDOVER: &[&str] = &[
+    "handover",
+    "--key",
+    "ticket",
+    "--secretary",
+    "codex-secretary",
+    "review",
+];
+fn refusal(code: &str, message: &str) -> Value {
+    json!({"ok":false,"error":{"code":code,"message":message}})
+}
+fn offline() -> Value {
+    refusal("machine_offline", "Handover not sent")
+}
+
+async fn client(
+    args: &[&str],
+    tool: Option<(&str, Value)>,
+    locale: &str,
+    replies: Vec<Value>,
+) -> (i32, String) {
+    let dir = tempfile::tempdir_in("/tmp").unwrap();
+    std::fs::write(
+        dir.path().join("senate.toml"),
+        format!("locale = \"{locale}\""),
+    )
+    .unwrap();
+    let listener = UnixListener::bind(dir.path().join("bridge.sock")).unwrap();
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_senate"));
+    cmd.env_clear();
+    senate_bridge::testenv::isolate_async(&mut cmd, dir.path());
+    cmd.env("HOME", dir.path())
+        .env("SENATE_HOME", dir.path())
+        .env("PATH", "/usr/bin:/bin")
+        .kill_on_drop(true)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut frames = Vec::new();
+    if let Some((name, arguments)) = tool {
+        cmd.args(["mcp", "--runtime", "codex"]);
+        frames.push(json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"test","version":"1"}}}));
+        frames.push(json!({"jsonrpc":"2.0","method":"notifications/initialized"}));
+        frames.push(json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"_meta":{"threadId":"external","x-codex-turn-metadata":{"thread_id":"external"}},"name":name,"arguments":arguments}}));
+    } else {
+        cmd.args(args);
+    }
+    let exchange = async {
+        let mut child = cmd.spawn().unwrap();
+        let mut out = BufReader::new(child.stdout.take().unwrap()).lines();
+        for (i, frame) in frames.iter().enumerate() {
+            child
+                .stdin
+                .as_mut()
+                .unwrap()
+                .write_all(format!("{frame}\n").as_bytes())
+                .await
+                .unwrap();
+            if i == 0 {
+                assert!(
+                    out.next_line()
+                        .await
+                        .unwrap()
+                        .unwrap()
+                        .contains("serverInfo")
+                );
+            }
+        }
+        let mut last = None;
+        let mut responses = replies;
+        if frames.is_empty() {
+            responses.insert(0,json!({"ok":true,"result":{"session_id":"external","senator":"claude-external","committee":"alpha"}}));
+        }
+        for reply in responses {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut line = String::new();
+            BufReader::new(&mut socket)
+                .read_line(&mut line)
+                .await
+                .unwrap();
+            let request: Value = serde_json::from_str(&line).unwrap();
+            if request["op"] != "caller_session" {
+                if request["op"] == "conference" {
+                    assert_eq!(request["do"], "convene_by_key");
+                }
+                if let Some(prior) = last {
+                    assert_eq!(request, prior);
+                }
+                last = Some(request);
+            }
+            if !reply.is_null() {
+                socket
+                    .write_all(format!("{reply}\n").as_bytes())
+                    .await
+                    .unwrap();
+            }
+        }
+        drop(listener);
+        let mut text = String::new();
+        if !frames.is_empty() {
+            let response: Value =
+                serde_json::from_str(&out.next_line().await.unwrap().unwrap()).unwrap();
+            text = response["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+        }
+        drop(child.stdin.take());
+        while let Some(line) = out.next_line().await.unwrap() {
+            text.push_str(&line);
+        }
+        let result = child.wait_with_output().await.unwrap();
+        if frames.is_empty() {
+            text.push_str(&String::from_utf8_lossy(&result.stderr));
+        }
+        (result.status.code().unwrap(), text)
+    };
+    tokio::time::timeout(Duration::from_secs(15), exchange)
+        .await
+        .unwrap()
+}
+async fn handover(replies: Vec<Value>) -> String {
+    client(
+        &[],
+        Some((
+            "handover",
+            json!({"secretary":"codex-secretary","key":"ticket","goal":"review"}),
+        )),
+        "en",
+        replies,
+    )
+    .await
+    .1
+}
+
+#[tokio::test]
+async fn lost_then_offline_is_unknown_but_a_desk_answer_settles_it() {
+    let text = handover(vec![Value::Null, offline()]).await;
+    assert!(
+        text.contains("handover_unknown") && !text.contains("not sent"),
+        "{text}"
+    );
+    let text = handover(vec![offline()]).await;
+    assert!(
+        text.contains("not sent") && !text.contains("unknown"),
+        "{text}"
+    );
+    for code in ["handover_conflict", "handover_refused"] {
+        let text = handover(vec![Value::Null, refusal(code, "desk decision")]).await;
+        assert!(
+            text.contains("desk decision") && !text.contains("unknown"),
+            "{text}"
+        );
+    }
+    let text=handover(vec![Value::Null,json!({"ok":true,"result":{"committee":"alpha","thread":42,"event":senate_core::EventId::new(),"digest":"test","state":"created"}})]).await;
+    assert!(text.contains("created"), "{text}");
+}
+
+#[tokio::test]
+async fn lost_reply_is_explicit_even_without_a_retry() {
+    let (code, text) = client(HANDOVER, None, "en", vec![Value::Null]).await;
+    assert_eq!(code, 6, "{text}");
+    assert!(
+        text.contains("handover_unknown") && text.contains("same key and goal"),
+        "{text}"
+    );
+    let text = handover(vec![Value::Null]).await;
+    assert!(text.contains("handover_unknown"), "{text}");
+    let (code, text) = client(
+        HANDOVER,
+        None,
+        "en",
+        vec![refusal("handover_unknown", "uncertain")],
+    )
+    .await;
+    assert_eq!(code, 6, "{text}");
+}
