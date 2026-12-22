@@ -29,6 +29,7 @@ extension AppointmentBy {
 
 struct AppointmentDetail: View {
     @Environment(\.locale) private var locale
+    @Environment(\.dynamicTypeSize) private var typeSize
     let card: AppointmentView
     let decide: (AppointmentChoice) -> Void
 
@@ -62,10 +63,11 @@ struct AppointmentDetail: View {
             if let reason = card.reason { Text(verbatim: reason) }
             if card.state == .open {
                 Text(L("ap.until", card.expiresAt.formatted(.dateTime.year().month().day().hour().minute().locale(locale)))).foregroundStyle(.secondary)
-                HStack {
+                let layout = typeSize.isAccessibilitySize ? AnyLayout(VStackLayout(spacing: 12)) : AnyLayout(HStackLayout())
+                layout {
                     Button(L("ap.no"), role: .destructive) { decide(.refuse(id: card.id)) }
                         .buttonStyle(.bordered)
-                    Spacer()
+                    if !typeSize.isAccessibilitySize { Spacer() }
                     Button(L("ap.yes")) { decide(.approve(id: card.id)) }
                         .buttonStyle(.borderedProminent)
                         .keyboardShortcut(.return, modifiers: .command)
@@ -140,11 +142,20 @@ struct AppointmentDesk: View {
             if let overview {
                 if notice && phase == .active {
                     Text(L("ap.notice")).font(.callout)
+                        #if os(iOS)
+                        .onScrollVisibilityChange(threshold: 0.5) { visible in
+                            if visible { UserDefaults.standard.set(true, forKey: noticeKey(overview)) }
+                        }
+                        #else
                         .onAppear { UserDefaults.standard.set(true, forKey: noticeKey(overview)) }
+                        #endif
+                        .onDisappear {
+                            if UserDefaults.standard.bool(forKey: noticeKey(overview)) { notice = false }
+                        }
                 }
                 Button {
                     showing = true
-                    if !overview.enabled { Task { await loadReview() } }
+                    if !overview.enabled || overview.pending { Task { await loadReview() } }
                 } label: {
                     HStack {
                         Label(L(overview.enabled ? "ap.title" : "ap.review"), systemImage: "person.badge.key")
@@ -215,7 +226,7 @@ struct AppointmentDesk: View {
             }.buttonStyle(.plain)
             Divider()
         }
-        if !o.enabled || o.pending { Text(L("ap.notice")) }
+        if !o.enabled { Text(L("ap.notice")) }
         Button(L("ap.review")) { Task { await loadReview() } }
         ForEach(o.scopes, id: \.senator) { scope in
             Divider()
@@ -247,7 +258,7 @@ struct AppointmentDesk: View {
         notice = false
     }
 
-    private func noticeKey(_ o: AppointmentOverview) -> String { "appointment.review." + o.key }
+    nonisolated private func noticeKey(_ o: AppointmentOverview) -> String { "appointment.review." + o.key }
 
     private func refresh() async {
         let start = revision
@@ -260,7 +271,7 @@ struct AppointmentDesk: View {
                 selected = nil
                 review = nil
             }
-            if o.enabled { notice = false }
+            if o.enabled || o.pending { notice = false }
             if message == L("ap.offline") { message = nil }
             overview = o
             cards = rows
