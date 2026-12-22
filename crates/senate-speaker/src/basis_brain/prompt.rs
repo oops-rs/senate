@@ -1543,6 +1543,7 @@ impl TriageWire {
     /// [`validate`](Self::validate) accepted.
     pub(crate) fn into_payload(self) -> TriagePayload {
         apply_threshold(TriagePayload {
+            seat_grants: None,
             verdict: senate_core::TriageVerdict::Unsure,
             p_needs_human: self.p_needs_human,
             p_agent: self.p_agent,

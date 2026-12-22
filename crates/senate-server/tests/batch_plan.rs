@@ -246,6 +246,7 @@ async fn an_agent_cannot_forge_execution_auth_or_a_verdict_on_its_dispatch() {
         StatusCode::OK
     );
     let verdict = TriagePayload {
+        seat_grants: None,
         verdict: TriageVerdict::Agent,
         p_needs_human: 0.0,
         p_agent: 0.0,

@@ -1357,6 +1357,7 @@ impl Shared {
                         note
                     }
                     (Some(v), _) => TriagePayload {
+                        seat_grants: None,
                         verdict: v,
                         p_needs_human: 0.0,
                         p_agent: 0.0,
@@ -1365,6 +1366,7 @@ impl Shared {
                         reason: None,
                     },
                     (None, _) => TriagePayload {
+                        seat_grants: None,
                         verdict: TriageVerdict::Unsure,
                         p_needs_human: 0.0,
                         p_agent: 0.0,
@@ -3725,6 +3727,7 @@ mod tests {
             .to(Address::senator(&agent))
             .into_event(Seq(1), chrono::Utc::now());
         let triage_1 = TriagePayload {
+            seat_grants: None,
             verdict: TriageVerdict::Agent,
             p_needs_human: 0.0,
             p_agent: 1.0,
@@ -3755,6 +3758,7 @@ mod tests {
         .to(Address::senator(&agent))
         .into_event(Seq(5), chrono::Utc::now());
         let own_triage = TriagePayload {
+            seat_grants: None,
             verdict: TriageVerdict::Agent,
             p_needs_human: 0.0,
             p_agent: 1.0,

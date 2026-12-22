@@ -527,6 +527,7 @@ async fn a_single_groups_thread_gets_status_steps_but_never_an_approval() {
     hub.append(output_all()).await.unwrap();
     let rig = Rig::start(hub).await;
     rig.brain.triages(Ok(TriagePayload {
+        seat_grants: None,
         verdict: TriageVerdict::Agent,
         p_needs_human: 0.0,
         p_agent: 1.0,
@@ -583,6 +584,7 @@ async fn a_private_committees_status_is_never_posted() {
     hub.append(output_all()).await.unwrap();
     let rig = Rig::start(hub).await;
     rig.brain.triages(Ok(TriagePayload {
+        seat_grants: None,
         verdict: TriageVerdict::Agent,
         p_needs_human: 0.0,
         p_agent: 1.0,

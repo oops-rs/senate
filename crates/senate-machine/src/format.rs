@@ -922,6 +922,7 @@ fn execution_auth_words(
     let who = Address::senior(&auth.authorized_by).in_text();
     let via = match &auth.mode {
         senate_core::ExecutionAuthMode::Joint { .. }
+        | senate_core::ExecutionAuthMode::PersonalSecretary { .. }
         | senate_core::ExecutionAuthMode::Delegated { .. } => auth.badge(locale),
         senate_core::ExecutionAuthMode::Direct => match locale {
             Locale::Zh => format!("已由 {who} 当面确认授权执行"),
@@ -2183,6 +2184,7 @@ mod tests {
 
     fn triage(verdict: TriageVerdict, reason: Option<&str>) -> serde_json::Value {
         TriagePayload {
+            seat_grants: None,
             verdict,
             p_needs_human: 0.4,
             p_agent: 0.3,
@@ -3930,6 +3932,7 @@ mod batch_tests {
             .with_meta(meta::BATCH_DISPATCH, d.value());
         if let Some(verdict) = verdict {
             let triage = TriagePayload {
+                seat_grants: None,
                 verdict,
                 p_needs_human: 0.0,
                 p_agent: 0.0,

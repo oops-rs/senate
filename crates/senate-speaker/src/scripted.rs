@@ -318,6 +318,7 @@ impl ScriptedBrain {
 pub fn scripted_verdict(verdict: TriageVerdict, reason: Option<&str>) -> TriagePayload {
     let p = |v: TriageVerdict| if v == verdict { 1.0 } else { 0.0 };
     TriagePayload {
+        seat_grants: None,
         verdict,
         p_needs_human: p(TriageVerdict::NeedsHuman),
         p_agent: p(TriageVerdict::Agent),

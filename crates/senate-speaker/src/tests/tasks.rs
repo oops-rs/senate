@@ -96,6 +96,7 @@ async fn a_root_question_gets_one_triage_note_with_its_probabilities() {
     hub.connect(&refund(), &agent_path("bob"));
     let rig = Rig::start(hub).await;
     rig.brain.triages(Ok(TriagePayload {
+        seat_grants: None,
         verdict: TriageVerdict::Unsure, // recomputed from the probabilities
         p_needs_human: 0.1,
         p_agent: 0.8,

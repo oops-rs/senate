@@ -2101,6 +2101,7 @@ mod tests {
         rule: Option<&str>,
     ) -> Event {
         let triage = TriagePayload {
+            seat_grants: None,
             verdict,
             p_needs_human: 0.0,
             p_agent: 1.0,

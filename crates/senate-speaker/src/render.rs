@@ -4163,6 +4163,7 @@ mod tests {
         relay.meta.insert(
             meta::TRIAGE.into(),
             TriagePayload {
+                seat_grants: None,
                 verdict: TriageVerdict::NeedsHuman,
                 p_needs_human: 0.9,
                 p_agent: 0.05,
@@ -4415,6 +4416,7 @@ mod tests {
         let roster = Roster::new(vec![Principal::new(name("alice"))], vec![]).expect("roster");
         let t = thread();
         let triage = TriagePayload {
+            seat_grants: None,
             verdict: TriageVerdict::Unsure,
             p_needs_human: 0.3,
             p_agent: 0.3,

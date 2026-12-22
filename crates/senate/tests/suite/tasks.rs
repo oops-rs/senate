@@ -24,6 +24,7 @@ fn gated(wait: Duration) -> senate_bridge::daemon::Timing {
 
 fn verdict(root: Seq, v: TriageVerdict) -> NewEvent {
     let triage = TriagePayload {
+        seat_grants: None,
         verdict: v,
         p_needs_human: 0.2,
         p_agent: 0.7,
@@ -502,6 +503,7 @@ fn batch_dispatch(plan: &senate_core::EventId) -> NewEvent {
 
 fn batch_verdict(root: Seq, v: TriageVerdict, rule: &str) -> NewEvent {
     let triage = TriagePayload {
+        seat_grants: None,
         verdict: v,
         p_needs_human: 0.0,
         p_agent: 0.0,
