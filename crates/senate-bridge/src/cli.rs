@@ -206,9 +206,9 @@ enum Cmd {
 
     #[command(about=cli_help::locale().pick("按自称和键读取本机交办结果。","Read a handover result on this machine by claimed name and key."))]
     HandoverResult {
-        #[arg(long)]
+        #[arg(long, help = cli_help::locale().pick("交办时使用的自称。", "Claimed name used when submitting the goal."))]
         name: String,
-        #[arg(long)]
+        #[arg(long, help = cli_help::locale().pick("交办时使用的操作键。", "Original operation key."))]
         key: String,
     },
     /// Check for a newer Senate release and install it.

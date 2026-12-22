@@ -424,6 +424,16 @@ pub const CAPABILITIES: &[CapabilityEntry] = &[
         guide_topic: Some("secretary"),
         card_highlight: false,
     },
+    CapabilityEntry {
+        name: "handover_result",
+        tool: "handover_result",
+        roles: ALL_ROLES,
+        trigger_en: "look up a handover by claimed name and key on the originating machine -> handover_result",
+        trigger_zh: "在发起机器上按自称和键查询交办结果 -> handover_result",
+        mode: CapabilityMode::Silent,
+        guide_topic: Some("secretary"),
+        card_highlight: false,
+    },
     // --- Chair capabilities (per-action) ---
     CapabilityEntry {
         name: "chair(docket)",
