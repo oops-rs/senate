@@ -70,6 +70,12 @@ struct Change {
     committees: Vec<CommitteeId>,
 }
 
+impl Identity {
+    fn same_session(&self, other: &Self) -> bool {
+        self.id == other.id && self.senator == other.senator && self.device == other.device
+    }
+}
+
 impl Record {
     /// The Speaker sees only additions. The writer receives the full
     /// approved set, conditional on the existing scope staying unchanged.
@@ -255,6 +261,40 @@ enum Caller {
 }
 
 impl Front {
+    #[cfg(target_os = "macos")]
+    pub(super) async fn appointment_reason(&self, d: &Decision) -> Result<String, IpcError> {
+        let shared = self.primary();
+        let (id, verb) = match d {
+            Decision::Approve { id } => (id, shared.locale.pick("同意", "Approve")),
+            Decision::Refuse { id } => (id, shared.locale.pick("拒绝", "Refuse")),
+            Decision::AllowRetry { id } => (
+                id,
+                shared.locale.pick("允许再次申请", "Allow another request"),
+            ),
+            _ => return Err(shared.appointment_denied()),
+        };
+        // The node has no journal. Fetch the control plane's own question
+        // after origin verification and before asking for human presence.
+        let card = if self.hub.is_some() {
+            let reply = self
+                .person_appointment(Decision::Show { id: id.clone() }, false)
+                .await;
+            if let Some(e) = reply.error {
+                return Err(e);
+            }
+            serde_json::from_value::<Vec<Card>>(
+                reply.result.ok_or_else(|| shared.appointment_denied())?,
+            )
+            .map_err(IpcError::internal)?
+            .pop()
+            .filter(|c| &c.id == id)
+            .ok_or_else(|| shared.appointment_denied())?
+        } else {
+            shared.record(id)?.card
+        };
+        Ok(format!("{verb} · {} · {id}", card.question))
+    }
+
     pub(super) async fn appointment_session(
         &self,
         peer: Option<u32>,
@@ -299,17 +339,30 @@ impl Front {
             .try_with(|o| *o)
             .unwrap_or("");
         let checked = match origin {
-            "app" | "person-terminal" if self.hub.is_none() => self.user_presence_auth,
+            "app" | "person-terminal" => self.user_presence_auth,
             remote_app::REMOTE_APP if self.hub.is_none() => {
                 machines::USER_VERIFIED.try_with(|v| *v).unwrap_or(false)
             }
             _ => return Reply::err(shared.appointment_denied()),
         };
+        self.person_appointment(decision, checked).await
+    }
+
+    pub(super) async fn person_appointment(&self, decision: Decision, checked: bool) -> Reply {
+        let shared = self.primary();
         if !checked
             && self.user_presence_auth
             && !matches!(decision, Decision::List | Decision::Show { .. })
         {
             return Reply::err(shared.appointment_denied());
+        }
+        if let Some(hub) = &self.hub {
+            return machines::USER_VERIFIED
+                .scope(
+                    checked,
+                    hub.call(&Request::AppointmentDesk { decision }, false),
+                )
+                .await;
         }
         shared
             .appointment_call(Caller::Person(checked), Action::Desk { decision })
@@ -329,16 +382,28 @@ impl Shared {
         if !self.appointments.enabled() {
             return Err(unavailable(self.locale));
         }
-        Ok(self
-            .store
-            .session(id)
-            .map_err(internal)?
-            .filter(|s| s.state != SessionState::Ended && !Self::is_managed_acp(s))
-            .map(|s| Probe {
-                live: s.is_live(),
-                senator: s.agent,
-                incarnation: s.incarnation,
-            }))
+        let Some(s) = self.store.session(id).map_err(internal)? else {
+            return Ok(None);
+        };
+        if Self::is_managed_acp(&s) {
+            return Ok(None);
+        }
+        // Pause and restart record a pause before stopping the process.
+        // Hibernation additionally pins the exact sleeping session.
+        if s.state == SessionState::Ended
+            && !self
+                .store
+                .paused(&s.agent)
+                .map_err(internal)?
+                .is_some_and(|p| p.sleep_session.as_deref().is_none_or(|sleep| sleep == id))
+        {
+            return Ok(None);
+        }
+        Ok(Some(Probe {
+            live: s.is_live(),
+            senator: s.agent,
+            incarnation: s.incarnation,
+        }))
     }
 
     async fn probe_appointment(
@@ -417,18 +482,17 @@ impl Shared {
     }
 
     async fn current(&self, who: &Identity) -> Result<bool, IpcError> {
-        match self
+        Ok(self
             .probe_appointment(&who.machine, who.device.as_deref(), &who.id)
             .await?
-        {
-            Some(s) if s.incarnation == who.incarnation && s.senator == who.senator => {
-                if !s.live {
-                    return Err(self.offline_appointment());
-                }
-                Ok(true)
-            }
-            _ => Ok(false),
-        }
+            .is_some_and(|s| s.senator == who.senator))
+    }
+
+    async fn live_caller(&self, who: &Identity) -> Result<Probe, IpcError> {
+        self.probe_appointment(&who.machine, who.device.as_deref(), &who.id)
+            .await?
+            .filter(|s| s.live && s.incarnation == who.incarnation && s.senator == who.senator)
+            .ok_or_else(|| self.appointment_denied())
     }
 
     async fn appointment_call(self: &Arc<Self>, caller: Caller, action: Action) -> Reply {
@@ -454,21 +518,6 @@ impl Shared {
         Ok(())
     }
 
-    #[cfg(target_os = "macos")]
-    pub(super) fn appointment_reason(&self, d: &Decision) -> Result<String, IpcError> {
-        let (id, verb) = match d {
-            Decision::Approve { id } => (id, self.locale.pick("同意", "Approve")),
-            Decision::Refuse { id } => (id, self.locale.pick("拒绝", "Refuse")),
-            Decision::AllowRetry { id } => (
-                id,
-                self.locale.pick("允许再次申请", "Allow another request"),
-            ),
-            _ => return Err(self.appointment_denied()),
-        };
-        let card = self.record(id)?.card;
-        Ok(format!("{verb} · {} · {id}", card.question))
-    }
-
     fn record(&self, id: &EventId) -> Result<Record, IpcError> {
         self.store
             .appointment_records(Some(id), 0)?
@@ -484,6 +533,13 @@ impl Shared {
             false
         } else {
             !self.current(&r.requester).await?
+                || !self
+                    .appointments
+                    .grant()
+                    .roster(self)
+                    .await?
+                    .agents
+                    .contains(&r.requester.senator)
         };
         if ended {
             r.card.state = State::SessionEnded
@@ -527,10 +583,8 @@ impl Shared {
         caller: Caller,
         action: Action,
     ) -> Result<Vec<Card>, IpcError> {
-        if let Caller::Session(who) = &caller
-            && !self.current(who).await?
-        {
-            return Err(self.appointment_denied());
+        if let Caller::Session(who) = &caller {
+            self.live_caller(who).await?;
         }
         let decision = match action {
             Action::Request {
@@ -548,7 +602,7 @@ impl Shared {
             }
             Action::Status { id } => {
                 let mut r = self.record(&id)?;
-                if !matches!(caller,Caller::Session(ref who) if who==&r.requester) {
+                if !matches!(caller,Caller::Session(ref who) if who.same_session(&r.requester)) {
                     return Err(self.appointment_denied());
                 }
                 self.refresh_card(&mut r).await?;
@@ -584,7 +638,7 @@ impl Shared {
         };
         let mut r = self.record(&id)?;
         if let Caller::Session(s) = &caller
-            && (s == &r.requester || s.senator == r.requester.senator)
+            && s.senator == r.requester.senator
         {
             return Err(self.appointment_denied());
         }
@@ -605,7 +659,17 @@ impl Shared {
         }
         let approve = matches!(decision, Decision::Approve { .. });
         if approve {
-            r.before = Some(grant.snapshot(&r.card).await?);
+            let now = grant.snapshot(&r.card).await?;
+            if r.card.role == Role::Chair {
+                if r.before.as_ref() != Some(&now) {
+                    r.card.state = State::Superseded;
+                    r.card.question = chair_question(self.locale, &r.card, &now);
+                    self.save_card(&r)?;
+                    return Ok(vec![r.card]);
+                }
+            } else {
+                r.before = Some(now)
+            }
         }
         if !matches!(decision, Decision::Approve { .. } | Decision::Refuse { .. }) {
             return Ok(vec![r.card]);
@@ -615,9 +679,7 @@ impl Shared {
             r.card.state = State::Superseded;
         } else {
             if let Caller::Session(who) = caller {
-                if !self.current(&who).await? {
-                    return Err(self.appointment_denied());
-                }
+                self.live_caller(&who).await?;
                 r.approving_session = Some(who);
             }
             self.refresh_card(&mut r).await?;
@@ -701,7 +763,7 @@ impl Shared {
         let since = Utc::now() - LIFETIME;
         for mut r in self.store.appointment_records(None, since.timestamp())? {
             if r.card.state == State::Refused {
-                if r.requester == who && r.card.retry_allowed_by.is_none() {
+                if r.requester.same_session(&who) && r.card.retry_allowed_by.is_none() {
                     return Err(IpcError::bad_request(l.pick(
                         "Speaker 已拒绝。须由 Speaker 允许再次申请。",
                         "Refused. The Speaker must allow another request.",
@@ -711,7 +773,7 @@ impl Shared {
                     && r.card.decided_at.is_some_and(|t| t >= since)
                     && committees.iter().any(|c| r.card.committees.contains(c));
             }
-            if r.requester != who {
+            if !r.requester.same_session(&who) {
                 continue;
             }
             self.refresh_card(&mut r).await?;
@@ -728,9 +790,7 @@ impl Shared {
                 )));
             }
         }
-        if !self.current(&who).await? {
-            return Err(self.appointment_denied());
-        }
+        self.live_caller(&who).await?;
         let session_id = quote(&who.id);
         let machine = quote(&who.machine);
         let subject = format!("{} ({session_id} @ {machine})", who.senator);
@@ -744,12 +804,9 @@ impl Shared {
                 format!("允许 {subject} 管理 {names} 吗？"),
                 format!("Allow {subject} to manage {names}?"),
             ),
-            Role::Chair => l.pick(
-                format!("允许 {subject} 担任 {names} 的主席吗？"),
-                format!("Allow {subject} to chair {names}?"),
-            ),
+            Role::Chair => String::new(),
         };
-        let card = Card {
+        let mut card = Card {
             id: EventId::new(),
             senator: who.senator.clone(),
             session_id,
@@ -765,12 +822,19 @@ impl Shared {
             decided_at: None,
             retry_allowed_by: None,
         };
+        let before = if role == Role::Chair {
+            let shown = self.appointments.grant().snapshot(&card).await?;
+            card.question = chair_question(l, &card, &shown);
+            Some(shown)
+        } else {
+            None
+        };
         self.save_card(&Record {
             card: card.clone(),
             requester: who,
             owner: facts.owner,
             term: facts.term,
-            before: None,
+            before,
             approving_session: None,
         })?;
         Ok(card)
@@ -809,6 +873,19 @@ impl Authority {
             _ => None,
         }
     }
+}
+
+fn chair_question(l: Locale, card: &Card, shown: &Expected) -> String {
+    let subject = format!("{} ({} @ {})", card.senator, card.session_id, card.machine);
+    let name = &card.committees[0];
+    let current = match &shown.chair {
+        Some(chair) => l.pick(format!("接替 {chair}"), format!("replaces {chair}")),
+        None => l.pick("目前无主席", "no chair now").to_owned(),
+    };
+    l.pick(
+        format!("允许 {subject} 担任 {name} 的主席吗？（{current}）"),
+        format!("Allow {subject} to chair {name}? ({current})"),
+    )
 }
 
 fn quote(s: &str) -> String {

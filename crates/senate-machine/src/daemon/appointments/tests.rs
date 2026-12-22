@@ -127,26 +127,30 @@ pub(in crate::daemon) fn enable_fake(front: &Front) {
 }
 
 fn session(s: &Shared, id: &str, agent: &str) -> Caller {
-    let row = s
-        .store
-        .upsert_session(&SessionUpsert {
-            session_id: id.into(),
-            cwd: s.home.clone(),
-            git_root: None,
-            branch: None,
-            inferred_committee: None,
-            socket: None,
-            token: None,
-            claude_pid: None,
-            transcript_path: None,
-            ancestor_pids: vec![],
-            runtime: Runtime::Claude,
-            agent: agent.parse().unwrap(),
-            agent_source: crate::agent::AgentSource::Session,
-        })
-        .unwrap();
+    let row = s.store.upsert_session(&registration(s, id, agent)).unwrap();
+    identity(s, row)
+}
+fn registration(s: &Shared, id: &str, agent: &str) -> SessionUpsert {
+    SessionUpsert {
+        session_id: id.into(),
+        cwd: s.home.clone(),
+        git_root: None,
+        branch: None,
+        inferred_committee: None,
+        socket: None,
+        token: None,
+        claude_pid: None,
+        transcript_path: None,
+        ancestor_pids: vec![],
+        runtime: Runtime::Claude,
+        agent: agent.parse().unwrap(),
+        agent_source: crate::agent::AgentSource::Session,
+    }
+}
+fn identity(s: &Shared, row: crate::session::Session) -> Caller {
+    let id = row.session_id;
     Caller::Session(Identity {
-        id: id.into(),
+        id,
         incarnation: row.incarnation,
         senator: row.agent,
         machine: s.machines.local().into(),
@@ -279,6 +283,9 @@ async fn expiry_races_an_answer_and_a_reused_session_cannot_inherit_an_open_requ
         .set_session_state("run", SessionState::Ended)
         .unwrap();
     assert!(!s.appointment_call(who, ask()).await.ok);
+    // A real end is observed by the sweep. Process replacement alone
+    // no longer proves a session ended.
+    s.recover_appointments().await.unwrap();
     session(&s, "run", "worker");
     assert_eq!(
         one(&s, &person, answer(&c, true)).await.state,
@@ -553,4 +560,118 @@ async fn recovery_stops_when_the_agent_has_been_removed_from_the_roster() {
     lock(&fake.0).unseated = false;
     s.recover_appointments().await.unwrap();
     assert!(lock(&fake.0).applied.is_empty());
+}
+
+#[tokio::test]
+async fn refusal_survives_a_new_process() {
+    let dir = tempfile::tempdir().unwrap();
+    let (s, who) = setup(&dir, Fake::default()).await;
+    let c = one(&s, &who, ask()).await;
+    one(&s, &Caller::Person(true), answer(&c, false)).await;
+    s.store
+        .set_session_state("run", SessionState::Ended)
+        .unwrap();
+    let resumed = session(&s, "run", "worker");
+    assert!(!s.appointment_call(resumed, ask()).await.ok);
+}
+
+#[tokio::test]
+async fn appointment_while_paused_or_restarting() {
+    for state in [SessionState::Stale, SessionState::Ended] {
+        let dir = tempfile::tempdir().unwrap();
+        let fake = Fake::default();
+        let (s, who) = setup(&dir, fake.clone()).await;
+        let c = one(&s, &who, ask()).await;
+        if state == SessionState::Ended {
+            s.store
+                .mark_paused(&c.senator, &c.committees[0], Utc::now(), None)
+                .unwrap();
+        }
+        s.store.set_session_state("run", state).unwrap();
+        s.recover_appointments().await.unwrap();
+        assert_eq!(
+            one(&s, &Caller::Person(true), answer(&c, true)).await.state,
+            State::Applied
+        );
+        assert_eq!(lock(&fake.0).applied, [c.id]);
+    }
+}
+
+#[tokio::test]
+async fn chair_change_since_display_invalidates_approval() {
+    let dir = tempfile::tempdir().unwrap();
+    let fake = Fake::default();
+    let (s, who) = setup(&dir, fake.clone()).await;
+    let replace = |name: &str| {
+        lock(&fake.0).changes.push((
+            EventId::new(),
+            Change {
+                senator: Some(name.parse().unwrap()),
+                by: "alice".parse().unwrap(),
+                committees: names(&["senate"]),
+            },
+        ))
+    };
+    replace("previous");
+    let c = one(&s, &who, chair()).await;
+    replace("successor");
+    let result = one(&s, &Caller::Person(true), answer(&c, true)).await;
+    assert_eq!(result.state, State::Superseded);
+    assert!(c.question.contains("replaces previous"));
+    assert!(result.question.contains("successor"));
+    assert!(result.decided_by.is_none());
+    assert!(lock(&fake.0).applied.is_empty());
+}
+
+#[tokio::test]
+async fn sleeping_host_can_receive_an_appointment_and_wake_with_the_same_request() {
+    for wake in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let fake = Fake::default();
+        let (s, _) = setup(&dir, fake.clone()).await;
+        let register = |host: &EventId| {
+            s.store
+                .register_hosted_session(
+                    &registration(&s, "rest", "child"),
+                    host,
+                    &"senate".parse().unwrap(),
+                    crate::state::HostedRegistration {
+                        cursor: None,
+                        model: &ipc::HostedModel::default(),
+                        review_mode: None,
+                        private_codex: false,
+                        project: Default::default(),
+                    },
+                )
+                .unwrap()
+        };
+        let host = EventId::new();
+        let row = register(&host);
+        let who = identity(&s, row.clone());
+        let card = one(&s, &who, ask()).await;
+        assert!(s.store.begin_hibernation(&row, &host).unwrap());
+        let paused = s.store.paused(&row.agent).unwrap().unwrap();
+        s.store
+            .set_session_state("rest", SessionState::Ended)
+            .unwrap();
+        assert!(
+            s.store
+                .transition_sleep(&paused, Some(ipc::Hibernation::Hibernated))
+                .unwrap()
+        );
+        s.recover_appointments().await.unwrap();
+        if wake {
+            let resumed = register(&EventId::new());
+            assert_ne!(row.incarnation, resumed.incarnation);
+            assert_eq!(one(&s, &identity(&s, resumed), ask()).await, card);
+        }
+        assert!(!s.appointment_call(who, ask()).await.ok);
+        assert_eq!(
+            one(&s, &Caller::Person(true), answer(&card, true))
+                .await
+                .state,
+            State::Applied
+        );
+        assert_eq!(lock(&fake.0).applied, [card.id]);
+    }
 }

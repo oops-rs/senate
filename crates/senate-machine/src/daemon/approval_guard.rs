@@ -1324,7 +1324,7 @@ impl Front {
         }
         let mut reason = crate::app_confirmation::request_reason(&request, &requester, locale);
         if let Request::AppointmentDesk { decision } = &request {
-            reason = match self.primary().appointment_reason(decision) {
+            reason = match self.appointment_reason(decision).await {
                 Ok(reason) => format!("{reason} — {requester}"),
                 Err(error) => return Reply::err(error),
             };

@@ -98,8 +98,12 @@ impl Hub {
 
     /// A control plane whose Senate server is `local`.
     async fn start_with(local: Option<crate::client::LocalTransport>) -> Self {
+        Self::with_presence(local, true).await
+    }
+    async fn with_presence(local: Option<crate::client::LocalTransport>, checked: bool) -> Self {
         let dir = tempfile::tempdir().unwrap();
-        let front = test_front_with(&dir.path().join("home"), "studio", local).await;
+        let mut front = test_front_with(&dir.path().join("home"), "studio", local).await;
+        front.user_presence_auth = checked;
         let (service, listener) = Service::for_test(&dir.path().join("remote")).await.unwrap();
         assert!(front.remote.set(service.clone()).is_ok());
         let front = Arc::new(front);
@@ -4272,4 +4276,92 @@ async fn appointment_on_a_node_uses_its_own_authenticated_session_and_only_the_h
         codes::MACHINE_OFFLINE
     );
     assert!(!laptop.primary().store.has_appointment_table());
+}
+
+#[tokio::test]
+async fn appointment_node_person_preserves_presence() {
+    use super::super::appointments::tests::{ask, enable_fake};
+    use ipc::{AppointmentActor, AppointmentCard, AppointmentDecision as D};
+    senate_keystore::keychain::use_fake();
+    for checked in [true, false] {
+        let hub = Hub::with_presence(None, checked).await;
+        enable_fake(&hub.front);
+        let dir = tempfile::tempdir().unwrap();
+        let (laptop, link, _stop) = node_daemon(&hub, dir.path()).await;
+        enable_fake(&laptop);
+        hub.until("online", |h| h.front.machines().online("laptop"))
+            .await;
+        until_linked(&link, true).await;
+        local_session(&laptop, "run");
+        let incarnation = laptop
+            .primary()
+            .store
+            .session("run")
+            .unwrap()
+            .unwrap()
+            .incarnation;
+        let reply = link
+            .call(
+                &Request::AppointmentRelay {
+                    session_id: "run".into(),
+                    incarnation,
+                    action: ask(),
+                },
+                true,
+            )
+            .await;
+        let c = serde_json::from_value::<Vec<AppointmentCard>>(reply.result.unwrap())
+            .unwrap()
+            .remove(0);
+        let mut person = test_front_with(&dir.path().join("person"), "laptop", None).await;
+        person.user_presence_auth = checked;
+        person.hub = Some(link.clone());
+        enable_fake(&person);
+        let desk = |origin, decision| {
+            approval_guard::VERIFIED_ORIGIN.scope(origin, person.appointment_desk(decision))
+        };
+        let approve = D::Approve { id: c.id.clone() };
+        assert!(!desk("session", approve.clone()).await.ok);
+        assert!(
+            !link
+                .call(
+                    &Request::AppointmentDesk {
+                        decision: approve.clone()
+                    },
+                    true
+                )
+                .await
+                .ok
+        );
+        #[cfg(target_os = "macos")]
+        assert!(
+            person
+                .appointment_reason(&approve)
+                .await
+                .unwrap()
+                .contains(&c.question)
+        );
+        if checked {
+            let req = Request::AppointmentDesk {
+                decision: approve.clone(),
+            };
+            assert!(!USER_VERIFIED.scope(false, link.call(&req, false)).await.ok);
+        }
+        let list = desk("person-terminal", D::List).await;
+        assert!(list.ok, "{:?}", list.error);
+        assert_eq!(
+            serde_json::from_value::<Vec<AppointmentCard>>(list.result.unwrap()).unwrap(),
+            [c]
+        );
+        let result = desk("app", approve).await;
+        assert!(result.ok, "{:?}", result.error);
+        let card = serde_json::from_value::<Vec<AppointmentCard>>(result.result.unwrap())
+            .unwrap()
+            .remove(0);
+        assert_eq!(card.state, ipc::AppointmentState::Applied);
+        assert!(
+            matches!(card.decided_by,Some(AppointmentActor::Person{presence_checked,..}) if presence_checked==checked)
+        );
+        assert!(!person.primary().store.has_appointment_table());
+    }
 }
