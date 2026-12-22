@@ -287,6 +287,7 @@ pub(crate) const SESSION_DROP_SETTLE: Duration = Duration::from_secs(120);
 
 /// Error codes.
 pub mod codes {
+    pub const WORK_UNKNOWN: &str = "work_unknown";
     pub const VIEWER_HOST_UNREACHABLE: &str = "viewer_host_unreachable";
     /// The request was malformed or its arguments invalid.
     pub const BAD_REQUEST: &str = "bad_request";
@@ -5313,9 +5314,19 @@ impl IpcClient {
         request: &Request,
         timeout: Duration,
     ) -> Result<T, ClientError> {
+        self.call_tracked(request, timeout, &mut false).await
+    }
+
+    async fn call_tracked<T: DeserializeOwned>(
+        &mut self,
+        request: &Request,
+        timeout: Duration,
+        written: &mut bool,
+    ) -> Result<T, ClientError> {
         let exchange = async {
             let line = request_line(&self.socket, request).await?;
             self.writer.write_all(&line).await?;
+            *written = true;
             self.read_reply().await
         };
         tokio::time::timeout(timeout, exchange)
@@ -5596,6 +5607,36 @@ pub async fn request<T: DeserializeOwned>(
         .await?
         .call(request, timeout)
         .await
+}
+
+/// Send keyed work once. The daemon cannot dispatch a partial frame.
+/// A missing reply is ambiguous only after the complete request was written.
+pub async fn request_work(
+    path: &Path,
+    request: &Request,
+    timeout: Duration,
+    locale: Locale,
+) -> Result<Posted, ClientError> {
+    let mut client = IpcClient::connect(path, Duration::from_secs(1)).await?;
+    let mut written = false;
+    match client.call_tracked(request, timeout, &mut written).await {
+        Err(ClientError::Remote(e))
+            if e.code == codes::BAD_REQUEST
+                && e.message == "unreadable request: invalid type: map, expected a string" =>
+        {
+            Err(ClientError::Remote(IpcError::bad_request(locale.pick(
+                "此 daemon 不支持幂等键。请先升级 daemon。",
+                "This daemon does not support the idempotency key. Upgrade the daemon first.",
+            ))))
+        }
+        Err(ClientError::Timeout | ClientError::Io(_) | ClientError::Protocol(_)) if written => {
+            Err(ClientError::Remote(IpcError::new(
+                codes::WORK_UNKNOWN,
+                work_unknown(locale),
+            )))
+        }
+        other => other,
+    }
 }
 
 /// A fresh ID for one spawn action, with its creation time for expiration.

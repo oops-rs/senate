@@ -2032,7 +2032,7 @@ async fn keyed_work_survives_lost_reply_restart_concurrency_and_reset() {
     ];
     h.server.state.inner.lock().unwrap().lose_work_ack = true;
     let lost = senate(&h, &args, None, None).await;
-    assert!(lost.status.success(), "{}", err(&lost));
+    assert_eq!(lost.status.code(), Some(6), "{} {}", out(&lost), err(&lost));
     assert!(out(&lost).contains("same key"), "{}", out(&lost));
     let original = last(&h);
     h.stop().await;
@@ -2205,4 +2205,136 @@ async fn keyed_work_is_scoped_to_authenticated_person_and_senate() {
     assert_eq!(events[1].from, person("bob"));
     assert_ne!(events[0].id, events[1].id);
     assert_ne!(events[0].id, last(&other).id);
+}
+
+const KEYED: &[&str] = &[
+    "ask",
+    "--work",
+    "speaker",
+    "check",
+    "--committee",
+    "refund-v2",
+    "--idempotency-key",
+    "review",
+    "--json",
+];
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn keyed_work_no_daemon_is_unreachable() {
+    let h = Harness::new().await;
+    let o = senate(&h, KEYED, None, None).await;
+    assert_eq!(o.status.code(), Some(4), "{} {}", out(&o), err(&o));
+    assert!(o.stdout.is_empty());
+}
+
+// Stop at a known boundary. No work frame can have reached the daemon
+// during Ping or if the listener disappears before the Send connection.
+enum WorkBoundary {
+    WhoTimeout,
+    Connect,
+    LostReply,
+    LegacyRefusal,
+}
+
+async fn keyed_work_boundary(stage: WorkBoundary) -> Output {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::UnixListener;
+    let h = Harness::new().await;
+    let listener = UnixListener::bind(h.socket()).unwrap();
+    let fixture = async {
+        let read = |stream| async move {
+            let mut reader = BufReader::new(stream);
+            let mut line = String::new();
+            reader.read_line(&mut line).await.unwrap();
+            (reader.into_inner(), line)
+        };
+        let (mut caller, line) = read(listener.accept().await.unwrap().0).await;
+        assert!(line.contains("caller_session"), "{line}");
+        caller
+            .write_all(b"{\"ok\":true,\"result\":null}\n")
+            .await
+            .unwrap();
+        let (mut ping, line) = read(listener.accept().await.unwrap().0).await;
+        assert!(line.contains("\"ping\""), "{line}");
+        if matches!(stage, WorkBoundary::WhoTimeout) {
+            use tokio::io::AsyncReadExt;
+            assert_eq!(ping.read(&mut [0]).await.unwrap(), 0);
+            return;
+        }
+        let pong = concat!(r#"{"ok":true,"result":{"protocol":1,"pid":1,"person":"alice","locale":"en","version":"0.40.1"}}"#, "\n").as_bytes();
+        if matches!(stage, WorkBoundary::Connect) {
+            drop(listener);
+            ping.write_all(pong).await.unwrap();
+            return;
+        }
+        ping.write_all(pong).await.unwrap();
+        let (mut work, line) = read(listener.accept().await.unwrap().0).await;
+        assert!(line.contains("\"say\""), "{line}");
+        if matches!(stage, WorkBoundary::LegacyRefusal) {
+            // Captured from the unmodified 0.40.1 daemon at 82003243.
+            let refusal = serde_json::json!({"ok":false,"error":{
+                "code":"bad_request",
+                "message":"unreadable request: invalid type: map, expected a string"
+            }});
+            work.write_all(format!("{refusal}\n").as_bytes())
+                .await
+                .unwrap();
+        }
+    };
+    let (o, ()) = tokio::time::timeout(Duration::from_secs(35), async {
+        tokio::join!(senate(&h, KEYED, None, None), fixture)
+    })
+    .await
+    .unwrap();
+    o
+}
+
+#[tokio::test]
+async fn keyed_work_who_timeout_is_unreachable() {
+    let o = keyed_work_boundary(WorkBoundary::WhoTimeout).await;
+    assert_eq!(o.status.code(), Some(4), "{} {}", out(&o), err(&o));
+    assert!(o.stdout.is_empty());
+}
+
+#[tokio::test]
+async fn keyed_work_send_connect_is_unreachable() {
+    let o = keyed_work_boundary(WorkBoundary::Connect).await;
+    assert_eq!(o.status.code(), Some(4), "{} {}", out(&o), err(&o));
+    assert!(o.stdout.is_empty());
+}
+
+#[tokio::test]
+async fn keyed_work_closed_after_send_is_unknown() {
+    let o = keyed_work_boundary(WorkBoundary::LostReply).await;
+    assert_eq!(o.status.code(), Some(6), "{} {}", out(&o), err(&o));
+    assert_eq!(
+        serde_json::from_slice::<Value>(&o.stdout).unwrap()["state"],
+        "unknown"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn keyed_work_limits_characters_before_append() {
+    let h = machine(false).await;
+    for key in ["x\n", "\u{7f}", &"界".repeat(129)] {
+        let mut args = KEYED.to_vec();
+        let position = args.iter().position(|arg| *arg == "review").unwrap();
+        args[position] = key;
+        let o = senate(&h, &args, None, None).await;
+        assert_eq!(o.status.code(), Some(2), "{} {}", out(&o), err(&o));
+        assert!(err(&o).contains("128"), "{}", err(&o));
+    }
+    assert!(h.server.events("refund-v2").is_empty());
+}
+
+#[tokio::test]
+async fn keyed_work_legacy_refusal_is_definitive() {
+    let o = keyed_work_boundary(WorkBoundary::LegacyRefusal).await;
+    assert_eq!(o.status.code(), Some(2), "{} {}", out(&o), err(&o));
+    assert!(o.stdout.is_empty());
+    assert!(
+        err(&o).contains("does not support the idempotency key"),
+        "{}",
+        err(&o)
+    );
 }

@@ -35,7 +35,8 @@ Assign work with `senate ask --work codex "Review this change" --wait`. Use `sen
 senate ask --work --committee refund --idempotency-key review-43 codex "Review this change" --wait --json
 ```
 
-Choose a new nonempty key for each new request. If creation is unknown, repeat
+Choose a new nonblank key for each new request. Keys contain 1 to 128 Unicode
+characters with no control characters. If creation is unknown, repeat
 the same command with the same key, including the same input bytes for stdin.
 Keep the Senate, log epoch, authenticated person, sending identity and source
 committee fixed. A different scope starts a separate request. The CLI requires
@@ -49,7 +50,19 @@ own `attempt_id`. Keyed requests omit the session's default branch. Supply
 `refs.branch` explicitly if needed. A changed effective target, text, root
 thread or code reference conflicts. A retry rechecks current authority.
 The key never grants permission. Older daemons cannot decode a keyed ID.
-Never drop the key to recover from an error.
+Upgrade a daemon that refuses the key. If the connection repeatedly closes
+without a readable reply, check daemon support and the original thread before
+retrying again. Never drop the key to recover from an error.
+
+If the sending session ended or lost permission, do not retry as another
+identity. From a person terminal with read access, run
+`senate inbox --all --committee refund` and match the original sender,
+recipient and request text. Open the recorded seq with
+`senate thread show <seq> --committee refund`. If the thread is absent
+from your inbox, an authorized session can use MCP `search` on the source
+committee with distinctive words from the request. If you no longer have
+read access, ask the chair to verify the original thread before sending
+anything else. The key itself is not searchable in the log.
 
 The creation receipt reports the committee and seq. It leaves later stages
 unknown. Delivery means the runtime took the message, take-up means the
@@ -66,9 +79,22 @@ An answer alone does not establish acceptance.
 * With `--wait --json` the early receipt is one JSON line on stderr. A completed
   wait prints the original single `{"posted": …, "answer": …}` object on stdout.
   A wait timeout leaves the recorded request intact.
-* Unknown creation returns success with `{"state":"unknown","message":…}`
-  on JSON stdout. A definitive refusal or conflict returns an error.
+* Unknown creation exits with code 6 and prints `{"state":"unknown","message":…}`
+  on JSON stdout. MCP returns text beginning with `UNKNOWN `. Repeat the
+  same command with the same key. A definitive refusal or conflict returns an error.
   Unkeyed commands retain their existing output and create fresh requests.
+
+### CLI exit codes
+
+| Code | Meaning |
+| --- | --- |
+| 0 | Command completed |
+| 1 | Other error, including a wait timeout after creation |
+| 2 | Invalid arguments |
+| 3 | Missing or ambiguous selection |
+| 4 | Daemon unreachable or stopped answering, including before a keyed send |
+| 5 | Authorization refused |
+| 6 | Keyed creation unknown. Repeat the same command with the same key |
 
 ### Routing
 

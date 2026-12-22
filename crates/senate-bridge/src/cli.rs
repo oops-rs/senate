@@ -435,8 +435,8 @@ stdin.")]
         #[arg(long, conflicts_with = "note", help = cli_help::locale().pick("分派工作。", "Assign work."))]
         work: bool,
         #[arg(long, requires_all = ["work", "committee"], help = cli_help::locale().pick(
-            "指定 --committee 和明确收件人。未知时原命令同键重试。创建不代表投递、接手或请求人验收。",
-            "Use --committee and an explicit recipient. If unknown, repeat the same command and key. Creation does not confirm delivery, take-up or requester acceptance."))]
+            "指定 --committee 和明确收件人。键须为 1 至 128 个字符，不含控制字符。创建未知（退出码 6）时原命令同键重试。创建不代表投递、接手或请求人验收。",
+            "Use --committee, an explicit recipient and a nonblank key of 1 to 128 characters without controls. If creation is unknown (exit 6), repeat the same command and key. Creation does not confirm delivery, take-up or requester acceptance."))]
         idempotency_key: Option<String>,
         #[arg(long, conflicts_with = "wait", help = cli_help::locale().pick("留下无需回复的便笺。", "Leave a note without requesting an answer."))]
         note: bool,
@@ -1257,8 +1257,7 @@ pub fn main() -> ExitCode {
     match run_cli(cli, output) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
-            // The program `terminal wait` waited on said how it ended: that
-            // is the answer, already printed.
+            // The command already printed the outcome.
             if let Some(ProgramExit(code)) = e.downcast_ref::<ProgramExit>() {
                 return ExitCode::from(*code);
             }
@@ -1284,6 +1283,8 @@ pub(crate) enum Status {
     /// Refused at an authorization boundary: only a person may do it, or
     /// only a chair, or the person declined a confirmation.
     Refused = 5,
+    /// Work creation is unknown. Repeat the identical command and key.
+    Unknown = 6,
 }
 
 impl Status {
@@ -1348,8 +1349,7 @@ impl Classified {
     }
 }
 
-/// `senate terminal wait` mirrors the waited program's exit status: exit
-/// with this, printing nothing more.
+/// The command already printed its result. Exit without another diagnostic.
 #[derive(Debug, thiserror::Error)]
 #[error("the program exited with status {0}")]
 pub(crate) struct ProgramExit(pub(crate) u8);
@@ -1433,10 +1433,11 @@ mod exit_tests {
                 Status::Usage,
                 Status::NotFound,
                 Status::Unreachable,
-                Status::Refused
+                Status::Refused,
+                Status::Unknown
             ]
             .map(|status| status as u8),
-            [1, 2, 3, 4, 5],
+            [1, 2, 3, 4, 5, 6],
             "the numbers are a contract"
         );
     }

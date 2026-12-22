@@ -321,15 +321,19 @@ pub(super) fn speak_new(
         let mut sent =
             match speak::send_as(&socket, caller.as_ref(), committee, kind, &to, text, key).await {
                 Ok(sent) => sent,
-                Err(e) if keyed && e.is::<ipc::ClientError>() => {
+                Err(e)
+                    if matches!(
+                        e.downcast_ref::<ipc::ClientError>(),
+                        Some(ipc::ClientError::Remote(r)) if r.code == ipc::codes::WORK_UNKNOWN
+                    ) =>
+                {
                     let message = ipc::work_unknown(cli_locale());
                     if json {
-                        return print_json(
-                            &serde_json::json!({"state":"unknown","message":message}),
-                        );
+                        print_json(&serde_json::json!({"state":"unknown","message":message}))?;
+                    } else {
+                        output.print(message);
                     }
-                    output.print(message);
-                    return Ok(());
+                    return Err(ProgramExit(Status::Unknown as u8).into());
                 }
                 Err(e) => return Err(e),
             };

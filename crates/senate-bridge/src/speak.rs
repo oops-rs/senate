@@ -538,6 +538,7 @@ pub(crate) async fn send_as(
         None => (Vec::new(), Some(wrote.clone())),
     };
     let session = caller.map(|c| c.selector()).unwrap_or_default();
+    let keyed = key.is_some();
     let id = Some(ipc::MessageId::new_work(key, Some(committee.clone())));
     let request = if let Some(caller) = caller {
         anyhow::ensure!(
@@ -569,10 +570,13 @@ pub(crate) async fn send_as(
             id,
         }
     };
-    let posted: Posted = call(socket, &request).await.map_err(|e| match e {
-        ClientError::Remote(ref r) if r.code != "work_unknown" => refusal(e, locale),
-        e => anyhow::Error::new(e),
-    })?;
+    let posted: Posted = if keyed {
+        ipc::request_work(socket, &request, Duration::from_secs(20), locale).await?
+    } else {
+        call(socket, &request)
+            .await
+            .map_err(|e| refusal(e, locale))?
+    };
     Ok(Sent {
         kind,
         wrote,

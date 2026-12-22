@@ -308,8 +308,9 @@ fn filing_next(result: &ipc::FilingResult, attempt: &str, locale: Locale) -> Str
 #[schemars(crate = "rmcp::schemars")]
 pub struct AskParams {
     /// With request=true and an explicit target, repeat identical arguments
-    /// with the same key after an unknown result. Creation does not confirm
-    /// delivery, take-up or requester acceptance. Delegation uses attempt_id.
+    /// with the same key (1 to 128 characters, no controls) after UNKNOWN.
+    /// Creation does not confirm delivery, take-up or requester acceptance.
+    /// Delegation uses attempt_id.
     #[serde(default)]
     pub idempotency_key: Option<String>,
     /// Chair only: use the budget of a root request to you that your person
@@ -2651,10 +2652,14 @@ impl SenateMcp {
                     thread: p.thread.map(Seq),
                 },
             };
-            return match self.call::<Posted>(&request).await {
+            return match ipc::request_work(&self.daemon_socket, &request, self.call_timeout, l)
+                .await
+            {
                 Ok(posted) => Ok(ipc::work_created(&posted, l)),
-                Err(ipc::ClientError::Remote(e)) if e.code != "work_unknown" => Err(e.message),
-                Err(_) => Ok(ipc::work_unknown(l).into()),
+                Err(ClientError::Remote(e)) if e.code == ipc::codes::WORK_UNKNOWN => {
+                    Ok(format!("UNKNOWN {}", ipc::work_unknown(l)))
+                }
+                Err(e) => Err(describe(e, l)),
             };
         }
         if let Some(thread) = p.thread {

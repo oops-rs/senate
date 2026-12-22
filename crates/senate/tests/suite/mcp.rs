@@ -3238,6 +3238,12 @@ async fn keyed_work_mcp_binds_thread_and_refs_without_checkout_defaults() {
         .unwrap();
     let mut mcp = McpClient::start(h.socket(), selector("m1")).await;
     let args = json!({"to":"copilot","body":"check","request":true,"idempotency_key":"review"});
+    h.server.state.inner.lock().unwrap().lose_work_ack = true;
+    let (err, text) = mcp.call("ask", args.clone()).await;
+    assert!(
+        !err && text.starts_with("UNKNOWN ") && text.contains("same key"),
+        "{text}"
+    );
     for _ in 0..2 {
         let (err, text) = mcp.call("ask", args.clone()).await;
         assert!(!err && text.contains("seq 1"), "{text}");
