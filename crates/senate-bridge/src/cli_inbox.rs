@@ -629,11 +629,8 @@ fn inbox_supports_unified_filters_and_close_subcommand() {
 fn appointments_unavailable(error: &anyhow::Error) -> bool {
     matches!(error.downcast_ref::<ipc::ClientError>(), Some(ipc::ClientError::Remote(err))
         if err.code == ipc::APPOINTMENTS_OFF
-            || (err.code == ipc::codes::BAD_REQUEST && (
-                err.message.starts_with("unreadable request: unknown variant `appointment_desk`")
-                // The pre-rollout daemon knew the operation but had no
-                // dedicated error code for the disabled implementation.
-                || matches!(err.message.as_str(), "此版本暂不支持申请任命。" | "Appointment requests are not available in this version."))))
+            || (err.code == ipc::codes::BAD_REQUEST
+                && err.message.starts_with("unreadable request: unknown variant `appointment_desk`")))
 }
 
 #[test]
@@ -643,12 +640,6 @@ fn appointment_inbox_omits_only_disabled_or_unknown_operations() {
             msg.to_owned(),
         )))
     };
-    for message in [
-        "此版本暂不支持申请任命。",
-        "Appointment requests are not available in this version.",
-    ] {
-        assert!(appointments_unavailable(&remote(message)));
-    }
     let op = Request::AppointmentDesk {
         decision: ipc::AppointmentDecision::List,
     }
