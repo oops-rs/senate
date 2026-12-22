@@ -8,6 +8,8 @@ repository.workspace = true
 description = "HTTP/SSE and loopback transports for the SINS coordination engine."
 
 [features]
+# In-process fixtures for machine tests.
+test-support = ["sins/fixture"]
 default = ["http"]
 # The HTTP/SSE transport: the API bridges call, its listener, and the
 # observer cards. Without it the server starts only embedded

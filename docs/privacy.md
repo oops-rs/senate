@@ -259,3 +259,20 @@ sessions and compute node connections. Readers declare support for appointed
 requests. Node API connections use protocol 14 for this capability. The
 review and worker bindings stay in local state. The committee log records
 appointments, assignment terms and prompt answers. No new endpoint is used.
+
+### Chair requests
+
+The configured Senate server receives the request through the existing
+authenticated event path. A direct request records a receipt on the sending
+committee and a copy including its text and origin on the receiving committee.
+The daemon reads delivery, acceptance and lapse information for thread
+numbers using `POST /v1/committees/{committee}/handoffs`. Keyed local requests
+to the chair send the log epoch and event ID to
+`POST /v1/committees/{committee}/handoffs/resolve`. Inbox and status
+send the cutoff time for recent decisions to
+`POST /v1/committees/{committee}/handoffs/inbox`. A decision sends
+the receiving thread number, chair identity and any refusal reason to
+`POST /v1/committees/{committee}/handoffs/decide`. Refusal closes the
+receiving copy and sends the reason back in the original thread. Both use the same
+committee access checks and configured connection, including the paired
+node relay. No additional service receives the request.

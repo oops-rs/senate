@@ -1913,7 +1913,7 @@ impl Shared {
             self.convention.as_ref(),
         );
 
-        let mut start_terminal = |cwd: &Path| {
+        let start_terminal = |cwd: &Path, attempt: Option<&mut SpawnAttempt>| {
             // A standing order's confined run gets no outbound credentials.
             let confined = self.confines_launch(cwd).then(|| self.empty_gh_config());
             host::start(
@@ -1930,7 +1930,7 @@ impl Shared {
                     }
                     // Codex crosses the creation boundary at thread/start.
                     if runtime != HostedRuntime::Codex
-                        && let Some(attempt) = attempt.as_deref_mut()
+                        && let Some(attempt) = attempt
                     {
                         attempt.begin_launch(&self.store)?;
                     }
@@ -1955,7 +1955,7 @@ impl Shared {
                 // A new agy names its conversation only once it runs: start
                 // it, then wait for verified conversation evidence.
                 let guard=self.check_appointment(&committee,appointment.as_ref()).await?;
-                let (child, errors) = start_terminal(&cwd)?;
+                let (child, errors) = start_terminal(&cwd, attempt.as_deref_mut())?;
                 let (ready, ack) = await_ready(child, errors).await?;
                 drop(guard);
                 process = Some(ready);
@@ -2010,7 +2010,7 @@ impl Shared {
             };
             if !unnamed {
                 let guard=self.check_appointment(&committee,appointment.as_ref()).await?;
-                let (child, errors) = start_terminal(&cwd)?;
+                let (child, errors) = start_terminal(&cwd, attempt.as_deref_mut())?;
                 let (ready, ack) = await_ready(child, errors).await?;
                 drop(guard);
                 process = Some(ready);
@@ -2124,8 +2124,8 @@ impl Shared {
             drop(epoch);
             drop(binding);
 
-            // The server's alias operation also records its owner. Make it
-            // the last fallible publication step, after the local transaction.
+            // Set the alias after the local transaction and before saving
+            // the publication receipt. The server also records its owner.
             // During the call, this launch stays hidden behind its gate.
             if let Some(alias) = &alias {
                 alias_may_have_landed = true;
@@ -2152,6 +2152,11 @@ impl Shared {
             }
                 Ok::<_, IpcError>(())
             }).await.map_err(|_| IpcError::new(codes::SERVER, "timed out publishing the hosted session"))??;
+            // Last fallible publication step. Until the receipt is durable
+            // the binding is provisional and a failure still rolls it back.
+            if let Some(attempt) = attempt {
+                attempt.bind_worker(&self.store, &reply)?;
+            }
             // The publication is committed. Losing the host at this point
             // is a liveness failure, not grounds to undo an acknowledged alias.
             // Clear any pause/wake fence before notifying delivery or releasing

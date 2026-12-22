@@ -2,6 +2,28 @@
 use crate::{CommitteeId, Name, SenatorName, Seq};
 pub use sins::api::*;
 
+/// Current SINS state and the chair's explicit refusal, when recorded.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct HandoffView {
+    #[serde(flatten)]
+    pub info: HandoffInfo,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refusal: Option<String>,
+}
+impl std::ops::Deref for HandoffView {
+    type Target = HandoffInfo;
+    fn deref(&self) -> &Self::Target {
+        &self.info
+    }
+}
+
+/// Ordinary tasks and the waiting or recently decided requests visible alongside them.
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+pub struct InboxPage {
+    pub threads: Vec<crate::ThreadSummary>,
+    pub handoffs: Vec<(Seq, HandoffView)>,
+}
+
 /// Set by the node relay. Presence can only restrict a request.
 pub const NODE_RELAY_HEADER: &str = "x-senate-node-relay";
 

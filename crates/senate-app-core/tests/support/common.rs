@@ -1006,6 +1006,7 @@ async fn serve(
 
 fn posted(thread: Seq) -> Posted {
     Posted {
+        handoff: None,
         committee: committee(),
         seq: Seq(200),
         to: Vec::new(),
@@ -1044,6 +1045,8 @@ fn handle(world: &Mutex<World>, events: &broadcast::Sender<WatchEvent>, request:
                 .cloned()
                 .collect();
             Reply::ok(&InboxReply {
+                awaiting_chair: Vec::new(),
+                handoffs: Vec::new(),
                 committee: c,
                 agents: vec![agent],
                 person: alice(),
@@ -1213,6 +1216,7 @@ fn handle(world: &Mutex<World>, events: &broadcast::Sender<WatchEvent>, request:
             && let Some(events) = w.execution.get(&thread.0) =>
         {
             Reply::ok(&ThreadReply {
+                handoff: None,
                 committee: c,
                 root: thread,
                 events: events.clone(),
@@ -1247,6 +1251,7 @@ fn handle(world: &Mutex<World>, events: &broadcast::Sender<WatchEvent>, request:
             ..
         } if let Some(event) = w.desk_sources.get(&(c.clone(), thread)) => {
             Reply::ok(&ThreadReply {
+                handoff: None,
                 committee: c,
                 root: thread,
                 events: vec![event.clone()],
@@ -1262,6 +1267,7 @@ fn handle(world: &Mutex<World>, events: &broadcast::Sender<WatchEvent>, request:
             .find(|t| t.root == thread && w.committee_of(t.root) == c)
         {
             Some(t) => Reply::ok(&ThreadReply {
+                handoff: None,
                 committee: c,
                 root: t.root,
                 events: match w.long.get(&t.root.0) {
@@ -1285,6 +1291,7 @@ fn handle(world: &Mutex<World>, events: &broadcast::Sender<WatchEvent>, request:
                     e.committee = c.clone();
                 }
                 Reply::ok(&ThreadReply {
+                    handoff: None,
                     committee: c,
                     root: thread,
                     events,
@@ -1366,6 +1373,7 @@ fn handle(world: &Mutex<World>, events: &broadcast::Sender<WatchEvent>, request:
                 ));
             }
             Reply::ok(&Posted {
+                handoff: None,
                 committee: c,
                 seq: Seq(300),
                 to,

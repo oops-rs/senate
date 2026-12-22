@@ -1393,6 +1393,7 @@ macro_rules! request_selector {
             | Request::ChairDocket { session, .. }
             | Request::ChairLedger { session, .. }
             | Request::ChairPrompt { session, .. }
+            | Request::ChairHandoff { session, .. }
             | Request::ChairRoute { session, .. }
             | Request::ChairCover { session, .. }
             | Request::SecretaryCover { session, .. }

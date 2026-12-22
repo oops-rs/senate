@@ -2902,6 +2902,13 @@ pub enum Request {
         committee: Option<CommitteeId>,
         senator: SenatorName,
     },
+    /// Decide a received request under the current appointment. A refusal requires a reason.
+    ChairHandoff {
+        session: SessionSelector,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        refusal: Option<String>,
+        seq: Seq,
+    },
     /// What awaits the chair of the session's committee.
     ChairDocket {
         session: SessionSelector,
@@ -3501,7 +3508,91 @@ pub fn work_unknown(l: Locale) -> &'static str {
     )
 }
 
+pub fn decided(posted: &Posted, seq: Seq, refused: bool, l: Locale) -> String {
+    if refused {
+        let c = &posted.committee;
+        return l.pick(format!("已拒绝 {c}#{seq}。"), format!("Refused {c}#{seq}."));
+    }
+    let c = &posted.committee;
+    l.pick(
+        format!("已接手 {c}#{seq}。"),
+        format!("Accepted {c}#{seq}."),
+    )
+}
+
+pub fn handoff_label(info: &senate_core::api::HandoffView, l: Locale) -> String {
+    use senate_core::{HandoffBasis as Basis, HandoffLapse as Lapse};
+    let via = match &info.handoff.basis {
+        Basis::Secretary { secretary, .. } => l.pick(
+            format!("秘书 {secretary}"),
+            format!("secretary {secretary}"),
+        ),
+        Basis::Joint { name } => format!("Joint {name}"),
+        _ => l.pick("直接", "direct").to_string(),
+    };
+    let state = if let Some(reason) = &info.refusal {
+        let reason = crate::format::one_line(reason);
+        l.pick(format!("已拒绝（{reason}）"), format!("refused ({reason})"))
+    } else if let Some(reason) = &info.lapsed {
+        let zh = match reason {
+            Lapse::ChairReplaced => "主席已换任",
+            Lapse::SecretaryRemoved => "秘书已不再管辖该委员会",
+            Lapse::JointEnded => "Joint 已结束",
+            Lapse::Closed => "线程已关闭",
+            Lapse::Archived => "委员会已归档",
+            Lapse::Private => "委员会为私有",
+            Lapse::Ineligible => "主席无权接手",
+            Lapse::SwitchedOff => "任命权限已关闭",
+            _ => "任命已失效",
+        };
+        l.pick(format!("已失效（{zh}）"), format!("lapsed ({reason})"))
+    } else if !info.delivered {
+        l.pick(
+            "未送达，请用原 ID 重试",
+            "undelivered, retry with the same ID",
+        )
+        .to_string()
+    } else if info.accepted.is_some() {
+        l.pick("已送达，已接手", "delivered, accepted").to_string()
+    } else {
+        l.pick("已送达，等待主席接手", "delivered, waiting for the chair")
+            .to_string()
+    };
+    let chair = &info.chair;
+    l.pick(
+        format!("直达主席 {chair}（{via}） · {state}"),
+        format!("direct to chair {chair} via {via} · {state}"),
+    )
+}
+
+impl ChairStatus {
+    pub fn handoff_lines(&self, l: Locale) -> String {
+        self.handoffs
+            .iter()
+            .map(|(root, info)| {
+                format!("\n  {}#{root} · {}", self.committee, handoff_label(info, l))
+            })
+            .collect()
+    }
+}
+
 pub fn work_created(posted: &Posted, l: Locale) -> String {
+    if let Some(info) = &posted.handoff {
+        return format!(
+            "{}#{} · {}",
+            posted.committee,
+            posted.seq,
+            handoff_label(info, l)
+        );
+    }
+    if posted.to.contains(&Address::Speaker) && posted.intended.is_some() {
+        return format!(
+            "{}#{} · {}",
+            posted.committee,
+            posted.seq,
+            l.pick("已交议长", "sent to the Speaker")
+        );
+    }
     let c = &posted.committee;
     let n = posted.seq;
     l.pick(
@@ -3812,6 +3903,8 @@ pub struct ChairDocketReply {
 /// Current chair and active term for status. Omit both new fields when disabled.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChairStatus {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub handoffs: Vec<(Seq, senate_core::api::HandoffView)>,
     pub committee: CommitteeId,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub chair: Option<SenatorName>,
@@ -4030,6 +4123,8 @@ pub struct ConferencePosted {
 /// One thread's events, root first.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ThreadReply {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handoff: Option<senate_core::api::HandoffView>,
     pub committee: CommitteeId,
     pub root: Seq,
     pub events: Vec<Event>,
@@ -4333,6 +4428,11 @@ pub struct CheckpointReply {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct InboxReply {
+    /// Ordinary assignments whose original chair has yet to accept the handoff.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub awaiting_chair: Vec<Seq>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub handoffs: Vec<(Seq, senate_core::api::HandoffView)>,
     pub committee: CommitteeId,
     /// The agents whose inbox this is: the calling session's one.
     pub agents: Vec<SenatorName>,
@@ -4491,6 +4591,8 @@ pub enum TaskReceipt {
 /// An event the daemon appended on the agent's behalf.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Posted {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handoff: Option<Box<senate_core::api::HandoffView>>,
     pub committee: CommitteeId,
     pub seq: Seq,
     pub to: Vec<Address>,
@@ -5540,36 +5642,12 @@ pub(crate) const READER_FIELD: &str = ",\"reads_appointed_requests\":true}";
 /// A request the daemon only serves with a proof of its caller is not sent
 /// without one: the error says at which stage the proof failed.
 pub async fn request_line(socket: &Path, request: &Request) -> Result<Vec<u8>, ClientError> {
-    // Older personal requests use a strict, flattened schema.
-    request_line_with_reader(
-        socket,
-        request,
-        !matches!(
-            request,
-            Request::Personal(
-                PersonalRequest::View
-                    | PersonalRequest::Issue { .. }
-                    | PersonalRequest::Resume { .. }
-                    | PersonalRequest::Revoke { .. }
-            )
-        ),
-    )
-    .await
-}
-
-async fn request_line_with_reader(
-    socket: &Path,
-    request: &Request,
-    mark: bool,
-) -> Result<Vec<u8>, ClientError> {
     let mut body = serde_json::to_vec(request).map_err(|e| ClientError::Protocol(e.to_string()))?;
     // The proof covers the capability as well as the operation. Personal's
     // strict inner schema is decoded after removing this transport field.
     debug_assert_eq!(body.last(), Some(&b'}'));
-    if mark {
-        body.pop();
-        body.extend_from_slice(READER_FIELD.as_bytes());
-    }
+    body.pop();
+    body.extend_from_slice(READER_FIELD.as_bytes());
     let mut frame = Vec::new();
     #[cfg(feature = "fake-proofs")]
     if fake_proofs::on() {
@@ -5656,7 +5734,6 @@ pub mod fake_proofs {
 
 /// One connection to the daemon.
 pub struct IpcClient {
-    reader_required: bool,
     socket: PathBuf,
     reader: BufReader<OwnedReadHalf>,
     writer: OwnedWriteHalf,
@@ -5681,7 +5758,6 @@ impl IpcClient {
     pub(crate) fn from_stream(path: &Path, stream: crate::local::Stream) -> Self {
         let (r, w) = stream.into_split();
         Self {
-            reader_required: false,
             socket: path.to_path_buf(),
             reader: BufReader::new(r),
             writer: w,
@@ -5704,31 +5780,10 @@ impl IpcClient {
         written: &mut bool,
     ) -> Result<T, ClientError> {
         let exchange = async {
-            // Ordinary calls keep their original frame until this daemon
-            // asks for the reader capability. Enabling checks its own readers.
-            let marked = self.reader_required
-                || matches!(
-                    request,
-                    Request::Personal(PersonalRequest::EnableChairs { .. })
-                        | Request::Join { .. }
-                        | Request::JoinAs { .. }
-                );
-            let line = request_line_with_reader(&self.socket, request, marked).await?;
+            let line = request_line(&self.socket, request).await?;
             self.writer.write_all(&line).await?;
             *written = true;
-            let result = self.read_reply().await;
-            // Only the reader gate's pre-dispatch refusal is safe to retry.
-            if !marked
-                && matches!(&result,Err(ClientError::Remote(e)) if e.code==codes::BAD_REQUEST && e.message==OLD_CHAIR_READER)
-            {
-                *written = false;
-                self.reader_required = true;
-                let marked = request_line_with_reader(&self.socket, request, true).await?;
-                self.writer.write_all(&marked).await?;
-                *written = true;
-                return self.read_reply().await;
-            }
-            result
+            self.read_reply().await
         };
         let result = tokio::time::timeout(timeout, exchange)
             .await
@@ -6108,6 +6163,31 @@ pub fn new_spawn_attempt_id() -> String {
     uuid::Uuid::now_v7().to_string()
 }
 
+pub fn canonical_spawn_id(id: String) -> String {
+    uuid::Uuid::parse_str(&id)
+        .map(|v| v.to_string())
+        .unwrap_or(id)
+}
+
+impl IpcError {
+    pub(crate) fn with_spawn_attempt(mut self, id: &str) -> Self {
+        if self.code == "worker_waiting"
+            || matches!(
+                self.message.trim_start().as_bytes().first(),
+                Some(b'{' | b'[')
+            ) && serde_json::from_str::<serde_json::Value>(&self.message).is_ok()
+        {
+            return self;
+        }
+        if let Ok(id) = uuid::Uuid::parse_str(id)
+            && !self.message.contains(&id.to_string())
+        {
+            self.message.push_str(&format!(" (attempt_id: {id})"));
+        }
+        self
+    }
+}
+
 pub(crate) fn spawn_outcome_unknown(attempt_id: &str, detail: impl std::fmt::Display) -> IpcError {
     IpcError::new(
         codes::SPAWN_OUTCOME_UNKNOWN,
@@ -6127,6 +6207,14 @@ pub async fn request_spawn(
 ) -> Result<SpawnReply, ClientError> {
     let mut client = IpcClient::connect(path, Duration::from_secs(1)).await?;
     match client.call(request, timeout).await {
+        Err(ClientError::Remote(error))
+            if let Request::Spawn {
+                attempt_id: Some(id),
+                ..
+            } = request =>
+        {
+            Err(ClientError::Remote(error.with_spawn_attempt(id)))
+        }
         Err(error @ (ClientError::Timeout | ClientError::Io(_) | ClientError::Protocol(_)))
             if let Request::Spawn {
                 attempt_id: Some(id),
@@ -6671,6 +6759,7 @@ mod delegation_wire_tests {
     #[test]
     fn old_and_new_posted_read_each_other() {
         let new = Posted {
+            handoff: None,
             committee: "refund-v2".parse().unwrap(),
             seq: Seq(17),
             to: vec![Address::senator(&"worker".parse().unwrap())],

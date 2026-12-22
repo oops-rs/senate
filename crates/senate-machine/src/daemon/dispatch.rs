@@ -532,6 +532,7 @@ impl Shared {
             Request::ChairDocket { session } => wrap(on_heap(|| self.on_chair_docket(&session)).await),
             Request::ChairLedger { session } => wrap(on_heap(|| self.on_chair_ledger(&session)).await),
             Request::ChairPrompt {..} => Reply::err(IpcError::bad_request("Chair prompt requires a verified local session")),
+            Request::ChairHandoff {session,seq,refusal} => wrap(on_heap(|| self.on_chair_handoff(&session,seq,refusal.as_deref())).await),
             Request::ChairRoute {
                 session,
                 seq,

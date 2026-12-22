@@ -261,6 +261,29 @@ pub async fn collect_for(
             QueueCounts::default()
         };
     }
+    if let Some(roles) = view.roles.as_mut() {
+        use futures::{StreamExt, stream};
+        // One bounded round for all visible committees, even when disconnected.
+        let reads = stream::iter(roles.chairs.iter_mut().filter(|c| c.appointed_authority))
+            .for_each_concurrent(4, |chair| async move {
+                if let Ok(inbox) = ipc::request::<ipc::InboxReply>(
+                    &paths.socket(),
+                    &Request::Inbox {
+                        session: Default::default(),
+                        committee: Some(chair.committee.clone()),
+                        agent: None,
+                        all: false,
+                    },
+                    Duration::from_millis(500),
+                    Duration::from_secs(2),
+                )
+                .await
+                {
+                    chair.handoffs = inbox.handoffs;
+                }
+            });
+        let _ = tokio::time::timeout(Duration::from_secs(2), reads).await;
+    }
     Ok(view)
 }
 
@@ -941,6 +964,7 @@ fn chairs_line(chairs: &[crate::ipc::ChairStatus], l: Locale) -> String {
                     format!(
                         " · {}",
                         crate::ipc::term_description(c.appointment.as_ref(), l)
+                            + &c.handoff_lines(l)
                     )
                 } else {
                     String::new()

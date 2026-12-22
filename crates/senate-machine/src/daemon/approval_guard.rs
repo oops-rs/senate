@@ -575,6 +575,7 @@ pub(crate) fn request_effect(request: &Request) -> RequestEffect {
         | Request::ChairDocket { .. }
         | Request::ChairLedger { .. }
         | Request::ChairPrompt { .. }
+        | Request::ChairHandoff { .. }
         | Request::ChairRoute { .. }
         | Request::ChairCover { .. }
         | Request::SecretaryCover { .. }
@@ -929,6 +930,7 @@ pub(super) fn missing_session_code(request: &Request) -> &'static str {
             | Request::ChairDocket { .. }
             | Request::ChairLedger { .. }
             | Request::ChairPrompt { .. }
+            | Request::ChairHandoff { .. }
             | Request::ChairRoute { .. }
             | Request::ChairCover { .. }
             | Request::ChairEscalate { .. }

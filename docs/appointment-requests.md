@@ -200,8 +200,9 @@ It must check the ID before closing that card. The local desk runs
 inside this process. An owned task keeps the writer and chair locks
 until the write, lookup and save finish, even if a sweep times out or
 the client leaves. SINS has its own 30-second writer timeout, so a
-stalled write can still commit after the lookup if that timeout fires. A missing ID with
-unchanged state after the deadline means Expired, even for a sent card.
+stalled write can still commit after the lookup if that timeout fires.
+A missing ID with unchanged state after the deadline means Expired,
+even for a sent card.
 An active appointment for the requesting chair needs no new card. A
 coordinating chair without an appointment may still ask. Chair history
 is available during a vacancy, while a scope lookup waits for a Speaker.

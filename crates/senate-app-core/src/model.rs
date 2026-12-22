@@ -1161,6 +1161,8 @@ pub(crate) mod tests {
 
     fn inbox(agent: &str, c: &str, roots: &[u64]) -> InboxReply {
         InboxReply {
+            awaiting_chair: Vec::new(),
+            handoffs: Vec::new(),
             committee: committee(c),
             agents: vec![path(agent)],
             person: Name::new("alice").unwrap(),
@@ -1849,6 +1851,7 @@ pub(crate) mod tests {
 
         let view = crate::reads::thread_view(
             senate_machine::ipc::ThreadReply {
+                handoff: None,
                 committee: c.clone(),
                 root: Seq(10),
                 events: vec![req, st_ev],

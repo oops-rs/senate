@@ -183,6 +183,9 @@ fn person_thread(
     let unread = t.unread_for(&reply.person, seen);
     let title = format::one_line(&t.title);
     let mut out = format!("\n- thread {} · {title}", t.root);
+    if let Some((_, info)) = reply.handoffs.iter().find(|(seq, _)| *seq == t.root) {
+        out.push_str(&format!(" · {}", crate::ipc::handoff_label(info, locale)));
+    }
     if !unread.is_empty() {
         out.push_str(locale.pick(" · 对你是新的", " · new for you"));
     }
@@ -1258,6 +1261,8 @@ fn sponsored_commissions_render_sorted_and_mark_unread_completions() {
         .expect("valid fixture")
     };
     let reply = InboxReply {
+        awaiting_chair: Vec::new(),
+        handoffs: Vec::new(),
         committee: CommitteeId::new("refund").unwrap(),
         agents: vec![alice_senator.clone()],
         person: alice,
