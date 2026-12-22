@@ -178,6 +178,12 @@ pub enum PersonalError {
 /// so a route here would answer to every node.
 #[async_trait]
 pub trait PersonalDesk: Send + Sync {
+    /// Static reader paths the machine cannot infer from its own configuration.
+    /// A host must positively attest to having checked its server configuration.
+    fn reader_blocker(&self) -> Option<&'static str> {
+        Some("unknown server readers")
+    }
+
     /// Issue the lines the person just confirmed, in order, stopping at the
     /// first that fails. Repeating a batch resumes it with the same ids.
     async fn issue(&self, batch: GrantBatch) -> Result<BatchReceipt, PersonalError>;

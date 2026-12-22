@@ -337,6 +337,10 @@ fn intent(grant: &SecretaryGrant, body: &str) -> DispatchIntent {
 #[tokio::test]
 async fn personal_dispatch_is_off_unless_the_host_turns_it_on() {
     let rig = open(Arc::new(MemoryStore::new()), PersonalPolicy::default()).await;
+    assert_eq!(
+        rig.desk.reader_blocker(),
+        Some("server bearer tokens or custom authentication")
+    );
     rig.prepare().await;
     let grant = line("alpha", 1, 0);
     assert_eq!(

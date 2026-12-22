@@ -222,6 +222,17 @@ impl ServerBuilder {
             HeaderValue::from_str(epoch)
                 .map_err(|_| ServerError::Epoch(format!("{epoch:?} is not a valid header value")))
         };
+        let reader_blocker = if self.auth.is_some() || !self.config.tokens.is_empty() {
+            Some("server bearer tokens or custom authentication")
+        } else if self.roster.is_some() || self.config.roster.principals.len() != 1 {
+            Some("custom roster or additional principals")
+        } else if self.config.parent.is_some() {
+            Some("parent Senate")
+        } else if simulator.is_some() {
+            Some("chat simulator")
+        } else {
+            None
+        };
         let (hosted, admin) = match self.administration {
             Some(grant) => {
                 let (hosted, admin) = sins::engine::assembly::launch(
@@ -257,9 +268,9 @@ impl ServerBuilder {
             epoch: epoch_header,
             bound: (listener, local_addr),
         } = hosted;
-        let personal = local
-            .clone()
-            .map(|identity| crate::Personal::new(ops.clone(), identity, store, personal));
+        let personal = local.clone().map(|identity| {
+            crate::Personal::new(ops.clone(), identity, store, personal, reader_blocker)
+        });
         let observe = observe.filter(|registry| embedded && registry.address() == local_addr);
         let mut app = http::router(AppState {
             ops,

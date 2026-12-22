@@ -107,6 +107,7 @@ pub struct Personal {
     identity: LocalIdentity,
     store: Arc<dyn LogStore>,
     policy: PersonalPolicy,
+    reader_blocker: Option<&'static str>,
     /// Issuing, revoking and dispatching take turns: once a revocation
     /// returns, no dispatch that was under way can still submit.
     turn: Arc<Mutex<()>>,
@@ -119,6 +120,7 @@ impl Clone for Personal {
             identity: self.identity.clone(),
             store: self.store.clone(),
             policy: self.policy,
+            reader_blocker: self.reader_blocker,
             turn: self.turn.clone(),
         }
     }
@@ -130,12 +132,14 @@ impl Personal {
         identity: LocalIdentity,
         store: Arc<dyn LogStore>,
         policy: PersonalPolicy,
+        reader_blocker: Option<&'static str>,
     ) -> Self {
         Self {
             ops,
             identity,
             store,
             policy,
+            reader_blocker,
             turn: Arc::default(),
         }
     }
@@ -727,6 +731,10 @@ async fn finish<T: Send + 'static>(
 
 #[async_trait]
 impl PersonalDesk for Personal {
+    fn reader_blocker(&self) -> Option<&'static str> {
+        self.reader_blocker
+    }
+
     async fn issue(&self, batch: GrantBatch) -> Result<BatchReceipt, PersonalError> {
         if !self.policy.enabled {
             return Err(PersonalError::Disabled);
