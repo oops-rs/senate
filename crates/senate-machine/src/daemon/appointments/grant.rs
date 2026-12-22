@@ -251,12 +251,7 @@ impl Record {
 }
 
 impl Shared {
-    pub(super) async fn apply_card(&self, r: &mut Record) -> Result<(), IpcError> {
-        let _chair = if r.card.role == Role::Chair {
-            Some(self.chair_change(&r.card.committees[0]).await)
-        } else {
-            None
-        };
+    pub(super) async fn apply_card(&self, r: &mut Record, probes: &Probes) -> Result<(), IpcError> {
         let grant = self.appointments.grant();
         let facts = match grant.authority(self, None).await {
             Ok(a) => a,
@@ -266,12 +261,20 @@ impl Shared {
             }
             Err(e) => return Err(e),
         };
+        let _chair = if r.card.role == Role::Chair {
+            Some(self.chair_change(&r.card.committees[0]).await)
+        } else {
+            None
+        };
         let now = grant.snapshot(self, &r.card, &facts).await?;
         if now.recorded {
             r.progress(self.locale, now.pending, &now.expected);
             if r.card.state == State::Applied {
                 return self.save_card(r);
             }
+        } else if Utc::now() >= r.card.expires_at {
+            r.finish(self.locale, State::Expired);
+            return self.save_card(r);
         } else if now.expected != r.before {
             r.supersede(self.locale, &now.expected);
             return self.save_card(r);
@@ -286,11 +289,15 @@ impl Shared {
             (facts, decision)
         } else {
             let requester_is_current = match &r.requester {
-                Some(who) => self.current(who).await?,
+                Some(who) if self.replaced_device(who) => {
+                    r.end_request(self);
+                    return self.save_card(r);
+                }
+                Some(who) => probes.current(self, who)?,
                 None => r.card.removal,
             };
             if let Some(ai) = &r.approving_session
-                && !self.current(ai).await?
+                && !probes.current(self, ai)?
             {
                 r.finish(self.locale, State::GrantRefused);
                 return self.save_card(r);
@@ -320,6 +327,10 @@ impl Shared {
             }
             (facts, decision)
         };
+        if !now.recorded && Utc::now() >= r.card.expires_at {
+            r.finish(self.locale, State::Expired);
+            return self.save_card(r);
+        }
         match grant.write(self, r, decision).await {
             Ok(pending) => r.progress(self.locale, pending, &now.expected),
             Err(error) => {

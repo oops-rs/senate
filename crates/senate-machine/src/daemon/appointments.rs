@@ -10,7 +10,9 @@ use serde::{Deserialize, Serialize};
 #[cfg(test)]
 use std::sync::OnceLock;
 mod grant;
+mod probes;
 use grant::{AppointmentGrant, LocalDesk};
+use probes::Probes;
 
 const LIFETIME: chrono::Duration = chrono::Duration::hours(24);
 
@@ -24,6 +26,7 @@ pub(super) fn unavailable(l: Locale) -> IpcError {
 #[derive(Default)]
 pub(super) struct Desk {
     writer: tokio::sync::Mutex<()>,
+    nodes: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     #[cfg(test)]
     provider: OnceLock<Box<dyn AppointmentGrant>>,
 }
@@ -65,6 +68,25 @@ impl Identity {
 }
 
 impl Record {
+    fn end_request(&mut self, shared: &Shared) {
+        self.finish(shared.locale, State::SessionEnded);
+        if self
+            .requester
+            .as_ref()
+            .is_some_and(|who| shared.replaced_device(who))
+        {
+            self.card.reason = Some(
+                shared
+                    .locale
+                    .pick(
+                        "申请机器已由另一台设备替换。",
+                        "A different device replaced the requesting machine.",
+                    )
+                    .into(),
+            );
+        }
+    }
+
     fn display(mut self, l: Locale) -> Card {
         self.card.quoted_alias = self.alias.map(|s| {
             let text = quote(&s);
@@ -139,7 +161,7 @@ pub(super) struct ProbeReply {
     pub(super) session: Option<Probe>,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub(super) struct Probe {
     senator: SenatorName,
     incarnation: u64,
@@ -331,28 +353,26 @@ impl Shared {
         device: Option<&str>,
         id: &str,
     ) -> Result<Option<Probe>, IpcError> {
-        let Some(device) = device else {
-            if machine != self.machines.local() {
-                return Err(self.appointment_denied());
-            }
-            return self.appointment_probe(id);
-        };
-        let same = || self.machines.appointment_device(machine).as_deref() == Some(device);
-        if !same() {
+        let connection = self.machines.appointment_connection(machine);
+        if connection.as_ref().map(|(id, _)| id.as_str()) != device || device.is_none() {
             return Err(self.offline_appointment());
         }
-        let reply = self
-            .machines
-            .call_node(
+        let limit = Duration::from_secs(5);
+        // call_node times the reply only. Bound a full outbound queue too.
+        let reply = tokio::time::timeout(
+            limit,
+            self.machines.call_node(
                 machine,
                 Request::AppointmentProbe {
                     session_id: id.into(),
                 },
                 (false, true),
-                Duration::from_secs(5),
-            )
-            .await?;
-        if !same() || !reply.ok {
+                limit,
+            ),
+        )
+        .await
+        .map_err(|_| self.offline_appointment())??;
+        if connection != self.machines.appointment_connection(machine) || !reply.ok {
             return Err(self.offline_appointment());
         }
         serde_json::from_value::<ProbeReply>(
@@ -382,14 +402,20 @@ impl Shared {
         if !self.appointments_enabled() {
             return Reply::err(unavailable(self.locale));
         }
-        let Some(device) = self.machines.appointment_device(node) else {
+        let Some((device, _)) = self.machines.appointment_connection(node) else {
             return Reply::err(self.appointment_denied());
         };
+        let gate = lock(&self.appointments.nodes)
+            .entry(node.to_owned())
+            .or_default()
+            .clone();
+        let one = gate.lock().await;
         let probe = match self.probe_appointment(node, Some(&device), &id).await {
             Ok(Some(p)) if p.live && p.incarnation == incarnation => p,
             Ok(_) => return Reply::err(self.appointment_denied()),
             Err(e) => return Reply::err(e),
         };
+        drop(one);
         let who = Identity {
             id,
             device: Some(device),
@@ -400,20 +426,6 @@ impl Shared {
         self.appointment_call(Caller::Session(who), action).await
     }
 
-    async fn current(&self, who: &Identity) -> Result<bool, IpcError> {
-        Ok(self
-            .probe_appointment(&who.machine, who.device.as_deref(), &who.id)
-            .await?
-            .is_some_and(|s| s.senator == who.senator))
-    }
-
-    async fn live_caller(&self, who: &Identity) -> Result<Probe, IpcError> {
-        self.probe_appointment(&who.machine, who.device.as_deref(), &who.id)
-            .await?
-            .filter(|s| s.live && s.incarnation == who.incarnation && s.senator == who.senator)
-            .ok_or_else(|| self.appointment_denied())
-    }
-
     async fn appointment_call(self: &Arc<Self>, caller: Caller, action: Action) -> Reply {
         if !self.appointments_enabled() {
             return Reply::err(unavailable(self.locale));
@@ -421,7 +433,6 @@ impl Shared {
         // A dropped socket must not cancel an in-flight write and release the lock.
         let shared = self.clone();
         tokio::spawn(async move {
-            let _guard = shared.appointments.writer.lock().await;
             match shared.handle_appointment(caller, action).await {
                 Ok(cards) => Reply::ok(&cards),
                 Err(e) => Reply::err(e),
@@ -443,14 +454,14 @@ impl Shared {
             .ok_or_else(|| self.appointment_denied())
     }
 
-    async fn refresh_card(&self, r: &mut Record) -> Result<(), IpcError> {
+    async fn refresh_card(&self, r: &mut Record, probes: &Probes) -> Result<(), IpcError> {
         if r.card.state != State::Open {
             return Ok(());
         }
         let ended = if let Some(who) = &r.requester
             && Utc::now() < r.card.expires_at
         {
-            !self.current(who).await?
+            !probes.current(self, who)?
                 || !self
                     .appointments
                     .grant()
@@ -462,7 +473,7 @@ impl Shared {
             false
         };
         if ended {
-            r.finish(self.locale, State::SessionEnded)
+            r.end_request(self);
         } else if Utc::now() >= r.card.expires_at {
             r.finish(self.locale, State::Expired)
         } else {
@@ -471,7 +482,7 @@ impl Shared {
         self.save_card(r)
     }
 
-    async fn sweep_open_card(&self, r: &mut Record) -> Result<(), IpcError> {
+    async fn sweep_open_card(&self, r: &mut Record, probes: &Probes) -> Result<(), IpcError> {
         if r.card.removal && Utc::now() < r.card.expires_at {
             let grant = self.appointments.grant();
             let facts = grant.authority(self, None).await?;
@@ -479,24 +490,7 @@ impl Shared {
             self.refresh_removal(r, &facts, &current.expected)?;
             return Ok(());
         }
-        self.refresh_card(r).await
-    }
-
-    pub(super) async fn recover_appointments(&self) -> Result<(), IpcError> {
-        let _guard = self.appointments.writer.lock().await;
-        for mut r in self.store.active_appointments()? {
-            let result = match r.card.state {
-                State::Approved => self.apply_card(&mut r).await,
-                State::Open => self.sweep_open_card(&mut r).await,
-                _ => continue,
-            };
-            if let Err(e) = result
-                && e.code != codes::MACHINE_OFFLINE
-            {
-                tracing::warn!(code=%e.code,"checking appointment");
-            }
-        }
-        Ok(())
+        self.refresh_card(r, probes).await
     }
 
     async fn handle_appointment(
@@ -504,8 +498,25 @@ impl Shared {
         caller: Caller,
         action: Action,
     ) -> Result<Vec<Card>, IpcError> {
-        if let Caller::Session(who) = &caller {
-            self.live_caller(who).await?;
+        let session = match &caller {
+            Caller::Session(who) => Some(who),
+            Caller::Person { .. } => None,
+        };
+        let id = match &action {
+            Action::Desk {
+                decision: Decision::Approve { id },
+            } => Some(id),
+            _ => None,
+        };
+        let listing = matches!(
+            &action,
+            Action::Desk {
+                decision: Decision::List
+            }
+        );
+        let (_guard, probes, _) = self.prepare(session, id, None, listing).await?;
+        if let Some(who) = session {
+            probes.live(self, who)?;
         }
         let decision = match action {
             Action::Request {
@@ -517,7 +528,7 @@ impl Shared {
                     return Err(self.appointment_denied());
                 };
                 return self
-                    .request_card(who, role, committees, note)
+                    .request_card(who, role, committees, note, probes)
                     .await
                     .map(|c| vec![c]);
             }
@@ -527,7 +538,7 @@ impl Shared {
                 {
                     return Err(self.appointment_denied());
                 }
-                self.refresh_card(&mut r).await?;
+                self.refresh_card(&mut r, &probes).await?;
                 return Ok(vec![r.display(self.locale)]);
             }
             Action::Desk { decision } => decision,
@@ -576,7 +587,7 @@ impl Shared {
         }
         if r.card.state == State::Approved
             && matches!(decision, Decision::Approve { .. })
-            && let Err(e) = self.apply_card(&mut r).await
+            && let Err(e) = self.apply_card(&mut r, &probes).await
         {
             tracing::warn!(code=%e.code,"appointment recovery pending");
             r = self.record(&id)?;
@@ -588,9 +599,9 @@ impl Shared {
         // Show also supplies the node's confirmation prompt. Neither that
         // read nor a refusal depends on a live requester. Expiry still wins.
         if approve {
-            self.refresh_card(&mut r).await?;
+            self.refresh_card(&mut r, &probes).await?;
         } else if r.card.removal {
-            self.sweep_open_card(&mut r).await?;
+            self.sweep_open_card(&mut r, &probes).await?;
         } else if Utc::now() >= r.card.expires_at {
             r.finish(self.locale, State::Expired);
             self.save_card(&r)?;
@@ -616,11 +627,11 @@ impl Shared {
             r.finish(self.locale, State::Superseded);
         } else {
             if let Caller::Session(who) = caller {
-                self.live_caller(&who).await?;
+                probes.live(self, &who)?;
                 r.approving_session = Some(who);
             }
             if approve {
-                self.refresh_card(&mut r).await?;
+                self.refresh_card(&mut r, &probes).await?;
                 if r.card.state != State::Open {
                     return Ok(vec![r.display(self.locale)]);
                 }
@@ -642,7 +653,7 @@ impl Shared {
         }
         self.save_card(&r)?;
         if r.card.state == State::Approved
-            && let Err(e) = self.apply_card(&mut r).await
+            && let Err(e) = self.apply_card(&mut r, &probes).await
         {
             tracing::warn!(code=%e.code,"appointment application pending recovery");
             return Ok(vec![self.record(&id)?.display(self.locale)]);
@@ -656,6 +667,7 @@ impl Shared {
         role: Role,
         mut committees: Vec<CommitteeId>,
         note: Option<String>,
+        probes: Probes,
     ) -> Result<Card, IpcError> {
         let l = self.locale;
         if committees.is_empty()
@@ -712,7 +724,7 @@ impl Shared {
             {
                 continue;
             }
-            self.refresh_card(&mut r).await?;
+            self.refresh_card(&mut r, &probes).await?;
             if matches!(r.card.state, State::Open | State::Approved) {
                 if r.card.role == role
                     && r.card.committees
@@ -731,7 +743,7 @@ impl Shared {
                 )));
             }
         }
-        let probe = self.live_caller(&who).await?;
+        let probe = probes.live(self, &who)?;
         let alias = if let Some(committee) = probe.committee {
             self.session_aliases().await.and_then(|a| {
                 a.alias_of(&committee, &who.senator)

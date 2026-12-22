@@ -496,11 +496,11 @@ impl MachineRegistry {
         !lock(&self.state).nodes.is_empty()
     }
 
-    pub(super) fn appointment_device(&self, name: &str) -> Option<String> {
+    pub(super) fn appointment_connection(&self, name: &str) -> Option<(String, u64)> {
         lock(&self.state)
             .nodes
             .get(name)
-            .map(|node| node.device_id.clone())
+            .map(|node| (node.device_id.clone(), node.generation))
     }
 
     /// Whether `name` is connected now.

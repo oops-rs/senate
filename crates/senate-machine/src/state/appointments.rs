@@ -20,7 +20,7 @@ pub(crate) enum Expected {
     Secretary(senate_core::api::ScopeState),
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Record {
     pub card: AppointmentCard,
     pub requester: Option<Identity>,

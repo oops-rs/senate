@@ -898,3 +898,35 @@ async fn removal_reviews_reuse_the_open_target_and_retire_stale_states() {
     s.recover_appointments().await.unwrap();
     assert_eq!(s.record(&fresh.id).unwrap().card.state, State::Superseded);
 }
+
+pub(in crate::daemon) async fn fixture_request(s: &Arc<Shared>, id: &str) -> Card {
+    one(s, &session(s, id, "worker"), chair()).await
+}
+
+#[tokio::test]
+async fn approved_but_unrecorded_expires_and_recorded_survives_the_deadline() {
+    for lost in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let fake = Fake::default();
+        let (s, who) = setup(&dir, fake.clone()).await;
+        let c = one(&s, &who, chair()).await;
+        lock(&fake.0).lost = lost;
+        lock(&fake.0).interrupted = !lost;
+        assert_eq!(
+            one(&s, &local_person(true), answer(&c, true)).await.state,
+            State::Approved
+        );
+        let mut r = s.record(&c.id).unwrap();
+        r.card.expires_at = Utc::now();
+        s.save_card(&r).unwrap();
+        lock(&fake.0).interrupted = false;
+        s.recover_appointments().await.unwrap();
+        let result = s.record(&c.id).unwrap().card;
+        assert_eq!(
+            result.state,
+            if lost { State::Applied } else { State::Expired }
+        );
+        assert!(result.reason.is_some());
+        assert_eq!(lock(&fake.0).applied.len(), usize::from(lost));
+    }
+}
