@@ -863,6 +863,144 @@ pub(super) async fn schedule(shared: Arc<Shared>, mut shutdown: watch::Receiver<
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn worker_limit_pause_in_progress_still_counts() -> anyhow::Result<()> {
+        use crate::state::{HostedRegistration, SessionUpsert};
+        let dir = tempfile::tempdir()?;
+        let front = machines::tests::test_front_with(dir.path(), "studio", None).await;
+        let shared = front.primary();
+        let c: CommitteeId = "west".parse()?;
+        let mut hosts = Vec::new();
+        for i in 0..8 {
+            let id = EventId::new();
+            let path = crate::host::directory(&Paths::new(dir.path()), &id);
+            std::fs::create_dir_all(&path)?;
+            crate::fsmode::set_mode(path.parent().unwrap(), 0o700)?;
+            crate::fsmode::set_mode(&path, 0o700)?;
+            let owner = std::fs::File::create_new(path.join("owner"))?;
+            owner.lock()?;
+            let s = shared.store.register_hosted_session(
+                &SessionUpsert {
+                    session_id: format!("worker-{i}"),
+                    cwd: dir.path().into(),
+                    git_root: None,
+                    branch: None,
+                    inferred_committee: None,
+                    socket: None,
+                    token: None,
+                    claude_pid: None,
+                    transcript_path: None,
+                    ancestor_pids: vec![],
+                    runtime: Runtime::Claude,
+                    agent: format!("claude-worker-{i}").parse()?,
+                    agent_source: AgentSource::Harness,
+                },
+                &id,
+                &c,
+                HostedRegistration {
+                    cursor: None,
+                    model: &Default::default(),
+                    review_mode: None,
+                    private_codex: false,
+                    project: Default::default(),
+                },
+            )?;
+            hosts.push((owner, id, s));
+        }
+        assert_eq!(shared.occupancy()?[&c], 8);
+        let agent = &hosts[0].2.agent;
+        shared
+            .store
+            .mark_paused(agent, &c, chrono::Utc::now(), None)?;
+        let ninth = shared
+            .reserve_worker(&c, "ninth", "lead".into(), Source::Agent)
+            .await;
+        // stop_audited failed while the owner lock remained held.
+        shared.store.clear_paused(agent)?;
+        assert_eq!(shared.occupancy()?[&c], 8);
+        assert!(matches!(ninth, Err(e) if e.code == "worker_waiting"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn worker_limit_poll_during_launch_preserves_delegated_brief() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let front = machines::tests::test_front_with(dir.path(), "studio", None).await;
+        let s = front.primary();
+        let c: CommitteeId = "west".parse()?;
+        let id = ipc::new_spawn_attempt_id();
+        let chair: SenatorName = "lead".parse()?;
+        let actor = Address::senator(&chair).in_text();
+        let brief = Brief {
+            committee: c.clone(),
+            link: Link {
+                chair,
+                parent: Seq(1),
+                grant: Seq(2),
+                notice: EventId::new(),
+            },
+            prompt: "test".into(),
+            worker: None,
+            filed: None,
+            expires: i64::MAX,
+        };
+        let mut held = vec![];
+        for i in 0..8 {
+            held.push(
+                s.reserve_worker(&c, &i.to_string(), actor.clone(), Source::Agent)
+                    .await?,
+            );
+        }
+        s.admission(Action::Stage(id.clone(), brief)).await?;
+        assert!(
+            matches!(s.reserve_worker(&c, &id, actor.clone(), Source::Agent).await,
+            Err(e) if e.code == "worker_waiting")
+        );
+        drop(held);
+        // Freeze a caller retry between begin_launch and record_created.
+        let guard = s.spawn_attempts.lock().await;
+        let _permit = s
+            .reserve_worker(&c, &id, actor.clone(), Source::Queued)
+            .await?;
+        let order = s.resolve_spawn_order(host_policy::SpawnInput {
+            runtime: Some(ipc::HostedRuntime::Claude),
+            profile: None,
+            committee: c.clone(),
+            alias: None,
+            duty: None,
+            cwd: dir.path().to_owned().into(),
+            chair: false,
+            secretary: false,
+            prompt: None,
+            model: Default::default(),
+        })?;
+        let record = serde_json::json!({"phase":"Launching","actor":actor,"order":order});
+        assert!(
+            s.store
+                .insert_spawn_attempt(&id, &record.to_string(), i64::MAX)?
+        );
+        let mut poll = Box::pin(s.drain_workers());
+        if let std::task::Poll::Ready(result) = futures::poll!(&mut poll) {
+            result?;
+        }
+        drop(poll);
+        let worker: SenatorName = "worker".parse()?;
+        s.worker_started(id.clone(), worker.clone()).await?;
+        drop(guard);
+        let list = s
+            .admission(Action::Inspect {
+                committee: c,
+                actor,
+                cancel: None,
+            })
+            .await?;
+        assert_eq!(
+            list.briefs.get(&id).and_then(|b| b.worker.as_ref()),
+            Some(&worker)
+        );
+        Ok(())
+    }
+
     fn start(id: &str, wake: bool, person: bool, retry: bool) -> Action {
         Action::Start {
             id: id.into(),
