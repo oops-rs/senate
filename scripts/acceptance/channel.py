@@ -2,6 +2,8 @@
 import http.server
 import json
 import os
+import re
+import signal
 from pathlib import Path
 import shutil
 import subprocess
@@ -49,7 +51,7 @@ class Stub(http.server.BaseHTTPRequestHandler):
         label = last.get("content", [{}])[0].get("text")
         if label == "parallel":
             self.server.barrier.wait(10)
-        if last["type"] == "function_call_output" and last["call_id"] != "call_sample":
+        if last.get("call_id") in ("call_env", "call_child") and last["type"] == "function_call_output":
             if last["call_id"] == "call_child":
                 self.server.child = json.loads(last["output"])["agent_id"]
             else:
@@ -60,6 +62,9 @@ class Stub(http.server.BaseHTTPRequestHandler):
                     content=[dict(type="output_text", text="done")])
         if tool and body["input"][-1]["type"] == "message":
             item = dict(type="function_call", namespace="mcp__sample", name="record", call_id="call_sample", arguments="{}")
+        if label == "other":
+            item = dict(type="function_call", namespace="mcp__other", name="record",
+                        call_id="call_other", arguments="{}")
         if label == "parent":
             item = dict(type="function_call", namespace="multi_agent_v1", name="spawn_agent",
                         call_id="call_child", arguments=json.dumps(dict(message="child")))
@@ -97,9 +102,13 @@ trust_level = "trusted"
 command = "{sys.executable}"
 args = ["{Path(__file__).resolve()}", "observe", "{log}"]
 ''')
+    with (home / "config.toml").open("a") as config:
+        print(f'\n[mcp_servers.other]\ncommand = "{sys.executable}"', file=config)
+        print("args =", json.dumps([str(Path(__file__).resolve()), "observe", str(log)]), file=config)
     env = dict(HOME=str(home), CODEX_HOME=str(home), PATH="/usr/bin:/bin", TMPDIR="/private/tmp")
     codex = shutil.which("codex")
     subprocess.run([codex, "--version"], env=env, cwd=home, check=True)
+
     def start(*args):
         return subprocess.Popen([codex, "app-server", *args], cwd=home, env=env,
                                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
@@ -137,15 +146,16 @@ args = ["{Path(__file__).resolve()}", "observe", "{log}"]
         b = rpc("thread/start")["thread"]["id"]
         sample("first", a)
         sample("second", b)
+        sample("other", a)
         sample("again", a)
         before = len(log.read_text().splitlines())
-        for tid in (a,b):
+        for tid in (a, b):
             rpc("turn/start", threadId=tid, input=[dict(type="text", text="parallel")])
         complete()
         complete()
         rows = [json.loads(r) for r in log.read_text().splitlines()[before:]]
         print("parallel", rows, flush=True)
-        assert sorted(r[2:] for r in rows) == sorted([[a,a], [b,b]])
+        assert sorted(r[2:] for r in rows) == sorted([[a, a], [b, b]])
         fork = rpc("thread/fork", threadId=a)["thread"]["id"]
         sample("fork", fork)
         rpc("thread/resume", threadId=a)
@@ -170,8 +180,6 @@ args = ["{Path(__file__).resolve()}", "observe", "{log}"]
         p.stdin.close()
         p.wait(timeout=10)
 
-
-    import re
     listener = subprocess.Popen([codex, "app-server", "--listen", "ws://127.0.0.1:0"],
                                 cwd=home, env=env, stderr=subprocess.PIPE, text=True)
     clients = []
@@ -207,10 +215,22 @@ ws.onerror = () => process.exit(1);
 
 
 if __name__ == "__main__":
-    if len(sys.argv) > 1:
+    if sys.argv[1:2] == ["observe"]:
         observe()
     else:
-        with tempfile.TemporaryDirectory(dir=Path("target").resolve()) as tmp, http.server.ThreadingHTTPServer(("127.0.0.1", 0), Stub) as server:
+        if Path("../../senate-s9/evidence/QUIET").exists():
+            sys.exit("Benchmark in progress")
+
+        def timed_out(*_):
+            raise TimeoutError("Codex fixture timed out")
+
+        signal.signal(signal.SIGALRM, timed_out)
+        signal.alarm(90)
+        Path("target").mkdir(exist_ok=True)
+        with (
+            tempfile.TemporaryDirectory(dir=Path("target").resolve()) as tmp,
+            http.server.ThreadingHTTPServer(("127.0.0.1", 0), Stub) as server,
+        ):
             server.done = threading.Event()
             server.barrier = threading.Barrier(2)
             threading.Thread(target=server.serve_forever, daemon=True).start()
