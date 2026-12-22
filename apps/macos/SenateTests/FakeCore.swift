@@ -72,6 +72,11 @@ nonisolated final class FakeCore: AppCoreProtocol, @unchecked Sendable {
 
     // MARK: AppCoreProtocol
 
+    func appointmentOverview() async throws -> AppointmentOverview { throw CoreError.NotStarted }
+    func appointmentReview() async throws -> AppointmentReview { throw CoreError.NotStarted }
+    func enableAppointments(snapshot: String) async throws -> [String] { throw CoreError.NotStarted }
+    func appointmentDesk(choice: AppointmentChoice, userVerified: Bool) async throws -> [AppointmentView] { [] }
+
     func deskItem(committee: String, seq: UInt64) async throws -> DeskItemView {
         try record("desk-item \(committee) \(seq)")
         let item = ThreadEvent(seq: seq, kind: "request", kindLabel: "Request", by: "tester", via: nil,

@@ -168,6 +168,8 @@ struct InboxView: View {
     @Environment(Router.self) private var router
     var showsProfileButton = true
 
+    @State private var appointmentWork = false
+
     var body: some View {
         @Bindable var router = router
         Group {
@@ -182,6 +184,16 @@ struct InboxView: View {
                             .listRowSeparator(.hidden)
                     }
 
+                    if store.canSpeak, !store.hidePrivate, let core = store.core,
+                       state.senates.contains(where: { $0.primary && $0.speakerIsYou }) {
+                        Section {
+                            AppointmentDesk(core: core, verify: { reason in
+                                try await BiometricAuth.verify(reason: reason)
+                                return true
+                            }, hasWork: $appointmentWork)
+                            .id(ObjectIdentifier(core as AnyObject))
+                        }
+                    }
                     if sections.deskBatch.count >= 2 {
                         Section {
                             DeskBatchRow(entries: sections.deskBatch)
@@ -206,7 +218,7 @@ struct InboxView: View {
                     threadSection(String(localized: "In Progress"), sections.inProgress)
                     threadSection(String(localized: "Done"), sections.done)
 
-                    if sections.isEmpty {
+                    if sections.isEmpty && !appointmentWork {
                         Section {
                             ContentUnavailableView(router.inboxFilter.emptyTitle,
                                                    systemImage: router.inboxFilter.emptySymbol)

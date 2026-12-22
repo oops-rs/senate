@@ -224,6 +224,11 @@ nonisolated final class FakeCore: AppCoreProtocol, @unchecked Sendable {
     func committeeThreads(committee _: String, includeArchived _: Bool, limit _: UInt32?, cursor _: String?) async throws -> CommitteeThreadPage { fatalError() }
     func conferenceDetail(id _: String) async throws -> ConferenceDetailView { fatalError() }
     func deskDecide(committee _: String, seq _: UInt64, itemId _: String, id _: String, decision _: DeskChoice, userVerified _: Bool) async throws -> DeskOutcomeView { fatalError() }
+    func appointmentOverview() async throws -> AppointmentOverview { throw CoreError.NotStarted }
+    func appointmentReview() async throws -> AppointmentReview { throw CoreError.NotStarted }
+    func enableAppointments(snapshot: String) async throws -> [String] { throw CoreError.NotStarted }
+    func appointmentDesk(choice: AppointmentChoice, userVerified: Bool) async throws -> [AppointmentView] { [] }
+
     func deskItem(committee _: String, seq _: UInt64) async throws -> DeskItemView { fatalError() }
     func launchProfiles() async throws -> [LaunchProfileView] { [] }
     func machines() async throws -> [MachineSummary] { [] }
