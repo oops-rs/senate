@@ -26,6 +26,8 @@ pub(super) struct Conference {
 enum Action {
     /// Convene a conference inviting one or more committee chairs or seats.
     Convene {
+        #[arg(long, help = cli_help::locale().pick("使用含随机部分的幂等键。省略时先打印新键，重试必须复用原键。", "Use a key with a random component. Omit to print a new key before sending. Reuse the original on retry."))]
+        idempotency_key: Option<String>,
         /// Short conference topic.
         topic: String,
         /// Named launch profile for conference delegates.
@@ -182,6 +184,7 @@ pub(super) fn run(args: Conference) -> anyhow::Result<()> {
         let session = crate::ipc::caller_selector(&paths.socket()).await?;
         match args.action {
             Action::Convene {
+                idempotency_key,
                 topic,
                 profile,
                 seats,
@@ -215,22 +218,32 @@ pub(super) fn run(args: Conference) -> anyhow::Result<()> {
                     .into_iter()
                     .map(|t| parse_linked_thread(&t))
                     .collect::<anyhow::Result<Vec<_>>>()?;
-                let summary: ConferenceSummary = daemon_call(
+                use crate::ipc::{self, ClientError};
+                let key = senate_core::conference::ConferenceCreateKey::new(
+                    idempotency_key.unwrap_or_else(ipc::new_conference_key)
+                ).map_err(|_| anyhow::anyhow!(locale.pick("幂等键须为 1–128 个字符，以英文字母或数字开头，仅限 A-Z a-z 0-9 . _ : ~ -", "Use 1–128 characters from A-Z a-z 0-9 . _ : ~ - starting with a letter or digit")))?;
+                eprintln!("{} --idempotency-key {}",locale.pick("如需重试，请使用原会话、原委员会、相同参数和", "To retry, use the same session, origin and parameters with"),key.as_str());
+                let reply: senate_core::conference::KeyedConference = daemon_call(
                     &paths,
-                    &Request::Conference(crate::ipc::ConferenceRequest::Convene {
-                        profile,
-                        review: ConferenceReview {
-                            origin,
-                            sla_secs: sla,
-                            deadline,
-                        },
+                    &Request::Conference(ipc::ConferenceRequest::ConveneByKey {
                         session,
-                        topic,
-                        seats: parsed_seats,
-                        linked_threads,
+                        idempotency_key: key.clone(),
+                        body: senate_core::CreateConferenceRequest {
+                            profile,
+                            review: ConferenceReview {origin, sla_secs: sla, deadline},
+                            from: None,
+                            topic,
+                            seats: parsed_seats,
+                            linked_threads,
+                        },
                     }),
                 )
-                .await?;
+                .await.map_err(|error| match error.downcast_ref::<ClientError>() {
+                    Some(ClientError::Timeout | ClientError::Io(_) | ClientError::Protocol(_)) =>
+                        anyhow::anyhow!(ipc::conference_unknown(&key, locale)),
+                    _ => error,
+                })?;
+                let summary = reply.summary;
                 if json {
                     return print_json(&summary);
                 }

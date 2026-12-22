@@ -335,7 +335,8 @@ pub(super) fn refusal(request: &Request) -> Option<IpcError> {
         )),
 
         Request::Conference(conference) => match conference {
-            crate::ipc::ConferenceRequest::Convene { .. }
+            crate::ipc::ConferenceRequest::ConveneByKey { .. }
+            | crate::ipc::ConferenceRequest::Convene { .. }
             | crate::ipc::ConferenceRequest::List { .. }
             | crate::ipc::ConferenceRequest::Get { .. }
             | crate::ipc::ConferenceRequest::Read { .. }

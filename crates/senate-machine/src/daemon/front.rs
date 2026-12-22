@@ -1378,7 +1378,8 @@ macro_rules! request_selector {
             | Request::Terminal { session, .. }
             | Request::SetChair { session, .. }
             | Request::Conference(
-                ipc::ConferenceRequest::Convene { session, .. }
+                ipc::ConferenceRequest::ConveneByKey { session, .. }
+                | ipc::ConferenceRequest::Convene { session, .. }
                 | ipc::ConferenceRequest::List { session }
                 | ipc::ConferenceRequest::Get { session, .. }
                 | ipc::ConferenceRequest::Read { session, .. }

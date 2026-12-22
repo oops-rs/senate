@@ -184,6 +184,51 @@ async fn run_conference(laptop: &Laptop, args: &[&str]) -> String {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cli_reuses_the_key_announced_before_creation() {
+    let world = Setup::new().without_speaker().start().await;
+    world
+        .hub()
+        .append(NewEvent::new(
+            committee(),
+            Kind::Note,
+            person("alice"),
+            "Open review",
+        ))
+        .await
+        .unwrap();
+    let mut alice = world.laptop("alice");
+    alice.open().await;
+    let args = [
+        "convene",
+        "Keyed review",
+        "--seat",
+        "senator::bob",
+        "--json",
+    ];
+    let output = conference_cli(&alice)
+        .args(["thread", "conference"])
+        .args(args)
+        .output()
+        .await
+        .unwrap();
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(output.status.success(), "{stderr}");
+    let key = stderr
+        .split_once("--idempotency-key ")
+        .unwrap()
+        .1
+        .split_whitespace()
+        .next()
+        .unwrap();
+    let first: ConferenceSummary = serde_json::from_slice(&output.stdout).unwrap();
+    let mut retry = args.to_vec();
+    retry.extend(["--idempotency-key", key]);
+    let again: ConferenceSummary =
+        serde_json::from_str(&run_conference(&alice, &retry).await).unwrap();
+    assert_eq!(first.id, again.id);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn review_from_cli_and_stdio_mcp_reaches_committee_memory() {
     use serde_json::{Value, json};
     use std::process::Stdio;
@@ -287,7 +332,7 @@ async fn review_from_cli_and_stdio_mcp_reaches_committee_memory() {
     let call = json!({
         "jsonrpc":"2.0", "id":3, "method":"tools/call",
         "params":{"name":"conference", "arguments":{
-            "action":"convene", "topic":"Delegate profile roundtrip", "profile":"reviewer",
+            "action":"convene", "idempotency_key":"d1ad3d56-a19d-47eb-b95e-39ad317ad216", "topic":"Delegate profile roundtrip", "profile":"reviewer",
             "seats":[format!("senator::{BOB_CLAUDE}")],
         }},
     });

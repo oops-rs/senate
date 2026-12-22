@@ -162,7 +162,8 @@ pub(crate) fn required_scope(request: &Request) -> Option<AppScope> {
         | Request::Escalate { .. }
         | Request::Duty { .. }
         | Request::Conference(
-            crate::ipc::ConferenceRequest::Convene { .. }
+            crate::ipc::ConferenceRequest::ConveneByKey { .. }
+            | crate::ipc::ConferenceRequest::Convene { .. }
             | crate::ipc::ConferenceRequest::Rsvp { .. }
             | crate::ipc::ConferenceRequest::Signoff { .. }
             | crate::ipc::ConferenceRequest::Escalate { .. }

@@ -762,38 +762,67 @@ impl Shared {
     pub(super) async fn on_conference_convene(
         &self,
         selector: &SessionSelector,
-        topic: String,
-        seats: Vec<senate_core::ConferenceSeatInput>,
-        linked_threads: Vec<senate_core::LinkedThread>,
-        mut review: senate_core::conference::ConferenceReview,
-        profile: Option<String>,
-    ) -> Result<senate_core::ConferenceSummary, IpcError> {
-        let from = self.conference_actor(selector)?;
-        if selector != &SessionSelector::default()
-            && let Some(bound) = self.resolve(selector)?.committee()
-        {
-            if review.origin.as_ref().is_some_and(|origin| origin != bound) {
-                return Err(IpcError::bad_request(self.locale.pick(
-                    "召集委员会必须与会话所属委员会一致",
-                    "Origin must match the session committee",
-                )));
+        mut body: senate_core::CreateConferenceRequest,
+        key: Option<senate_core::conference::ConferenceCreateKey>,
+    ) -> Reply {
+        // Resolve once on every attempt. Never accept an actor from IPC.
+        let mut api = self.api.clone();
+        body.from = Some(if selector == &SessionSelector::default() {
+            self.person()
+        } else {
+            let session = match self.resolve(selector) {
+                Ok(session) => session,
+                Err(error) => return Reply::err(error),
+            };
+            if let Some(bound) = session.committee() {
+                if body
+                    .review
+                    .origin
+                    .as_ref()
+                    .is_some_and(|origin| origin != bound)
+                {
+                    return Reply::err(IpcError::bad_request(self.locale.pick(
+                        "召集委员会必须与会话所属委员会一致",
+                        "Origin must match the session committee",
+                    )));
+                }
+                api = api.for_committee(bound.clone());
+                body.review.origin = Some(bound.clone());
             }
-            review.origin = Some(bound.clone());
-        }
-        let summary = self
-            .api
-            .convene_conference(&senate_core::CreateConferenceRequest {
-                profile: profile.or_else(|| self.config.conference.profile.clone()),
-                review,
-                topic,
-                seats,
-                linked_threads,
-                from: Some(from),
-            })
-            .await
-            .map_err(server_error)?;
+            Address::senator(&session.agent)
+        });
+        body.profile = body
+            .profile
+            .or_else(|| self.config.conference.profile.clone());
+        let reply = match key {
+            Some(key) => match api.convene_conference_by_key(&key, &body).await {
+                Ok(room) => Reply::ok(&room),
+                Err(error) if matches!(error.status(), Some(404 | 405)) => {
+                    return Reply::err(IpcError::new(
+                        codes::SERVER,
+                        self.locale.pick(
+                            "此服务器不支持使用幂等键建会",
+                            "Keyed conference creation is not supported by this server",
+                        ),
+                    ));
+                }
+                Err(error) if error.definitive_rejection() => {
+                    return Reply::err(server_error(error));
+                }
+                Err(_) => {
+                    return Reply::err(IpcError::new(
+                        "conference_outcome_unknown",
+                        ipc::conference_unknown(&key, self.locale),
+                    ));
+                }
+            },
+            None => match api.convene_conference(&body).await {
+                Ok(summary) => Reply::ok(&summary),
+                Err(error) => return Reply::err(server_error(error)),
+            },
+        };
         self.publish(WatchEvent::ConferencesChanged);
-        Ok(summary)
+        reply
     }
 
     pub(super) async fn on_conference_list(

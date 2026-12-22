@@ -235,7 +235,8 @@ impl Link {
             | Request::Restore { .. }
             | Request::Say { .. }
             | Request::Conference(
-                ipc::ConferenceRequest::Convene { .. }
+                ipc::ConferenceRequest::ConveneByKey { .. }
+                | ipc::ConferenceRequest::Convene { .. }
                 | ipc::ConferenceRequest::Rsvp { .. }
                 | ipc::ConferenceRequest::Signoff { .. }
                 | ipc::ConferenceRequest::Escalate { .. }

@@ -626,19 +626,12 @@ impl Shared {
                 wrap(on_heap(|| self.on_checkpoint(&session, summary, files, push, id)).await)
             }
             Request::Conference(conference) => match conference {
-                ipc::ConferenceRequest::Convene {
-                    profile,
-                    review,
-                    session,
-                    topic,
-                    seats,
-                    linked_threads,
-                } => wrap(
-                    on_heap(|| {
-                        self.on_conference_convene(&session, topic, seats, linked_threads, review, profile)
-                    })
-                    .await,
-                ),
+                ipc::ConferenceRequest::ConveneByKey { session, idempotency_key, body } =>
+                    on_heap(|| self.on_conference_convene(&session, body, Some(idempotency_key))).await,
+                ipc::ConferenceRequest::Convene { profile, review, session, topic, seats, linked_threads } =>
+                    on_heap(|| self.on_conference_convene(&session, senate_core::CreateConferenceRequest {
+                        profile, review, topic, seats, linked_threads, from: None,
+                    }, None)).await,
                 ipc::ConferenceRequest::List { session } => {
                     wrap(on_heap(|| self.on_conference_list(&session)).await)
                 }

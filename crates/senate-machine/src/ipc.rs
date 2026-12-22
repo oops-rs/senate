@@ -3173,10 +3173,36 @@ impl Request {
     }
 }
 
+/// Generate before sending so even a lost IPC reply can be retried.
+pub fn new_conference_key() -> String {
+    uuid::Uuid::new_v4().to_string()
+}
+
+pub fn conference_unknown(
+    key: &senate_core::conference::ConferenceCreateKey,
+    locale: Locale,
+) -> String {
+    let key = key.as_str();
+    match locale {
+        Locale::Zh => format!(
+            "建会结果未知。仅使用原会话、原委员会和相同参数重试，幂等键为 {key}。不要另开会议。"
+        ),
+        Locale::En => format!(
+            "Conference outcome unknown. Repeat only with key {key}, the same session, origin and parameters. Do not convene again with a new key."
+        ),
+    }
+}
+
 /// Conference operations routed through [`Request::Conference`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "do", rename_all = "snake_case")]
 pub enum ConferenceRequest {
+    /// A distinct operation so an old daemon cannot ignore the key.
+    ConveneByKey {
+        session: SessionSelector,
+        idempotency_key: senate_core::conference::ConferenceCreateKey,
+        body: senate_core::CreateConferenceRequest,
+    },
     Convene {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         profile: Option<String>,

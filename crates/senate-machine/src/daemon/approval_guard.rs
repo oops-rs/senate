@@ -384,7 +384,8 @@ pub(crate) fn request_effect(request: &Request) -> RequestEffect {
             ipc::JointRequest::List { .. } => SessionOrRead,
         },
         Request::Conference(conference) => match conference {
-            ipc::ConferenceRequest::Convene { session, .. }
+            ipc::ConferenceRequest::ConveneByKey { session, .. }
+            | ipc::ConferenceRequest::Convene { session, .. }
             | ipc::ConferenceRequest::Rsvp { session, .. }
             | ipc::ConferenceRequest::Signoff { session, .. }
             | ipc::ConferenceRequest::Escalate { session, .. }
