@@ -304,3 +304,305 @@ impl senate_core::personal::DispatchCheck for Allow {
 }
 
 mod joint;
+// A real kernel decision is already in the response when the local transport
+// stops. No stream is running. Only the synchronous revoke can reach claim.
+#[tokio::test]
+async fn personal_lifecycle_at_handoff() -> anyhow::Result<()> {
+    for moment in [
+        "live",
+        "queued",
+        "restart",
+        "wake",
+        "permit",
+        "manual",
+        "succession",
+    ] {
+        for child in [false, true] {
+            for hook in [false, true] {
+                handoff_case(moment, child, hook).await?;
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn handoff_case(moment: &str, child: bool, hook: bool) -> anyhow::Result<()> {
+    let home = tempfile::tempdir()?;
+    let project: CommitteeId = "project".parse()?;
+    let alice: Name = "alice".parse()?;
+    let actor = agent::session_name(Runtime::Claude, "secretary");
+    let chair: SenatorName = "lead".parse()?;
+    let next: SenatorName = "deputy".parse()?;
+    let worker: SenatorName = "worker".parse()?;
+    let roster = RosterConfig {
+        speaker: Some("senator::alice".parse().unwrap()),
+        secretaries: Default::default(),
+        execution_proxies: Default::default(),
+        principals: vec![Principal::new(alice.clone())],
+        agents: [actor.clone(), chair.clone(), next.clone(), worker.clone()]
+            .map(|s| SeatedAgent::new(s, alice.clone()))
+            .into(),
+    };
+    let server = Server::builder(
+        ServerConfig::new(roster, vec![]),
+        Arc::new(senate_log::MemoryStore::new()),
+    )
+    .with_administration(Administration::ServicesAndGovernance)
+    .local_person(alice.clone())
+    .personal_policy(PersonalPolicy {
+        enabled: true,
+        ..Default::default()
+    })
+    .start()
+    .await?;
+    let bridge = server.local_bridge.clone().unwrap();
+    let desk = bridge.personal().unwrap();
+    let admin = server.admin().unwrap();
+    let mut shared = machine(home.path(), bridge.clone(), None);
+    // Heartbeats alone do not select a successor. The first authored
+    // event puts the deputy first in the committee chair fold.
+    admin
+        .append(NewEvent::new(
+            project.clone(),
+            Kind::Note,
+            Address::senator(&next),
+            "ready",
+        ))
+        .await?;
+    for seat in [&chair, &next, &worker] {
+        shared
+            .api
+            .heartbeat(
+                &project,
+                &Heartbeat {
+                    agent: seat.clone(),
+                    sessions: 1,
+                    paused: false,
+                    hosted: Some(true),
+                    left: false,
+                    cursor: Seq::ZERO,
+                    branch: None,
+                    dir: None,
+                },
+            )
+            .await?;
+    }
+    admin.set_chair(&project, chair.clone()).await?;
+    shared
+        .api
+        .set_secretary_session(
+            &"alice".parse()?,
+            &SetSecretarySession {
+                senator: actor.clone(),
+                appointed: true,
+            },
+        )
+        .await?;
+    let grant = SecretaryGrant {
+        id: EventId::new(),
+        principal: alice,
+        secretary: actor.clone(),
+        committee: project.clone(),
+        chair: chair.clone(),
+        expires_at: chrono::Utc::now() + chrono::Duration::hours(1),
+        max_requests: 1,
+        max_children: 1,
+    };
+    desk.issue(GrantBatch {
+        id: EventId::new(),
+        confirmed_at: chrono::Utc::now(),
+        lines: vec![grant.clone()],
+        seen: [(project.clone(), Seq::ZERO)].into(),
+    })
+    .await?;
+    let intent = || DispatchIntent {
+        operation: EventId::new(),
+        item: EventId::new(),
+        grant: grant.id.clone(),
+        body: "review".into(),
+        repeat_of: None,
+    };
+    let sent = desk.dispatch(&actor, intent(), Arc::new(Allow)).await?;
+    assert!(matches!(
+        desk.dispatch(&actor, intent(), Arc::new(Allow)).await,
+        Err(senate_core::personal::PersonalError::Refused(_))
+    ));
+    assert_eq!(desk.receipts().await?[0].bound, 1);
+    let root = admin.get(&project, sent.root).await?.unwrap();
+    let delegate = || {
+        api::ThreadOperation::Delegate {
+            worker: worker.clone(),
+            body: "review child".into(),
+        }
+        .append_command(
+            project.clone(),
+            Address::senator(&chair),
+            sent.root,
+            EventId::new(),
+        )
+    };
+    let task = shared.api.append(&delegate()).await?.event;
+    let extra = shared.api.append(&delegate()).await?.event;
+    assert!(senate_core::ExecutionAuthPayload::of(&extra).is_none());
+    assert!(shared.api.delegation(&project, extra.seq).await?.is_none());
+    let agent = if child { &worker } else { &chair };
+    let target = if child { task.seq } else { root.seq };
+    let mut sleeper = None;
+    if moment == "wake" {
+        use crate::ipc::Hibernation::Hibernated;
+        let (s, id, owner) = hosted_session(home.path(), &shared, agent, &project)?;
+        assert!(shared.store.begin_hibernation(&s, &id)?);
+        drop(owner);
+        shared.store.mark_host_gone(&s.session_id, &id)?;
+        let paused = shared.store.paused(agent)?.unwrap();
+        assert!(shared.store.transition_sleep(&paused, Some(Hibernated))?);
+        sleeper = shared.store.paused(agent)?;
+    }
+    for (seat, event) in [(&chair, &root), (&worker, &task)] {
+        shared.store.enqueue(seat, event)?;
+        assert!(shared.api.delegation(&project, event.seq).await?.is_some());
+    }
+    if moment == "restart" {
+        drop(shared);
+        shared = machine(home.path(), bridge.clone(), None);
+    }
+    let pushes = Arc::new(ConferencePushes(Mutex::new(Vec::new())));
+    let ready = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let block = moment == "permit";
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let s = Arc::get_mut(&mut shared).unwrap();
+    s.ladder = Ladder::new(vec![pushes.clone()]);
+    let gate = (
+        ready.clone(),
+        release.clone(),
+        bridge.clone(),
+        calls.clone(),
+    );
+    s.api = ApiClient::with_local_transport(
+        "http://fixture.invalid",
+        Arc::new(move |request| {
+            let (ready, release, bridge, calls) = gate.clone();
+            async move {
+                let check = request.url().path().ends_with("/delegation");
+                let response = bridge.send(request).await?;
+                if check && calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 && block {
+                    ready.notify_one();
+                    release.notified().await;
+                }
+                Ok(response)
+            }
+            .boxed()
+        }),
+    )?;
+    let front = Front::new(
+        shared.clone(),
+        shared.relay.clone(),
+        shared.watch.clone(),
+        Arc::default(),
+    );
+    let revoke = || {
+        front.personal(crate::ipc::PersonalRequest::Revoke {
+            grant: grant.id.clone(),
+        })
+    };
+    if matches!(moment, "queued" | "restart") {
+        revoke().await?;
+    }
+    if moment == "manual" {
+        admin.set_chair(&project, next.clone()).await?;
+    }
+    if moment == "succession" {
+        shared
+            .api
+            .set_committee_seat(
+                &project,
+                &api::SetCommitteeSeat {
+                    senator: chair.clone(),
+                    action: senate_core::CommitteeSeatAction::Unseat,
+                    id: EventId::new(),
+                    acted_by: None,
+                    duty: None,
+                    keep_alias: false,
+                },
+            )
+            .await?;
+    }
+    if matches!(moment, "manual" | "succession") {
+        let current = shared.api.chair(&project).await?;
+        assert_eq!(current.chair, Some(next.clone()), "{moment}");
+        let handover = admin
+            .get(&project, desk.position(&project).await?)
+            .await?
+            .unwrap();
+        assert!(
+            handover.to.contains(&Address::senator(&next)),
+            "{moment} {handover:?}"
+        );
+        assert!(senate_core::ExecutionAuthPayload::of(&handover).is_none());
+        for event in [&root, &task] {
+            assert!(shared.api.delegation(&project, event.seq).await?.is_none());
+            assert_eq!(admin.get(&project, event.seq).await?.unwrap().id, event.id);
+        }
+    }
+    let (session, _owner) = if let Some(paused) = sleeper {
+        let item = shared.store.item(agent, &project, target)?.unwrap();
+        let (ready, checks) = shared.recheck_batches(vec![item.clone()]).await?;
+        assert_eq!(ready.len(), 1);
+        assert_eq!(
+            checks
+                .claim(&shared, vec![item.key()], |keys| Ok(keys.to_vec()))?
+                .len(),
+            1
+        );
+        revoke().await?;
+        assert!(
+            shared
+                .store
+                .transition_sleep(&paused, Some(crate::ipc::Hibernation::Waking))?
+        );
+        let (s, _, owner) = hosted_session(home.path(), &shared, agent, &project)?;
+        shared.recover_hibernation()?;
+        (s, Some(owner))
+    } else {
+        (
+            shared
+                .store
+                .upsert_session(&conference_session(home.path(), agent, &project))?,
+            None,
+        )
+    };
+    let before = calls.load(std::sync::atomic::Ordering::SeqCst);
+    let deliver = async {
+        if hook {
+            shared
+                .hook_context(&session, HookEvent::UserPromptSubmit, false, None, None, 0)
+                .await
+                .unwrap()
+                .1
+        } else {
+            shared.delivery_pass().await.unwrap();
+            seqs(&pushes).iter().map(Vec::len).sum()
+        }
+    };
+    tokio::pin!(deliver);
+    if block {
+        tokio::select! {
+            _ = ready.notified()=>{},
+            _ = &mut deliver=>panic!("handoff before permit read")
+        }
+        let receipt = revoke().await?;
+        assert_eq!(receipt[0].root_events, [root.id]);
+        release.notify_one();
+    }
+    let starts = deliver.await;
+    let reads = calls.load(std::sync::atomic::Ordering::SeqCst);
+    println!("moment={moment} child={child} hook={hook} reads={reads} starts={starts}");
+    assert_eq!(reads - before, 1);
+    assert_eq!(starts, usize::from(moment == "live"));
+    if moment == "live" {
+        revoke().await?;
+    }
+    server.shutdown().await?;
+    Ok(())
+}
