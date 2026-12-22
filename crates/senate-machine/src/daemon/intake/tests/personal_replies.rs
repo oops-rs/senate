@@ -302,3 +302,5 @@ impl senate_core::personal::DispatchCheck for Allow {
         Ok(())
     }
 }
+
+mod joint;

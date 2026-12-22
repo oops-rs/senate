@@ -2,6 +2,8 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+mod joint_replies;
+
 use crate::common;
 
 use std::os::unix::fs::PermissionsExt;
@@ -1395,6 +1397,12 @@ impl HostedClaude {
     }
 
     async fn setup(companion: bool, limit: usize) -> (Harness, PathBuf) {
+        let (mut h, project) = Self::prepare(companion, limit).await;
+        start(&mut h).await;
+        (h, project)
+    }
+
+    async fn prepare(companion: bool, limit: usize) -> (Harness, PathBuf) {
         let mut h = Harness::new().await;
         h.config.hosted_session_limit = Some(limit);
         // As installed: only the hosted seat's own hooks are served.
@@ -1474,7 +1482,6 @@ done
         )
         .unwrap();
         h.server.state.inner.lock().unwrap().triaged = false;
-        start(&mut h).await;
         (h, project)
     }
     async fn spawn(
