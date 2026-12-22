@@ -309,6 +309,7 @@ fn filing_next(result: &ipc::FilingResult, attempt: &str, locale: Locale) -> Str
 #[serde(deny_unknown_fields)]
 pub struct HandoverParams {
     pub secretary: String,
+    /// Up to 128 Unicode scalar values without controls. 最多 128 个 Unicode 标量值，不含控制字符。
     pub key: String,
     pub goal: String,
 }

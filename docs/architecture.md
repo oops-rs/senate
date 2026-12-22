@@ -281,8 +281,10 @@ From a registered outside Claude session, use
 `senate handover --secretary codex-secretary --key ticket-42 'Review the patch'`.
 MCP clients can call
 `handover(secretary="codex-secretary", key="ticket-42", goal="Review the patch")`.
-Outside Codex sessions require MCP. A key is at most 128 bytes, a goal at most
-8192 bytes, with up to 16 outstanding decisions per machine and session.
+Outside Codex sessions require MCP. Keys must contain a non-whitespace
+character and at most 128 Unicode scalar values. Control characters are
+forbidden. Each goal can use up to 8192 bytes. Each machine and session
+pair can have up to 16 outstanding decisions.
 The source committee must be public and the intended audience must be able to
 see the goal and all public reports. Keep private data out of them.
 
@@ -354,7 +356,9 @@ MCP 交办。同一运行时下启动的进程能冒充尚未发言或助手未�
 此风险仍待本人接受。请保持来源列表为空。如提示助手冲突，检查插件和
 Codex 配置，仅保留一个 Senate MCP 入口并重启对话。
 
-用 `handover` 发送目标，结果未知时用原键和原内容核对。回执只表示已创建。
+用 `handover` 发送目标。操作键不能全为空白，最多 128 个 Unicode 标量值，不含控制字符。
+控制面已离线时不发送也不排队。若发送后失去响应，结果未知，请用原键和内容核对。
+回执只表示已创建。原批次结束后未接手的目标会关闭，新授权不能恢复旧目标。
 在原公开线程查看送达、接手、拒绝、派单、结果与证据。秘书核对原文和摘要后用
 `secretary_work` 的 `accept_handover`、`refuse_handover` 或
 `report_handover` 操作。接手不消耗额度，派单另验本人授权和执行许可。

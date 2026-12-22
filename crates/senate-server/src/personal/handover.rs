@@ -57,8 +57,7 @@ impl Personal {
             || !source.session.is_session_name()
             || source.session == goal.secretary
             || source.machine.trim().is_empty()
-            || goal.key.trim().is_empty()
-            || goal.key.len() > 128
+            || !senate_core::derived_ids::valid_operation_key(&goal.key)
             || goal.goal.trim().is_empty()
             || goal.goal.len() > 8192
         {

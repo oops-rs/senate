@@ -2553,3 +2553,30 @@ async fn handover_any_revoked_line_blocks_evidence_before_and_after_expiry() {
     rig.store.expired.store(true, Ordering::SeqCst);
     assert!(decide(report(&review)).await.is_err());
 }
+
+#[tokio::test]
+async fn handover_key_counts_scalars_and_rejects_controls() {
+    let rig = open(Arc::new(MemoryStore::new()), on()).await;
+    requested(&rig).await;
+    let send = |key| {
+        rig.desk.handover(
+            outside(),
+            at("alpha"),
+            senate_core::handover::Goal { key, ..goal() },
+        )
+    };
+    for invalid in [
+        "\t".into(),
+        "x\ny".into(),
+        "x\u{85}y".into(),
+        "界".repeat(129),
+    ] {
+        assert!(send(invalid).await.is_err());
+    }
+    let saved = send("界".repeat(128)).await.unwrap();
+    assert_eq!(saved, send("界".repeat(128)).await.unwrap());
+    assert_ne!(
+        send(" k".into()).await.unwrap().event,
+        send("k".into()).await.unwrap().event
+    );
+}

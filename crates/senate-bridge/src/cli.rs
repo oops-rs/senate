@@ -196,7 +196,7 @@ enum Cmd {
     Handover {
         #[arg(long, help = cli_help::locale().pick("已任命的秘书会话主名。", "Primary session name of the appointed secretary."))]
         secretary: senate_core::SenatorName,
-        #[arg(long, help = cli_help::locale().pick("操作键，最多 128 字节。结果未知时用原键和内容核对。", "Operation key, up to 128 bytes. Retry unknown outcomes with identical inputs."))]
+        #[arg(long, help = cli_help::locale().pick("操作键，最多 128 个 Unicode 标量值，不含控制字符。结果未知时用原键和内容核对。", "Operation key, up to 128 Unicode scalar values without controls. Retry unknown outcomes with identical inputs."))]
         key: String,
         #[arg(help = cli_help::locale().pick("公开线程中的目标，最多 8192 字节。Codex 请使用 MCP。", "Goal for the public thread, up to 8192 bytes. Codex requires MCP."))]
         goal: String,
