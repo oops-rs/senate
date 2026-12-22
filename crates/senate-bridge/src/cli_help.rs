@@ -11,7 +11,6 @@ use clap::{Command, CommandFactory, FromArgMatches, error::ErrorKind};
 
 use super::Cli;
 
-// The last command is absent until appointment requests ship.
 const RESOURCES: &[&str] = &[
     "committee",
     "directory",
@@ -46,15 +45,7 @@ const GROUPS: &[(&str, &str, &[&str])] = &[
             "join",
         ],
     ),
-    (
-        "资源",
-        "Resources",
-        if crate::ipc::APPOINTMENTS_ENABLED {
-            RESOURCES
-        } else {
-            RESOURCES.split_at(RESOURCES.len() - 1).0
-        },
-    ),
+    ("资源", "Resources", RESOURCES),
     (
         "治理",
         "Governance",

@@ -180,7 +180,7 @@ impl Output {
 #[derive(Subcommand)]
 enum Cmd {
     #[command(flatten)]
-    Appointment(cli_appointment::Available),
+    Appointment(cli_appointment::Commands),
     #[command(about = cli_help::locale().pick("查找委员会、成员和职责。", "Find committees, senators and their duties."))]
     Directory {
         #[arg(help = cli_help::locale().pick("名称、别名、职责或名片内容。", "Name, alias, duty or card text."), add = ArgValueCandidates::new(completion::directory))]

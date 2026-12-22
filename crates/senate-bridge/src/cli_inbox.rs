@@ -116,19 +116,24 @@ pub(super) async fn inbox(
     } else {
         drop_idle_seats(&mut docket)
     };
-    let appointments = if ipc::APPOINTMENTS_ENABLED
-        && matches!(
-            filter,
-            person::InboxViewFilter::All | person::InboxViewFilter::Approvals
-        ) {
-        daemon_call::<Vec<ipc::AppointmentCard>>(
+    let appointments = if matches!(
+        filter,
+        person::InboxViewFilter::All | person::InboxViewFilter::Approvals
+    ) {
+        match daemon_call::<Vec<ipc::AppointmentCard>>(
             paths,
             &Request::AppointmentDesk {
                 decision: ipc::AppointmentDecision::List,
             },
         )
         .await
-        .ok()
+        {
+            Ok(cards) => Some(cards),
+            Err(e) if matches!(e.downcast_ref::<ipc::ClientError>(),Some(ipc::ClientError::Remote(err)) if err.code==ipc::APPOINTMENTS_OFF) => {
+                Some(Vec::new())
+            }
+            Err(_) => None,
+        }
     } else {
         Some(Vec::new())
     };

@@ -18,6 +18,7 @@ use agentamer::acp::{
 pub const SENATE_MCP_TOOLS: &[&str] = &[
     "agenda",
     "answer",
+    "appointment",
     "ask",
     "card",
     "catch_up",
@@ -41,6 +42,7 @@ pub const SENATE_MCP_TOOLS: &[&str] = &[
     "proposal",
     "propose_decision",
     "receipt",
+    "request_appointment",
     "search",
     "secretary",
     "secretary_cover",
@@ -57,11 +59,13 @@ pub const SENATE_MCP_TOOLS: &[&str] = &[
 /// Process, desk, role, and person-acting tools that [`crate::daemon::managed_acp`]
 /// refuses for managed ACP seats; excluded from automatic approval when `managed_only` is set.
 pub const MANAGED_EXCLUDED_MCP_TOOLS: &[&str] = &[
+    "appointment",
     "chair",
     "handover",
     "handover_result",
     "join",
     "open_committee",
+    "request_appointment",
     "secretary",
     "secretary_cover",
     "secretary_work",
@@ -215,7 +219,7 @@ mod tests {
             .copied()
             .map(str::to_owned)
             .collect();
-        assert_eq!(registered.len(), 36);
+        assert_eq!(registered.len(), 38);
         assert_eq!(catalog, registered);
     }
 
