@@ -1437,11 +1437,13 @@ mod tests {
                 built_in: None,
             }),
             present: present.iter().map(|p| name(p)).collect(),
-            chairs: vec![senate_core::api::ChairInfo {
-                committee: CommitteeId::new("refund-v2").unwrap(),
-                chair: Some(name("codex")),
-                source: None,
-            }],
+            chairs: vec![
+                serde_json::from_value::<senate_core::api::ChairInfo>(serde_json::json!({
+                    "committee": CommitteeId::new("refund-v2").unwrap(),
+                    "chair": Some(name("codex"))
+                }))
+                .expect("valid fixture"),
+            ],
             children: vec![senate_core::api::ChildSenate::new(
                 senate_core::Name::new("bob-desk").unwrap(),
                 name("bob"),

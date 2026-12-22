@@ -921,9 +921,6 @@ fn execution_auth_words(
 ) -> (String, String) {
     let who = Address::senior(&auth.authorized_by).in_text();
     let via = match &auth.mode {
-        senate_core::ExecutionAuthMode::Joint { .. }
-        | senate_core::ExecutionAuthMode::PersonalSecretary { .. }
-        | senate_core::ExecutionAuthMode::Delegated { .. } => auth.badge(locale),
         senate_core::ExecutionAuthMode::Direct => match locale {
             Locale::Zh => format!("已由 {who} 当面确认授权执行"),
             Locale::En => format!("execution authorized directly by {who}"),
@@ -935,6 +932,7 @@ fn execution_auth_words(
                 Locale::En => format!("execution authorized by {who} via secretary proxy {sec}"),
             }
         }
+        _ => auth.badge(locale),
     };
     let note = auth
         .note
@@ -1103,7 +1101,11 @@ pub fn footer(event: &Event, me: &Reader, locale: Locale) -> Option<String> {
         });
     }
     if let Some(auth) = verified_execution_auth(event, me)
-        && matches!(auth.mode, senate_core::ExecutionAuthMode::Delegated { .. })
+        && matches!(
+            auth.mode,
+            senate_core::ExecutionAuthMode::Delegated { .. }
+                | senate_core::ExecutionAuthMode::Appointed { .. }
+        )
     {
         let badge = auth.badge(locale);
         return Some(locale.pick(

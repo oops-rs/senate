@@ -2167,10 +2167,9 @@ impl Shared {
             chairs: self
                 .known_chairs()
                 .into_iter()
-                .map(|(committee, chair)| ChairInfo {
-                    committee,
-                    chair: Some(chair),
-                    source: None,
+                .map(|(committee, chair)| {
+                    serde_json::from_value(serde_json::json!({"committee":committee,"chair":chair}))
+                        .expect("typed chair")
                 })
                 .collect(),
             children: lock(&self.children).clone(),

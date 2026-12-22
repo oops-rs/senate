@@ -4240,49 +4240,26 @@ mod tests {
     }
 
     fn thread() -> ThreadSummary {
-        ThreadSummary {
-            root: Seq(118),
-            kind: Kind::Question,
-            from: Address::Speaker,
-            on_behalf_of: Some(sen("bob")),
-            to: vec![sen("claude")],
-            agents: vec![path("claude")],
-            title: "Which header?".into(),
-            state: StatusState::Suspended,
-            since: Seq(118),
-            since_ts: Utc::now(),
-            updated: Seq(119),
-            activity: None,
-            steps: vec![Step {
-                id: "1".into(),
-                label: "read the log".into(),
-                done: true,
-            }],
-            links: Vec::new(),
-            owner: Some(TaskOwner {
-                agent: path("claude"),
-                session: "s1".into(),
-            }),
-            triage: Some(TriageVerdict::NeedsHuman),
-            escalated_to: Some(name("alice")),
-            takeover: None,
-            reason: Some("needs a product call".into()),
-            answered: false,
-            answered_by: None,
-            reopened: false,
-            escalation: None,
-            directed: Vec::new(),
-            desk_person: None,
-            execution_auth: None,
-            origin: None,
-            answer_seq: None,
-            answer_line: None,
-            phase: None,
-            artifacts: Vec::new(),
-            next_owner: None,
-            awaiting_acceptance: false,
-            linked_downstream: None,
-        }
+        serde_json::from_value::<ThreadSummary>(serde_json::json!({
+            "root": Seq(118),
+            "kind": Kind::Question,
+            "from": Address::Speaker,
+            "on_behalf_of": Some(sen("bob")),
+            "to": vec![sen("claude")],
+            "agents": vec![path("claude")],
+            "title": "Which header?",
+            "state": StatusState::Suspended,
+            "since": Seq(118),
+            "since_ts": Utc::now(),
+            "updated": Seq(119),
+            "triage": Some(TriageVerdict::NeedsHuman),
+            "escalated_to": Some(name("alice")),
+            "reason": Some("needs a product call"),
+            "answered": false,
+            "steps": [Step { id:"1".into(),label:"read the log".into(),done:false }],
+            "owner": TaskOwner {agent:path("claude"),session:"s1".into()}
+        }))
+        .expect("valid fixture")
     }
 
     #[test]
@@ -4789,21 +4766,20 @@ mod tests {
     /// A request from weidehong to an agent seated by its session id, with
     /// the alias 架构师 for one of two.
     fn session_thread(state: StatusState) -> ThreadSummary {
-        ThreadSummary {
-            kind: Kind::Request,
-            from: sen("weidehong"),
-            on_behalf_of: None,
-            to: vec![
-                sen("codex-01a25e6c-bf31-7400-9c84-e68b9d8b0fce"),
-                sen("claude-7f929a79-fbfc-49af-b6ba-1ac205fc75bf"),
-            ],
-            title: "## **Slim** the `task card`".into(),
-            state,
-            escalated_to: None,
-            reason: None,
-            triage: Some(TriageVerdict::Agent),
-            ..thread()
-        }
+        let mut summary = thread();
+        summary.kind = Kind::Request;
+        summary.from = sen("weidehong");
+        summary.on_behalf_of = None;
+        summary.title = "## **Slim** the `task card`".into();
+        summary.state = state;
+        summary.escalated_to = None;
+        summary.reason = None;
+        summary.triage = Some(TriageVerdict::Agent);
+        summary.to = vec![
+            sen("codex-01a25e6c-bf31-7400-9c84-e68b9d8b0fce"),
+            sen("claude-7f929a79-fbfc-49af-b6ba-1ac205fc75bf"),
+        ];
+        summary
     }
 
     #[test]
@@ -4852,12 +4828,11 @@ mod tests {
             roster: &roster,
         };
         let c = committee();
-        let waiting = ThreadSummary {
-            escalated_to: Some(name("weidehong")),
-            reason: Some("改动请求需本人批准".into()),
-            triage: Some(TriageVerdict::NeedsHuman),
-            ..session_thread(StatusState::Suspended)
-        };
+        let mut waiting = session_thread(StatusState::Suspended);
+        waiting.escalated_to = Some(name("weidehong"));
+        waiting.reason = Some("改动请求需本人批准".into());
+        waiting.triage = Some(TriageVerdict::NeedsHuman);
+
         let lines = |l| {
             task_card(l, names, &c, &waiting, None, None)
                 .markdown
@@ -4875,10 +4850,9 @@ mod tests {
             ["⏳ Waiting on 魏德宏 to confirm (改动请求需本人批准)"]
         );
 
-        let taken = ThreadSummary {
-            takeover: Some(name("weidehong")),
-            ..waiting.clone()
-        };
+        let mut taken = waiting.clone();
+        taken.takeover = Some(name("weidehong"));
+
         assert_eq!(
             task_card(Locale::Zh, names, &c, &taken, None, None)
                 .markdown
@@ -4887,12 +4861,11 @@ mod tests {
             Some("🙋 魏德宏 已接手（改动请求需本人批准）")
         );
 
-        let answered = ThreadSummary {
-            reason: Some("drafted".into()),
-            triage: Some(TriageVerdict::NeedsHuman),
-            answered: true,
-            ..session_thread(StatusState::Active)
-        };
+        let mut answered = session_thread(StatusState::Active);
+        answered.reason = Some("drafted".into());
+        answered.triage = Some(TriageVerdict::NeedsHuman);
+        answered.answered = true;
+
         for (l, label) in [(Locale::Zh, "最新回答"), (Locale::En, "Latest answer")] {
             let card = task_card(l, names, &c, &answered, None, Some("Use Idempotency-Key."));
             let body: Vec<&str> = card.markdown.lines().collect();

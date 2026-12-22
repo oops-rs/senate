@@ -1183,42 +1183,23 @@ fn sponsored_commissions_render_sorted_and_mark_unread_completions() {
     let thread = |root: u64, state: StatusState, answer_seq: Option<u64>| {
         let root_seq = Seq(root);
         let updated = Seq(answer_seq.unwrap_or(root + 1));
-        ThreadSummary {
-            root: root_seq,
-            kind: Kind::Request,
-            from: Address::senator(&alice_senator),
-            on_behalf_of: None,
-            to: vec![Address::senator(&codex)],
-            agents: vec![codex.clone()],
-            title: format!("task {root}"),
-            state,
-            since: root_seq,
-            since_ts: now,
-            updated,
-            activity: None,
-            steps: Vec::new(),
-            links: Vec::new(),
-            owner: None,
-            triage: None,
-            escalated_to: None,
-            takeover: None,
-            reason: None,
-            answered: answer_seq.is_some(),
-            answered_by: answer_seq.map(|_| Address::senator(&codex)),
-            reopened: false,
-            escalation: None,
-            directed: Vec::new(),
-            desk_person: None,
-            execution_auth: None,
-            origin: None,
-            answer_seq: answer_seq.map(Seq),
-            answer_line: answer_seq.map(|_| "done".into()),
-            phase: None,
-            artifacts: Vec::new(),
-            next_owner: None,
-            awaiting_acceptance: false,
-            linked_downstream: None,
-        }
+        serde_json::from_value::<ThreadSummary>(serde_json::json!({
+            "root": root_seq,
+            "kind": Kind::Request,
+            "from": Address::senator(&alice_senator),
+            "to": vec![Address::senator(&codex)],
+            "agents": vec![codex.clone()],
+            "title": format!("task {root}"),
+            "state": state,
+            "since": root_seq,
+            "since_ts": now,
+            "updated": updated,
+            "answered": answer_seq.is_some(),
+            "answered_by": answer_seq.map(|_| Address::senator(&codex)),
+            "answer_seq": answer_seq.map(Seq),
+            "answer_line": answer_seq.map(|_| "done")
+        }))
+        .expect("valid fixture")
     };
     let reply = InboxReply {
         committee: CommitteeId::new("refund").unwrap(),

@@ -103,7 +103,7 @@ pub fn escalated_to(t: &ThreadSummary, person: &Name) -> bool {
 /// `senate thread authorize`: a `request` root they did not sponsor that
 /// carries no execution authorization yet.
 pub fn authorizable_request(t: &ThreadSummary, person: &Name) -> bool {
-    t.kind == Kind::Request && t.execution_auth.is_none() && !t.is_sponsored_by(person)
+    t.kind == Kind::Request && !t.is_authorized() && !t.is_sponsored_by(person)
 }
 
 /// Whether `t` waits on `person` for an authorization or a decision: an
