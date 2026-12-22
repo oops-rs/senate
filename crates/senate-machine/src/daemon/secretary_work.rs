@@ -321,6 +321,10 @@ impl LocalDispatch {
     }
 }
 
+#[cfg(all(test, target_os = "macos", debug_assertions))]
+pub(super) static ACTOR_CHECKS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
 impl Front {
     // A stored native owner alone can revive a stale session on other paths.
     // Here require the running host's own process tree, even in fixture mode.
@@ -329,6 +333,8 @@ impl Front {
         peer: Option<u32>,
         selector: &SessionSelector,
     ) -> Result<SenatorName, IpcError> {
+        #[cfg(all(test, target_os = "macos", debug_assertions))]
+        ACTOR_CHECKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let denied = || {
             IpcError::bad_request(
                 "personal work requires a verified live native session hosted on the control plane",

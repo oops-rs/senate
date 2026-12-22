@@ -2630,6 +2630,18 @@ pub(super) mod tests {
         agent: &SenatorName,
         project: &CommitteeId,
     ) -> anyhow::Result<(Session, EventId, std::fs::File)> {
+        hosted_named(home, shared, agent, project, "conference-session")
+    }
+
+    pub(in crate::daemon) fn hosted_named(
+        home: &Path,
+        shared: &Shared,
+        agent: &SenatorName,
+        project: &CommitteeId,
+        id: &str,
+    ) -> anyhow::Result<(Session, EventId, std::fs::File)> {
+        let mut row = conference_session(home, agent, project);
+        row.session_id = id.into();
         let host_id = EventId::new();
         let dir = crate::host::directory(&Paths::new(home), &host_id);
         std::fs::create_dir_all(&dir)?;
@@ -2637,7 +2649,7 @@ pub(super) mod tests {
         let owner = std::fs::File::create(dir.join("owner"))?;
         owner.lock()?;
         let session = shared.store.register_hosted_session(
-            &conference_session(home, agent, project),
+            &row,
             &host_id,
             project,
             crate::state::HostedRegistration {

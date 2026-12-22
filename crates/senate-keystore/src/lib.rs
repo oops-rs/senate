@@ -326,6 +326,13 @@ pub mod keychain {
         calls: usize,
     }
 
+    static READS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+    /// Logical reads in this process, including prompt-capable calls.
+    pub fn read_count() -> usize {
+        READS.load(Ordering::Relaxed)
+    }
+
     static ITEMS: Mutex<BTreeMap<String, Item>> = Mutex::new(BTreeMap::new());
     static ON: AtomicBool = AtomicBool::new(false);
 
@@ -353,6 +360,7 @@ pub mod keychain {
     }
 
     pub(super) fn read(account: &str) -> anyhow::Result<Vec<u8>> {
+        READS.fetch_add(1, Ordering::Relaxed);
         with(account, true, |item| {
             ensure!(
                 !item.denied,
@@ -365,6 +373,7 @@ pub mod keychain {
     }
 
     pub(super) fn read_allowing_prompt(account: &str) -> anyhow::Result<Vec<u8>> {
+        READS.fetch_add(1, Ordering::Relaxed);
         with(account, true, |item| match (&item.secret, item.denied) {
             (Some(secret), false) => Ok(secret.clone()),
             _ => bail!(

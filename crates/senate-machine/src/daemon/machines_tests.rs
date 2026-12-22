@@ -4171,3 +4171,7 @@ async fn personal_reader_gate_blocks_a_configured_token() {
             .contains("bearer token")
     );
 }
+
+#[cfg(all(target_os = "macos", debug_assertions))]
+#[path = "acceptance.rs"]
+mod acceptance;
