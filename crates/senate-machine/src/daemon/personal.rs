@@ -54,13 +54,13 @@ impl Front {
         .map_err(|e| invalid(e.to_string()))
     }
 
-    // Only one published, living native session may speak for this primary.
-    // Dispatch requires the selected host itself. Grant confirmation can
-    // also use a verified native owner without a running host.
+    // Only one published, living native session may speak for this primary,
+    // and only from a host running here. Dispatch accepts no other session,
+    // so a grant confirmed for one could never be used.
     pub(super) fn personal_owner(
         &self,
         secretary: &SenatorName,
-        required_host: Option<&str>,
+        selected: Option<&str>,
     ) -> Result<kernel_process::BoundProcess, IpcError> {
         let shared = self.primary();
         let sessions = shared.store.live_sessions().map_err(internal)?;
@@ -72,7 +72,7 @@ impl Front {
         };
         let session = matches.next().ok_or_else(missing)?;
         if matches.next().is_some()
-            || required_host.is_some_and(|id| id != session.session_id)
+            || selected.is_some_and(|id| id != session.session_id)
             || session.agent_source != AgentSource::Session
             || Shared::is_companion(session)
             || session.runtime == Runtime::Acp
@@ -89,15 +89,14 @@ impl Front {
         {
             return Err(missing());
         }
-        let owner = match self.hosted_actor(&session.session_id, session.runtime)? {
-            Some(owner) => Some(owner),
-            None if required_host.is_some() => None,
-            None => shared
-                .store
-                .verified_native_owner(&session.session_id)
-                .map_err(internal)?,
-        };
-        owner.filter(|p| p.live()).ok_or_else(missing)
+        self.hosted_actor(&session.session_id, session.runtime)?
+            .filter(|p| p.live())
+            .ok_or_else(|| {
+                invalid(shared.locale.pick(
+                    format!("秘书 {secretary} 不在本机托管会话中运行。请用 senate spawn 在控制面启动或恢复后再授权。"),
+                    format!("Secretary {secretary} is not running in a session hosted on this machine. Start or restore it on the control plane with senate spawn first."),
+                ))
+            })
     }
 
     async fn check_personal(
@@ -139,6 +138,7 @@ impl Front {
                 current.chair.as_ref(),
             )?;
             owners.push(self.personal_owner(&grant.secretary, None)?);
+            shared.personal_chair_is_local(&grant.committee, &grant.chair)?;
         }
         Ok(owners)
     }
@@ -281,7 +281,8 @@ impl Front {
                 max_children: line.max_children,
             });
         }
-        let table = confirmation(&batch, lines.len(), requester, shared.locale)?;
+        let machine = crate::remote::local_machine_name(&Paths::new(&shared.home));
+        let table = confirmation(&batch, lines.len(), &machine, requester, shared.locale)?;
         let owners = self.check_personal(&batch).await?;
         Ok((Plan { batch, owners }, table))
     }
@@ -306,6 +307,7 @@ impl Front {
 fn confirmation(
     batch: &GrantBatch,
     total: usize,
+    machine: &str,
     requester: &str,
     l: Locale,
 ) -> Result<String, IpcError> {
@@ -328,8 +330,9 @@ fn confirmation(
             g.max_requests,
             g.max_children
         );
-        let table=format!("{} {} ({requester})\n{}\n{}\n{rows}{} {} · {} {roots} · {} {children}",
+        let table=format!("{} {} ({requester})\n{} {machine}\n{}\n{}\n{rows}{} {} · {} {roots} · {} {children}",
             l.pick("确认个人派单授权","Confirm personal dispatch grants"),batch.id,
+            l.pick("秘书与主席均由本机托管：","Secretaries and chairs hosted on this machine:"),
             l.pick("逐行生效，失败即停。不含合并、推送、发布、生产部署或扩权。","Lines take effect independently. Stop on failure. Excludes merging, pushing, releasing, production deployment and wider permissions."),
             l.pick("授权 ID · 本人 | 秘书 | 委员会 | 主席 | 到期 | 根额度 | 每根子额度","Grant ID · person | secretary | committee | chair | expiry | roots | children per root"),
             l.pick("总行数","Total lines"),shown+1,l.pick("根请求","roots"),l.pick("子请求上限","maximum children"));
@@ -445,16 +448,26 @@ mod tests {
         for (l, totals) in [
             (
                 Locale::En,
-                [
+                vec![
                     "Total lines 2",
                     "roots 6",
                     "maximum children 6",
                     "wider permissions",
+                    "hosted on this machine: studio",
                 ],
             ),
-            (Locale::Zh, ["总行数 2", "根请求 6", "子请求上限 6", "扩权"]),
+            (
+                Locale::Zh,
+                vec![
+                    "总行数 2",
+                    "根请求 6",
+                    "子请求上限 6",
+                    "扩权",
+                    "本机托管： studio",
+                ],
+            ),
         ] {
-            let table = confirmation(&batch, 2, "local", l).unwrap();
+            let table = confirmation(&batch, 2, "studio", "local", l).unwrap();
             for term in totals {
                 assert!(table.contains(term), "{table}");
             }
@@ -475,13 +488,14 @@ mod tests {
                         ..batch.clone()
                     },
                     1,
+                    "studio",
                     "",
                     l,
                 )
                 .unwrap()
                 .len();
             assert!(
-                confirmation(&batch, 2, &"a".repeat(room), l)
+                confirmation(&batch, 2, "studio", &"a".repeat(room), l)
                     .unwrap_err()
                     .message
                     .contains("1/2")
@@ -583,29 +597,63 @@ mod tests {
             ));
         };
         let store = &front.primary().store;
-        store
-            .upsert_session(&SessionUpsert {
-                session_id: "local".into(),
-                cwd: home.path().into(),
-                git_root: None,
-                branch: None,
-                inferred_committee: None,
-                socket: None,
-                token: None,
-                claude_pid: None,
-                transcript_path: None,
-                ancestor_pids: vec![],
-                runtime: Runtime::Codex,
-                agent: line().secretary,
-                agent_source: AgentSource::Session,
-            })
-            .unwrap();
+        let native = SessionUpsert {
+            session_id: "local".into(),
+            cwd: home.path().into(),
+            git_root: None,
+            branch: None,
+            inferred_committee: None,
+            socket: None,
+            token: None,
+            claude_pid: None,
+            transcript_path: None,
+            ancestor_pids: vec![],
+            runtime: Runtime::Codex,
+            agent: line().secretary,
+            agent_source: AgentSource::Session,
+        };
+        store.upsert_session(&native).unwrap();
         assert!(front.personal_owner(&line().secretary, None).is_err());
         let process = kernel_process::inspect(std::process::id()).unwrap();
         let owner = kernel_process::BoundProcess::capture(process.identity).unwrap();
         store.claim_native_process("local", &owner, false).unwrap();
         assert!(front.plan_personal(&[line()], "fixture").await.is_err());
         roster();
+        let refused = async || match front.plan_personal(&[line()], "fixture").await {
+            Ok(_) => panic!("offered a grant nobody could use"),
+            Err(error) => error.message,
+        };
+        // Verified, live and appointed, but no host here runs it, so its
+        // dispatches would all be refused.
+        assert!(refused().await.contains("not running in a session hosted"));
+        let host = EventId::new();
+        let ops = line().committee;
+        store
+            .register_hosted_session(
+                &native,
+                &host,
+                &ops,
+                crate::state::HostedRegistration {
+                    review_mode: None,
+                    cursor: None,
+                    model: &Default::default(),
+                    private_codex: true,
+                    project: Default::default(),
+                },
+            )
+            .unwrap();
+        let cx = home.path().join("cx").join(host.to_string());
+        std::fs::create_dir_all(&cx).unwrap();
+        std::fs::write(cx.join("owner"), serde_json::to_vec(&owner).unwrap()).unwrap();
+        // The chair must be hosted here too, as every dispatch requires.
+        assert!(refused().await.contains("requires chair lead hosted"));
+        let (_, _, chair_lock) = intake::tests::hosted_session(
+            home.path(),
+            front.primary(),
+            &"lead".parse().unwrap(),
+            &ops,
+        )
+        .unwrap();
         for mode in [1, 2, 3, 0] {
             let lines = vec![line()];
             let request = Request::Personal(PersonalRequest::Issue {
@@ -660,5 +708,11 @@ mod tests {
                 assert_eq!(attempts[0], attempts[1]);
             }
         }
+        // The chair's host stops while the person reads the table.
+        let (plan, _) = front.plan_personal(&[line()], "fixture").await.unwrap();
+        drop(chair_lock);
+        let refused = front.issue_personal(plan).await.unwrap_err();
+        assert!(refused.message.contains("requires chair lead hosted"));
+        assert_eq!(lock(&desk.0).len(), 2);
     }
 }

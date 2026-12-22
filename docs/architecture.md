@@ -234,6 +234,13 @@ item, a grant ID and the full request text. The grant fixes the committee
 and chair. The local socket passes the verified actor to an in-process desk.
 No personal dispatch API exists on the node or HTTP transports.
 
+A grant can only be confirmed for a secretary and a chair that this machine
+hosts, the same condition a dispatch must meet. Both are checked when the
+confirmation is prepared, again before the grant is issued, and when a saved
+batch is resumed. The confirmation names the machine. Viewing and revoking
+have no such condition, so grants stay visible and revocable after a session
+moves or ends.
+
 Keep the same `id`, item, grant and exact text across retries. If the first
 call omitted `id`, omitting it again derives the same operation. Check
 `list_grants` after losing a reply. An operation with no recorded root may
