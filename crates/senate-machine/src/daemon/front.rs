@@ -1345,6 +1345,7 @@ macro_rules! request_selector {
             | Request::Secretaries { session, .. }
             | Request::Handover { session, .. }
             | Request::PersonalDispatch { session, .. }
+            | Request::PersonalHandover { session, .. }
             | Request::PersonalGrants { session, .. }
             | Request::SecretaryWork { session, .. }
             | Request::SessionContext { session, .. }

@@ -379,6 +379,19 @@ impl Front {
             Ok(())
         };
         match &request {
+            Request::PersonalHandover { review, .. } => {
+                check()?;
+                let guard = LocalDispatch {
+                    front: self.clone(),
+                    selector: selector.clone(),
+                    peer: process.clone(),
+                };
+                let reviewed = desk
+                    .review(&actor, review.clone(), Arc::new(guard))
+                    .await
+                    .map_err(|e| IpcError::bad_request(e.to_string()))?;
+                Ok(json!(reviewed))
+            }
             Request::PersonalGrants { .. } => {
                 let mut grants = desk
                     .receipts()

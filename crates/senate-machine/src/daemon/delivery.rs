@@ -1237,6 +1237,7 @@ impl Shared {
             Request::Secretaries { session, .. } => ("secretaries", session),
             Request::Handover { session, .. }
             | Request::PersonalDispatch { session, .. }
+            | Request::PersonalHandover { session, .. }
             | Request::PersonalGrants { session, .. }
             | Request::SecretaryWork { session, .. } => ("secretary_work", session),
             Request::SetChair { session, .. } => ("set_chair", session),

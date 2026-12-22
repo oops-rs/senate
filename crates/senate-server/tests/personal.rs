@@ -299,6 +299,14 @@ async fn open_scoped(
     policy: PersonalPolicy,
     scope: Option<Vec<CommitteeId>>,
 ) -> Rig {
+    open_as(inner, policy, scope, false).await
+}
+async fn open_as(
+    inner: Arc<dyn LogStore>,
+    policy: PersonalPolicy,
+    scope: Option<Vec<CommitteeId>>,
+    speaker: bool,
+) -> Rig {
     let store = Arc::new(Faulty {
         pause: Default::default(),
         fail_bind: Default::default(),
@@ -316,6 +324,9 @@ async fn open_scoped(
         before_append: AtomicBool::new(false),
     });
     let mut r = roster();
+    if speaker {
+        r.speaker = Some(path("alice").into());
+    }
     r.principals[0].committees = scope.map(|ids| ids.into_iter().collect());
     r.agents = AGENTS.map(|a| seated(a, "alice")).into();
     let running = Server::builder(ServerConfig::new(r, tokens()), store.clone())
@@ -1713,6 +1724,9 @@ async fn handover_is_one_question_with_a_durable_receipt() {
     rig.prepare().await;
     let c = at("alpha");
     rig.seat(&c, "codex-backup").await;
+    let mut terms = batch([line("beta", 1, 0)]);
+    terms.sources.push(outside());
+    rig.desk.issue(terms).await.unwrap();
     let send = |goal| rig.desk.handover(outside(), c.clone(), goal);
     let first = send(goal()).await.unwrap();
     assert_eq!(first, send(goal()).await.unwrap());
@@ -1751,4 +1765,154 @@ async fn handover_sources_are_immutable_and_absent_in_legacy_receipts() {
         rig.desk.issue(terms).await,
         Err(PersonalError::Conflict(_))
     ));
+}
+
+use senate_core::handover::{Decision, Review};
+async fn requested(rig: &Rig) -> (SecretaryGrant, Review) {
+    rig.prepare().await;
+    rig.seat(&at("alpha"), "codex-backup").await;
+    let grant = line("beta", 3, 0);
+    let mut terms = batch([grant.clone()]);
+    terms.sources.push(outside());
+    rig.desk.issue(terms).await.unwrap();
+    let receipt = rig
+        .desk
+        .handover(outside(), at("alpha"), goal())
+        .await
+        .unwrap();
+    (
+        grant,
+        Review {
+            committee: receipt.committee,
+            thread: receipt.thread,
+            digest: receipt.digest,
+            action: Decision::Accept,
+        },
+    )
+}
+#[tokio::test]
+async fn handover_needs_current_grants_even_after_reappointment() {
+    let rig = open(Arc::new(MemoryStore::new()), on()).await;
+    let (_, review) = requested(&rig).await;
+    rig.appoint(false).await;
+    rig.appoint(true).await;
+    assert!(
+        rig.desk
+            .review(&path(SECRETARY), review, Arc::new(Allow))
+            .await
+            .is_err()
+    );
+}
+#[tokio::test]
+async fn handover_review_binds_one_item_and_rechecks_the_dispatch_batch() {
+    let rig = open(Arc::new(MemoryStore::new()), on()).await;
+    let (grant, review) = requested(&rig).await;
+    let actor = path(SECRETARY);
+    let decide = |r| rig.desk.review(&actor, r, Arc::new(Allow));
+    assert!(
+        decide(Review {
+            digest: "wrong".into(),
+            ..review.clone()
+        })
+        .await
+        .is_err()
+    );
+    assert!(
+        rig.desk
+            .review(&path("codex-backup"), review.clone(), Arc::new(Allow))
+            .await
+            .is_err()
+    );
+    let saved = decide(review.clone()).await.unwrap();
+    assert_eq!(saved, decide(review.clone()).await.unwrap());
+    assert!(
+        decide(Review {
+            action: Decision::Refuse {
+                reason: "no".into()
+            },
+            ..review
+        })
+        .await
+        .is_err()
+    );
+    assert_eq!(rig.desk.receipts().await.unwrap()[0].bound, 0);
+    let other = line("alpha", 1, 0);
+    rig.desk.issue(batch([other.clone()])).await.unwrap();
+    let send = |g: &SecretaryGrant| {
+        rig.desk.dispatch(
+            &actor,
+            DispatchIntent {
+                item: saved.item.clone().unwrap(),
+                ..intent(g, "test")
+            },
+            Arc::new(Allow),
+        )
+    };
+    assert!(send(&other).await.is_err());
+    assert!(send(&grant).await.is_ok());
+    rig.appoint(false).await;
+    assert!(send(&grant).await.is_err());
+}
+
+#[tokio::test]
+async fn handover_rejects_unlisted_sources_private_committees_and_unattested_events() {
+    let rig = open_as(Arc::new(MemoryStore::new()), on(), None, true).await;
+    let (_, review) = requested(&rig).await;
+    let mut other = outside();
+    other.machine = "elsewhere".into();
+    assert!(rig.desk.handover(other, at("alpha"), goal()).await.is_err());
+    let actor = path(SECRETARY);
+    let decide = |r| rig.desk.review(&actor, r, Arc::new(Allow));
+    let fake = senate_core::handover::Handover::new(outside(), &goal());
+    for kind in [Kind::Note, Kind::Question] {
+        let mut event = NewEvent::new(at("alpha"), kind, agent_addr("codex-backup"), "review")
+            .to(agent_addr(SECRETARY));
+        if event.kind == Kind::Question {
+            event = event.with_meta(senate_core::handover::ROOT, serde_json::json!(fake));
+        }
+        let saved = rig.store.append(event).await.unwrap();
+        assert!(
+            decide(Review {
+                thread: saved.event.seq,
+                ..review.clone()
+            })
+            .await
+            .is_err()
+        );
+    }
+    let bridge = rig.running.local_bridge.clone().unwrap();
+    let request = reqwest::Client::new()
+        .put(format!(
+            "{}{}",
+            rig.running.base_url(),
+            senate_core::api::committee_visibility_path(&review.committee)
+        ))
+        .json(&serde_json::json!({"private":true,"id":EventId::new()}))
+        .build()
+        .unwrap();
+    let response = bridge.send(request).await.unwrap();
+    assert!(
+        response.status().is_success(),
+        "{:?}",
+        response.text().await
+    );
+    assert!(decide(review).await.is_err());
+}
+#[tokio::test]
+async fn handover_refusal_is_final_and_uses_no_slots() {
+    let rig = open(Arc::new(MemoryStore::new()), on()).await;
+    let (_, review) = requested(&rig).await;
+    let actor = path(SECRETARY);
+    let decide = |r| rig.desk.review(&actor, r, Arc::new(Allow));
+    let no = Review {
+        action: Decision::Refuse {
+            reason: "outside scope".into(),
+        },
+        ..review.clone()
+    };
+    let result = decide(no.clone()).await.unwrap();
+    assert!(result.item.is_none());
+    assert_eq!(result, decide(no).await.unwrap());
+    assert!(decide(review).await.is_err());
+    assert_eq!(rig.desk.receipts().await.unwrap()[0].bound, 0);
 }

@@ -878,6 +878,8 @@ impl Personal {
                 return self.settle(&grant, &mut line, &binding, &event, true).await;
             }
         }
+        self.check_handover_dispatch(&intent.item, &actor, &line.batch)
+            .await?;
         let over = if line.line != LineState::Issued {
             Some("the grant is not in force")
         } else if grant.expires_at <= Utc::now() {
@@ -1036,6 +1038,14 @@ async fn finish<T: Send + 'static>(
 
 #[async_trait]
 impl PersonalDesk for Personal {
+    async fn review(
+        &self,
+        actor: &SenatorName,
+        review: senate_core::handover::Review,
+        check: Arc<dyn DispatchCheck>,
+    ) -> Result<senate_core::handover::ReviewReceipt, PersonalError> {
+        finish(self.clone().review_now(actor.clone(), review, check)).await
+    }
     async fn handover(
         &self,
         source: senate_core::handover::HandoverSource,

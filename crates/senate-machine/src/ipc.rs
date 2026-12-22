@@ -2967,6 +2967,10 @@ pub enum Request {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         verified: Option<(SenatorName, CommitteeId)>,
     },
+    PersonalHandover {
+        session: SessionSelector,
+        review: senate_core::handover::Review,
+    },
     PersonalGrants {
         session: SessionSelector,
     },
@@ -5119,6 +5123,7 @@ pub(crate) fn proof_kind(request: &Request) -> Option<(crate::mac_scope::ProofKi
         request,
         Request::Handover { .. }
             | Request::PersonalDispatch { .. }
+            | Request::PersonalHandover { .. }
             | Request::PersonalGrants { .. }
     ) {
         return Some((ProofKind::Session, true));

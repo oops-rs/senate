@@ -234,6 +234,14 @@ pub trait DispatchCheck: Send + Sync {
 /// so a route here would answer to every node.
 #[async_trait]
 pub trait PersonalDesk: Send + Sync {
+    async fn review(
+        &self,
+        _actor: &SenatorName,
+        _review: crate::handover::Review,
+        _check: std::sync::Arc<dyn DispatchCheck>,
+    ) -> Result<crate::handover::ReviewReceipt, PersonalError> {
+        Err(PersonalError::Refused("handover not supported".into()))
+    }
     async fn handover(
         &self,
         _source: crate::handover::HandoverSource,

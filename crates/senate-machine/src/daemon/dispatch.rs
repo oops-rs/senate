@@ -174,7 +174,7 @@ impl Shared {
                 on_heap(|| self.on_set_secretary_session(target_session, senator, principal, appointed)).await,
             ),
             Request::Desk { set } => wrap(on_heap(|| self.on_desk(set)).await),
-            Request::Handover {..} | Request::PersonalDispatch { .. } | Request::PersonalGrants { .. } =>
+            Request::Handover {..} | Request::PersonalDispatch { .. } | Request::PersonalHandover{..} | Request::PersonalGrants { .. } =>
                 Reply::err(IpcError::bad_request("personal work requires a local hosted process")),
             Request::SecretaryWork {
                 session,
@@ -1290,6 +1290,7 @@ pub(super) async fn serve_connection(
                         decoded,
                         Ok(Request::Handover { .. }
                             | Request::PersonalDispatch { .. }
+                            | Request::PersonalHandover { .. }
                             | Request::PersonalGrants { .. }
                             | Request::AcpVerify { .. }
                             | Request::SessionContext { .. }
@@ -1359,7 +1360,7 @@ pub(super) async fn serve_connection(
                     }
                     // Never route personal work through generic dispatch, even from
                     // an authorized relay. The socket peer must still own the host.
-                    Ok(request @ (Request::PersonalDispatch { .. } | Request::PersonalGrants { .. })) =>
+                    Ok(request @ (Request::PersonalDispatch { .. } | Request::PersonalHandover{..} | Request::PersonalGrants { .. })) =>
                         (wrap(on_heap(|| shared.personal_work(session_peer, request)).await), false),
                     Ok(_) if let Some(error) = identity_refusal => (Reply::err(error), false),
  Ok(Request::Handover{ metadata,session,goal,verified:None }) if !remote_operator && same_owner =>

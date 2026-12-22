@@ -49,3 +49,23 @@ pub struct HandoverReceipt {
     pub digest: String,
     pub state: String,
 }
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Review {
+    pub committee: CommitteeId,
+    pub thread: Seq,
+    pub digest: String,
+    pub action: Decision,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
+pub enum Decision {
+    Accept,
+    Refuse { reason: String },
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReviewReceipt {
+    pub item: Option<EventId>,
+    pub answer: Seq,
+}
