@@ -1075,6 +1075,30 @@ impl PersonalDesk for Personal {
             })
     }
 
+    async fn list_secretary_scopes(
+        &self,
+        actor: Option<&SenatorName>,
+    ) -> Result<Vec<sins::api::SecretaryScope>, PersonalError> {
+        ops::roles::list_secretary_scopes(&self.ops, &self.person()?, actor)
+            .await
+            .map_err(|e| PersonalError::Appointment {
+                code: e.code().to_owned(),
+                message: e.message().to_owned(),
+            })
+    }
+
+    async fn set_secretary_scope(
+        &self,
+        change: sins::api::SetSecretaryScope,
+    ) -> Result<sins::api::SecretaryScope, PersonalError> {
+        ops::roles::set_secretary_scope(&self.ops, &self.person()?, change)
+            .await
+            .map_err(|e| PersonalError::Appointment {
+                code: e.code().to_owned(),
+                message: e.message().to_owned(),
+            })
+    }
+
     async fn unavailable(&self, actor: &SenatorName, intent: &DispatchIntent) {
         if let Err(error) = self
             .dispatch_status(
