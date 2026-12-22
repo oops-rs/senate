@@ -3904,10 +3904,28 @@ pub(super) mod tests {
         let status = |seq| -> anyhow::Result<_> {
             Ok(shared.store.item(&worker, &project, seq)?.unwrap().status)
         };
+        // The untriaged office waits only 250 ms. Set the age in this
+        // fixture's queue so scheduler delays cannot choose the branch.
+        // Routing treats a future enqueue time as zero elapsed.
+        let set_age = |seq: Seq, age: chrono::TimeDelta| -> anyhow::Result<()> {
+            let db = rusqlite::Connection::open(home.path().join("state.db"))?;
+            assert_eq!(
+                db.execute(
+                    "UPDATE queue SET enqueued_at = ?1 WHERE committee = 'project' AND seq = ?2",
+                    rusqlite::params![
+                        (chrono::Utc::now() - age).timestamp_millis(),
+                        i64::try_from(seq.0)?
+                    ],
+                )?,
+                1
+            );
+            Ok(())
+        };
         for (seq, early_pass) in [(1, false), (3, true)] {
             let req = request(seq);
             shared.store.enqueue(&worker, &req)?;
             if early_pass {
+                set_age(req.seq, chrono::TimeDelta::minutes(-1))?;
                 shared.delivery_pass().await?;
                 assert_eq!(status(req.seq)?, ItemStatus::Pending);
             }
@@ -3919,8 +3937,20 @@ pub(super) mod tests {
             assert_eq!(status(req.seq)?, ItemStatus::Cancelled);
             assert!(seqs(&pushes).is_empty());
         }
+        // The same request past the wait without a verdict is cancelled.
+        let expired = request(5);
+        shared.store.enqueue(&worker, &expired)?;
+        set_age(expired.seq, chrono::TimeDelta::seconds(1))?;
+        shared.delivery_pass().await?;
+        assert_eq!(status(expired.seq)?, ItemStatus::Cancelled);
+        assert_eq!(
+            shared.store.local_deliveries(&expired)?[0].via.as_deref(),
+            Some("unverified_request")
+        );
+        assert!(seqs(&pushes).is_empty());
+
         // An old own_agent note cannot turn a sibling into a human at handover.
-        let req = request(5);
+        let req = request(7);
         shared.store.enqueue(&worker, &req)?;
         shared.observe_task(
             &worker,
