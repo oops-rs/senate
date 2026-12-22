@@ -211,6 +211,27 @@ impl Personal {
         .await
         .map_err(failed)
     }
+}
+
+// Current permission policy for outside work. Dispatch independently checks
+// the grant it actually spends, even when intake used an earlier batch.
+impl Personal {
+    async fn registered_batch(
+        &self,
+        h: &Handover,
+        id: &EventId,
+    ) -> Result<Option<GrantBatch>, PersonalError> {
+        Ok(self
+            .batch(id)
+            .await?
+            .filter(|batch| batch.sources.contains(&h.source.machine)))
+    }
+
+    async fn active_grants(&self) -> Result<Vec<SecretaryGrant>, PersonalError> {
+        ops::secretary_work::list_grants(&self.ops, &self.person()?)
+            .await
+            .map_err(failed)
+    }
 
     // Decisions hold the desk turn. Reminder checks are advisory only.
     async fn authorized(
@@ -231,9 +252,7 @@ impl Personal {
         }
         // This snapshot checks registration only. A dispatch still needs its
         // own grant, slot, chair check and execution permit.
-        let active = ops::secretary_work::list_grants(&self.ops, &self.person()?)
-            .await
-            .map_err(failed)?;
+        let active = self.active_grants().await?;
         self.registered(h, required, &active).await
     }
 
@@ -249,8 +268,7 @@ impl Personal {
                 && let Some(mut line) = self.line(&grant.id).await?
                 && required.is_none_or(|id| id == &line.batch)
                 && line.line == LineState::Issued
-                && let Some(batch) = self.batch(&line.batch).await?
-                && batch.sources.contains(&h.source.machine)
+                && let Some(batch) = self.registered_batch(h, &line.batch).await?
                 && batch.lines.contains(grant)
                 && !self.chair_changed(grant, &mut line).await?
             {
@@ -267,10 +285,10 @@ impl Personal {
         choice: &Record,
     ) -> Result<Option<SecretaryGrant>, PersonalError> {
         let id = &choice.batch;
-        let batch = self.batch(id).await?.ok_or_else(denied)?;
-        if !batch.sources.contains(&choice.handover.source.machine) {
-            return Err(denied());
-        }
+        let batch = self
+            .registered_batch(&choice.handover, id)
+            .await?
+            .ok_or_else(denied)?;
         let now = Utc::now();
         let mut expired = None;
         let mut all_expired = true;
@@ -317,17 +335,30 @@ impl Personal {
             .await
             .map_err(|_| denied())??;
         // The process check may have yielded across a dismissal.
-        if grant.expires_at <= Utc::now()
-            || !ops::secretary_work::list_grants(&self.ops, &self.person()?)
-                .await
-                .map_err(failed)?
-                .contains(&grant)
-        {
+        if grant.expires_at <= Utc::now() || !self.active_grants().await?.contains(&grant) {
             return Err(denied());
         }
         Ok(())
     }
 
+    pub(super) async fn check_handover_dispatch(
+        &self,
+        item: &EventId,
+        actor: &SenatorName,
+        batch: &EventId,
+    ) -> Result<(), PersonalError> {
+        if let Some(r) = self.record(item).await?
+            && (!r.accepted()
+                || &r.handover.secretary != actor
+                || self.registered_batch(&r.handover, batch).await?.is_none())
+        {
+            return Err(denied());
+        }
+        Ok(())
+    }
+}
+
+impl Personal {
     // SINS team history supports stable Change ids and 4096-byte notes.
     // Include the complete content digest in the first part so even an
     // interrupted multi-note retry cannot change the unwritten suffix.
@@ -462,24 +493,6 @@ impl Personal {
         self.replies.invalidate().await;
         Ok(receipt)
     }
-    pub(super) async fn check_handover_dispatch(
-        &self,
-        item: &EventId,
-        actor: &SenatorName,
-        batch: &EventId,
-    ) -> Result<(), PersonalError> {
-        if let Some(r) = self.record(item).await?
-            && (!r.accepted()
-                || &r.handover.secretary != actor
-                || !self
-                    .batch(batch)
-                    .await?
-                    .is_some_and(|b| b.sources.contains(&r.handover.source.machine)))
-        {
-            return Err(denied());
-        }
-        Ok(())
-    }
     pub(super) async fn pending_handovers(&self) -> Result<Vec<PersonalReply>, PersonalError> {
         if !self.policy.enabled {
             return Ok(vec![]);
@@ -515,9 +528,7 @@ impl Personal {
         if open.is_empty() {
             return Ok(pending);
         }
-        let active = ops::secretary_work::list_grants(&self.ops, &self.person()?)
-            .await
-            .map_err(failed)?;
+        let active = self.active_grants().await?;
         for (key, value) in open {
             let id: EventId = decode(value)?;
             let mut r = self.record(&id).await?.ok_or_else(denied)?;
