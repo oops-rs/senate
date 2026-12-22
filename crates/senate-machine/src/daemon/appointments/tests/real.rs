@@ -251,6 +251,88 @@ async fn a_secretary_appoints_chairs_only_where_it_is_appointed() {
     server.shutdown().await.unwrap();
 }
 
+/// The way every session comes in: the calling process has to own the
+/// session it names, and a managed seat is refused under any name.
+#[cfg(unix)]
+#[tokio::test]
+async fn only_the_secretarys_own_process_appoints_a_chair() -> anyhow::Result<()> {
+    use crate::kernel_process::{BoundProcess, inspect};
+    let dir = tempfile::tempdir()?;
+    let (server, mut front) = start(dir.path(), Arc::new(MemoryStore::new()), "alice").await;
+    front.user_presence_auth = false;
+    let front = Arc::new(front);
+    let s = front.primary();
+    heartbeat(s, &["api"]).await;
+    let secretary = session(s, "run", "worker");
+    session(s, "boss", "lead");
+    let card = one(s, &secretary, request(Role::Secretary, &["api"])).await;
+    let done = device(&front, "app", approve(&card)).await;
+    assert_eq!(done.state, State::Applied);
+
+    let program = || {
+        tokio::process::Command::new("/bin/sleep")
+            .arg("30")
+            .kill_on_drop(true)
+            .spawn()
+    };
+    let (own, chair, managed) = (program()?, program()?, program()?);
+    let [own, chair, managed] = [&own, &chair, &managed].map(|p| p.id().unwrap());
+    for (id, pid) in [("run", own), ("boss", chair)] {
+        let owner = BoundProcess::capture(inspect(pid)?.identity)?;
+        s.store.claim_native_process(id, &owner, false)?;
+    }
+    let seat = format!("{}test", crate::daemon::managed_acp::SESSION_PREFIX);
+    let _seat = s.managed_acp.register(
+        seat.clone(),
+        "worker".parse()?,
+        "api".parse()?,
+        dir.path().into(),
+        managed,
+    )?;
+
+    let call = async |peer: Option<u32>, id: Option<&str>, senator: &str| {
+        let selector = SessionSelector {
+            session_id: id.map(Into::into),
+            claude_pid: None,
+        };
+        let action = Action::Chair {
+            id: EventId::new(),
+            committee: "api".parse().unwrap(),
+            senator: senator.parse().unwrap(),
+        };
+        front.appointment_session(peer, selector, action).await
+    };
+    let test = std::process::id();
+    for (peer, id, why) in [
+        (
+            Some(chair),
+            Some("run"),
+            "a chair naming the secretary's session",
+        ),
+        (Some(managed), Some("run"), "a managed seat naming it"),
+        (Some(test), Some("run"), "a program with no session"),
+        (None, Some("run"), "an unknown caller"),
+        (Some(own), None, "no session named"),
+        (Some(chair), Some("boss"), "a chair as itself"),
+        (
+            Some(managed),
+            Some(seat.as_str()),
+            "a managed seat as itself",
+        ),
+    ] {
+        let reply = call(peer, id, "next").await;
+        assert!(!reply.ok, "{why}");
+        let info = s.verified_chair_info(&"api".parse()?).await?;
+        assert!(info.appointments.is_empty(), "{why}: {info:?}");
+    }
+    let reply = call(Some(own), Some("run"), "lead").await;
+    assert!(reply.ok, "{:?}", reply.error);
+    // An appointed chair is still not the committee's secretary.
+    assert!(!call(Some(chair), Some("boss"), "next").await.ok);
+    server.shutdown().await?;
+    Ok(())
+}
+
 /// What the model is for: a session asks for three committees at once and the
 /// person confirms once. The secretary then appoints chairs and hands them
 /// goals, and each chair starts a worker and gives it more work. Nothing in
