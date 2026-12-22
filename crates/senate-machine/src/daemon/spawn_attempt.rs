@@ -140,8 +140,12 @@ impl Shared {
             event.id = link.notice.clone();
             self.store.queue_host_notice(&event).map_err(internal)?;
         }
-        self.worker_started(id.to_string(), reply.senator.clone())
-            .await?;
+        self.worker_started(
+            id.to_string(),
+            reply.senator.clone(),
+            reply.session_id.clone(),
+        )
+        .await?;
         if link.is_some() {
             self.flush_host_notices().await;
         }
@@ -188,7 +192,7 @@ impl Shared {
         let json = match saved {
             Ok(Some(json)) => json,
             Ok(None) => {
-                let _ = self.remove_waiter(entry.id).await;
+                let _ = self.worker_receipt_missing(entry.id).await;
                 return;
             }
             Err(error) => {
@@ -235,6 +239,10 @@ impl Shared {
                 error.code.as_str(),
                 "worker_waiting" | codes::SERVER | codes::MACHINE_OFFLINE
             ) {
+                return;
+            }
+            if error.code == codes::SPAWN_OUTCOME_UNKNOWN {
+                let _ = self.worker_receipt_missing(entry.id).await;
                 return;
             }
             record.phase = Phase::Withdrawn;

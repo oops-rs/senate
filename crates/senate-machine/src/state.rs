@@ -4239,6 +4239,22 @@ impl Store {
         .collect()
     }
 
+    /// A retired hosted session keeps a history row. A paused session or
+    /// a stopped host whose binding remains is still resumable.
+    pub(crate) fn worker_retired(
+        &self,
+        worker: &SenatorName,
+        session: Option<&str>,
+    ) -> Result<bool, StoreError> {
+        Ok(self.conn().query_row(
+            "SELECT NOT EXISTS (SELECT 1 FROM sessions s WHERE s.agent=?1
+             AND (?2 IS NULL OR s.session_id=?2)
+             AND (s.state!='ended' OR s.host_id IS NOT NULL)
+             AND NOT EXISTS (SELECT 1 FROM hosted_native_seats n WHERE n.session_id=s.session_id AND n.retired=1))
+             AND NOT EXISTS (SELECT 1 FROM hosted_paused WHERE agent=?1)",
+             params![agent_text(worker),session],|row|row.get(0))?)
+    }
+
     pub(crate) fn worker_queue(&self) -> Result<Option<String>, StoreError> {
         Ok(self
             .conn()

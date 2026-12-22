@@ -80,6 +80,8 @@ struct Brief {
     #[serde(default)]
     unknown: bool,
     worker: Option<SenatorName>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    worker_session: Option<String>,
     filed: Option<Seq>,
     expires: i64,
 }
@@ -134,7 +136,7 @@ struct Ledger {
 enum Action {
     Stage(String, Brief),
     Retired(String),
-    Finished(String, Option<SenatorName>),
+    Finished(String, Option<(SenatorName, String)>),
     Filed(String, SenatorName, Seq),
     Start {
         id: String,
@@ -148,6 +150,7 @@ enum Action {
         cancel: Option<String>,
     },
     Poll,
+    Missing(String),
     Remove(String),
 }
 
@@ -161,7 +164,7 @@ struct Outcome {
     #[serde(default)]
     node_status: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    unfiled: BTreeMap<String, SenatorName>,
+    unfiled: BTreeMap<String, (SenatorName, Option<String>)>,
     held: BTreeMap<String, usize>,
     unreported: BTreeSet<String>,
     briefs: BTreeMap<String, Brief>,
@@ -199,10 +202,15 @@ impl Ledger {
                 || b.expires > now
                 || self.line.iter().any(|e| &e.id == id)
         });
+        let action = match action {
+            Action::Missing(id) if self.claimed.contains(&id) => Action::Finished(id, None),
+            other => other,
+        };
         match action {
             Action::Stage(id, mut brief) => {
                 brief.origin = node.into();
                 brief.target = None;
+                brief.worker_session = None;
                 brief.unknown = false;
                 if let Some(old) = self.briefs.get(&id) {
                     if old.committee != brief.committee
@@ -232,7 +240,10 @@ impl Ledger {
                 {
                     if let Some(b) = self.briefs.get_mut(&id) {
                         b.unknown = worker.is_none();
-                        b.worker = worker;
+                        if let Some((name, session)) = worker {
+                            b.worker = Some(name);
+                            b.worker_session = Some(session);
+                        }
                     }
                     self.claimed.remove(&id);
                     self.line.retain(|e| e.id != id);
@@ -384,7 +395,7 @@ impl Ledger {
                     }
                 }
             }
-            Action::Remove(id) => {
+            Action::Missing(id) | Action::Remove(id) => {
                 if self.line.iter().any(|e| e.node == node && e.id == id) {
                     self.claimed.remove(&id);
                 }
@@ -516,7 +527,7 @@ impl Shared {
                     && brief_valid(b)
                     && let Some(worker) = &b.worker
                 {
-                    unfiled.insert(id.clone(), worker.clone());
+                    unfiled.insert(id.clone(), (worker.clone(), b.worker_session.clone()));
                 }
             }
         }
@@ -833,12 +844,17 @@ impl Shared {
             target: None,
             unknown: false,
             worker: None,
+            worker_session: None,
             filed: None,
             expires,
         };
         self.admission(Action::Stage(uuid.to_string(), brief))
             .await?;
         Ok(())
+    }
+
+    pub(super) async fn worker_receipt_missing(&self, id: String) -> Result<(), IpcError> {
+        self.admission(Action::Missing(id)).await.map(|_| ())
     }
 
     pub(super) async fn worker_unknown(&self, id: String) -> Result<(), IpcError> {
@@ -849,8 +865,10 @@ impl Shared {
         &self,
         id: String,
         worker: SenatorName,
+        session: String,
     ) -> Result<(), IpcError> {
-        self.admission(Action::Finished(id, Some(worker))).await?;
+        self.admission(Action::Finished(id, Some((worker, session))))
+            .await?;
         Ok(())
     }
 
@@ -1098,9 +1116,12 @@ impl Shared {
         if !poll.unfiled.is_empty() {
             // Only the worker's own machine can confirm retirement.
             // A stopped session with a resumable record still owns its task.
-            let sessions = self.store.current_sessions().map_err(internal)?;
-            for (id, agent) in poll.unfiled {
-                if !sessions.iter().any(|s| s.agent == agent) {
+            for (id, (agent, session)) in poll.unfiled {
+                if self
+                    .store
+                    .worker_retired(&agent, session.as_deref())
+                    .map_err(internal)?
+                {
                     self.admission(Action::Retired(id)).await?;
                 }
             }
@@ -1217,6 +1238,187 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn review_limit_unknown() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let front = machines::tests::test_front_with(dir.path(), "studio", None).await;
+        let s = front.primary();
+        let c: CommitteeId = "west".parse()?;
+        let id = ipc::new_spawn_attempt_id();
+        let chair: SenatorName = "lead".parse()?;
+        let actor = Address::senator(&chair).in_text();
+        let brief = Brief {
+            committee: c.clone(),
+            link: Link {
+                chair,
+                parent: Seq(1),
+                grant: Seq(2),
+                notice: EventId::new(),
+            },
+            prompt: "test".into(),
+            origin: String::new(),
+            target: None,
+            unknown: false,
+            worker: None,
+            worker_session: None,
+            filed: None,
+            expires: i64::MAX,
+        };
+        let mut held = vec![];
+        for i in 0..8 {
+            held.push(
+                s.reserve_worker(&c, &i.to_string(), actor.clone(), Source::Agent)
+                    .await?,
+            );
+        }
+        s.admission(Action::Stage(id.clone(), brief)).await?;
+        assert!(
+            matches!(s.reserve_worker(&c, &id, actor.clone(), Source::Agent).await,
+            Err(e) if e.code == "worker_waiting")
+        );
+        drop(held);
+        // Freeze a caller retry between begin_launch and record_created.
+        let guard = s.spawn_attempts.lock().await;
+        let _permit = s
+            .reserve_worker(&c, &id, actor.clone(), Source::Queued)
+            .await?;
+        let order = s.resolve_spawn_order(host_policy::SpawnInput {
+            runtime: Some(ipc::HostedRuntime::Claude),
+            profile: None,
+            committee: c.clone(),
+            alias: None,
+            duty: None,
+            cwd: dir.path().to_owned().into(),
+            chair: false,
+            secretary: false,
+            prompt: None,
+            model: Default::default(),
+        })?;
+        let record = serde_json::json!({"phase":"Launching","actor":actor,"order":order});
+        assert!(s.store.insert_spawn_attempt(&id, &record.to_string(), 0)?);
+        drop(guard);
+        s.store.prune_delivery(Default::default())?;
+        assert!(s.store.spawn_attempt(&id)?.is_none());
+        s.drain_workers().await?;
+        let list = s
+            .admission(Action::Inspect {
+                committee: c,
+                actor,
+                cancel: None,
+            })
+            .await?;
+        assert!(list.briefs.get(&id).is_some_and(|b| b.unknown));
+        Ok(())
+    }
+    #[tokio::test]
+    async fn review_limit_retired() -> anyhow::Result<()> {
+        use crate::state::{HostedRegistration, SessionUpsert};
+        let dir = tempfile::tempdir()?;
+        let front = machines::tests::test_front_with(dir.path(), "studio", None).await;
+        let shared = front.primary();
+        let c: CommitteeId = "west".parse()?;
+        let mut hosts = Vec::new();
+        for i in 0..8 {
+            let id = EventId::new();
+            let path = crate::host::directory(&Paths::new(dir.path()), &id);
+            std::fs::create_dir_all(&path)?;
+            crate::fsmode::set_mode(path.parent().unwrap(), 0o700)?;
+            crate::fsmode::set_mode(&path, 0o700)?;
+            let owner = std::fs::File::create_new(path.join("owner"))?;
+            owner.lock()?;
+            let s = shared.store.register_hosted_session(
+                &SessionUpsert {
+                    session_id: format!("worker-{i}"),
+                    cwd: dir.path().into(),
+                    git_root: None,
+                    branch: None,
+                    inferred_committee: None,
+                    socket: None,
+                    token: None,
+                    claude_pid: None,
+                    transcript_path: None,
+                    ancestor_pids: vec![],
+                    runtime: Runtime::Claude,
+                    agent: format!("claude-worker-{i}").parse()?,
+                    agent_source: AgentSource::Harness,
+                },
+                &id,
+                &c,
+                HostedRegistration {
+                    cursor: None,
+                    model: &Default::default(),
+                    review_mode: None,
+                    private_codex: false,
+                    project: Default::default(),
+                },
+            )?;
+            hosts.push((owner, id, s));
+        }
+        assert_eq!(shared.occupancy()?[&c], 8);
+
+        let (owner, _, session) = hosts.pop().unwrap();
+        let s = shared;
+        let worker = session.agent;
+        let id = ipc::new_spawn_attempt_id();
+        let chair: SenatorName = "lead".parse()?;
+        let actor = Address::senator(&chair).in_text();
+        let brief = Brief {
+            committee: c.clone(),
+            link: Link {
+                chair,
+                parent: Seq(1),
+                grant: Seq(2),
+                notice: EventId::new(),
+            },
+            prompt: "test".into(),
+            origin: String::new(),
+            target: None,
+            unknown: false,
+            worker: None,
+            worker_session: None,
+            filed: None,
+            expires: i64::MAX,
+        };
+
+        s.admission(Action::Stage(id.clone(), brief)).await?;
+        assert!(
+            s.reserve_worker(&c, &id, actor.clone(), Source::Agent)
+                .await
+                .is_err()
+        );
+        drop(owner);
+        s.store
+            .set_session_state(&session.session_id, crate::session::SessionState::Ended)?;
+        let _permit = s
+            .reserve_worker(&c, &id, actor.clone(), Source::Queued)
+            .await?;
+        s.worker_started(id.clone(), worker, session.session_id.clone())
+            .await?;
+        s.drain_workers().await?;
+        let before = s
+            .admission(Action::Inspect {
+                committee: c.clone(),
+                actor: actor.clone(),
+                cancel: None,
+            })
+            .await?;
+        assert!(before.briefs.contains_key(&id), "stopped but still bound");
+        assert!(
+            s.store
+                .retire_session(&session.session_id, &Paths::new(dir.path()))?
+                .is_some()
+        );
+        s.drain_workers().await?;
+        let list = s
+            .admission(Action::Inspect {
+                committee: c,
+                actor,
+                cancel: None,
+            })
+            .await?;
+        assert!(!list.briefs.contains_key(&id));
+        Ok(())
+    }
+    #[tokio::test]
     async fn worker_limit_poll_during_launch_preserves_delegated_brief() -> anyhow::Result<()> {
         let dir = tempfile::tempdir()?;
         let front = machines::tests::test_front_with(dir.path(), "studio", None).await;
@@ -1238,6 +1440,7 @@ mod tests {
             target: None,
             unknown: false,
             worker: None,
+            worker_session: None,
             filed: None,
             expires: i64::MAX,
         };
@@ -1282,7 +1485,8 @@ mod tests {
         }
         drop(poll);
         let worker: SenatorName = "worker".parse()?;
-        s.worker_started(id.clone(), worker.clone()).await?;
+        s.worker_started(id.clone(), worker.clone(), "fixture".into())
+            .await?;
         drop(guard);
         let list = s
             .admission(Action::Inspect {
@@ -1399,6 +1603,7 @@ mod tests {
                     prompt: "keep".into(),
                     unknown: false,
                     worker: None,
+                    worker_session: None,
                     filed: None,
                     expires: 2,
                 },
@@ -1406,7 +1611,7 @@ mod tests {
             let end = if unknown {
                 Action::Finished(id.clone(), None)
             } else {
-                Action::Finished(id.clone(), Some("worker".parse()?))
+                Action::Finished(id.clone(), Some(("worker".parse()?, "fixture".into())))
             };
             q.apply("local", end, &Counts::new(), &config, 3)?;
             let list = q.apply(
