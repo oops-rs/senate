@@ -54,6 +54,7 @@ struct Authority {
     agent_speaker: bool,
     term: String,
     held: Vec<CommitteeId>,
+    archived: Vec<CommitteeId>,
     agents: Vec<SenatorName>,
 }
 
@@ -127,6 +128,7 @@ impl dyn AppointmentGrant + '_ {
             speaker,
             agent_speaker: office.kind == senate_core::SenatorKind::Agent,
             held,
+            archived: me.archived,
             agents: me.agents,
         })
     }
@@ -653,7 +655,7 @@ impl Shared {
             .grant()
             .authority(self, Some(&who.senator))
             .await?;
-        if !committees.iter().all(|c| facts.permits(c)) {
+        if role == Role::Chair && !facts.permits(&committees[0]) {
             return Err(IpcError::bad_request(l.pick(
                 "只能申请当前 Speaker 管辖的公开委员会。",
                 "Choose public committees held by the current Speaker.",
@@ -732,9 +734,20 @@ impl Shared {
         card.question = match &before.expected {
             Expected::Chair(shown) => chair_question(l, &card, shown),
             Expected::Secretary(scope) => {
-                card.retained = scope.appointments.keys().cloned().collect();
+                let (archived, retained): (Vec<_>, Vec<_>) = scope
+                    .appointments
+                    .keys()
+                    .cloned()
+                    .partition(|c| facts.archived.contains(c));
+                card.retained = retained;
                 card.committees
                     .retain(|c| !scope.appointments.contains_key(c));
+                if !card.committees.iter().all(|c| facts.permits(c)) {
+                    return Err(IpcError::bad_request(l.pick(
+                        "只能申请当前 Speaker 管辖的公开委员会。",
+                        "Choose public committees held by the current Speaker.",
+                    )));
+                }
                 if card.committees.is_empty() {
                     return Err(IpcError::bad_request(
                         l.pick("已管理这些委员会。", "Already managing these committees."),
@@ -759,6 +772,13 @@ impl Shared {
                     q.push_str(&l.pick(
                         format!("\n已管理 {held}。"),
                         format!("\nAlready manages {held}."),
+                    ));
+                }
+                if !archived.is_empty() {
+                    let ends = joined(l, &archived);
+                    q.push_str(&l.pick(
+                        format!("\n结束在已归档委员会 {ends} 的任命。"),
+                        format!("\nEnds for archived {ends}."),
                     ));
                 }
                 q
@@ -895,12 +915,13 @@ impl Authority {
         self.term == r.term
             && self.owner == r.owner
             && self.speaker != r.card.senator
-            && (r.card.removal
-                || r.card
-                    .committees
-                    .iter()
-                    .chain(&r.card.retained)
-                    .all(|c| self.permits(c)))
+            && (r.card.removal || r.card.committees.iter().all(|c| self.permits(c)))
+            // Archive status can change without changing the appointment IDs.
+            && match &r.before {
+                Expected::Secretary(scope) if !r.card.removal => scope.appointments.keys()
+                    .all(|c| self.archived.contains(c) != r.card.retained.contains(c)),
+                _ => true,
+            }
     }
     fn actor(&self, caller: &Caller) -> Option<Actor> {
         let speaker = self.speaker.clone();

@@ -50,6 +50,9 @@ async fn device(front: &Arc<Front>, origin: &'static str, decision: Decision) ->
     )
 }
 async fn heartbeat(s: &Shared, cs: &[&str]) {
+    worker_presence(s, cs, false).await
+}
+async fn worker_presence(s: &Shared, cs: &[&str], left: bool) {
     for c in names(cs) {
         s.api
             .heartbeat(
@@ -60,9 +63,9 @@ async fn heartbeat(s: &Shared, cs: &[&str]) {
                     hosted: None,
                     paused: false,
                     agent: "worker".parse().unwrap(),
-                    sessions: 1,
+                    sessions: u32::from(!left),
                     cursor: Seq::ZERO,
-                    left: false,
+                    left,
                 },
             )
             .await
@@ -462,5 +465,54 @@ async fn removing_a_partial_scope_stops_recovery_of_the_old_operation() {
                 .is_none()
         );
     }
+    server.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn additions_keep_private_scope_and_explicitly_end_archived_appointments() {
+    let dir = tempfile::tempdir().unwrap();
+    let (server, front) = start(dir.path(), Arc::new(MemoryStore::new()), "alice").await;
+    let s = front.primary();
+    heartbeat(s, &["old", "hidden"]).await;
+    let worker = session(s, "run", "worker");
+    let person = local_person(true);
+    let c = one(s, &worker, request(Role::Secretary, &["old", "hidden"])).await;
+    assert_eq!(
+        one(s, &person, answer(&c, true)).await.state,
+        State::Applied
+    );
+    worker_presence(s, &["old"], true).await;
+    s.on_archive_committee("old".parse().unwrap(), true, None)
+        .await
+        .unwrap();
+    s.on_set_committee_visibility(
+        "hidden".parse().unwrap(),
+        ipc::CommitteeVisibilityOp::MakePrivate,
+        None,
+    )
+    .await
+    .unwrap();
+    let more = one(s, &worker, request(Role::Secretary, &["studio"])).await;
+    let applied = one(s, &person, answer(&more, true)).await;
+    assert_eq!(applied.state, State::Applied, "{applied:?}");
+    assert_eq!(more.retained, names(&["hidden"]));
+    assert_eq!(more.committees, names(&["studio"]));
+    assert!(more.question.contains("Ends for archived old."));
+    let scopes = s
+        .personal
+        .as_ref()
+        .unwrap()
+        .list_secretary_scopes(None)
+        .await
+        .unwrap();
+    assert_eq!(
+        scopes[0]
+            .state()
+            .appointments
+            .keys()
+            .cloned()
+            .collect::<Vec<_>>(),
+        names(&["hidden", "studio"])
+    );
     server.shutdown().await.unwrap();
 }
