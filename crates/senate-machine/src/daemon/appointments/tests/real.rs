@@ -797,3 +797,68 @@ async fn review_archived_retry() {
     server.shutdown().await.unwrap();
     assert_eq!(read(again).id, first.id);
 }
+
+#[tokio::test]
+async fn review_already_appointed_chair_has_no_second_card() {
+    let dir = tempfile::tempdir().unwrap();
+    let (server, front) = start(dir.path(), Arc::new(MemoryStore::new()), "alice").await;
+    let s = front.primary();
+    let worker = session(s, "run", "worker");
+    let a = one(s, &worker, request(Role::Chair, &["studio"])).await;
+    assert_eq!(
+        one(s, &local_person(true), answer(&a, true)).await.state,
+        State::Applied
+    );
+    let b = s
+        .appointment_call(worker, request(Role::Chair, &["studio"]))
+        .await;
+    assert!(b.error.unwrap().message.contains("already chairs"));
+    assert!(s.store.active_appointments().unwrap().is_empty());
+    server.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn review_sent_after_speaker_returns() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = Arc::new(MemoryStore::new());
+    let (server, front) = start(dir.path(), log.clone(), "alice").await;
+    let s = front.primary();
+    let worker = session(s, "run", "worker");
+    let c = one(s, &worker, request(Role::Secretary, &["studio"])).await;
+    let mut r = s.record(&c.id).unwrap();
+    r.card.decided_by = Some(Actor::Person {
+        speaker: "alice".parse().unwrap(),
+        machine: None,
+        presence_checked: true,
+    });
+    r.card.decided_at = Some(Utc::now() - chrono::Duration::days(3));
+    r.card.expires_at = Utc::now() - chrono::Duration::days(2);
+    r.card.state = State::Approved;
+    r.sent = true;
+    s.save_card(&r).unwrap();
+    drop(front);
+    server.shutdown().await.unwrap();
+    let (server, front) = start(dir.path(), log.clone(), "next").await;
+    assert!(
+        front
+            .primary()
+            .verified_me()
+            .await
+            .unwrap()
+            .office
+            .unwrap()
+            .kind
+            == senate_core::SenatorKind::Agent
+    );
+    drop(front);
+    server.shutdown().await.unwrap();
+    let (server, front) = start(dir.path(), log, "alice").await;
+    let s = front.primary();
+    session(s, "run", "worker");
+    s.recover_appointments().await.unwrap();
+    let result = s.record(&c.id).unwrap().card.state;
+    let info = s.verified_chair_info(&c.committees[0]).await.unwrap();
+    server.shutdown().await.unwrap();
+    assert_eq!(result, State::Expired);
+    assert!(info.secretary(&c.senator).is_none());
+}

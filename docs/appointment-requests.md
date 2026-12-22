@@ -28,7 +28,7 @@ appointments stay. The question separately lists any archived committee
 whose appointment will end with this change. A change to that archive
 status requires a fresh review.
 The control plane rechecks the current roster, office, committee coverage
-and private flags. An unsent request expires after 24 hours. The session ID,
+and private flags. A first write must start within 24 hours. The session ID,
 senator and device identify the requester across process restarts, including
 for refusal blocks. A live call also requires the current process generation.
 The Speaker can approve and apply while the requester sleeps, pauses or
@@ -174,10 +174,18 @@ A complete match finishes the card. A partial match resumes under the
 same ID. If a later secretary change replaced the ID, a changed expected
 state prevents restoring the old scope. A transient error with an unknown
 outcome leaves the original decision pending for the next sweep.
-The 24-hour limit applies until the first dispatch. Before writing, the
-daemon saves a sent marker and an unknown result. It must check the ID
-before closing that card. Chair history is available during a vacancy,
-while a scope lookup waits for a Speaker. Once SINS records the change, the card follows SINS progress even if either session ends.
+
+Before writing, the daemon saves a sent marker and an unknown result.
+It must check the ID before closing that card. The local desk runs
+inside this process. An owned task keeps the writer and chair locks
+until the write, lookup and save
+finish, even if a sweep times out or the client leaves. A missing ID with
+unchanged state after the deadline means Expired, even for a sent card.
+An active appointment for the requesting chair needs no new card. A
+coordinating chair without an appointment may still ask. Chair history
+is available during a vacancy, while a scope lookup waits for a Speaker.
+Once SINS records the change, the card follows SINS progress even if
+either session ends.
 Pending cards show the command for stopping the operation and removing
 the entire scope. They also report retained appointments that have ended
 since approval. SINS 7cb5c44 can still restore such an appointment during

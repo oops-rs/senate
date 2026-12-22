@@ -969,3 +969,94 @@ async fn review_lost_write_then_vacant_office() {
         assert_eq!(lock(&fake.0).applied, vec![c.id]);
     }
 }
+
+#[tokio::test]
+async fn review_sweep_inflight_chair() {
+    let dir = tempfile::tempdir().unwrap();
+    let fake = Fake::default();
+    let (s, who) = setup(&dir, fake.clone()).await;
+    let c = one(&s, &who, chair()).await;
+    lock(&fake.0).interrupted = true;
+    assert_eq!(
+        one(&s, &local_person(true), answer(&c, true)).await.state,
+        State::Approved
+    );
+    let mut r = s.record(&c.id).unwrap();
+    r.sent = false;
+    s.save_card(&r).unwrap();
+    let (tx, rx) = tokio::sync::watch::channel(false);
+    let release = Arc::new(tokio::sync::Notify::new());
+    lock(&fake.0).drop_reply = Some((tx, release.clone()));
+    tokio::time::pause();
+    s.recover_appointments().await.unwrap();
+    assert!(*rx.borrow() && s.record(&c.id).unwrap().sent);
+    s.store
+        .set_session_state("run", SessionState::Ended)
+        .unwrap();
+    s.recover_appointments().await.unwrap();
+    let during = s.record(&c.id).unwrap().card.state;
+    let busy = s
+        .appointment_call(local_person(true), answer(&c, true))
+        .await;
+    assert_eq!(busy.error.unwrap().code, codes::APPOINTMENT_UNKNOWN);
+    assert!(
+        tokio::time::timeout(Duration::from_secs(1), s.chair_change(&c.committees[0]))
+            .await
+            .is_err()
+    );
+    // Simulate the queued change committing after both waits expired.
+    {
+        let mut db = lock(&fake.0);
+        db.applied.push(c.id.clone());
+        db.chair = Some(c.senator.clone());
+    }
+    release.notify_one();
+    drop(s.appointments.writer.lock().await);
+    assert_eq!(
+        (during, s.record(&c.id).unwrap().card.state),
+        (State::Approved, State::Applied)
+    );
+}
+
+#[tokio::test]
+async fn review_sent_vacancy_and_return() {
+    for action in [chair(), ask()] {
+        for change in 0..3 {
+            let dir = tempfile::tempdir().unwrap();
+            let fake = Fake::default();
+            let (s, who) = setup(&dir, fake.clone()).await;
+            let c = one(&s, &who, action.clone()).await;
+            lock(&fake.0).interrupted = true;
+            let _ = one(&s, &local_person(true), answer(&c, true)).await;
+            let mut r = s.record(&c.id).unwrap();
+            assert!(r.sent && !r.recorded);
+            r.card.expires_at = Utc::now() - chrono::Duration::days(2);
+            s.save_card(&r).unwrap();
+            lock(&fake.0).interrupted = false;
+            lock(&fake.0).vacant = change == 0;
+            lock(&fake.0).ai = change == 1;
+            s.recover_appointments().await.unwrap();
+            let result = s.record(&c.id).unwrap().card;
+
+            assert_eq!(
+                result.state,
+                match (change, c.role) {
+                    (0, Role::Secretary) => State::Approved,
+                    _ => State::Expired,
+                }
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_coordinating_chair_can_still_request_an_appointment() {
+    let dir = tempfile::tempdir().unwrap();
+    let fake = Fake::default();
+    let (s, who) = setup(&dir, fake.clone()).await;
+    let Caller::Session(worker) = &who else {
+        unreachable!()
+    };
+    lock(&fake.0).chair = Some(worker.senator.clone());
+    assert_eq!(one(&s, &who, chair()).await.state, State::Open);
+}

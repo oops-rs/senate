@@ -2,6 +2,8 @@
 //! generation and to the precise record that prompted the lookup.
 use super::*;
 
+const WAIT: Duration = Duration::from_secs(15);
+
 type Connection = (String, u64);
 type Skipped = Mutex<BTreeSet<(String, Option<Connection>)>>;
 
@@ -92,15 +94,15 @@ impl Shared {
 
     // Never use a stale probe after waiting behind another decision or a
     // connection replacement. Local sessions are checked directly under the lock.
-    pub(super) async fn prepare<'a>(
-        &'a self,
+    pub(super) async fn prepare(
+        &self,
         caller: Option<&Identity>,
         id: Option<&EventId>,
         skipped: Option<&Skipped>,
         listing: bool,
     ) -> Result<
         (
-            Option<tokio::sync::MutexGuard<'a, ()>>,
+            Option<tokio::sync::OwnedMutexGuard<()>>,
             Probes,
             Option<Record>,
         ),
@@ -134,7 +136,19 @@ impl Shared {
             let guard = if listing {
                 None
             } else {
-                Some(self.appointments.writer.lock().await)
+                Some(
+                    tokio::time::timeout(WAIT, self.appointments.writer.clone().lock_owned())
+                        .await
+                        .map_err(|_| {
+                            IpcError::new(
+                                codes::APPOINTMENT_UNKNOWN,
+                                self.locale.pick(
+                                    "结果尚未确定，请稍后查看。",
+                                    "Result not known yet. Check again shortly.",
+                                ),
+                            )
+                        })?,
+                )
             };
             let current = read()?;
             if current == before && probes.unchanged(self) {
@@ -144,18 +158,29 @@ impl Shared {
         Err(self.offline_appointment())
     }
 
-    pub(in crate::daemon) async fn recover_appointments(&self) -> Result<(), IpcError> {
+    pub(in crate::daemon) async fn recover_appointments(self: &Arc<Self>) -> Result<(), IpcError> {
         let skipped = Skipped::default();
         let sweep = |row: Record| async {
             let id = row.card.id;
             let result = async {
-                let (_guard, probes, latest) =
+                let (guard, probes, latest) =
                     self.prepare(None, Some(&id), Some(&skipped), false).await?;
                 let Some(mut r) = latest else {
                     return Ok(());
                 };
                 match r.card.state {
-                    State::Approved => self.apply_card(&mut r, &probes).await,
+                    State::Approved => {
+                        // The sweep may time out or stop during shutdown. Only
+                        // the owner of the write may release the journal and
+                        // committee locks, after reconciliation and save.
+                        let shared = self.clone();
+                        tokio::spawn(async move {
+                            let _writer = guard;
+                            shared.apply_card(&mut r, &probes).await
+                        })
+                        .await
+                        .map_err(IpcError::internal)?
+                    }
                     State::Open => self.sweep_open_card(&mut r, &probes).await,
                     _ => Ok(()),
                 }
@@ -171,10 +196,7 @@ impl Shared {
         // durable sent marker forces ID reconciliation before any new result.
         let work =
             futures::future::join_all(self.store.active_appointments()?.into_iter().map(sweep));
-        if tokio::time::timeout(Duration::from_secs(15), work)
-            .await
-            .is_err()
-        {
+        if tokio::time::timeout(WAIT, work).await.is_err() {
             tracing::warn!("appointment sweep timed out");
         }
         Ok(())

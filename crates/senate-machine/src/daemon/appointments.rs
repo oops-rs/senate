@@ -25,7 +25,7 @@ pub(super) fn unavailable(l: Locale) -> IpcError {
 
 #[derive(Default)]
 pub(super) struct Desk {
-    writer: tokio::sync::Mutex<()>,
+    writer: Arc<tokio::sync::Mutex<()>>,
     nodes: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     #[cfg(test)]
     provider: OnceLock<Box<dyn AppointmentGrant>>,
@@ -819,7 +819,19 @@ impl Shared {
             return Err(pending_scope(l));
         }
         card.question = match &before.expected {
-            Expected::Chair(shown) => chair_question(l, &card, shown),
+            Expected::Chair(shown) => {
+                if shown
+                    .latest
+                    .as_ref()
+                    .is_some_and(|a| a.ended.is_none() && a.chair == card.senator)
+                {
+                    return Err(IpcError::bad_request(l.pick(
+                        "此会话已获任命为本委员会主席。",
+                        "This session already chairs this committee.",
+                    )));
+                }
+                chair_question(l, &card, shown)
+            }
             Expected::Secretary(scope) => {
                 let (archived, retained): (Vec<_>, Vec<_>) = scope
                     .appointments
