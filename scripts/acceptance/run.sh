@@ -10,9 +10,7 @@ check_quiet
 git rev-parse HEAD
 shasum -a 256 Cargo.lock
 export CARGO_BUILD_JOBS=4
-sins=$(cd "${SINS_CANDIDATE:-../../senate-s9/upstream/a8fd03a/sins-0.5.0}" && pwd)
-grep -F 'a8fd03ac9a3f64741156ea47d6bb5151ab067b1b' "$sins/.cargo_vcs_info.json"
-binary=$(cargo test --config "patch.crates-io.sins.path=\"$sins\"" --locked -p senate-machine --lib --no-run --message-format=json-render-diagnostics |
+binary=$(cargo test --locked -p senate-machine --lib --no-run --message-format=json-render-diagnostics |
     python3 -c 'import json,sys
 for line in sys.stdin:
     x=json.loads(line)

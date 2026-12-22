@@ -14,7 +14,7 @@ scripts/acceptance/run.sh
 
 The first script runs the CLI app-server with an empty environment apart from paths, temporary HOME and CODEX_HOME, two named read-only stdio observers and a loopback Responses stub. It prints app-server and observer PIDs followed by both metadata fields. No login, Desktop or paid model is involved. The child is a scripted local model fixture. The second script runs an ignored debug test in a fresh process with an isolated home, real Senate machine fronts, Unix sockets, a loopback mTLS node and an embedded Senate server with SQLite. It uses the test listener's file key, enables the fake Keychain before setup and never answers a confirmation dialog.
 
-The rehearsal requires SINS 0.5.0 at a8fd03a. Set `SINS_CANDIDATE` to the unpacked crate directory if it is outside `../../senate-s9/upstream/a8fd03a/sins-0.5.0`. The runner checks the packaged revision and uses a locked Cargo path patch.
+The rehearsal uses the published SINS 0.5.0 that `Cargo.lock` names.
 
 ### What runs
 
