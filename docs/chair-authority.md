@@ -45,7 +45,10 @@ no chair who can approve work. A returning chair starts a new term.
 Old assignments lose their permits. The current chair decides new tasks.
 To retry a follow-up, use the same `idempotency_key` on the first call and
 each retry. For a missing first task, repeat the original spawn attempt
-with the same attempt ID. The daemon reuses the worker and task ID.
+with the same `attempt_id` shown in the error. Once the worker is registered,
+the daemon resumes unfinished steps on that session. A refused duty appears
+in `warnings` and does not prevent sending the task. If the launch outcome
+is unknown, check `senate session list` before starting another worker.
 
 With authority enabled, a Joint request waits for the receiving appointed
 chair to accept it. The agreement itself grants no execution rights.
@@ -72,7 +75,9 @@ Joint 协议。请先升级并重新连接配对应用和计算节点，关闭�
 使用 `chair(action="allow_once", seq=…)` 或 `deny`。仅在屏幕上出现的选择仍由本人处理。
 撤任或换任即终止权限，原主席回任会开启新任期。旧派工失效，新任务由现任主席决定。
 后续派工从首次调用到每次重试都要使用相同的 `idempotency_key`。首项任务未送达时，
-用原启动编号重试，守护进程会复用执行者和任务编号。启用后，Joint 请求须由接收方
+用错误中显示的原 `attempt_id` 重试。执行者登记后，守护进程会在原会话上继续未完成的步骤。
+职责被拒绝会写入 `warnings`，首项任务仍会发送。启动结果未知时，先用
+`senate session list` 核对会话。启用后，Joint 请求须由接收方
 获任命主席接受，协议本身不授权执行。
 
 ## Execution authorization audit

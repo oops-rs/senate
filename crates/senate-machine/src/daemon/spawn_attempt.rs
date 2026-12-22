@@ -5,7 +5,7 @@
 use serde::{Deserialize, Serialize};
 use uuid::{Uuid, Version};
 
-use super::host_policy::{ChairTerm, SpawnInput, SpawnOrder};
+use super::host_policy::{ChairTerm, HostAuthority, SpawnInput, SpawnOrder};
 use super::*;
 use crate::ipc::{SpawnReply, spawn_outcome_unknown};
 
@@ -24,12 +24,28 @@ enum Phase {
     },
     Withdrawn,
     Launching,
+    // Publication committed. Registration follow-up has not yet been saved.
+    Bound(Box<SpawnReply>),
     Created(Box<SpawnReply>),
 }
 
 #[derive(Deserialize, Serialize)]
+struct WorkerCaller {
+    selector: SessionSelector,
+    remote: Option<ipc::RemoteSpawnCaller>,
+    term: ChairTerm,
+}
+
+#[derive(Deserialize, Serialize)]
 struct Record {
-    // With a Created receipt and request=None this task still needs posting.
+    // Preserve the original session restrictions, including managed ACP
+    // and external secretary scope, when a queue poll resumes publication.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    caller: Option<WorkerCaller>,
+    // Stable IDs for open steps. Duty clears on a definitive result.
+    // Task keeps its ID on success (request is its receipt).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    duty: Option<EventId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     task: Option<EventId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -48,15 +64,31 @@ pub(super) struct SpawnAttempt {
     saved: String,
 }
 
-impl Record {
-    /// The worker started but its first task has no receipt yet.
-    fn task_pending(&self) -> bool {
-        self.task.is_some()
-            && matches!(&self.phase, Phase::Created(reply) if reply.request.is_none())
-    }
-}
-
 impl SpawnAttempt {
+    pub(super) fn bind_worker(
+        &mut self,
+        store: &Store,
+        reply: &SpawnReply,
+    ) -> Result<(), IpcError> {
+        let order = &self.record.order;
+        // Role appointments have their own confirmation paths. A worker
+        // retry must never reissue an appointment.
+        if order.chair || order.secretary {
+            return Ok(());
+        }
+        if order
+            .duty
+            .as_ref()
+            .is_some_and(|d| !senate_core::duty::normalize(d).is_empty())
+        {
+            self.record.duty = Some(EventId::new());
+        }
+        if order.prompt.as_ref().is_some_and(|p| !p.trim().is_empty()) {
+            self.record.task.get_or_insert_with(EventId::new);
+        }
+        self.advance(store, Phase::Bound(Box::new(reply.clone())))
+    }
+
     pub(super) fn task_id(&self) -> Option<EventId> {
         self.record.task.clone()
     }
@@ -88,6 +120,19 @@ impl SpawnAttempt {
     pub(super) fn begin_launch(&mut self, store: &Store) -> Result<(), IpcError> {
         if self.expires <= chrono::Utc::now().timestamp_millis() {
             return Err(expired(&self.id));
+        }
+        if let Phase::Waiting {
+            selector,
+            remote,
+            term,
+            ..
+        } = &self.record.phase
+        {
+            self.record.caller = Some(WorkerCaller {
+                selector: selector.clone(),
+                remote: remote.clone(),
+                term: term.clone(),
+            });
         }
         self.advance(store, Phase::Launching)
     }
@@ -202,76 +247,183 @@ impl Shared {
         Ok(caller)
     }
 
-    /// Post the saved first task of a queued worker again, with the same
-    /// event ID and only under the appointment that started it.
-    async fn post_queued_task(
+    async fn queued_authority(
         &self,
         entry: &workers::Entry,
-        record: Record,
-        saved: String,
-    ) -> Result<(), IpcError> {
-        let (Some(chair), Some(prompt), Phase::Created(reply)) =
-            (entry.asker(), record.order.prompt.clone(), &record.phase)
-        else {
-            return Err(IpcError::bad_request("No saved task / 未找到任务"));
-        };
-        let mut reply = reply.as_ref().clone();
-        let auth = self
-            .authorize_spawn_inner(
+        record: &Record,
+    ) -> Result<HostAuthority, IpcError> {
+        if entry.committee != record.order.committee || entry.actor != record.actor {
+            return Err(appointment_changed());
+        }
+        let auth = if let Some(caller) = &record.caller {
+            let selector = self.queued_caller(
+                &caller.selector,
+                &entry.committee,
+                caller
+                    .term
+                    .as_ref()
+                    .filter(|_| caller.remote.is_none())
+                    .map(|t| &t.0),
+            )?;
+            let auth = self
+                .authorize_spawn_inner(&selector, caller.remote.as_ref(), true)
+                .await?;
+            if auth.term() != caller.term {
+                return Err(appointment_changed());
+            }
+            auth
+        } else {
+            // Older Created receipts only deferred appointed tasks.
+            if record.appointment.is_none() {
+                return Err(appointment_changed());
+            }
+            self.authorize_spawn_inner(
                 &SessionSelector::default(),
                 Some(&ipc::RemoteSpawnCaller::Session {
-                    senator: chair,
+                    senator: entry.asker().ok_or_else(appointment_changed)?,
                     committee: Some(entry.committee.clone()),
                     managed_acp: false,
                 }),
                 true,
             )
-            .await?;
-        if auth.appointment != record.appointment {
-            return Err(appointment_changed());
-        }
-        let task = record.task.clone();
-        self.post_spawn_task(&auth, &mut reply, prompt, task)
-            .await?;
-        SpawnAttempt {
-            id: entry.id.clone(),
-            expires: i64::MAX,
-            record,
-            saved,
-        }
-        .record_created(&self.store, &reply)
+            .await?
+        };
+        auth.check_target(&entry.committee, false)?;
+        Ok(auth)
     }
 
-    /// Finish a queue entry whose worker started without its first task.
-    /// A server that does not answer keeps the entry for the next poll.
-    async fn finish_queued_task(&self, entry: workers::Entry, record: Record, saved: String) {
-        let Phase::Created(reply) = &record.phase else {
-            return;
-        };
-        let reply = reply.clone();
-        if let Err(error) = self.post_queued_task(&entry, record, saved).await {
-            if matches!(error.code.as_str(), codes::SERVER | codes::MACHINE_OFFLINE) {
-                return;
+    /// The same continuation runs at publication, on a same-ID retry and
+    /// on queue polls. Each write uses the ID saved before its first send.
+    pub(super) async fn finish_worker(
+        &self,
+        attempt: &mut SpawnAttempt,
+        authority: Result<&HostAuthority, IpcError>,
+    ) -> Result<SpawnReply, IpcError> {
+        let mut reply = match &attempt.record.phase {
+            Phase::Bound(reply) => {
+                let mut reply = reply.as_ref().clone();
+                if attempt.record.duty.is_none() {
+                    reply
+                        .warnings
+                        .extend(self.check_seat_duty(None).ok().flatten());
+                }
+                self.refresh_spawn_display(&mut reply).await;
+                attempt.record_created(&self.store, &reply)?;
+                reply
             }
-            // Whoever chairs now decides what this worker does next.
-            let worker = Address::senator(&reply.senator).in_text();
-            let body = self.locale.pick(
-                format!("{worker} 已启动，但首项任务未提交。{}", error.message),
-                format!(
-                    "{worker} started, but its first task was not sent. {}",
-                    error.message
-                ),
-            );
-            let note = NewEvent::new(entry.committee.clone(), Kind::Note, self.person(), body)
+            Phase::Created(reply) => reply.as_ref().clone(),
+            _ => return Err(spawn_outcome_unknown(&attempt.id, "no session receipt")),
+        };
+        if attempt.record.duty.is_none()
+            && (reply.request.is_some() || attempt.record.task.is_none())
+        {
+            return Ok(reply);
+        }
+        let authority = match authority {
+            Ok(auth)
+                if auth.appointment == attempt.record.appointment
+                    && auth.actor() == attempt.record.actor =>
+            {
+                self.check_appointment(&reply.committee, auth.appointment.as_ref())
+                    .await
+                    .map(|guard| (auth, guard))
+            }
+            Ok(_) => Err(appointment_changed()),
+            Err(error) => Err(error),
+        };
+        // Duty has no writer-side term check. Keep the lock through that
+        // append only. The task writer compares expected_appointment.
+        let (auth, guard) = match authority {
+            Ok((auth, guard)) => (Some(auth), guard),
+            Err(error)
+                if matches!(
+                    error.code.as_str(),
+                    codes::NOT_PRESIDING
+                        | codes::NOT_CHAIRING
+                        | codes::BAD_REQUEST
+                        | codes::NO_SESSION
+                        | codes::NOT_JOINED
+                ) =>
+            {
+                reply.warnings.push(error.message);
+                (None, None)
+            }
+            Err(error) => return Err(error),
+        };
+        if let Some(id) = attempt.record.duty.clone() {
+            if let Some(auth) = auth {
+                let duty = attempt
+                    .record
+                    .order
+                    .duty
+                    .as_deref()
+                    .ok_or_else(|| spawn_outcome_unknown(&attempt.id, "missing duty"))?;
+                match self
+                    .post_spawn_duty(auth, &reply, senate_core::duty::normalize(duty), id)
+                    .await
+                {
+                    Ok(()) => {}
+                    Err(e) if e.code == codes::BAD_REQUEST => reply.warnings.push(e.message),
+                    Err(e) => return Err(e),
+                }
+            } else {
+                reply
+                    .warnings
+                    .push(self.locale.pick("职责未设置。", "Duty was not set.").into());
+            }
+            attempt.record.duty = None;
+            attempt.advance(&self.store, Phase::Created(Box::new(reply.clone())))?;
+        }
+        drop(guard);
+        if reply.request.is_none()
+            && let Some(id) = attempt.record.task.clone()
+        {
+            let prompt = attempt
+                .record
+                .order
+                .prompt
+                .clone()
+                .ok_or_else(|| spawn_outcome_unknown(&attempt.id, "missing task"))?;
+            let sent = match auth {
+                Some(auth) => {
+                    self.post_spawn_task(auth, &mut reply, prompt, Some(id))
+                        .await
+                }
+                None => Err(appointment_changed()),
+            };
+            if let Err(error) = sent {
+                if error.code != codes::BAD_REQUEST {
+                    return Err(error);
+                }
+                let worker = Address::senator(&reply.senator).in_text();
+                let body = self.locale.pick(
+                    format!("{worker} 已启动，但首项任务未提交。{}", error.message),
+                    format!(
+                        "{worker} started, but its first task was not sent. {}",
+                        error.message
+                    ),
+                );
+                let note = NewEvent::new(
+                    reply.committee.clone(),
+                    Kind::Note,
+                    self.person(),
+                    body.clone(),
+                )
+                .with_id(EventId::derived(
+                    0,
+                    &format!("spawn-task-refused-{}", attempt.id),
+                ))
                 .to(Address::Chair);
-            if self.store.queue_host_notice(&note).is_err() {
-                return;
+                self.store.queue_host_notice(&note).map_err(internal)?;
+                reply.warnings.push(body);
+                attempt.record.task = None;
+            }
+            attempt.record_created(&self.store, &reply)?;
+            if reply.request.is_none() {
+                self.flush_host_notices().await;
             }
         }
-        let _ = self
-            .report_worker_start(&entry.id, &reply, entry.link.as_ref())
-            .await;
-        self.flush_host_notices().await;
+        Ok(reply)
     }
 
     pub(super) async fn retry_worker(&self, entry: workers::Entry) {
@@ -293,8 +445,28 @@ impl Shared {
         let Ok(mut record) = serde_json::from_str::<Record>(&json) else {
             return;
         };
-        if record.task_pending() {
-            self.finish_queued_task(entry, record, json).await;
+        if matches!(record.phase, Phase::Bound(_) | Phase::Created(_)) {
+            let mut attempt = SpawnAttempt {
+                id: entry.id.clone(),
+                expires: i64::MAX,
+                record,
+                saved: json,
+            };
+            let auth = self.queued_authority(&entry, &attempt.record).await;
+            // An unknown result leaves the entry for the next poll.
+            match self
+                .finish_worker(&mut attempt, auth.as_ref().map_err(Clone::clone))
+                .await
+            {
+                Ok(reply) => {
+                    let _ = self
+                        .report_worker_start(&entry.id, &reply, entry.link.as_ref())
+                        .await;
+                }
+                Err(error) => {
+                    tracing::warn!(attempt_id=%entry.id, %error, "worker follow-up pending")
+                }
+            }
             return;
         }
         drop(guard);
@@ -305,11 +477,7 @@ impl Shared {
             ..
         } = &record.phase
         else {
-            if let Phase::Created(reply) = &record.phase {
-                let _ = self
-                    .report_worker_start(&entry.id, reply, entry.link.as_ref())
-                    .await;
-            } else if matches!(record.phase, Phase::Launching) {
+            if matches!(record.phase, Phase::Launching) {
                 let _ = self.worker_unknown(entry.id).await;
             } else if !matches!(record.phase, Phase::Prepared) {
                 let _ = self.remove_waiter(entry.id).await;
@@ -381,6 +549,7 @@ impl Shared {
     ) -> Result<SpawnReply, IpcError> {
         self.run_spawn_attempt(selector, remote, input, id, false)
             .await
+            .map_err(|error| error.with_spawn_attempt(id))
     }
 
     async fn run_spawn_attempt(
@@ -473,33 +642,21 @@ impl Shared {
                             "no session receipt was recorded",
                         ));
                     }
-                    Phase::Created(reply) => {
-                        let mut reply = reply.as_ref().clone();
-                        if reply.request.is_none() && record.appointment.is_some() {
-                            let (Some(prompt), Some(task)) =
-                                (record.order.prompt.clone(), record.task.clone())
-                            else {
-                                return Err(spawn_outcome_unknown(
-                                    &id,
-                                    "worker started without a first task receipt or a stable task ID",
-                                ));
-                            };
-                            let mut attempt = SpawnAttempt {
-                                id,
-                                expires,
-                                record,
-                                saved: json,
-                            };
-                            self.post_spawn_task(&auth, &mut reply, prompt, Some(task))
-                                .await?;
-                            attempt.record_created(&self.store, &reply)?;
-                        }
-                        return Ok(reply);
+                    Phase::Bound(_) | Phase::Created(_) => {
+                        let mut attempt = SpawnAttempt {
+                            id,
+                            expires,
+                            record,
+                            saved: json,
+                        };
+                        return self.finish_worker(&mut attempt, Ok(&auth)).await;
                     }
                 }
             }
             None => {
                 let record = Record {
+                    caller: None,
+                    duty: None,
                     task: (auth.appointment.is_some() && input.prompt.is_some()).then(EventId::new),
                     appointment: auth.appointment.clone(),
                     actor,
@@ -577,7 +734,8 @@ impl Shared {
             .await;
         // A queued worker still without its first task keeps its entry, so
         // the next poll posts it.
-        if (link.is_some() || (retry && !attempt.record.task_pending()))
+        if (link.is_some() || retry)
+            && result.is_ok()
             && let Phase::Created(reply) = &attempt.record.phase
             && let Err(error) = self.report_worker_start(&attempt.id, reply, link).await
         {

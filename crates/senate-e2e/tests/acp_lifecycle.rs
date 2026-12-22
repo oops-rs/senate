@@ -287,7 +287,7 @@ async fn acp_idle_replacement() {
             let hook = &data["hook"];
             assert_ne!(data["old"], id());
             let push = json!({"session_id":hook["session_id"],"expires_at_ms":i64::MAX,"text":"permit edit"});
-            let verify = json!({"op":"acp_verify","session_id":hook["session_id"],"socket":hook["socket"],"incarnation":7});
+            let verify = json!({"op":"acp_verify","reads_appointed_requests":true,"session_id":hook["session_id"],"socket":hook["socket"],"incarnation":7});
             let (receipt, check) =
                 tokio::join!(send(hook, push), rpc(&server, "acp_verify", json!(id())));
             assert_eq!(check, verify);

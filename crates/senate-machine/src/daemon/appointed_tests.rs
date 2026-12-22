@@ -431,35 +431,7 @@ async fn appointed_host_launch_and_two_followups_need_no_person() -> anyhow::Res
         .await?;
     assert_eq!(auth.appointment.as_ref(), Some(&term));
     assert!(auth.check_target(&"other".parse().unwrap(), false).is_err());
-    let repo = dir.path().join("repo");
-    assert!(
-        std::process::Command::new("git")
-            .args(["init", "-q"])
-            .arg(&repo)
-            .status()?
-            .success()
-    );
-    let file = Paths::new(dir.path()).senate_toml();
-    let config = std::fs::read_to_string(&file)?;
-    std::fs::write(
-        &file,
-        format!("{config}\n[worktrees]\ntrusted_repos = [{repo:?}]\n"),
-    )?;
-    let input = super::host_policy::SpawnInput {
-        runtime: Some(ipc::HostedRuntime::Claude),
-        profile: None,
-        committee: c.clone(),
-        alias: None,
-        duty: Some(
-            "Check the release candidate against the acceptance tests and report regressions."
-                .into(),
-        ),
-        cwd: repo.into(),
-        chair: false,
-        secretary: false,
-        prompt: Some("fixture-first-task".into()),
-        model: Default::default(),
-    };
+    let input = first_task_input(dir.path())?;
     let id = ipc::new_spawn_attempt_id();
     let failed = shared
         .on_spawn_attempt(&selector, Some(&caller("lead")), input.clone(), &id)
@@ -1559,16 +1531,15 @@ async fn appointed_startup_survives_unavailable_desk() -> anyhow::Result<()> {
 }
 
 #[tokio::test]
-async fn appointed_legacy_personal_frame() -> anyhow::Result<()> {
+async fn appointed_personal_frame_marks_the_first_request() -> anyhow::Result<()> {
     let dir = tempfile::tempdir()?;
     let req = Request::Personal(ipc::PersonalRequest::View);
     let frame = ipc::request_line(&dir.path().join("fixture"), &req).await?;
-    assert!(
-        serde_json::from_slice::<serde_json::Value>(&frame)?
-            .get("reads_appointed_requests")
-            .is_none()
-    );
-    assert_eq!(serde_json::from_slice::<Request>(&frame)?, req);
+    let line = std::str::from_utf8(&frame)?
+        .trim_end()
+        .strip_suffix(ipc::READER_FIELD)
+        .unwrap();
+    assert_eq!(serde_json::from_str::<Request>(&format!("{line}}}"))?, req);
     Ok(())
 }
 
@@ -1768,5 +1739,175 @@ async fn appointed_new_committee_records_the_check() -> anyhow::Result<()> {
         check_presence(shared, &committee, verified).await?;
         server.shutdown().await?;
     }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn first_task_input(home: &std::path::Path) -> anyhow::Result<super::host_policy::SpawnInput> {
+    let repo = home.join("repo");
+    assert!(
+        std::process::Command::new("git")
+            .args(["init", "-q"])
+            .arg(&repo)
+            .status()?
+            .success()
+    );
+    let file = Paths::new(home).senate_toml();
+    let config = std::fs::read_to_string(&file)?;
+    std::fs::write(
+        &file,
+        format!("{config}\n[worktrees]\ntrusted_repos = [{repo:?}]\n"),
+    )?;
+    Ok(super::host_policy::SpawnInput {
+        runtime: Some(ipc::HostedRuntime::Claude),
+        profile: None,
+        committee: project(),
+        alias: None,
+        duty: Some(
+            "Check the release candidate against the acceptance tests and report regressions."
+                .into(),
+        ),
+        cwd: repo.into(),
+        chair: false,
+        secretary: false,
+        prompt: Some("fixture-first-task".into()),
+        model: Default::default(),
+    })
+}
+
+#[tokio::test]
+async fn review_chair_current_watch() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (server, front) = rig(dir.path(), Arc::new(senate_log::MemoryStore::new())).await;
+    let front = Arc::new(front);
+    let (_tx, rx) = watch::channel(false);
+    let (client, daemon) = crate::local::Stream::pair()?;
+    let run = tokio::spawn(super::dispatch::serve_connection(front.clone(), daemon, rx));
+    let client = ipc::IpcClient::from_stream(&dir.path().join("fixture"), client);
+    let stream = client.watch(false, Duration::from_secs(3)).await?;
+    let request = Request::Personal(ipc::PersonalRequest::EnableChairs {
+        reviewed: front.chair_review().await?,
+    });
+    let reply = front.confirmed_chair_action(true, &request).await.unwrap();
+    drop(stream);
+    drop(_tx);
+    run.await?;
+    server.shutdown().await?;
+    assert!(reply.ok, "{:?}", reply.error);
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn review_chair_published() -> anyhow::Result<()> {
+    recover_launch(true, false).await
+}
+#[cfg(unix)]
+#[tokio::test]
+async fn review_chair_generated() -> anyhow::Result<()> {
+    recover_launch(false, false).await
+}
+#[cfg(unix)]
+#[tokio::test]
+async fn review_chair_duty() -> anyhow::Result<()> {
+    recover_launch(false, true).await
+}
+#[cfg(unix)]
+async fn recover_launch(interrupt: bool, duplicate_duty: bool) -> anyhow::Result<()> {
+    let dir = crate::testenv::short_tempdir()?;
+    let (server, front) = rig(dir.path(), Arc::new(senate_log::MemoryStore::new())).await;
+    let shared = front.primary();
+    enable(&front).await;
+    appoint(shared, "lead").await;
+    let caller = ipc::RemoteSpawnCaller::Session {
+        senator: agent("lead"),
+        committee: Some(project()),
+        managed_acp: false,
+    };
+    let mut input = first_task_input(dir.path())?;
+    if !duplicate_duty && !interrupt {
+        input.duty = None;
+    }
+    let selector = SessionSelector::default();
+    let launch = async |id: &str| {
+        Box::pin(shared.on_spawn_attempt(&selector, Some(&caller), input.clone(), id)).await
+    };
+    let id = ipc::new_spawn_attempt_id();
+    let db = rusqlite::Connection::open(Paths::new(dir.path()).state_db())?;
+    if interrupt {
+        db.execute_batch("CREATE TRIGGER fail_created BEFORE UPDATE ON spawn_attempts WHEN NEW.record LIKE '%Created%' BEGIN SELECT RAISE(ABORT,'interrupted receipt'); END;")?;
+    }
+    let error = launch(&id).await.unwrap_err();
+    assert_eq!(shared.store.hosted_sessions()?.len(), 1);
+    if interrupt {
+        db.execute_batch("DROP TRIGGER fail_created;")?;
+        let bound: serde_json::Value =
+            serde_json::from_str(&shared.store.spawn_attempt(&id)?.unwrap())?;
+        let session = &shared.store.hosted_sessions()?[0].0;
+        assert_eq!(bound["phase"]["Bound"]["session_id"], session.session_id);
+        assert!(bound["task"].is_string());
+        assert!(bound["duty"].is_string());
+        // The duty was committed but its local acknowledgement was lost.
+        db.execute_batch("CREATE TRIGGER fail_duty BEFORE UPDATE ON spawn_attempts
+            WHEN json_type(OLD.record, '$.duty') IS NOT NULL AND json_type(NEW.record, '$.duty') IS NULL
+            BEGIN SELECT RAISE(ABORT,'interrupted duty receipt'); END;")?;
+        let interrupted = launch(&id).await.unwrap_err();
+        assert!(
+            interrupted.message.contains("interrupted duty receipt"),
+            "{interrupted:?}"
+        );
+        db.execute_batch("DROP TRIGGER fail_duty;")?;
+        let page = shared.api.events(&project(), Seq::ZERO, None).await?;
+        assert_eq!(
+            page.events
+                .iter()
+                .filter(|e| e["id"] == bound["duty"])
+                .count(),
+            1
+        );
+    }
+    if duplicate_duty {
+        let other = ipc::new_spawn_attempt_id();
+        let second = launch(&other).await?;
+        assert!(second.request.is_some());
+        assert!(
+            second
+                .warnings
+                .iter()
+                .any(|s| s.contains("duty was not set"))
+        );
+        assert_eq!(launch(&other).await?, second);
+        assert_eq!(shared.store.hosted_sessions()?.len(), 2);
+    } else {
+        assert!(error.message.contains(&id), "{error:?}");
+        // The fixture also refuses the first task once with 503.
+        if interrupt {
+            assert!(launch(&id).await.unwrap_err().message.contains(&id));
+        }
+        let reply = launch(&id).await?;
+        assert!(reply.request.is_some());
+        assert_eq!(launch(&id).await?, reply);
+        assert_eq!(shared.store.hosted_sessions()?.len(), 1);
+        let page = shared.api.events(&project(), Seq::ZERO, None).await?;
+        assert_eq!(
+            page.events
+                .iter()
+                .filter(|e| e["body"] == "fixture-first-task")
+                .count(),
+            1
+        );
+        if interrupt {
+            assert_eq!(
+                page.events
+                    .iter()
+                    .filter(|e| e["body"]
+                        .as_str()
+                        .is_some_and(|s| s.contains("Check the release candidate")))
+                    .count(),
+                1
+            );
+        }
+    }
+    server.shutdown().await?;
     Ok(())
 }
