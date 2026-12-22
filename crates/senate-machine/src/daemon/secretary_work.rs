@@ -181,6 +181,8 @@ impl Shared {
             }
         }
         if sessions.is_empty() && asleep.is_empty() {
+            // Open handovers can expire even when nobody can take a reminder.
+            self.personal_replies(&[]).await;
             return Ok(());
         }
         let agents: Vec<_> = sessions.keys().chain(asleep.keys()).cloned().collect();

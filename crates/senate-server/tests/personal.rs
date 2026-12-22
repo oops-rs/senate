@@ -270,6 +270,17 @@ impl LogStore for Faulty {
         if key.starts_with("personal-grants:") && take(&self.lists) {
             return Err(down());
         }
+        if key.starts_with("senate-personal:v1:handover-open:")
+            && v.is_none()
+            && self
+                .fail_bind
+                .lock()
+                .unwrap()
+                .take_if(|point| *point == "cleanup")
+                .is_some()
+        {
+            return Err(down());
+        }
         let line = key.starts_with("senate-personal:v1:line:");
         if line {
             self.pause.at("line").await;
@@ -2288,4 +2299,121 @@ async fn handover_replacement_batch_never_revives_an_old_goal() {
         .dispatch(&actor, op, Arc::new(Allow))
         .await
         .unwrap();
+}
+
+#[tokio::test]
+async fn handover_open_pass_ends_delivered_and_interrupted_goals_once() {
+    for interrupted in [false, true] {
+        let rig = open(Arc::new(MemoryStore::new()), on()).await;
+        let (grant, review) = requested(&rig).await;
+        let actor = path(SECRETARY);
+        let reply = rig
+            .desk
+            .replies(std::slice::from_ref(&actor))
+            .await
+            .unwrap()
+            .remove(0);
+        rig.desk
+            .claim_reply(&reply, None)
+            .await
+            .unwrap()
+            .unwrap()
+            .acknowledge()
+            .await
+            .unwrap();
+        assert!(
+            rig.desk
+                .replies(std::slice::from_ref(&actor))
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        if interrupted {
+            rig.store.before_append.store(true, Ordering::SeqCst);
+            assert!(
+                rig.desk
+                    .review(&actor, review.clone(), Arc::new(Allow))
+                    .await
+                    .is_err()
+            );
+            rig.desk.revoke(&grant.id).await.unwrap();
+        } else {
+            *rig.store.expired_grant.lock().unwrap() = Some(grant.id.clone());
+        }
+        rig.store.before_append.store(true, Ordering::SeqCst);
+        assert!(rig.desk.replies(&[]).await.is_err());
+        // Now the ended answer lands but cleanup fails. The next pass
+        // must remove the open entry without posting another answer.
+        *rig.store.fail_bind.lock().unwrap() = Some("cleanup");
+        assert!(rig.desk.replies(&[]).await.is_err());
+        for _ in 0..2 {
+            assert!(rig.desk.replies(&[]).await.unwrap().is_empty());
+        }
+        assert!(
+            rig.store
+                .registry("senate-personal:v1:handover-open:")
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        let events = rig
+            .store
+            .thread(&review.committee, review.thread)
+            .await
+            .unwrap();
+        let statuses: Vec<_> = events
+            .iter()
+            .filter_map(|e| e.meta.get(senate_core::handover::STATUS))
+            .map(|v| v["state"].as_str().unwrap())
+            .collect();
+        assert_eq!(statuses, ["delivered", "ended"]);
+        if interrupted {
+            let next = replacement(&rig).await;
+            let mut op = intent(&next, "blocked");
+            op.item = reply.reminder.item;
+            assert!(
+                rig.desk
+                    .dispatch(&actor, op, Arc::new(Allow))
+                    .await
+                    .is_err()
+            );
+            assert!(
+                rig.desk
+                    .review(&actor, review, Arc::new(Allow))
+                    .await
+                    .is_err()
+            );
+            assert!(rig.roots(&at("beta")).await.is_empty());
+        }
+    }
+}
+
+#[tokio::test]
+async fn handover_full_inbox_reclaims_ended_batch_before_admission() {
+    let rig = open(Arc::new(MemoryStore::new()), on()).await;
+    let (grant, _) = requested(&rig).await;
+    let send = |i: usize| {
+        rig.desk.handover(
+            outside(),
+            at("alpha"),
+            senate_core::handover::Goal {
+                key: i.to_string(),
+                ..goal()
+            },
+        )
+    };
+    for i in 0..15 {
+        send(i).await.unwrap();
+    }
+    rig.desk.revoke(&grant.id).await.unwrap();
+    replacement(&rig).await;
+    send(15).await.unwrap();
+    assert_eq!(
+        rig.store
+            .registry("senate-personal:v1:handover-open:")
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
 }

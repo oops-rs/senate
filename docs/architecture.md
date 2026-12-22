@@ -290,6 +290,11 @@ The JSON receipt identifies the created question by committee, thread, event
 and digest. An unknown result calls for looking up that operation by repeating
 the same inputs, including the key. A changed target or goal conflicts.
 An unsupported peer cannot fall back to an ordinary question.
+If the node already knows the control plane is offline, it reports that the
+handover was never sent. A lost reply after sending means the outcome is
+unknown. Neither case queues a new operation. Retry with the same inputs.
+A hosted session cannot act as a source or acquire a thread claim through
+the source check.
 Read the original thread for delivery, acceptance or refusal, dispatch roots,
 ended grants and reports. A secretary's answer leaves requester acceptance
 to the requester. No message approves a proposal, grant, quota increase,
@@ -302,6 +307,11 @@ calling `secretary_work` with `action="accept_handover"` or
 reason in `text` when refusing. Retrying completes the same decision.
 The desk checks the immutable source attribution, target, digest, appointment
 and registered grants. Acceptance creates one linked team item.
+The original batch must still cover an undecided goal. The existing reminder
+pass closes expired or revoked goals, even after delivery or an interrupted
+acceptance, and records one ended answer on the original public thread.
+A later batch cannot revive them. For a completed acceptance a later batch
+can fund dispatch if it also names the source.
 The kernel's grant list is a snapshot. Dispatch still needs its own current
 grant from a batch naming the source, a free slot and a fresh permit for execution.
 Use the returned item with `action="dispatch"`. For a public update use

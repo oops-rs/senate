@@ -167,6 +167,9 @@ pub struct Personal {
     /// Issuing, revoking and dispatching take turns: once a revocation
     /// returns, no dispatch that was under way can still submit.
     turn: Arc<Mutex<()>>,
+    // Serialize the open-entry pass with a root or decision in flight.
+    // Take this before turn and release both before invalidating replies.
+    handovers: Arc<Mutex<()>>,
     known: Known,
 }
 
@@ -180,6 +183,7 @@ impl Clone for Personal {
             policy: self.policy,
             reader_blocker: self.reader_blocker,
             turn: self.turn.clone(),
+            handovers: self.handovers.clone(),
             known: self.known.clone(),
         }
     }
@@ -202,6 +206,7 @@ impl Personal {
             policy,
             reader_blocker,
             turn: Arc::default(),
+            handovers: Arc::default(),
             known: Known::default(),
         }
     }

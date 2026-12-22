@@ -289,6 +289,27 @@ async fn handover_direct_parent_allows_shell_replacement_but_rejects_an_intermed
     assert!(!allowed);
     let (mut first, a) = launch(false)?;
     let (mut second, b) = launch(false)?;
+    // Even a verified runtime and its direct child may not claim a
+    // thread registered as hosted. Neither leaves a holder behind.
+    front.primary().store.register_hosted_session(
+        &native("hosted"),
+        &EventId::new(),
+        &"ops".parse()?,
+        crate::state::HostedRegistration {
+            review_mode: None,
+            cursor: None,
+            model: &Default::default(),
+            private_codex: true,
+            project: Default::default(),
+        },
+    )?;
+    front
+        .primary()
+        .store
+        .claim_native_process("hosted", &owner, false)?;
+    assert!(source(Some(owner.pid), "same", true).is_err());
+    assert!(source(Some(a.pid), "hosted", true).is_err());
+    assert!(lock(&front.primary().handover_helpers).is_empty());
     assert!(source(Some(a.pid), "same", false).is_err());
     assert!(source(Some(a.pid), "same", true).is_ok());
     assert!(source(Some(a.pid), "other", true).is_err());

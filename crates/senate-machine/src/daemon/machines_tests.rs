@@ -4053,6 +4053,21 @@ async fn personal_reader_gate_rechecks_pairings_and_replaced_tunnels() {
         },
     };
     let client = Client::from_credentials(&credentials).unwrap();
+    let offline = super::super::node_mode::HubLink::new(
+        "studio".into(),
+        Client::from_credentials(&credentials).unwrap(),
+    );
+    let unavailable = offline.call(&request, true).await;
+    assert!(!unavailable.ok && unavailable.result.is_none());
+    let error = unavailable.error.unwrap();
+    assert_eq!(error.code, crate::ipc::codes::MACHINE_OFFLINE);
+    assert!(error.message.contains("not sent"));
+    assert!(
+        desk.replies(std::slice::from_ref(&secretary))
+            .await
+            .unwrap()
+            .is_empty()
+    );
     let reply = client.node_call(&request, false, true, WAIT).await.unwrap();
     assert!(reply.ok, "{:?}", reply.error);
     let saved: senate_core::handover::HandoverReceipt =
@@ -4079,7 +4094,7 @@ async fn personal_reader_gate_rechecks_pairings_and_replaced_tunnels() {
     );
     assert!(
         front
-            .node_up_call("laptop", request, false, false)
+            .node_up_call("laptop", request.clone(), false, false)
             .await
             .is_err()
     );
@@ -4130,6 +4145,16 @@ async fn personal_reader_gate_rechecks_pairings_and_replaced_tunnels() {
     service.revoke_for_test(&device.id);
     drop(_stop);
     within(serve).await.unwrap().unwrap();
+    // A stale online observation cannot establish whether a write reached
+    // the control plane. Reconcile with the same key after reconnecting.
+    offline
+        .connected
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let uncertain = within(offline.call(&request, true)).await;
+    assert!(uncertain.result.is_none());
+    let error = uncertain.error.unwrap();
+    assert_eq!(error.code, "handover_unknown");
+    assert!(error.message.contains("same key"));
     server.shutdown().await.unwrap();
 }
 

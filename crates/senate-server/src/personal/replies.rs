@@ -16,6 +16,7 @@ pub(super) struct Replies {
 
 #[derive(Default)]
 struct Index {
+    open_handovers: bool,
     changes: Option<broadcast::Receiver<()>>,
     projects: BTreeMap<CommitteeId, Project>,
     pending: BTreeMap<(CommitteeId, Seq), PersonalReply>,
@@ -108,12 +109,22 @@ impl Index {
             index.changes = Some(observer.changes(Some(&index.projects.keys().cloned().collect())));
             index.refresh(desk, true).await?;
         }
-        for reply in desk.pending_handovers().await? {
-            index
-                .pending
+        index.refresh_handovers(desk).await?;
+        Ok(index)
+    }
+
+    async fn refresh_handovers(&mut self, desk: &Personal) -> Result<(), PersonalError> {
+        // Delivery acknowledges a reminder, not the decision. Keep checking
+        // open goals even after delivery or while the secretary is asleep.
+        let open = desk.pending_handovers().await?;
+        self.open_handovers = !open.is_empty();
+        self.pending
+            .retain(|_, r| r.change != ReplyChange::Handover);
+        for reply in open {
+            self.pending
                 .insert((reply.committee.clone(), reply.seq), reply);
         }
-        Ok(index)
+        Ok(())
     }
 
     async fn refresh(&mut self, desk: &Personal, replay: bool) -> Result<(), PersonalError> {
@@ -214,14 +225,14 @@ impl Replies {
         agents: &[SenatorName],
     ) -> Result<Vec<PersonalReply>, PersonalError> {
         // Not tied to the switch: work already sent is still answered.
-        if agents.is_empty() {
-            return Ok(vec![]);
-        }
         let mut cache = self.index.lock().await;
         // A cancelled or failed refresh must force a fresh replay.
         let index = match cache.take() {
             None => Index::load(desk, &self.observer).await?,
             Some(mut index) => {
+                if index.open_handovers {
+                    index.refresh_handovers(desk).await?;
+                }
                 if let Some(rx) = &mut index.changes
                     && !matches!(rx.try_recv(), Err(broadcast::error::TryRecvError::Empty))
                 {
@@ -231,7 +242,7 @@ impl Replies {
             }
         };
         let index = cache.insert(index);
-        if index.pending.is_empty() {
+        if agents.is_empty() || index.pending.is_empty() {
             return Ok(vec![]);
         }
         let Ok(mut accepted) = self.accepted.try_lock() else {
