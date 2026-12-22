@@ -110,6 +110,16 @@ pub fn isolate_async<'a>(
     cmd
 }
 
+/// A concurrent fork can keep the fixture's exclusive lock alive until exec.
+/// Wait on a separate handle and explicitly release our own lock, so a fork
+/// during this wait cannot delay the test's next exclusive acquisition.
+#[cfg(test)]
+pub(crate) fn wait_for_unlock(path: impl AsRef<Path>) -> std::io::Result<()> {
+    let file = std::fs::File::open(path)?;
+    file.lock_shared()?;
+    file.unlock()
+}
+
 /// A temporary directory with a short path, for sockets: under `/tmp` on
 /// Unix (a socket path has a length limit), the user's temp directory on
 /// Windows (a pipe's name is a digest of the path).

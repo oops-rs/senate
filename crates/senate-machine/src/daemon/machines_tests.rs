@@ -4267,6 +4267,8 @@ async fn worker_limit_release_restarts_fifo_and_replays_receipt() -> anyhow::Res
         }
         let reply = Box::pin(shared.dispatch(direct)).await;
         assert!(reply.ok, "{reply:?}");
+        let direct: ipc::SpawnReply = serde_json::from_value(reply.result.unwrap())?;
+        let direct_host = shared.store.session_host(&direct.session_id)?.unwrap();
         let first = Box::pin(shared.dispatch(request.clone()))
             .await
             .error
@@ -4319,6 +4321,13 @@ async fn worker_limit_release_restarts_fifo_and_replays_receipt() -> anyhow::Res
             shared
                 .store
                 .set_session_state(&s.session_id, SessionState::Ended)?;
+        }
+        // Publication does not wait for the direct fixture to exit, and a
+        // concurrent fork can retain the sleeping host's owner until exec.
+        // Wait for both releases using the same lock as host::running.
+        let paths = Paths::new(dir.path());
+        for id in [&direct_host, &host] {
+            crate::testenv::wait_for_unlock(crate::host::directory(&paths, id).join("owner"))?;
         }
         Box::pin(shared.drain_workers()).await?;
         assert_eq!(lock(&audits).len(), 1);
