@@ -3,6 +3,7 @@ use crate::daemon::machines::tests::test_front_with;
 
 #[derive(Default)]
 struct Ledger {
+    vacant: bool,
     chair: Option<SenatorName>,
     generation: Option<EventId>,
     applied: Vec<EventId>,
@@ -28,6 +29,11 @@ fn names(ids: &[&str]) -> Vec<CommitteeId> {
 impl AppointmentGrant for Fake {
     async fn roster(&self, _: &Shared) -> Result<senate_core::api::Me, IpcError> {
         let ledger = lock(&self.0);
+        if ledger.vacant {
+            return Ok(serde_json::from_value(serde_json::json!({
+                "person":"alice","epoch":"test","office":null,"agents":["worker"],"committees":["senate"]
+            })).unwrap());
+        }
         let ai = ledger.ai;
         Ok(serde_json::from_value(serde_json::json!({
             "person":"alice","epoch":"test","office":{
@@ -44,7 +50,7 @@ impl AppointmentGrant for Fake {
         &self,
         _: &Shared,
         card: &Card,
-        _: &Authority,
+        _: Option<&Authority>,
     ) -> Result<grant::Snapshot, IpcError> {
         let mut db = lock(&self.0);
         if db.lost && db.applied.contains(&card.id) {
@@ -904,7 +910,7 @@ pub(in crate::daemon) async fn fixture_request(s: &Arc<Shared>, id: &str) -> Car
 }
 
 #[tokio::test]
-async fn approved_but_unrecorded_expires_and_recorded_survives_the_deadline() {
+async fn only_an_unsent_approval_expires() {
     for lost in [false, true] {
         let dir = tempfile::tempdir().unwrap();
         let fake = Fake::default();
@@ -917,6 +923,9 @@ async fn approved_but_unrecorded_expires_and_recorded_survives_the_deadline() {
             State::Approved
         );
         let mut r = s.record(&c.id).unwrap();
+        assert!(r.sent);
+        // The crash before dispatch left the approved card without a sent marker.
+        r.sent = lost;
         r.card.expires_at = Utc::now();
         s.save_card(&r).unwrap();
         lock(&fake.0).interrupted = false;
@@ -928,5 +937,35 @@ async fn approved_but_unrecorded_expires_and_recorded_survives_the_deadline() {
         );
         assert!(result.reason.is_some());
         assert_eq!(lock(&fake.0).applied.len(), usize::from(lost));
+    }
+}
+
+#[tokio::test]
+async fn review_lost_write_then_vacant_office() {
+    for action in [chair(), ask()] {
+        let dir = tempfile::tempdir().unwrap();
+        let fake = Fake::default();
+        let (s, who) = setup(&dir, fake.clone()).await;
+        let c = one(&s, &who, action).await;
+        lock(&fake.0).lost = true;
+        assert_eq!(
+            one(&s, &local_person(true), answer(&c, true)).await.state,
+            State::Approved
+        );
+        assert_eq!(lock(&fake.0).applied, vec![c.id.clone()]);
+        lock(&fake.0).vacant = true;
+        s.recover_appointments().await.unwrap();
+        let waiting = s.record(&c.id).unwrap();
+        assert!(waiting.sent);
+        if c.role == Role::Secretary {
+            assert_eq!(waiting.card.state, State::Approved);
+            assert!(waiting.card.reason.is_some());
+        } else {
+            assert_eq!(waiting.card.state, State::Applied);
+        }
+        lock(&fake.0).vacant = false;
+        s.recover_appointments().await.unwrap();
+        assert_eq!(s.record(&c.id).unwrap().card.state, State::Applied);
+        assert_eq!(lock(&fake.0).applied, vec![c.id]);
     }
 }

@@ -106,7 +106,7 @@ impl Shared {
         ),
         IpcError,
     > {
-        loop {
+        for _ in 0..2 {
             let read = || id.map(|id| self.record(id)).transpose();
             let before = read()?;
             let mut targets = Vec::new();
@@ -116,7 +116,7 @@ impl Shared {
             if let Some(r) = &before
                 && matches!(r.card.state, State::Open | State::Approved)
                 && !r.recorded
-                && Utc::now() < r.card.expires_at
+                && (r.sent || Utc::now() < r.card.expires_at)
             {
                 targets.extend(r.requester.iter());
                 targets.extend(r.approving_session.iter());
@@ -141,6 +141,7 @@ impl Shared {
                 return Ok((guard, probes, current));
             }
         }
+        Err(self.offline_appointment())
     }
 
     pub(in crate::daemon) async fn recover_appointments(&self) -> Result<(), IpcError> {
@@ -166,7 +167,16 @@ impl Shared {
                 tracing::warn!(code=%e.code,"checking appointment");
             }
         };
-        futures::future::join_all(self.store.active_appointments()?.into_iter().map(sweep)).await;
+        // A dropped sweep can leave a dispatched operation in flight. Its
+        // durable sent marker forces ID reconciliation before any new result.
+        let work =
+            futures::future::join_all(self.store.active_appointments()?.into_iter().map(sweep));
+        if tokio::time::timeout(Duration::from_secs(15), work)
+            .await
+            .is_err()
+        {
+            tracing::warn!("appointment sweep timed out");
+        }
         Ok(())
     }
 }
