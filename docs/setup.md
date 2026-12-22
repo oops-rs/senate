@@ -2,6 +2,8 @@
 
 This guide covers installing Senate, configuring shell completions and background services, running solo or connected to a shared team server, WSL 2 setup on Windows, embedding `senated`, and running the workspace test suite.
 
+Coming from 0.41.0? [Back up and upgrade all your machines together](upgrade-from-0.41.md).
+
 ## Install
 
 ### Prebuilt Binaries (Recommended)
@@ -565,10 +567,9 @@ Once a node reports, its last counts remain in force across disconnections
 and control plane restarts. A disconnected node cannot grant agent starts
 or message wakes. A person's own start or wake counts locally and appears
 in the next report. To release a permanently retired machine's places,
-stop its hosts and revoke its pairing. This also removes its waiting work
-and saved delegated tasks. Pairing another device under the same name
-starts with an empty queue and count. Each time a node reconnects, it
-checks whether the control plane supports worker limits.
+stop its hosts and revoke its pairing. This also removes its waiting work.
+Pairing another device under the same name starts with an empty queue and count.
+Each time a node reconnects, it checks whether the control plane supports worker limits.
 
 If a node starts before the control plane is reachable, automatic resume
 waits for the connection. It retries only sessions that still have their
@@ -579,9 +580,9 @@ New agent starts, restores, automatic resumes and message wakes share one
 line in arrival order. A waiting reply includes the attempt ID, position,
 time and machines holding places. Offline entries keep their position.
 The first connected entry can proceed, and a returning node regains its
-original priority. The daemon checks authority and delegated approvals
-again before launch. Only the existing idle hibernation policy puts
-workers to sleep automatically. If every worker is busy or waiting on a
+original priority. The daemon checks authority again before launch.
+Only the existing idle hibernation policy puts workers to sleep automatically.
+If every worker is busy or waiting on a
 sleeper, someone must stop or pause a worker unless one finishes or
 hibernates on its own.
 
@@ -590,14 +591,10 @@ claiming a run. If all worker places are taken, that run fails to start.
 Its carried matters remain unhandled, as with other failed starts.
 
 In MCP use `spawn` with action `queue` and the committee name. Add `cancel`
-with your attempt ID to withdraw a waiting launch. A delegated worker starts
-without its prompt. The chair receives a note on the parent thread and can
-use action `file` with just the `attempt_id` to submit the stored prompt.
-Filing checks the original authority again. A refused filing leaves the
-worker running and listed for the chair to file or stop. An unfiled task
-outlives the launch retry window until filed or its worker is permanently
-retired. If the daemon lost the outcome during launch, the queue displays
-“result unknown” with the stored task. Check the sessions before retrying.
+with your attempt ID to withdraw a waiting launch. Once a worker starts,
+it leaves the queue. The daemon retries unfinished steps separately.
+A refused duty does not block the first task. If the launch result is
+unknown, check the sessions before retrying.
 
 The queue uses the launch journal's seven-day retry window. Version 0.41.0
 opens the database and ignores the additional queue table. It cannot resume
