@@ -845,7 +845,7 @@ async fn appointed_prompt_chair_on_node() -> anyhow::Result<()> {
 }
 
 #[cfg(unix)]
-async fn paired(
+pub(super) async fn paired(
     server: &senate_server::Running,
     front: Arc<Front>,
     dir: &std::path::Path,
