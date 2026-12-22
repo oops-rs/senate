@@ -131,6 +131,11 @@ impl HostAuthority {
     /// for the Speaker's office.
     pub(super) fn event(&self, committee: CommitteeId, kind: Kind, body: String) -> NewEvent {
         let event = NewEvent::new(committee, kind, self.sender.clone(), body);
+        if event.kind == Kind::Request
+            && let Some(term) = &self.appointment
+        {
+            return event.with_meta(meta::EXPECTED_APPOINTMENT, serde_json::json!(term));
+        }
         match &self.acted_by {
             Some(actor) => event.with_meta(meta::ACTED_BY, serde_json::json!(actor)),
             None => event,
@@ -347,8 +352,7 @@ impl Shared {
         })
     }
 
-    /// Keep local chair changes behind this action. A remote writer still
-    /// needs an expected-term precondition at commit in SINS.
+    /// Serialize local process starts and prompt answers with chair changes.
     pub(super) async fn check_appointment(
         &self,
         committee: &CommitteeId,
@@ -731,46 +735,32 @@ impl Shared {
             let event = auth
                 .event(reply.committee.clone(), Kind::Request, prompt)
                 .to(Address::senator(&reply.senator));
-            let _guard = self
-                .check_appointment(&reply.committee, auth.appointment.as_ref())
-                .await?;
-            let posted = tokio::time::timeout(AUDIT_TIMEOUT, async {
-                let Some(expected) = &auth.appointment else {
-                    return self.post(event).await;
-                };
-                let response = self.append_raw(event).await?.map_err(server_error)?;
-                if senate_core::delegation::grant_id(&response.event).as_ref() != Some(expected) {
-                    return Err(IpcError::bad_request(self.locale.pick(
-                        "任务已记录，但未获得本任期的授权。",
-                        "Task recorded without the expected appointment.",
-                    )));
-                }
-                Ok(self.posted(response).await)
-            })
-            .await
-            .map_err(|_| {
-                IpcError::new(
-                    codes::SERVER,
-                    format!(
-                        "{} started, but its prompt was not acknowledged",
-                        Address::senator(&reply.senator).in_text()
-                    ),
-                )
-            })?
-            .map_err(|e| {
-                IpcError::new(
-                    &e.code,
-                    format!(
-                        "{} started, but its prompt was not sent: {}",
-                        Address::senator(&reply.senator).in_text(),
-                        e.message
-                    ),
-                )
-            })?;
-            reply.request = Some(posted.seq);
-            if self
-                .chair_prompt_parked(&auth.sender, &reply.committee, posted.seq)
+            let posted = tokio::time::timeout(AUDIT_TIMEOUT, self.post(event))
                 .await
+                .map_err(|_| {
+                    IpcError::new(
+                        codes::SERVER,
+                        format!(
+                            "{} started, but its prompt was not acknowledged",
+                            Address::senator(&reply.senator).in_text()
+                        ),
+                    )
+                })?
+                .map_err(|e| {
+                    IpcError::new(
+                        &e.code,
+                        format!(
+                            "{} started, but its prompt was not sent: {}",
+                            Address::senator(&reply.senator).in_text(),
+                            e.message
+                        ),
+                    )
+                })?;
+            reply.request = Some(posted.seq);
+            if auth.appointment.is_none()
+                && self
+                    .chair_prompt_parked(&auth.sender, &reply.committee, posted.seq)
+                    .await
             {
                 reply.warnings.push(chair_route_hint(self.locale));
             }
@@ -881,6 +871,7 @@ impl Shared {
         let launch = self
             .on_restore_with(
                 target,
+                auth.appointment.as_ref(),
                 person,
                 model,
                 self.config.hosted_session_limit,

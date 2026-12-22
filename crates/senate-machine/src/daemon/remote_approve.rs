@@ -46,6 +46,7 @@ enum PendingPrompt {
 #[cfg(target_os = "macos")]
 pub(super) struct HostedApprovalTarget {
     session_id: String,
+    host: EventId,
     prompt: PendingPrompt,
     pub description: String,
 }
@@ -129,7 +130,7 @@ impl Shared {
         self.approve_hosted(
             &auth,
             session,
-            Some(&prompt),
+            Some((&host, &prompt)),
             if allow {
                 Decision::Allow
             } else {
@@ -206,6 +207,7 @@ impl Shared {
             |committee| format!("{committee}::{alias}"),
         );
         Ok(HostedApprovalTarget {
+            host,
             session_id: session.session_id,
             prompt,
             description: format!("{tool} for {subject}"),
@@ -221,8 +223,13 @@ impl Shared {
         let auth = self
             .authorize_host_action(&SessionSelector::default())
             .await?;
-        self.approve_hosted(&auth, &target.session_id, Some(&target.prompt), decision)
-            .await
+        self.approve_hosted(
+            &auth,
+            &target.session_id,
+            Some((&target.host, &target.prompt)),
+            decision,
+        )
+        .await
     }
 
     /// Answer what waits in the terminal hosting `session_id`; for Codex,
@@ -231,7 +238,7 @@ impl Shared {
         &self,
         auth: &HostAuthority,
         session_id: &str,
-        expected: Option<&PendingPrompt>,
+        expected: Option<(&EventId, &PendingPrompt)>,
         decision: Decision,
     ) -> Result<ApproveSessionReply, IpcError> {
         // The host keeps its session while it is answered.
@@ -245,6 +252,10 @@ impl Shared {
                 ),
             ));
         };
+        if expected.is_some_and(|(host, _)| host != &host_id) {
+            return Err(IpcError::bad_request("The host changed / 托管终端已更换"));
+        }
+        let expected = expected.map(|(_, prompt)| prompt);
         let who = Address::senator(&session.agent).in_text();
         let committee = session
             .committee()

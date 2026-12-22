@@ -983,6 +983,7 @@ impl Shared {
     pub(super) async fn on_restore_with<Fut>(
         &self,
         target: RestoreTarget,
+        caller_term: Option<&EventId>,
         person: bool,
         model: HostedModel,
         limit: Option<usize>,
@@ -1070,6 +1071,16 @@ impl Shared {
             .store
             .worker_term(&session.session_id, &target.committee, &session.agent)
             .map_err(internal)?;
+        if let Some(caller) = caller_term
+            && appointment
+                .as_ref()
+                .is_some_and(|original| original != caller)
+        {
+            return Err(IpcError::bad_request(
+                "Worker belongs to an earlier term / 执行者属于先前任期",
+            ));
+        }
+        let appointment = appointment.or_else(|| caller_term.cloned());
         on_heap(|| {
             self.launch_host(
                 HostLaunch {
