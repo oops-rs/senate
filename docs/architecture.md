@@ -1305,3 +1305,14 @@ absent. Convening from a session requires its actual bound committee.
 本人以自己的身份读取时保留原有视图。召集人和已入席会话可读发言，来源和受邀
 委员会的其他会话只能看会议信息。私密来源只允许该委员会或参会者查看。无关会话
 看不到列表项，只能凭编号查看休会后已记录的公开决策。会话召集会议须绑定来源委员会。
+
+### Thread read receipts
+
+Opening a committee thread as the person advances the seen position to the
+last event shown. A session thread or inbox read leaves the person's seen
+position and the session delivery cursor alone. The daemon still records
+session activity. A request to mark a thread read still requires operator
+proof, even if the caller supplied a session selector.
+
+本人打开委员会线程时，已读位置前进到展示的最后一条消息。会话读取线程或收件箱
+不会改变本人的已读位置或会话的投递游标。守护进程仍会记录会话活动。

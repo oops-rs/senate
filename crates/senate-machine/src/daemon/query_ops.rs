@@ -132,7 +132,10 @@ impl Shared {
         };
         let (roots, mut events) = self.thread_events_via(&api, &committee, root).await?;
         events.sort_by_key(|e| e.seq);
-        if mark_seen && let Some(last) = events.last() {
+        if mark_seen
+            && selector == &SessionSelector::default()
+            && let Some(last) = events.last()
+        {
             // Showing a thread is reading it: the person has seen all of it
             // (and of the thread it was relayed into).
             self.mark_seen_all(&committee, &roots, last.seq)?;

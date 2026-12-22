@@ -410,3 +410,39 @@ async fn whoami_verifies_one_snapshot_without_naming_other_sessions() -> anyhow:
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn only_person_thread_reads_advance_seen() -> anyhow::Result<()> {
+    let home = tempfile::tempdir()?;
+    let (_server, s, caller, office, _) = fixture(home.path()).await?;
+    let agent = s.resolve_with_activity(&caller, false)?.agent;
+    let read = |session, mark_seen| {
+        s.dispatch(Request::Thread {
+            session,
+            committee: Some(office.clone()),
+            thread: Seq(1),
+            mark_seen,
+        })
+    };
+    let session_read = read(caller.clone(), false).await;
+    assert!(session_read.ok, "{:?}", session_read.error);
+    assert!(s.store.seen(&office)?.is_empty());
+    assert!(!s.store.has_cursor(&agent, &office)?);
+    s.on_inbox(&caller, Some(office.clone()), None, true)
+        .await?;
+    assert!(s.store.seen(&office)?.is_empty());
+    assert!(!s.store.has_cursor(&agent, &office)?);
+    // Even a mixed request admitted by an operator must not turn a
+    // session-scoped view into the person's read receipt.
+    assert!(read(caller, true).await.ok);
+    assert!(s.store.seen(&office)?.is_empty());
+    assert!(read(SessionSelector::default(), false).await.ok);
+    assert!(s.store.seen(&office)?.is_empty());
+    let person_read = read(SessionSelector::default(), true).await;
+    assert!(person_read.ok, "{:?}", person_read.error);
+    let thread: ipc::ThreadReply = serde_json::from_value(person_read.result.unwrap())?;
+    let last = thread.events.last().unwrap().seq;
+    assert_eq!(s.store.seen(&office)?, vec![(thread.root, last)]);
+    assert!(!s.store.has_cursor(&agent, &office)?);
+    Ok(())
+}
