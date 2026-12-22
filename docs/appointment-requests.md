@@ -23,14 +23,20 @@ Repeating the same role, committees and note returns the original card.
 A second scope must wait. The question names
 only new committees and lists the current ones on a second line. If all
 are already managed, the session gets an immediate explanation and no
-card. Requests can only add to a secretary’s scope.
+card. A session can only request additions. Existing private
+appointments stay. The question separately lists any archived committee
+whose appointment will end with this change. A change to that archive
+status requires a fresh review.
 The control plane rechecks the current roster, office, committee coverage
 and private flags. A request expires after 24 hours. The session ID,
 senator and device identify the requester across process restarts, including
 for refusal blocks. A live call also requires the current process generation.
 The Speaker can approve and apply while the requester sleeps, pauses or
 restarts. A reported end, explicit stop, deleted session or lost seat closes
-the request. Disconnection alone leaves it pending until the node answers
+the request. The Speaker can read and refuse an open request
+while the requester is offline. Approval waits for a live connection.
+If a different paired device takes the same machine name, the original
+request ends. Disconnection alone leaves it pending until the node answers
 again or the request expires. If the same session ID, senator and device
 register again before the next sweep observes an end, the conversation
 keeps its request, while a lasting end closes the card.
@@ -50,6 +56,8 @@ requests refused for the same person in the preceding 24 hours.
 Only the Speaker can reduce a scope. Run
 `senate appointment remove SENATOR COMMITTEE` for one committee or
 `senate appointment remove SENATOR --all` for the entire appointment.
+Review reuses an open card with the same secretary, target and state.
+The next review or sweep closes stale removal cards.
 The command prepares the removal, shows the question and sends approval
 for that exact card through the ordinary confirmation path. Removing all
 also cancels outstanding changes named in the question. Removing one
@@ -137,6 +145,12 @@ There is no push service in this change.
 
 ## Writing and recovery
 
+Node probes run before locking the journal or the chair. Each sweep
+probes different machines in parallel, serializes queries to each machine
+and skips an unresponsive connection after one timeout. The writer checks
+the connection generation and rereads the card before using a probe.
+The list reads the journal independently.
+
 The daemon saves the full `ChairInfo::state()` or `SecretaryScope::state()`
 when composing the question. A secretary without a prior scope starts
 with `ScopeState::default()`. The control plane serializes decisions and
@@ -160,3 +174,9 @@ A complete match finishes the card. A partial match resumes under the
 same ID. If a later secretary change replaced the ID, a changed expected
 state prevents restoring the old scope. A transient error with an unknown
 outcome leaves the original decision pending for the next sweep.
+The 24-hour limit includes approved decisions until SINS records them.
+After that, the card follows SINS progress even if either session ends.
+Pending cards show the command for stopping the operation and removing
+the entire scope. They also report retained appointments that have ended
+since approval. SINS 7cb5c44 can still restore such an appointment during
+recovery. The two ignored recovery tests track that upstream issue.
