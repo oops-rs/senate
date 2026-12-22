@@ -2440,7 +2440,7 @@ impl SenateMcp {
         let p = params.0;
         let naming = p.committee.is_some() || p.senator.is_some();
         if p.action == "chair" {
-            let id = p.id.unwrap_or_else(EventId::new);
+            let id = p.id.unwrap_or_default();
             let info: senate_core::api::ChairInfo = self
                 .call_appending(&Request::Appointment {
                     session: self.selector.clone(),

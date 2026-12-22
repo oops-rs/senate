@@ -91,7 +91,7 @@ impl Operation {
                 senator,
                 id,
             } => Action::Chair {
-                id: id.unwrap_or_else(EventId::new),
+                id: id.unwrap_or_default(),
                 committee,
                 senator,
             },
