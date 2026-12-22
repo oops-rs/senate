@@ -75,6 +75,15 @@ impl Workers {
         self.queued.notify_one();
     }
 
+    fn take_deferred(&self, pause: &crate::state::Paused) -> bool {
+        let mut pending = lock(&self.deferred);
+        if pending.get(&pause.agent) != Some(pause) {
+            return false;
+        }
+        pending.remove(&pause.agent);
+        true
+    }
+
     pub(super) async fn reconnect(&self) {
         // Serialize with in-flight probes so a late answer from the old
         // tunnel cannot set the capability for its successor.
@@ -941,9 +950,12 @@ impl Shared {
 
     async fn drain_queue(&self) -> Result<(), IpcError> {
         let poll = self.admission(Action::Poll).await?;
-        let deferred = std::mem::take(&mut *lock(&self.workers.deferred));
+        // Only consume a pause after its read succeeds. A reconnect or
+        // another deferral can replace it while this round is in progress.
+        let deferred = lock(&self.workers.deferred).clone();
         for pause in deferred.into_values() {
-            if self.store.paused(&pause.agent).map_err(internal)?.as_ref() == Some(&pause) {
+            let current = self.store.paused(&pause.agent).map_err(internal)?;
+            if self.workers.take_deferred(&pause) && current.as_ref() == Some(&pause) {
                 on_heap(|| self.resume_startup_pause(&pause)).await;
             }
         }
@@ -1026,6 +1038,52 @@ pub(super) async fn schedule(shared: Arc<Shared>, mut shutdown: watch::Receiver<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn worker_limit_deferred_pauses_survive_failed_read() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let front = machines::tests::test_front_with(dir.path(), "studio", None).await;
+        let s = front.primary();
+        let db = rusqlite::Connection::open(dir.path().join("state.db"))?;
+        for name in ["first", "second"] {
+            s.store
+                .mark_paused(&name.parse()?, &"west".parse()?, chrono::Utc::now(), None)?;
+        }
+        let saved = s.store.all_paused()?;
+        assert_eq!(saved.len(), 2);
+        for p in &saved {
+            s.workers.defer_resume(p);
+        }
+        db.execute_batch("ALTER TABLE hosted_paused RENAME TO temporarily_unavailable")?;
+        let failed = Box::pin(s.drain_queue()).await.unwrap_err();
+        assert!(failed.message.contains("hosted_paused"), "{failed:?}");
+        db.execute_batch("ALTER TABLE temporarily_unavailable RENAME TO hosted_paused")?;
+        assert_eq!(s.store.all_paused()?, saved);
+        assert_eq!(
+            lock(&s.workers.deferred).len(),
+            2,
+            "both untried pauses must remain for the next poll"
+        );
+        Box::pin(s.drain_queue()).await?;
+        assert!(lock(&s.workers.deferred).is_empty());
+        for pause in &saved {
+            assert_eq!(
+                s.store.auto_resume(&pause.agent)?.unwrap().paused_at,
+                pause.paused_at
+            );
+        }
+
+        // The next round snapshots the old pause, then a later pause
+        // replaces it between the successful read and removal.
+        let old = &saved[0];
+        s.workers.defer_resume(old);
+        let mut newer = old.clone();
+        newer.paused_at += chrono::TimeDelta::seconds(1);
+        s.workers.defer_resume(&newer);
+        assert!(!s.workers.take_deferred(old));
+        assert_eq!(lock(&s.workers.deferred).get(&old.agent), Some(&newer));
+        Ok(())
+    }
 
     #[tokio::test(start_paused = true)]
     async fn worker_limit_idle_scheduler_parks_until_work_is_saved() -> anyhow::Result<()> {
