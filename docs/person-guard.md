@@ -52,7 +52,12 @@ Codex, Claude for desktop) is responsible for it, also after the process has
 left that app's tree. Any other origin on this Mac counts as the person's for
 routine commands: a terminal app of any make, a multiplexer, and also a launch
 job. An agent that starts a launch job, or types into the person's terminal,
-therefore passes this layer. Native agents and shared app servers are also
+therefore passes this layer. Without a prompt it can then do what the person
+can: write in the person's name, and a request in that name counts as already
+authorized for the agent that gets it; open a writable viewer and answer another
+session's prompts; change the review mode; start or stop sessions. Granting
+execution rights, deciding desk items, and appointing chairs or secretaries still
+ask for user presence, unless `user_presence_auth = false`. Native agents and shared app servers are also
 advisory at this layer. The signed user-presence path is the control
 for Speaker-level operations. User-writable transcript files
 retain their filesystem access policy. Routine IPC reads and routine person
