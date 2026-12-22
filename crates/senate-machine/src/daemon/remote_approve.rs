@@ -51,16 +51,25 @@ pub(super) struct HostedApprovalTarget {
 }
 
 impl Shared {
+    /// The answer could meet another request than the one it was meant for.
+    pub(super) fn not_on_screen(&self) -> IpcError {
+        IpcError::bad_request(self.locale.pick(
+            "无法确定终端当前显示的是这个请求：可能同时有多个请求，或它已经变化。未输入任何内容，请用 `senate attach` 在终端内选择。",
+            "This may not be the request on the screen: several may be open, or it has changed. Nothing was typed. Use `senate attach` and choose in the terminal.",
+        ))
+    }
+
     pub(super) async fn on_approve_session(
         &self,
         senator: &AliasName,
+        notice: Option<&EventId>,
         decision: Decision,
     ) -> Result<ApproveSessionReply, IpcError> {
         let auth = self
             .authorize_host_action(&SessionSelector::default())
             .await?;
         let session = self.find_local_senator(senator, None).await?;
-        self.approve_hosted(&auth, &session.session_id, None, decision)
+        self.approve_hosted(&auth, &session.session_id, None, notice, decision)
             .await
     }
 
@@ -68,6 +77,7 @@ impl Shared {
     pub(super) async fn pending_hosted_approval(
         &self,
         senator: &AliasName,
+        notice: Option<&EventId>,
     ) -> Result<HostedApprovalTarget, IpcError> {
         let session = self.find_local_senator(senator, None).await?;
         let (host, session) = self
@@ -99,8 +109,7 @@ impl Shared {
             }
             Runtime::Claude => {
                 let candidate = self
-                    .claude_candidate(&host, &session.session_id)
-                    .map_err(internal)?
+                    .claude_target(&host, &session.session_id, notice)?
                     .ok_or_else(|| self.nothing_pending(&host, &session))?;
                 (
                     PendingPrompt::Claude {
@@ -128,13 +137,20 @@ impl Shared {
     pub(super) async fn answer_confirmed_hosted_prompt(
         &self,
         target: &HostedApprovalTarget,
+        notice: Option<&EventId>,
         decision: Decision,
     ) -> Result<ApproveSessionReply, IpcError> {
         let auth = self
             .authorize_host_action(&SessionSelector::default())
             .await?;
-        self.approve_hosted(&auth, &target.session_id, Some(&target.prompt), decision)
-            .await
+        self.approve_hosted(
+            &auth,
+            &target.session_id,
+            Some(&target.prompt),
+            notice,
+            decision,
+        )
+        .await
     }
 
     /// Answer what waits in the terminal hosting `session_id`; for Codex,
@@ -144,6 +160,7 @@ impl Shared {
         auth: &HostAuthority,
         session_id: &str,
         expected: Option<&PendingPrompt>,
+        notice: Option<&EventId>,
         decision: Decision,
     ) -> Result<ApproveSessionReply, IpcError> {
         // The host keeps its session while it is answered.
@@ -202,9 +219,8 @@ impl Shared {
                     }
                 };
                 let _answering = self.hosted_approvals.claude_answer.read().await;
-                let Some(candidate) = self
-                    .claude_candidate(&host_id, &session.session_id)
-                    .map_err(internal)?
+                let checked = crate::host_approval::observed_at();
+                let Some(candidate) = self.claude_target(&host_id, &session.session_id, notice)?
                 else {
                     // No hook told of a prompt: only the folder trust
                     // dialog at startup, which the host recognizes itself.
@@ -222,7 +238,8 @@ impl Shared {
                 let paths = Paths::new(&self.home);
                 let attach = format!("senate attach {}", session.agent);
                 let check_started = crate::host_approval::observed_at();
-                match host::control::answer(&paths, &host_id, choice).await? {
+                match host::control::answer(&paths, &host_id, choice, Some(checked)).await? {
+                    Answer::Stale => return Err(self.not_on_screen()),
                     Answer::Answered => {}
                     Answer::NoDialog => {
                         self.dismiss_claude(&host_id, &session.session_id, check_started)
@@ -342,7 +359,9 @@ impl Shared {
         let trust = decision != Decision::Deny;
         match host::control::answer_trust(&paths, host_id, trust).await? {
             Answer::Answered => Ok(()),
-            Answer::NoDialog | Answer::NoOption => Err(self.nothing_pending(host_id, session)),
+            Answer::NoDialog | Answer::NoOption | Answer::Stale => {
+                Err(self.nothing_pending(host_id, session))
+            }
             Answer::Unchanged => {
                 let who = Address::senator(&session.agent).in_text();
                 let attach = format!("senate attach {}", session.agent);

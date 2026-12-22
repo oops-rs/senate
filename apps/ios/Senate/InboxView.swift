@@ -620,7 +620,7 @@ struct PromptRow: View {
                     ForEach(answers, id: \.0) { action, decision in
                         SpeakerButton(action.title, key: session.sessionId,
                                       reason: String(localized: "\(action.title) for \(session.displayName)")) { core in
-                            try await core.approveSession(label: session.label, decision: decision, userVerified: true)
+                            try await core.approveSession(label: session.label, prompt: session.promptNotice, decision: decision, userVerified: true)
                         }
                         .buttonStyle(.bordered)
                     }

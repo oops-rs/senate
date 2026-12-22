@@ -260,6 +260,7 @@ async fn a_hosted_acp_agent_takes_deliveries_and_shows_its_tool_calls_in_the_tim
         .ipc(Request::ApproveSession {
             senator: "tooler".parse().unwrap(),
             decision: Decision::Allow,
+            notice: None,
         })
         .await;
     bench
@@ -281,6 +282,7 @@ async fn a_hosted_acp_agent_takes_deliveries_and_shows_its_tool_calls_in_the_tim
         .ipc(Request::ApproveSession {
             senator: "tooler".parse().unwrap(),
             decision: Decision::Allow,
+            notice: None,
         })
         .await;
     bench
@@ -311,6 +313,7 @@ async fn an_acp_permission_is_answered_remotely_once_and_for_the_session() {
         .ipc(Request::ApproveSession {
             senator: "asker".parse().unwrap(),
             decision: Decision::Allow,
+            notice: None,
         })
         .await;
     bench
@@ -326,6 +329,7 @@ async fn an_acp_permission_is_answered_remotely_once_and_for_the_session() {
         .ipc(Request::ApproveSession {
             senator: "asker".parse().unwrap(),
             decision: Decision::Deny,
+            notice: None,
         })
         .await;
     bench
@@ -769,6 +773,7 @@ async fn live_a_real_acp_agent_answers_asks_and_is_approved_remotely() {
                 .ipc(Request::ApproveSession {
                     senator: "live".parse().unwrap(),
                     decision: Decision::Allow,
+                    notice: None,
                 })
                 .await;
             continue;
@@ -1057,6 +1062,7 @@ async fn large_context_during_hosted_work() {
             .ipc(Request::ApproveSession {
                 senator: "reader".parse().unwrap(),
                 decision: Decision::Allow,
+                notice: None,
             })
             .await;
         eprintln!("approval {:?}", start.elapsed());

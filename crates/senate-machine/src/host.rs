@@ -226,6 +226,8 @@ struct Viewer {
     /// Whether a viewer left a line typed but not submitted. Kept only in
     /// memory: the idle nudge must never be typed onto it.
     draft: input::Draft,
+    /// When Senate last typed an answer to a dialog. Kept only in memory.
+    answered_at: u64,
 }
 
 impl Viewer {
@@ -1101,6 +1103,7 @@ pub async fn run(
         activity: ViewerActivity::default(),
         dirty: false,
         draft: input::Draft::default(),
+        answered_at: 0,
     });
     Viewer::lock(&viewer).record();
     let (rows, cols) = (24, 80);
@@ -3211,6 +3214,7 @@ mod tests {
             activity: ViewerActivity::default(),
             dirty: false,
             draft: input::Draft::default(),
+            answered_at: 0,
         });
         let (host, mut viewer) = UnixStream::pair().unwrap();
         let check = async {
@@ -3267,6 +3271,7 @@ mod tests {
             activity: ViewerActivity::default(),
             dirty: false,
             draft: input::Draft::default(),
+            answered_at: 0,
         });
         let (host, mut client) = UnixStream::pair()?;
         let mut relay = std::pin::pin!(relay(host, &tty, &viewer, None));
@@ -3301,6 +3306,7 @@ mod tests {
             activity: ViewerActivity::default(),
             dirty: false,
             draft: input::Draft::default(),
+            answered_at: 0,
         });
         let (host, mut client) = UnixStream::pair()?;
         // Prevent the initial replay from starting until the viewer has
@@ -3337,6 +3343,7 @@ mod tests {
             activity: ViewerActivity::default(),
             dirty: false,
             draft: input::Draft::default(),
+            answered_at: 0,
         });
         let (host, mut viewer) = UnixStream::pair().unwrap();
         let lag = async {
@@ -3389,6 +3396,7 @@ mod tests {
             activity: ViewerActivity::default(),
             dirty: false,
             draft: input::Draft::default(),
+            answered_at: 0,
         });
         let (host, mut viewer) = UnixStream::pair().unwrap();
         let view_only = async {
@@ -3570,6 +3578,7 @@ mod tests {
             activity: ViewerActivity::default(),
             dirty: false,
             draft: input::Draft::default(),
+            answered_at: 0,
         });
         let socket = dir.path().join("tty.sock");
         let listener = UnixListener::bind(&socket)?;
@@ -3655,6 +3664,7 @@ mod relay_tests {
             activity: ViewerActivity::default(),
             dirty: false,
             draft: input::Draft::default(),
+            answered_at: 0,
         });
         let (server, mut client) = test_pair().await;
 

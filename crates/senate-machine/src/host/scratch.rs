@@ -361,6 +361,7 @@ pub async fn run(paths: &Paths, id: &EventId, program: &Program<'_>) -> anyhow::
         activity: ViewerActivity::default(),
         dirty: false,
         draft: input::Draft::default(),
+        answered_at: 0,
     });
     Viewer::lock(&viewer).record();
     let scheme = emulation::system_scheme().await;

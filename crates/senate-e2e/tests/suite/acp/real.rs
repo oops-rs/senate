@@ -32,6 +32,7 @@ async fn decide(bench: &Bench, seat: &SpawnReply, decision: Decision) -> String 
         .ipc(Request::ApproveSession {
             senator: "probe".parse().unwrap(),
             decision,
+            notice: None,
         })
         .await;
     approval.id

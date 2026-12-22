@@ -1018,8 +1018,8 @@ impl Shared {
                     .await
                     .map(|approval| ApproveReply { approval, decision }),
             ),
-            Request::ApproveSession { senator, decision } => {
-                wrap(on_heap(|| self.on_approve_session(&senator, decision)).await)
+            Request::ApproveSession { senator, decision, notice } => {
+                wrap(on_heap(|| self.on_approve_session(&senator, notice.as_ref(), decision)).await)
             }
             // Served by the connection itself (`serve_connection`).
             Request::SessionDrop { .. } => Reply::err(IpcError::bad_request(

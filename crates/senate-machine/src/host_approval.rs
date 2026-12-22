@@ -37,6 +37,10 @@ pub(crate) enum CodexApprovalOutcome {
 pub(crate) struct HostApprovalState {
     pub session_id: String,
     pub claude: Option<ClaudeCandidate>,
+    /// Every request of this turn not known to be settled, in arrival order.
+    /// Typing in the terminal settles none: it does not say which it met.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub claude_open: Vec<OpenClaude>,
     /// Stop fences off hook and screen observations from the ended turn.
     #[serde(default)]
     pub claude_stop_at: u64,
@@ -50,10 +54,28 @@ pub(crate) struct HostApprovalState {
 impl HostApprovalState {
     pub fn is_empty(&self) -> bool {
         self.claude.is_none()
+            && self.claude_open.is_empty()
             && self.claude_stop_at == 0
             && self.claude_request_at == 0
             && self.notices.is_empty()
     }
+
+    /// The candidate, when no other request can be the one on the screen.
+    /// Claude Code's notification does not say which it is about.
+    pub fn sole_claude(&self) -> Option<&ClaudeCandidate> {
+        let [open] = self.claude_open.as_slice() else {
+            return None;
+        };
+        self.claude
+            .as_ref()
+            .filter(|c| c.at == open.at && c.fingerprint == open.fingerprint)
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+pub(crate) struct OpenClaude {
+    pub fingerprint: String,
+    pub at: u64,
 }
 
 #[derive(Serialize, Deserialize)]

@@ -5,7 +5,7 @@ use super::*;
 use crate::host;
 use crate::host_approval::{
     ApprovalNotice, ClaudeCandidate, CloseCause, CodexApprovalOutcome, CodexApprovalSignal,
-    HostApprovalState, PromptDecision, observed_at, tool_label,
+    HostApprovalState, OpenClaude, PromptDecision, observed_at, tool_label,
 };
 use crate::ipc::{ClaudeApprovalSignal, HostedPrompt};
 use senate_core::StatusState;
@@ -127,6 +127,10 @@ impl Shared {
                     } => {
                         let newer = at > last_request;
                         state.claude_request_at = last_request.max(at);
+                        state.claude_open.push(OpenClaude {
+                            fingerprint: fingerprint.clone(),
+                            at,
+                        });
                         if newer && at > input_at {
                             state.claude = Some(ClaudeCandidate {
                                 tool,
@@ -135,7 +139,7 @@ impl Shared {
                                 confirmation_label,
                             });
                         }
-                        newer
+                        true
                     }
                     ClaudeApprovalSignal::Pending => {
                         // Notification carries no tool or turn ID. Once Stop
@@ -160,9 +164,16 @@ impl Shared {
                         if completed {
                             state.claude = None;
                         }
+                        let settled = state
+                            .claude_open
+                            .iter()
+                            .position(|open| open.fingerprint == fingerprint && open.at <= at)
+                            .map(|i| state.claude_open.remove(i))
+                            .is_some();
                         close_notices(state, CloseCause::ToolRan, |notice| {
                             notice.prompt == fingerprint && notice.at <= at
                         }) || completed
+                            || settled
                     }
                 };
                 contextualized || attended || observed
@@ -222,7 +233,7 @@ impl Shared {
             let before = open_prompts(state);
             let changed = edit(state);
             opened_or_closed = open_prompts(state) != before;
-            if state.claude.is_some() {
+            if state.claude.is_some() || !state.claude_open.is_empty() {
                 if !marker.exists() {
                     let _ = std::fs::write(&marker, []);
                 }
@@ -240,19 +251,34 @@ impl Shared {
         Ok(())
     }
 
-    /// The Claude permission request a hosted session's hook reported and
-    /// no result or typing has settled: its tool and fingerprint.
-    pub(super) fn claude_candidate(
+    /// The Claude request an answer from outside the terminal goes to: the
+    /// only one open, so the only one its screen can show, and the one of
+    /// `notice` when the person answered that. None when none waits.
+    pub(super) fn claude_target(
         &self,
         host_id: &EventId,
         session_id: &str,
-    ) -> Result<Option<ClaudeCandidate>, StoreError> {
-        Ok(self
-            .store
-            .hosted_approval_states()?
+        notice: Option<&EventId>,
+    ) -> Result<Option<ClaudeCandidate>, IpcError> {
+        let states = self.store.hosted_approval_states().map_err(internal)?;
+        let Some((_, state)) = states
             .into_iter()
             .find(|(id, state)| id == host_id && state.session_id == session_id)
-            .and_then(|(_, state)| state.claude))
+        else {
+            return Ok(None);
+        };
+        let sole = state.sole_claude().is_some_and(|c| {
+            notice.is_none_or(|id| {
+                state
+                    .notices
+                    .iter()
+                    .any(|n| &n.id == id && n.archive.is_none() && n.prompt == c.fingerprint)
+            })
+        });
+        if state.claude.is_some() && !sole {
+            return Err(self.not_on_screen());
+        }
+        Ok(state.claude)
     }
 
     /// A person answered the prompt from outside the terminal
@@ -272,6 +298,7 @@ impl Shared {
                     candidate.at == answered.at && candidate.fingerprint == answered.fingerprint
                 })
                 .is_some();
+            state.claude_open.retain(|open| open.at != answered.at);
             let next_request = state.claude.as_ref().map(|candidate| candidate.at);
             let applies = |n: &ApprovalNotice| {
                 !n.screen
@@ -304,9 +331,12 @@ impl Shared {
                 return false;
             }
             let candidate = state.claude.take_if(|c| c.at <= through).is_some();
+            let open = state.claude_open.len();
+            state.claude_open.retain(|c| c.at > through);
             dismiss_notices(state, CloseCause::PromptGone, |n| {
                 !n.screen && n.at <= through
             }) || candidate
+                || state.claude_open.len() != open
         })
     }
 
@@ -326,6 +356,7 @@ impl Shared {
             let advanced = at > state.claude_stop_at;
             state.claude_stop_at = state.claude_stop_at.max(at);
             let candidate = state.claude.take_if(|c| c.at <= at).is_some();
+            state.claude_open.retain(|c| c.at > at);
             // Fence the old screen marker in the same state change that
             // makes these notices ineligible for the Sessions projection.
             dismiss_notices(state, CloseCause::TurnEnded, |n| n.at <= at)
@@ -370,6 +401,7 @@ impl Shared {
         for (id, state) in self.store.hosted_approval_states()? {
             let through = observed_at().saturating_sub(CLAUDE_DIALOG_GRACE_NS);
             let check_claude = state.claude.as_ref().is_some_and(|c| c.at <= through)
+                || state.claude_open.iter().any(|c| c.at <= through)
                 || state.notices.iter().any(|n| {
                     n.runtime == Runtime::Claude
                         && !n.screen
@@ -399,7 +431,8 @@ impl Shared {
                         .is_some_and(|viewer| observe_input(state, viewer.input_at));
                     return moved || attended;
                 }
-                let had_candidate = state.claude.take().is_some();
+                let had_candidate = state.claude.take().is_some()
+                    | !std::mem::take(&mut state.claude_open).is_empty();
                 let had_stop = std::mem::take(&mut state.claude_stop_at) != 0;
                 let had_request = std::mem::take(&mut state.claude_request_at) != 0;
                 dismiss_notices(state, CloseCause::SessionEnded, |_| true)
@@ -943,6 +976,7 @@ fn set_context(state: &mut HostApprovalState, session_id: &str) -> bool {
     }
     state.session_id = session_id.to_owned();
     state.claude = None;
+    state.claude_open.clear();
     state.claude_stop_at = 0;
     state.claude_request_at = 0;
     dismiss_notices(state, CloseCause::ConversationChanged, |_| true);

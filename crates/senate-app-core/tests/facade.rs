@@ -745,8 +745,10 @@ async fn hosted_sessions_show_their_waiting_prompt_and_stop_and_restore() {
     // The prompt is a permission prompt: the app may answer it, as the
     // person, through the daemon.
     assert!(lead.prompt_answerable);
+    let shown = senate_core::EventId::new();
     core.approve_session(
         "refund-v2::lead".into(),
+        Some(shown.to_string()),
         ApprovalDecision::AllowForSession,
         false,
     )
@@ -754,13 +756,13 @@ async fn hosted_sessions_show_their_waiting_prompt_and_stop_and_restore() {
     .unwrap();
     until(&listener, "answered", |s| s.counts.prompts == 0).await;
     assert!(matches!(
-        core.approve_session("refund-v2::lead".into(), ApprovalDecision::Deny, false).await,
+        core.approve_session("refund-v2::lead".into(), None, ApprovalDecision::Deny, false).await,
         Err(CoreError::Failed { message }) if message.contains("no permission prompt waiting")
     ));
     assert!(daemon.requests().iter().any(|r| matches!(
         r,
-        Request::ApproveSession { senator, decision: Decision::AllowForSession }
-            if senator.to_string() == "refund-v2::lead"
+        Request::ApproveSession { senator, decision: Decision::AllowForSession, notice }
+            if senator.to_string() == "refund-v2::lead" && notice.as_ref() == Some(&shown)
     )));
 
     core.stop_session("refund-v2::lead".into()).await.unwrap();

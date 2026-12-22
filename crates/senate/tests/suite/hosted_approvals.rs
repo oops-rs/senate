@@ -1583,11 +1583,21 @@ async fn approve_session(
     launch: &SpawnReply,
     decision: Decision,
 ) -> Result<ApproveSessionReply, ipc::ClientError> {
+    approve_prompt(h, launch, decision, None).await
+}
+
+async fn approve_prompt(
+    h: &Harness,
+    launch: &SpawnReply,
+    decision: Decision,
+    notice: Option<senate_core::EventId>,
+) -> Result<ApproveSessionReply, ipc::ClientError> {
     ipc::request(
         &h.socket(),
         &Request::ApproveSession {
             senator: launch.senator.clone().into(),
             decision,
+            notice,
         },
         WAIT,
         WAIT,
@@ -2240,6 +2250,82 @@ fn claude_dialog_program(h: &Harness) {
         ),
     )
     .unwrap();
+}
+
+/// Claude Code's notification does not say which request is on the screen.
+/// A person's answer reaches the one they were shown, or nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn session_approve_never_answers_another_claude_request() {
+    let (mut h, project) = fixture(true, Locale::En).await;
+    claude_dialog_program(&h);
+    start(&mut h).await;
+    let (launch, terminal) = Terminal::spawn(&h, project.clone(), HostedRuntime::Claude).await;
+    hosted_fixture_argv(&terminal.socket, &project, WAIT).await;
+    let hook = async |event: &str, command: &str| {
+        claude_hook(
+            h.dir.path(),
+            &h,
+            terminal.host_id(),
+            json!({
+                "hook_event_name": event, "session_id": launch.session_id,
+                "tool_name": "Bash", "tool_input": {"command": command},
+            }),
+        )
+        .await;
+    };
+    let notify = async || {
+        claude_hook(h.dir.path(), &h, terminal.host_id(), json!({
+            "hook_event_name":"Notification", "session_id":launch.session_id, "notification_type":"permission_prompt"
+        }))
+        .await;
+    };
+    let keys = || std::fs::read_to_string(project.join(".keys")).unwrap_or_default();
+
+    // Two at once: the notice names the later one, whichever is shown.
+    hook("PermissionRequest", "echo first").await;
+    hook("PermissionRequest", "echo approve-fixture").await;
+    notify().await;
+    next_notice(&h, 1).await;
+    let shown = session_prompt(&h, &launch.session_id).await.unwrap();
+    for decision in [Decision::Allow, Decision::AllowForSession, Decision::Deny] {
+        for notice in [None, shown.notice_id.clone()] {
+            let error = approve_prompt(&h, &launch, decision, notice)
+                .await
+                .unwrap_err();
+            assert!(error.to_string().contains("Nothing was typed"), "{error}");
+        }
+    }
+    assert_eq!(keys(), "");
+
+    // The first one ran, so the other is the only one left.
+    hook("PostToolUse", "echo first").await;
+    let reply = approve_prompt(&h, &launch, Decision::Allow, shown.notice_id.clone())
+        .await
+        .unwrap();
+    assert_eq!(reply.tool.as_deref(), Some("echo approve-fixture"));
+    eventually("the answer was typed", WAIT, || {
+        (keys() == "1").then_some(())
+    })
+    .await;
+
+    // A new request took the place of the one the person saw.
+    hook("PermissionRequest", "echo next").await;
+    notify().await;
+    next_notice(&h, 2).await;
+    let error = approve_prompt(&h, &launch, Decision::Allow, shown.notice_id)
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("Nothing was typed"), "{error}");
+    let next = session_prompt(&h, &launch.session_id).await.unwrap();
+    approve_prompt(&h, &launch, Decision::Deny, next.notice_id)
+        .await
+        .unwrap();
+    eventually("only the new one was answered", WAIT, || {
+        (keys() == "13").then_some(())
+    })
+    .await;
+    terminal.stop();
+    h.stop().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

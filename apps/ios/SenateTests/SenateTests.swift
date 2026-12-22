@@ -214,7 +214,7 @@ nonisolated final class FakeCore: AppCoreProtocol, @unchecked Sendable {
     // Not used by these tests.
     func accept(committee _: String, thread _: UInt64) async throws {}
     func adjournConference(id _: String, summary _: String, decisions _: [String]) async throws -> ConferenceSummaryView { fatalError() }
-    func approveSession(label _: String, decision _: ApprovalDecision, userVerified _: Bool) async throws {}
+    func approveSession(label _: String, prompt _: String?, decision _: ApprovalDecision, userVerified _: Bool) async throws {}
     func archivedCommittees() async throws -> [String] { [] }
     func askSession(sessionId: String, body: String) async throws -> SentNote {
         record("ask \(sessionId):\(body)")

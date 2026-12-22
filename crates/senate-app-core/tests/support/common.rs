@@ -1432,7 +1432,9 @@ fn handle(world: &Mutex<World>, events: &broadcast::Sender<WatchEvent>, request:
                 None => Reply::err(IpcError::bad_request(format!("no session {label}"))),
             }
         }
-        Request::ApproveSession { senator, decision } => {
+        Request::ApproveSession {
+            senator, decision, ..
+        } => {
             let label = senator.to_string();
             match w.sessions.rows.iter_mut().find(|r| r.label() == label) {
                 Some(row) if row.prompt.as_ref().is_some_and(|p| !p.screen) => {

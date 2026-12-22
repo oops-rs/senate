@@ -1504,7 +1504,7 @@ final class CoreStore {
     func decide(_ session: HostedSession, _ decision: ApprovalDecision) async -> Bool {
         await run("session:\(session.label)") { core in
             try await core.approveSession(
-                label: session.label, decision: decision,
+                label: session.label, prompt: session.promptNotice, decision: decision,
                 userVerified: app.verifyUser(L("remote.verify.approval"))
             )
         }

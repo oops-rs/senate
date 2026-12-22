@@ -406,6 +406,7 @@ async fn hosted_session_caller_is_refused_for_speaker_and_prompt_free_requests()
         Request::ApproveSession {
             senator: bare.clone(),
             decision: senate_bridge::approvals::Decision::Allow,
+            notice: None,
         },
         Request::RemoteControl {
             command: senate_bridge::remote::Control::PrepareEnable {

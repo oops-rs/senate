@@ -2379,7 +2379,11 @@ pub(super) fn run_session(command: SessionCmd, output: Output) -> anyhow::Result
             } else {
                 Decision::Allow
             };
-            let request = Request::ApproveSession { senator, decision };
+            let request = Request::ApproveSession {
+                senator,
+                decision,
+                notice: None,
+            };
             let timeout = if announce_authentication(&request) {
                 crate::host::REQUEST_TIMEOUT + crate::app_confirmation::LIFETIME
             } else {

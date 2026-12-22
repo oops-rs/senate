@@ -3006,6 +3006,10 @@ pub enum Request {
         senator: AliasName,
         /// `allow` (once), `allow_for_session` (always) or `deny`.
         decision: Decision,
+        /// The notice the person answered ([`HostedPrompt::notice_id`]). A
+        /// Claude Code prompt that replaced it meanwhile is not answered.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        notice: Option<EventId>,
     },
     /// Stream [`WatchEvent`]s on this connection until it closes. `app`:
     /// the client shows notifications itself (the desktop app), so the
