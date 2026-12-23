@@ -630,6 +630,26 @@ struct LinkTests {
         #expect(LANBrowser.message(for: .posix(.ENETDOWN)) == L("join.browseFailed"))
     }
 
+    @Test func joinErrorsUseOnlyTheAppLanguage() async {
+        let draft = MachineJoin(deviceName: "phone")
+        draft.address = "studio.test"
+        draft.password = "sample"
+        let cases: [(JoinError, String)] = [
+            (.InvalidPassword, L("join.invalidPassword")),
+            (.Refused, L("join.refused")),
+            (.HostTooOld, L("join.hostTooOld")),
+            (.Unreachable(address: "studio.test"), L("join.cannotReach", "studio.test")),
+            (.InvalidDeviceName, L("join.invalidName")),
+            (.Failed(message: "sample"), L("join.failed"))
+        ]
+        for (error, expected) in cases {
+            let result = await draft.submit { _, _, _ in throw error }
+            #expect(result == nil && draft.ready && draft.problem == expected)
+            #expect(!expected.hasPrefix("join.") && !expected.contains("sample"))
+        }
+        #expect(L("join.refused").contains("senate setup remote password --new"))
+    }
+
     @Test func joinKeepsInputOnFailureAndClearsPasswordOnSuccess() async {
         let draft = MachineJoin(deviceName: "phone")
         draft.address = "  example.test  "

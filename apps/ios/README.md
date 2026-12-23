@@ -73,3 +73,17 @@ the macOS app: the design tokens (`Theme.swift`), mentions
 iOS host around it, used by sessions, threads and conferences. Shared
 files that show text use `L("key")` (`Localized.swift`); their keys are in
 both apps' string catalogs.
+
+## Simulator check
+
+Run the isolated loopback fixture in a local, non-hosted terminal. Leave
+its output attached to the terminal so it can show the Senate password.
+
+```sh
+SENATE_IOS_FIXTURE_DIR="$(mktemp -d)" cargo test --locked -p senate --test suite \
+  remote_machines::ios_fixture -- --ignored --exact --nocapture
+```
+
+Enter the printed address and password in the simulator and tap **Join**.
+The fixture writes the address to `address` in its output directory.
+It displays the password only in the terminal.

@@ -52,6 +52,108 @@
         }
       }
     },
+    "join.invalidPassword": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Check the Senate password format and try again."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "请检查 Senate 密码格式后重试。"
+          }
+        }
+      }
+    },
+    "join.refused": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The password may be wrong or have changed. On that Mac, run senate setup remote password --new to get a new one."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "密码可能有误或已更换。请在那台 Mac 上运行 senate setup remote password --new 获取新密码。"
+          }
+        }
+      }
+    },
+    "join.hostTooOld": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Update Senate on that Mac first."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "请先更新那台 Mac 上的 Senate。"
+          }
+        }
+      }
+    },
+    "join.cannotReach": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Couldn’t reach %@. Check the address and network."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "无法连接 %@。请检查地址和网络。"
+          }
+        }
+      }
+    },
+    "join.invalidName": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Use letters, numbers and dashes for the device name."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "设备名称请使用英文字母、数字和短横线。"
+          }
+        }
+      }
+    },
+    "join.failed": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Couldn’t complete a secure join. Try again."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "无法安全加入，请重试。"
+          }
+        }
+      }
+    },
     "join.title": {
       "extractionState": "manual",
       "localizations": {

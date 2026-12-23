@@ -92,6 +92,17 @@ final class MachineJoin {
             let replaced = try await action(destination, secret, deviceName)
             clearPassword()
             return replaced
+        } catch let error as JoinError {
+            switch error {
+            case .InvalidPassword: problem = L("join.invalidPassword")
+            case .Refused: problem = L("join.refused")
+            case .HostTooOld: problem = L("join.hostTooOld")
+            case let .Unreachable(address):
+                problem = L("join.cannotReach", address.replacingOccurrences(of: secret, with: "••••"))
+            case .InvalidDeviceName: problem = L("join.invalidName")
+            case .Failed: problem = L("join.failed")
+            }
+            return nil
         } catch {
             let detail: String
             switch error {
@@ -170,7 +181,7 @@ struct JoinFields: View {
             .buttonStyle(.borderless)
         }
         LabeledContent(L("join.device")) {
-            TextField(L("join.device"), text: $draft.deviceName)
+            TextField(L("join.device"), text: $draft.deviceName, axis: .vertical)
                 .labelsHidden()
                 #if os(iOS)
                 .textInputAutocapitalization(.never)
