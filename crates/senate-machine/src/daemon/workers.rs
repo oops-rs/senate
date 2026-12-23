@@ -427,11 +427,29 @@ impl Shared {
         // Before the pairing service is published the persisted counts
         // still apply. Absence of a service is not evidence of revocation.
         let paired = self.remote.get().map(|service| {
-            service
-                .node_devices()
-                .into_iter()
-                .map(|d| (d.name, d.id))
-                .collect::<BTreeMap<_, _>>()
+            // A machine paired again keeps its earlier grants until they are
+            // revoked, so one name can have several. Count it by the grant
+            // it reports with, else the one it was counted by, else the one
+            // it is connected with.
+            let rank = |name: &str, id: &str| {
+                if name == node && report.as_ref().is_some_and(|(device, ..)| *device == id) {
+                    3
+                } else if current.devices.get(name).is_some_and(|old| old == id) {
+                    2
+                } else {
+                    u8::from(self.machines.connected_device(name, id))
+                }
+            };
+            let mut devices = BTreeMap::<String, String>::new();
+            for device in service.node_devices() {
+                if devices
+                    .get(&device.name)
+                    .is_none_or(|kept| rank(&device.name, &device.id) > rank(&device.name, kept))
+                {
+                    devices.insert(device.name, device.id);
+                }
+            }
+            devices
         });
         let valid = |name: &str| {
             name == local_name

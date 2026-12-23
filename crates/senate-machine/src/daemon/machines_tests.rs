@@ -4407,6 +4407,72 @@ async fn check_unreported(name: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Pairing a machine again leaves its earlier grants until someone revokes
+/// them. Whichever one it connects with must be able to start workers.
+#[tokio::test]
+async fn worker_limit_accepts_any_live_pairing_of_a_machine() -> anyhow::Result<()> {
+    use workers::Source::*;
+    senate_keystore::keychain::use_fake();
+    let hub = Hub::start().await;
+    let (front, link, _stop) = node_daemon(&hub, &hub.dir.path().join("node")).await;
+    until_linked(&link, true).await;
+    let node = front.primary();
+    assert!(node.workers.hub.set(link.clone()).is_ok());
+    let local = hub.front.primary();
+    let c = "west".parse()?;
+    let connected = hub
+        .service
+        .node_devices()
+        .into_iter()
+        .find(|d| d.name == "laptop")
+        .unwrap()
+        .id;
+    // Unused grants that sort before and after it, whichever a lookup by
+    // name keeps.
+    let unused = ["0".repeat(64), "f".repeat(64)];
+    for id in &unused {
+        hub.service.add_unused_grant_for_test(
+            id,
+            "laptop",
+            Scopes {
+                node: true,
+                ..Default::default()
+            },
+        );
+    }
+    let mut held = Vec::new();
+    for i in 0..4 {
+        held.push(
+            node.reserve_worker(&c, &format!("node-{i}"), "lead".into(), Agent)
+                .await?,
+        );
+        held.push(
+            local
+                .reserve_worker(&c, &format!("local-{i}"), "lead".into(), Agent)
+                .await?,
+        );
+    }
+    // Both machines still share one limit.
+    for (s, id) in [(node, "node-extra"), (local, "local-extra")] {
+        assert!(
+            matches!(s.reserve_worker(&c,id,"lead".into(),Agent).await,Err(e) if e.code=="worker_waiting")
+        );
+    }
+    let poll = |device: &str| {
+        local.node_admission("laptop", device, serde_json::json!([[null, {}], "Poll"]))
+    };
+    assert!(poll(&connected).error.is_none());
+    // A grant that was never given, or was revoked, is refused as before.
+    for id in &unused {
+        hub.service.revoke_for_test(id);
+    }
+    for device in [unused[0].as_str(), "unknown"] {
+        let error = poll(device).error.expect("not paired");
+        assert!(error.message.contains("no longer paired"), "{error:?}");
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn worker_limit_offline_head_keeps_priority() -> anyhow::Result<()> {
     use workers::Source::*;

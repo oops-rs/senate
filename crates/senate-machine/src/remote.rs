@@ -1596,6 +1596,20 @@ impl Service {
         Ok((device, credentials))
     }
 
+    /// A grant no client holds the key of, under a chosen id.
+    #[cfg(test)]
+    pub(crate) fn add_unused_grant_for_test(&self, id: &str, name: &str, scopes: Scopes) {
+        let device = Device {
+            id: id.to_owned(),
+            name: name.to_owned(),
+            scopes,
+            expires: None,
+            deadline: now() + 60,
+        };
+        locked(&self.state).devices.insert(id.to_owned(), device);
+        self.changes.send_replace(());
+    }
+
     /// Take a device's grant away, as a revocation does.
     #[cfg(test)]
     pub(crate) fn revoke_for_test(&self, id: &str) {
