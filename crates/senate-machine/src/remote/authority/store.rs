@@ -1436,7 +1436,10 @@ mod tests {
     #[test]
     fn join_retires_three_legacy_nodes_in_one_write_and_audits_each_change() -> anyhow::Result<()> {
         let dir = tempfile::tempdir()?;
-        let store = Store::isolated(dir.path()).with_audit(dir.path().into());
+        // Audit files must be private. On Windows they inherit that from the directory.
+        let audit_dir = dir.path().join("remote");
+        crate::remote::create_private_dir(&audit_dir)?;
+        let store = Store::isolated(dir.path()).with_audit(audit_dir.clone());
         let password = store.enable(listener()?, true)?.unwrap();
         let mut profile = store.read()?;
         let key = profile.join_key.clone().unwrap();
@@ -1466,7 +1469,7 @@ mod tests {
         assert_eq!(current.devices.len(), 1);
         assert_eq!(current.revoked.len(), 3);
         assert!(current.devices.contains_key(&id));
-        let audit = fs::read_to_string(dir.path().join("audit-important.jsonl"))?;
+        let audit = fs::read_to_string(audit_dir.join("audit-important.jsonl"))?;
         assert_eq!(audit.lines().count(), 4);
         let encoded = serde_json::to_string(&key)?;
         for output in [
