@@ -1,5 +1,6 @@
 use super::*;
 use ring::hmac;
+use senate_core::Locale;
 
 const ALPHABET: &[u8; 32] = b"23456789ABCDEFGHJKLMNPQRSTUVWXYZ";
 pub(super) const LABEL: &[u8] = b"EXPORTER-Senate-join-v15";
@@ -118,17 +119,51 @@ pub async fn join(
     name: Name,
     kind: Kind,
 ) -> anyhow::Result<(Device, Credentials, u64)> {
+    join_localized(address, password, name, kind, Locale::default()).await
+}
+
+async fn join_localized(
+    address: &str,
+    password: &str,
+    name: Name,
+    kind: Kind,
+    locale: Locale,
+) -> anyhow::Result<(Device, Credentials, u64)> {
+    let refused = locale.pick(
+        "加入失败，密码可能有误或已更换。请在控制面运行 senate setup remote password --new。",
+        "Join refused. The password may be wrong or replaced. Run senate setup remote password --new on the control plane.",
+    );
+    let update = locale.pick(
+        "控制面可能不支持密码加入，请先在那里更新 Senate。",
+        "The control plane may not support password joins. Update Senate there first.",
+    );
     let address = endpoint(address);
-    let key = Key::derive(password)?;
+    let key = Key::derive(password).map_err(|_| anyhow!(refused))?;
+    let unreachable = || {
+        locale.pick(
+            format!("无法连接 {address}。"),
+            format!("Could not reach {address}."),
+        )
+    };
     tokio::time::timeout(HANDSHAKE, async {
         let rcgen::CertifiedKey { cert, signing_key } =
             rcgen::generate_simple_self_signed(vec![tls::HOST.into(), tls::PAIR.into()])?;
         let secret = signing_key.serialize_der();
         let id = fingerprint(cert.der())?;
         let connector = tls::joining(cert.der().clone(), secret.clone())?;
-        let socket = TcpStream::connect(address).await?;
+        let socket = TcpStream::connect(&address)
+            .await
+            .with_context(unreachable)?;
         let at = socket.peer_addr()?;
-        let transport = connector.connect(tls::PAIR.try_into()?, socket).await?;
+        let transport = connector
+            .connect(tls::PAIR.try_into()?, socket)
+            .await
+            .with_context(|| {
+                locale.pick(
+                    format!("无法与 {address} 建立安全连接。{update}"),
+                    format!("Could not establish TLS with {address}. {update}"),
+                )
+            })?;
         let connection = transport.get_ref().1;
         let host = connection
             .peer_certificates()
@@ -160,17 +195,35 @@ pub async fn join(
             device,
             proof,
             replaced,
-        } = read_message(&mut wire, MAX_REQUEST).await?
+        } = read_message(&mut wire, MAX_REQUEST)
+            .await
+            .map_err(|error| {
+                if error.is::<Closed>()
+                    || error.downcast_ref::<std::io::Error>().is_some_and(|e| {
+                        matches!(
+                            e.kind(),
+                            std::io::ErrorKind::UnexpectedEof | std::io::ErrorKind::ConnectionReset
+                        )
+                    })
+                {
+                    anyhow!(update)
+                } else {
+                    error
+                }
+            })?
         else {
-            bail!("Join refused / 加入失败")
+            bail!("{refused}")
         };
-        binding.verify(&key, Some(replaced), &proof)?;
+        binding
+            .verify(&key, Some(replaced), &proof)
+            .map_err(|_| anyhow!(refused))?;
         ensure!(
             device.id == id
                 && device.name == name.as_str()
                 && device.scopes == kind.scopes()
                 && device.expires.is_none(),
-            "Unexpected grant / 设备权限不符"
+            "{}",
+            locale.pick("设备权限不符", "Unexpected device permissions")
         );
         let credentials = Credentials {
             at,
@@ -181,7 +234,7 @@ pub async fn join(
         Ok((device, credentials, replaced))
     })
     .await
-    .context("Join timed out / 加入超时")?
+    .with_context(unreachable)?
 }
 
 impl Client {
@@ -208,35 +261,51 @@ impl Client {
         let path = dir.join("machines").join(format!("{machine}.json"));
         let _lock = lock_state(&dir)?;
         let old: Option<Machine> = path.try_exists()?.then(|| read(&path)).transpose()?;
-        let (device, credentials, replaced) = join(address, password, name, kind).await?;
-        let store = new_key_kind(paths, isolated);
-        let identity = Identity {
-            cert: credentials.cert,
-            key: uuid::Uuid::new_v4().to_string(),
-            keychain: store == keystore::Kind::Keychain,
-        };
-        keystore::create(
-            store.store(&dir),
-            &identity.key,
-            &URL_SAFE_NO_PAD.decode(credentials.key)?,
-        )?;
-        let value = Machine {
-            at: credentials.at,
-            host: credentials.host,
-            identity,
-        };
-        if let Err(error) = durable(&path, &value).and_then(|temp| Ok(temp.persist(&path)?)) {
-            value.identity.remove(&dir);
-            return Err(error);
-        }
+        let locale = crate::BridgeConfig::locale_at(&paths.config());
+        let (device, credentials, replaced) =
+            join_localized(address, password, name, kind, locale).await?;
+        save_join(paths, isolated, &dir, &path, credentials).context(locale.pick(
+            "控制面已接受，但本机保存失败。请重新加入。",
+            "The control plane accepted this device, but saving it locally failed. Join again to fix it.",
+        ))?;
         if let Some(previous) = old {
             previous.identity.remove(&dir);
         }
         Ok((device, replaced))
     }
 }
+fn save_join(
+    paths: &Paths,
+    isolated: bool,
+    dir: &Path,
+    path: &Path,
+    credentials: Credentials,
+) -> anyhow::Result<()> {
+    let store = new_key_kind(paths, isolated);
+    let identity = Identity {
+        cert: credentials.cert,
+        key: uuid::Uuid::new_v4().to_string(),
+        keychain: store == keystore::Kind::Keychain,
+    };
+    keystore::create(
+        store.store(dir),
+        &identity.key,
+        &URL_SAFE_NO_PAD.decode(credentials.key)?,
+    )?;
+    let value = Machine {
+        at: credentials.at,
+        host: credentials.host,
+        identity,
+    };
+    if let Err(error) = durable(path, &value).and_then(|temp| Ok(temp.persist(path)?)) {
+        value.identity.remove(dir);
+        return Err(error);
+    }
+    Ok(())
+}
 
-pub fn read_password(prompt: &str) -> anyhow::Result<String> {
+pub fn read_password(locale: Locale) -> anyhow::Result<String> {
+    let prompt = locale.pick("Senate 密码：", "Senate password: ");
     use std::io::{self, BufRead, IsTerminal, Read};
     let stdin = io::stdin();
     let terminal = stdin.is_terminal();
@@ -267,24 +336,30 @@ pub fn read_password(prompt: &str) -> anyhow::Result<String> {
                 ensure!(
                     GetConsoleMode(handle, &mut old) != 0
                         && SetConsoleMode(handle, old & !ENABLE_ECHO_INPUT) != 0,
-                    "Cannot hide input / 无法隐藏输入"
+                    "{}",
+                    locale.pick("无法隐藏输入", "Cannot hide input")
                 );
                 eprint!("{prompt}");
                 let result = read();
                 ensure!(
                     SetConsoleMode(handle, old) != 0,
-                    "Cannot restore console / 无法恢复终端"
+                    "{}",
+                    locale.pick("无法恢复终端", "Cannot restore console")
                 );
                 eprintln!();
                 result?;
             }
         }
         #[cfg(not(any(unix, windows)))]
-        bail!("Use standard input / 请使用标准输入");
+        bail!("{}", locale.pick("请使用标准输入", "Use standard input"));
     } else {
         read()?;
     }
-    ensure!(password.len() < 256, "Invalid password / 密码无效");
+    ensure!(
+        password.len() < 256,
+        "{}",
+        locale.pick("密码无效", "Invalid password")
+    );
     Ok(password.trim_end_matches(['\r', '\n']).into())
 }
 
@@ -301,6 +376,31 @@ fn endpoint(address: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn unreachable_addresses_and_bad_passwords_have_local_guidance() -> anyhow::Result<()> {
+        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await?;
+        let at = listener.local_addr()?.to_string();
+        drop(listener);
+        let (_, password) = Key::generate()?;
+        for locale in [Locale::En, Locale::Zh] {
+            let error = join_localized(&at, &password, Name::new("fixture")?, Kind::App, locale)
+                .await
+                .err()
+                .unwrap()
+                .to_string();
+            assert!(error.contains(&at));
+            assert!(!error.contains(&password));
+            let error = join_localized(&at, "invalid", Name::new("fixture")?, Kind::App, locale)
+                .await
+                .err()
+                .unwrap()
+                .to_string();
+            assert!(error.contains("senate setup remote password --new"));
+            assert!(!error.contains("invalid"));
+        }
+        Ok(())
+    }
 
     #[test]
     fn automatic_address_selection() {

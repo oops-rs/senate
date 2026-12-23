@@ -224,7 +224,7 @@ committee log. See [worker limits](setup.md#committee-worker-limits).
 
 - **Host:** a machine you pair with explicitly, on your LAN or mesh.
 - Compute nodes and paired apps announce whether they can read personal requests on the existing tunnel or app session. This flag carries no grant or request contents. A new app can reopen an empty session without the flag if an older host closes the handshake.
-- **Trigger** — Enable the listener and set `[remote] experimental = true`. A join connects to the specified host (default port 7443). Automatic listener selection reads local interfaces without sending probes.
+- **Trigger** — `senate setup remote enable` sets `[remote] experimental = true`. A join connects to the specified host (default port 7443). Automatic listener selection reads local interfaces without sending probes.
 - **Join data** — TLS 1.3 carries the device certificate, name, kind and connection-bound proofs. Both ends keep public key pins. The control plane retains a derived key for future joins. The password stays off the wire.
 - **Password display** — Only an interactive terminal outside a hosted session can receive a new password. This keeps it out of agent transcripts and model requests. Supplying a password to join uses hidden terminal input or one line on stdin. Do not put it in a chat, command argument or shell history.
 - **Local storage** — macOS defaults to Keychain. `senate setup remote key-store file` moves keys to unencrypted private files accessible to processes running as your user. Use `keychain` to move back. Keep these files out of shared backups. Device changes and connection metadata stay in the local profile and audit logs.

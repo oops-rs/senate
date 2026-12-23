@@ -11,7 +11,7 @@
 //!
 //! Anything else is refused, and so is any request naming a session: an
 //! app acts as the person, never as one of the person's agents. Device
-//! pairing and revocation (`remote_control`) stay on this Mac.
+//! device queries (`remote_control`) stay on this Mac.
 
 use crate::ipc::{Request, SecretaryOp};
 
@@ -248,7 +248,7 @@ pub(crate) fn required_scope(request: &Request) -> Option<AppScope> {
         | Request::UpdatePolicyConfirm { .. } => Speaker,
 
         // Notably `session_drop` (an upload connection whose reply is a
-        // path on this Mac's disk) and `remote_control` (pairing).
+        // path on this Mac's disk) and `remote_control` (device queries).
         _ => return None,
     })
 }
@@ -604,10 +604,10 @@ mod tests {
     }
 
     #[test]
-    fn pairing_agent_requests_and_session_selectors_stay_local() {
+    fn device_queries_agent_requests_and_session_selectors_stay_local() {
         for value in [
             serde_json::json!({"op": "remote_control", "command": {"op": "devices"}}),
-            serde_json::json!({"op": "remote_control", "command": {"op": "pair", "scopes": {"watch": true, "attach": true}, "valid_secs": 60}}),
+            serde_json::json!({"op": "remote_control", "command": {"op": "listening"}}),
             serde_json::json!({"op": "watch", "app": true}),
             serde_json::json!({"op": "prune_hosts"}),
             serde_json::json!({"op": "checkpoint", "session": {"session_id": "s"}}),

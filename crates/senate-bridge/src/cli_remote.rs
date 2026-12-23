@@ -178,7 +178,7 @@ fn choose(paths: &Paths, locale: Locale) -> anyhow::Result<SocketAddr> {
 }
 
 pub(super) fn password(locale: Locale) -> anyhow::Result<String> {
-    remote::read_password(locale.pick("Senate 密码：", "Senate password: "))
+    remote::read_password(locale)
 }
 fn show_password(password: String, locale: Locale) {
     println!(
@@ -244,13 +244,25 @@ pub(super) fn run(command: Command) -> anyhow::Result<()> {
             } else {
                 println!("{}", locale.pick("密码未变。", "Password unchanged."));
             }
-            println!(
-                "{}",
-                locale.pick(
-                    "请设置 [remote] experimental = true，然后运行 senate setup service restart。",
-                    "Set [remote] experimental = true and run senate setup service restart."
-                )
-            );
+            // Querying the active listener also reloads the password after import.
+            let listening = rt
+                .block_on(super::daemon_call::<Option<SocketAddr>>(
+                    &paths,
+                    &Request::RemoteControl {
+                        command: remote::Control::Listening,
+                    },
+                ))
+                .ok()
+                .flatten();
+            if listening != Some(at) {
+                println!(
+                    "{}",
+                    locale.pick(
+                        "请运行 senate setup service restart",
+                        "Run senate setup service restart"
+                    )
+                );
+            }
             println!("{}", locale.pick(
                 "请使用固定地址（DHCP 保留或组网地址）。在另一台机器运行",
                 "Keep this address fixed with a DHCP reservation or mesh address. On the other machine run"
@@ -296,11 +308,13 @@ pub(super) fn run(command: Command) -> anyhow::Result<()> {
             }
         }
         Command::Devices => {
-            for line in remote::authority_for(&paths)?.devices()? {
+            for line in remote::authority_for(&paths)?.devices(locale)? {
                 println!("{line}");
             }
         }
-        Command::Revoke { device } => remote::authority_for(&paths)?.revoke(&device)?,
+        Command::Revoke { device } => {
+            remote::authority_for(&paths)?.revoke_localized(&device, locale)?
+        }
     }
     if refresh {
         // Wake an active listener now. The persistent store also covers an offline daemon.
@@ -348,6 +362,16 @@ fn status_lines(paths: &Paths, locale: Locale) -> Vec<String> {
                         "Listener policy: disabled (generation {})",
                         profile.generation
                     ),
+                ));
+            }
+        }
+        Err(error) if error.is::<remote::authority::UnreadableLegacy>() => {
+            if let Some(remote::authority::UnreadableLegacy(path)) = error.downcast_ref() {
+                let path = path.display();
+                lines.clear();
+                lines.push(locale.pick(
+                    format!("无法读取 {path}，远程访问已关闭。"),
+                    format!("Remote access is off because Senate could not read {path}."),
                 ));
             }
         }

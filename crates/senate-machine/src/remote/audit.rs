@@ -111,7 +111,7 @@ impl Audit {
     ) {
         let sink = if matches!(
             action,
-            "pair" | "revoke" | "node_connect" | "node_disconnect"
+            "join" | "revoke" | "node_connect" | "node_disconnect"
         ) {
             &self.critical
         } else if action == "attach_device_verified" {
@@ -237,7 +237,12 @@ pub(super) fn last_connections(dir: &Path) -> BTreeMap<String, String> {
                 && let (Some(id), Some(at)) = (row["device"].as_str(), row["at"].as_str())
                 && let Ok(time) = chrono::DateTime::parse_from_rfc3339(at)
             {
-                seen.insert(id.to_owned(), time.to_rfc3339());
+                seen.insert(
+                    id.to_owned(),
+                    time.with_timezone(&chrono::Local)
+                        .format("%Y-%m-%d %H:%M")
+                        .to_string(),
+                );
             }
         }
     }

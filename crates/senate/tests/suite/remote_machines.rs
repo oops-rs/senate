@@ -764,6 +764,7 @@ async fn remote_test_child() {
         .unwrap();
     assert!(output.status.success());
     let listed = String::from_utf8_lossy(&output.stdout);
+    assert!(listed.starts_with("Name  Kind  ID  Last connected"));
     assert!(listed.contains("fixture  node") && listed.contains("fixture  cli"));
     for device in store
         .read()
@@ -883,6 +884,17 @@ async fn remote_agent_child() {
         ] {
             let output = run(args).await;
             assert_eq!(output.status.success(), !presence);
+            if args[0] == "enable" && !presence {
+                assert!(
+                    String::from_utf8_lossy(&output.stdout)
+                        .contains("senate setup service restart")
+                );
+                assert!(
+                    std::fs::read_to_string(home.config())
+                        .unwrap()
+                        .contains("experimental = true")
+                );
+            }
             assert!(!store.read().unwrap().joining());
         }
         assert!(!run(&["password", "--new"]).await.status.success());

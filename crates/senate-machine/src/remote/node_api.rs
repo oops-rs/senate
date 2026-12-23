@@ -734,9 +734,7 @@ impl Client {
             }
         }
         let opening = connecting.acquire().await?;
-        let opened = self
-            .call(Call::NodeApiPool { gzip: true }, HANDSHAKE)
-            .await;
+        let opened = self.call(Call::NodeApiPool { gzip: true }, HANDSHAKE).await;
         drop(opening);
         match opened {
             Ok((mut stream, Reply::Stream)) => {

@@ -11,13 +11,11 @@ Senate password in your password app. Senate shows it once. With redirected
 output or in a hosted session, enable leaves the password unset or unchanged.
 Run `senate setup remote password --new` in your own terminal to get one.
 A password change refused in a hosted session or with redirected output
-leaves the previous password valid. Set this in `senate.toml` and run
-`senate setup service restart`.
+leaves the previous password valid.
 
-```toml
-[remote]
-experimental = true
-```
+Enable sets `[remote] experimental = true` in `senate.toml`. Run
+`senate setup service restart` only if Senate prints that command.
+If the daemon already listens on the chosen address, you can join immediately.
 
 The listener reuses the current policy, then the configured `[remote] listen`.
 Otherwise Senate looks for a private IPv4 interface that is up and uses port
@@ -52,7 +50,7 @@ New grants have no expiry.
 
 ## Manage devices
 
-- `senate setup remote devices` shows names, kinds, short IDs and the last connection found in the local audit.
+- `senate setup remote devices` shows names, kinds, short IDs and the last known connection in local time. `never` means no connection was found in the local audit.
 - `senate setup remote revoke <name-or-ID>` removes the device and ends its connections. Use the ID when a name is shared.
 - `senate setup remote disable` shuts down remote access and removes all grants.
 - If someone else knows the password, rotate it before revoking their device.
@@ -70,6 +68,11 @@ pin matches the existing host certificate. It preserves the old policy,
 devices, restrictions, expiry times, revocations, history and key store
 choice. An existing 0.43.0 pairing continues to use its device key in either
 direction. Upgrade both ends for a new password join.
+
+If the old profile cannot be read, remote access stays off.
+`senate setup remote status` names the file. Restore read access to retry
+the import. Running `senate setup remote enable` while the file is still
+unreadable starts with an empty device list and ends automatic import.
 
 The private profile lives under `$SENATE_HOME/remote-authority`. A sibling
 receipt prevents a deleted profile from restoring old grants. Run enable

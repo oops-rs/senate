@@ -952,9 +952,7 @@ async fn open_stream<H: NodeHandler>(
     target: NodeStreamTarget,
 ) {
     let started = tokio::time::Instant::now();
-    let opened = client
-        .call(Call::NodeStream { stream_id }, HANDSHAKE)
-        .await;
+    let opened = client.call(Call::NodeStream { stream_id }, HANDSHAKE).await;
     let (kind, open_ms) = (target.kind(), telemetry::ms(started.elapsed()));
     if opened.is_err() || started.elapsed() > telemetry::SLOW {
         tracing::warn!(target: telemetry::TARGET, kind, via_node = true, open_ms, ok = opened.is_ok(), "stream_open");

@@ -97,8 +97,14 @@ fn join(
         &super::remote_cli::password(locale)?,
         remote::DeviceKind::Node,
     ))?;
-    std::fs::write(&config_path, joined)
-        .with_context(|| format!("writing {}", config_path.display()))?;
+    (|| -> anyhow::Result<()> {
+        use std::io::Write;
+        let mut temp=tempfile::NamedTempFile::new_in(paths.home())?;
+        temp.write_all(joined.as_bytes())?;
+        temp.as_file().sync_all()?;
+        temp.persist(&config_path)?;
+        Ok(())
+    })().context(locale.pick("控制面已接受，但本机配置保存失败。请重新加入。","The control plane accepted this device, but saving the local configuration failed. Join again to fix it."))?;
     if let Some(at) = remote::key_location(paths, Some(&hub)) {
         println!(
             "{}",

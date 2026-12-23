@@ -954,7 +954,9 @@ pub struct KeyStoreReport {
 pub fn set_key_store(paths: &Paths, kind: keystore::Kind) -> anyhow::Result<KeyStoreReport> {
     ensure!(
         kind == keystore::Kind::File || keystore::keychain_available(),
-        "Keychain unavailable / 钥匙串不可用"
+        "{}",
+        crate::BridgeConfig::locale_at(&paths.config())
+            .pick("钥匙串不可用", "Keychain unavailable")
     );
     paths.ensure_home()?;
     let store = authority_for(paths)?;
@@ -1191,23 +1193,33 @@ pub fn target_machine(
 }
 
 pub fn experimental_notice(paths: &Paths) -> Option<&'static str> {
+    let locale = crate::BridgeConfig::locale_at(&paths.config());
     let config = match read_config(paths) {
         Ok(config) => config,
         Err(_) => {
-            return Some("Remote access is disabled because its configuration could not be read.");
+            return Some(locale.pick(
+                "无法读取配置，远程访问已关闭。",
+                "Remote access is disabled because its configuration could not be read.",
+            ));
         }
     };
     if !config.experimental {
-        return config.listen.map(
-            |_| "Remote access is experimental and disabled without [remote] experimental = true.",
-        );
+        return config.listen.map(|_| {
+            locale.pick(
+                "远程访问已关闭，请运行 senate setup remote enable。",
+                "Remote access is disabled. Run senate setup remote enable.",
+            )
+        });
     }
     Some(match authority_for(paths).and_then(|store| store.read()) {
-        Ok(profile) if profile.policy.is_some() => "Remote access enabled / 已启用远程访问",
-        Ok(_) => {
-            "Remote access off. Run senate setup remote enable / 远程访问已关闭，请运行 senate setup remote enable"
+        Ok(profile) if profile.policy.is_some() => {
+            locale.pick("已启用远程访问", "Remote access enabled")
         }
-        Err(_) => "Cannot read remote profile / 无法读取远程配置",
+        Ok(_) => locale.pick(
+            "远程访问已关闭，请运行 senate setup remote enable",
+            "Remote access off. Run senate setup remote enable",
+        ),
+        Err(_) => locale.pick("无法读取远程配置", "Cannot read remote profile"),
     })
 }
 
@@ -1315,7 +1327,11 @@ fn choices(
         .collect()
 }
 pub fn listen_choices(paths: &Paths) -> anyhow::Result<Vec<(String, SocketAddr)>> {
-    let policy = authority_for(paths)?.read()?.policy.map(|p| p.listener.at);
+    let policy = match authority_for(paths) {
+        Ok(store) => store.read()?.policy.map(|p| p.listener.at),
+        Err(error) if error.is::<authority::UnreadableLegacy>() => None,
+        Err(error) => return Err(error),
+    };
     let config = if policy.is_none() {
         read_config(paths)?.listen
     } else {
@@ -1331,6 +1347,40 @@ pub fn listen_choices(paths: &Paths) -> anyhow::Result<Vec<(String, SocketAddr)>
         },
     ))
 }
+fn enable_config(path: &Path) -> anyhow::Result<()> {
+    use std::io::Write;
+    use toml_edit::{DocumentMut, Item, Table, Value};
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(e.into()),
+    };
+    let mut doc = text
+        .parse::<DocumentMut>()
+        .map_err(|_| anyhow!("Invalid Senate configuration"))?;
+    let table = doc
+        .entry("remote")
+        .or_insert(Item::Table(Table::new()))
+        .as_table_like_mut()
+        .context("Invalid [remote] table")?;
+    let item = table.entry("experimental").or_insert(Item::None);
+    if item.as_bool() == Some(true) {
+        return Ok(());
+    }
+    let mut value = Value::from(true);
+    if let Some(old) = item.as_value() {
+        ensure!(old.is_bool(), "Invalid [remote] experimental");
+        *value.decor_mut() = old.decor().clone();
+    }
+    *item = Item::Value(value);
+    let mut temp =
+        tempfile::NamedTempFile::new_in(path.parent().context("Missing config directory")?)?;
+    temp.write_all(doc.to_string().as_bytes())?;
+    temp.as_file().sync_all()?;
+    temp.persist(path)?;
+    Ok(())
+}
+
 pub fn enable(
     paths: &Paths,
     at: SocketAddr,
@@ -1338,7 +1388,19 @@ pub fn enable(
 ) -> anyhow::Result<Option<String>> {
     let isolated = test_root(paths)?.is_some();
     let listener = prepare_listener(paths, at, isolated)?;
-    authority_for(paths)?.enable(listener, issue_password)
+    enable_config(&paths.config())?;
+    let store = match authority_for(paths) {
+        Ok(store) => store,
+        Err(error) if error.is::<authority::UnreadableLegacy>() => {
+            tracing::warn!("{error}");
+            let store = authority::Store::user_owned(&authority::store_dir(paths))
+                .with_audit(state_dir(paths));
+            store.initialize(|| Ok(None))?;
+            store
+        }
+        Err(error) => return Err(error),
+    };
+    store.enable(listener, issue_password)
 }
 
 fn prepare_listener(
@@ -1349,6 +1411,7 @@ fn prepare_listener(
     ensure!(
         !at.ip().is_unspecified()
             && !at.ip().is_multicast()
+            && !matches!(at.ip().to_canonical(),std::net::IpAddr::V4(ip) if ip.is_broadcast())
             && if isolated {
                 at.ip().is_loopback()
             } else {
@@ -1432,12 +1495,17 @@ impl Service {
             }
             return Ok(None);
         }
-        let authority = authority_for(paths)?;
+        let authority = match authority_for(paths) {
+            Ok(store) => store,
+            Err(error) if error.is::<authority::UnreadableLegacy>() => {
+                tracing::warn!("{error}");
+                return Ok(None);
+            }
+            Err(error) => return Err(error),
+        };
         let profile = authority.read()?;
         let Some(policy) = profile.policy.clone() else {
-            tracing::warn!(
-                "Remote access off. Run senate setup remote enable. / 远程访问已关闭，请运行 senate setup remote enable。"
-            );
+            tracing::warn!("Remote access off. Run senate setup remote enable.");
             return Ok(None);
         };
         let joining = profile.joining();
@@ -2973,46 +3041,46 @@ impl Service {
         let mut _advertised = advertise();
         loop {
             tokio::select! {
-                            biased;
-                            _ = shutdown.changed() => break,
-                            _ = authority_refresh.tick(), if !self.fixed_authority => match self.refresh_authority() {
-                                Ok(()) if listener.is_none() => {
-                                    match TcpListener::bind(self.at).await {
-                                        Ok(bound) => {
-                                            listener = Some(bound);
-                                            _advertised = advertise();
-                                            tracing::info!("remote policy recovered; listening again");
-                                        }
-                                        Err(_) => self.deactivate(),
-                                    }
-                                }
-                                Ok(()) => {}
-                                Err(error) => {
-                                    self.deactivate();
-                                    _advertised = None;
-                                    if listener.take().is_some() {
-                                        tracing::warn!(%error, "remote listener paused; retrying remote policy");
-                                        connections.shutdown().await;
-                                    }
-                                }
-                            },
-                            _ = connections.join_next(), if !connections.is_empty() => {}
-                            _ = tokio::time::sleep_until(backoff.until()), if backoff.until() > tokio::time::Instant::now() => {}
-                            incoming = accept_remote(listener.as_ref()), if backoff.until() <= tokio::time::Instant::now() => {
-                                let Some((socket, peer)) = backoff.accepted(incoming) else { continue };
-            let joining = locked(&self.state).joining;
-                                let Some(admission) = limits.handshake(peer.ip(), joining) else { continue };
-                                let limits = limits.clone();
-                                let service = self.clone();
-                                let front = front.clone();
-                                let configs = configs.clone();
-                                connections.spawn(async move {
-                                    if service.connection((socket, peer), &front, configs, (&limits, admission)).await.is_err() {
-                                        tracing::debug!("remote connection rejected or ended with a transport error");
-                                    }
-                                });
+                biased;
+                _ = shutdown.changed() => break,
+                _ = authority_refresh.tick(), if !self.fixed_authority => match self.refresh_authority() {
+                    Ok(()) if listener.is_none() => {
+                        match TcpListener::bind(self.at).await {
+                            Ok(bound) => {
+                                listener = Some(bound);
+                                _advertised = advertise();
+                                tracing::info!("remote policy recovered; listening again");
                             }
+                            Err(_) => self.deactivate(),
                         }
+                    }
+                    Ok(()) => {}
+                    Err(error) => {
+                        self.deactivate();
+                        _advertised = None;
+                        if listener.take().is_some() {
+                            tracing::warn!(%error, "remote listener paused; retrying remote policy");
+                            connections.shutdown().await;
+                        }
+                    }
+                },
+                _ = connections.join_next(), if !connections.is_empty() => {}
+                _ = tokio::time::sleep_until(backoff.until()), if backoff.until() > tokio::time::Instant::now() => {}
+                incoming = accept_remote(listener.as_ref()), if backoff.until() <= tokio::time::Instant::now() => {
+                    let Some((socket, peer)) = backoff.accepted(incoming) else { continue };
+                    let joining = locked(&self.state).joining;
+                    let Some(admission) = limits.handshake(peer.ip(), joining) else { continue };
+                    let limits = limits.clone();
+                    let service = self.clone();
+                    let front = front.clone();
+                    let configs = configs.clone();
+                    connections.spawn(async move {
+                        if service.connection((socket, peer), &front, configs, (&limits, admission)).await.is_err() {
+                            tracing::debug!("remote connection rejected or ended with a transport error");
+                        }
+                    });
+                }
+            }
         }
         connections.shutdown().await;
         Ok(())
@@ -4498,6 +4566,46 @@ mod tests {
         assert_eq!(listed.label, "codex-seat");
         assert!(listed.alias.is_none());
         assert!(listed.attention_tier.is_none());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn checking_listener_applies_first_password_to_imported_policy() -> anyhow::Result<()> {
+        senate_keystore::keychain::use_fake();
+        let dir = tempfile::tempdir()?;
+        let (mut service, listener) = Service::for_test(&dir.path().join("remote")).await?;
+        Arc::get_mut(&mut service).unwrap().fixed_authority = false;
+        let policy = service.policy.listener.clone();
+        service.authority.enable(policy.clone(), false)?;
+        service.refresh_authority()?;
+        assert!(!locked(&service.state).joining);
+        assert!(service.authority.enable(policy, true)?.is_some());
+        let at = serde_json::from_value::<SocketAddr>(service.control(Control::Listening)?)?;
+        assert_eq!(at, listener.local_addr()?);
+        assert!(locked(&service.state).joining);
+        Ok(())
+    }
+
+    #[test]
+    fn enable_config_preserves_comments_and_is_idempotent() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("fixture.toml");
+        for before in [
+            "# keep\n[remote] # table\nexperimental  =  false # keep\n",
+            "remote = { experimental = false } # keep\n",
+        ] {
+            std::fs::write(&path, before)?;
+            enable_config(&path)?;
+            enable_config(&path)?;
+            assert_eq!(
+                std::fs::read_to_string(&path)?,
+                before.replace("false", "true")
+            );
+        }
+        std::fs::write(&path, "# keep\n")?;
+        enable_config(&path)?;
+        let doc = std::fs::read_to_string(&path)?.parse::<toml_edit::DocumentMut>()?;
+        assert_eq!(doc["remote"]["experimental"].as_bool(), Some(true));
         Ok(())
     }
 

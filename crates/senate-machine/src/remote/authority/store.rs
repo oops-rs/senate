@@ -1,6 +1,7 @@
 //! Private listener policy, device grants and legacy profile reader.
 use super::super::audit;
 use super::super::join::{Binding, Key, Kind};
+use senate_core::Locale;
 use std::collections::BTreeMap;
 use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::{self, Write};
@@ -226,6 +227,10 @@ pub struct Store {
     kind: StoreKind,
 }
 
+#[derive(Debug, thiserror::Error)]
+#[error("Remote access is off because Senate could not read {}.", .0.display())]
+pub struct UnreadableLegacy(pub PathBuf);
+
 impl Store {
     #[cfg(all(unix, not(test)))]
     pub(crate) fn system(uid: u32) -> Self {
@@ -346,17 +351,16 @@ impl Store {
 
     #[cfg(unix)]
     pub(crate) fn matching_profile(&self, pin: &str) -> anyhow::Result<Option<Profile>> {
-        let profile = match self.read() {
-            Ok(profile) => profile,
-            Err(error)
-                if error
-                    .downcast_ref::<io::Error>()
-                    .is_some_and(|e| e.kind() == io::ErrorKind::PermissionDenied) =>
+        let profile = self.read().map_err(|error| {
+            if error
+                .downcast_ref::<io::Error>()
+                .is_some_and(|e| e.kind() == io::ErrorKind::PermissionDenied)
             {
-                return Ok(None);
+                anyhow::Error::new(UnreadableLegacy(self.profile_path(&self.dir)))
+            } else {
+                error
             }
-            Err(error) => return Err(error),
-        };
+        })?;
         Ok(profile
             .policy
             .as_ref()
@@ -415,7 +419,9 @@ impl Store {
             return Ok(());
         }
         if !self.profile_path(&dir).try_exists()? {
-            let profile = legacy()?.unwrap_or_default();
+            let mut profile = legacy()?.unwrap_or_default();
+            let wall = now();
+            profile.revoked.retain(|_, expiry| *expiry > wall);
             self.persist(&dir, &profile)?;
         } else {
             self.read_at(&dir)?;
@@ -433,27 +439,31 @@ impl Store {
         self
     }
 
-    fn describe(&self, p: &Profile, devices: &[&Device]) -> Vec<String> {
+    fn describe(&self, p: &Profile, devices: &[&Device], locale: Locale) -> Vec<String> {
         let seen = self
             .audit_dir
             .as_ref()
             .map(|dir| audit::last_connections(dir))
             .unwrap_or_default();
-        devices
-            .iter()
-            .map(|d| {
+        let header = locale.pick("名称  类型  ID  最后连接", "Name  Kind  ID  Last connected");
+        std::iter::once(header.to_owned())
+            .chain(devices.iter().map(|d| {
                 let line = p.describe(d);
                 match seen.get(&d.id) {
                     Some(at) => format!("{line}  {at}"),
-                    None => line,
+                    None => format!("{line}  {}", locale.pick("从未", "never")),
                 }
-            })
+            }))
             .collect()
     }
 
-    pub fn devices(&self) -> anyhow::Result<Vec<String>> {
+    pub fn devices(&self, locale: Locale) -> anyhow::Result<Vec<String>> {
         let profile = self.read()?;
-        Ok(self.describe(&profile, &profile.devices.values().collect::<Vec<_>>()))
+        Ok(self.describe(
+            &profile,
+            &profile.devices.values().collect::<Vec<_>>(),
+            locale,
+        ))
     }
 
     fn update<T>(
@@ -548,6 +558,9 @@ impl Store {
         })
     }
     pub fn revoke(&self, selector: &str) -> anyhow::Result<()> {
+        self.revoke_localized(selector, Locale::default())
+    }
+    pub fn revoke_localized(&self, selector: &str, locale: Locale) -> anyhow::Result<()> {
         self.update(|p| {
             let matches: Vec<_> = p
                 .devices
@@ -557,11 +570,12 @@ impl Store {
                 })
                 .collect();
             match matches.as_slice() {
-                [] => bail!("Unknown device / 未找到设备"),
+                [] => bail!("{}", locale.pick("未找到设备", "Unknown device")),
                 [device] => p.remove(&device.id.clone()),
                 _ => bail!(
-                    "Use a device ID / 请指定设备 ID\n{}",
-                    self.describe(p, &matches).join("\n")
+                    "{}\n{}",
+                    locale.pick("请指定设备 ID", "Use a device ID"),
+                    self.describe(p, &matches, locale).join("\n")
                 ),
             }
         })
@@ -1360,6 +1374,33 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn denied_import_leaves_no_receipt_until_explicit_enable() -> anyhow::Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir()?;
+        let old = Store::isolated(root.path());
+        old.enable(listener()?, false)?;
+        let path = old.profile_path(old.dir());
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o000))?;
+        let store = Store::user_owned(&root.path().join("store"));
+        let marker = root.path().join("remote-authority-initialized");
+        let result = store.initialize(|| old.matching_profile(&listener()?.host_pin));
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
+        // Privileged test runners can still read a file with no mode bits.
+        if os::current_uid() != 0 {
+            let error = result.unwrap_err();
+            assert_eq!(error.downcast_ref::<UnreadableLegacy>().unwrap().0, path);
+            assert!(!marker.exists());
+            assert!(!store.profile_path(store.dir()).exists());
+            store.initialize(|| Ok(None))?;
+            store.enable(listener()?, true)?;
+            assert!(marker.exists());
+            assert!(store.read()?.devices.is_empty());
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn import_is_bound_to_the_host_and_survives_interruption_and_deletion() -> anyhow::Result<()> {
         use std::os::unix::fs::PermissionsExt;
         let root = tempfile::tempdir()?;
@@ -1588,6 +1629,36 @@ mod tests {
         assert!(expiring.live(1_749_999_999));
         // An expiring grant further out than the longest validity is refused.
         assert!(!expiring.live(1_750_000_000 - MAX_VALID_SECS as i64 - 1));
+        Ok(())
+    }
+
+    #[test]
+    fn device_rows_share_the_local_clock_and_show_missing_connections() -> anyhow::Result<()> {
+        let root = tempfile::tempdir()?;
+        let store = Store::isolated(root.path()).with_audit(root.path().into());
+        store.enable(listener()?, false)?;
+        let a = grant(None, now());
+        let mut b = a.clone();
+        b.id = "c".repeat(64);
+        store.fixture_grant(a.clone())?;
+        store.fixture_grant(b)?;
+        let time = chrono::Local::now();
+        let row = serde_json::json!({"action":"connect","at":time,"device":a.id});
+        fs::write(root.path().join("audit.jsonl"), serde_json::to_vec(&row)?)?;
+        let lines = store.devices(Locale::En)?;
+        assert_eq!(lines.len(), 3);
+        assert!(lines[0].contains("Last connected"));
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.ends_with(&time.format("%Y-%m-%d %H:%M").to_string()))
+        );
+        assert!(lines.iter().any(|line| line.ends_with("never")));
+        let error = store
+            .revoke_localized(&a.name, Locale::Zh)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("最后连接") && error.contains("从未"));
         Ok(())
     }
 
