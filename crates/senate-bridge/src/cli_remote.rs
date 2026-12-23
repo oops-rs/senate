@@ -582,6 +582,13 @@ pub(super) fn run(command: Command) -> anyhow::Result<()> {
             #[cfg(not(windows))]
             {
                 print_admin("revoke", Some(&device))?;
+                eprintln!(
+                    "{}",
+                    locale.pick(
+                        "尚未撤销。请运行上面的命令完成撤销。",
+                        "Not revoked yet. Run the command above to finish."
+                    )
+                );
             }
         }
     }

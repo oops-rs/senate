@@ -224,7 +224,7 @@ On the MacBook, `senate`, the TUI and Senate.app keep using the local socket:
 - A stop with a checkpoint (`senate session stop` without `--force`), `resume`, `restore`, `replace` and `restart` are served only on the session's own machine: asked elsewhere, they name that machine. `senate session stop --force` is relayed.
 - Each machine still decides for itself: its trusted repositories, session limit, review modes, and a writable attach's confirmation.
 
-Revoke a node like any device: `senate setup remote revoke <device-id>` on the control plane ends its tunnel and API access at once.
+Revoke a node like any device: run `senate setup remote revoke <device-id>` on the control plane, then the administrator command it prints. That ends its tunnel and API access at once.
 
 ## Revoking and Disabling
 

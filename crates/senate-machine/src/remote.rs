@@ -1472,6 +1472,12 @@ pub(crate) async fn read_host_key<T: Send + 'static>(
     rx.await.context("remote host key worker stopped")?
 }
 
+/// A pairing as an error names it: one machine can have several.
+pub(crate) fn device_label(device: &Device) -> String {
+    let id = device.id.get(..8).unwrap_or(&device.id);
+    format!("{} (ID {id}…)", device.name)
+}
+
 impl Service {
     pub(crate) async fn open(paths: &Paths) -> anyhow::Result<Option<(Arc<Self>, TcpListener)>> {
         let config = read_config(paths)?;
@@ -1628,7 +1634,12 @@ impl Service {
 
     /// Re-read the administrator's pairings even between listener refreshes.
     /// No device record, credential or approval digest is rewritten.
-    pub(crate) fn personal_devices(&self, appointed: bool) -> Result<Vec<Device>, String> {
+    /// The live pairings, and what is wrong with each whose app cannot be
+    /// confirmed to read personal requests.
+    pub(crate) fn personal_devices(
+        &self,
+        appointed: bool,
+    ) -> Result<(Vec<Device>, Vec<String>), String> {
         let profile = if self.fixed_authority {
             None
         } else {
@@ -1652,6 +1663,7 @@ impl Service {
             .filter(|d| !d.expired(now()))
             .cloned()
             .collect();
+        let mut problems = Vec::new();
         for device in &devices {
             let scopes = &device.scopes;
             if appointed
@@ -1663,7 +1675,12 @@ impl Service {
                     .filter_map(std::sync::Weak::upgrade)
                     .any(|r| !r.1)
             {
-                return Err(format!("{}: {}", device.name, crate::ipc::OLD_CHAIR_READER));
+                problems.push(format!(
+                    "{}: {}",
+                    device_label(device),
+                    crate::ipc::OLD_CHAIR_READER
+                ));
+                continue;
             }
             if scopes.node && !scopes.app_read && !scopes.app_control && !scopes.app_speaker {
                 continue;
@@ -1675,16 +1692,22 @@ impl Service {
                 .flatten()
                 .filter_map(std::sync::Weak::upgrade)
                 .peekable();
+            // A compute node answers for its machine through its tunnel, which
+            // the node check requires. Its app need not be open: an older one
+            // is refused when it connects.
+            if sessions.peek().is_none() && scopes.node {
+                continue;
+            }
             if sessions.peek().is_none()
                 || !sessions.all(|capable| capable.0 && (!appointed || capable.1))
             {
-                return Err(format!(
+                problems.push(format!(
                     "paired client {} is offline or lacks personal request support or chair appointment support",
-                    device.name
+                    device_label(device)
                 ));
             }
         }
-        Ok(devices)
+        Ok((devices, problems))
     }
 
     /// The devices granted the `node` scope: the compute nodes this

@@ -4106,6 +4106,50 @@ async fn personal_reader_gate_rechecks_pairings_and_replaced_tunnels() {
     let _older = client.legacy_app_session().await.unwrap();
     assert!(reason().contains("tablet"));
     service.revoke_for_test(&device.id);
+
+    // A machine paired as a node with app access, whose app is not open.
+    let scopes = Scopes {
+        node: true,
+        app_read: true,
+        app_control: true,
+        app_speaker: true,
+        ..Default::default()
+    };
+    let (mac, credentials) = service.grant_for_test("mac", scopes).unwrap();
+    assert!(reason().contains("paired node mac"));
+    let (older, ..) = registry.register(&mac.id, &mac.name, hello(false)).unwrap();
+    assert!(reason().contains("node mac"));
+    registry.unregister(&mac.name, older);
+    registry.register(&mac.id, &mac.name, hello(true)).unwrap();
+    check().unwrap();
+    // An older app on it still blocks.
+    let client = Client::from_credentials(&credentials).unwrap();
+    let older = client.legacy_app_session().await.unwrap();
+    assert!(reason().contains("paired client mac"));
+    drop(older);
+    tokio::time::timeout(WAIT, async {
+        while check().is_err() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    // So do earlier pairings of the same machine, all named at once.
+    let (old, _) = service.grant_for_test("mac", scopes).unwrap();
+    let (phone, _) = service
+        .grant_for_test(
+            "phone",
+            Scopes {
+                app_read: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let both = reason();
+    for id in [&old.id, &phone.id] {
+        assert!(both.contains(&id[..8]), "{both}");
+    }
+    assert!(!both.contains(&mac.id[..8]), "{both}");
     drop(_stop);
     within(serve).await.unwrap().unwrap();
     server.shutdown().await.unwrap();
@@ -5319,11 +5363,11 @@ fn appointed_reader_admission_rejects_old_node_after_activation() {
     };
     let (first, ..) = registry.register("id", "node", hello(false)).unwrap();
     registry.require_appointed.store(true, Ordering::SeqCst);
-    assert!(registry.check_personal_nodes(&[]).is_err());
+    assert!(!registry.check_personal_nodes(&[]).is_empty());
     registry.unregister("node", first);
     assert!(registry.register("id", "node", hello(false)).is_none());
     assert!(registry.register("id", "node", hello(true)).is_some());
-    registry.check_personal_nodes(&[]).unwrap();
+    assert!(registry.check_personal_nodes(&[]).is_empty());
 }
 
 #[tokio::test]

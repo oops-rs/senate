@@ -204,10 +204,8 @@ impl MachineRegistry {
         &self.local
     }
 
-    pub(super) fn check_personal_nodes(
-        &self,
-        devices: &[crate::remote::Device],
-    ) -> Result<(), String> {
+    pub(super) fn check_personal_nodes(&self, devices: &[crate::remote::Device]) -> Vec<String> {
+        let mut problems = Vec::new();
         let mut state = lock(&self.state);
         state
             .last_reader
@@ -215,10 +213,9 @@ impl MachineRegistry {
         for (name, node) in &state.nodes {
             if self.require_appointed.load(Ordering::SeqCst) && !node.hello.reads_appointed_requests
             {
-                return Err(format!("node {name}: {}", ipc::OLD_CHAIR_READER));
-            }
-            if !node.hello.reads_personal_requests {
-                return Err(format!(
+                problems.push(format!("node {name}: {}", ipc::OLD_CHAIR_READER));
+            } else if !node.hello.reads_personal_requests {
+                problems.push(format!(
                     "node {name} has not announced personal request support"
                 ));
             }
@@ -234,10 +231,13 @@ impl MachineRegistry {
                     Some(false) => "previously unsupported",
                     None => "unknown support",
                 };
-                return Err(format!("paired node {} is offline ({last})", device.name));
+                problems.push(format!(
+                    "paired node {} is offline ({last})",
+                    crate::remote::device_label(device)
+                ));
             }
         }
-        Ok(())
+        problems
     }
 
     fn publish(&self) {

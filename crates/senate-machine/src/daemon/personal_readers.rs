@@ -440,7 +440,7 @@ impl Shared {
         let unpaired = |reason: &str| {
             refused(
                 reason,
-                "Update and connect that app or machine, or revoke its pairing if it is no longer used (senate setup remote devices lists them). Then run the command again.",
+                "Update and connect that app or machine. If you no longer use a pairing, find its full ID with senate setup remote devices, run senate setup remote revoke <ID>, then run the sudo command it prints. Then run this command again.",
             )
         };
         if self.machines.require_appointed.load(Ordering::SeqCst)
@@ -468,7 +468,10 @@ impl Shared {
             .as_ref()
             .is_some_and(|registry| !registry.list().is_empty())
         {
-            return Err(blocked("active observer grants"));
+            return Err(refused(
+                "active observer grants",
+                "List them with senate senator observe token list and remove each with senate senator observe token revoke <ID>. Then run this command again.",
+            ));
         }
         // Not the uplink: a Senate above has no access to this log.
         if !lock(&self.children).is_empty() {
@@ -489,7 +492,7 @@ impl Shared {
         {
             return Err(blocked("configured A2A or ACP seats"));
         }
-        let devices = match self.remote.get() {
+        let (devices, mut problems) = match self.remote.get() {
             Some(service) => service
                 .personal_devices(self.machines.require_appointed.load(Ordering::SeqCst))
                 .map_err(|reason| unpaired(&reason))?,
@@ -505,11 +508,14 @@ impl Shared {
                 {
                     return Err(unpaired("paired devices without an active listener"));
                 }
-                Vec::new()
+                (Vec::new(), Vec::new())
             }
         };
-        self.machines
-            .check_personal_nodes(&devices)
-            .map_err(|reason| unpaired(&reason))
+        problems.extend(self.machines.check_personal_nodes(&devices));
+        if problems.is_empty() {
+            Ok(())
+        } else {
+            Err(unpaired(&problems.join("; ")))
+        }
     }
 }

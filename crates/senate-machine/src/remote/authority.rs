@@ -48,9 +48,12 @@ pub fn installation_checks(paths: &crate::Paths) -> Vec<crate::doctor::Check> {
                 "remote.helper",
                 format!("root-owned 0755, SHA-256 {sha} matches this build"),
             ),
-            Some(expected) => Check::fail(
+            // A helper built by hand differs too, and works.
+            Some(expected) => Check::warn(
                 "remote.helper",
-                format!("SHA-256 {sha} differs from expected {expected}"),
+                format!(
+                    "root-owned 0755, SHA-256 {sha} is not the release's own helper ({expected}). Expected if you built it yourself"
+                ),
                 None::<String>,
             ),
             None => Check::warn(

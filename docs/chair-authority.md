@@ -12,7 +12,8 @@ A refused duty no longer blocks the first task.
 1. Upgrade and reconnect paired apps and compute nodes. Close older clients.
    The daemon checks the same readers and external access as a personal
    write. Offline paired apps and unverifiable readers block the change.
-   This includes pairings you no longer use, so revoke those. A parent
+   This includes pairings you no longer use, so revoke those. A connected
+   compute node with app access does not need its app open. A parent
    Senate does not block it because it cannot read this log.
 2. As the human Speaker, run `senate desk chairs --enable` on the control
    plane. Check every entry marked **will appoint**. Type `yes` only if you
@@ -69,6 +70,7 @@ chair to accept it. The agreement itself grants no execution rights.
 新装和升级后默认关闭。议长可用 `senate desk chairs` 查看各委员会主席和有效的
 Joint 协议。请先升级并重新连接配对应用和计算节点，关闭旧客户端。无法核实的
 读取方或离线的配对应用会阻止启用，不再使用的配对也一样，请先撤销。
+已连接的计算节点即使有应用权限，也不必打开应用。
 上级 Senate 读不到本机日志，不影响启用。
 
 开关关闭时主席也要在执行者名额满时排队。本人可直接启动，启动后计入名额。
