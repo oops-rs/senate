@@ -1315,14 +1315,23 @@ pub fn authority_for(paths: &Paths) -> anyhow::Result<authority::Store> {
     Ok(match test_root(paths)? {
         Some(root) => authority::Store::isolated(&root),
         None => {
-            #[cfg(windows)]
-            {
-                authority::Store::user_owned(&authority::store_dir(paths))
+            let store = authority::Store::user_owned(&authority::store_dir(paths));
+            if paths.home().is_dir() {
+                store.initialize(|| {
+                    #[cfg(all(unix, not(test)))]
+                    {
+                        let host = state_dir(paths).join("host.json");
+                        if host.try_exists()? {
+                            let identity: Identity = read(&host)?;
+                            let pin = fingerprint(&URL_SAFE_NO_PAD.decode(&identity.cert)?.into())?;
+                            return authority::Store::system(crate::service::current_uid())
+                                .matching_profile(&pin);
+                        }
+                    }
+                    Ok(None)
+                })?;
             }
-            #[cfg(not(windows))]
-            {
-                authority::Store::system(crate::service::current_uid())
-            }
+            store
         }
     })
 }
@@ -1487,7 +1496,9 @@ impl Service {
         let authority = authority_for(paths)?;
         let profile = authority.read()?;
         let Some(policy) = profile.policy.clone() else {
-            tracing::warn!("remote listener disabled; no administrator policy is installed");
+            tracing::warn!(
+                "Remote access off. Run senate setup remote enable. / 远程访问已关闭，请运行 senate setup remote enable。"
+            );
             return Ok(None);
         };
         let generation = profile.generation;

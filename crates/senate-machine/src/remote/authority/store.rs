@@ -381,15 +381,27 @@ impl Store {
         Ok(value)
     }
 
-    fn transaction(&self, command: Command, tty: &mut impl Terminal) -> anyhow::Result<()> {
-        let previous = self.read()?;
-        let _ = previous
-            .clone()
-            .apply(&command, self.is_isolated(), now())?;
-        let approved = authorize(&command, &previous, tty)?;
-        if !approved && !matches!(command, Command::Enroll(_)) {
-            bail!("authorization cancelled");
-        }
+    #[cfg(unix)]
+    pub(crate) fn matching_profile(&self, pin: &str) -> anyhow::Result<Option<Profile>> {
+        let profile = match self.read() {
+            Ok(profile) => profile,
+            Err(error)
+                if error
+                    .downcast_ref::<io::Error>()
+                    .is_some_and(|e| e.kind() == io::ErrorKind::PermissionDenied) =>
+            {
+                return Ok(None);
+            }
+            Err(error) => return Err(error),
+        };
+        Ok(profile
+            .policy
+            .as_ref()
+            .is_some_and(|p| p.listener.host_pin == pin)
+            .then_some(profile))
+    }
+
+    fn lock_profile(&self) -> anyhow::Result<(PathBuf, File)> {
         let dir = self.directory(true)?;
         let lock_path = dir.join(format!("{}.lock", self.uid));
         let lock = OpenOptions::new()
@@ -402,6 +414,66 @@ impl Store {
             .open(&lock_path)?;
         verify_node(&lock.metadata()?, &lock_path, self.owner, false)?;
         lock.lock()?;
+        Ok((dir, lock))
+    }
+
+    fn persist(&self, dir: &Path, updated: &Profile) -> anyhow::Result<()> {
+        let bytes = serde_json::to_vec(&updated)?;
+        ensure!(
+            bytes.len() as u64 <= STORE_LIMIT,
+            "remote grant store is full"
+        );
+        let mut file = tempfile::NamedTempFile::new_in(dir)?;
+        if let Some(gid) = self.gid {
+            os::set_group(file.as_file(), gid)?;
+        }
+        os::set_mode(file.as_file(), file.path(), 0o600)?;
+        file.write_all(&bytes)?;
+        file.as_file().sync_all()?;
+        file.persist(self.profile_path(dir))?;
+        os::sync_dir(dir)?;
+        Ok(())
+    }
+
+    // Keep this receipt outside the replaceable profile directory. A profile
+    // without a receipt is a completed write interrupted before the last sync.
+    pub(crate) fn initialize(
+        &self,
+        legacy: impl FnOnce() -> anyhow::Result<Option<Profile>>,
+    ) -> anyhow::Result<()> {
+        let home = self.dir.parent().context("missing profile parent")?;
+        let marker = home.join("remote-authority-initialized");
+        if marker.try_exists()? {
+            return Ok(());
+        }
+        let (dir, _lock) = self.lock_profile()?;
+        if marker.try_exists()? {
+            return Ok(());
+        }
+        if !self.profile_path(&dir).try_exists()? {
+            let profile = legacy()?.unwrap_or_default();
+            self.persist(&dir, &profile)?;
+        } else {
+            self.read_at(&dir)?;
+            os::sync_dir(&dir)?;
+        }
+        let receipt = tempfile::NamedTempFile::new_in(home)?;
+        receipt.as_file().sync_all()?;
+        receipt.persist(&marker)?;
+        os::sync_dir(home)?;
+        Ok(())
+    }
+
+    fn transaction(&self, command: Command, tty: &mut impl Terminal) -> anyhow::Result<()> {
+        let previous = self.read()?;
+        let _ = previous
+            .clone()
+            .apply(&command, self.is_isolated(), now())?;
+        let approved = authorize(&command, &previous, tty)?;
+        if !approved && !matches!(command, Command::Enroll(_)) {
+            bail!("authorization cancelled");
+        }
+        let (dir, _lock) = self.lock_profile()?;
         let current = self.read_at(&dir)?;
         ensure!(
             !approved || current.generation == previous.generation,
@@ -413,19 +485,7 @@ impl Store {
         } else {
             current.apply(&command, self.is_isolated(), now())?
         };
-        let bytes = serde_json::to_vec(&updated)?;
-        ensure!(
-            bytes.len() as u64 <= STORE_LIMIT,
-            "remote grant store is full"
-        );
-        let mut file = tempfile::NamedTempFile::new_in(&dir)?;
-        if let Some(gid) = self.gid {
-            os::set_group(file.as_file(), gid)?;
-        }
-        os::set_mode(file.as_file(), file.path(), 0o640)?;
-        file.write_all(&bytes)?;
-        file.as_file().sync_all()?;
-        file.persist(self.profile_path(&dir))?;
+        self.persist(&dir, &updated)?;
         if matches!(command, Command::Enable(_)) {
             let legacy = dir.join(format!("{}.json", self.uid));
             if fs::symlink_metadata(&legacy)
@@ -434,13 +494,6 @@ impl Store {
             {
                 writeln!(tty, "Could not remove the old profile: {error}").ok();
             }
-        }
-        if let Err(error) = os::sync_dir(&dir) {
-            writeln!(
-                tty,
-                "Authorization committed. Could not sync the directory: {error}"
-            )
-            .ok();
         }
         ensure!(
             approved,
@@ -1902,6 +1955,43 @@ mod tests {
             at: "127.0.0.1:9443".parse()?,
             host_pin: "a".repeat(64),
         })
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn import_is_bound_to_the_host_and_survives_interruption_and_deletion() -> anyhow::Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir()?;
+        let old = Store::isolated(root.path());
+        let mut profile = Profile::default().apply(&Command::Enable(listener()?), true, now())?;
+        let mut device = grant(Some(now() + 60), now() + 10);
+        device.scopes.attach = false;
+        profile.devices.insert(device.id.clone(), device);
+        profile.revoked.insert("c".repeat(64), i64::MAX);
+        profile.keys_in_files = true;
+        old.persist(&old.directory(true)?, &profile)?;
+        assert!(old.matching_profile("different")?.is_none());
+        let store = Store::user_owned(&root.path().join("store"));
+        let marker = root.path().join("remote-authority-initialized");
+        store.initialize(|| old.matching_profile(&listener()?.host_pin))?;
+        assert_eq!(
+            serde_json::to_value(store.read()?)?,
+            serde_json::to_value(profile)?
+        );
+        for (path, mode) in [
+            (store.dir.clone(), 0o700),
+            (store.profile_path(&store.dir), 0o600),
+        ] {
+            assert_eq!(path.metadata()?.permissions().mode() & 0o777, mode);
+        }
+        fs::remove_file(&marker)?;
+        store.initialize(|| panic!("existing profile must win"))?;
+        assert!(marker.exists());
+        fs::remove_dir_all(&store.dir)?;
+        store.initialize(|| panic!("receipt must prevent import"))?;
+        assert!(store.read()?.devices.is_empty());
+        assert!(store.read()?.policy.is_none());
+        Ok(())
     }
 
     #[test]
