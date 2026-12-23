@@ -1,7 +1,7 @@
 //! Versioned direct machine access. Version 15 adds password join. The
 //! remote transport accepts only this module's wire types.
 //!
-//! Version 4 is pairing, the session list and the terminal streams; version
+//! Version 4 covers the session list and the terminal streams; version
 //! 5 adds the Senate app's own requests and streams (`app`), for a paired
 //! phone or tablet; version 6 adds the app's multiplexed request session
 //! and the keepalive of its long streams (`session`); version 7 adds the
@@ -49,7 +49,9 @@ use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{oneshot, watch};
+#[cfg(any(target_os = "macos", test))]
+use tokio::sync::oneshot;
+use tokio::sync::watch;
 
 use crate::paths::Paths;
 use senate_core::Name;
@@ -63,9 +65,7 @@ const SLEEP_LIST: u8 = 13;
 // Their envelope must identify a reader of the same generation.
 const APPOINTED_READER: u8 = 14;
 const VERSION: u8 = 15;
-/// The enrollment protocol and the calls from before the app's: unchanged
-/// since version 4, which both sides still speak for them.
-const PAIRING: u8 = 4;
+const BASE_VERSION: u8 = 4;
 /// The app's requests and streams.
 const APP: u8 = 5;
 /// The app's multiplexed session, and keepalive lines on its streams.
@@ -88,7 +88,6 @@ const NODE_MUX: u8 = 12;
 /// How long a drop's or a read's head may take to be answered: the
 /// machine may first ask a compute node for it.
 const TRANSFER_HANDSHAKE: Duration = Duration::from_secs(45);
-use authority::MAX_VALID_SECS;
 pub use pack::unpack_line;
 pub(crate) use session::Silence;
 pub use session::{AppSession, KEEPALIVE, LEGACY_SILENCE_LIMIT, SILENCE_LIMIT};
@@ -103,7 +102,6 @@ const DIAL_STAGGER: Duration = Duration::from_millis(250);
 /// closes the connection.
 const REFUSAL_WRITE: Duration = Duration::from_secs(1);
 const ATTACH_HANDSHAKE: Duration = Duration::from_secs(70);
-const OFFER_TTL: Duration = Duration::from_secs(authority::OFFER_SECONDS);
 const MAX_REQUEST: usize = 4096;
 /// An enrolled device's request: an app request carries a message body.
 const MAX_APP_REQUEST: usize = 256 * 1024;
@@ -112,46 +110,13 @@ const MAX_REPLY: usize = crate::ipc::MAX_LINE + 4096;
 
 pub use authority::{Device, Scopes};
 
-/// Legacy fixture link for restricted pre-password grants.
-pub const PAIRING_LINK: &str = "senate://pair?code=";
-
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Control {
     /// Effective setting of the running daemon. Never returns credentials.
     PresenceAuth,
-    PrepareEnable {
-        listen: SocketAddr,
-    },
-    Pair {
-        scopes: Scopes,
-        /// The grant's lifetime from enrollment, at most 30 days; `null`
-        /// is a permanent machine grant (until revoked). Always sent: an
-        /// absent value is refused rather than read as permanent.
-        #[serde(deserialize_with = "Option::deserialize")]
-        valid_secs: Option<u64>,
-    },
-    Candidate,
-    PrepareEnroll,
+    Listening,
     Devices,
-}
-
-#[derive(Deserialize, Serialize)]
-pub struct CandidateDetails {
-    pub name: String,
-    pub key_prefix: String,
-    pub scopes: Scopes,
-    /// `None`: a permanent grant.
-    pub valid_secs: Option<u64>,
-}
-
-#[derive(Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-struct OfferCode {
-    v: u8,
-    at: SocketAddr,
-    host: String,
-    secret: String,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -168,10 +133,6 @@ enum Call {
         name: Name,
         kind: DeviceKind,
         proof: [u8; 32],
-    },
-    Enroll {
-        secret: String,
-        name: Name,
     },
     List {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -238,9 +199,7 @@ enum Call {
     NodeSession {},
     /// A compute node's reverse stream, opened because this machine asked
     /// for it on the node's tunnel.
-    NodeStream {
-        stream_id: String,
-    },
+    NodeStream { stream_id: String },
     /// One request of a compute node's daemon to this machine's Senate
     /// server ([`node_api`]): its head and body follow the `stream` reply,
     /// the response's after.
@@ -351,7 +310,7 @@ enum Call {
 impl Envelope {
     /// A version this side speaks, with a call that version has.
     fn supported(&self) -> bool {
-        (PAIRING..=VERSION).contains(&self.version) && self.call.version() <= self.version
+        (BASE_VERSION..=VERSION).contains(&self.version) && self.call.version() <= self.version
     }
 }
 
@@ -378,9 +337,7 @@ impl Call {
     fn version(&self) -> u8 {
         match self {
             Self::Join { .. } => VERSION,
-            Self::Enroll { .. } | Self::List { .. } | Self::Watch { .. } | Self::Attach { .. } => {
-                PAIRING
-            }
+            Self::List { .. } | Self::Watch { .. } | Self::Attach { .. } => BASE_VERSION,
             Self::AppWatch { gzip: true }
             | Self::TimelineWatch { gzip: true, .. }
             | Self::ActivityWatch { gzip: true, .. }
@@ -578,13 +535,6 @@ enum Reply {
         proof: [u8; 32],
         replaced: u64,
     },
-    Compare {
-        device: Device,
-        proof: String,
-    },
-    Enrolled {
-        device: Device,
-    },
     Rows {
         rows: Vec<Row>,
     },
@@ -619,66 +569,6 @@ fn now() -> i64 {
 fn fingerprint(cert: &rustls::pki_types::CertificateDer<'_>) -> Result<String, rustls::Error> {
     let key = rustls::server::ParsedCertificate::try_from(cert)?.subject_public_key_info();
     Ok(hex::encode(Sha256::digest(key.as_ref())))
-}
-
-fn comparison_context(
-    secret: &str,
-    at: SocketAddr,
-    host: &str,
-    device: &Device,
-) -> anyhow::Result<Vec<u8>> {
-    Ok(serde_json::to_vec(&(
-        PAIRING,
-        secret,
-        at,
-        authority::digest(host, device)?,
-    ))?)
-}
-
-fn binding(exporter: [u8; 32]) -> String {
-    hex::encode(Sha256::digest(exporter))
-}
-
-fn verify_enrollment_proof(
-    device: &Device,
-    proof: &str,
-    expected: &str,
-    wall: i64,
-) -> anyhow::Result<()> {
-    ensure!(device.live(wall), "enrollment expiry is out of bounds");
-    ensure!(
-        bool::from(proof.as_bytes().ct_eq(expected.as_bytes())),
-        "enrollment TLS binding did not match this connection"
-    );
-    Ok(())
-}
-
-fn verify_enrollment_identity(proposed: &Device, id: &str, name: &Name) -> anyhow::Result<()> {
-    ensure!(
-        proposed.id == id && proposed.name == name.as_str(),
-        "enrollment identity changed"
-    );
-    Ok(())
-}
-
-fn approved_candidate(candidate: &Candidate, devices: &BTreeMap<String, Device>) -> Option<Device> {
-    (candidate.prepared && devices.get(&candidate.device.id) == Some(&candidate.device))
-        .then(|| candidate.device.clone())
-}
-
-async fn offer_expired((deadline, wall): (tokio::time::Instant, i64)) {
-    while tokio::time::Instant::now() < deadline && now() < wall {
-        tokio::time::sleep_until(
-            deadline.min(tokio::time::Instant::now() + Duration::from_secs(1)),
-        )
-        .await;
-    }
-}
-
-fn random() -> anyhow::Result<String> {
-    let mut bytes = [0u8; 32];
-    getrandom::fill(&mut bytes).map_err(|error| anyhow!("generate random credential: {error}"))?;
-    Ok(URL_SAFE_NO_PAD.encode(bytes))
 }
 
 fn test_root(paths: &Paths) -> anyhow::Result<Option<PathBuf>> {
@@ -794,7 +684,7 @@ enum Choice {
     Default,
     /// The person chose files, in the private profile.
     Files,
-    /// The administrator store could not be read: the Keychain, never files.
+    /// The user profile could not be read: the Keychain, never files.
     Unreadable,
 }
 
@@ -1041,7 +931,7 @@ pub fn key_location(paths: &Paths, machine: Option<&Name>) -> Option<String> {
 #[derive(Debug, Default)]
 pub struct KeyStoreReport {
     /// The persisted preference differs from the requested destination.
-    pub needs_administrator: bool,
+    pub preference_changed: bool,
     /// The identities whose keys moved, by label.
     pub moved: Vec<String>,
     /// The identities already in the chosen store.
@@ -1083,7 +973,7 @@ fn move_keys(
     );
     let mut report = KeyStoreReport::default();
     if chosen_kind(authority).0 != kind {
-        report.needs_administrator = true;
+        report.preference_changed = true;
         return Ok(report);
     }
     paths.ensure_home()?;
@@ -1347,14 +1237,44 @@ pub fn authority_for(paths: &Paths) -> anyhow::Result<authority::Store> {
     .with_audit(state_dir(paths)))
 }
 
+/// Install a restricted legacy device in the shared isolated loopback fixture.
 #[doc(hidden)]
-pub fn authorize_isolated_test(
-    paths: &Paths,
-    args: &[String],
-    answer: &str,
-) -> anyhow::Result<String> {
-    let root = test_root(paths)?.context("missing remote test confinement")?;
-    authority::test_authorize(authority::Store::isolated(&root), args, answer)
+pub fn fixture_device(
+    host: &Paths,
+    client: &Paths,
+    alias: &Name,
+    at: SocketAddr,
+    scopes: Scopes,
+    valid_secs: u64,
+) -> anyhow::Result<Device> {
+    ensure!(
+        at.ip().is_loopback()
+            && test_root(host)?.is_some()
+            && test_root(host)? == test_root(client)?,
+        "isolated loopback required"
+    );
+    let dir = state_dir(client);
+    create_private_dir(&dir)?;
+    create_private_dir(&dir.join("machines"))?;
+    let identity = Identity::create(&dir, keystore::Kind::File)?;
+    let device = Device {
+        id: fingerprint(&URL_SAFE_NO_PAD.decode(&identity.cert)?.into())?,
+        name: "test-client".into(),
+        scopes,
+        expires: Some(now() + i64::try_from(valid_secs)?),
+        deadline: now(),
+    };
+    let machine = Machine {
+        at,
+        host: host_identity(host, true)?.cert,
+        identity,
+    };
+    save_new(
+        &dir.join("machines").join(format!("{alias}.json")),
+        &machine,
+    )?;
+    authority_for(host)?.fixture_grant(device.clone())?;
+    Ok(device)
 }
 
 fn host_identity(paths: &Paths, isolated: bool) -> anyhow::Result<Identity> {
@@ -1420,9 +1340,6 @@ pub fn enable(
     let listener = prepare_listener(paths, at, isolated)?;
     authority_for(paths)?.enable(listener, issue_password)
 }
-pub(crate) fn prepare_enable(paths: &Paths, at: SocketAddr) -> anyhow::Result<String> {
-    authority::encode(prepare_listener(paths, at, test_root(paths)?.is_some())?)
-}
 
 fn prepare_listener(
     paths: &Paths,
@@ -1445,34 +1362,6 @@ fn prepare_listener(
     Ok(authority::Listener { at, host_pin })
 }
 
-struct Offer {
-    secret: String,
-    scopes: Scopes,
-    valid_secs: Option<u64>,
-    expires: tokio::time::Instant,
-    expires_wall: i64,
-    candidate: Option<Candidate>,
-}
-
-impl Offer {
-    fn active(&self) -> bool {
-        self.expires > tokio::time::Instant::now() && self.expires_wall > now()
-    }
-}
-
-struct Candidate {
-    device: Device,
-    peer: SocketAddr,
-    prepared: bool,
-    accepted: oneshot::Sender<Device>,
-}
-
-struct PendingEnrollment {
-    reply: Reply,
-    deadline: (tokio::time::Instant, i64),
-    accepted: oneshot::Receiver<Device>,
-}
-
 #[derive(Default)]
 struct State {
     joining: bool,
@@ -1480,7 +1369,6 @@ struct State {
     // Concurrent app sessions may be running different builds. A new
     // session cannot vouch for an older one using the same pairing.
     app_readers: BTreeMap<String, Vec<std::sync::Weak<(bool, bool)>>>,
-    offer: Option<Offer>,
     devices: BTreeMap<String, Device>,
     generation: u64,
     enabled: bool,
@@ -1495,7 +1383,7 @@ pub(crate) struct Service {
     state: Mutex<State>,
     changes: watch::Sender<()>,
     audit: audit::Audit,
-    /// The administrator profile is not read again (an in-process test's
+    /// The user profile is not read again (an in-process test's
     /// listener, whose devices it sets itself).
     fixed_authority: bool,
     /// The newest protocol version served: [`VERSION`], or an older one for
@@ -1578,7 +1466,6 @@ impl Service {
             state: Mutex::new(State {
                 devices,
                 app_readers: Default::default(),
-                offer: None,
                 joining,
                 join_attempts: Default::default(),
                 generation,
@@ -1601,7 +1488,7 @@ impl Service {
     }
 
     /// A listener on loopback with a fresh host key in `dir` and no
-    /// administrator profile: the devices are the test's own
+    /// user profile: the devices are the test's own
     /// ([`Self::grant_for_test`]).
     #[cfg(test)]
     pub(crate) async fn for_test(dir: &Path) -> anyhow::Result<(Arc<Self>, TcpListener)> {
@@ -1704,7 +1591,7 @@ impl Service {
         reader
     }
 
-    /// Re-read the administrator's pairings even between listener refreshes.
+    /// Re-read the device grants even between listener refreshes.
     /// No device record, credential or approval digest is rewritten.
     /// The live pairings, and what is wrong with each whose app cannot be
     /// confirmed to read personal requests.
@@ -1820,83 +1707,18 @@ impl Service {
     }
 
     pub(crate) fn control(&self, request: Control) -> anyhow::Result<serde_json::Value> {
-        if matches!(request, Control::Devices)
+        if matches!(request, Control::Devices | Control::Listening)
             && !self.fixed_authority
             && let Err(error) = self.refresh_authority()
         {
             self.deactivate();
             return Err(error);
         }
-        let mut state = locked(&self.state);
+        let state = locked(&self.state);
         ensure!(state.enabled, "remote authorization is disabled");
         match request {
-            Control::PresenceAuth | Control::PrepareEnable { .. } => {
-                bail!("prepare the listener through the local bridge")
-            }
-            Control::Pair { scopes, valid_secs } => {
-                ensure!(
-                    self.authority.is_isolated(),
-                    "Use senate setup remote enable / 请运行 senate setup remote enable"
-                );
-                ensure!(
-                    valid_secs.is_none_or(|secs| (1..=MAX_VALID_SECS).contains(&secs)),
-                    "device validity must be 1 second to 30 days, or permanent"
-                );
-                let secret = random()?;
-                let code = OfferCode {
-                    v: PAIRING,
-                    at: self.at,
-                    host: self.identity.cert.clone(),
-                    secret: secret.clone(),
-                };
-                state.offer = Some(Offer {
-                    secret,
-                    scopes,
-                    valid_secs,
-                    expires: tokio::time::Instant::now() + OFFER_TTL,
-                    expires_wall: now() + OFFER_TTL.as_secs() as i64,
-                    candidate: None,
-                });
-                Ok(serde_json::json!(
-                    URL_SAFE_NO_PAD.encode(serde_json::to_vec(&code)?)
-                ))
-            }
-            Control::Candidate => {
-                let offer = state
-                    .offer
-                    .as_ref()
-                    .filter(|offer| offer.active())
-                    .context("no active pairing")?;
-                let details = offer
-                    .candidate
-                    .as_ref()
-                    .filter(|candidate| !candidate.accepted.is_closed())
-                    .map(|candidate| CandidateDetails {
-                        name: candidate.device.name.clone(),
-                        key_prefix: candidate.device.id.chars().take(16).collect(),
-                        scopes: offer.scopes,
-                        valid_secs: offer.valid_secs,
-                    });
-                Ok(serde_json::to_value(details)?)
-            }
-            Control::PrepareEnroll => {
-                let offer = state
-                    .offer
-                    .as_mut()
-                    .filter(|offer| offer.active())
-                    .context("no active pairing")?;
-                let candidate = offer
-                    .candidate
-                    .as_mut()
-                    .filter(|candidate| !candidate.accepted.is_closed())
-                    .context("the client has not requested pairing")?;
-                let request = authority::encode(authority::Enrollment {
-                    policy: self.policy.clone(),
-                    device: candidate.device.clone(),
-                })?;
-                candidate.prepared = true;
-                Ok(serde_json::Value::String(request))
-            }
+            Control::PresenceAuth => bail!("presence is read by the local bridge"),
+            Control::Listening => Ok(serde_json::to_value(self.at)?),
             Control::Devices => Ok(serde_json::to_value(
                 state.devices.values().collect::<Vec<_>>(),
             )?),
@@ -1907,7 +1729,6 @@ impl Service {
         let mut state = locked(&self.state);
         if state.enabled {
             state.enabled = false;
-            state.offer = None;
             state.devices.clear();
             self.changes.send_replace(());
         }
@@ -1948,66 +1769,7 @@ impl Service {
         state.app_readers.retain(|id, _| devices.contains_key(id));
         state.devices = devices;
         self.changes.send_replace(());
-        let accepted = state
-            .offer
-            .as_ref()
-            .filter(|offer| offer.active())
-            .and_then(|offer| offer.candidate.as_ref())
-            .and_then(|candidate| approved_candidate(candidate, &state.devices));
-        if let Some(device) = accepted
-            && let Some(candidate) = state.offer.take().and_then(|offer| offer.candidate)
-        {
-            self.audit
-                .record(&device, "pair", Some(candidate.peer), None);
-            let _ = candidate.accepted.send(device);
-        }
         Ok(())
-    }
-
-    fn enroll(
-        &self,
-        id: String,
-        secret: &str,
-        name: Name,
-        peer: SocketAddr,
-        tls: &rustls::ServerConnection,
-    ) -> anyhow::Result<PendingEnrollment> {
-        let mut state = locked(&self.state);
-        ensure!(!state.devices.contains_key(&id), "pairing unavailable");
-        let offer = state
-            .offer
-            .as_mut()
-            .filter(|offer| offer.active() && offer.candidate.is_none())
-            .context("pairing unavailable")?;
-        ensure!(
-            bool::from(offer.secret.as_bytes().ct_eq(secret.as_bytes())),
-            "pairing unavailable"
-        );
-        let device = Device {
-            id,
-            name: name.to_string(),
-            scopes: offer.scopes,
-            expires: offer.valid_secs.map(|secs| now() + secs as i64),
-            deadline: offer.expires_wall,
-        };
-        let context = comparison_context(secret, self.at, &self.policy.listener.host_pin, &device)?;
-        let proof = binding(tls.export_keying_material(
-            [0; 32],
-            b"EXPORTER-Senate-Pair-v4",
-            Some(&context),
-        )?);
-        let (accepted, result) = oneshot::channel();
-        offer.candidate = Some(Candidate {
-            device: device.clone(),
-            peer,
-            prepared: false,
-            accepted,
-        });
-        Ok(PendingEnrollment {
-            reply: Reply::Compare { device, proof },
-            deadline: (offer.expires, offer.expires_wall),
-            accepted: result,
-        })
     }
 
     async fn revoked(&self, approved: &Device, mut change: watch::Receiver<()>) {
@@ -2122,7 +1884,7 @@ pub struct Credentials {
 
 impl Credentials {
     /// The machine's key pin: what its Bonjour record names (a prefix of
-    /// it) and its administrator approved.
+    /// it) and its owner approved.
     pub fn host_pin(&self) -> anyhow::Result<String> {
         Ok(fingerprint(&URL_SAFE_NO_PAD.decode(&self.host)?.into())?)
     }
@@ -2138,32 +1900,6 @@ impl Credentials {
 #[derive(Debug, thiserror::Error)]
 #[error("remote refused: {0}")]
 pub struct Refused(pub String);
-
-#[cfg(test)]
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct PairingOffer {
-    pub at: SocketAddr,
-    pub host_pin: String,
-}
-
-/// Read a pairing code, bare or as a [`PAIRING_LINK`].
-fn offer_code(code: &str) -> anyhow::Result<OfferCode> {
-    let code = code.trim();
-    let code = code.strip_prefix(PAIRING_LINK).unwrap_or(code);
-    ensure!(code.len() <= 4096, "oversized pairing code");
-    let offer: OfferCode = serde_json::from_slice(&URL_SAFE_NO_PAD.decode(code)?)?;
-    ensure!(offer.v == PAIRING, "unsupported pairing version");
-    Ok(offer)
-}
-
-#[cfg(test)]
-pub fn inspect_pairing_code(code: &str) -> anyhow::Result<PairingOffer> {
-    let offer = offer_code(code)?;
-    Ok(PairingOffer {
-        at: offer.at,
-        host_pin: fingerprint(&URL_SAFE_NO_PAD.decode(&offer.host)?.into())?,
-    })
-}
 
 #[derive(Clone)]
 pub struct Client {
@@ -2351,15 +2087,12 @@ impl Client {
     /// finish TCP and TLS wins; the others are dropped.
     async fn dial(
         &self,
-        pairing: bool,
         kind: DialKind,
     ) -> anyhow::Result<tokio_rustls::client::TlsStream<TcpStream>> {
         use futures::stream::{FuturesUnordered, StreamExt};
 
         let started = tokio::time::Instant::now();
-        let server =
-            rustls::pki_types::ServerName::try_from(if pairing { tls::PAIR } else { tls::HOST })?
-                .to_owned();
+        let server = rustls::pki_types::ServerName::try_from(tls::HOST)?.to_owned();
         let expected = URL_SAFE_NO_PAD.decode(&self.host)?;
         let config = self.config.get().await?;
         let attempt = |at: SocketAddr| {
@@ -2564,15 +2297,10 @@ impl Client {
         *locked(&self.before_pack_app) = Some(tokio::time::Instant::now() + session::LEGACY_RETRY);
     }
 
-    async fn call(
-        &self,
-        call: Call,
-        pairing: bool,
-        timeout: Duration,
-    ) -> anyhow::Result<(RemoteStream, Reply)> {
+    async fn call(&self, call: Call, timeout: Duration) -> anyhow::Result<(RemoteStream, Reply)> {
         let version = call.version();
         if !call.node_reader() || self.before_appointed() {
-            return self.call_at(call, version, pairing, timeout).await;
+            return self.call_at(call, version, timeout).await;
         }
         // Retry only an empty handshake on an older control plane. An
         // operation with an unknown outcome must never be submitted twice.
@@ -2583,10 +2311,10 @@ impl Client {
             Call::NodeApiMux { gzip } => Some(Call::NodeApiMux { gzip: *gzip }),
             _ => None,
         };
-        match self.call_at(call, APPOINTED_READER, pairing, timeout).await {
+        match self.call_at(call, APPOINTED_READER, timeout).await {
             Err(error) if error.is::<Closed>() && legacy.is_some() => {
                 let result = self
-                    .call_at(legacy.expect("empty handshake"), version, pairing, timeout)
+                    .call_at(legacy.expect("empty handshake"), version, timeout)
                     .await;
                 if result.is_ok() {
                     self.mark_before_appointed();
@@ -2602,7 +2330,6 @@ impl Client {
         &self,
         call: Call,
         version: u8,
-        pairing: bool,
         timeout: Duration,
     ) -> anyhow::Result<(RemoteStream, Reply)> {
         let kind = if matches!(call, Call::AppSession { .. } | Call::NodeSession {}) {
@@ -2611,7 +2338,7 @@ impl Client {
             DialKind::Routine
         };
         tokio::time::timeout(timeout, async {
-            let tls = self.dial(pairing, kind).await?;
+            let tls = self.dial(kind).await?;
             let mut stream = Pipe::new(tls);
             send(
                 &mut stream,
@@ -2658,7 +2385,7 @@ impl Client {
     async fn rows(&self, attention: bool) -> anyhow::Result<Vec<Row>> {
         if !locked(&self.before_sleep).is_some_and(|until| tokio::time::Instant::now() < until) {
             match self
-                .call_at(Call::List { attention }, SLEEP_LIST, false, HANDSHAKE)
+                .call_at(Call::List { attention }, SLEEP_LIST, HANDSHAKE)
                 .await
             {
                 Ok((_, Reply::Rows { rows })) => return Ok(rows),
@@ -2674,7 +2401,7 @@ impl Client {
             locked(&self.before_node).is_some_and(|until| tokio::time::Instant::now() < until);
         if !before_node {
             match self
-                .call_at(Call::List { attention }, NODE, false, HANDSHAKE)
+                .call_at(Call::List { attention }, NODE, HANDSHAKE)
                 .await
             {
                 Ok((_, Reply::Rows { rows })) => return Ok(rows),
@@ -2686,11 +2413,7 @@ impl Client {
                 Err(error) => return Err(error),
             }
         }
-        match self
-            .call(Call::List { attention }, false, HANDSHAKE)
-            .await?
-            .1
-        {
+        match self.call(Call::List { attention }, HANDSHAKE).await?.1 {
             Reply::Rows { rows } => Ok(rows),
             _ => bail!("unexpected remote reply"),
         }
@@ -2704,7 +2427,7 @@ impl Client {
             session: session.clone(),
             report_views: true,
         };
-        match self.call(request, false, HANDSHAKE).await {
+        match self.call(request, HANDSHAKE).await {
             Ok((stream, Reply::Stream)) => Ok((stream, true)),
             Ok(_) => bail!("unexpected remote reply"),
             Err(e) if e.downcast_ref::<Refused>().is_some() => Err(e),
@@ -2734,7 +2457,7 @@ impl Client {
                 session: session.clone(),
                 user_verified: true,
             };
-            match self.call(call, false, ATTACH_HANDSHAKE).await {
+            match self.call(call, ATTACH_HANDSHAKE).await {
                 Ok((stream, Reply::Stream)) => return Ok(stream),
                 Ok(_) => bail!("unexpected remote reply"),
                 // An older machine refuses the field: ask as before.
@@ -2759,7 +2482,7 @@ impl Client {
                 HANDSHAKE,
             )
         };
-        let (stream, reply) = self.call(call, false, timeout).await?;
+        let (stream, reply) = self.call(call, timeout).await?;
         ensure!(matches!(reply, Reply::Stream), "unexpected remote reply");
         Ok(stream)
     }
@@ -2778,7 +2501,7 @@ impl Client {
             request: Box::new(request.clone()),
             user_verified,
         };
-        match self.call(call, false, timeout.max(HANDSHAKE)).await?.1 {
+        match self.call(call, timeout.max(HANDSHAKE)).await?.1 {
             Reply::App { reply } => Ok(reply),
             _ => bail!("unexpected remote reply"),
         }
@@ -2827,21 +2550,16 @@ impl Client {
     ) -> anyhow::Result<(RemoteStream, Reply)> {
         if self.legacy() || self.before_pack_app() || self.before_appointed() {
             return self
-                .call_at(stream.clone().call(gzip), legacy, false, HANDSHAKE)
+                .call_at(stream.clone().call(gzip), legacy, HANDSHAKE)
                 .await;
         }
         match self
-            .call_at(
-                stream.clone().call(gzip),
-                APPOINTED_READER,
-                false,
-                HANDSHAKE,
-            )
+            .call_at(stream.clone().call(gzip), APPOINTED_READER, HANDSHAKE)
             .await
         {
             Err(error) if error.is::<Closed>() => {
                 let result = self
-                    .call_at(stream.clone().call(gzip), legacy, false, HANDSHAKE)
+                    .call_at(stream.clone().call(gzip), legacy, HANDSHAKE)
                     .await;
                 if result.is_ok() {
                     self.mark_before_appointed();
@@ -2910,7 +2628,7 @@ impl Client {
     /// Open a transfer `call` (v10): the connection its bytes go on (a
     /// drop's) or come on (a read's), with the machine's first reply.
     async fn open_transfer(&self, call: Call) -> anyhow::Result<(RemoteStream, Reply)> {
-        match self.call(call, false, TRANSFER_HANDSHAKE).await {
+        match self.call(call, TRANSFER_HANDSHAKE).await {
             Ok((_, Reply::App { reply })) if !reply.ok => Err(Refused(
                 reply
                     .error
@@ -3005,7 +2723,7 @@ impl Client {
         } else {
             TRANSFER_HANDSHAKE
         };
-        match self.call(call, false, timeout).await {
+        match self.call(call, timeout).await {
             Ok((stream, Reply::Stream)) => Ok(stream),
             Ok(_) => bail!("unexpected remote reply"),
             Err(error) if error.is::<Closed>() => Err(Refused(
@@ -3162,7 +2880,6 @@ impl Client {
                     reads_appointed_requests: false,
                     reads_personal_requests: false,
                 },
-                false,
                 HANDSHAKE,
             )
             .await?;
@@ -3185,7 +2902,6 @@ impl Client {
                         reads_appointed_requests,
                         reads_personal_requests,
                     },
-                    false,
                     HANDSHAKE,
                 )
                 .await
@@ -3217,7 +2933,6 @@ impl Client {
                     reads_appointed_requests: false,
                     reads_personal_requests: false,
                 },
-                false,
                 HANDSHAKE,
             )
             .await
@@ -3230,112 +2945,6 @@ impl Client {
         ensure!(matches!(reply, Reply::Stream), "unexpected remote reply");
         self.proved(false);
         Ok((stream, false))
-    }
-
-    /// Legacy protocol used by isolated restricted-grant fixtures.
-    async fn enroll(&self, secret: &str, own: &str, device: Name) -> anyhow::Result<Device> {
-        let (mut stream, reply) = self
-            .call(
-                Call::Enroll {
-                    secret: secret.to_owned(),
-                    name: device.clone(),
-                },
-                true,
-                HANDSHAKE,
-            )
-            .await?;
-        let Reply::Compare {
-            device: proposed,
-            proof,
-        } = reply
-        else {
-            bail!("unexpected pairing reply")
-        };
-        let own = fingerprint(&URL_SAFE_NO_PAD.decode(own)?.into())?;
-        let host = fingerprint(&URL_SAFE_NO_PAD.decode(&self.host)?.into())?;
-        verify_enrollment_identity(&proposed, &own, &device)?;
-        let context = comparison_context(secret, self.at, &host, &proposed)?;
-        let expected = binding(stream.get_ref().get_ref().1.export_keying_material(
-            [0; 32],
-            b"EXPORTER-Senate-Pair-v4",
-            Some(&context),
-        )?);
-        verify_enrollment_proof(&proposed, &proof, &expected, now())?;
-        let reply =
-            tokio::time::timeout(OFFER_TTL, read_message::<Reply, _>(&mut stream, MAX_REPLY))
-                .await
-                .context("pairing expired")??;
-        let Reply::Enrolled { device } = reply else {
-            bail!("pairing was declined or expired")
-        };
-        ensure!(
-            device == proposed && !device.expired(now()),
-            "the enrollment grant does not match this device and connection"
-        );
-        // Before committing the local machine, verify that the enrolled
-        // key can actually authenticate on the operational endpoint.
-        self.list()
-            .await
-            .context("the paired endpoint did not accept the enrolled key")?;
-        Ok(device)
-    }
-
-    #[doc(hidden)]
-    pub async fn pair(
-        paths: &Paths,
-        machine_name: &Name,
-        device: Name,
-        code: &str,
-    ) -> anyhow::Result<Device> {
-        let offer = offer_code(code)?;
-        let isolated_test = test_root(paths)?.is_some();
-        ensure!(
-            isolated_test,
-            "Legacy pairing is only available in test fixtures"
-        );
-        ensure!(
-            !isolated_test || offer.at.ip().is_loopback(),
-            "remote test pairing must stay on loopback"
-        );
-        paths.ensure_home()?;
-        let dir = state_dir(paths);
-        create_private_dir(&dir)?;
-        create_private_dir(&dir.join("machines"))?;
-        let path = dir.join("machines").join(format!("{machine_name}.json"));
-        ensure!(!path.exists(), "machine name already paired");
-        let machine = Machine {
-            at: offer.at,
-            host: offer.host,
-            identity: Identity::create(&dir, new_key_kind(paths, isolated_test))?,
-        };
-        let result = async {
-            let client = Client {
-                at: machine.at,
-                host: machine.host.clone(),
-                config: tls::ClientTls::Ready(tls::client(&dir, &machine)?),
-                legacy: Arc::default(),
-                before_sleep: Arc::default(),
-                before_node: Arc::default(),
-                before_appointed: Arc::default(),
-                before_pack_app: Arc::default(),
-                fallbacks: Arc::default(),
-                reached: Arc::default(),
-                hint: None,
-                proven: Arc::default(),
-                stats: Arc::default(),
-                node_mux: Arc::default(),
-            };
-            let own = machine.identity.cert.clone();
-            let device = client.enroll(&offer.secret, &own, device).await?;
-            let _lock = lock_state(&dir)?;
-            save_new(&path, &machine)?;
-            Ok(device)
-        }
-        .await;
-        if result.is_err() {
-            machine.identity.remove(&dir);
-        }
-        result
     }
 }
 
@@ -3364,47 +2973,46 @@ impl Service {
         let mut _advertised = advertise();
         loop {
             tokio::select! {
-                biased;
-                _ = shutdown.changed() => break,
-                _ = authority_refresh.tick(), if !self.fixed_authority => match self.refresh_authority() {
-                    Ok(()) if listener.is_none() => {
-                        match TcpListener::bind(self.at).await {
-                            Ok(bound) => {
-                                listener = Some(bound);
-                                _advertised = advertise();
-                                tracing::info!("remote policy recovered; listening again");
+                            biased;
+                            _ = shutdown.changed() => break,
+                            _ = authority_refresh.tick(), if !self.fixed_authority => match self.refresh_authority() {
+                                Ok(()) if listener.is_none() => {
+                                    match TcpListener::bind(self.at).await {
+                                        Ok(bound) => {
+                                            listener = Some(bound);
+                                            _advertised = advertise();
+                                            tracing::info!("remote policy recovered; listening again");
+                                        }
+                                        Err(_) => self.deactivate(),
+                                    }
+                                }
+                                Ok(()) => {}
+                                Err(error) => {
+                                    self.deactivate();
+                                    _advertised = None;
+                                    if listener.take().is_some() {
+                                        tracing::warn!(%error, "remote listener paused; retrying remote policy");
+                                        connections.shutdown().await;
+                                    }
+                                }
+                            },
+                            _ = connections.join_next(), if !connections.is_empty() => {}
+                            _ = tokio::time::sleep_until(backoff.until()), if backoff.until() > tokio::time::Instant::now() => {}
+                            incoming = accept_remote(listener.as_ref()), if backoff.until() <= tokio::time::Instant::now() => {
+                                let Some((socket, peer)) = backoff.accepted(incoming) else { continue };
+            let joining = locked(&self.state).joining;
+                                let Some(admission) = limits.handshake(peer.ip(), joining) else { continue };
+                                let limits = limits.clone();
+                                let service = self.clone();
+                                let front = front.clone();
+                                let configs = configs.clone();
+                                connections.spawn(async move {
+                                    if service.connection((socket, peer), &front, configs, (&limits, admission)).await.is_err() {
+                                        tracing::debug!("remote connection rejected or ended with a transport error");
+                                    }
+                                });
                             }
-                            Err(_) => self.deactivate(),
                         }
-                    }
-                    Ok(()) => {}
-                    Err(error) => {
-                        self.deactivate();
-                        _advertised = None;
-                        if listener.take().is_some() {
-                            tracing::warn!(%error, "remote listener paused; retrying remote policy");
-                            connections.shutdown().await;
-                        }
-                    }
-                },
-                _ = connections.join_next(), if !connections.is_empty() => {}
-                _ = tokio::time::sleep_until(backoff.until()), if backoff.until() > tokio::time::Instant::now() => {}
-                incoming = accept_remote(listener.as_ref()), if backoff.until() <= tokio::time::Instant::now() => {
-                    let Some((socket, peer)) = backoff.accepted(incoming) else { continue };
-                    let active_offer = {let state=locked(&self.state);state.joining || state.offer.as_ref()
-                        .is_some_and(|offer| offer.active() && offer.candidate.is_none())};
-                    let Some(admission) = limits.handshake(peer.ip(), active_offer) else { continue };
-                    let limits = limits.clone();
-                    let service = self.clone();
-                    let front = front.clone();
-                    let configs = configs.clone();
-                    connections.spawn(async move {
-                        if service.connection((socket, peer), &front, configs, (&limits, admission)).await.is_err() {
-                            tracing::debug!("remote connection rejected or ended with a transport error");
-                        }
-                    });
-                }
-            }
         }
         connections.shutdown().await;
         Ok(())
@@ -3432,8 +3040,6 @@ impl Service {
             ensure!(!pairing_only || pairing, "reserved for enrollment");
             // Empty probes, unknown SNI and unsolicited enrollment must not
             // touch the host private key. Peer authentication still follows.
-            // Once loaded, let the authenticated enrollment path report
-            // expired or replayed offers through its normal protocol reply.
             let cold = !configs.ready();
             if pairing {
                 let mut state = locked(&self.state);
@@ -3443,14 +3049,8 @@ impl Service {
                         .retain(|t| t.elapsed() < Duration::from_secs(10));
                     ensure!(state.join_attempts.len() < 16, "Join rate limit");
                     state.join_attempts.push_back(std::time::Instant::now());
-                } else if cold {
-                    ensure!(
-                        state
-                            .offer
-                            .as_ref()
-                            .is_some_and(|o| o.active() && o.candidate.is_none()),
-                        "no active pairing"
-                    );
+                } else {
+                    bail!("Join disabled");
                 }
             } else if cold
                 && !locked(&self.state)
@@ -3529,41 +3129,7 @@ impl Service {
                 tokio::time::timeout(HANDSHAKE, send(&mut wire, &reply)).await??;
                 return Ok(());
             }
-            let Call::Enroll { secret, name } = request else {
-                bail!("enrollment connection only")
-            };
-            match self.enroll(id, &secret, name, peer, wire.get_ref().get_ref().1) {
-                Ok(PendingEnrollment {
-                    reply,
-                    deadline,
-                    accepted,
-                }) => {
-                    drop(admission);
-                    tokio::time::timeout(HANDSHAKE, send(&mut wire, &reply)).await??;
-                    tokio::select! {
-                        _ = offer_expired(deadline) => {}
-                        _ = wire.read_u8() => {}
-                        device = accepted => {
-                            if let Ok(device) = device {
-                                tokio::time::timeout(HANDSHAKE, send(&mut wire, &Reply::Enrolled { device })).await??;
-                            }
-                        }
-                    }
-                }
-                Err(error) => {
-                    tokio::time::timeout(
-                        HANDSHAKE,
-                        send(
-                            &mut wire,
-                            &Reply::Refused {
-                                message: error.to_string(),
-                            },
-                        ),
-                    )
-                    .await??;
-                }
-            }
-            return Ok(());
+            bail!("Join required");
         }
         let changes = self.changes.subscribe();
         let device = self.device(&id).context("device expired or revoked")?;
@@ -3662,7 +3228,7 @@ impl Service {
                 false,
                 verified_on_device(&device.scopes, user_verified),
             ),
-            Call::Join { .. } | Call::Enroll { .. } => bail!("enrollment endpoint required"),
+            Call::Join { .. } => bail!("enrollment endpoint required"),
             Call::App {
                 request,
                 user_verified,
@@ -4498,73 +4064,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn client_checks_identity_and_daemon_requires_the_exact_pending_grant() -> anyhow::Result<()> {
-        let device = Device {
-            id: "a".repeat(64),
-            name: "test-client".into(),
-            scopes: Scopes {
-                watch: true,
-                attach: false,
-                ..Default::default()
-            },
-            expires: Some(now() + 60),
-            deadline: now() + 30,
-        };
-        let name: Name = "test-client".parse()?;
-        verify_enrollment_identity(&device, &device.id, &name)?;
-        assert!(verify_enrollment_identity(&device, &"b".repeat(64), &name).is_err());
-        assert!(verify_enrollment_identity(&device, &device.id, &"other".parse()?).is_err());
-        let candidate = Candidate {
-            device: device.clone(),
-            peer: "127.0.0.1:4000".parse()?,
-            prepared: true,
-            accepted: oneshot::channel().0,
-        };
-        let mut devices = BTreeMap::from([(device.id.clone(), device.clone())]);
-        assert_eq!(
-            approved_candidate(&candidate, &devices),
-            Some(device.clone())
-        );
-        if let Some(altered) = devices.get_mut(&device.id) {
-            altered.scopes.attach = true;
-        }
-        assert_eq!(approved_candidate(&candidate, &devices), None);
-        Ok(())
-    }
-
-    #[test]
-    fn client_rejects_a_mismatched_tls_exporter_proof() -> anyhow::Result<()> {
-        let wall = now();
-        let device = Device {
-            id: "a".repeat(64),
-            name: "test-client".into(),
-            scopes: Scopes {
-                watch: true,
-                attach: false,
-                ..Default::default()
-            },
-            expires: Some(wall + 60),
-            deadline: wall + 30,
-        };
-        verify_enrollment_proof(&device, &"b".repeat(64), &"b".repeat(64), wall)?;
-        assert!(verify_enrollment_proof(&device, &"b".repeat(64), &"c".repeat(64), wall).is_err());
-        let context =
-            comparison_context("offer", "127.0.0.1:4000".parse()?, &"d".repeat(64), &device)?;
-        let mut altered = device;
-        altered.scopes.attach = true;
-        assert_ne!(
-            context,
-            comparison_context(
-                "offer",
-                "127.0.0.1:4000".parse()?,
-                &"d".repeat(64),
-                &altered
-            )?
-        );
-        Ok(())
-    }
-
-    #[test]
     fn release_configuration_cannot_use_the_test_environment() -> anyhow::Result<()> {
         let paths = Paths::new("/tmp/isolated");
         assert!(test_root_for(&paths, Some("/tmp/isolated".into()), false).is_err());
@@ -4811,7 +4310,7 @@ mod tests {
                 user_verified: false
             }
             .version(),
-            PAIRING
+            BASE_VERSION
         );
         assert_eq!(
             Call::NodeSessionFileRead {
@@ -4959,29 +4458,6 @@ mod tests {
             .err()
             .expect("closed");
         assert!(error.is::<Closed>());
-    }
-
-    #[test]
-    fn pairing_links_and_bare_codes_read_the_same() -> anyhow::Result<()> {
-        let code = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&OfferCode {
-            v: PAIRING,
-            at: "192.168.1.5:9443".parse()?,
-            host: URL_SAFE_NO_PAD.encode(
-                rcgen::generate_simple_self_signed(vec![tls::HOST.into()])?
-                    .cert
-                    .der(),
-            ),
-            secret: "s".into(),
-        })?);
-        let bare = inspect_pairing_code(&code)?;
-        assert_eq!(
-            inspect_pairing_code(&format!("{PAIRING_LINK}{code}\n"))?,
-            bare
-        );
-        assert_eq!(bare.at, "192.168.1.5:9443".parse()?);
-        assert_eq!(bare.host_pin.len(), 64);
-        assert!(inspect_pairing_code("senate://pair?code=%%%").is_err());
-        Ok(())
     }
 
     #[test]
@@ -5210,13 +4686,8 @@ mod key_store_tests {
 
     impl Home {
         /// The person runs `senate setup remote key-store <store>`.
-        fn administrator_chooses(&self, store: &str) -> anyhow::Result<()> {
-            authority::test_authorize(
-                authority::Store::isolated(self.tmp.path()),
-                &["key-store".into(), store.into()],
-                store,
-            )?;
-            Ok(())
+        fn choose_store(&self, store: &str) -> anyhow::Result<()> {
+            authority::Store::isolated(self.tmp.path()).set_files(store == "file")
         }
 
         fn move_keys(&self, kind: Kind) -> anyhow::Result<KeyStoreReport> {
@@ -5266,7 +4737,7 @@ mod key_store_tests {
     type Key = (String, Vec<u8>);
 
     /// The host key and one paired machine, both in the Keychain, in the
-    /// persisted form of c48ff84a; files chosen by the administrator.
+    /// persisted form of c48ff84a; files chosen by the user.
     fn old_home() -> anyhow::Result<(Home, [Key; 2])> {
         let home = home()?;
         let (host, host_id, host_secret) = old_identity()?;
@@ -5282,7 +4753,7 @@ mod key_store_tests {
             }),
         )?;
         if MAC {
-            home.administrator_chooses("file")?;
+            home.choose_store("file")?;
         }
         Ok((home, [(host_id, host_secret), (device_id, device_secret)]))
     }
@@ -5308,7 +4779,7 @@ mod key_store_tests {
     }
 
     #[test]
-    fn only_the_administrator_store_makes_new_keys_files() -> anyhow::Result<()> {
+    fn only_the_profile_makes_new_keys_files() -> anyhow::Result<()> {
         let home = home()?;
         let default = if MAC { Kind::Keychain } else { Kind::File };
         assert_eq!(chosen_kind(&home.authority), (default, Choice::Default));
@@ -5316,9 +4787,9 @@ mod key_store_tests {
         std::fs::write(home.dir.join("key-store.json"), b"\"file\"")?;
         assert_eq!(chosen_kind(&home.authority).0, default);
         if MAC {
-            home.administrator_chooses("file")?;
+            home.choose_store("file")?;
             assert_eq!(chosen_kind(&home.authority), (Kind::File, Choice::Files));
-            // An unreadable administrator store means the Keychain.
+            // An unreadable user profile means the Keychain.
             let store = authority::Store::isolated(home.tmp.path());
             let profile = store
                 .dir()
@@ -5364,7 +4835,7 @@ mod key_store_tests {
     }
 
     #[test]
-    fn moving_to_files_waits_for_the_administrator() -> anyhow::Result<()> {
+    fn moving_to_files_requires_the_file_preference() -> anyhow::Result<()> {
         if !MAC {
             return Ok(());
         }
@@ -5373,10 +4844,10 @@ mod key_store_tests {
         save_new(&home.dir.join("host.json"), &host)?;
         let before = snapshot(&home.dir)?;
         let report = home.move_keys(Kind::File)?;
-        assert!(report.needs_administrator && report.moved.is_empty());
+        assert!(report.preference_changed && report.moved.is_empty());
         assert_eq!(snapshot(&home.dir)?, before);
         assert_eq!(keychain::calls(&host_id), 0, "nothing was read");
-        home.administrator_chooses("file")?;
+        home.choose_store("file")?;
         assert_eq!(home.move_keys(Kind::File)?.moved, ["host key"]);
         Ok(())
     }
@@ -5650,8 +5121,8 @@ mod key_store_tests {
         }
         let (home, [(host_id, host_secret), (device_id, device_secret)]) = old_home()?;
         home.move_keys(Kind::File)?;
-        assert!(home.move_keys(Kind::Keychain)?.needs_administrator);
-        home.administrator_chooses("keychain")?;
+        assert!(home.move_keys(Kind::Keychain)?.preference_changed);
+        home.choose_store("keychain")?;
         let report = home.move_keys(Kind::Keychain)?;
         assert_eq!(report.moved.len(), 2);
         let host: Identity = read(&home.dir.join("host.json"))?;

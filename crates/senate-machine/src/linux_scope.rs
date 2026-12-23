@@ -29,7 +29,7 @@ pub(crate) fn available() -> bool {
             || !Path::new("/sys/fs/cgroup/cgroup.controllers").is_file()
             || !root_controls(Path::new("/sys/fs/cgroup/cgroup.procs"))
             || (Path::new(ROOT).exists() && !root_controls(&Path::new(ROOT).join("cgroup.procs")))
-            || crate::remote::authority::check_install_location().is_err()
+            || check_install_location().is_err()
             || !std::fs::symlink_metadata(HELPER).is_ok_and(|meta| {
                 meta.is_file() && meta.uid() == 0 && meta.mode() & 0o7777 == 0o4755
             })
@@ -147,9 +147,9 @@ pub fn install(source: Option<&Path>, expected: &str) -> anyhow::Result<()> {
         hex::encode(Sha256::digest(&bytes)) == expected.to_ascii_lowercase(),
         "Helper checksum differs"
     );
-    crate::remote::authority::check_install_location()?;
+    check_install_location()?;
     std::fs::create_dir_all("/usr/local/libexec")?;
-    crate::remote::authority::check_install_location()?;
+    check_install_location()?;
     std::fs::create_dir_all(ROOT)?;
     let scope = std::fs::symlink_metadata(ROOT)?;
     ensure!(
@@ -169,4 +169,16 @@ pub fn install(source: Option<&Path>, expected: &str) -> anyhow::Result<()> {
     File::open(parent)?.sync_all()?;
     println!("Installed the root-owned Senate cgroup launcher at {HELPER}");
     Ok(())
+}
+
+fn check_install_location() -> anyhow::Result<()> {
+    let prefix = Path::new("/usr/local/libexec");
+    crate::remote::authority::verify_system_chain(
+        if prefix.exists() {
+            prefix
+        } else {
+            Path::new("/usr/local")
+        },
+        true,
+    )
 }

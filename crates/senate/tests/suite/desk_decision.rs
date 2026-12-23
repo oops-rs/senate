@@ -407,24 +407,6 @@ async fn hosted_session_caller_is_refused_for_speaker_and_prompt_free_requests()
             decision: senate_bridge::approvals::Decision::Allow,
             notice: None,
         },
-        Request::RemoteControl {
-            command: senate_bridge::remote::Control::PrepareEnable {
-                listen: "127.0.0.1:9000".parse().unwrap(),
-            },
-        },
-        Request::RemoteControl {
-            command: senate_bridge::remote::Control::Pair {
-                scopes: senate_bridge::remote::Scopes {
-                    watch: true,
-                    attach: false,
-                    ..Default::default()
-                },
-                valid_secs: Some(60),
-            },
-        },
-        Request::RemoteControl {
-            command: senate_bridge::remote::Control::PrepareEnroll,
-        },
         Request::ObserveAdmin {
             command: AdminRequest::Create {
                 grant: CreateGrant {

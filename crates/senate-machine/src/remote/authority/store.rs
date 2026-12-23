@@ -8,16 +8,11 @@ use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, bail, ensure};
-use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-use serde::{Deserialize, Serialize, de::DeserializeOwned};
-use sha2::{Digest, Sha256};
-use subtle::ConstantTimeEq;
+use serde::{Deserialize, Serialize};
 
 pub const SYSTEM_DIR: &str = "/etc/senate/remote";
 const VERSION: u8 = 3;
-pub const REQUEST_LIMIT: usize = 2048;
 pub const MAX_VALID_SECS: u64 = 30 * 86400;
-pub const OFFER_SECONDS: u64 = 120;
 
 fn now() -> i64 {
     std::time::SystemTime::now()
@@ -110,7 +105,6 @@ pub struct Device {
     pub scopes: Scopes,
     /// When the grant ends, Unix seconds. `None` (left out on the wire and
     /// in the store) is a permanent grant: it lasts until it is revoked.
-    /// The approval digest binds which of the two it is.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expires: Option<i64>,
     pub deadline: i64,
@@ -146,8 +140,6 @@ impl Device {
 }
 
 const STORE_LIMIT: u64 = 128 * 1024;
-const MAX_ATTEMPTS: u8 = 3;
-const FAILURE_LIMIT: usize = 128;
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -161,49 +153,6 @@ pub struct Listener {
 pub struct Policy {
     pub revision: u64,
     pub listener: Listener,
-}
-
-#[derive(Clone, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct Enrollment {
-    pub policy: Policy,
-    pub device: Device,
-}
-
-#[derive(Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-struct Request<T> {
-    version: u8,
-    request: T,
-}
-
-pub fn encode<T: Serialize>(request: T) -> anyhow::Result<String> {
-    Ok(URL_SAFE_NO_PAD.encode(serde_json::to_vec(&Request {
-        version: VERSION,
-        request,
-    })?))
-}
-
-fn decode<T: DeserializeOwned>(input: &str) -> anyhow::Result<T> {
-    ensure!(
-        input.len() <= REQUEST_LIMIT,
-        "oversized authorization request"
-    );
-    let value: Request<T> = serde_json::from_slice(&URL_SAFE_NO_PAD.decode(input)?)
-        .map_err(|_| anyhow::anyhow!("invalid authorization request"))?;
-    ensure!(
-        value.version == VERSION,
-        "unsupported authorization request version"
-    );
-    Ok(value.request)
-}
-
-#[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-struct FailedConfirmation {
-    device: String,
-    attempts: u8,
-    last_attempt: i64,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -227,12 +176,12 @@ pub struct Profile {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     kinds: BTreeMap<String, Kind>,
 
-    #[serde(default)]
-    failures: BTreeMap<String, FailedConfirmation>,
+    #[serde(default, rename = "failures", skip_serializing)]
+    _legacy_failures: Option<serde::de::IgnoredAny>,
     #[serde(default)]
     pub history: Vec<History>,
-    #[serde(default)]
-    approved: BTreeMap<String, i64>,
+    #[serde(default, rename = "approved", skip_serializing)]
+    _legacy_approved: Option<serde::de::IgnoredAny>,
     #[serde(default)]
     revoked: BTreeMap<String, i64>,
     /// The person chose (`key-store file`) to keep this user's new remote
@@ -252,9 +201,9 @@ impl Default for Profile {
             devices: BTreeMap::new(),
             join_key: None,
             kinds: BTreeMap::new(),
-            failures: BTreeMap::new(),
+            _legacy_failures: None,
+            _legacy_approved: None,
             history: Vec::new(),
-            approved: BTreeMap::new(),
             revoked: BTreeMap::new(),
             keys_in_files: false,
         }
@@ -515,6 +464,8 @@ impl Store {
         let mut profile = self.read_at(&dir)?;
         let previous = profile.devices.clone();
         let output = change(&mut profile)?;
+        let wall = now();
+        profile.revoked.retain(|_, expiry| *expiry > wall);
         profile.validate(self.is_isolated())?;
         self.persist(&dir, &profile)?;
         if let Some(dir) = &self.audit_dir {
@@ -665,43 +616,16 @@ impl Store {
         })
     }
 
-    fn transaction(&self, command: Command, tty: &mut impl Terminal) -> anyhow::Result<()> {
-        let previous = self.read()?;
-        let _ = previous
-            .clone()
-            .apply(&command, self.is_isolated(), now())?;
-        let approved = authorize(&command, &previous, tty)?;
-        if !approved && !matches!(command, Command::Enroll(_)) {
-            bail!("authorization cancelled");
-        }
-        let (dir, _lock) = self.lock_profile()?;
-        let current = self.read_at(&dir)?;
+    pub(in crate::remote) fn fixture_grant(&self, device: Device) -> anyhow::Result<()> {
         ensure!(
-            !approved || current.generation == previous.generation,
-            "authorization changed; prepare the request again"
+            cfg!(debug_assertions) && self.is_isolated(),
+            "isolated fixture required"
         );
-        // Expiry and attempt budgets are rechecked after the terminal interaction.
-        let updated = if let (false, Command::Enroll(enrollment)) = (approved, &command) {
-            current.failed_confirmation(enrollment, now())?
-        } else {
-            current.apply(&command, self.is_isolated(), now())?
-        };
-        self.persist(&dir, &updated)?;
-        if matches!(command, Command::Enable(_)) {
-            let legacy = dir.join(format!("{}.json", self.uid));
-            if fs::symlink_metadata(&legacy)
-                .is_ok_and(|meta| verify_node(&meta, &legacy, self.owner, false).is_ok())
-                && let Err(error) = fs::remove_file(legacy)
-            {
-                writeln!(tty, "Could not remove the old profile: {error}").ok();
-            }
-        }
-        ensure!(
-            approved,
-            "comparison did not match; confirmation denied and recorded"
-        );
-        writeln!(tty, "Remote authorization updated.")?;
-        Ok(())
+        self.update(|profile| {
+            profile.event("enroll", device.id.clone())?;
+            profile.devices.insert(device.id.clone(), device);
+            Ok(())
+        })
     }
 }
 
@@ -737,7 +661,7 @@ fn verify_node(meta: &fs::Metadata, path: &Path, uid: u32, directory: bool) -> a
     os::verify_private(meta, path, uid)
 }
 
-fn verify_system_chain(path: &Path, directory: bool) -> anyhow::Result<()> {
+pub(crate) fn verify_system_chain(path: &Path, directory: bool) -> anyhow::Result<()> {
     ensure!(path.is_absolute(), "remote authority path must be absolute");
     verify_node(&fs::symlink_metadata(path)?, path, 0, directory)?;
     for parent in path.ancestors().skip(1) {
@@ -822,81 +746,7 @@ impl Profile {
                 && canonical_name(&entry.name).is_ok()),
             "invalid protected device grant"
         );
-        ensure!(
-            self.failures.len() <= FAILURE_LIMIT
-                && self.failures.iter().all(|(binding, failed)| pin(binding)
-                    && pin(&failed.device)
-                    && (1..=MAX_ATTEMPTS).contains(&failed.attempts)),
-            "invalid administrator confirmation audit"
-        );
         Ok(())
-    }
-
-    fn apply(mut self, command: &Command, isolated: bool, wall: i64) -> anyhow::Result<Self> {
-        self.generation = self
-            .generation
-            .checked_add(1)
-            .context("authorization generation exhausted")?;
-        self.approved.retain(|_, expiry| *expiry > wall);
-        self.revoked.retain(|_, expiry| *expiry > wall);
-        let (action, subject) = match command {
-            Command::Enable(listener) => {
-                ensure!(
-                    listener_ok(listener, isolated),
-                    "listener needs an exact unicast address, nonzero port and host pin"
-                );
-                self.devices.clear();
-                self.policy = Some(Policy {
-                    revision: self.generation,
-                    listener: listener.clone(),
-                });
-                ("enable", format!("{} {}", listener.at, listener.host_pin))
-            }
-            Command::Disable => {
-                ensure!(self.policy.is_some(), "remote listener already disabled");
-                self.policy = None;
-                self.devices.clear();
-                ("disable", String::new())
-            }
-            Command::Enroll(enrollment) => {
-                self.check_enrollment(enrollment, wall)?;
-                let device = &enrollment.device;
-                self.devices.retain(|_, device| !device.expired(wall));
-                ensure!(
-                    !self.devices.contains_key(&device.id),
-                    "device is already enrolled"
-                );
-                let approval = hex::encode(digest(&enrollment.policy.listener.host_pin, device)?);
-                ensure!(
-                    !self.approved.contains_key(&approval),
-                    "approval was already used"
-                );
-                // An approval is replayable only until its offer's deadline;
-                // an expiring grant keeps it until the grant ends, as before.
-                self.approved
-                    .insert(approval, device.expires.unwrap_or(device.deadline));
-                self.devices.insert(device.id.clone(), device.clone());
-                ("enroll", device.id.clone())
-            }
-            Command::KeyStore { files } => {
-                ensure!(
-                    self.keys_in_files != *files,
-                    "remote keys already go to {}",
-                    if *files { "files" } else { "the Keychain" }
-                );
-                self.keys_in_files = *files;
-                ("key_store", if *files { "file" } else { "keychain" }.into())
-            }
-            Command::Revoke(id) => {
-                let device = self.devices.remove(id).context("unknown device")?;
-                // A revoked permanent key stays refused for good.
-                self.revoked
-                    .insert(id.clone(), device.expires.unwrap_or(i64::MAX));
-                ("revoke", id.clone())
-            }
-        };
-        self.record_history(wall, action, subject);
-        Ok(self)
     }
 
     fn record_history(&mut self, at: i64, action: &str, subject: String) {
@@ -911,336 +761,12 @@ impl Profile {
         });
     }
 
-    fn check_enrollment(&self, enrollment: &Enrollment, wall: i64) -> anyhow::Result<()> {
-        let device = &enrollment.device;
-        ensure!(
-            self.policy.as_ref() == Some(&enrollment.policy),
-            "listener policy changed"
-        );
-        ensure!(
-            device.deadline > wall && device.deadline <= wall + OFFER_SECONDS as i64,
-            "authorization request expired or out of bounds"
-        );
-        ensure!(
-            pin(&device.id) && device.live(wall),
-            "invalid device authorization"
-        );
-        ensure!(
-            !self
-                .revoked
-                .get(&device.id)
-                .is_some_and(|expiry| *expiry > wall),
-            "device was revoked; pair with a new key"
-        );
-        let attempt_key = hex::encode(digest(&enrollment.policy.listener.host_pin, device)?);
-        ensure!(
-            !self
-                .failures
-                .get(&attempt_key)
-                .is_some_and(|failed| failed.attempts >= MAX_ATTEMPTS),
-            "too many incorrect confirmations; start a new pairing"
-        );
-        Ok(())
-    }
-
-    fn failed_confirmation(mut self, enrollment: &Enrollment, wall: i64) -> anyhow::Result<Self> {
-        self.check_enrollment(enrollment, wall)?;
-        self.failures
-            .retain(|_, failed| failed.last_attempt.saturating_add(86400) > wall);
-        let device = &enrollment.device;
-        let attempt_key = hex::encode(digest(&enrollment.policy.listener.host_pin, device)?);
-        ensure!(
-            self.failures.contains_key(&attempt_key) || self.failures.len() < FAILURE_LIMIT,
-            "remote confirmation audit is full"
-        );
-        let failure = self
-            .failures
-            .entry(attempt_key)
-            .or_insert_with(|| FailedConfirmation {
-                device: device.id.clone(),
-                attempts: 0,
-                last_attempt: wall,
-            });
-        failure.attempts += 1;
-        failure.last_attempt = wall;
-        self.generation = self
-            .generation
-            .checked_add(1)
-            .context("authorization generation exhausted")?;
-        self.record_history(wall, "enrollment_rejected", device.id.clone());
-        Ok(self)
-    }
-
     pub fn live_devices(self, wall: i64) -> BTreeMap<String, Device> {
         self.devices
             .into_iter()
             .filter(|(_, d)| d.live(wall))
             .collect()
     }
-}
-
-enum Command {
-    Enable(Listener),
-    Disable,
-    Enroll(Enrollment),
-    Revoke(String),
-    /// Where this user's new remote TLS keys go: private files, or the
-    /// macOS Keychain.
-    KeyStore {
-        files: bool,
-    },
-}
-
-fn parse(args: impl IntoIterator<Item = String>) -> anyhow::Result<Command> {
-    let mut args = args.into_iter();
-    let command = match (args.next().as_deref(), args.next(), args.next()) {
-        (Some("enable"), Some(request), None) => Command::Enable(decode(&request)?),
-        (Some("disable"), None, None) => Command::Disable,
-        (Some("enroll"), Some(request), None) => Command::Enroll(decode(&request)?),
-        (Some("revoke"), Some(id), None) if pin(&id) => Command::Revoke(id),
-        (Some("key-store"), Some(store), None) if store == "file" || store == "keychain" => {
-            Command::KeyStore {
-                files: store == "file",
-            }
-        }
-        _ => bail!(
-            "fixture: enable REQUEST | disable | enroll REQUEST | revoke DEVICE-SPKI | key-store file|keychain"
-        ),
-    };
-    Ok(command)
-}
-
-fn reach(ip: IpAddr) -> &'static str {
-    match ip.to_canonical() {
-        ip if ip.is_loopback() => "loopback",
-        IpAddr::V4(ip) if ip.is_link_local() => "link-local",
-        IpAddr::V6(ip) if ip.is_unicast_link_local() => "link-local",
-        IpAddr::V4(ip) if ip.is_private() => "private",
-        IpAddr::V6(ip) if ip.is_unique_local() => "private",
-        _ => "public or otherwise routable",
-    }
-}
-
-/// Full digest of the exact authorization fields. Neither TLS exporter
-/// material nor any unprivileged request nonce is an input. An expiring
-/// grant hashes as it always has (older devices compute the same code); a
-/// permanent one under its own domain tag and with no expiry, so no expiry
-/// time can stand for "never" or the other way round.
-pub fn digest(host_pin: &str, device: &Device) -> anyhow::Result<[u8; 32]> {
-    let name = canonical_name(&device.name)?;
-    ensure!(
-        pin(host_pin) && pin(&device.id),
-        "invalid enrollment public-key pin"
-    );
-    let mut digest = Sha256::new();
-    digest.update(match device.expires {
-        Some(_) => &b"senate-remote-approval-v2\0"[..],
-        None => &b"senate-remote-approval-v3-permanent\0"[..],
-    });
-    digest.update(hex::decode(host_pin)?);
-    digest.update(hex::decode(&device.id)?);
-    digest.update((name.len() as u16).to_be_bytes());
-    digest.update(name.as_bytes());
-    digest.update([device.scopes.bits()]);
-    if let Some(expires) = device.expires {
-        digest.update(expires.to_be_bytes());
-    }
-    digest.update(device.deadline.to_be_bytes());
-    Ok(digest.finalize().into())
-}
-
-const CROCKFORD: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
-
-pub fn comparison(host_pin: &str, device: &Device) -> anyhow::Result<String> {
-    let digest = digest(host_pin, device)?;
-    let mut code = String::with_capacity(20);
-    for group in 0..20 {
-        let bit = group * 5;
-        let word = u16::from_be_bytes([digest[bit / 8], digest[bit / 8 + 1]]);
-        let value = (word >> (11 - bit % 8)) & 31;
-        code.push(char::from(CROCKFORD[usize::from(value)]));
-    }
-    Ok(code)
-}
-
-pub fn grouped(code: &str) -> String {
-    code.chars()
-        .enumerate()
-        .flat_map(|(index, ch)| {
-            [((index > 0) && (index % 4 == 0)).then_some('-'), Some(ch)]
-                .into_iter()
-                .flatten()
-        })
-        .collect()
-}
-
-fn normalize(value: &str) -> Option<[u8; 20]> {
-    let mut result = [0; 20];
-    let mut at = 0;
-    for byte in value.bytes() {
-        let byte = match byte.to_ascii_uppercase() {
-            b' ' | b'-' | b'\n' | b'\r' => continue,
-            b'I' | b'L' => b'1',
-            b'O' => b'0',
-            other if CROCKFORD.contains(&other) => other,
-            _ => return None,
-        };
-        *result.get_mut(at)? = byte;
-        at += 1;
-    }
-    (at == result.len()).then_some(result)
-}
-
-trait Terminal: Write {
-    fn answer(&mut self) -> io::Result<String>;
-}
-
-fn authorize(
-    command: &Command,
-    profile: &Profile,
-    tty: &mut impl Terminal,
-) -> anyhow::Result<bool> {
-    let expected = match command {
-        Command::Enable(listener) => {
-            let address = listener.at.to_string();
-            let risk = reach(listener.at.ip());
-            writeln!(
-                tty,
-                "Enable {address} ({risk}), host SPKI {}. This replaces existing grants.",
-                listener.host_pin
-            )?;
-            if risk == "public or otherwise routable" {
-                writeln!(tty, "Type the exact listen address to authorize:")?;
-                address
-            } else {
-                "enable".into()
-            }
-        }
-        Command::Disable => {
-            let listener = &profile
-                .policy
-                .as_ref()
-                .context("no remote listener")?
-                .listener;
-            writeln!(
-                tty,
-                "Disable {} (host SPKI {}) and remove its device grants.",
-                listener.at, listener.host_pin
-            )?;
-            "disable".into()
-        }
-        Command::Enroll(request) => {
-            let device = &request.device;
-            if let Some(expires) = device.expires {
-                chrono::DateTime::from_timestamp(expires, 0).context("invalid grant expiry")?;
-            }
-            let expiry = device.expiry_text();
-            let code = comparison(&request.policy.listener.host_pin, device)?;
-            writeln!(
-                tty,
-                "Host {} (SPKI {}), device {} (SPKI {}).",
-                request.policy.listener.at,
-                &request.policy.listener.host_pin[..16],
-                device.name,
-                &device.id[..16]
-            )?;
-            writeln!(
-                tty,
-                "Scopes: {}. Expires {expiry}.",
-                device.scopes.describe()
-            )?;
-            if device.expires.is_none() {
-                writeln!(
-                    tty,
-                    "This is a permanent machine grant: it never expires. Revoke it with `senate setup remote revoke {}`.",
-                    device.id
-                )?;
-            }
-            writeln!(
-                tty,
-                "Type the comparison code read from your own client device:"
-            )?;
-            code
-        }
-        Command::Revoke(id) => {
-            let device = profile.devices.get(id).context("unknown device")?;
-            writeln!(tty, "Revoke {} (SPKI {}).", device.name, device.id)?;
-            "revoke".into()
-        }
-        Command::KeyStore { files: true } => {
-            writeln!(
-                tty,
-                "Keep this user's new remote TLS private keys in unencrypted files in its Senate home instead of the macOS Keychain. Any process running as this user, its coding agents included, can read them."
-            )?;
-            "file".into()
-        }
-        Command::KeyStore { files: false } => {
-            writeln!(
-                tty,
-                "Keep this user's new remote TLS private keys in the macOS Keychain."
-            )?;
-            "keychain".into()
-        }
-    };
-    if !matches!(command, Command::Enroll(_)) {
-        writeln!(tty, "Type {expected} to authorize:")?;
-    }
-    tty.flush()?;
-    let answer = tty.answer()?;
-    ensure!(!answer.trim().is_empty(), "authorization cancelled");
-    if matches!(command, Command::Enroll(_)) {
-        Ok(normalize(&answer)
-            .is_some_and(|answer| bool::from(answer.as_slice().ct_eq(expected.as_bytes()))))
-    } else {
-        Ok(bool::from(
-            answer.trim().as_bytes().ct_eq(expected.as_bytes()),
-        ))
-    }
-}
-
-pub fn check_install_location() -> anyhow::Result<()> {
-    let prefix = Path::new("/usr/local/libexec");
-    if prefix.exists() {
-        verify_system_chain(prefix, true)
-    } else {
-        verify_system_chain(Path::new("/usr/local"), true)
-    }
-}
-
-#[doc(hidden)]
-pub fn test_authorize(store: Store, args: &[String], answer: &str) -> anyhow::Result<String> {
-    ensure!(
-        cfg!(debug_assertions) && store.is_isolated(),
-        "test authority is available only in an isolated debug build"
-    );
-    authorize_with_answer(store, args, answer)
-}
-
-fn authorize_with_answer(store: Store, args: &[String], answer: &str) -> anyhow::Result<String> {
-    struct Console {
-        answer: String,
-        output: Vec<u8>,
-    }
-    impl Write for Console {
-        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-            self.output.write(bytes)
-        }
-
-        fn flush(&mut self) -> io::Result<()> {
-            Ok(())
-        }
-    }
-    impl Terminal for Console {
-        fn answer(&mut self) -> io::Result<String> {
-            Ok(std::mem::take(&mut self.answer))
-        }
-    }
-    let mut console = Console {
-        answer: answer.into(),
-        output: Vec::new(),
-    };
-    store.transaction(parse(args.iter().cloned())?, &mut console)?;
-    Ok(String::from_utf8(console.output)?)
 }
 
 /// Opening the store's files: never through a link, never blocking on a
@@ -1679,7 +1205,7 @@ mod os {
 }
 
 /// Without ownership checks every check fails closed, so no remote
-/// device is ever authorized and the administrator command refuses to run.
+/// device is ever authorized and setup refuses to run.
 #[cfg(all(not(unix), not(windows)))]
 mod os {
     use std::fs::{self, DirBuilder, File, OpenOptions};
@@ -1731,7 +1257,7 @@ mod tests {
     }
 
     #[test]
-    fn app_scopes_are_optional_on_the_wire_and_bound_by_the_digest() -> anyhow::Result<()> {
+    fn app_scopes_are_optional_on_the_wire() -> anyhow::Result<()> {
         // A grant written before the app scopes still parses, and one
         // without them is written the old way.
         let old: Scopes = serde_json::from_str(r#"{"watch":true,"attach":false}"#)?;
@@ -1752,22 +1278,11 @@ mod tests {
         assert_eq!(app.bits(), 0b10101);
         assert!(app.describe().contains("app_speaker=true"));
         assert!(!old.describe().contains("app_"));
-        let device = |scopes| Device {
-            id: "a".repeat(64),
-            name: "phone".into(),
-            scopes,
-            expires: Some(10),
-            deadline: 5,
-        };
-        let host = "b".repeat(64);
-        assert_ne!(digest(&host, &device(old))?, digest(&host, &device(app))?);
         Ok(())
     }
-
     #[test]
-    fn the_node_scope_leaves_older_grants_unchanged_and_is_bound_by_the_digest()
-    -> anyhow::Result<()> {
-        // Without the node scope a grant reads, writes and hashes as it
+    fn the_node_scope_leaves_older_grants_unchanged() -> anyhow::Result<()> {
+        // Without the node scope a grant reads and writes as it
         // did before the scope existed.
         let old: Scopes = serde_json::from_str(r#"{"watch":true,"attach":true,"app_read":true}"#)?;
         assert!(!old.node);
@@ -1783,94 +1298,8 @@ mod tests {
         assert!(node.describe().ends_with(", node=true"));
         let parsed: Scopes = serde_json::from_str(&serde_json::to_string(&node)?)?;
         assert_eq!(parsed, node);
-        // The pinned vector of an expiring watch grant is unchanged.
-        let host = "a".repeat(64);
-        let device = |scopes| Device {
-            id: "b".repeat(64),
-            name: "test-client".into(),
-            scopes,
-            expires: Some(1_750_000_000),
-            deadline: 1_749_999_990,
-        };
-        let watch = Scopes {
-            watch: true,
-            ..Default::default()
-        };
-        assert_eq!(
-            hex::encode(digest(&host, &device(watch))?),
-            "f8fff8a1ce406e4ddd87074cba7f8abfd221bd040baeea25441ed2df1c1c923d"
-        );
-        let watch_node = Scopes {
-            node: true,
-            ..watch
-        };
-        assert_ne!(
-            digest(&host, &device(watch))?,
-            digest(&host, &device(watch_node))?
-        );
-        assert_ne!(
-            comparison(&host, &device(watch))?,
-            comparison(&host, &device(watch_node))?
-        );
-        // A permanent node grant differs from an expiring one too.
-        let mut permanent = device(watch_node);
-        permanent.expires = None;
-        assert_ne!(
-            digest(&host, &permanent)?,
-            digest(&host, &device(watch_node))?
-        );
         Ok(())
     }
-
-    #[test]
-    fn approval_digest_vector_and_normalization() -> anyhow::Result<()> {
-        let host = "a".repeat(64);
-        let mut device = Device {
-            id: "b".repeat(64),
-
-            name: "test-client".into(),
-            scopes: Scopes {
-                watch: true,
-                attach: false,
-                ..Default::default()
-            },
-            expires: Some(1_750_000_000),
-            deadline: 1_749_999_990,
-        };
-        assert_eq!(
-            hex::encode(digest(&host, &device)?),
-            "f8fff8a1ce406e4ddd87074cba7f8abfd221bd040baeea25441ed2df1c1c923d"
-        );
-        let code = comparison(&host, &device)?;
-        assert_eq!(code, "Z3ZZH8EE81Q4VQC70X6B");
-        assert_eq!(
-            normalize(&grouped(&code).to_ascii_lowercase())
-                .as_ref()
-                .map(|s| s.as_slice()),
-            Some(code.as_bytes())
-        );
-        assert_eq!(
-            normalize("oiLl- 2345-6789-ABCD-EFGH"),
-            Some(*b"011123456789ABCDEFGH")
-        );
-        assert!(normalize("1234").is_none());
-        assert!(normalize("12💥34").is_none());
-        device.scopes.attach = true;
-        assert_ne!(comparison(&host, &device)?, code);
-        device.scopes.attach = false;
-        device.expires = Some(1_750_000_001);
-        assert_ne!(comparison(&host, &device)?, code);
-        device.expires = Some(1_750_000_000);
-        device.deadline += 1;
-        assert_ne!(comparison(&host, &device)?, code);
-        device.deadline -= 1;
-        device.name.push_str("-other");
-        assert_ne!(comparison(&host, &device)?, code);
-        assert!(canonical_name("bad\u{202e}name").is_err());
-        assert!(unsafe_display('\u{2067}'));
-        Ok(())
-    }
-
     #[cfg(all(not(unix), not(windows)))]
     #[test]
     fn remote_authority_fails_closed_without_unix_or_windows_ownership() -> anyhow::Result<()> {
@@ -1879,7 +1308,6 @@ mod tests {
         assert!(store.directory(true).is_err());
         assert!(store.read().is_err());
 
-        assert!(run().is_err());
         Ok(())
     }
 
@@ -1902,46 +1330,18 @@ mod tests {
     }
 
     #[test]
-    fn only_the_typed_word_records_where_remote_keys_go() -> anyhow::Result<()> {
-        let root = tempfile::tempdir()?;
-        let store = Store::isolated(root.path());
-        let file = ["key-store".into(), "file".into()];
-        let keychain = ["key-store".into(), "keychain".into()];
-        assert!(!store.read()?.keys_in_files);
-        assert!(test_authorize(store.clone(), &file, "keychain").is_err());
-        assert!(!store.read()?.keys_in_files);
-
-        let said = test_authorize(store.clone(), &file, "file")?;
-        assert!(
-            said.contains("unencrypted") && said.contains("coding agents"),
-            "{said}"
-        );
-        let profile = store.read()?;
-        assert!(profile.keys_in_files);
-        let last = profile.history.last().context("history")?;
-        assert_eq!(
-            (last.action.as_str(), last.subject.as_str()),
-            ("key_store", "file")
-        );
-        assert!(test_authorize(store.clone(), &file, "file").is_err());
-
-        test_authorize(store.clone(), &keychain, "keychain")?;
-        assert!(!store.read()?.keys_in_files);
-        assert!(parse(["key-store".into(), "plain".into()]).is_err());
-        Ok(())
-    }
-
-    #[test]
     fn a_profile_without_the_key_store_choice_keeps_its_form() -> anyhow::Result<()> {
         // As every earlier helper wrote it, and as this one still writes it
         // unless the person chose files: no `keys_in_files` field.
         let old = serde_json::json!({
             "version": VERSION, "generation": 3, "policy": null, "devices": {},
+        "approved":{"old":1},"failures":{"old":{}},
             "history": [{"generation": 3, "at": 1, "action": "disable", "subject": ""}],
         });
         let profile: Profile = serde_json::from_value(old)?;
         assert!(!profile.keys_in_files);
         let written = serde_json::to_value(&profile)?;
+        assert!(written.get("approved").is_none() && written.get("failures").is_none());
         assert!(written.get("keys_in_files").is_none(), "{written}");
         let chosen = serde_json::to_value(Profile {
             keys_in_files: true,
@@ -1964,7 +1364,8 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         let root = tempfile::tempdir()?;
         let old = Store::isolated(root.path());
-        let mut profile = Profile::default().apply(&Command::Enable(listener()?), true, now())?;
+        old.enable(listener()?, false)?;
+        let mut profile = old.read()?;
         let mut device = grant(Some(now() + 60), now() + 10);
         device.scopes.attach = false;
         profile.devices.insert(device.id.clone(), device);
@@ -2051,163 +1452,6 @@ mod tests {
     }
 
     #[test]
-    fn a_changed_generation_requires_confirmation_again() -> anyhow::Result<()> {
-        struct ChangingConsole {
-            store: Store,
-            command: [String; 2],
-        }
-        impl Write for ChangingConsole {
-            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-                Ok(bytes.len())
-            }
-            fn flush(&mut self) -> io::Result<()> {
-                Ok(())
-            }
-        }
-        impl Terminal for ChangingConsole {
-            fn answer(&mut self) -> io::Result<String> {
-                test_authorize(self.store.clone(), &self.command, "enable")
-                    .map_err(io::Error::other)?;
-                Ok("enable".into())
-            }
-        }
-        let root = tempfile::tempdir()?;
-        let store = Store::isolated(root.path());
-        let listener = listener()?;
-        let command = ["enable".into(), encode(&listener)?];
-        let mut tty = ChangingConsole {
-            store: store.clone(),
-            command,
-        };
-        let result = store.transaction(Command::Enable(listener), &mut tty);
-        assert!(result.is_err_and(|error| error.to_string().contains("authorization changed")));
-        assert_eq!(store.read()?.generation, 1);
-        Ok(())
-    }
-
-    #[test]
-    fn administrator_transaction_requires_confirmation_and_removes_grants() -> anyhow::Result<()> {
-        let root = tempfile::tempdir()?;
-        let store = Store::isolated(root.path());
-        let command = ["enable".into(), encode(listener()?)?];
-        assert!(test_authorize(store.clone(), &command, "no").is_err());
-        assert!(store.read()?.policy.is_none());
-        test_authorize(store.clone(), &command, "enable")?;
-        let profile = store.read()?;
-        let device = Device {
-            id: "b".repeat(64),
-
-            name: "test-client".into(),
-            scopes: Scopes {
-                watch: true,
-                attach: false,
-                ..Default::default()
-            },
-            expires: Some(now() + 60),
-            deadline: now() + 30,
-        };
-        let enroll = Enrollment {
-            policy: profile.policy.context("enabled policy")?,
-            device: device.clone(),
-        };
-        let command = ["enroll".into(), encode(&enroll)?];
-        let before_empty = store.read()?.generation;
-        assert!(test_authorize(store.clone(), &command, "").is_err());
-        assert_eq!(store.read()?.generation, before_empty);
-        let mut expired = enroll.clone();
-        expired.device.deadline = now() - 1;
-        assert!(
-            test_authorize(
-                store.clone(),
-                &["enroll".into(), encode(expired)?],
-                "ignored"
-            )
-            .is_err()
-        );
-        let mut changed_policy = enroll.clone();
-        changed_policy.policy.revision += 1;
-        assert!(
-            test_authorize(
-                store.clone(),
-                &["enroll".into(), encode(changed_policy)?],
-                "ignored"
-            )
-            .is_err()
-        );
-        assert!(test_authorize(store.clone(), &command, "no").is_err());
-        assert!(store.read()?.devices.is_empty());
-        let code = comparison(&enroll.policy.listener.host_pin, &device)?;
-        let mut changed = enroll.clone();
-        changed.device.id = "e".repeat(64);
-        let changed = ["enroll".into(), encode(changed)?];
-        assert!(test_authorize(store.clone(), &changed, &code).is_err());
-        assert!(store.read()?.devices.is_empty());
-        test_authorize(store.clone(), &command, &code)?;
-        assert_eq!(store.read()?.devices.get(&device.id), Some(&device));
-        assert!(
-            test_authorize(store.clone(), &command, &code)
-                .is_err_and(|error| error.to_string().contains("already enrolled"))
-        );
-        test_authorize(store.clone(), &["revoke".into(), device.id], "revoke")?;
-        assert!(
-            test_authorize(store.clone(), &command, &code)
-                .is_err_and(|error| error.to_string().contains("revoked"))
-        );
-        assert!(store.read()?.devices.is_empty());
-        assert_eq!(store.read()?.generation, 5);
-        test_authorize(store.clone(), &["disable".into()], "disable")?;
-        assert!(store.read()?.policy.is_none());
-        assert_eq!(store.read()?.generation, 6);
-        Ok(())
-    }
-
-    #[test]
-    fn three_wrong_confirmations_are_audited_and_require_a_new_offer() -> anyhow::Result<()> {
-        let root = tempfile::tempdir()?;
-        let store = Store::isolated(root.path());
-        test_authorize(
-            store.clone(),
-            &["enable".into(), encode(listener()?)?],
-            "enable",
-        )?;
-        let enrollment = Enrollment {
-            policy: store.read()?.policy.context("enabled policy")?,
-            device: Device {
-                id: "b".repeat(64),
-
-                name: "dev".into(),
-                scopes: Scopes {
-                    watch: true,
-                    attach: false,
-                    ..Default::default()
-                },
-                expires: Some(now() + 60),
-                deadline: now() + 30,
-            },
-        };
-        let command = ["enroll".into(), encode(&enrollment)?];
-        for _ in 0..MAX_ATTEMPTS {
-            assert!(test_authorize(store.clone(), &command, "wrong").is_err());
-        }
-        let profile = store.read()?;
-        assert!(profile.devices.is_empty());
-        assert_eq!(
-            profile
-                .failures
-                .get(&hex::encode(digest(
-                    &enrollment.policy.listener.host_pin,
-                    &enrollment.device
-                )?))
-                .map(|f| f.attempts),
-            Some(3)
-        );
-        let device = &enrollment.device;
-        let code = comparison(&enrollment.policy.listener.host_pin, device)?;
-        assert!(test_authorize(store, &command, &code).is_err());
-        Ok(())
-    }
-
-    #[test]
     fn user_owned_store_supports_lan_listener_crud_and_history() -> anyhow::Result<()> {
         let root = tempfile::tempdir()?;
         let store_dir = root.path().join("remote-authority");
@@ -2219,7 +1463,7 @@ mod tests {
             at: "192.168.1.42:9443".parse()?,
             host_pin: "a".repeat(64),
         };
-        authorize_with_answer(store.clone(), &["enable".into(), encode(&lan)?], "enable")?;
+        store.enable(lan.clone(), false)?;
         check_user_store(&store_dir)?;
         let profile = store.read()?;
         assert_eq!(
@@ -2238,22 +1482,16 @@ mod tests {
             expires: Some(now() + 120),
             deadline: now() + 60,
         };
-        let enroll = Enrollment {
-            policy: profile.policy.context("enabled policy")?,
-            device: device.clone(),
-        };
-        let code = comparison(&enroll.policy.listener.host_pin, &device)?;
-        authorize_with_answer(store.clone(), &["enroll".into(), encode(&enroll)?], &code)?;
+        store.update(|p| {
+            p.devices.insert(device.id.clone(), device.clone());
+            p.event("enroll", device.id.clone())
+        })?;
         assert_eq!(store.read()?.devices.get(&device.id), Some(&device));
 
-        authorize_with_answer(
-            store.clone(),
-            &["revoke".into(), device.id.clone()],
-            "revoke",
-        )?;
+        store.revoke(&device.id)?;
         assert!(store.read()?.devices.is_empty());
 
-        authorize_with_answer(store.clone(), &["disable".into()], "disable")?;
+        store.disable()?;
         let final_profile = store.read()?;
         assert!(final_profile.policy.is_none());
         let actions: Vec<&str> = final_profile
@@ -2275,7 +1513,7 @@ mod tests {
             at: "10.0.0.8:9443".parse()?,
             host_pin: "a".repeat(64),
         };
-        authorize_with_answer(store.clone(), &["enable".into(), encode(&lan)?], "enable")?;
+        store.enable(lan.clone(), false)?;
         assert!(os::admits_only_me(&store_dir)?);
         let profile_path = store.profile_path(&store_dir);
         assert!(os::admits_only_me(&profile_path)?);
@@ -2291,7 +1529,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn authority_rejects_untrusted_modes_and_expiry() -> anyhow::Result<()> {
+    fn authority_rejects_untrusted_modes() -> anyhow::Result<()> {
         use std::os::unix::fs::PermissionsExt as _;
         let root = tempfile::tempdir()?;
         let store = Store::isolated(root.path());
@@ -2310,25 +1548,6 @@ mod tests {
             .is_err()
         );
 
-        let wall = now();
-        let profile = Profile::default().apply(&Command::Enable(listener()?), true, wall)?;
-        let device = Device {
-            id: "b".repeat(64),
-
-            name: "device".into(),
-            scopes: Scopes {
-                watch: false,
-                attach: true,
-                ..Default::default()
-            },
-            expires: Some(wall + MAX_VALID_SECS as i64 + 1),
-            deadline: wall + 60,
-        };
-        let enroll = Enrollment {
-            policy: profile.policy.clone().context("enabled policy")?,
-            device,
-        };
-        assert!(profile.apply(&Command::Enroll(enroll), true, wall).is_err());
         Ok(())
     }
 
@@ -2373,118 +1592,18 @@ mod tests {
     }
 
     #[test]
-    fn the_digest_binds_a_permanent_grant_apart_from_every_expiry() -> anyhow::Result<()> {
-        let host = "a".repeat(64);
-        let permanent = grant(None, 1_749_999_990);
-        let code = comparison(&host, &permanent)?;
-        for expires in [0, -1, 1_750_000_000, i64::MAX, i64::MIN] {
-            assert_ne!(
-                comparison(&host, &grant(Some(expires), 1_749_999_990))?,
-                code
-            );
-        }
-        // Every other field still counts.
-        let mut changed = permanent.clone();
-        changed.deadline += 1;
-        assert_ne!(comparison(&host, &changed)?, code);
-        changed = permanent.clone();
-        changed.scopes.app_speaker = false;
-        assert_ne!(comparison(&host, &changed)?, code);
-        assert_eq!(comparison(&host, &permanent.clone())?, code);
-        Ok(())
-    }
-
-    #[test]
-    fn a_permanent_grant_enrolls_outlives_any_expiry_and_ends_on_revoke() -> anyhow::Result<()> {
+    fn writes_prune_only_expired_revocations() -> anyhow::Result<()> {
         let root = tempfile::tempdir()?;
         let store = Store::isolated(root.path());
-        test_authorize(
-            store.clone(),
-            &["enable".into(), encode(listener()?)?],
-            "enable",
-        )?;
-        let policy = store.read()?.policy.context("enabled policy")?;
-        let device = grant(None, now() + 30);
-        let enroll = Enrollment {
-            policy: policy.clone(),
-            device: device.clone(),
-        };
-        let command = ["enroll".into(), encode(&enroll)?];
-        // The code of an expiring grant for the same key does not approve it.
-        let expiring_code = comparison(
-            &policy.listener.host_pin,
-            &grant(Some(now() + 60), device.deadline),
-        )?;
-        assert!(test_authorize(store.clone(), &command, &expiring_code).is_err());
-        assert!(store.read()?.devices.is_empty());
-        let code = comparison(&policy.listener.host_pin, &device)?;
-        test_authorize(store.clone(), &command, &code)?;
-        let profile = store.read()?;
-        assert_eq!(profile.devices.get(&device.id), Some(&device));
-        // Approvals of a permanent grant are kept only until its offer's
-        // deadline; still live a century on.
-        assert_eq!(profile.approved.values().max(), Some(&device.deadline));
-        let century = now() + 100 * 365 * 86400;
-        assert!(
-            profile
-                .clone()
-                .live_devices(century)
-                .contains_key(&device.id)
+        let mut p = Profile::default();
+        p.revoked.insert("a".repeat(64), now() - 1);
+        p.revoked.insert("b".repeat(64), i64::MAX);
+        store.persist(&store.directory(true)?, &p)?;
+        store.set_files(true)?;
+        assert_eq!(
+            store.read()?.revoked,
+            BTreeMap::from([("b".repeat(64), i64::MAX)])
         );
-        assert!(
-            profile
-                .history
-                .last()
-                .is_some_and(|entry| entry.action == "enroll")
-        );
-        test_authorize(
-            store.clone(),
-            &["revoke".into(), device.id.clone()],
-            "revoke",
-        )?;
-        let profile = store.read()?;
-        assert!(profile.devices.is_empty());
-        assert_eq!(profile.revoked.get(&device.id), Some(&i64::MAX));
-        assert!(
-            test_authorize(store.clone(), &command, &code)
-                .is_err_and(|error| error.to_string().contains("revoked"))
-        );
-        // Pruning a century on keeps the revocation.
-        let later = store.read()?.apply(&Command::Disable, true, century)?;
-        assert!(later.revoked.contains_key(&device.id));
-        Ok(())
-    }
-
-    #[test]
-    fn an_expiring_grant_still_lapses_and_is_bounded() -> anyhow::Result<()> {
-        let wall = now();
-        let profile = Profile::default().apply(&Command::Enable(listener()?), true, wall)?;
-        let policy = profile.policy.clone().context("enabled policy")?;
-        let device = grant(Some(wall + 60), wall + 30);
-        let enrolled = profile.apply(
-            &Command::Enroll(Enrollment {
-                policy,
-                device: device.clone(),
-            }),
-            true,
-            wall,
-        )?;
-        assert!(enrolled.clone().live_devices(wall).contains_key(&device.id));
-        assert!(enrolled.live_devices(wall + 60).is_empty());
-        Ok(())
-    }
-
-    #[test]
-    fn helper_request_is_bounded_versioned_and_rejects_unknown_fields() -> anyhow::Result<()> {
-        let raw =
-            |request| URL_SAFE_NO_PAD.encode(serde_json::to_vec(&request).unwrap_or_default());
-        let invalid = serde_json::json!({"version": VERSION, "request": {
-            "at": "127.0.0.1:9", "host_pin": "a".repeat(64), "path": "/tmp"
-        }});
-        assert!(parse(["enable".into(), raw(invalid)]).is_err());
-        assert!(parse(["enable".into(), "A".repeat(REQUEST_LIMIT + 1)]).is_err());
-        let version = serde_json::json!({"version": 1, "request": listener()?});
-        assert!(parse(["enable".into(), raw(version)]).is_err());
         Ok(())
     }
 }

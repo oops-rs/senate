@@ -429,18 +429,7 @@ pub(crate) fn request_effect(request: &Request) -> RequestEffect {
                 SessionOrRead
             }
         }
-        Request::RemoteControl { command } => {
-            if matches!(
-                command,
-                crate::remote::Control::PresenceAuth
-                    | crate::remote::Control::Devices
-                    | crate::remote::Control::Candidate
-            ) {
-                SessionOrRead
-            } else {
-                Presence
-            }
-        }
+        Request::RemoteControl { .. } => SessionOrRead,
         Request::ObserveAdmin { command } => {
             use senate_observe::AdminRequest;
             if matches!(
@@ -2881,24 +2870,6 @@ mod tests {
                 senator: bare.clone(),
                 decision: crate::approvals::Decision::Allow,
                 notice: None,
-            },
-            Request::RemoteControl {
-                command: crate::remote::Control::PrepareEnable {
-                    listen: "127.0.0.1:9000".parse().unwrap(),
-                },
-            },
-            Request::RemoteControl {
-                command: crate::remote::Control::Pair {
-                    scopes: crate::remote::Scopes {
-                        watch: true,
-                        attach: false,
-                        ..Default::default()
-                    },
-                    valid_secs: Some(60),
-                },
-            },
-            Request::RemoteControl {
-                command: crate::remote::Control::PrepareEnroll,
             },
             Request::ObserveAdmin {
                 command: AdminRequest::Create {

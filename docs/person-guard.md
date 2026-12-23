@@ -165,8 +165,7 @@ appointing a chair (`SetChair`, `Spawn` with `--chair` or `--secretary`),
 `DeskOpenCommittee`, `SpeakerAlias`, `SpeakerUnseat`, `ArchiveCommittee`,
 issuing or rotating desk-worker credentials (`DeskWorker` `Issue`/`Rotate`),
 creating Observe grants or publishing reviewed lines (`ObserveAdmin`
-`Create`/`Publish`), preparing remote-machine access
-(`RemoteControl` `PrepareEnable`), reauthorizing a
+`Create`/`Publish`), reauthorizing a
 privileged native seat (`AuthorizeNativeAuthority`), answering an agent's
 permission prompt without attaching (`Approve`, `ApproveSession`), and
 confirming code-pin or trust-record changes.

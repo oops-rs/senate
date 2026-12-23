@@ -163,9 +163,9 @@ impl ClientCertVerifier for Clients {
         chain: &[CertificateDer<'_>],
         _now: UnixTime,
     ) -> Result<ClientCertVerified, Error> {
-        // Enrollment is a separate SNI and endpoint. It still verifies
-        // possession through CertificateVerify, then requires the one-time
-        // offer. Every operational handshake requires a live enrolled pin.
+        // The join SNI verifies
+        // possession through CertificateVerify, then requires the password
+        // proof. Every operational handshake requires a live enrolled pin.
         let rejected = || Error::InvalidCertificate(rustls::CertificateError::UnknownIssuer);
         if !chain.is_empty() || end.len() > 2048 {
             return Err(rejected());

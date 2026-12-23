@@ -5,7 +5,7 @@ use crate::common;
 use common::{Harness, committee, fast_timing, name, path};
 use senate_bridge::daemon::{DaemonOptions, start_with_host_binary};
 use senate_bridge::ipc::{self, HostedRuntime, Request, SpawnReply};
-use senate_bridge::remote::{AppStream, Client, Control, Device, Scopes, authorize_isolated_test};
+use senate_bridge::remote::{AppStream, Client, Control, Device, Scopes};
 use senate_bridge::{Paths, testenv};
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
@@ -55,17 +55,7 @@ async fn control<T: serde::de::DeserializeOwned>(target: &Harness, command: Cont
     request(target, &Request::RemoteControl { command }).await
 }
 
-fn admin(target: &Harness, args: &[&str], answer: &str) -> String {
-    authorize_isolated_test(
-        &target.paths,
-        &args.iter().map(|arg| (*arg).to_owned()).collect::<Vec<_>>(),
-        answer,
-    )
-    .unwrap()
-}
-
-/// What a pairing grants the client: an attach or watch grant (else
-/// list-only), how long the code is valid, and extra app-access flags.
+/// Restricted grants from the previous release.
 struct PairGrant<'a> {
     attach: bool,
     watch: bool,
@@ -73,13 +63,12 @@ struct PairGrant<'a> {
     app: &'a [&'a str],
 }
 
-async fn pair(
+async fn legacy_device(
     target: &Harness,
     client: &Harness,
-    person: &Paths,
     alias: &str,
     grant: PairGrant<'_>,
-) -> (Device, String) {
+) -> Device {
     let PairGrant {
         attach,
         watch,
@@ -87,7 +76,6 @@ async fn pair(
         app,
     } = grant;
     // Exercise old, restricted grants independently of the password CLI.
-    let _ = person;
     let app_speaker = app.contains(&"--app-speaker");
     let app_control = app_speaker || app.contains(&"--ios");
     let scopes = Scopes {
@@ -98,62 +86,29 @@ async fn pair(
         app_speaker,
         node: false,
     };
-    let code: String = control(
-        target,
-        Control::Pair {
-            scopes,
-            valid_secs: Some(valid_secs),
-        },
+    let at = control(target, Control::Listening).await;
+    let device = senate_bridge::remote::fixture_device(
+        &target.paths,
+        &client.paths,
+        &name(alias),
+        at,
+        scopes,
+        valid_secs,
     )
-    .await;
-    let alias = name(alias);
-    let approve = async {
-        let request = loop {
-            if let Ok(value) = ipc::request::<String>(
-                &target.socket(),
-                &Request::RemoteControl {
-                    command: Control::PrepareEnroll,
-                },
-                WAIT,
-                WAIT,
-            )
-            .await
-            {
-                break value;
-            }
-            tokio::task::yield_now().await;
-        };
-        use base64::Engine as _;
-        let value: serde_json::Value = serde_json::from_slice(
-            &base64::engine::general_purpose::URL_SAFE_NO_PAD
-                .decode(&request)
-                .unwrap(),
-        )
-        .unwrap();
-        let enrollment: senate_bridge::remote::authority::Enrollment =
-            serde_json::from_value(value["request"].clone()).unwrap();
-        let answer = senate_bridge::remote::authority::comparison(
-            &enrollment.policy.listener.host_pin,
-            &enrollment.device,
-        )
-        .unwrap();
-        admin(target, &["enroll", &request], &answer);
-    };
-    let (device, ()) = tokio::time::timeout(WAIT, async {
-        tokio::join!(
-            Client::pair(&client.paths, &alias, name("test-client"), &code),
-            approve
-        )
-    })
-    .await
     .unwrap();
-    (device.unwrap(), code)
+    let _: Vec<Device> = control(target, Control::Devices).await;
+    Client::open(&client.paths, &name(alias))
+        .unwrap()
+        .list()
+        .await
+        .unwrap();
+    device
 }
 
 /// Protocol v5: the Senate app's requests and streams from paired devices,
 /// each tier behind its own grant, Speaker acts behind the device's user
 /// verification too, and every write in the app audit.
-async fn app_protocol(target: &Harness, client: &Harness, person: &Paths, session: &str) {
+async fn app_protocol(target: &Harness, client: &Harness, session: &str) {
     let say = |body: &str| Request::Say {
         session: Default::default(),
         committee: Some(committee()),
@@ -164,10 +119,9 @@ async fn app_protocol(target: &Harness, client: &Harness, person: &Paths, sessio
         thread: None,
         id: None,
     };
-    pair(
+    legacy_device(
         target,
         client,
-        person,
         "reader",
         PairGrant {
             attach: false,
@@ -246,10 +200,9 @@ async fn app_protocol(target: &Harness, client: &Harness, person: &Paths, sessio
     assert!(!update.trim().is_empty());
     drop((watch, timeline));
 
-    pair(
+    legacy_device(
         target,
         client,
-        person,
         "phone",
         PairGrant {
             attach: false,
@@ -272,10 +225,9 @@ async fn app_protocol(target: &Harness, client: &Harness, person: &Paths, sessio
         "{error}"
     );
 
-    pair(
+    legacy_device(
         target,
         client,
-        person,
         "speaker",
         PairGrant {
             attach: false,
@@ -424,7 +376,7 @@ async fn remote_test_child() {
     let unauthorized = ipc::request::<String>(
         &target.socket(),
         &Request::RemoteControl {
-            command: Control::PrepareEnroll,
+            command: Control::Devices,
         },
         WAIT,
         WAIT,
@@ -432,14 +384,7 @@ async fn remote_test_child() {
     .await
     .unwrap_err();
     assert!(unauthorized.to_string().contains("disabled"));
-    let enable: String = control(
-        &target,
-        Control::PrepareEnable {
-            listen: "127.0.0.1:0".parse().unwrap(),
-        },
-    )
-    .await;
-    admin(&target, &["enable", &enable], "enable");
+    senate_bridge::remote::enable(&target.paths, "127.0.0.1:0".parse().unwrap(), false).unwrap();
     target.stop().await;
 
     // Isolated tests use a file-backed key. Withhold it across startup
@@ -472,33 +417,11 @@ async fn remote_test_child() {
         .await
         .unwrap(),
     );
-    // The CLI binary speaks its real wire protocol. In-process test clients
-    // stand in for an external person because this test itself runs under
-    // a coding session. Every hosted-agent refusal below uses the real socket.
-    let person = Paths::new(target.dir.path().join("cli"));
-    std::fs::create_dir(person.home()).unwrap();
-    let forwarding = tokio::net::UnixListener::bind(person.socket()).unwrap();
-    let target_socket = target.socket();
-    let person_fixture = tokio::spawn(async move {
-        while let Ok((mut client, _)) = forwarding.accept().await {
-            let Ok(mut bridge) = tokio::net::UnixStream::connect(&target_socket).await else {
-                break;
-            };
-            let _ = tokio::io::copy_bidirectional(&mut client, &mut bridge).await;
-        }
-    });
     client.start().await;
     let disabled = ipc::request::<String>(
         &client.socket(),
         &Request::RemoteControl {
-            command: Control::Pair {
-                scopes: Scopes {
-                    watch: true,
-                    attach: false,
-                    ..Default::default()
-                },
-                valid_secs: Some(60),
-            },
+            command: Control::Devices,
         },
         WAIT,
         WAIT,
@@ -530,10 +453,9 @@ async fn remote_test_child() {
     let devices: Vec<Device> = control(&target, Control::Devices).await;
     assert!(devices.is_empty());
     std::fs::rename(&withheld, &host_key).unwrap();
-    let (device, used) = pair(
+    let device = legacy_device(
         &target,
         &client,
-        &person,
         "target",
         PairGrant {
             attach: false,
@@ -543,7 +465,7 @@ async fn remote_test_child() {
         },
     )
     .await;
-    // Ordinary traffic must reuse the signer loaded during pairing.
+    // Ordinary traffic must reuse the signer loaded during the first list.
     std::fs::rename(&host_key, &withheld).unwrap();
     let remote = Client::open(&client.paths, &name("target")).unwrap();
     let rows = remote.list().await.unwrap();
@@ -579,10 +501,9 @@ async fn remote_test_child() {
             && !said.contains("Connecting to"),
         "{said}"
     );
-    pair(
+    legacy_device(
         &target,
         &client,
-        &person,
         "metadata",
         PairGrant {
             attach: false,
@@ -611,7 +532,7 @@ async fn remote_test_child() {
             .to_string()
             .contains("no app_read grant")
     );
-    app_protocol(&target, &client, &person, &session).await;
+    app_protocol(&target, &client, &session).await;
     let mut input_watch = remote.stream(session.clone(), false).await.unwrap();
     until(&mut input_watch, b"terminal fixture").await;
     input_watch
@@ -645,12 +566,6 @@ async fn remote_test_child() {
         "{listed}"
     );
 
-    assert!(
-        Client::pair(&client.paths, &name("replay"), name("test-client"), &used)
-            .await
-            .is_err()
-    );
-
     let machine_path = client.paths.home().join("remote/machines/target.json");
     let good = std::fs::read(&machine_path).unwrap();
     let mut wrong: serde_json::Value = serde_json::from_slice(&good).unwrap();
@@ -670,17 +585,19 @@ async fn remote_test_child() {
         .join("authorization")
         .join(format!("{}.v3.json", senate_bridge::service::current_uid()));
     let older_profile = std::fs::read(&profile).unwrap();
-    admin(&target, &["revoke", &device.id], "revoke");
+    senate_bridge::remote::authority_for(&target.paths)
+        .unwrap()
+        .revoke(&device.id)
+        .unwrap();
     closed(&mut viewer).await;
     assert!(
         remote.list().await.is_err(),
         "revoked client key must fail a new handshake"
     );
 
-    let (device, _) = pair(
+    let device = legacy_device(
         &target,
         &client,
-        &person,
         "interactive",
         PairGrant {
             attach: true,
@@ -732,13 +649,15 @@ async fn remote_test_child() {
     .unwrap();
     std::fs::rename(&audit_path, &audit_backup).unwrap();
     std::fs::create_dir(&audit_path).unwrap();
-    admin(&target, &["revoke", &device.id], "revoke");
+    senate_bridge::remote::authority_for(&target.paths)
+        .unwrap()
+        .revoke(&device.id)
+        .unwrap();
     closed(&mut attached).await;
 
-    let (_, _) = pair(
+    legacy_device(
         &target,
         &client,
-        &person,
         "short-lived",
         PairGrant {
             attach: false,
@@ -767,7 +686,7 @@ async fn remote_test_child() {
         + &std::fs::read_to_string(target.paths.home().join("remote/audit.jsonl")).unwrap()
         + &std::fs::read_to_string(target.paths.home().join("remote/audit-attach.jsonl")).unwrap();
     for action in [
-        "pair",
+        "join",
         "connect",
         "list",
         "watch",
@@ -882,7 +801,7 @@ async fn remote_test_child() {
         remote.list().await.is_err(),
         "restoring current policy must not restore the revoked grant"
     );
-    admin(&target, &["disable"], "disable");
+    store.disable().unwrap();
     tokio::time::timeout(WAIT, async {
         while metadata.list().await.is_ok() {
             tokio::time::sleep(Duration::from_millis(25)).await;
@@ -899,7 +818,7 @@ async fn remote_test_child() {
                 .any(|(_, body)| body.contains("listener was enabled"))
                 && entries
                     .iter()
-                    .any(|(_, body)| body.contains("device was enrolled"))
+                    .any(|(_, body)| body.contains("Device joined"))
                 && entries
                     .iter()
                     .any(|(_, body)| body.contains("listener was disabled"))
@@ -927,7 +846,6 @@ async fn remote_test_child() {
     std::fs::write(&profile, latest_profile).unwrap();
     tokio::time::sleep(Duration::from_millis(550)).await;
     assert!(metadata.list().await.is_err());
-    person_fixture.abort();
     client.stop().await;
     target.stop().await;
 }
@@ -936,7 +854,6 @@ async fn remote_test_child() {
 #[ignore = "called from the hosted fixture's process tree"]
 async fn remote_agent_child() {
     assert!(std::env::var_os(testenv::CONFINE_ENV).is_some());
-    let paths = Paths::from_env().unwrap();
     // This process has an actual hosted ancestor. Use another isolated
     // home and profile so testing disable cannot disrupt the original host.
     for presence in [true, false] {
@@ -973,50 +890,11 @@ async fn remote_agent_child() {
         assert!(run(&["status"]).await.status.success());
         assert!(run(&["disable"]).await.status.success());
     }
-    if !ipc::request::<bool>(
-        &paths.socket(),
-        &Request::RemoteControl {
-            command: Control::PresenceAuth,
-        },
-        WAIT,
-        WAIT,
-    )
-    .await
-    .unwrap()
-    {
-        return;
-    }
-    for command in [
-        Control::Pair {
-            scopes: Scopes {
-                watch: true,
-                attach: true,
-                ..Default::default()
-            },
-            valid_secs: Some(60),
-        },
-        Control::PrepareEnroll,
-    ] {
-        let result = ipc::request::<serde_json::Value>(
-            &paths.socket(),
-            &Request::RemoteControl { command },
-            WAIT,
-            WAIT,
-        )
-        .await
-        .unwrap_err();
-        assert!(
-            matches!(result, ipc::ClientError::Remote(error) if error.code == ipc::codes::NOT_A_PERSON && error.message.contains("process tree"))
-        );
-    }
 }
 
 /// A paired-machine fixture for a live check of the iOS app on the
 /// simulator: an isolated daemon with its remote listener on loopback, a
-/// hosted session, and a pairing offer with the iOS grant (Speaker
-/// included) whose enrollment it approves itself. It writes the pairing
-/// code to `$SENATE_IOS_FIXTURE_DIR/code` and serves for
-/// `$SENATE_IOS_FIXTURE_SECS` (default 300) seconds.
+/// hosted session and an interactive password rotation in the local terminal.
 #[tokio::test]
 #[ignore = "a live check's machine; run by hand (apps/ios/README.md)"]
 async fn ios_fixture() {
@@ -1041,7 +919,6 @@ async fn ios_fixture() {
 #[tokio::test]
 #[ignore = "called by ios_fixture"]
 async fn ios_fixture_child() {
-    use base64::Engine;
     assert!(std::env::var_os(testenv::CONFINE_ENV).is_some());
     let out = std::path::PathBuf::from(std::env::var("SENATE_IOS_FIXTURE_DIR").unwrap());
     let secs: u64 = std::env::var("SENATE_IOS_FIXTURE_SECS")
@@ -1066,16 +943,7 @@ async fn ios_fixture_child() {
         ),
     )
     .unwrap();
-    target.start().await;
-    let enable: String = control(
-        &target,
-        Control::PrepareEnable {
-            listen: "127.0.0.1:0".parse().unwrap(),
-        },
-    )
-    .await;
-    admin(&target, &["enable", &enable], "enable");
-    target.stop().await;
+    senate_bridge::remote::enable(&target.paths, "127.0.0.1:0".parse().unwrap(), false).unwrap();
     target.daemon = Some(
         start_with_host_binary(
             DaemonOptions {
@@ -1109,61 +977,27 @@ async fn ios_fixture_child() {
         },
     )
     .await;
-    let code: String = control(
-        &target,
-        Control::Pair {
-            scopes: Scopes {
-                watch: true,
-                attach: true,
-                app_read: true,
-                app_control: true,
-                app_speaker: true,
-                node: false,
-            },
-            valid_secs: Some(3600),
-        },
-    )
-    .await;
-    std::fs::write(
-        out.join("code"),
-        format!("{}{code}", senate_bridge::remote::PAIRING_LINK),
-    )
-    .unwrap();
-    println!("ios fixture: pairing code written; waiting for the device");
+    let at: std::net::SocketAddr = control(&target, Control::Listening).await;
+    std::fs::write(out.join("address"), at.to_string()).unwrap();
+    println!("Simulator fixture listening on {at}");
+    assert!(
+        senate(target.paths.home())
+            .args(["setup", "remote", "password", "--new"])
+            .status()
+            .await
+            .unwrap()
+            .success()
+    );
     let deadline = tokio::time::Instant::now() + Duration::from_secs(secs);
-    let enrolled = loop {
-        assert!(tokio::time::Instant::now() < deadline, "no device paired");
-        if let Ok(request) = ipc::request::<String>(
-            &target.socket(),
-            &Request::RemoteControl {
-                command: Control::PrepareEnroll,
-            },
-            WAIT,
-            WAIT,
-        )
-        .await
-        {
-            break request;
+    loop {
+        assert!(tokio::time::Instant::now() < deadline, "no device joined");
+        let devices: Vec<Device> = control(&target, Control::Devices).await;
+        if let Some(device) = devices.first() {
+            std::fs::write(out.join("paired"), &device.name).unwrap();
+            break;
         }
         tokio::time::sleep(Duration::from_millis(250)).await;
-    };
-    // The administrator's step, with the comparison code computed here
-    // rather than read off the device.
-    let decoded: serde_json::Value = serde_json::from_slice(
-        &base64::engine::general_purpose::URL_SAFE_NO_PAD
-            .decode(&enrolled)
-            .unwrap(),
-    )
-    .unwrap();
-    let device: Device = serde_json::from_value(decoded["request"]["device"].clone()).unwrap();
-    let host_pin = decoded["request"]["policy"]["listener"]["host_pin"]
-        .as_str()
-        .unwrap()
-        .to_owned();
-    let comparison = senate_bridge::remote::authority::comparison(&host_pin, &device).unwrap();
-    admin(&target, &["enroll", &enrolled], &comparison);
-    println!("ios fixture: paired {}", device.name);
-    std::fs::write(out.join("paired"), &device.name).unwrap();
+    }
     tokio::time::sleep_until(deadline).await;
     target.stop().await;
 }

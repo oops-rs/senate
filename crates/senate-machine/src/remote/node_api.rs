@@ -735,7 +735,7 @@ impl Client {
         }
         let opening = connecting.acquire().await?;
         let opened = self
-            .call(Call::NodeApiPool { gzip: true }, false, HANDSHAKE)
+            .call(Call::NodeApiPool { gzip: true }, HANDSHAKE)
             .await;
         drop(opening);
         match opened {
@@ -767,7 +767,7 @@ impl Client {
         connecting: &Semaphore,
     ) -> anyhow::Result<reqwest::Response> {
         let opening = connecting.acquire().await?;
-        let (stream, reply) = self.call(Call::NodeApi {}, false, HANDSHAKE).await?;
+        let (stream, reply) = self.call(Call::NodeApi {}, HANDSHAKE).await?;
         drop(opening);
         ensure!(matches!(reply, Reply::Stream), "unexpected remote reply");
         exchange(stream, request, Some(permit)).await
@@ -809,7 +809,7 @@ impl Client {
         };
         // The empty mux probe established that this peer predates v12.
         // Submit the operation exactly once at its original wire version.
-        match self.call_at(call, super::NODE, false, timeout).await?.1 {
+        match self.call_at(call, super::NODE, timeout).await?.1 {
             Reply::App { reply } => Ok(reply),
             _ => bail!("unexpected remote reply"),
         }
@@ -1767,7 +1767,7 @@ impl Client {
         self.node_mux
             .get(|| async {
                 let (stream, reply) = self
-                    .call(Call::NodeApiMux { gzip: true }, false, HANDSHAKE)
+                    .call(Call::NodeApiMux { gzip: true }, HANDSHAKE)
                     .await?;
                 ensure!(matches!(reply, Reply::Stream), "unexpected remote reply");
                 Ok(Mux::start(stream, true, MuxTiming::default()))

@@ -705,7 +705,7 @@ async fn serve_tunnel<H: NodeHandler>(
     connected: &AtomicBool,
 ) -> anyhow::Result<()> {
     let (stream, reply) = client
-        .call(Call::NodeSession {}, false, HANDSHAKE)
+        .call(Call::NodeSession {}, HANDSHAKE)
         .await
         .context("open the compute node tunnel")?;
     ensure!(matches!(reply, Reply::Stream), "unexpected remote reply");
@@ -953,7 +953,7 @@ async fn open_stream<H: NodeHandler>(
 ) {
     let started = tokio::time::Instant::now();
     let opened = client
-        .call(Call::NodeStream { stream_id }, false, HANDSHAKE)
+        .call(Call::NodeStream { stream_id }, HANDSHAKE)
         .await;
     let (kind, open_ms) = (target.kind(), telemetry::ms(started.elapsed()));
     if opened.is_err() || started.elapsed() > telemetry::SLOW {
@@ -981,7 +981,6 @@ pub(crate) async fn open_stream_for_test(client: &Client, stream_id: &str) -> an
             Call::NodeStream {
                 stream_id: stream_id.to_owned(),
             },
-            false,
             HANDSHAKE,
         )
         .await?;

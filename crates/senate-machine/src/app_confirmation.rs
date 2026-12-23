@@ -759,24 +759,6 @@ pub(crate) fn request_reason(
                 format!("Remove {member} from private committee {committee}"),
             ),
         },
-        Request::RemoteControl { command } => match command {
-            crate::remote::Control::PrepareEnable { listen } => locale.pick(
-                format!("在 {listen} 上准备远程机器访问"),
-                format!("Prepare remote machine access on {listen}"),
-            ),
-            crate::remote::Control::Pair { .. } => locale
-                .pick("创建远程设备配对码", "Create a remote device pairing offer")
-                .into(),
-            crate::remote::Control::PrepareEnroll => locale
-                .pick(
-                    "准备远程设备注册以供管理员批准",
-                    "Prepare remote device enrollment for administrator approval",
-                )
-                .into(),
-            _ => locale
-                .pick("管理远程机器访问", "Manage remote machine access")
-                .into(),
-        },
         other => serde_json::to_value(other)
             .ok()
             .and_then(|value| value["op"].as_str().map(|op| op.replace('_', " ")))
@@ -3001,9 +2983,6 @@ mod tests {
         }));
         assert!(!required(&Request::DeskWorker {
             command: senate_core::worker::Admin::Revoke { id: EventId::new() },
-        }));
-        assert!(required(&Request::RemoteControl {
-            command: crate::remote::Control::PrepareEnroll,
         }));
         assert!(!required(&Request::ObserveAdmin {
             command: AdminRequest::List
