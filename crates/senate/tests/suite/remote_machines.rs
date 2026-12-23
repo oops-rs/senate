@@ -1,4 +1,4 @@
-//! Two isolated bridge daemons, the normal pairing CLI, and a real PTY host.
+//! Isolated daemons, password CLI, legacy restricted grants and a real PTY host.
 #![allow(clippy::unwrap_used)]
 use crate::common;
 
@@ -9,9 +9,8 @@ use senate_bridge::remote::{AppStream, Client, Control, Device, Scopes, authoriz
 use senate_bridge::{Paths, testenv};
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
-use std::process::Stdio;
 use std::time::Duration;
-use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt};
 
 const BIN: &str = env!("CARGO_BIN_EXE_senate");
 const WAIT: Duration = Duration::from_secs(10);
@@ -87,161 +86,68 @@ async fn pair(
         valid_secs,
         app,
     } = grant;
-    let mut command = senate(person.home());
-    command.args([
-        "setup",
-        "remote",
-        "pair",
-        "--valid-secs",
-        &valid_secs.to_string(),
-    ]);
-    if attach {
-        command.arg("--attach");
-    } else if !watch {
-        command.arg("--list-only");
-    }
-    command.args(app);
-    command.stdin(Stdio::piped()).stdout(Stdio::piped());
-    let mut pairing = command.spawn().unwrap();
-    drop(pairing.stdin.take());
-    let mut target_out = BufReader::new(pairing.stdout.take().unwrap());
-    let mut header = String::new();
-    let mut code = String::new();
-    tokio::time::timeout(WAIT, async {
-        target_out.read_line(&mut header).await.unwrap();
-        target_out.read_line(&mut code).await.unwrap();
+    // Exercise old, restricted grants independently of the password CLI.
+    let _ = person;
+    let app_speaker = app.contains(&"--app-speaker");
+    let app_control = app_speaker || app.contains(&"--ios");
+    let scopes = Scopes {
+        watch: watch || attach || app.contains(&"--ios"),
+        attach: attach || app.contains(&"--ios"),
+        app_read: app_control || app.contains(&"--app-read"),
+        app_control,
+        app_speaker,
+        node: false,
+    };
+    let code: String = control(
+        target,
+        Control::Pair {
+            scopes,
+            valid_secs: Some(valid_secs),
+        },
+    )
+    .await;
+    let alias = name(alias);
+    let approve = async {
+        let request = loop {
+            if let Ok(value) = ipc::request::<String>(
+                &target.socket(),
+                &Request::RemoteControl {
+                    command: Control::PrepareEnroll,
+                },
+                WAIT,
+                WAIT,
+            )
+            .await
+            {
+                break value;
+            }
+            tokio::task::yield_now().await;
+        };
+        use base64::Engine as _;
+        let value: serde_json::Value = serde_json::from_slice(
+            &base64::engine::general_purpose::URL_SAFE_NO_PAD
+                .decode(&request)
+                .unwrap(),
+        )
+        .unwrap();
+        let enrollment: senate_bridge::remote::authority::Enrollment =
+            serde_json::from_value(value["request"].clone()).unwrap();
+        let answer = senate_bridge::remote::authority::comparison(
+            &enrollment.policy.listener.host_pin,
+            &enrollment.device,
+        )
+        .unwrap();
+        admin(target, &["enroll", &request], &answer);
+    };
+    let (device, ()) = tokio::time::timeout(WAIT, async {
+        tokio::join!(
+            Client::pair(&client.paths, &alias, name("test-client"), &code),
+            approve
+        )
     })
     .await
     .unwrap();
-    assert!(header.contains("Pairing code"), "{header}");
-    let code = code.trim().to_owned();
-    let mut cmd = senate(client.paths.home());
-    cmd.args([
-        "setup",
-        "remote",
-        "connect",
-        alias,
-        "--device",
-        "test-client",
-    ])
-    .stdin(Stdio::piped())
-    .stdout(Stdio::piped())
-    .stderr(Stdio::piped());
-    let mut joining = cmd.spawn().unwrap();
-    // Drain concurrently, but never dump pairing secrets into test logs.
-    let mut stderr = joining.stderr.take().unwrap();
-    let diagnostic = tokio::spawn(async move {
-        let mut bytes = Vec::new();
-        stderr.read_to_end(&mut bytes).await.unwrap();
-        let text = String::from_utf8_lossy(&bytes);
-        [
-            "Manage the host service or configuration from your own terminal.",
-            "请从自己的终端管理主机服务或配置。",
-        ]
-        .into_iter()
-        .find(|message| text.contains(message))
-        .unwrap_or("unexpected connect diagnostic (redacted)")
-    });
-    let sent = joining
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(format!("{code}\n").as_bytes())
-        .await;
-    let mut output = BufReader::new(joining.stdout.take().unwrap());
-    let mut line = String::new();
-    tokio::time::timeout(WAIT, output.read_line(&mut line))
-        .await
-        .unwrap()
-        .unwrap();
-    // A successful connect waits for enrollment below. EOF here means
-    // it exited before producing the comparison challenge.
-    if line.trim().is_empty() || sent.is_err() {
-        let status = tokio::time::timeout(WAIT, joining.wait())
-            .await
-            .unwrap()
-            .unwrap();
-        panic!(
-            "remote connect exited before comparison ({status}): {}",
-            diagnostic.await.unwrap()
-        );
-    }
-    let comparison = line
-        .split_once("Comparison code ")
-        .expect("remote connect did not print a comparison code")
-        .1
-        .split('.')
-        .next()
-        .unwrap();
-    let mut client_details = String::new();
-    tokio::time::timeout(WAIT, output.read_line(&mut client_details))
-        .await
-        .unwrap()
-        .unwrap();
-    assert!(client_details.contains("list, watch=") && client_details.contains("expires"));
-    let mut candidate = String::new();
-    tokio::time::timeout(WAIT, target_out.read_line(&mut candidate))
-        .await
-        .unwrap()
-        .unwrap();
-    assert!(
-        candidate.contains("Candidate test-client") && candidate.contains("key "),
-        "{candidate}"
-    );
-    let mut command = String::new();
-    tokio::time::timeout(WAIT, target_out.read_line(&mut command))
-        .await
-        .unwrap()
-        .unwrap();
-    let command = command.trim();
-    let request = command
-        .strip_prefix("sudo -k /usr/local/libexec/senate-remote-admin enroll ")
-        .unwrap();
-    let devices: Vec<Device> = control(target, Control::Devices).await;
-    assert!(
-        !devices
-            .iter()
-            .any(|device| candidate.contains(&device.id[..16]))
-    );
-    assert!(
-        authorize_isolated_test(&target.paths, &["enroll".into(), request.into()], "wrong")
-            .is_err()
-    );
-    let approval = admin(target, &["enroll", request], comparison);
-    assert!(approval.contains("test-client") && approval.contains("attach="));
-    let compact = comparison.replace('-', "");
-    for displayed in [&approval, &candidate] {
-        assert!(!displayed.contains(comparison));
-        assert!(!displayed.contains(&compact));
-        assert!(!displayed.as_bytes().windows(20).any(|window| {
-            window
-                .iter()
-                .all(|byte| b"0123456789ABCDEFGHJKMNPQRSTVWXYZ".contains(byte))
-        }));
-    }
-
-    assert!(
-        tokio::time::timeout(WAIT, pairing.wait())
-            .await
-            .unwrap()
-            .unwrap()
-            .success()
-    );
-    let status = tokio::time::timeout(WAIT, joining.wait())
-        .await
-        .unwrap()
-        .unwrap();
-    assert!(
-        status.success(),
-        "remote connect failed ({status}): {}",
-        diagnostic.await.unwrap()
-    );
-    let devices: Vec<Device> = control(target, Control::Devices).await;
-    let device = devices
-        .into_iter()
-        .find(|device| candidate.contains(&device.id[..16]))
-        .unwrap();
-    (device, code)
+    (device.unwrap(), code)
 }
 
 /// Protocol v5: the Senate app's requests and streams from paired devices,
@@ -739,33 +645,11 @@ async fn remote_test_child() {
         "{listed}"
     );
 
-    let mut replay = senate(client.paths.home());
-    replay
-        .args([
-            "setup",
-            "remote",
-            "connect",
-            "replay",
-            "--device",
-            "test-client",
-        ])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped());
-    let mut replay = replay.spawn().unwrap();
-    replay
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(format!("{used}\n").as_bytes())
-        .await
-        .unwrap();
-    let result = tokio::time::timeout(WAIT, replay.wait_with_output())
-        .await
-        .unwrap()
-        .unwrap();
-    assert!(!result.status.success());
-    assert!(String::from_utf8_lossy(&result.stderr).contains("pairing unavailable"));
+    assert!(
+        Client::pair(&client.paths, &name("replay"), name("test-client"), &used)
+            .await
+            .is_err()
+    );
 
     let machine_path = client.paths.home().join("remote/machines/target.json");
     let good = std::fs::read(&machine_path).unwrap();
@@ -899,6 +783,83 @@ async fn remote_test_child() {
     }
     assert!(!audit.contains("enrollment_connect"), "{audit}");
 
+    // The CLI reads only stdin. Refused rotation must leave the password valid.
+    let store = senate_bridge::remote::authority_for(&target.paths).unwrap();
+    let password = store.rotate_password().unwrap();
+    let _: Vec<Device> = control(&target, Control::Devices).await;
+    let refused = senate(target.paths.home())
+        .args(["setup", "remote", "password", "--new"])
+        .output()
+        .await
+        .unwrap();
+    assert!(!refused.status.success());
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("password --new"));
+    let at = remote.at().to_string();
+    for presence in [true, false] {
+        let home = client.dir.path().join(format!("joining-{presence}"));
+        let paths = Paths::new(&home);
+        paths.ensure_home().unwrap();
+        std::fs::write(paths.config(),format!("person = \"fixture\"\n[remote]\nmachine_name = \"fixture\"\n[security]\nuser_presence_auth = {presence}\n")).unwrap();
+        for args in [
+            vec!["setup", "remote", "connect", "client", "--at", &at],
+            vec!["setup", "node", "join", &at, "--name", "hub"],
+        ] {
+            use std::process::Stdio;
+            let mut child = senate(&home)
+                .args(args)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            child
+                .stdin
+                .take()
+                .unwrap()
+                .write_all(format!("{password}\n").as_bytes())
+                .await
+                .unwrap();
+            let output = child.wait_with_output().await.unwrap();
+            for text in [&output.stdout, &output.stderr] {
+                assert!(!String::from_utf8_lossy(text).contains(&password));
+            }
+            assert!(
+                output.status.success(),
+                "password join failed with {}: {}",
+                output.status,
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+        for alias in ["hub", "client"] {
+            Client::open(&paths, &name(alias))
+                .unwrap()
+                .list()
+                .await
+                .unwrap();
+        }
+    }
+    let output = senate(target.paths.home())
+        .args(["setup", "remote", "devices"])
+        .output()
+        .await
+        .unwrap();
+    assert!(output.status.success());
+    let listed = String::from_utf8_lossy(&output.stdout);
+    assert!(listed.contains("fixture  node") && listed.contains("fixture  cli"));
+    for device in store
+        .read()
+        .unwrap()
+        .devices
+        .values()
+        .filter(|d| d.name == "fixture")
+    {
+        let status = senate(target.paths.home())
+            .args(["setup", "remote", "revoke", &device.id[..16]])
+            .status()
+            .await
+            .unwrap();
+        assert!(status.success());
+    }
     let latest_profile = std::fs::read(&profile).unwrap();
     std::fs::write(&profile, &older_profile).unwrap();
     tokio::time::timeout(WAIT, async {
@@ -976,6 +937,55 @@ async fn remote_test_child() {
 async fn remote_agent_child() {
     assert!(std::env::var_os(testenv::CONFINE_ENV).is_some());
     let paths = Paths::from_env().unwrap();
+    // This process has an actual hosted ancestor. Use another isolated
+    // home and profile so testing disable cannot disrupt the original host.
+    for presence in [true, false] {
+        let root = tempfile::tempdir_in("/tmp").unwrap();
+        std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let home = Paths::new(root.path().join("home"));
+        home.ensure_home().unwrap();
+        std::fs::write(
+            home.config(),
+            format!("[security]\nuser_presence_auth = {presence}\n"),
+        )
+        .unwrap();
+        let store = senate_bridge::remote::authority::Store::isolated(root.path());
+        let run = async |args: &[&str]| {
+            let mut cmd = senate(home.home());
+            testenv::isolate_async(&mut cmd, root.path());
+            cmd.env("SENATE_HOME", home.home())
+                .args(["setup", "remote"])
+                .args(args)
+                .output()
+                .await
+                .unwrap()
+        };
+        for args in [
+            &["key-store", "file"][..],
+            &["enable", "--listen", "127.0.0.1:0"][..],
+        ] {
+            let output = run(args).await;
+            assert_eq!(output.status.success(), !presence);
+            assert!(!store.read().unwrap().joining());
+        }
+        assert!(!run(&["password", "--new"]).await.status.success());
+        assert!(run(&["devices"]).await.status.success());
+        assert!(run(&["status"]).await.status.success());
+        assert!(run(&["disable"]).await.status.success());
+    }
+    if !ipc::request::<bool>(
+        &paths.socket(),
+        &Request::RemoteControl {
+            command: Control::PresenceAuth,
+        },
+        WAIT,
+        WAIT,
+    )
+    .await
+    .unwrap()
+    {
+        return;
+    }
     for command in [
         Control::Pair {
             scopes: Scopes {
