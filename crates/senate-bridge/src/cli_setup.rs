@@ -508,12 +508,17 @@ fn run_uninstall(
     Ok(())
 }
 
+/// How long a readiness probe waits for one reply. A daemon that has accepted
+/// the connection can still need more than a second to answer on a busy
+/// machine, and giving up early only makes it start over.
+pub(super) const PONG_PATIENCE: Duration = Duration::from_secs(5);
+
 async fn wait_for_service(paths: &Paths, limit: Duration) -> bool {
     let socket = paths.socket();
-    let attempt = Duration::from_millis(500);
+    let connect = Duration::from_millis(500);
     tokio::time::timeout(limit, async {
         loop {
-            if ipc::request::<ipc::Pong>(&socket, &Request::Ping, attempt, attempt)
+            if ipc::request::<ipc::Pong>(&socket, &Request::Ping, connect, PONG_PATIENCE)
                 .await
                 .is_ok()
             {
@@ -603,6 +608,36 @@ async fn service_readiness_requires_a_pong_before_the_deadline() {
     // A listening socket without a responding daemon still times out.
     assert!(!wait_for_service(&paths, Duration::from_millis(100)).await);
     drop(listener);
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn service_readiness_accepts_a_reply_slower_than_the_connect_limit() {
+    use crate::local::Listener as UnixListener;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    let home = crate::testenv::short_tempdir().expect("test home");
+    let paths = Paths::new(home.path());
+    let listener = UnixListener::bind(paths.socket()).expect("bind socket");
+    let server = async {
+        let (socket, _) = listener.accept().await.expect("client");
+        let mut socket = BufReader::new(socket);
+        let mut line = String::new();
+        socket.read_line(&mut line).await.expect("read request");
+        tokio::time::sleep(Duration::from_millis(900)).await;
+        let pong = ipc::Reply::ok(
+            &serde_json::json!({"protocol":1,"pid":1,"person":"alice","locale":"en","version":"9.9.9"}),
+        );
+        let response = format!("{}\n", serde_json::to_string(&pong).expect("encode reply"));
+        // The client may have given up; the assertion below reports that.
+        let _ = socket.get_mut().write_all(response.as_bytes()).await;
+        std::future::pending::<()>().await;
+    };
+    tokio::select! {
+        ready = wait_for_service(&paths, Duration::from_secs(3)) => {
+            assert!(ready, "a slow reply still proves the service is up");
+        }
+        () = server => unreachable!("the server never returns"),
+    }
 }
 
 #[cfg(test)]

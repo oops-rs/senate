@@ -476,11 +476,15 @@ fn runs(current: &str, version: &str) -> bool {
 /// runs (`None`: it never answered).
 async fn wait_for_version(paths: &Paths, version: &str, limit: Duration) -> (bool, Option<String>) {
     let deadline = Instant::now() + limit;
-    let attempt = Duration::from_millis(800);
+    let connect = Duration::from_millis(800);
     let mut running = None;
     loop {
+        // A slow reply counts. Near the limit, wait only as long as before.
+        let reply = deadline
+            .saturating_duration_since(Instant::now())
+            .clamp(connect, super::cli_setup::PONG_PATIENCE);
         if let Ok(pong) =
-            ipc::request::<ipc::Pong>(&paths.socket(), &Request::Ping, attempt, attempt).await
+            ipc::request::<ipc::Pong>(&paths.socket(), &Request::Ping, connect, reply).await
         {
             let done = runs(&pong.version, version);
             running = Some(pong.version);

@@ -24,8 +24,6 @@ use crate::Paths;
 #[cfg(windows)]
 use crate::host;
 #[cfg(windows)]
-use crate::kernel_process;
-#[cfg(windows)]
 use crate::win::{self, JobObject, OwnerOnly};
 
 /// Deterministic per-home, per-host kernel Job Object name (`Local\senate-host-…`).
@@ -98,7 +96,7 @@ where
     }
     let mut cur = verified_ancestors.last().copied().unwrap_or(pid);
     let mut seen = HashSet::new();
-    for _ in 0..16 {
+    for _ in 0..64 {
         if !seen.insert(cur) {
             break;
         }
@@ -152,36 +150,18 @@ pub(crate) fn ssh_by_snapshot_walk(pid: u32, entries: &[ProcessSnapshotEntry]) -
 }
 
 /// Whether `pid` runs under a Windows OpenSSH (`sshd` / `sshd-session`) login.
-/// Returns `None` when `pid`'s user-owned ancestry cannot be read.
+/// Returns `None` when `pid` cannot be read or changed during the check.
+///
+/// Runs on every IPC request. Listing all processes, or the birth of an
+/// elevated one, costs over 10 ms each, so the walk uses one snapshot and
+/// reads each birth once.
 #[cfg(windows)]
 pub(crate) fn behind_ssh(pid: u32) -> Option<bool> {
-    let ancestors = match kernel_process::ancestors(pid, 64) {
-        Ok(ancestors) => ancestors,
-        Err(error) if win::foreign(&error) => {
-            let snapshot: Vec<ProcessSnapshotEntry> = win::processes()
-                .ok()?
-                .into_iter()
-                .map(|entry| ProcessSnapshotEntry {
-                    pid: entry.pid,
-                    parent: entry.parent,
-                    name: entry.name,
-                })
-                .collect();
-            return Some(ssh_by_snapshot_walk(pid, &snapshot));
-        }
+    let born = match win::birth(pid) {
+        Ok(born) => Some(born),
+        Err(error) if win::foreign(&error) => None,
         Err(_) => return None,
     };
-    let ancestor_pids: Vec<u32> = ancestors.iter().map(|process| process.pid).collect();
-    if ancestors.iter().any(|process| {
-        kernel_process::inspect(process.pid)
-            .ok()
-            .is_some_and(|info| is_sshd_name(&info.name))
-    }) || kernel_process::inspect(pid)
-        .ok()
-        .is_some_and(|process| is_sshd_name(&process.name))
-    {
-        return Some(true);
-    }
     let snapshot: Vec<ProcessSnapshotEntry> = win::processes()
         .ok()?
         .into_iter()
@@ -191,18 +171,29 @@ pub(crate) fn behind_ssh(pid: u32) -> Option<bool> {
             name: entry.name,
         })
         .collect();
-    Some(ssh_in_snapshot(
-        pid,
-        &ancestor_pids,
-        &snapshot,
-        |child, parent| match (win::birth(child), win::birth(parent)) {
-            (Ok(child_birth), Ok(parent_birth)) if parent_birth < child_birth => {
+    let Some(born) = born else {
+        return Some(ssh_by_snapshot_walk(pid, &snapshot));
+    };
+    if !snapshot.iter().any(|entry| entry.pid == pid) {
+        return None;
+    }
+    let mut known = (pid, born);
+    let behind = ssh_in_snapshot(pid, &[], &snapshot, |child, parent| {
+        if known.0 != child {
+            return ParentLink::Invalid;
+        }
+        match win::birth(parent) {
+            Ok(parent_birth) if parent_birth < known.1 => {
+                known = (parent, parent_birth);
                 ParentLink::Verified
             }
-            (_, Err(error)) if win::foreign(&error) => ParentLink::Foreign,
+            Err(error) if win::foreign(&error) => ParentLink::Foreign,
             _ => ParentLink::Invalid,
-        },
-    ))
+        }
+    });
+    // The answer is about the process that connected, not a later one that
+    // was given its pid.
+    (win::alive(pid) && win::birth(pid).ok()? == born).then_some(behind)
 }
 
 /// Active hosted Job Objects tracked by the daemon on Windows.
@@ -433,6 +424,61 @@ mod tests {
         assert!(!ssh_in_snapshot(400, &[300, 200, 100], &local, |_, _| {
             ParentLink::Verified
         }));
+    }
+
+    /// Each link check reads a process birth, which is slow on Windows.
+    #[test]
+    fn ssh_in_snapshot_checks_each_link_once_and_stops_at_sshd() {
+        let names = [
+            "senate.exe",
+            "powershell.exe",
+            "cmd.exe",
+            "sshd.exe",
+            "sshd.exe",
+            "services.exe",
+            "wininit.exe",
+        ];
+        let entries: Vec<ProcessSnapshotEntry> = (0u32..)
+            .zip(names)
+            .map(|(i, name)| ProcessSnapshotEntry {
+                pid: 100 + i,
+                parent: 101 + i,
+                name: name.into(),
+            })
+            .collect();
+        let mut links = Vec::new();
+        assert!(ssh_in_snapshot(100, &[], &entries, |child, parent| {
+            links.push((child, parent));
+            ParentLink::Verified
+        }));
+        assert_eq!(links, [(100, 101), (101, 102), (102, 103)]);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn behind_ssh_reads_this_process_and_refuses_a_missing_one() {
+        // CI has no sshd above the tests; a login over SSH does.
+        let expected = {
+            let entries: Vec<ProcessSnapshotEntry> = win::processes()
+                .unwrap()
+                .into_iter()
+                .map(|entry| ProcessSnapshotEntry {
+                    pid: entry.pid,
+                    parent: entry.parent,
+                    name: entry.name,
+                })
+                .collect();
+            ssh_by_snapshot_walk(std::process::id(), &entries)
+        };
+        assert_eq!(behind_ssh(std::process::id()), Some(expected));
+        let mut child = std::process::Command::new("cmd")
+            .args(["/c", "exit 0"])
+            .spawn()
+            .unwrap();
+        let gone = child.id();
+        child.wait().unwrap();
+        drop(child);
+        assert_eq!(behind_ssh(gone), None);
     }
 
     #[test]
