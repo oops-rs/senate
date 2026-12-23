@@ -19,9 +19,11 @@ async fn answer_wakes_original_conversation() -> anyhow::Result<()> {
     // in a private directory, never write to a live installation.
     let exe = std::env::current_exe()?;
     if !exe.ends_with("joint-runner") {
-        let dir = tempfile::tempdir()?;
+        // A link, not a copy: a program another test starts while the copy
+        // is being written keeps it open, and Linux then refuses to run it.
+        let dir = tempfile::tempdir_in(exe.parent().unwrap())?;
         let runner = dir.path().join("joint-runner");
-        std::fs::copy(exe, &runner)?;
+        std::fs::hard_link(exe, &runner)?;
         std::os::unix::fs::symlink(BIN, dir.path().join("senate"))?;
         let result = std::process::Command::new(runner)
             // Match senated::WORKER_STACK for embedded server and daemon futures.

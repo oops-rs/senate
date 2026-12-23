@@ -3161,6 +3161,50 @@ async fn fixture_home(limit: usize, root: &std::path::Path) -> (Harness, PathBuf
     (h, project, typed)
 }
 
+/// The host closes its terminals before it tells the daemon that the session
+/// ended. `senate attach` succeeds however long that takes, both right after
+/// attaching, when it first tries to attach again, and later.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn quitting_an_attached_session_succeeds_while_the_daemon_is_busy() {
+    let (mut h, project, _) = fixture_home(2, std::path::Path::new("/tmp")).await;
+    std::fs::write(
+        h.dir.path().join("fixture-claude"),
+        "#!/bin/sh\n\
+         while IFS= read -r line; do case \"$line\" in\n\
+         paint) printf 'fixture TUI\\n' ;;\n\
+         q*) sleep \"${line#q}\"; : > quitting\n\
+         \x20 while [ ! -e busy ]; do sleep 0.02; done; exit 0 ;;\n\
+         esac; done\n",
+    )
+    .unwrap();
+    start(&mut h).await;
+    for (alias, keys) in [("soon", &b"q0\r"[..]), ("later", b"q2.1\r")] {
+        spawn_watched(&h, &project, &[alias]).await;
+        // The daemon's record of the end waits for this lock.
+        let (state, quitting, busy) = (
+            h.paths.state_db(),
+            project.join("quitting"),
+            project.join("busy"),
+        );
+        let hold = tokio::task::spawn_blocking(move || {
+            while !quitting.exists() {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            let db = rusqlite::Connection::open(state).unwrap();
+            db.busy_timeout(TIMEOUT).unwrap();
+            db.execute_batch("BEGIN IMMEDIATE").unwrap();
+            std::fs::write(&busy, "").unwrap();
+            std::thread::sleep(Duration::from_millis(600));
+            db.execute_batch("ROLLBACK").unwrap();
+            std::fs::remove_file(quitting).unwrap();
+            std::fs::remove_file(busy).unwrap();
+        });
+        attach(&h, alias, keys).await;
+        hold.await.unwrap();
+    }
+    h.stop().await;
+}
+
 /// One such session for each of `aliases`.
 async fn watched_sessions(aliases: &[&str]) -> (Harness, PathBuf) {
     let (h, project, typed) = fixture_daemon(aliases.len()).await;

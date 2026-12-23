@@ -378,9 +378,12 @@ async fn reconnects_after_the_daemon_restarts() {
 
     world.lock().unwrap().approvals.clear();
     let _again = FakeDaemon::start(&socket, world);
-    let s = until(&driver, "online again", |s| s.online && s.inbox.len() == 2).await;
+    // Each list is shown as it arrives, in any order.
+    let s = until(&driver, "online again", |s| {
+        s.online && s.inbox.len() == 2 && s.docket.len() == 1
+    })
+    .await;
     assert!(s.approvals.is_empty());
-    assert_eq!(s.docket.len(), 1);
 }
 
 #[tokio::test]

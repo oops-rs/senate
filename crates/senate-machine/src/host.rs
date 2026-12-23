@@ -2533,7 +2533,12 @@ async fn relay_shared(
                     }
                     continue;
                 }
-                len = input.read(&mut tag) => len?,
+                len = input.read(&mut tag) => match len {
+                    // On Linux, a viewer that closes with output still unread
+                    // ends this way. What it sent has been read by now.
+                    Err(error) if error.kind() == io::ErrorKind::ConnectionReset => 0,
+                    len => len?,
+                },
             };
             if len == 0 {
                 return Ok(());
@@ -3426,6 +3431,37 @@ mod tests {
             viewer.shutdown().await.unwrap();
         };
         let _ = tokio::join!(relay(host, &tty, &activity, None), with_input);
+        assert_ne!(Viewer::lock(&activity).activity.input_at, 0);
+    }
+
+    /// Linux reports a viewer that closes with output unread as a reset, and
+    /// no other system does. It is a normal detach all the same.
+    #[tokio::test]
+    async fn a_viewer_that_closes_with_output_unread_has_detached() {
+        let (pty, _pts) = pty_process::open().unwrap();
+        let (_read, write) = pty.into_split();
+        let tty = Tty::new(write, Scheme::Light, 24, 80);
+        tty.screen.output(b"START");
+        let dir = tempfile::tempdir().unwrap();
+        let activity = Mutex::new(Viewer {
+            path: dir.path().join("viewer.json"),
+            activity: ViewerActivity::default(),
+            dirty: false,
+            draft: input::Draft::default(),
+            answered_at: 0,
+        });
+        let (host, viewer) = UnixStream::pair().unwrap();
+        let leave = async {
+            let mut viewer = viewer;
+            begin_viewer(&mut viewer, 24, 80).await;
+            viewer_output(&mut viewer, b"START").await;
+            viewer.write_all(&[KEYS, 0, 1, b'x']).await.unwrap();
+            tty.screen.output(b"~never read");
+            // Up to its first byte: the rest is there when this closes.
+            while viewer.read_u8().await.unwrap() != b'~' {}
+        };
+        let (result, ()) = tokio::join!(relay(host, &tty, &activity, None), leave);
+        result.unwrap();
         assert_ne!(Viewer::lock(&activity).activity.input_at, 0);
     }
 

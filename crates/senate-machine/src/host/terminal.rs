@@ -555,6 +555,20 @@ pub async fn attach_local_with(
 
 const IMMEDIATE_REATTACH_WINDOW: Duration = Duration::from_secs(2);
 const HOST_EXIT_SETTLE: Duration = Duration::from_millis(50);
+/// How long a host may take to end once its session has. It closes its
+/// viewers first, then tells the daemon, which can take over two seconds.
+const HOST_END_LIMIT: Duration = Duration::from_secs(4);
+
+/// Whether the host has ended, waiting up to [`HOST_END_LIMIT`] for it.
+async fn host_ended(paths: &Paths, host: &senate_core::EventId) -> bool {
+    tokio::time::timeout(HOST_END_LIMIT, async {
+        while super::running(paths, host).unwrap_or(false) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .is_ok()
+}
 
 struct Detach {
     reason: &'static str,
@@ -590,24 +604,33 @@ async fn attach_socket(
     );
     let (paths, host_id) = super::viewer_address(path).context(Failure("invalid_host_address"))?;
     for attempt in 0..=1u8 {
-        let stream = super::open_viewer(path, true, Some(trace))
+        let attached = async {
+            let stream = super::open_viewer(path, true, Some(trace))
+                .await
+                .with_context(|| format!("connect to {label}'s terminal host"))?;
+            drive(
+                stream,
+                label,
+                super::dnd::LocalDrop {
+                    daemon_socket: paths.socket(),
+                    host_id: host_id.clone(),
+                },
+                attempt == 0,
+                // Only the first connection takes over: one that reconnects
+                // after a drop never displaces whoever attached meanwhile.
+                takeover && attempt == 0,
+                LocalStream::into_split,
+                trace,
+            )
             .await
-            .with_context(|| format!("connect to {label}'s terminal host"))?;
-        let detach = drive(
-            stream,
-            label,
-            super::dnd::LocalDrop {
-                daemon_socket: paths.socket(),
-                host_id: host_id.clone(),
-            },
-            attempt == 0,
-            // Only the first connection takes over: one that reconnects
-            // after a drop never displaces whoever attached meanwhile.
-            takeover && attempt == 0,
-            LocalStream::into_split,
-            trace,
-        )
-        .await?;
+        }
+        .await;
+        let detach = match attached {
+            Ok(detach) => detach,
+            // The first connection was closed because the session ended.
+            Err(_) if attempt > 0 && host_ended(&paths, &host_id).await => return Ok(()),
+            Err(error) => return Err(error),
+        };
         if detach.reason == "taken_over" {
             return Err(TakenOver.into());
         }
@@ -627,6 +650,9 @@ async fn attach_socket(
                 );
             }
             HostCloseAction::Fail => {
+                if host_ended(&paths, &host_id).await {
+                    return Ok(());
+                }
                 return Err(anyhow::anyhow!(
                     "{label}'s terminal host closed the connection unexpectedly"
                 )
