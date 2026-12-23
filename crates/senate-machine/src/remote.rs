@@ -814,7 +814,16 @@ fn new_key_kind(paths: &Paths, isolated: bool) -> keystore::Kind {
 /// writer at a time among `key-store`, pairing, `forget` and host key
 /// creation. Released when dropped. A second writer is refused, never
 /// queued: it may be the daemon.
-struct StateLock(#[allow(dead_code)] std::fs::File);
+struct StateLock(std::fs::File);
+
+impl Drop for StateLock {
+    /// Closing the file is not enough: a program being started elsewhere in
+    /// this process holds a copy of the descriptor until it execs, and the
+    /// lock with it.
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
 
 fn lock_state(dir: &Path) -> anyhow::Result<StateLock> {
     use crate::fsmode::OpenOptionsExt as _;
@@ -5497,6 +5506,19 @@ mod key_store_tests {
         assert_eq!(std::fs::read(&path)?, before);
         assert_eq!(home.move_keys(Kind::File)?.moved.len(), 2);
         assert!(!keychain::holds(&host_id));
+        Ok(())
+    }
+
+    #[test]
+    fn a_released_hold_is_free_while_a_starting_program_has_its_descriptor() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let held = lock_state(dir.path())?;
+        // What a fork copies before the new program execs.
+        let inherited = held.0.try_clone()?;
+        assert!(lock_state(dir.path()).is_err());
+        drop(held);
+        lock_state(dir.path())?;
+        drop(inherited);
         Ok(())
     }
 
