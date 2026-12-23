@@ -239,10 +239,10 @@ pub(super) fn several(written: &str, machines: &[String], locale: Locale) -> Str
 pub(super) fn unroutable(written: &str, host: &str, locale: Locale) -> String {
     locale.pick(
         format!(
-            "{written} 运行在 {host} 上，但本机没有可到达它的配对。请用 `senate setup remote connect {host}` 配对，或在 {host} 上运行此命令。"
+            "{written} 运行在 {host} 上，但本机没有可到达它的配对。请用 `senate setup remote connect {host} --at <host:port>` 配对，或在 {host} 上运行此命令。"
         ),
         format!(
-            "{written} runs on {host}, and this machine has no paired route to it. Pair it with `senate setup remote connect {host}`, or run this on {host}"
+            "{written} runs on {host}, and this machine has no paired route to it. Pair it with `senate setup remote connect {host} --at <host:port>`, or run this on {host}"
         ),
     )
 }

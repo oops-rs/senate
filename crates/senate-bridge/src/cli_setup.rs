@@ -391,7 +391,7 @@ pub(super) fn run_doctor(json: bool, fix: bool) -> anyhow::Result<()> {
         paths.home(),
         locale,
     ));
-    checks.extend(crate::remote::authority::installation_checks(&paths));
+
     checks.extend(crate::remote::key_store_check(&paths, false));
     if let Some(line) = crate::remote::authority::latest_history(&paths) {
         checks.push(crate::doctor::Check::ok("remote.last_administration", line));
@@ -904,9 +904,6 @@ pub(super) fn run_setup(command: SetupCmd, output: Output) -> anyhow::Result<()>
             | SetupCmd::Guard { .. }
             | SetupCmd::Doctor { fix: true, .. }
             | SetupCmd::Clean { yes: true, .. }
-            | SetupCmd::Node {
-                command: node_cli::Command::Join { .. }
-            }
     ) {
         require_host_operator()?;
     }

@@ -1,97 +1,54 @@
-#[cfg(windows)]
-use std::io::IsTerminal as _;
-use std::io::{self, Write as _};
-use std::net::SocketAddr;
-use std::path::PathBuf;
-
 use anyhow::{Context, ensure};
 use clap::Subcommand;
 use clap_complete::engine::CompletionCandidate;
+use std::io::{self, IsTerminal};
+use std::net::SocketAddr;
 
 use crate::BridgeConfig;
 use crate::host::{self, view::Session};
 use crate::ipc::Request;
 use crate::paths::Paths;
-use crate::remote::{self, CandidateDetails, Client, Control, Device, Row, Scopes};
+use crate::remote::{self, Client, Row};
 use senate_core::{Locale, Name, SenatorName};
 
 #[derive(Subcommand)]
 pub(super) enum Command {
-    /// Show how to install the separately built administrator helper.
-    InstallHelper {
-        /// Path to the helper artifact from the trusted build or release.
-        artifact: PathBuf,
-    },
-    /// Show remote listener, authority store, and paired machine status.
+    /// Show remote status / 查看远程状态
     Status,
-    /// Prepare the exact host key and address for administrator approval.
+    /// Enable remote access / 启用远程访问
     Enable {
-        /// Exact IP address and port to authorize on the target.
+        /// Local IP:port / 本机 IP 和端口
         #[arg(long)]
-        listen: SocketAddr,
+        listen: Option<SocketAddr>,
     },
-    /// Complete a pending enrollment request against the Windows user-owned store.
-    Enroll {
-        /// Authorization request payload printed by `pair`.
-        request: String,
+    /// Replace the Senate password / 更换 Senate 密码
+    Password {
+        /// Generate a replacement / 生成新密码
+        #[arg(long, required = true)]
+        new: bool,
     },
-    /// Print or execute the administrator command to disable the listener and its grants.
+    /// Disable access and remove all devices / 停用并移除全部设备
     Disable,
-    /// Create an expiring offer and prepare the administrator enrollment command.
+    #[command(hide = true)]
     Pair {
-        /// Give the device its own interactive attach grant.
-        #[arg(long)]
-        attach: bool,
-        /// Only grant metadata listing, with no terminal streams.
-        #[arg(long, conflicts_with_all = ["attach", "ios"])]
-        list_only: bool,
-        /// Let the Senate app on the device read what the app shows.
-        #[arg(long)]
-        app_read: bool,
-        /// Let the Senate app on the device write as you: replies, notes,
-        /// session lifecycle. Implies --app-read.
-        #[arg(long)]
-        app_control: bool,
-        /// Let the Senate app on the device make Speaker-level decisions,
-        /// each after Face ID or Touch ID there. Implies --app-control.
-        #[arg(long)]
-        app_speaker: bool,
-        /// The Senate iPhone or iPad app: watch, attach, --app-read and
-        /// --app-control. Add --app-speaker for Speaker-level decisions.
-        #[arg(long)]
-        ios: bool,
-        /// A compute node (`senated --node`): the device may hold the
-        /// persistent node tunnel to this machine, report its sessions, and
-        /// open the reverse streams this machine asks of it. Combine with
-        /// `--expires never` for a long-lived machine grant.
-        #[arg(long)]
-        node: bool,
-        /// Also show the pairing code as a QR code for the device's camera.
-        #[arg(long)]
-        qr: bool,
-        /// Maximum grant lifetime in seconds from the start of enrollment
-        /// (at most 30 days, the default).
-        #[arg(long, default_value_t = 30 * 86400)]
-        valid_secs: u64,
-        /// `never` (or `permanent`): a long-lived machine grant that does
-        /// not expire and lasts until `senate setup remote revoke`.
-        #[arg(long, value_name = "never", value_parser = parse_never, conflicts_with = "valid_secs")]
-        expires: Option<Never>,
+        /// Obsolete options / 已停用的选项
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        legacy: Vec<String>,
     },
-    /// Connect this machine to an offer. Read the pairing code from stdin.
+    /// Join as a CLI client / 作为命令行客户端加入
     Connect {
-        /// Local name for the remote machine.
+        /// Local profile name / 本地配置名
         machine: Name,
-        /// This device's label on the target machine.
+        /// Host or host:port / 主机或主机加端口
         #[arg(long)]
-        device: Name,
+        at: String,
     },
-    /// List the device grants on this machine.
+    /// List devices / 列出设备
     #[command(visible_alias = "list")]
     Devices,
-    /// Print or execute the administrator command to revoke a device and end its streams.
+    /// Remove by name or ID / 按名称或 ID 移除
     Revoke {
-        /// Device ID from the local device list.
+        /// Device name or ID / 设备名称或 ID
         device: String,
     },
     /// Choose where this machine keeps its remote TLS private keys, for new
@@ -120,39 +77,6 @@ impl From<KeyStoreArg> for remote::KeyStore {
     }
 }
 
-/// `--expires never`: the grant has no end.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct Never;
-
-fn parse_never(value: &str) -> Result<Never, String> {
-    let value = value.trim();
-    if value.eq_ignore_ascii_case("never") || value.eq_ignore_ascii_case("permanent") {
-        Ok(Never)
-    } else {
-        Err("expected `never` (or `permanent`); use --valid-secs for an expiring grant".into())
-    }
-}
-
-/// A device grant's end for `devices`: `permanent`, or its UTC time.
-fn expiry_column(device: &Device, locale: Locale) -> anyhow::Result<String> {
-    match device.expires {
-        None => Ok(locale.pick("permanent（永久）", "permanent").into()),
-        Some(expires) => Ok(chrono::DateTime::from_timestamp(expires, 0)
-            .context("invalid expiry")?
-            .to_string()),
-    }
-}
-
-/// How long a candidate's grant lasts, for the pairing prompt.
-fn validity_text(valid_secs: Option<u64>, locale: Locale) -> String {
-    match valid_secs {
-        None => locale
-            .pick("永久（直到撤销）", "permanent (until revoked)")
-            .into(),
-        Some(secs) => locale.pick(format!("{secs} 秒"), format!("{secs}s")),
-    }
-}
-
 pub(super) fn complete_machines() -> Vec<CompletionCandidate> {
     Paths::from_env().map_or_else(
         |_| Vec::new(),
@@ -165,368 +89,201 @@ pub(super) fn complete_machines() -> Vec<CompletionCandidate> {
     )
 }
 
-fn read() -> anyhow::Result<String> {
-    let mut value = String::new();
-    io::stdin().read_line(&mut value)?;
-    ensure!(!value.trim().is_empty(), "no code entered");
-    Ok(value.trim().to_owned())
-}
-
-fn local<T: serde::de::DeserializeOwned>(
-    rt: &tokio::runtime::Runtime,
-    paths: &Paths,
-    command: Control,
-) -> anyhow::Result<T> {
-    rt.block_on(super::daemon_call(
-        paths,
-        &Request::RemoteControl { command },
-    ))
-}
-
-/// Changes to this host's listener and authority store, and to where its
-/// remote keys are kept, are the person's: they use the host operator guard.
 fn needs_host_operator(command: &Command) -> bool {
     matches!(
         command,
-        Command::Enable { .. } | Command::KeyStore { store: Some(_) }
-    ) || (cfg!(windows)
-        && matches!(
-            command,
-            Command::Enroll { .. }
-                | Command::Disable
-                | Command::Pair { .. }
-                | Command::Revoke { .. }
-        ))
+        Command::Enable { .. } | Command::Password { .. } | Command::KeyStore { store: Some(_) }
+    )
+}
+
+fn configured_presence(path: &std::path::Path) -> bool {
+    #[derive(serde::Deserialize)]
+    struct Config {
+        #[serde(default)]
+        security: crate::config::SecurityConfig,
+    }
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|text| toml::from_str::<Config>(&text).ok())
+        .is_none_or(|c| c.security.user_presence_auth_enabled())
+}
+
+async fn presence_auth(paths: &Paths) -> anyhow::Result<bool> {
+    use crate::ipc::{ClientError, request};
+    use std::time::Duration;
+    let result = request::<bool>(
+        &paths.socket(),
+        &Request::RemoteControl {
+            command: remote::Control::PresenceAuth,
+        },
+        Duration::from_secs(1),
+        Duration::from_secs(5),
+    )
+    .await;
+    match result {
+        Err(ClientError::Connect { source, .. })
+            if matches!(
+                source.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
+            ) =>
+        {
+            Ok(configured_presence(&paths.config()))
+        }
+        other => Ok(other?),
+    }
+}
+
+fn publicly_routable(ip: std::net::IpAddr) -> bool {
+    match ip.to_canonical() {
+        std::net::IpAddr::V4(ip) => {
+            let [a, b, _, _] = ip.octets();
+            !(ip.is_loopback()
+                || ip.is_private()
+                || ip.is_link_local()
+                || (a == 100 && (64..128).contains(&b)))
+        }
+        std::net::IpAddr::V6(ip) => {
+            !(ip.is_loopback() || ip.is_unique_local() || ip.is_unicast_link_local())
+        }
+    }
+}
+
+fn choose(paths: &Paths, locale: Locale) -> anyhow::Result<SocketAddr> {
+    let choices = remote::listen_choices(paths)?;
+    if let [(_, at)] = choices.as_slice() {
+        return Ok(*at);
+    }
+    for (index, (name, at)) in choices.iter().enumerate() {
+        eprintln!(
+            "{}. {name}  senate setup remote enable --listen {at}",
+            index + 1
+        );
+    }
+    ensure!(
+        !choices.is_empty() && io::stdin().is_terminal(),
+        "{}",
+        locale.pick(
+            "请用 --listen IP:PORT 指定地址。",
+            "Specify an address with --listen IP:PORT."
+        )
+    );
+    eprintln!("{}", locale.pick("请选择序号", "Choose a number"));
+    let mut answer = String::new();
+    io::stdin().read_line(&mut answer)?;
+    let index = answer.trim().parse::<usize>()?;
+    Ok(choices
+        .get(index.wrapping_sub(1))
+        .context(locale.pick("无效选项", "Invalid choice"))?
+        .1)
+}
+
+pub(super) fn password(locale: Locale) -> anyhow::Result<String> {
+    remote::read_password(locale.pick("Senate 密码：", "Senate password: "))
+}
+fn show_password(password: String, locale: Locale) {
+    println!(
+        "{}",
+        locale.pick(
+            "仅显示一次，请保存到密码管理器。",
+            "Shown once. Save it in your password app."
+        )
+    );
+    println!("{password}");
 }
 
 pub(super) fn run(command: Command) -> anyhow::Result<()> {
     let paths = Paths::from_env()?;
     let locale = BridgeConfig::locale_at(&paths.config());
     let rt = super::runtime(false)?;
-    // The connecting client needs no local host service. Its process tree
-    // is checked here, and the target authorizes the proposed device.
-    if matches!(command, Command::Connect { .. }) {
-        rt.block_on(crate::daemon::approval_guard::check_host_process_tree(
-            locale,
-        ))?;
-    }
-    if needs_host_operator(&command) {
+    let can_show = matches!(command, Command::Enable { .. } | Command::Password { .. })
+        && io::stdout().is_terminal()
+        && rt
+            .block_on(crate::daemon::approval_guard::check_host_process_tree(
+                locale,
+            ))
+            .is_ok();
+    let instruction = locale.pick(
+        "请在自己的终端运行 senate setup remote password --new 获取密码。",
+        "Run senate setup remote password --new in your own terminal to get a password.",
+    );
+    ensure!(
+        can_show || !matches!(command, Command::Password { .. }),
+        "{instruction}"
+    );
+    if needs_host_operator(&command) && rt.block_on(presence_auth(&paths))? {
         super::require_host_operator()?;
     }
+    let refresh = matches!(
+        command,
+        Command::Disable | Command::Revoke { .. } | Command::Password { .. }
+    );
     match command {
-        Command::InstallHelper { artifact } => {
-            if cfg!(windows) {
-                anyhow::bail!(
-                    "{}",
-                    locale.pick(
-                        format!(
-                            "Windows 在 {} 下使用用户自有的远程授权存储；无需安装管理员助手。",
-                            remote::authority::store_dir(&paths).display()
-                        ),
-                        format!(
-                            "Windows uses a user-owned remote authority store under {}; no administrator helper is needed.",
-                            remote::authority::store_dir(&paths).display()
-                        ),
-                    )
-                );
-            }
-            use sha2::{Digest, Sha256};
-            remote::authority::check_install_location()?;
-            ensure!(
-                artifact.symlink_metadata()?.is_file(),
-                "helper source must be a regular file, not a symlink"
-            );
-            let artifact = artifact.canonicalize()?;
-            let source = artifact.to_str().context("helper path must be UTF-8")?;
-            ensure!(
-                !source.chars().any(remote::authority::unsafe_display),
-                "helper path contains unsafe display characters"
-            );
-            let digest = hex::encode(Sha256::digest(std::fs::read(&artifact)?));
-            println!(
-                "{}",
-                locale.pick(
-                    format!("源文件 SHA-256：{digest}。请与受信任发布渠道的校验和核对。"),
-                    format!(
-                        "Source SHA-256 {digest}. Use the checksum from a trusted release channel as your reference."
-                    ),
-                )
-            );
-            println!(
-                "{}",
-                locale.pick(
-                    "请在目标机器的本地终端中运行以下命令：",
-                    "Run these commands in your native target terminal:",
-                )
-            );
-            if cfg!(target_os = "macos") {
-                println!(
-                    "sudo -k /usr/bin/stat -f '%N %Su %Sp' / /usr /usr/local /usr/local/libexec"
-                );
-            } else {
-                println!(
-                    "sudo -k /usr/bin/stat -c '%n %U %A' / /usr /usr/local /usr/local/libexec"
-                );
-            }
-            println!(
-                "{}",
-                locale.pick(
-                    "请确认以上每个已存在的目录均归 root 所有，且没有同组或其他用户写权限。",
-                    "Check that every existing directory is root-owned and has no group or other write access.",
-                )
-            );
-            println!(
-                "sudo -k /usr/bin/install -d -o root -m 0755 /usr/local/libexec {}",
-                remote::authority::SYSTEM_DIR
-            );
-            println!(
-                r#"stage=$(sudo -k /usr/bin/mktemp -d /usr/local/libexec/.senate-remote-admin.XXXXXXXX)"#
-            );
-            println!(
-                r#"sudo -k /usr/bin/install -m 0700 /dev/null "${{stage:?create the root staging directory first}}/senate-remote-admin""#
-            );
-            // The shell opens the source as the ordinary user, before sudo.
-            // Root never resolves any pathname from the download directory.
-            println!(
-                r#"test ! -L '{0}' && sudo -k /bin/sh -c 'exec /bin/cat > "$1"' sh "${{stage:?create the root staging directory first}}/senate-remote-admin" < '{0}'"#,
-                source.replace('\'', "'\"'\"'")
-            );
-            println!(
-                r#"sudo -k /usr/bin/shasum -a 256 "${{stage:?create the root staging directory first}}/senate-remote-admin""#
-            );
-            if cfg!(target_os = "macos")
-                && let Some(team) = option_env!("SENATE_REMOTE_ADMIN_TEAM_ID")
-            {
-                ensure!(
-                    team.len() == 10
-                        && team
-                            .bytes()
-                            .all(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit()),
-                    "invalid helper signing team"
-                );
-                println!(
-                    r#"sudo -k /usr/bin/codesign --verify --strict -R '=anchor apple generic and identifier "dev.senate.remote-admin" and certificate leaf[subject.OU] = "{team}"' "${{stage:?create the root staging directory first}}/senate-remote-admin""#
-                );
-            }
-            println!(
-                "{}",
-                locale.pick(
-                    "如果暂存文件的 SHA-256 与独立获取的参考值不一致，请在此停止。",
-                    "Stop here unless the staged SHA-256 matches the independently obtained reference.",
-                )
-            );
-            println!(
-                r#"sudo -k /usr/bin/install -m 0440 /dev/null "${{stage:?create the root staging directory first}}/sudoers""#
-            );
-            println!(
-                r#"printf '%s\n' '{}' | sudo -k /bin/sh -c 'exec /bin/cat > "$1"' sh "${{stage:?create the root staging directory first}}/sudoers""#,
-                remote::authority::SUDOERS_RULE
-            );
-            println!(
-                r#"sudo -k /usr/sbin/visudo -cf "${{stage:?create the root staging directory first}}/sudoers" && sudo -k /bin/mv -f "$stage/sudoers" {}"#,
-                remote::authority::SUDOERS_PATH
-            );
-            println!("sudo -k /usr/sbin/visudo -c");
-            println!(
-                "{}",
-                locale.pick(
-                    "在启用助手前，请确认解析出的配置包含 /etc/sudoers.d/99-senate-remote-admin。",
-                    "Verify the parsed configuration lists /etc/sudoers.d/99-senate-remote-admin before activating the helper.",
-                )
-            );
-            println!(
-                r#"sudo -k /bin/mv -f "${{stage:?create the root staging directory first}}/senate-remote-admin" {}"#,
-                remote::authority::HELPER
-            );
-            println!("sudo -k /bin/chmod 0755 {}", remote::authority::HELPER);
-            println!(r#"sudo -k /bin/rmdir "${{stage:?create the root staging directory first}}""#);
-        }
         Command::Status => {
-            for line in status_lines_in(&paths, cfg!(windows), locale) {
+            for line in status_lines(&paths, locale) {
                 println!("{line}");
             }
         }
         Command::Enable { listen } => {
-            let request: String = local(&rt, &paths, Control::PrepareEnable { listen })?;
-            if let Some(line) = key_location_line(&paths, None, locale) {
-                println!(
-                    "{}",
-                    locale.pick(format!("主机密钥：{line}"), format!("Host key: {line}"))
-                );
-            }
-            #[cfg(windows)]
-            {
-                validate_admin_argument(Some(&request))?;
-                remote::authorize_user(&paths, &["enable".into(), request])?;
-                println!(
+            let at = match listen {
+                Some(at) => at,
+                None => choose(&paths, locale)?,
+            };
+            if publicly_routable(at.ip()) {
+                eprintln!(
                     "{}",
                     locale.pick(
-                        format!(
-                            "请在 {} 中设置 [remote] experimental = true 并重启守护进程。",
-                            paths.config().display()
-                        ),
-                        format!(
-                            "Set [remote] experimental = true in {} and restart the daemon.",
-                            paths.config().display()
-                        ),
+                        "警告：此地址可能可从公网访问。",
+                        "Warning: this address may be reachable from the internet."
                     )
                 );
             }
-            #[cfg(not(windows))]
-            {
-                print_admin("enable", Some(&request))?;
-                println!(
-                    "{}",
-                    locale.pick(
-                        "授权完成后，请设置 [remote] experimental = true 并重启守护进程。",
-                        "Set [remote] experimental = true and restart the daemon after authorization.",
-                    )
-                );
+            if let Some(value) = remote::enable(&paths, at, can_show)? {
+                show_password(value, locale);
+            } else if !can_show {
+                println!("{instruction}");
+            } else {
+                println!("{}", locale.pick("密码未变。", "Password unchanged."));
             }
+            println!(
+                "{}",
+                locale.pick(
+                    "请设置 [remote] experimental = true，然后运行 senate setup service restart。",
+                    "Set [remote] experimental = true and run senate setup service restart."
+                )
+            );
+            println!("{}", locale.pick(
+                "请使用固定地址（DHCP 保留或组网地址）。在另一台机器运行",
+                "Keep this address fixed with a DHCP reservation or mesh address. On the other machine run"
+            ));
+            println!("senate setup node join {at}");
         }
-        Command::Enroll { request } => {
-            validate_admin_argument(Some(&request))?;
-            #[cfg(windows)]
-            {
-                remote::authorize_user(&paths, &["enroll".into(), request])?;
-            }
-            #[cfg(not(windows))]
-            {
-                print_admin("enroll", Some(&request))?;
-            }
+        Command::Password { .. } => {
+            show_password(remote::authority_for(&paths)?.rotate_password()?, locale);
         }
-        Command::Disable => {
-            #[cfg(windows)]
-            {
-                remote::authorize_user(&paths, &["disable".into()])?;
-            }
-            #[cfg(not(windows))]
-            {
-                print_admin("disable", None)?;
-            }
+        Command::Pair { .. } => {
+            anyhow::bail!("{}", locale.pick(
+                "配对码已停用。请运行 senate setup remote enable，再在另一台机器上运行 senate setup node join <host:port>。",
+                "Pairing codes are no longer used. Run senate setup remote enable, then senate setup node join <host:port> on the other machine."
+            ));
         }
-        Command::Pair {
-            attach,
-            list_only,
-            app_read,
-            app_control,
-            app_speaker,
-            ios,
-            node,
-            qr,
-            valid_secs,
-            expires,
-        } => {
-            let valid_secs = expires.is_none().then_some(valid_secs);
-            let app_control = app_control || app_speaker || ios;
-            let code: String = local(
-                &rt,
+        Command::Disable => remote::authority_for(&paths)?.disable()?,
+        Command::Connect { machine, at } => {
+            let device = Name::new(remote::local_machine_name(&paths))?;
+            let (_, count) = rt.block_on(Client::join(
                 &paths,
-                Control::Pair {
-                    scopes: Scopes {
-                        watch: !list_only,
-                        attach: attach || ios,
-                        app_read: app_read || app_control,
-                        app_control,
-                        app_speaker,
-                        node,
-                    },
-                    valid_secs,
-                },
-            )?;
-            println!(
-                "{}\n{code}",
-                locale.pick(
-                    "配对码（两分钟内有效）：",
-                    "Pairing code, valid for two minutes:"
-                )
-            );
-            if qr {
-                println!("{}", qr_code(&format!("{}{code}", remote::PAIRING_LINK))?);
-                println!(
-                    "{}",
-                    locale.pick(
-                        "用设备相机扫描二维码，或在 Senate 应用中粘贴配对码。",
-                        "Scan it with the device's camera, or paste the code in the Senate app.",
-                    )
-                );
-            }
-            let candidate = rt.block_on(async {
-                let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(120);
-                loop {
-                    let pending: Option<CandidateDetails> = super::daemon_call(
-                        &paths,
-                        &Request::RemoteControl {
-                            command: Control::Candidate,
-                        },
-                    )
-                    .await?;
-                    if let Some(candidate) = pending {
-                        break Ok::<_, anyhow::Error>(candidate);
-                    }
-                    ensure!(
-                        tokio::time::Instant::now() < deadline,
-                        "{}",
-                        locale.pick("配对已过期", "pairing expired")
-                    );
-                    tokio::time::sleep(std::time::Duration::from_millis(250)).await;
-                }
-            })?;
+                &machine,
+                device,
+                &at,
+                &password(locale)?,
+                remote::DeviceKind::Cli,
+            ))?;
             println!(
                 "{}",
                 locale.pick(
-                    format!(
-                        "候选设备 {} · 密钥 {} · {} · 有效期 {}",
-                        candidate.name,
-                        candidate.key_prefix,
-                        candidate.scopes.describe(),
-                        validity_text(candidate.valid_secs, locale)
-                    ),
-                    format!(
-                        "Candidate {} · key {} · {} · valid {}",
-                        candidate.name,
-                        candidate.key_prefix,
-                        candidate.scopes.describe(),
-                        validity_text(candidate.valid_secs, locale)
-                    ),
+                    format!("已连接，替换了 {count} 个配对。"),
+                    format!("Connected. Replaced {count} pairing(s).")
                 )
             );
-            let request: String = local(&rt, &paths, Control::PrepareEnroll)?;
-            #[cfg(windows)]
-            {
-                validate_admin_argument(Some(&request))?;
-                if io::stdin().is_terminal() && io::stdout().is_terminal() {
-                    remote::authorize_user(&paths, &["enroll".into(), request])?;
-                } else {
-                    println!("senate setup remote enroll {request}");
-                }
-            }
-            #[cfg(not(windows))]
-            {
-                print_admin("enroll", Some(&request))?;
-            }
-        }
-        Command::Connect { machine, device } => {
-            print!(
-                "{}",
-                locale.pick(
-                    "请粘贴目标机器的配对码：",
-                    "Paste the target's pairing code: "
-                )
-            );
-            io::stdout().flush()?;
-            let code = read()?;
-            let id = rt.block_on(Client::pair(&paths, &machine, device, &code))?;
-            println!(
-                "{}",
-                locale.pick(
-                    format!("已将 {machine} 配对为 {}", id.name),
-                    format!("Paired {machine} as {}", id.name),
-                )
-            );
-            if let Some(line) = key_location_line(&paths, Some(&machine), locale) {
-                println!("{line}");
-            }
         }
         Command::KeyStore { store: None } => {
             println!("{}", key_store_line(&paths, locale));
@@ -539,101 +296,25 @@ pub(super) fn run(command: Command) -> anyhow::Result<()> {
             }
         }
         Command::Devices => {
-            let devices: Vec<Device> = local(&rt, &paths, Control::Devices)?;
-            for device in devices {
-                let mut scopes = vec!["list"];
-                if device.scopes.watch {
-                    scopes.push("watch");
-                }
-                if device.scopes.attach {
-                    scopes.push("attach");
-                }
-                if device.scopes.app_read {
-                    scopes.push("app_read");
-                }
-                if device.scopes.app_control {
-                    scopes.push("app_control");
-                }
-                if device.scopes.app_speaker {
-                    scopes.push("app_speaker");
-                }
-                if device.scopes.node {
-                    scopes.push("node");
-                }
-                let expiry = expiry_column(&device, locale)?;
-                println!(
-                    "{}  {}  {}  {}",
-                    device.name,
-                    device.id,
-                    scopes.join(","),
-                    expiry
-                );
+            for line in remote::authority_for(&paths)?.devices()? {
+                println!("{line}");
             }
         }
-        Command::Revoke { device } => {
-            ensure!(
-                remote::authority::pin(&device),
-                "expected the full device SPKI"
-            );
-            #[cfg(windows)]
-            {
-                remote::authorize_user(&paths, &["revoke".into(), device])?;
-            }
-            #[cfg(not(windows))]
-            {
-                print_admin("revoke", Some(&device))?;
-                eprintln!(
-                    "{}",
-                    locale.pick(
-                        "尚未撤销。请运行上面的命令完成撤销。",
-                        "Not revoked yet. Run the command above to finish."
-                    )
-                );
-            }
-        }
+        Command::Revoke { device } => remote::authority_for(&paths)?.revoke(&device)?,
+    }
+    if refresh {
+        // Wake an active listener now. The persistent store also covers an offline daemon.
+        let _ = rt.block_on(super::daemon_call::<Vec<remote::Device>>(
+            &paths,
+            &Request::RemoteControl {
+                command: remote::Control::Devices,
+            },
+        ));
     }
     Ok(())
 }
 
-/// `text` as a QR code drawn with half blocks: two modules a character
-/// row, dark on the terminal's light, with the quiet zone a scanner needs.
-fn qr_code(text: &str) -> anyhow::Result<String> {
-    let code = qrcode::QrCode::with_error_correction_level(text, qrcode::EcLevel::L)
-        .context("the pairing code is too long for a QR code")?;
-    let width = code.width();
-    let quiet = 2;
-    let dark = |x: isize, y: isize| {
-        x >= 0
-            && y >= 0
-            && (x as usize) < width
-            && (y as usize) < width
-            && code[(x as usize, y as usize)] == qrcode::Color::Dark
-    };
-    let mut out = String::new();
-    let span = width as isize + quiet;
-    let mut y = -quiet;
-    while y < span {
-        for x in -quiet..span {
-            out.push(match (dark(x, y), dark(x, y + 1)) {
-                (false, false) => '\u{2588}',
-                (true, false) => '\u{2584}',
-                (false, true) => '\u{2580}',
-                (true, true) => ' ',
-            });
-        }
-        out.push('\n');
-        y += 2;
-    }
-    out.pop();
-    Ok(out)
-}
-
-#[cfg(test)]
-fn status_lines(paths: &Paths, is_windows: bool) -> Vec<String> {
-    status_lines_in(paths, is_windows, Locale::En)
-}
-
-fn status_lines_in(paths: &Paths, is_windows: bool, locale: Locale) -> Vec<String> {
+fn status_lines(paths: &Paths, locale: Locale) -> Vec<String> {
     let mut lines = Vec::new();
     lines.push(
         remote::experimental_notice(paths)
@@ -642,46 +323,6 @@ fn status_lines_in(paths: &Paths, is_windows: bool, locale: Locale) -> Vec<Strin
             })
             .to_owned(),
     );
-    if is_windows {
-        let store_dir = remote::authority::store_dir(paths);
-        lines.push(locale.pick(
-            format!(
-                "授权存储：{}（用户自有，仅所有者 SID DACL）",
-                store_dir.display()
-            ),
-            format!(
-                "Authority store: {} (user-owned, OwnerOnly SID DACL)",
-                store_dir.display()
-            ),
-        ));
-        lines.push(locale.pick(
-            format!(
-                "warn: Windows 上的 remote.authority 使用 {} 下的用户自有存储（仅所有者 SID DACL；弱于 Unix 下 root 所有的 /etc/senate）。",
-                store_dir.display()
-            ),
-            format!(
-                "warn: remote.authority on Windows uses an advisory user-owned store at {} (OwnerOnly SID DACL; weaker than Unix root-owned /etc/senate).",
-                store_dir.display()
-            ),
-        ));
-    } else {
-        lines.push(locale.pick(
-            format!("授权存储：{}（root 所有）", remote::authority::SYSTEM_DIR),
-            format!(
-                "Authority store: {} (root-owned)",
-                remote::authority::SYSTEM_DIR
-            ),
-        ));
-    }
-    for check in remote::authority::installation_checks(paths) {
-        let level = match check.status {
-            crate::doctor::Status::Info => "info",
-            crate::doctor::Status::Ok => "ok",
-            crate::doctor::Status::Warn => "warn",
-            crate::doctor::Status::Fail => "fail",
-        };
-        lines.push(format!("  [{level}] {}: {}", check.id, check.found));
-    }
     match remote::authority_for(paths).and_then(|store| store.read()) {
         Ok(profile) => {
             if let Some(policy) = &profile.policy {
@@ -749,15 +390,6 @@ fn key_store_line(paths: &Paths, locale: Locale) -> String {
     )
 }
 
-/// Where the key just made for `machine` (`None`: this host) is kept.
-fn key_location_line(paths: &Paths, machine: Option<&Name>, locale: Locale) -> Option<String> {
-    let at = remote::key_location(paths, machine)?;
-    Some(locale.pick(
-        format!("私钥保存在：{at}"),
-        format!("Its private key is kept in {at}."),
-    ))
-}
-
 /// What `key-store <store>` did, the trade-off of key files, and what to
 /// do next.
 fn key_store_report(
@@ -767,24 +399,6 @@ fn key_store_report(
     locale: Locale,
 ) -> Vec<String> {
     let mut lines = Vec::new();
-    let word = kind.as_str();
-    if report.needs_administrator {
-        lines.push(locale.pick(
-            format!("请先在本机终端运行以下管理员命令，输入 {word} 确认；然后再次运行 `senate setup remote key-store {word}` 移动现有密钥："),
-            format!("First run this administrator command in your own terminal on this machine and type {word} to confirm; then run `senate setup remote key-store {word}` again to move the existing keys:"),
-        ));
-        lines.push(format!(
-            "sudo -k {} key-store {word}",
-            remote::authority::HELPER
-        ));
-        if kind == remote::KeyStore::File {
-            lines.push(locale.pick(
-                "这一选择保存在 root 拥有的管理员存储中，以你的用户身份运行的进程（包括编码代理）无法更改它。".to_owned(),
-                "The choice is kept in the root-owned administrator store: no process running as your user, coding agents included, can change it.".to_owned(),
-            ));
-        }
-        return lines;
-    }
     let dir = paths.home().join("remote");
     lines.push(match kind {
         remote::KeyStore::File => locale.pick(
@@ -864,32 +478,6 @@ fn key_store_report(
         );
     }
     lines
-}
-
-fn validate_admin_argument(argument: Option<&str>) -> anyhow::Result<()> {
-    if let Some(argument) = argument {
-        ensure!(
-            !argument.is_empty()
-                && argument.len() <= remote::authority::REQUEST_LIMIT
-                && argument
-                    .bytes()
-                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_')),
-            "invalid administrator request argument"
-        );
-    }
-    Ok(())
-}
-
-#[cfg(not(windows))]
-fn print_admin(action: &str, argument: Option<&str>) -> anyhow::Result<()> {
-    validate_admin_argument(argument)?;
-    let helper = remote::authority::HELPER;
-    print!("sudo -k {helper} {action}");
-    if let Some(argument) = argument {
-        print!(" {argument}");
-    }
-    println!();
-    Ok(())
 }
 
 fn label(row: &Row, machine: &Name) -> String {
@@ -1157,69 +745,21 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_pairing_link_fits_a_terminal_qr_code() -> anyhow::Result<()> {
-        // A pairing code is about a kilobyte: a host certificate and a secret.
-        let link = format!("{}{}", remote::PAIRING_LINK, "A".repeat(1100));
-        let drawn = qr_code(&link)?;
-        let rows: Vec<&str> = drawn.lines().collect();
-        assert!(rows.len() < 50, "{} rows", rows.len());
-        assert!(
-            rows.iter()
-                .all(|row| row.chars().count() == rows[0].chars().count())
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn administrator_argument_has_a_bounded_shell_safe_alphabet() -> anyhow::Result<()> {
-        validate_admin_argument(None)?;
-        validate_admin_argument(Some("Ab9_-"))?;
-        for invalid in ["", "has space", "has\nnewline", "'", "a;b", "=padding"] {
-            assert!(validate_admin_argument(Some(invalid)).is_err());
+    fn offline_presence_fails_closed() -> anyhow::Result<()> {
+        let home = tempfile::tempdir()?;
+        let path = home.path().join("config.toml");
+        assert!(configured_presence(&path));
+        std::fs::write(&path, "[security")?;
+        assert!(configured_presence(&path));
+        for value in [false, true] {
+            std::fs::write(&path, format!("[security]\nuser_presence_auth = {value}\n"))?;
+            assert_eq!(configured_presence(&path), value);
         }
-        assert!(
-            validate_admin_argument(Some(&"a".repeat(remote::authority::REQUEST_LIMIT + 1)))
-                .is_err()
-        );
         Ok(())
     }
 
     #[test]
-    fn devices_and_candidates_show_permanent_grants() -> anyhow::Result<()> {
-        let mut device = Device {
-            id: "a".repeat(64),
-            name: "mac-studio".into(),
-            scopes: Scopes::default(),
-            expires: None,
-            deadline: 0,
-        };
-        assert_eq!(expiry_column(&device, Locale::En)?, "permanent");
-        assert!(expiry_column(&device, Locale::Zh)?.contains("永久"));
-        device.expires = Some(1_750_000_000);
-        assert_eq!(
-            expiry_column(&device, Locale::En)?,
-            "2025-06-15 15:06:40 UTC"
-        );
-        assert_eq!(validity_text(Some(60), Locale::En), "60s");
-        assert!(validity_text(None, Locale::En).starts_with("permanent"));
-        Ok(())
-    }
-
-    #[test]
-    fn remote_status_reports_explicit_advisory_warning_on_windows() {
-        let dir = tempfile::tempdir().unwrap();
-        let paths = Paths::new(dir.path());
-        let lines = status_lines(&paths, true);
-        let joined = lines.join("\n");
-        assert!(
-            joined.contains("warn: remote.authority on Windows uses an advisory user-owned store")
-                && joined.contains("OwnerOnly SID DACL"),
-            "{joined}"
-        );
-    }
-
-    #[test]
-    fn choosing_the_key_store_is_the_person_s_and_showing_it_is_not() {
+    fn only_granting_access_and_changing_key_storage_consult_presence() {
         use clap::Parser as _;
         #[derive(clap::Parser)]
         struct Wrapper {
@@ -1227,6 +767,19 @@ mod tests {
             cmd: Command,
         }
         let parse = |args: &[&str]| Wrapper::try_parse_from(args).unwrap().cmd;
+        assert!(needs_host_operator(&parse(&["remote", "enable"])));
+        assert!(needs_host_operator(&parse(&[
+            "remote", "password", "--new"
+        ])));
+        for args in [
+            &["remote", "status"][..],
+            &["remote", "devices"],
+            &["remote", "disable"],
+            &["remote", "revoke", "fixture"],
+            &["remote", "connect", "fixture", "--at", "fixture"],
+        ] {
+            assert!(!needs_host_operator(&parse(args)));
+        }
         let file = parse(&["remote", "key-store", "file"]);
         assert!(matches!(
             file,
@@ -1251,20 +804,10 @@ mod tests {
         // No remote identity here: nothing reaches a Keychain.
         let dir = tempfile::tempdir()?;
         let paths = Paths::new(dir.path().join("home"));
-        let lines = status_lines(&paths, false).join("\n");
+        let lines = status_lines(&paths, Locale::En).join("\n");
         assert!(lines.contains("Remote keys: new keys: "), "{lines}");
 
         let file = remote::KeyStore::File;
-        let pending = remote::KeyStoreReport {
-            needs_administrator: true,
-            ..Default::default()
-        };
-        let said = key_store_report(&paths, file, &pending, Locale::En).join("\n");
-        let helper = format!("sudo -k {} key-store file", remote::authority::HELPER);
-        assert!(said.contains(&helper), "{said}");
-        assert!(said.contains("root-owned administrator store"), "{said}");
-        assert!(!said.contains("Moved"), "{said}");
-
         let moved = remote::KeyStoreReport {
             moved: vec!["host key".into()],
             ..Default::default()
@@ -1277,75 +820,26 @@ mod tests {
     }
 
     #[test]
-    fn remote_cli_parses_status_enroll_and_list_alias() {
-        use clap::Parser as _;
+    fn join_has_no_password_argument() {
         #[derive(clap::Parser)]
         struct Wrapper {
             #[command(subcommand)]
             cmd: Command,
         }
-        assert!(matches!(
-            Wrapper::try_parse_from(["remote", "status"]).unwrap().cmd,
-            Command::Status
-        ));
-        assert!(matches!(
-            Wrapper::try_parse_from(["remote", "list"]).unwrap().cmd,
-            Command::Devices
-        ));
-        for never in ["never", "NEVER", "Permanent"] {
-            assert!(matches!(
-                Wrapper::try_parse_from(["remote", "pair", "--expires", never])
-                    .unwrap()
-                    .cmd,
-                Command::Pair {
-                    expires: Some(Never),
-                    ..
-                }
-            ));
-        }
-        assert!(matches!(
-            Wrapper::try_parse_from(["remote", "pair"]).unwrap().cmd,
-            Command::Pair {
-                expires: None,
-                valid_secs: 2_592_000,
-                ..
-            }
-        ));
-        assert!(matches!(
-            Wrapper::try_parse_from(["remote", "pair", "--node", "--expires", "never"])
-                .unwrap()
-                .cmd,
-            Command::Pair {
-                node: true,
-                expires: Some(Never),
-                ..
-            }
-        ));
-        assert!(matches!(
-            Wrapper::try_parse_from(["remote", "pair", "--node", "--list-only", "--app-read"])
-                .unwrap()
-                .cmd,
-            Command::Pair {
-                node: true,
-                list_only: true,
-                app_read: true,
-                ..
-            }
-        ));
-        assert!(matches!(
-            Wrapper::try_parse_from(["remote", "pair"]).unwrap().cmd,
-            Command::Pair { node: false, .. }
-        ));
-        assert!(Wrapper::try_parse_from(["remote", "pair", "--expires", "30d"]).is_err());
+        use clap::Parser as _;
+        assert!(Wrapper::try_parse_from(["remote", "password", "--new"]).is_ok());
+        assert!(Wrapper::try_parse_from(["remote", "password"]).is_err());
         assert!(
-            Wrapper::try_parse_from(["remote", "pair", "--expires", "never", "--valid-secs", "60"])
-                .is_err()
+            Wrapper::try_parse_from([
+                "remote",
+                "connect",
+                "fixture",
+                "--at",
+                "fixture",
+                "--password",
+                "invalid"
+            ])
+            .is_err()
         );
-        assert!(matches!(
-            Wrapper::try_parse_from(["remote", "enroll", "REQ"])
-                .unwrap()
-                .cmd,
-            Command::Enroll { .. }
-        ));
     }
 }

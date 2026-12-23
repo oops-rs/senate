@@ -1,9 +1,7 @@
 //! `senate setup node`: make this machine a compute node of a control
 //! plane, and show how it stands.
 
-use std::io::{self, Write as _};
-
-use anyhow::{Context, bail};
+use anyhow::Context;
 use clap::Subcommand;
 
 use crate::BridgeConfig;
@@ -15,20 +13,10 @@ use senate_core::Name;
 
 #[derive(Subcommand)]
 pub(super) enum Command {
-    /// Pair with a control plane as its compute node and set [node].
-    ///
-    /// On the control plane, make the code with
-    /// `senate setup remote pair --node --expires never`. This pairs with
-    /// it, checks that the grant is a node grant, and writes
-    /// `[node] hub = "<name>"` to senate.toml. Restart senated after.
-    #[command(after_help = "Examples:
-  senate setup node join <code> --name studio
-  senate setup node join <code> --name studio \\
-      --address studio.mesh:7443 --replace-local")]
+    /// Join a control plane / 加入控制面
     Join {
-        /// The pairing code, or its senate://pair link (read from stdin
-        /// when left out).
-        code: Option<String>,
+        /// Host or host:port / 主机或主机加端口
+        address: String,
         /// The control plane's name here (its paired machine profile).
         #[arg(long, default_value = "hub")]
         name: Name,
@@ -56,19 +44,19 @@ pub(super) fn run(command: Command) -> anyhow::Result<()> {
     let paths = Paths::from_env()?;
     match command {
         Command::Join {
-            code,
+            address,
             name,
             device,
             addresses,
             replace_local,
-        } => join(&paths, code, name, device, addresses, replace_local),
+        } => join(&paths, address, name, device, addresses, replace_local),
         Command::Status { json } => status(&paths, json),
     }
 }
 
 fn join(
     paths: &Paths,
-    code: Option<String>,
+    address: String,
     hub: Name,
     device: Option<Name>,
     addresses: Vec<String>,
@@ -100,40 +88,15 @@ fn join(
         &BridgeConfig::new("", "", device.clone()),
     )
     .map_err(anyhow::Error::msg)?;
-    if remote::paired(paths, &hub) {
-        bail!(
-            "{hub} is already paired here; pick another --name, or forget it first by removing ~/.senate/remote/machines/{hub}.json"
-        );
-    }
-    let code = match code {
-        Some(code) => code,
-        None => {
-            print!(
-                "{}",
-                locale.pick(
-                    "请粘贴控制面的配对码：",
-                    "Paste the control plane's pairing code: "
-                )
-            );
-            io::stdout().flush()?;
-            let mut value = String::new();
-            io::stdin().read_line(&mut value)?;
-            value.trim().to_owned()
-        }
-    };
-    anyhow::ensure!(!code.is_empty(), "no code entered");
     let rt = super::runtime(false)?;
-    rt.block_on(crate::daemon::approval_guard::check_host_process_tree(
-        locale,
+    let (_, count) = rt.block_on(Client::join(
+        paths,
+        &hub,
+        device.clone(),
+        &address,
+        &super::remote_cli::password(locale)?,
+        remote::DeviceKind::Node,
     ))?;
-    let granted = rt.block_on(Client::pair(paths, &hub, device.clone(), &code))?;
-    if !granted.scopes.node {
-        let _ = remote::forget(paths, &hub);
-        bail!(
-            "{hub} granted this machine no node grant: on the control plane, make the code with `senate setup remote pair --node --expires never`, revoke this device there (`senate setup remote revoke {}`), and join again",
-            granted.id
-        );
-    }
     std::fs::write(&config_path, joined)
         .with_context(|| format!("writing {}", config_path.display()))?;
     if let Some(at) = remote::key_location(paths, Some(&hub)) {
@@ -149,12 +112,12 @@ fn join(
         "{}",
         locale.pick(
             format!(
-                "已作为 {device} 加入控制面 {hub}（{}）。重启 senated 以节点模式运行：senate setup service restart",
-                granted.expiry_text()
+                "已作为 {device} 加入控制面 {hub}（替换了 {} 个配对）。重启 senated 以节点模式运行：senate setup service restart",
+                count
             ),
             format!(
-                "Joined control plane {hub} as {device} ({}). Restart senated to run as its node: senate setup service restart",
-                granted.expiry_text()
+                "Joined control plane {hub} as {device} (replaced {} pairing(s)). Restart senated to run as its node: senate setup service restart",
+                count
             ),
         )
     );
@@ -212,7 +175,7 @@ fn render(view: &NodeView) -> String {
     let Some(hub) = &view.hub else {
         out.push_str("Node mode: off (no [node] in senate.toml)\n");
         out.push_str(&format!("This machine: {}\n", view.machine));
-        out.push_str("Join a control plane: senate setup node join <code> --name <hub>\n");
+        out.push_str("Join a control plane: senate setup node join <host:port> --name <hub>\n");
         return out;
     };
     out.push_str(&format!("Node mode: on, control plane {hub}\n"));
