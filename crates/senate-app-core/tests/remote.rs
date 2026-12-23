@@ -221,7 +221,11 @@ async fn a_read_only_device_writes_nothing_and_a_bad_code_is_refused() {
             .iter()
             .any(|r| matches!(r, Request::Answer { .. }))
     );
-    assert!(senate_app_core::parse_offer_code("senate://pair?code=nonsense".into()).is_err());
+    assert!(
+        senate_app_core::join(String::new(), String::new(), String::new())
+            .await
+            .is_err()
+    );
     machine.abort();
 }
 

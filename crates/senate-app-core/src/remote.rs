@@ -1,9 +1,6 @@
 //! The app on a phone or tablet: a paired Mac over the local network.
 //!
-//! Pairing ([`enroll_remote`]) makes a device key in memory and enrolls it
-//! with the pairing code the Mac shows (`senate setup remote pair --ios --qr`):
-//! the device shows a comparison code, the Mac's administrator types it
-//! there, and the app gets a [`RemoteConfig`] to keep in its keychain. A
+//! Password join returns a pinned configuration for the app keychain. A
 //! core made with [`AppCore::new_remote`] then reaches that Mac's daemon
 //! through its remote listener, with the same calls as on the Mac itself,
 //! within the grant the device was given. [`AppCore::update_endpoint`]
@@ -76,15 +73,6 @@ fn failed(error: impl std::fmt::Display) -> CoreError {
     }
 }
 
-/// What a pairing code offers, before pairing.
-#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
-pub struct PairingOfferView {
-    /// The Mac's listener, `address:port`.
-    pub at: String,
-    /// Its key pin (64 hex digits); Bonjour names the first 16.
-    pub host_pin: String,
-}
-
 /// What a device was granted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Record)]
 pub struct RemoteScopes {
@@ -110,24 +98,16 @@ impl From<remote::Scopes> for RemoteScopes {
 /// A finished pairing: what to keep, and what the Mac granted.
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct EnrolledDevice {
+    pub replaced: u64,
     pub config: RemoteConfig,
     /// This device's id on the Mac (its key pin).
     pub device_id: String,
     pub name: String,
     pub host_pin: String,
     /// When the grant ends, Unix seconds; `None` for a permanent machine
-    /// grant (`senate setup remote pair --expires never`), until revoked.
+    /// grant until revoked.
     pub expires: Option<i64>,
     pub scopes: RemoteScopes,
-}
-
-/// Told the comparison code to show while pairing waits for the Mac.
-#[uniffi::export(foreign)]
-pub trait EnrollListener: Send + Sync {
-    /// Show `code` (`XXXX-XXXX-…`); the Mac's administrator types it there.
-    /// `scopes` is what the Mac proposes to grant, until `expires` (Unix
-    /// seconds; `None`: permanent, until revoked).
-    fn on_comparison(&self, code: String, scopes: RemoteScopes, expires: Option<i64>);
 }
 
 /// A runtime for what runs before there is a core: pairing.
@@ -147,45 +127,25 @@ fn pairing_runtime() -> Result<&'static tokio::runtime::Runtime, CoreError> {
     Ok(RUNTIME.get_or_init(|| runtime))
 }
 
-/// Read a pairing code, bare or as a `senate://pair?code=` link.
+/// Join an app to the listener. Keep the returned credentials in the app keychain.
 #[uniffi::export]
-pub fn parse_offer_code(code: String) -> Result<PairingOfferView, CoreError> {
-    let offer = remote::inspect_pairing_code(&code).map_err(|e| CoreError::Invalid {
-        message: format!("{e:#}"),
-    })?;
-    Ok(PairingOfferView {
-        at: offer.at.to_string(),
-        host_pin: offer.host_pin,
-    })
-}
-
-/// Pair this device with the Mac a pairing code offers, as `device_name`
-/// (lowercase letters, digits and `-`). Returns once the Mac's
-/// administrator confirmed the comparison code (two minutes at most).
-#[uniffi::export]
-pub async fn enroll_remote(
-    code: String,
+pub async fn join(
+    address: String,
+    password: String,
     device_name: String,
-    listener: Arc<dyn EnrollListener>,
 ) -> Result<EnrolledDevice, CoreError> {
     let name = Name::new(&device_name).map_err(|e| CoreError::Invalid {
         message: format!("device name {device_name:?}: {e}"),
     })?;
     let task = pairing_runtime()?.spawn(async move {
-        remote::enroll(&code, name, move |comparison, proposed| {
-            listener.on_comparison(
-                comparison.to_string(),
-                proposed.scopes.into(),
-                proposed.expires,
-            );
-        })
-        .await
+        remote::join(&address, &password, name, remote::DeviceKind::App).await
     });
-    let (device, credentials) = task
+    let (device, credentials, replaced) = task
         .await
         .map_err(failed)?
         .map_err(|e| failed(format!("{e:#}")))?;
     Ok(EnrolledDevice {
+        replaced,
         host_pin: credentials.host_pin().map_err(failed)?,
         device_id: device.id,
         name: device.name,
@@ -255,7 +215,7 @@ impl Drop for TerminalStream {
 
 #[uniffi::export]
 impl AppCore {
-    /// A core for a paired Mac (from [`enroll_remote`], kept by the app).
+    /// A core for a paired Mac (from [`join`], kept by the app).
     /// `language` as for [`AppCore::new`]. Connects nothing until
     /// [`AppCore::start`].
     #[uniffi::constructor]

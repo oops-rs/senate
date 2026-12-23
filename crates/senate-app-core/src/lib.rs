@@ -90,9 +90,8 @@ pub use reads::{
     StatusLine, StatusLink, StatusStep, ThreadEvent, ThreadView,
 };
 pub use remote::{
-    EnrollListener, EnrolledDevice, LaunchProfileView, MachineSummary, PairingOfferView,
-    RemoteConfig, RemoteScopes, SpawnedSession, TerminalListener, TerminalStream, enroll_remote,
-    parse_offer_code,
+    EnrolledDevice, LaunchProfileView, MachineSummary, RemoteConfig, RemoteScopes, SpawnedSession,
+    TerminalListener, TerminalStream, join,
 };
 pub use state::{
     AgentInfo, AppState, ApprovalRequest, ArtifactItem, ChairLine, ChildLine, ChildSeatLine,
