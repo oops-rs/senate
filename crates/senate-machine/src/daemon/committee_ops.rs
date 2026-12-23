@@ -87,13 +87,13 @@ impl Shared {
             Some(ipc::MessageId::Work { key, source }) => (key, source),
         };
         if !senate_core::derived_ids::valid_operation_key(&key)
-            || event.kind != Kind::Request
+            || !matches!(event.kind, Kind::Request | Kind::Question)
             || event.to.contains(&Address::AnyAgent)
             || source.as_ref().is_some_and(|c| c != &event.committee)
         {
             return Err(IpcError::bad_request(self.locale.pick(
-                "请提供 1 至 128 个字符的非空白键（无控制字符）、明确的工作目标并核对来源委员会。",
-                "Keyed work needs a nonblank key (1 to 128 characters, no control characters), explicit recipient and matching source committee.")));
+                "请提供 1 至 128 个字符的非空白键（无控制字符）、明确的收件人并核对来源委员会。",
+                "A keyed message needs a nonblank key (1 to 128 characters, no control characters), explicit recipient and matching source committee.")));
         }
         let me = self.api.me().await.map_err(server_error)?;
         if me.epoch.is_empty() || me.person != self.config.person {

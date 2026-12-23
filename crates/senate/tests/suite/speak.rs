@@ -2076,6 +2076,41 @@ async fn keyed_work_survives_lost_reply_restart_concurrency_and_reset() {
     assert_ne!(root.id, last(&h).id);
 }
 
+/// A question repeated with its key after a lost reply is asked once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_keyed_question_is_asked_once_and_is_not_the_request_of_that_key() {
+    let mut h = machine(false).await;
+    let args = [
+        "ask",
+        "claude",
+        "Can you plan this?",
+        "--committee",
+        "refund-v2",
+        "--idempotency-key",
+        "goal",
+    ];
+    h.server.state.inner.lock().unwrap().lose_work_ack = true;
+    let lost = senate(&h, &args, None, None).await;
+    assert_eq!(lost.status.code(), Some(6), "{} {}", out(&lost), err(&lost));
+    let original = last(&h);
+    assert_eq!(original.kind, Kind::Question);
+    h.stop().await;
+    h.start().await;
+    let again = senate(&h, &args, None, None).await;
+    assert!(again.status.success(), "{}", err(&again));
+    assert!(out(&again).contains("Question created"), "{}", out(&again));
+    let work = senate(&h, &[&args[..], &["--work"]].concat(), None, None).await;
+    assert!(
+        !work.status.success() && err(&work).contains("operation"),
+        "{} {}",
+        out(&work),
+        err(&work)
+    );
+    let asked = h.server.events("refund-v2");
+    assert_eq!(asked.len(), 1, "{asked:?}");
+    assert_eq!(asked[0].id, original.id);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn keyed_work_wait_prints_before_interruption_and_resumes() {
     use tokio::io::{AsyncBufReadExt, BufReader};
@@ -2130,7 +2165,16 @@ async fn keyed_work_requires_explicit_routing_and_a_known_epoch() {
     let h = machine(false).await;
     let key = ["--idempotency-key", "review"];
     for args in [
-        vec!["ask", "claude", "check", "--committee", "refund-v2"],
+        vec![
+            "ask",
+            "--note",
+            "claude",
+            "check",
+            "--committee",
+            "refund-v2",
+        ],
+        vec!["ask", "claude", "check"],
+        vec!["ask", "*", "check", "--committee", "refund-v2"],
         vec!["ask", "--work", "claude", "check"],
         vec!["ask", "--work", "*", "check", "--committee", "refund-v2"],
         vec![

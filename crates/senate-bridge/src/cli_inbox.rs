@@ -373,7 +373,7 @@ pub(super) fn speak_new(
                 }
                 eprintln!("{receipt}");
             } else {
-                output.print(&ipc::work_created(&sent.posted, sent.locale));
+                output.print(&ipc::work_created(&sent.posted, kind, sent.locale));
                 std::io::stdout().flush()?;
                 if wait.is_none() {
                     return Ok(());

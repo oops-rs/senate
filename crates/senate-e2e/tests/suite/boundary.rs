@@ -1670,6 +1670,29 @@ async fn another_committees_chair_receives_discussion_but_requests_wait_on_the_d
     chair
         .wait_for("The client now uses the qualified address.")
         .await;
+    // A question with a key goes to the chair directly, and once.
+    let question = || Request::Send {
+        session: Laptop::session("author"),
+        kind: SayKind::Question,
+        to: vec![],
+        at: Some(senate_core::Locator::parse_short("senate::chair").unwrap()),
+        body: "Which clients still use the old address?".into(),
+        refs: None,
+        id: Some(senate_bridge::ipc::MessageId::new_work(
+            Some("clients".into()),
+            Some(source.clone()),
+        )),
+    };
+    let asked: SendReply = desk.ipc(question()).await;
+    let replay: SendReply = desk.ipc(question()).await;
+    assert!(!asked.on_the_desk());
+    assert!(!asked.posted.duplicate && replay.posted.duplicate);
+    assert_eq!(replay.posted.seq, asked.posted.seq);
+    let copies = desk.events_of(&target).await;
+    let copies = copies
+        .iter()
+        .filter(|e| e.body == "Which clients still use the old address?");
+    assert_eq!(copies.count(), 1);
     let keyed = |target: &str| Request::Send {
         session: Laptop::session("author"),
         kind: SayKind::Request,

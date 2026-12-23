@@ -444,7 +444,7 @@ stdin.")]
     Ask {
         #[arg(long, conflicts_with = "note", help = cli_help::locale().pick("分派工作。", "Assign work."))]
         work: bool,
-        #[arg(long, requires_all = ["work", "committee"], help = cli_help::locale().pick(
+        #[arg(long, requires = "committee", conflicts_with = "note", help = cli_help::locale().pick(
             "指定 --committee 和明确收件人。键须为 1 至 128 个字符，不含控制字符。创建未知（退出码 6）时原命令同键重试。创建不代表投递、接手或请求人验收。",
             "Use --committee, an explicit recipient and a nonblank key of 1 to 128 characters without controls. If creation is unknown (exit 6), repeat the same command and key. Creation does not confirm delivery, take-up or requester acceptance."))]
         idempotency_key: Option<String>,

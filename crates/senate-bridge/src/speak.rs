@@ -173,7 +173,7 @@ pub fn render_sent(
     let c = &posted.committee;
     let seq = posted.seq;
     if posted.handoff.is_some() {
-        return ipc::work_created(posted, locale);
+        return ipc::work_created(posted, SayKind::Request, locale);
     }
     let to = to_phrase(wrote, posted, locale);
     let k = word(kind);

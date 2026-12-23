@@ -3297,4 +3297,15 @@ async fn keyed_work_mcp_binds_thread_and_refs_without_checkout_defaults() {
         assert!(err && text.contains(reason), "{text}");
     }
     assert_eq!(h.server.events("refund-v2").len(), 1);
+
+    // The same for a question, under a key of its own.
+    let question = json!({"to":"copilot","body":"Can you plan it?","idempotency_key":"goal"});
+    h.server.state.inner.lock().unwrap().lose_work_ack = true;
+    let (err, text) = mcp.call("ask", question.clone()).await;
+    assert!(!err && text.starts_with("UNKNOWN "), "{text}");
+    let (err, text) = mcp.call("ask", question).await;
+    assert!(!err && text.contains("Question created"), "{text}");
+    let events = h.server.events("refund-v2");
+    assert_eq!(events.len(), 2);
+    assert_eq!(events[1].kind, Kind::Question);
 }

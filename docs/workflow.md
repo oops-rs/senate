@@ -29,13 +29,13 @@ senate inbox --all
 
 Assign work with `senate ask --work codex "Review this change" --wait`. Use `senate thread show 12` to read a thread, `senate thread take 12` to take it over, and `senate inbox close 12` to archive it.
 
-### Retry a work request
+### Retry a request or question
 
 ```sh
 senate ask --work --committee refund --idempotency-key review-43 codex "Review this change" --wait --json
 ```
 
-Choose a new nonblank key for each new request. Keys contain 1 to 128 Unicode
+Choose a new nonblank key for each new message. Keys contain 1 to 128 Unicode
 characters with no control characters. If creation is unknown, repeat
 the same command with the same key, including the same input bytes for stdin.
 Keep the Senate, log epoch, authenticated person, sending identity and source
@@ -44,9 +44,13 @@ committee fixed. A different scope starts a separate request. The CLI requires
 committee with `--committee`. An agent names its bound source committee and can
 address another committee with a qualified recipient.
 
-In MCP use `ask` with `request: true`, an explicit `to`, and `idempotency_key`.
+For a question, omit `--work`. A key belongs to one message: using it for
+both a question and a request conflicts. Notes take no key.
+
+In MCP use `ask` with an explicit `to` and `idempotency_key`, and
+`request: true` for work.
 The session supplies the author and source committee. Delegation keeps its
-own `attempt_id`. Keyed requests omit the session's default branch. Supply
+own `attempt_id`. Keyed messages omit the session's default branch. Supply
 `refs.branch` explicitly if needed. A changed effective target, text, root
 thread or code reference conflicts. A retry rechecks current authority.
 The key never grants permission. Older daemons cannot decode a keyed ID.

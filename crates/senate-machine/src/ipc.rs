@@ -3598,7 +3598,7 @@ impl ChairStatus {
     }
 }
 
-pub fn work_created(posted: &Posted, l: Locale) -> String {
+pub fn work_created(posted: &Posted, kind: SayKind, l: Locale) -> String {
     if let Some(info) = &posted.handoff {
         return format!(
             "{}#{} · {}",
@@ -3617,6 +3617,14 @@ pub fn work_created(posted: &Posted, l: Locale) -> String {
     }
     let c = &posted.committee;
     let n = posted.seq;
+    if kind == SayKind::Question {
+        return l.pick(
+            format!("{c} 已创建提问 seq {n}。投递情况未知，回答会写入该线程。"),
+            format!(
+                "Question created on {c}, seq {n}. Delivery unknown. The answer goes in its thread."
+            ),
+        );
+    }
     l.pick(
         format!("{c} 已创建请求 seq {n}。投递、接手和请求人验收情况未知。"),
         format!(

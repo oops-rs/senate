@@ -947,7 +947,7 @@ async fn append(
         );
     }
     let lose_ack = lose_ack
-        || (ev.kind == Kind::Request
+        || (matches!(ev.kind, Kind::Request | Kind::Question)
             && std::mem::take(&mut st.inner.lock().unwrap().lose_work_ack));
     let (event, duplicate) = st.store(ev, true);
     if lose_ack {
