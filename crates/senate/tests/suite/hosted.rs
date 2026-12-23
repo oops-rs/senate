@@ -331,16 +331,26 @@ async fn attach_with_many_sessions_bounds_picker_and_host_startup() {
                 picker_times.push((selector, delay, painted, Duration::from_secs(bound)));
                 input.write_all(b"\r").await.unwrap();
             }
-            tokio::time::timeout(TIMEOUT, wait_terminal_output(&mut output, b"\x1b[c"))
-                .await
-                .unwrap();
-            input.write_all(b"\x1b[?62;22c").await.unwrap();
-            tokio::time::timeout(
-                TIMEOUT,
-                wait_terminal_output(&mut output, b"fixture screen"),
-            )
-            .await
-            .unwrap();
+            for (marker, answer) in [
+                (&b"\x1b[c"[..], &b"\x1b[?62;22c"[..]),
+                (b"fixture screen", b""),
+            ] {
+                let shown = tokio::time::timeout(TIMEOUT, terminal_contains(&mut output, marker))
+                    .await
+                    .unwrap();
+                if !matches!(shown, Ok(true)) {
+                    let exit = tokio::time::timeout(TIMEOUT, child.wait_with_output())
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    panic!(
+                        "{delay:?} {selector:?}: closed before {marker:?} ({shown:?}), {}: {}",
+                        exit.status,
+                        String::from_utf8_lossy(&exit.stderr)
+                    );
+                }
+                input.write_all(answer).await.unwrap();
+            }
             eprintln!("{delay:?} {selector:?}: screen {:?}", start.elapsed());
             if picker.is_none() && delay.is_zero() {
                 healthy_attach = healthy_attach.max(opening.elapsed());
@@ -373,7 +383,17 @@ async fn attach_with_many_sessions_bounds_picker_and_host_startup() {
                 wait_terminal_output(&mut output, b"\x1b[c").await;
                 input.write_all(b"\x1b[?62;22c").await.unwrap();
             }
-            child.wait_with_output().await.unwrap()
+            // Keep reading, as a terminal does. On macOS a process that
+            // leaves output unread in its terminal is held up as it exits,
+            // which used most of the second allowed below.
+            let mut unread = Vec::new();
+            let exit = child.wait_with_output();
+            tokio::pin!(exit);
+            tokio::select! {
+                exit = &mut exit => exit,
+                _ = output.read_to_end(&mut unread) => exit.await,
+            }
+            .unwrap()
         })
         .await;
         failures.push((primary, expected, outcome, start.elapsed()));
