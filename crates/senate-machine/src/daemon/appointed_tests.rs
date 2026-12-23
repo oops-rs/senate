@@ -33,6 +33,18 @@ pub(super) async fn rig_counted(
     speaker: &str,
     second_owner: bool,
 ) -> (senate_server::Running, Front) {
+    rig_under(home, store, reads, speaker, second_owner, None).await
+}
+
+/// [`rig_counted`], as a child of the Senate `parent` if one is given.
+async fn rig_under(
+    home: &std::path::Path,
+    store: Arc<senate_log::MemoryStore>,
+    reads: Arc<std::sync::atomic::AtomicUsize>,
+    speaker: &str,
+    second_owner: bool,
+    parent: Option<&str>,
+) -> (senate_server::Running, Front) {
     senate_keystore::keychain::use_fake();
     let alice: senate_core::Name = "alice".parse().unwrap();
     let mut roster = RosterConfig {
@@ -48,13 +60,17 @@ pub(super) async fn rig_counted(
         roster.principals.push(Principal::new(bob.clone()));
         roster.agents.push(SeatedAgent::new(agent("foreign"), bob));
     }
-    let server =
-        senate_server::Server::builder(senate_server::ServerConfig::new(roster, vec![]), store)
-            .local_person(alice)
-            .with_administration(Administration::ServicesAndGovernance)
-            .start()
-            .await
-            .unwrap();
+    if let Some(parent) = parent {
+        roster.speaker = Some(format!("{parent}::senator::{speaker}").parse().unwrap());
+    }
+    let mut server_config = senate_server::ServerConfig::new(roster, vec![]);
+    server_config.parent = parent.map(|parent| parent.parse().unwrap());
+    let server = senate_server::Server::builder(server_config, store)
+        .local_person(alice)
+        .with_administration(Administration::ServicesAndGovernance)
+        .start()
+        .await
+        .unwrap();
     let routes = server.local_bridge.clone().unwrap();
     let desk = routes.personal().unwrap().clone();
     let fail_once = AtomicBool::new(true);
@@ -136,6 +152,10 @@ pub(super) async fn rig_counted(
             common.companion_config.claude_bin = std::env::current_exe().unwrap();
         }
         config.token.clear();
+        config.uplink = parent.map(|_| crate::config::Uplink {
+            url: "http://127.0.0.1:1".into(),
+            token: "above".into(),
+        });
         common.personal = Some(Arc::new(desk));
     })
     .await;
@@ -181,6 +201,56 @@ async fn enable_with(front: &Front, verified: bool) {
         .unwrap();
     assert!(reply.ok, "{:?}", reply.error);
     assert_eq!(reply.result, Some(serde_json::json!([])));
+}
+
+/// A parent never reads this log, so having one does not keep the person
+/// from enabling chairs. A child Senate still does.
+#[tokio::test]
+async fn chairs_are_enabled_under_a_parent_but_not_over_a_child() {
+    let dir = tempfile::tempdir().unwrap();
+    let (server, front) = rig_under(
+        dir.path(),
+        Arc::default(),
+        Arc::default(),
+        "alice",
+        false,
+        Some("/acme"),
+    )
+    .await;
+    let shared = front.primary();
+    assert!(shared.uplink.is_some());
+    let child = senate_core::ChildSenate::new("below".parse().unwrap(), agent("alice"));
+    lock(&shared.children).push(child);
+    let refused = shared.personal_readers_ready().unwrap_err().message;
+    assert!(refused.contains("child Senate"), "{refused}");
+    assert!(!refused.contains("Upgrade"), "{refused}");
+    lock(&shared.children).clear();
+    enable(&front).await;
+    assert!(front.chair_review().await.unwrap().enabled);
+
+    // The chair's own request to a worker carries its authority. The same
+    // one brought down from the parent, as the uplink writes it, does not,
+    // and one that claims the chair's authority is refused.
+    let term = appoint(shared, "lead").await;
+    let own = shared.api.append(&assignment()).await.unwrap().event;
+    assert_eq!(senate_core::delegation::grant_id(&own), Some(term));
+    let mut down = assignment();
+    down.from = Address::Committee;
+    let origin = senate_core::Origin {
+        locator: "/acme::project::speaker".parse().unwrap(),
+        thread: Seq(1),
+    };
+    down = down.with_meta(meta::ORIGIN, origin.value());
+    let admin = server.admin().unwrap();
+    let stored = admin.append(down.clone()).await.unwrap().event;
+    assert_eq!(senate_core::delegation::grant_id(&stored), None);
+    let permit = shared.api.delegation(&project(), stored.seq).await.unwrap();
+    assert!(permit.is_none());
+    down.id = EventId::new();
+    down.meta.extend(own.meta.clone());
+    let refused = admin.append(down).await.unwrap_err().to_string();
+    assert!(refused.contains("delegation missing"), "{refused}");
+    server.shutdown().await.unwrap();
 }
 
 async fn appoint(shared: &Shared, name: &str) -> EventId {

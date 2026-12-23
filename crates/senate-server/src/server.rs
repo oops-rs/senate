@@ -215,12 +215,12 @@ impl ServerBuilder {
             HeaderValue::from_str(epoch)
                 .map_err(|_| ServerError::Epoch(format!("{epoch:?} is not a valid header value")))
         };
+        // A parent is not a reader: it has no access to this log, only what
+        // the uplink writes there itself.
         let reader_blocker = if self.auth.is_some() || !self.config.tokens.is_empty() {
             Some("server bearer tokens or custom authentication")
         } else if self.roster.is_some() || self.config.roster.principals.len() != 1 {
             Some("custom roster or additional principals")
-        } else if self.config.parent.is_some() {
-            Some("parent Senate")
         } else if simulator.is_some() {
             Some("chat simulator")
         } else {

@@ -584,6 +584,82 @@ async fn the_desk_forwards_an_agents_question_above_and_the_answer_comes_back_do
     world.stop().await;
 }
 
+/// Why a parent does not keep a Senate from enabling chair authority: it
+/// has no access to the log below, and a request from above reaches the
+/// chair as one from `committee`, with no authority of its own.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn chair_authority_under_a_parent_stays_below() {
+    let world = team_above().await;
+    let dir = tempfile::tempdir().unwrap();
+    let mut desk = Desk::new(
+        dir.path(),
+        "alice",
+        Locale::En,
+        &under(&world, "tok-alice", ""),
+    );
+    desk.start().await;
+    assert_eq!(
+        desk.wait_registration().await.registration,
+        Registration::Registered
+    );
+    let claude = desk.inbox("s-claude");
+    desk.session_start("s-claude", &claude).await.unwrap();
+    desk.wait_connected("claude", true).await;
+    let admin = desk.senate().daemon.admin.clone();
+    admin.set_chair(&refund(), path("claude")).await.unwrap();
+
+    // Enabling also checks that the log has no reader but its person. The
+    // people of the Senate above are not people here.
+    let (url, token) = (desk.senate().url.clone(), desk.senate().token.clone());
+    let me = me_at(&url, &token).await;
+    assert_eq!(me.people, senate_core::People::new([name("alice")]));
+
+    admin.set_appointed_authority(true).await.unwrap();
+    // A request from above, for the chair by name: it comes from
+    // `committee`, not from the chair, and carries no authority.
+    let asked = speak(
+        &world.server_url(),
+        "tok-bob",
+        &NewEvent::new(refund(), Kind::Request, person("bob"), "Ship the header")
+            .to(alice_desk())
+            .with_meta(
+                meta::INTENDED,
+                serde_json::json!("/acme/alice-desk::refund-v2::senator::claude"),
+            ),
+    )
+    .await
+    .unwrap();
+    let here = on_desk(&desk, "Ship the header").await;
+    assert_eq!(here.from, Address::Committee);
+    assert_eq!(Origin::of(&here).unwrap().thread, asked.seq);
+    assert_eq!(senate_core::ExecutionAuthPayload::of(&here), None);
+    assert!(!here.meta.contains_key(meta::HANDOFF));
+
+    // Only the chair's answer goes up, not what is said below.
+    desk.post("s-claude", "a note that stays below").await;
+    desk.answer("s-claude", here.seq, "Shipped below").await;
+    let above = eventually_async("the answer above", || async {
+        let events = world.events().await;
+        events
+            .iter()
+            .any(|e| e.kind == Kind::Answer && e.body == "Shipped below")
+            .then_some(events)
+    })
+    .await;
+    assert!(above.iter().all(|e| e.body != "a note that stays below"));
+    assert!(
+        speak(
+            &url,
+            "tok-bob",
+            &NewEvent::new(refund(), Kind::Note, person("bob"), "from above"),
+        )
+        .await
+        .is_err(),
+        "nobody above has access below"
+    );
+    desk.stop().await;
+}
+
 // ---- a log above that was reset ---------------------------------------------
 
 /// Bob, above, asks alice's desk; the question as stored above.

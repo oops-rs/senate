@@ -425,26 +425,41 @@ impl Shared {
 
 impl Shared {
     pub(crate) fn personal_readers_ready(&self) -> Result<(), IpcError> {
-        let blocked = |reason: &str| {
+        let refused = |reason: &str, fix: &str| {
             IpcError::new(
                 codes::BAD_REQUEST,
-                format!(
-                    "Personal write blocked: {reason}. Upgrade and reconnect all paired readers or revoke unused pairings. Remove unverified external access before retrying."
-                ),
+                format!("Chair authority stays off: {reason}. {fix}"),
+            )
+        };
+        let blocked = |reason: &str| {
+            refused(
+                reason,
+                "Remove this access to the log, then run the command again.",
+            )
+        };
+        let unpaired = |reason: &str| {
+            refused(
+                reason,
+                "Update and connect that app or machine, or revoke its pairing if it is no longer used (senate setup remote devices lists them). Then run the command again.",
             )
         };
         if self.machines.require_appointed.load(Ordering::SeqCst)
             && self.machines.legacy_clients.load(Ordering::SeqCst) > 0
         {
-            return Err(blocked(ipc::OLD_CHAIR_READER));
+            return Err(refused(
+                ipc::OLD_CHAIR_READER,
+                "Close older Senate clients, then run the command again.",
+            ));
         }
         if !self.config.token.is_empty() {
             return Err(blocked("configured bearer token"));
         }
-        let desk = self
-            .personal
-            .as_ref()
-            .ok_or_else(|| blocked("no local control plane"))?;
+        let desk = self.personal.as_ref().ok_or_else(|| {
+            refused(
+                "no local control plane",
+                "Run the command on the machine that hosts this Senate.",
+            )
+        })?;
         if let Some(reason) = desk.reader_blocker() {
             return Err(blocked(reason));
         }
@@ -455,8 +470,9 @@ impl Shared {
         {
             return Err(blocked("active observer grants"));
         }
-        if self.uplink.is_some() || !lock(&self.children).is_empty() {
-            return Err(blocked("uplink or child Senate"));
+        // Not the uplink: a Senate above has no access to this log.
+        if !lock(&self.children).is_empty() {
+            return Err(blocked("child Senate"));
         }
         let people = lock(&self.senate);
         if !people
@@ -476,7 +492,7 @@ impl Shared {
         let devices = match self.remote.get() {
             Some(service) => service
                 .personal_devices(self.machines.require_appointed.load(Ordering::SeqCst))
-                .map_err(|reason| blocked(&reason))?,
+                .map_err(|reason| unpaired(&reason))?,
             None => {
                 // Listener startup is asynchronous and it can be disabled
                 // while the administrator still has paired devices on record.
@@ -487,13 +503,13 @@ impl Shared {
                     .live_devices(chrono::Utc::now().timestamp())
                     .is_empty()
                 {
-                    return Err(blocked("paired devices without an active listener"));
+                    return Err(unpaired("paired devices without an active listener"));
                 }
                 Vec::new()
             }
         };
         self.machines
             .check_personal_nodes(&devices)
-            .map_err(|reason| blocked(&reason))
+            .map_err(|reason| unpaired(&reason))
     }
 }
