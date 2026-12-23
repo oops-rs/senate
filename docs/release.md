@@ -131,8 +131,7 @@ git push origin main v0.14.0
 cargo publish --workspace --exclude senate-e2e --exclude senate-app-core --exclude senate-uniffi-bindgen
 ```
 
-Cargo orders the crates by their dependencies. Both `senate-ipc` and
-`senate-remote-admin` come before `senate-machine`. Publish `senate-bridge` before `senate`,
+Cargo orders the crates by their dependencies. `senate-ipc` comes before `senate-machine`. Publish `senate-bridge` before `senate`,
 the package that builds the `senate` command.
 
 A published version cannot be replaced. If something is wrong after this
@@ -167,10 +166,7 @@ SENATE_SIGN_IDENTITY="Apple Development" scripts/release.sh --no-notarize
 Gatekeeper refuses such a build on another Mac. `scripts/release.sh --help`
 lists the same.
 
-Attach the DMG to the release for the tag. The remote administrator helper
-(`senate-remote-admin` and its `.sha256`) is experimental and is attached
-only when the owner says so; when it is, put its checksum in the release
-notes (the README's "Remote machines" says why).
+Attach the DMG to the release for the tag.
 
 ### GitHub Actions release secrets (`.github/workflows/release.yml`)
 

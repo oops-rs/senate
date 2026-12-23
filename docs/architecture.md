@@ -161,12 +161,12 @@ so the asker never has to watch another committee.
 
 For a person's own paired device, an explicitly enabled remote machine listener
 adds a separate direct connection to the target daemon. Its versioned typed
-API shares no Senate or agent token. A root-owned administrator tool sets
-the listener policy and grants. The normal daemon reads that policy and
-checks the device public-key pin and current grant for each connection.
-Local person checks guard enrollment preparation. The administrator tool
-confirms an enrollment using the comparison code from the client and stores
-the approved grant independently of the user-owned bridge files. The
+API shares no Senate or agent token. The private user profile records
+the listener policy and device grants. Protocol 15 adds password join on the
+pairing TLS name. The daemon verifies the device proof on that connection
+before committing its key. Subsequent connections use the existing device
+certificate and grant. Replacing a name within a device kind retires all its
+previous keys in the same write. The
 original committee and parent routing rules still apply to Senate messages.
 
 The remote API exposes hosted-session metadata, read-only terminal bytes and,
@@ -948,7 +948,7 @@ Chinese and English are both first-class.
 | `senate-speaker` | Optional built-in model session (`senated` feature `builtin-speaker`): the `BasisBrain` engine that works the Speaker's desk or serves as a secretary when a `[model]` is configured. |
 | `senate-work` | Optional containerized coding runner (`senated` feature `builtin-speaker`): coding work on request in a container, delivered as a branch or PR. |
 | `senate-ipc` | What every client of a developer machine shares and nothing above depends back on: where the machine's files live (`paths`), the local transport to its daemon (`local`: a Unix socket, a named pipe on Windows) and the HTTP/SSE client of a Senate server (`client`). No daemon, terminal, MCP or command-line dependency. |
-| `senate-keystore` | Where a machine keeps its remote TLS private keys: the macOS login Keychain (service `dev.senate.remote`, read without prompting, items added and never updated) or `key-<id>.json` in a private directory, and moving one key between them without changing it. Also the private-file primitives (owner-only modes on Unix, an owner-only DACL on Windows, no-follow opens, atomic writes) that the remote state shares. Plain synchronous functions, with no network and no logging. The `fake-keychain` feature, a dev-dependency only (`scripts/check-fake-keychain.sh`), replaces the Keychain with an in-memory one. Every Keychain call fails until a test calls `keychain::use_fake()`, so a binary that feature unification builds with it loses no key. Which store new keys use is recorded by the root helper (`senate-remote-admin key-store`), not here. |
+| `senate-keystore` | Where a machine keeps its remote TLS private keys: the macOS login Keychain (service `dev.senate.remote`, read without prompting, items added and never updated) or `key-<id>.json` in a private directory, and moving one key between them without changing it. Also the private-file primitives (owner-only modes on Unix, an owner-only DACL on Windows, no-follow opens, atomic writes) that the remote state shares. Plain synchronous functions, with no network and no logging. The `fake-keychain` feature, a dev-dependency only (`scripts/check-fake-keychain.sh`), replaces the Keychain with an in-memory one. Every Keychain call fails until a test calls `keychain::use_fake()`, so a binary that feature unification builds with it loses no key. The user profile records the choice of key store. |
 | `senate-machine` | The developer-machine side: the daemon `senated --machine` runs, its IPC protocol (`ipc`), sessions, hibernation, delivery (including pre-handover authorization re-verification and desk failover), hosted terminals, MCP tools (the presiding, chair, and `secretary_work` task tools too) and hooks, over the Senate a machine serves. Re-exports senate-ipc's modules under their own names. |
 | `senate-bridge` | The `senate` command (`cli`, `update`, `init`, `speak`): the only crate with `clap`, completions, the updater's archive formats and QR codes. Re-exports every senate-machine module under its own name. |
 | `senated` | The daemon binary (`--config`, `--machine`), and the assembly library a private layer builds its own daemon from: `Assembly`, supervised `Component`s, `Machine`, the platform-neutral half of a chat gateway (`ChatGateway`), the model-free `ChatCoordinator` (active whenever a chat surface is mounted with a Speaker's office and no built-in model session), optional `builtin-speaker` wiring, and, behind the `testing` feature, a fake chat platform. |

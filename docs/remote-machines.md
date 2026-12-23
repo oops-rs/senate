@@ -1,11 +1,87 @@
 # Remote Machines (Experimental)
 
-Direct LAN or mesh access is experimental and off by default. A target needs administrator access and a controlling terminal. The listener needs both the administrator's policy and the following setting in the target's `$SENATE_HOME/senate.toml` (normally `~/.senate/senate.toml`):
+Use a private LAN or mesh for machines you trust. Remote access starts off.
+The control plane hosts your Senate. A compute node runs sessions for it.
+An app or CLI client can use sessions without running a node.
+
+## Enable the control plane
+
+Run `senate setup remote enable` in your own terminal. Save the generated
+Senate password in your password app. Senate shows it once. With redirected
+output or in a hosted session, enable leaves the password unset or unchanged.
+Run `senate setup remote password --new` in your own terminal to get one.
+A password change refused in a hosted session or with redirected output
+leaves the previous password valid. Set this in `senate.toml` and run
+`senate setup service restart`.
 
 ```toml
 [remote]
 experimental = true
 ```
+
+The listener reuses the current policy, then the configured `[remote] listen`.
+Otherwise Senate looks for a private IPv4 interface that is up and uses port
+7443. If there are several, select one or use
+`senate setup remote enable --listen <IP:PORT>`. Specify an exact interface
+address on Windows. Reserve the address with DHCP or use a stable mesh address.
+Running enable again keeps the password. Use
+`senate setup remote password --new` to replace it. Devices stay connected.
+
+## Join
+
+Use the address printed by enable. A bare host or IP uses port 7443.
+Enter the password at the hidden prompt, or pipe one line on standard input.
+Spaces, dashes and case do not matter. Keep passwords out of command arguments.
+
+```sh
+senate setup node join <host:port> --name <name> --address <fallback:port>
+senate setup service restart
+senate setup node status
+```
+
+The node needs the same `person` as the control plane. The optional
+`--name` names the control plane locally. Repeat `--address` for alternate
+routes. Use `--replace-local` to replace an existing `[local]` configuration.
+For a CLI client, use `senate setup remote connect <name> --at <host:port>`.
+
+A successful join replaces all earlier keys with the same device name and
+kind. Node, app and CLI pairings are independent. Each new device can use
+sessions, interactive terminals and app operations, including Speaker actions
+subject to the usual presence checks. Only nodes get the node tunnel.
+New grants have no expiry.
+
+## Manage devices
+
+- `senate setup remote devices` shows names, kinds, short IDs and the last connection found in the local audit.
+- `senate setup remote revoke <name-or-ID>` removes the device and ends its connections. Use the ID when a name is shared.
+- `senate setup remote disable` shuts down remote access and removes all grants.
+- If someone else knows the password, rotate it before revoking their device.
+
+The running daemon’s `[security] user_presence_auth` setting controls operator
+checks for enable, password changes and key store changes. Without a daemon,
+Senate uses the configuration file and requires the check if it cannot read
+the file. Read-only commands, revoke and disable work over SSH. See
+[Person guard](person-guard.md).
+
+## Compatibility and trust
+
+On first use Senate copies a readable legacy profile only when its listener
+pin matches the existing host certificate. It preserves the old policy,
+devices, restrictions, expiry times, revocations, history and key store
+choice. An existing 0.43.0 pairing continues to use its device key in either
+direction. Upgrade both ends for a new password join.
+
+The private profile lives under `$SENATE_HOME/remote-authority`. A sibling
+receipt prevents a deleted profile from restoring old grants. Run enable
+to start again with an empty device list. Keep the home private. Processes
+running as your user can change this profile.
+
+Join uses TLS 1.3. Both sides prove possession of a password-derived key
+with role-specific HMACs bound to the TLS exporter, host pin, device public
+key, name and kind. Senate stores the derived key in the profile. The client
+saves the host certificate and device key after verifying the host proof.
+Device changes go to `remote/audit-important.jsonl` and the daemon notification
+path. Routine connection records are sampled in `remote/audit.jsonl`.
 
 ## Personal request compatibility
 
@@ -22,10 +98,10 @@ and the paired-device listener are separate. The local bridge starts first
 and can stop even if the remote host key is unavailable.
 
 Installing or restarting the service does not read the listener's TLS
-private key. The daemon checks the public host pin against administrator
+private key. The daemon checks the public host pin against the local
 policy before binding. It requests the key only after a remote TLS client
-sends a recognized server name and there is a live device grant or an open
-pairing offer for that connection type. This happens before the client has
+sends a recognized server name and there is a live device grant or a configured
+join password for that connection type. This happens before the client has
 proved its identity. The normal TLS and enrollment checks still apply.
 
 Concurrent connections share the first lookup. The listener keeps the
@@ -50,46 +126,13 @@ Keys kept in private files need no Keychain lookup; see
 
 ## Where Remote Keys Are Kept
 
-This machine's remote TLS keys are its host key and its device key for each
-machine it pairs with, a compute node's key for its control plane included.
-On macOS new keys go to the login Keychain by default. When the daemon loses
-access, for example after an upgrade changes `senated`'s ad-hoc signature,
-someone has to enter the password at that Mac. To keep the keys in private
-files instead, run these on that Mac, in your own terminal in its login
-session (not over SSH, where the Keychain is locked). It needs the
-[root helper](#installing-the-root-helper) from the same release; install
-it again if it is older.
+macOS uses the login Keychain by default. To move existing keys and change
+the default, run `senate setup remote key-store file` in the local login session,
+then restart the service. This preserves keys and pins.
 
-```sh
-senate setup remote key-store file
-sudo -k /usr/local/libexec/senate-remote-admin key-store file
-senate setup remote key-store file
-senate setup service restart
-```
-
-The first command changes nothing: it prints the second one. The helper
-asks you to type `file` and records the choice in the root-owned
-administrator store (`/etc/senate/remote`), with a `key_store` history
-entry. A process running as your user, a coding agent included, cannot
-change that store, so it cannot make new keys plaintext files.
-`senate.toml` does not hold this choice for the same reason: hosted agents
-can edit it. If the administrator store is missing or cannot be read, new
-keys go to the Keychain, never to files.
-
-The third command moves the existing keys. It reads each Keychain key once
-(macOS may ask for your login password: choose **Allow**) and checks it
-against its certificate. It writes `remote/key-<id>.json` (mode `0600`),
-points `host.json` or `machines/<name>.json` at the file, and only then
-deletes the Keychain item. The keys, certificates and pins stay the same,
-so the grants stay valid and nothing is re-paired. New keys (`enable`,
-`connect`, `senate node join`) go to files from then on, and each of those
-commands prints where its key is kept.
-
-The move reads every key before it changes anything. If one cannot be
-read, nothing changes and the command says which key failed. Run it again
-at the Mac, or replace that identity: pair it again under a new name. For
-the host key, remove `remote/host.json`, run `enable` again and re-pair its
-devices. An interrupted run finishes when you run it again. One run at a
+The preference is stored first. Senate checks all old keys before moving any.
+If one cannot be read, the command identifies it. Run it again
+at the Mac, or replace that identity: pair it again under a new name.  An interrupted run finishes when you run it again. One run at a
 time changes the identity references: a second one, a pairing, `forget` or
 the daemon making a host key is refused while it runs. Each key it moves,
 and each old copy it removes, gets a `key_store` entry in
@@ -100,9 +143,6 @@ it keeps the key references it read at startup.
 `senate setup remote key-store` with no argument, `senate setup remote
 status`, `senate status` and `senate setup doctor` (`remote.keys`) show
 where new keys go and where the existing ones are.
-
-An older Senate cannot read an administrator store that records files. To
-downgrade, first move the keys back to the Keychain.
 
 **Trade-off.** The key files hold unencrypted private keys. Any process
 running as your user can read them, your coding agents included, and use
@@ -118,103 +158,34 @@ stays offline after the restart, move them back to files. On other
 platforms remote keys are always private files, and `key-store keychain` is
 refused.
 
-## Installing the Root Helper
-
-Use matching builds on both machines. On the target, inspect the helper artifact from the trusted release or build:
-
-```sh
-senate setup remote install-helper ./senate-remote-admin
-```
-
-Obtain the helper's published SHA-256 from the trusted release channel before installing. The download and the CLI that prints these commands are ordinary user files. Use a native terminal and review the printed staging commands:
-
-- The download is opened as your user and copied into a unique root-only directory under `/usr/local/libexec` (mode `0700`).
-- Compare the SHA-256 calculated **as root over that staged copy** with the independent reference. For signed release builds, the CLI also prints a root-run signature check against the release's Apple signing team and helper identifier. Only after those checks pass, follow the printed activation commands. Treat self-built or unsigned installs as trust on first use. Symlink source files are refused.
-- The installed helper and its parent directories must be root-owned and protected against other users writing to them (helper mode `0755`).
-- The installer stages a root-owned mode-`0440` sudoers rule setting `timestamp_timeout=0` for the installed helper path, validates it with `visudo -cf` before moving it into `/etc/sudoers.d`, and checks the final `visudo -c` output.
-- Never run the user-installed `senate` executable as root. `senate setup doctor` reports the installed hash and store permissions (and compares automatically when built with `SENATE_REMOTE_ADMIN_SHA256`).
-
-For a release, run `scripts/deploy/build-remote-admin.sh <artifact-directory>` to produce the helper and `senate-remote-admin.sha256` for that platform. When publishing Rust crates, publish `senate-remote-admin` before `senate-machine` (cargo orders it).
-
-## Enabling, Pairing, and Using Remote Sessions
-
-With the daemon running as your own user, prepare its host key and listen address:
-
-```sh
-senate setup remote enable --listen 192.168.1.42:9443
-```
-
-Replace that address with the target's stable LAN or mesh address. Run the printed `sudo -k` command after checking the address and host key (a public or routable address must be typed back in full). Restart the target's daemon as your user to bind the new policy.
-
-Pair a client device:
-
-1. On the target, run `senate setup remote pair --attach` from your own terminal (`pair` grants list + watch; `pair --list-only` grants metadata only; add `--attach` only for a device that may type in terminals). A grant lasts at most 30 days (`--valid-secs` for shorter); `--expires never` makes a permanent machine grant (for a Mac you keep, such as a laptop driving a Mac Studio) that lasts until you revoke it. The helper's prompt and `senate setup remote devices` show it as `permanent`.
-2. On the client, run `senate setup remote connect wyak --device laptop` and paste the offer (expires after two minutes, single-use).
-3. Compare the candidate's name and key on both machines, then run the printed administrator command on the target. Read the twenty-character comparison code from **your client device** and enter it in the helper's terminal, verifying scopes and UTC expiry. Three wrong answers require a fresh offer. Trust the client's paired message only after the administrator helper prints success.
+## Using remote sessions
 
 Use the paired machine:
 
 ```sh
-senate session list --machine wyak
+senate session list --machine <name>
 senate session list --all-machines
-senate watch --machine wyak
-senate attach --machine wyak main
+senate watch --machine <name>
+senate attach --machine <name> main
 ```
 
-`senate attach <senator>` (a name, an alias, `<committee>::chair`, `secretary`, `speaker`, or `--session <id>`) needs no `--machine`: when the session is not on this machine, Senate finds the machine that hosts it and connects there, saying `Connecting to wyak…` first. It asks you to choose with `--machine` only when two or more other machines host a session by that name, and `--local` never leaves this machine.
+`senate attach <senator>` (a name, an alias, `<committee>::chair`, `secretary`, `speaker`, or `--session <id>`) needs no `--machine`: when the session is not on this machine, Senate finds the machine that hosts it and connects there, saying `Connecting to <name>…` first. It asks you to choose with `--machine` only when two or more other machines host a session by that name, and `--local` never leaves this machine.
 
 A client that mostly drives one machine can make it the default for `senate watch`, `senate attach <senator>` and `senate session list`; `--machine` still picks another, and `--local` this one. With a default set, a named senator is looked up there rather than found automatically:
 
 ```toml
 [remote]
-default_machine = "wyak"
+default_machine = "<name>"
 ```
 
-The Senate app for macOS pairs on its own (the account menu's **Remote Machines…**, or the menu bar's Machine menu): paste the pairing code from `senate setup remote pair --app-read --app-control --app-speaker --attach --expires never --qr`, add the target's fixed LAN or mesh addresses as fallbacks, then switch between **This Mac** and the paired Mac. The keys stay in the login keychain; with `--app-speaker`, Touch ID on the client confirms approvals and terminal attaches. While the app shows a paired Mac, a `file://` link in a conversation copies its path instead of opening this Mac's file at that path.
+## Compute nodes
 
-A remote attach selects an already-running hosted session (one interactive viewer at a time). Reconnecting to `watch` fetches a fresh snapshot; reconnecting to `attach` replays bounded history once; input is never retried; quiet streams close after 30 minutes.
-
-## A Control Plane and Its Compute Nodes (Mac Studio + MacBook)
-
-One machine can be the **control plane** (a Mac Studio, say): it runs `senated --machine` with its `[local]` Senate (and the parent `uplink`, if any), as before. Other machines join it as **compute nodes** (a MacBook): `senated --node` runs their sessions, hooks, MCP tools and terminals locally, but has no Senate of its own. Their committees, threads and inbox are the control plane's.
-
-**On the Mac Studio (control plane).** Enable remote access as above, then make a node pairing code from your own terminal:
-
-```sh
-senate setup remote pair --node --attach --expires never
-```
-
-Optionally name it among its machines, and let its agents start sessions on a node (a person always may):
-
-```toml
-[remote]
-experimental = true
-machine_name = "studio"
-```
-
-**On the MacBook (node).** `senate.toml` needs `person = "<you>"` (the same person as on the Mac Studio) and no `[local]`, `server_url` or `token`. Join with the code, naming the control plane and any fixed fallback addresses (a mesh address for when you are away):
-
-```sh
-senate setup node join <code> --name studio --address studio.mesh:9443
-# A machine set up with `senate setup init --local` first: add --replace-local
-senate setup service restart
-senate setup node status
-```
-
-`join` pairs (confirm the comparison code on the Mac Studio as for any device), refuses a grant without `--node`, and writes:
-
-```toml
-[node]
-hub = "studio"
-addresses = ["studio.mesh:9443"]
-
-[remote]
-machine_name = "laptop"   # only when --device differs from the host name
-```
+Agents can request work on any joined compute node. The former
+`[remote] allow_agent_spawn_from` setting is ignored.
 
 `senated --machine` with `[node]` (or `senated --node`) then runs in node mode. It refuses `[local]` and `server_url`/`token` beside `[node]`, so there is never a second Senate. The MacBook's daemon reaches the Mac Studio's Senate API through the node's mutually authenticated connection (`node_api`, `/v1/…` only). The Mac Studio sends each request to its own loopback server with its own credential, which never leaves it; committee event streams pass through as they come. The node keeps one tunnel open (25 s keepalive, 60 s silence limit) and reconnects with backoff. While the Mac Studio is unreachable, local hosted sessions keep running.
 
-On the MacBook, `senate`, the TUI and Senate.app keep using the local socket:
+On a compute node, `senate`, the TUI and Senate.app keep using the local socket:
 
 - `senate machines`, `senate session list` and `senate setup node status` show every machine. Each session carries its machine, and `session list` adds a MACHINE column. When the control plane cannot be reached, you get this machine's own sessions and the control plane shows as offline.
 - `senate spawn claude --machine studio` (or MCP `spawn(machine=…)`) starts a session on another machine through the control plane. An absolute `--dir` is sent as typed, so write it the way that machine does (`D:\work` for Windows). A relative one is resolved on this machine first. For an agent, list the repository in the destination’s `[worktrees] trusted_repos`. The origin resolves the live agent and the destination checks its current desk or committee chair role. Remote agents cannot appoint chairs or secretaries. Upgrade every hop to carry the agent’s identity.
@@ -222,26 +193,3 @@ On the MacBook, `senate`, the TUI and Senate.app keep using the local socket:
 - A request about a session this machine has (timeline, stop, approve, find) is served here with no network hop. A session it does not have goes to the control plane, which sends it on to its machine. A request the control plane sent to the node is always served there and never sent back.
 - A stop with a checkpoint (`senate session stop` without `--force`), `resume`, `restore`, `replace` and `restart` are served only on the session's own machine: asked elsewhere, they name that machine. `senate session stop --force` is relayed.
 - Each machine still decides for itself: its trusted repositories, session limit, review modes, and a writable attach's confirmation.
-
-Revoke a node like any device: run `senate setup remote revoke <device-id>` on the control plane, then the administrator command it prints. That ends its tunnel and API access at once.
-
-## Revoking and Disabling
-
-- List grants on the target: `senate setup remote devices`
-- Revoke one grant and close its active streams: `senate setup remote revoke <device-id>` and run the printed administrator command.
-- Disable the listener and remove all grants: `senate setup remote disable` and run the printed administrator command.
-- Optionally uninstall the helper if no other user needs it:
-  ```sh
-  sudo -k /bin/rm /usr/local/libexec/senate-remote-admin
-  sudo -k /bin/rm /etc/sudoers.d/99-senate-remote-admin
-  sudo -k /usr/sbin/visudo -c
-  ```
-
-## Trust and Storage
-
-- **TLS 1.3 & comparison digest:** TLS 1.3 pins the offered host certificate and authenticates device public keys by SPKI hash. Client and daemon verify a TLS-exporter proof for offer and approval fields; the typed 100-bit digest binds the approved host key, device key, name, scopes, expiry (a permanent grant under its own domain tag, so no expiry time can stand for `never`), and approval deadline. Administrator authentication and terminal control remain the authorization boundary.
-- **Protected policy store:** The root helper owns `/etc/senate/remote`. Editing same-user files cannot authorize the official daemon's listener, add a grant, or restore a revoked grant.
-- **Sudo isolation:** Printed commands use `sudo -k` and the sudoers rule sets `timestamp_timeout=0`. Keep the helper out of passwordless sudo rules, run it in a native terminal outside tmux/editors/hosted sessions, and never authenticate an unexpected sudo or Touch ID prompt.
-- **Client/host keys:** Key references live in `$SENATE_HOME/remote/host.json` and `remote/machines/<name>.json`. By default new macOS CLI and daemon keys use the Keychain service `dev.senate.remote`. Once the person records files with the root helper (`sudo senate-remote-admin key-store file`), new keys go to private files instead and `senate setup remote key-store file` moves the existing ones ([Where Remote Keys Are Kept](#where-remote-keys-are-kept)). If the administrator store is missing or unreadable, new keys go to the Keychain. A failed Keychain write never falls back to a file. The daemon never calls the Keychain for a file-backed identity. The separate macOS app uses `ai.elata.senate.macos.machines`. Existing file-backed identities remain readable without migrating or rotating a pairing. File-based keys on Unix require private files (mode `0600`) and directories (`0700`). Windows uses owner-only ACLs. Key files hold unencrypted keys that any process running as the same user can read.
-- **Audit logs:** Routine records go to `remote/audit.jsonl`, sampled attach records (and every attach a device confirmed with Face ID / Touch ID under its `attach` + `app_speaker` grants) to `remote/audit-attach.jsonl`, and pair/revoke records and key store moves to `remote/audit-important.jsonl`. `senate status` and `senate setup doctor` show the latest protected entry.
-- **Scope:** Use a private LAN or mesh network. This opt-in sends session metadata and approved terminal content only; timeline bodies, replies, approvals, lifecycle, and relay remain outside this API.

@@ -109,7 +109,7 @@ See [Setup & Deployment — Uninstall](docs/setup.md#uninstall) for exactly what
 - **[Workflow & CLI Guide](docs/workflow.md)** — Threads, workspace bindings, hosted sessions, scratch terminals, default secretary, archiving, cleanup, delivery tracking, launch profiles, stats, simulated chat, and `doctor` troubleshooting.
 - **[Agents, MCP & Core Concepts](docs/agents.md)** — Hierarchy, roles, addressing syntax, MCP tool catalog, Antigravity CLI (`agy`), ACP, and A2A v1.0.
 - **[Architecture](docs/architecture.md)** — Supervision tree, monotonic log, presence leases, and parent/child Senates.
-- **[Remote Machines](docs/remote-machines.md)** — Experimental direct LAN/mesh access, root helper verification, pairing, and trust model.
+- **[Remote Machines](docs/remote-machines.md)** — Experimental direct LAN/mesh access, password join and device management.
 - **[Native macOS Companion App](apps/macos/README.md)** — SwiftUI menu-bar app for live inboxes, approvals, Speaker's desk, and history.
 - **Specialized guides:** [Observe a Senate](docs/observe.md) · [Build your own scene](docs/observe/build-your-own-scene.md) · [Chat Gateway IPC](docs/chat-gateway-ipc.md) · [Person Guard](docs/person-guard.md) · [Worker Credentials](docs/worker-credentials.md) · [Release Process](docs/release.md)
 
@@ -134,7 +134,6 @@ observed usage and shows compaction evidence when available.
 | [`senate-speaker`](crates/senate-speaker) | `0.43.0` | Built-in model session engine (actor-based via `ractor`), triage, cover generation, and task synthesis. |
 | [`senate-work`](crates/senate-work) | `0.43.0` | Containerized autonomous worker (`DockerRunner`) and GitHub Pull Request automation (`GhForge`). |
 | [`senate-markdown`](crates/senate-markdown) | `0.43.0` | Markdown as a block tree with streaming diffs, and lazy HTML and terminal rendering with syntax highlighting. |
-| [`senate-remote-admin`](crates/senate-remote-admin) | `0.43.0` | Root-owned administrator helper for remote machine authorization (experimental). |
 | [`senate-ipc`](crates/senate-ipc) | `0.43.0` | Developer-machine foundation: file paths, the local IPC transport (Unix socket / named pipe), and the HTTP/SSE client of a Senate server. |
 | [`senate-machine`](crates/senate-machine) | `0.43.0` | Developer workstation bridge daemon, local IPC protocol, hosted terminals, MCP server, and hooks. |
 | [`senate-bridge`](crates/senate-bridge) | `0.43.0` | The library behind the `senate` CLI. |

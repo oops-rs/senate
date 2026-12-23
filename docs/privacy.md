@@ -224,9 +224,11 @@ committee log. See [worker limits](setup.md#committee-worker-limits).
 
 - **Host:** a machine you pair with explicitly, on your LAN or mesh.
 - Compute nodes and paired apps announce whether they can read personal requests on the existing tunnel or app session. This flag carries no grant or request contents. A new app can reopen an empty session without the flag if an older host closes the handshake.
-- **Trigger:** `[remote] experimental = true` on the target plus an administrator's pairing. See [Remote Machines](remote-machines.md).
-- **Local keys.** By default the macOS CLI and daemon store new remote TLS keys in the Keychain. The listener loads its signer on demand and never exports a Keychain key to disk on its own. Only you can switch this Mac to private files under `$SENATE_HOME/remote/`: the choice is recorded by the root helper (`sudo senate-remote-admin key-store file`, which asks you to type `file`) in the root-owned administrator store, which a process running as your user cannot change. Then `senate setup remote key-store file`, a command agent sessions cannot run, moves the existing keys. Existing file-backed identities and other platforms also use these files. They contain unencrypted keys that any process running as the same user can read, coding agents included. Keep them out of shared backups. The same steps with `keychain` move them back. Nothing is sent anywhere: the move is local. SSH access to local IPC does not require remote pairing.
-- **Turn off:** it is off unless you enable it.
+- **Trigger** — Enable the listener and set `[remote] experimental = true`. A join connects to the specified host (default port 7443). Automatic listener selection reads local interfaces without sending probes.
+- **Join data** — TLS 1.3 carries the device certificate, name, kind and connection-bound proofs. Both ends keep public key pins. The control plane retains a derived key for future joins. The password stays off the wire.
+- **Password display** — Only an interactive terminal outside a hosted session can receive a new password. This keeps it out of agent transcripts and model requests. Supplying a password to join uses hidden terminal input or one line on stdin. Do not put it in a chat, command argument or shell history.
+- **Local storage** — macOS defaults to Keychain. `senate setup remote key-store file` moves keys to unencrypted private files accessible to processes running as your user. Use `keychain` to move back. Keep these files out of shared backups. Device changes and connection metadata stay in the local profile and audit logs.
+- **Turn off** — Run `senate setup remote disable`. See [Remote Machines](remote-machines.md).
 
 ### Incoming webhooks
 

@@ -165,11 +165,26 @@ appointing a chair (`SetChair`, `Spawn` with `--chair` or `--secretary`),
 `DeskOpenCommittee`, `SpeakerAlias`, `SpeakerUnseat`, `ArchiveCommittee`,
 issuing or rotating desk-worker credentials (`DeskWorker` `Issue`/`Rotate`),
 creating Observe grants or publishing reviewed lines (`ObserveAdmin`
-`Create`/`Publish`), preparing or pairing remote-machine access
-(`RemoteControl` `PrepareEnable`/`Pair`/`PrepareEnroll`), reauthorizing a
+`Create`/`Publish`), preparing remote-machine access
+(`RemoteControl` `PrepareEnable`), reauthorizing a
 privileged native seat (`AuthorizeNativeAuthority`), answering an agent's
 permission prompt without attaching (`Approve`, `ApproveSession`), and
 confirming code-pin or trust-record changes.
+
+Remote setup uses the running daemon’s effective presence setting. When no
+daemon is listening, the CLI reads the setting locally and treats unreadable
+configuration as enabled. With presence enabled, `remote enable`,
+`remote password --new` and changes to `remote key-store` require a host
+operator outside a hosted session. Turning the setting off removes this
+check for those commands. In either mode the password can only be shown
+in a non-hosted interactive terminal. Redirected or hosted enable leaves
+the password unchanged, and rotation refuses. No daemon reply carries
+the password.
+
+Joining a node or connecting a client requires the Senate password.
+Listing devices, checking status, revoking a device and disabling remote
+access require no presence check. Revocation and disable work over SSH.
+These commands are local to the machine and have no MCP equivalent.
 
 Everything else from the person's own terminal uses the operator-origin proof
 alone, with no authentication prompt: `Attach` and `OpenViewer` (both read-only

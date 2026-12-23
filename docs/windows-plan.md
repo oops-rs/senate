@@ -100,7 +100,7 @@ dea7496 never reached main. At fbee6529, `cargo check --workspace
 | Crate | Errors | Cause |
 | --- | --- | --- |
 | senate-scene (lib) | 8 | `rustix` openat/`O_NOFOLLOW`, `nlink`, `DirBuilderExt` |
-| senate-remote-admin (lib) | 28 | root-owned store: uid/mode checks, `O_NOFOLLOW`, sudo, `fchown`, `tcflush`, `umask` |
+| legacy remote policy library | 28 | root-owned store: uid/mode checks, `O_NOFOLLOW`, sudo, `fchown`, `tcflush`, `umask` |
 | senate-observe (lib) | 2 | `OpenOptionsExt::mode`; because senate-server depends on it, the server no longer builds on Windows either |
 | pty-process (dependency of the bridge) | 65 | Unix-only crate |
 | senate-work, test `docker_runner` | 1 | `make_executable` is `cfg(unix)` |
@@ -108,7 +108,7 @@ dea7496 never reached main. At fbee6529, `cargo check --workspace
 The first commit on `feat/windows-support` fixes those without changing
 Unix behaviour: observe sets 0600 only on Unix; scene's folder checks
 (`Bundle`, `read`, `pack`) are Unix-only, while manifest and archive rules
-build everywhere; remote-admin keeps its Unix checks in one `os` module,
+build everywhere; the original policy library kept its Unix checks in one `os` module,
 whose Windows arm fails closed (no root-owned store, no sudo, so no remote
 device is ever authorized); the bridge's `libc`, `pty-process` and
 `rustix` are Unix-only dependencies; and the tests that fake programs with
