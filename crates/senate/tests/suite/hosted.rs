@@ -6630,7 +6630,11 @@ async fn a_hosted_claude_is_typed_into_only_when_its_transcript_never_shows_a_pu
     let first = note_to(h, &fixture.seat, "first note for claude");
     let pushed = inbox.wait_messages(1).await;
     assert!(pushed[0].contains("first note for claude"), "{}", pushed[0]);
-    assert_eq!(h.reach_of(&agent, first.seq.0), Some(("injected", false)));
+    // The inbox has the message just before the daemon records that it does.
+    eventually("the first recorded as pushed", CHECKED, || {
+        (h.reach_of(&agent, first.seq.0)? == ("injected", false)).then_some(())
+    })
+    .await;
     record(&pushed[0]);
     eventually("its transcript shows the first", CHECKED, || {
         (h.reach_of(&agent, first.seq.0)? == ("seen", false)).then_some(())
