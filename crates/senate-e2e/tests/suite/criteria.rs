@@ -284,24 +284,28 @@ async fn a_closed_laptop_catches_up_in_order() {
     );
 
     // Open the lid. The session never ended; the daemon resumes from its
-    // delivered cursor and pushes the directed backlog as one message.
+    // delivered cursor and pushes the directed backlog. That is one message
+    // unless reading it stalls for longer than the batch window, so only
+    // its content and order are checked here.
     alice.open().await;
-    let push = alice_inbox.wait_for("q4:").await;
+    alice_inbox.wait_for("q4:").await;
+    let pushes = alice_inbox.messages().split_off(before);
+    let place = |seq| {
+        let found: Vec<_> = pushes
+            .iter()
+            .enumerate()
+            .filter_map(|(i, push)| Some((i, pos(push, seq)?)))
+            .collect();
+        assert!(found.len() <= 1, "seq {seq} pushed twice: {pushes:?}");
+        found.first().copied()
+    };
     let (p1, p2, p4) = (
-        pos(&push, q1.seq).expect("q1 in the backlog"),
-        pos(&push, n2).expect("n2 in the backlog"),
-        pos(&push, q4.seq).expect("q4 in the backlog"),
+        place(q1.seq).expect("q1 in the backlog"),
+        place(n2).expect("n2 in the backlog"),
+        place(q4.seq).expect("q4 in the backlog"),
     );
-    assert!(p1 < p2 && p2 < p4, "seq order: {push}");
-    assert!(
-        pos(&push, c3).is_none(),
-        "undirected chatter waits for catch_up"
-    );
-    assert_eq!(
-        alice_inbox.messages().len(),
-        before + 1,
-        "one batched message for the backlog"
-    );
+    assert!(p1 < p2 && p2 < p4, "seq order: {pushes:?}");
+    assert!(place(c3).is_none(), "undirected chatter waits for catch_up");
 
     // catch_up shows her the rest, including what the Speaker said for her.
     let caught = alice.catch_up("s-alice").await;

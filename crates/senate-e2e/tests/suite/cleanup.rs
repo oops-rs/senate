@@ -18,7 +18,9 @@ use senate_bridge::ipc::{self, JoinReply, Request, RosterCommittee};
 use senate_bridge::session::SessionState;
 use senate_bridge::state::Store;
 use senate_core::alias::KnownAliases;
-use senate_core::{Address, Event, Kind, Locale, NewEvent, Seq, StatusPayload, StatusState, meta};
+use senate_core::{
+    Address, Event, Kind, Locale, NewEvent, PresenceState, Seq, StatusPayload, StatusState, meta,
+};
 use serde_json::json;
 use std::path::Path;
 use std::time::Duration;
@@ -45,6 +47,22 @@ fn of<'a>(plan: &'a Plan, committee: &senate_core::CommitteeId) -> &'a Committee
 
 fn names(seats: &[senate_bridge::cleanup::SeatPlan]) -> Vec<&str> {
     seats.iter().map(|seat| seat.senator.as_str()).collect()
+}
+
+/// Wait until the server has recorded that `agent` left. Its connection
+/// closes first, and a plan made in between still counts it as online.
+async fn wait_left(hub: &senate_server::Admin, agent: &str) {
+    let agent = path(agent);
+    eventually_async(&format!("{agent} recorded as gone"), || async {
+        hub.presence(&committee())
+            .await
+            .unwrap()
+            .agents
+            .iter()
+            .all(|p| p.agent != agent || p.state != PresenceState::Online)
+            .then_some(())
+    })
+    .await;
 }
 
 async fn append(desk: &Desk, event: NewEvent) -> Event {
@@ -219,9 +237,11 @@ async fn a_cleanup_removes_the_dead_and_only_what_waited_on_them() {
     for id in ["dead", "gone"] {
         desk.codex_end(id).await;
         desk.wait_connected(&format!("codex-{id}"), false).await;
+        wait_left(&desk.senate().daemon.admin, &format!("codex-{id}")).await;
     }
     claude(&desk, claude_id, &inbox, HookKind::SessionEnd).await;
     desk.wait_connected(&claude_name, false).await;
+    wait_left(&desk.senate().daemon.admin, &claude_name).await;
 
     // They ended a moment ago: by default they are left, and so is
     // everything that waits on them.
@@ -420,6 +440,7 @@ async fn a_dead_chair_goes_only_when_asked_and_a_kept_senator_never() {
     for id in ["chair", "member", "keeper"] {
         desk.codex_end(id).await;
         desk.wait_connected(&format!("codex-{id}"), false).await;
+        wait_left(&desk.senate().daemon.admin, &format!("codex-{id}")).await;
     }
     let keep = |name: &str| Scope {
         keep: vec![path(name).into()],
@@ -619,6 +640,7 @@ async fn what_is_refused_is_reported_and_the_rest_is_done() {
         .event;
     alice.codex_end("dead").await;
     world.wait_connected("codex-dead", false).await;
+    wait_left(world.hub(), "codex-dead").await;
 
     let plan: Plan = alice.ipc(Request::CleanupPlan { scope: at_once() }).await;
     let ours = of(&plan, &committee());
@@ -723,6 +745,7 @@ async fn the_command_shows_the_plan_and_changes_nothing_until_told() {
         .await;
     desk.codex_end("dead").await;
     desk.wait_connected("codex-dead", false).await;
+    wait_left(&desk.senate().daemon.admin, "codex-dead").await;
     // Asked once it was gone: nothing of it is queued on this machine.
     let asked = append(
         &desk,
@@ -1066,6 +1089,7 @@ async fn an_archived_committee_is_cleaned_like_any_other() {
     for id in ["first", "dead"] {
         desk.codex_end(id).await;
         desk.wait_connected(&format!("codex-{id}"), false).await;
+        wait_left(&desk.senate().daemon.admin, &format!("codex-{id}")).await;
     }
     let asked = append(
         &desk,
@@ -1161,6 +1185,7 @@ async fn a_plan_made_for_something_else_is_refused_whole() {
     }
     desk.codex_end("dead").await;
     desk.wait_connected("codex-dead", false).await;
+    wait_left(&desk.senate().daemon.admin, "codex-dead").await;
     let asked = append(
         &desk,
         NewEvent::new(
