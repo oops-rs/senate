@@ -5,7 +5,7 @@ import Observation
 /// Where the app is: the section shown (`Inbox`, `Secretary`, `Committees`,
 /// `History`),
 /// what is open in it, and pairing links. Opened from a `senate://` link
-/// (a pairing QR code, a notification) as well as by taps.
+/// (an old pairing link, a notification) as well as by taps.
 @Observable
 final class Router {
     enum Section: String, CaseIterable, Identifiable, Hashable {
@@ -70,11 +70,8 @@ final class Router {
     var conference: ConferenceRef?
     /// The session's terminal to open with it (`?terminal=watch|attach`).
     var terminal: TerminalMode?
-    /// A pairing code from a scanned link, waiting for the pairing sheet.
-    var pairingCode: String?
+    var legacyPairLink = false
     var pairing = false
-    /// Pair with `pairingCode` without waiting for a tap (a live check).
-    var autoPair = false
     /// Presents the top-bar Account / Machines / Settings sheet.
     var showingAccount = false
     /// An ended session to read (History, a search hit).
@@ -97,7 +94,9 @@ final class Router {
         let parts = url.pathComponents.filter { $0 != "/" }
         switch url.host?.lowercased() {
         case "pair":
-            pairingCode = url.absoluteString
+            showingAccount = false
+            quickJump = false
+            legacyPairLink = true
             pairing = true
         case "thread":
             guard parts.count == 2, let root = UInt64(parts[1]) else { return }

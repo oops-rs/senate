@@ -19,6 +19,7 @@ nonisolated final class MemoryKeychain: MachineKeychain, @unchecked Sendable {
 func machine(pin: String = String(repeating: "ab", count: 32), name: String = "studio",
              speaker: Bool = false, control: Bool = true) -> Machine {
     Machine(enrolled: EnrolledDevice(
+        replaced: 0,
         config: RemoteConfig(at: "192.168.1.5:9443", host: "h", cert: "c", key: "k"),
         deviceId: String(repeating: "cd", count: 32), name: "phone", hostPin: pin,
         expires: Int64(Date.now.timeIntervalSince1970) + 3600,
@@ -480,7 +481,7 @@ struct SpeakerGateTests {
         #expect(!(await ungranted.speaker(reason: "Allow it") { try await $0.approve(id: "c", decision: .allow, userVerified: true) }))
         #expect(neverAsked, "no Face ID prompt for a device that may not act")
         #expect(ungrantedCore.calls.isEmpty)
-        #expect(ungranted.banner?.contains("--app-speaker") == true)
+        #expect(ungranted.banner == L("join.again"))
     }
 
     /// Authorize and Refuse are Speaker acts: the grant, then Face ID or
@@ -587,21 +588,53 @@ struct LinkTests {
         #expect(router.showingAccount)
 
         router.open(URL(string: "senate://pair?code=abc")!)
-        #expect(router.pairing && router.pairingCode == "senate://pair?code=abc")
+        #expect(router.pairing && router.legacyPairLink)
 
         router.open(URL(string: "https://example.com/thread/x/1")!)
         #expect(router.section == .committees)
     }
 
-    @Test func aScannedCodeIsOnlyAPairingCode() {
-        #expect(ScannerController.looksLikePairing("senate://pair?code=eyJ2Ijo0"))
-        #expect(ScannerController.looksLikePairing(String(repeating: "Ab-_9", count: 20)))
-        #expect(!ScannerController.looksLikePairing("https://example.com"))
-        #expect(!ScannerController.looksLikePairing("short"))
+    @Test func joinKeepsInputOnFailureAndClearsPasswordOnSuccess() async {
+        let draft = MachineJoin(deviceName: "phone")
+        draft.address = "  example.test  "
+        #expect(!draft.ready)
+        draft.password = "sample"
+        draft.revealed = true
+        let failed = await draft.submit { address, _, name in
+            #expect(address == "example.test" && name == "phone")
+            throw CoreError.Failed(message: "Unavailable")
+        }
+        #expect(failed == nil && draft.problem == "Unavailable")
+        #expect(draft.ready && draft.address == "  example.test  " && draft.deviceName == "phone")
+        let result = await draft.submit { _, _, _ in 2 }
+        #expect(result == 2 && draft.problem == nil)
+        #expect(draft.password.isEmpty && !draft.revealed && !draft.ready)
     }
 
-    @Test func aBadPairingCodeIsRefusedByTheCore() {
-        #expect(throws: CoreError.self) { try parseOfferCode(code: "senate://pair?code=%%%") }
+    @Test func joinResolvesOnlyTheSelectedMac() async {
+        let draft = MachineJoin(deviceName: "phone")
+        let mac = FoundMac(name: "Studio", endpoint: .service(name: "Studio", type: "_senate._tcp", domain: "local.", interface: nil))
+        draft.pick(mac)
+        draft.password = "sample"
+        let unresolved = await draft.submit(resolve: { _ in nil }) { _, _, _ in
+            Issue.record("Unresolved service reached the core")
+            return 0
+        }
+        #expect(unresolved == nil && draft.problem == L("join.unreachable"))
+        #expect(draft.selected == mac && draft.ready)
+        let result = await draft.submit(resolve: { endpoint in
+            #expect(endpoint == mac.endpoint)
+            return "example.test:8443"
+        }) { address, _, _ in
+            #expect(address == "example.test:8443")
+            return 0
+        }
+        #expect(result == 0)
+        draft.address = "example.test:7443"
+        #expect(draft.selected == nil)
+        draft.password = "sample"
+        draft.clearPassword()
+        #expect(!draft.ready && draft.password.isEmpty)
     }
 
     @Test func resolvedAddressesAreWhatTheCoreParses() {

@@ -80,7 +80,7 @@ struct DeskItemDetail: View {
         let actions = Set(item.actions)
         if !store.canSpeak {
             Section {
-                Label(String(localized: "This device has no Speaker grant on this Mac."), systemImage: "lock")
+                Label(L("join.again"), systemImage: "lock")
                     .foregroundStyle(.secondary)
             }
         }
@@ -232,7 +232,7 @@ struct DeskBatchSheet: View {
             }
             if !store.canSpeak {
                 Section {
-                    Label(String(localized: "This device has no Speaker grant on this Mac."), systemImage: "lock")
+                    Label(L("join.again"), systemImage: "lock")
                         .foregroundStyle(Theme.onSurfaceVariant)
                 }
             }

@@ -12,6 +12,13 @@ nonisolated struct FoundMac: Identifiable, Hashable, Sendable {
 
     var id: String { name }
 
+    init(name: String, endpoint: NWEndpoint, pinPrefix: String? = nil, version: String? = nil) {
+        self.name = name
+        self.endpoint = endpoint
+        self.pinPrefix = pinPrefix
+        self.version = version
+    }
+
     init?(_ result: NWBrowser.Result) {
         guard case let .service(name, _, _, _) = result.endpoint else { return nil }
         self.name = name

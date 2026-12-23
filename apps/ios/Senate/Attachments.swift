@@ -353,7 +353,7 @@ extension CoreStore {
     func dropInTerminal(sessionId: String, files: [Attachment],
                         progress: @escaping @Sendable (Double) -> Void = { _ in }) async -> [String]? {
         guard canAttach || canControl else {
-            banner = String(localized: "This device may not attach to sessions on this Mac.")
+            banner = L("join.again")
             return nil
         }
         var paths: [String]?

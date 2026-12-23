@@ -82,9 +82,9 @@ struct AccountSheet: View {
                 } label: {
                     Label(String(localized: "Manage Macs"), systemImage: "desktopcomputer")
                 }
-                Button(String(localized: "Pair another Mac"), systemImage: "plus") {
+                Button(L("join.another"), systemImage: "plus") {
                     dismiss()
-                    router.pairingCode = nil
+                    router.legacyPairLink = false
                     router.pairing = true
                 }
                 Button(String(localized: "Reconnect"), systemImage: "arrow.clockwise") {
@@ -166,9 +166,9 @@ struct MachinesView: View {
                 .onDelete { offsets in
                     for i in offsets { machines.remove(machines.machines[i].id) }
                 }
-                Button(String(localized: "Pair another Mac"), systemImage: "plus") {
+                Button(L("join.another"), systemImage: "plus") {
                     router.showingAccount = false
-                    router.pairingCode = nil
+                    router.legacyPairLink = false
                     router.pairing = true
                 }
             }
@@ -189,7 +189,7 @@ struct MachinesView: View {
             } header: {
                 Text("On this network")
             } footer: {
-                Text("A Mac lists here while its remote listener is on. Pair it with senate setup remote pair --ios --qr there.")
+                Text(verbatim: L("join.help"))
             }
         }
         .navigationTitle(String(localized: "Macs"))

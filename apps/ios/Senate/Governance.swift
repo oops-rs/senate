@@ -359,8 +359,6 @@ struct ProposalReaderView: View {
     @State private var reason = ""
     @State private var bottomInset: CGFloat = 0
 
-    private static let speakerPairCommand = "senate setup remote pair --ios --app-speaker --qr"
-
     var body: some View {
         Group {
             if let reader, let detail = reader.detail {
@@ -595,19 +593,11 @@ struct ProposalReaderView: View {
                         Text(String(localized: "Voting needs this device's Speaker grant."))
                             .font(Theme.Fonts.label)
                             .foregroundStyle(Theme.onSurface)
-                        Text(String(localized: "Pair on the Mac with --app-speaker to vote with Face ID."))
+                        Text(L("join.again"))
                             .font(Theme.Fonts.meta)
                             .foregroundStyle(Theme.onSurfaceVariant)
                     }
                     Spacer(minLength: 0)
-                    Button {
-                        UIPasteboard.general.string = Self.speakerPairCommand
-                    } label: {
-                        Label(String(localized: "Copy"), systemImage: "doc.on.doc")
-                            .labelStyle(.iconOnly)
-                    }
-                    .buttonStyle(.pill(.tonal))
-                    .accessibilityLabel(String(localized: "Copy pairing command"))
                 }
                 .padding(.horizontal, 14)
                 .padding(.vertical, 11)

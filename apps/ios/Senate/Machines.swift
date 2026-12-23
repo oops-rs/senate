@@ -29,7 +29,7 @@ nonisolated struct Machine: Codable, Identifiable, Hashable, Sendable {
     var deviceId: String
     var deviceName: String
     /// When the grant ends, Unix seconds; nil for a permanent grant
-    /// (`senate setup remote pair --expires never`), until revoked.
+    /// until revoked.
     var expires: Int64?
     var scopes: Scopes
 

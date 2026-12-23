@@ -422,7 +422,7 @@ final class CoreStore {
     @discardableResult
     func control(_ key: String = "", _ op: (any AppCoreProtocol) async throws -> Void) async -> Bool {
         guard canControl else {
-            banner = String(localized: "This device may only read on this Mac. Pair it again with --ios to write.")
+            banner = L("join.again")
             return false
         }
         return await perform(key, op)
@@ -433,7 +433,7 @@ final class CoreStore {
     @discardableResult
     func speaker(_ key: String = "", reason: String, _ op: (any AppCoreProtocol) async throws -> Void) async -> Bool {
         guard canSpeak else {
-            banner = String(localized: "This device has no Speaker grant on this Mac. Pair it again with --app-speaker.")
+            banner = L("join.again")
             return false
         }
         do {
@@ -470,7 +470,7 @@ final class CoreStore {
     /// A write the grant must cover, its result and errors the caller's.
     func controlCall<T>(_ key: String, _ op: (any AppCoreProtocol) async throws -> T) async throws -> T {
         guard canControl else {
-            throw CoreError.Invalid(message: String(localized: "This device may only read on this Mac. Pair it again with --ios to write."))
+            throw CoreError.Invalid(message: L("join.again"))
         }
         busy.insert(key)
         defer { busy.remove(key) }
@@ -483,7 +483,7 @@ final class CoreStore {
     /// with the person verified.
     func speakerCall<T>(_ key: String, reason: String, _ op: (any AppCoreProtocol) async throws -> T) async throws -> T {
         guard canSpeak else {
-            throw CoreError.Invalid(message: String(localized: "This device has no Speaker grant on this Mac. Pair it again with --app-speaker."))
+            throw CoreError.Invalid(message: L("join.again"))
         }
         try await verifyUser(reason)
         busy.insert(key)

@@ -7,30 +7,19 @@ core as the macOS app (`crates/senate-app-core`, over UniFFI).
 
 ## On the Mac
 
-Remote access is experimental and needs the administrator helper
-(`senate setup remote install-helper`), then:
+Follow [Enable the control plane](../../docs/remote-machines.md#enable-the-control-plane)
+on the Mac. Run `senate setup remote enable` and save the Senate password
+in your password app. In Senate, choose the Mac found by Bonjour
+(`_senate._tcp`) or enter its host or host:port (default 7443). Fill in the
+password, check the device name and tap **Join**. Reusing a device name
+replaces earlier app keys under that name. The app keeps its key in the
+Keychain and discards the password.
 
-```sh
-senate setup remote enable --listen 192.168.1.5:9443   # the Mac's LAN address
-# run the printed sudo command, set [remote] experimental = true, restart the daemon
-senate setup remote pair --ios --qr                      # add --app-speaker for Speaker acts
-```
+Older pairings still work with their existing permissions. Join again
+with the Senate password for full access. Speaker actions still require
+Face ID or Touch ID.
 
-Scan the QR code with the phone's camera (or paste the code in the app),
-then type the comparison code the phone shows into the printed
-`sudo … enroll` command. The listener is advertised on Bonjour
-(`_senate._tcp`), so the app finds the Mac again on the network.
-
-What a device may do is its grant, set at pairing:
-
-| grant | flag | the app may |
-| --- | --- | --- |
-| `app_read` | `--app-read` | show everything (implied by the others) |
-| `app_control` | `--app-control`, `--ios` | reply, take, close, say and ask, pause, resume, stop, restore, replace, restart, start sessions; aliases, profile cards, open committees, forget History records |
-| `app_speaker` | `--app-speaker` | desk decisions (one or a batch), approvals, permission prompts, unsafe mode, archiving committees, seat and batch grants and their revocation, review modes, joint mandates, secretaries, committee seats; each after Face ID or Touch ID on the device |
-| `watch`, `attach` | `--ios`, `--attach` | the terminal sheet; with `app_speaker` too, an attach confirmed with Face ID or Touch ID on the device is served at once, otherwise it is allowed on the Mac each time |
-
-Pairing and revoking devices stay on the Mac (`senate setup remote devices`,
+List and revoke devices on the Mac (`senate setup remote devices`,
 `senate setup remote revoke`). Attachments and folders (`session_drop`)
 stream across paired Macs and compute nodes over protocol v10. Every
 write and Speaker act from a device is in `~/.senate/remote/audit-app.jsonl`,
@@ -84,21 +73,3 @@ the macOS app: the design tokens (`Theme.swift`), mentions
 iOS host around it, used by sessions, threads and conferences. Shared
 files that show text use `L("key")` (`Localized.swift`); their keys are in
 both apps' string catalogs.
-
-## A live check
-
-`crates/senate/tests/suite/remote_machines.rs` has `ios_fixture`, an
-isolated daemon with its listener on loopback, a hosted session and a
-pairing offer it approves itself (an offer lasts two minutes, so launch the
-app as soon as the code appears):
-
-```sh
-mkdir -p /tmp/fixture
-SENATE_IOS_FIXTURE_DIR=/tmp/fixture cargo test -p senate --test suite \
-  remote_machines::ios_fixture -- --ignored --exact &
-# when /tmp/fixture/code exists:
-SIMCTL_CHILD_SENATE_PAIR_CODE="$(cat /tmp/fixture/code)" SIMCTL_CHILD_SENATE_PAIR_AUTO=1 \
-  xcrun simctl launch <device> ai.elata.senate.ios
-# a Debug build also opens SIMCTL_CHILD_SENATE_OPEN, e.g.
-# senate://session/<id>?terminal=watch
-```

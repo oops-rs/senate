@@ -17,8 +17,6 @@
 	</array>
 	<key>NSFaceIDUsageDescription</key>
 	<string>Senate asks for Face ID before a Speaker decision, an approval or an execution authorization.</string>
-	<key>NSCameraUsageDescription</key>
-	<string>Senate reads the pairing QR code your Mac shows.</string>
 	<key>CFBundleURLTypes</key>
 	<array>
 		<dict>

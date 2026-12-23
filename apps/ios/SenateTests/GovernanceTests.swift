@@ -176,7 +176,7 @@ struct GovernanceTests {
         await legacy.load()
         #expect(!legacy.canVote)
 
-        // Re-pairing the same Mac (same hostPin) with --app-speaker unlocks
+        // Re-pairing the same Mac (same hostPin) with the Senate password unlocks
         // voting immediately without cold-restarting the app.
         var repaired = machine(speaker: true, control: true)
         repaired.deviceId = "dev-repaired-speaker"

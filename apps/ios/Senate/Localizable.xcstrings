@@ -1,6 +1,261 @@
 {
   "sourceLanguage" : "en",
   "strings" : {
+    "join.title": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Join a Mac"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "加入 Mac"
+          }
+        }
+      }
+    },
+    "join.address": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Address (host or host:port)"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "地址（主机或主机:端口）"
+          }
+        }
+      }
+    },
+    "join.password": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Senate password"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Senate 密码"
+          }
+        }
+      }
+    },
+    "join.show": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Show password"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "显示密码"
+          }
+        }
+      }
+    },
+    "join.hide": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Hide password"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "隐藏密码"
+          }
+        }
+      }
+    },
+    "join.device": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Device name"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "设备名称"
+          }
+        }
+      }
+    },
+    "join.help": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "On the Mac, run senate setup remote enable and save the Senate password in your password app. Choose a unique device name to avoid replacing an earlier pairing."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "在 Mac 上运行 senate setup remote enable，将 Senate 密码保存到密码管理器。请使用不同的设备名称，以免替换旧配对。"
+          }
+        }
+      }
+    },
+    "join.start": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Join"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "加入"
+          }
+        }
+      }
+    },
+    "join.busy": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Joining…"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "正在加入…"
+          }
+        }
+      }
+    },
+    "join.another": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Join another Mac"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "加入另一台 Mac"
+          }
+        }
+      }
+    },
+    "join.unreachable": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Couldn’t reach this Mac. Try its address."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "无法连接这台 Mac，请尝试输入地址。"
+          }
+        }
+      }
+    },
+    "join.replaced": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Earlier pairings replaced (%llu)"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已替换 %llu 个旧配对。"
+          }
+        }
+      }
+    },
+    "join.legacy": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This link is outdated, so join with the Senate password."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "链接已失效，请用 Senate 密码加入。"
+          }
+        }
+      }
+    },
+    "join.again": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This pairing has limited access. Join again with the Senate password."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "旧配对权限有限，请用 Senate 密码重新加入。"
+          }
+        }
+      }
+    },
+    "join.destination": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Choose a Mac or enter its address"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "选择 Mac 或输入地址"
+          }
+        }
+      }
+    },
     "ap.open": {
       "extractionState": "manual",
       "localizations": {
@@ -936,16 +1191,6 @@
         }
       }
     },
-    "A Mac lists here while its remote listener is on. Pair it with senate setup remote pair --ios --qr there." : {
-      "localizations" : {
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Mac 的远程监听开启时会列在这里。在那台 Mac 上运行 senate setup remote pair --ios --qr 进行配对。"
-          }
-        }
-      }
-    },
     "A permission prompt%@ waits in its terminal." : {
       "localizations" : {
         "zh-Hans" : {
@@ -1064,16 +1309,6 @@
     },
     "Add Member" : {
 
-    },
-    "Address" : {
-      "localizations" : {
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "地址"
-          }
-        }
-      }
     },
     "Adjourn" : {
       "localizations" : {
@@ -1734,16 +1969,6 @@
         }
       }
     },
-    "Comparison code" : {
-      "localizations" : {
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "比对码"
-          }
-        }
-      }
-    },
     "Conference › %@" : {
 
     },
@@ -2333,16 +2558,6 @@
     "Jump to a session, committee, thread…" : {
 
     },
-    "Key" : {
-      "localizations" : {
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "密钥"
-          }
-        }
-      }
-    },
     "Kind" : {
       "localizations" : {
         "zh-Hans" : {
@@ -2401,16 +2616,6 @@
     },
     "Lowercase letters, digits and dashes, as in `senate open`." : {
 
-    },
-    "Lowercase letters, digits and dashes; the Mac lists the device under it." : {
-      "localizations" : {
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "小写字母、数字和连字符；Mac 以此名称列出这台设备。"
-          }
-        }
-      }
     },
     "Mac" : {
       "localizations" : {
@@ -2938,16 +3143,6 @@
         }
       }
     },
-    "On the Mac, run senate setup remote pair --ios --qr (add --app-speaker for desk decisions and approvals). Both devices must be on the same network." : {
-      "localizations" : {
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "在 Mac 上运行 senate setup remote pair --ios --qr（如需办公桌决定和审批，加上 --app-speaker）。两台设备须在同一网络。"
-          }
-        }
-      }
-    },
     "On this network" : {
       "localizations" : {
         "zh-Hans" : {
@@ -3011,16 +3206,6 @@
         }
       }
     },
-    "Or paste the pairing code" : {
-      "localizations" : {
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "或粘贴配对码"
-          }
-        }
-      }
-    },
     "Order" : {
       "localizations" : {
         "zh-Hans" : {
@@ -3033,36 +3218,6 @@
     },
     "Owner" : {
 
-    },
-    "Pair" : {
-      "localizations" : {
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "配对"
-          }
-        }
-      }
-    },
-    "Pair another Mac" : {
-      "localizations" : {
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "配对另一台 Mac"
-          }
-        }
-      }
-    },
-    "Pair with a Mac" : {
-      "localizations" : {
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "与 Mac 配对"
-          }
-        }
-      }
     },
     "paired" : {
       "localizations" : {
@@ -3704,26 +3859,6 @@
         }
       }
     },
-    "Scan" : {
-      "localizations" : {
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "扫描"
-          }
-        }
-      }
-    },
-    "Scan the pairing QR code" : {
-      "localizations" : {
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "扫描配对二维码"
-          }
-        }
-      }
-    },
     "Schedule" : {
       "localizations" : {
         "zh-Hans" : {
@@ -3976,16 +4111,6 @@
         }
       }
     },
-    "Starting the secretary requires the Speaker grant (--app-speaker)." : {
-      "localizations" : {
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "启动秘书需要议长授权（--app-speaker）。"
-          }
-        }
-      }
-    },
     "Starting your secretary…" : {
       "localizations" : {
         "zh-Hans" : {
@@ -4058,26 +4183,6 @@
         }
       }
     },
-    "That is not a pairing code." : {
-      "localizations" : {
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "这不是配对码。"
-          }
-        }
-      }
-    },
-    "The camera is not available. Paste the code instead." : {
-      "localizations" : {
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "相机不可用。请改为粘贴配对码。"
-          }
-        }
-      }
-    },
     "The connection is starting." : {
       "localizations" : {
         "zh-Hans" : {
@@ -4105,16 +4210,6 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Mac"
-          }
-        }
-      }
-    },
-    "The Mac" : {
-      "localizations" : {
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "这台 Mac"
           }
         }
       }
@@ -4214,69 +4309,6 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "这台设备无法验证你的身份：%@"
-          }
-        }
-      }
-    },
-    "This device has no Speaker grant" : {
-      "localizations" : {
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "这台设备没有 Speaker 授权"
-          }
-        }
-      }
-    },
-    "This device has no Speaker grant on this Mac." : {
-      "localizations" : {
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "这台设备在这台 Mac 上没有 Speaker 授权。"
-          }
-        }
-      }
-    },
-    "This device has no Speaker grant on this Mac. Pair it again with --app-speaker." : {
-      "localizations" : {
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "这台设备在这台 Mac 上没有 Speaker 授权。请用 --app-speaker 重新配对。"
-          }
-        }
-      }
-    },
-    "This device may not attach to sessions on this Mac." : {
-
-    },
-    "This device may only read here." : {
-      "localizations" : {
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "这台设备在此只能读取。"
-          }
-        }
-      }
-    },
-    "This device may only read on this Mac. Pair it again with --ios to write." : {
-      "localizations" : {
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "这台设备在这台 Mac 上只能读取。请用 --ios 重新配对以便写入。"
-          }
-        }
-      }
-    },
-    "This device's name" : {
-      "localizations" : {
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "这台设备的名称"
           }
         }
       }
@@ -4475,16 +4507,6 @@
     "Type" : {
 
     },
-    "Type this code where the Mac's administrator command asks for it. Pairing ends in two minutes." : {
-      "localizations" : {
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "在 Mac 管理员命令要求时输入此代码。配对将在两分钟后结束。"
-          }
-        }
-      }
-    },
     "Unarchive" : {
 
     },
@@ -4523,16 +4545,6 @@
     "Unseat…" : {
 
     },
-    "Until" : {
-      "localizations" : {
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "有效期至"
-          }
-        }
-      }
-    },
     "Uploading %@…" : {
 
     },
@@ -4559,16 +4571,6 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "在提示处等待"
-          }
-        }
-      }
-    },
-    "Waiting for the Mac…" : {
-      "localizations" : {
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "正在等待 Mac…"
           }
         }
       }

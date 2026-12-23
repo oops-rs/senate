@@ -16,7 +16,7 @@ struct RootView: View {
         @Bindable var router = router
         Group {
             if machines.machines.isEmpty {
-                NavigationStack { PairingView(initialCode: router.pairingCode) }
+                NavigationStack { PairingView() }
             } else if width == .regular {
                 SplitShell()
             } else {
@@ -25,7 +25,7 @@ struct RootView: View {
         }
         // With no Mac yet, pairing is the whole screen, not a sheet over it.
         .sheet(isPresented: machines.machines.isEmpty ? .constant(false) : $router.pairing) {
-            NavigationStack { PairingView(initialCode: router.pairingCode) }
+            NavigationStack { PairingView() }
         }
         .sheet(isPresented: $router.showingAccount) {
             NavigationStack { AccountSheet() }

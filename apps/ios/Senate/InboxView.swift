@@ -685,7 +685,7 @@ struct SpeakerButton: View {
         .disabled(store.busy.contains(key))
         .accessibilityHint(store.canSpeak
             ? String(localized: "Asks for Face ID or Touch ID")
-            : String(localized: "This device has no Speaker grant"))
+            : L("join.again"))
     }
 }
 

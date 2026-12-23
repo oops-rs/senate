@@ -337,7 +337,7 @@ struct ComposerCard: View {
                     .disabled(!enabled)
             }
             Spacer(minLength: 8)
-            if let caption = enabled ? caption : (caption ?? String(localized: "This device may only read here.")) {
+            if let caption = enabled ? caption : (caption ?? L("join.again")) {
                 Text(verbatim: caption)
                     .font(Theme.Fonts.meta)
                     .foregroundStyle(Theme.onSurfaceVariant)

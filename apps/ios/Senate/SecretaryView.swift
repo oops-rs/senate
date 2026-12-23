@@ -76,7 +76,7 @@ private struct SecretaryIntroView: View {
                     .disabled(!store.canControl || store.busy.contains("session:\(store.secretaryCommittee)::\(store.secretaryAlias)"))
                 } else if secretaryState == .notRecorded, !store.canSpeak {
                     Label(
-                        String(localized: "Starting the secretary requires the Speaker grant (--app-speaker)."),
+                        L("join.again"),
                         systemImage: "lock.fill"
                     )
                     .font(.caption)
