@@ -177,6 +177,9 @@ fn plan(script: &mut Script, message: &Value) -> Plan {
             )}),
         ]);
     }
+    if text.starts_with("busy") || text.starts_with("unsupported") {
+        return Plan::Error(-32004, text);
+    }
     if text.contains("direct") {
         return Plan::Direct(format!("direct: {text}"));
     }
@@ -241,7 +244,22 @@ async fn rpc(State(mock): State<Mock>, headers: HeaderMap, body: String) -> Resp
         message: params["message"].clone(),
     });
     let reply = |result: Value| json!({"jsonrpc": "2.0", "id": id, "result": result});
-    let rpc_err = |code: i64, message: String| json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": message}});
+    let rpc_err = |code: i64, message: String| {
+        let mut error = json!({"code": code, "message": message});
+        if message.starts_with("busy") {
+            error["data"] = json!([{
+                "@type": "type.googleapis.com/google.rpc.ErrorInfo",
+                "reason": "UNSUPPORTED_OPERATION",
+                "domain": "a2a-protocol.org",
+                "metadata": {"basisReason": "AGENT_BUSY"},
+            }]);
+        }
+        json!({"jsonrpc": "2.0", "id": id, "error": error})
+    };
+    let sse = |events: Vec<Value>| {
+        let body: String = events.iter().map(|e| format!("data: {e}\n\n")).collect();
+        ([(header::CONTENT_TYPE, "text/event-stream")], body).into_response()
+    };
     match method.as_str() {
         "SendMessage" => match plan(&mut script, &params["message"]) {
             Plan::Direct(text) => axum::Json(reply(json!({"message": {
@@ -253,13 +271,18 @@ async fn rpc(State(mock): State<Mock>, headers: HeaderMap, body: String) -> Resp
         },
         "SendStreamingMessage" => match plan(&mut script, &params["message"]) {
             Plan::Done(events) => {
-                let body: String = streamed(events)
-                    .into_iter()
-                    // The streamed task carries its artifacts in updates.
-                    .map(|e| format!("data: {}\n\n", reply(e)))
-                    .collect();
-                ([(header::CONTENT_TYPE, "text/event-stream")], body).into_response()
+                // The streamed task carries its artifacts in updates.
+                sse(streamed(events).into_iter().map(reply).collect())
             }
+            Plan::Error(code, msg) if msg.contains("in the stream") => {
+                sse(vec![rpc_err(code, msg)])
+            }
+            Plan::Error(code, msg) if msg.contains("after an event") => sse(vec![
+                reply(json!({"statusUpdate": {
+                    "taskId": "t", "contextId": "c", "status": status("TASK_STATE_WORKING", None)
+                }})),
+                rpc_err(code, msg),
+            ]),
             Plan::Error(code, msg) => axum::Json(rpc_err(code, msg)).into_response(),
             Plan::Direct(_) => unreachable!(),
         },
@@ -764,6 +787,32 @@ async fn failed_and_canceled_tasks_are_reported_and_the_loop_goes_on() {
     assert_eq!(answer.body, "echo: still here");
     s.shutdown.cancel();
     s.task.await.unwrap().unwrap();
+}
+
+/// A busy agent is named in Senate's own words, never the agent's. An
+/// unmarked refusal, or one after the agent took the message, is not that.
+#[tokio::test]
+async fn a_busy_agent_is_said_to_be_busy() {
+    const BUSY: &str = "The agent is busy and did not take this. Try again in a minute.";
+    for (streaming, body, busy) in [
+        (false, "busy: secret", true),
+        (true, "busy: secret", true),
+        (true, "busy in the stream: secret", true),
+        (true, "busy after an event", false),
+        (false, "unsupported", false),
+        (true, "unsupported", false),
+    ] {
+        let s = seat(streaming).await;
+        let asked = ask(&s.running, body).await;
+        let answer = wait_for(&s.running, body, in_thread(asked.seq, Kind::Answer)).await;
+        assert_eq!(answer.body == BUSY, busy, "{body}: {}", answer.body);
+        assert!(busy || answer.body.contains("-32004"), "{}", answer.body);
+        let after = ask(&s.running, "still here").await;
+        let answer = wait_for(&s.running, "echo", in_thread(after.seq, Kind::Answer)).await;
+        assert!(answer.body.contains("still here"), "{}", answer.body);
+        s.shutdown.cancel();
+        s.task.await.unwrap().unwrap();
+    }
 }
 
 #[tokio::test]

@@ -462,6 +462,27 @@ pub struct RpcError {
     pub data: Option<Value>,
 }
 
+impl RpcError {
+    /// Whether a refused message was refused because the agent is busy. A2A
+    /// has no code for it: Basis marks an unsupported operation. Only the
+    /// answer to a send may be read this way.
+    pub(crate) fn marks_busy(&self) -> bool {
+        self.code == -32004
+            && self
+                .data
+                .as_ref()
+                .and_then(Value::as_array)
+                .is_some_and(|details| {
+                    details.iter().any(|detail| {
+                        detail["@type"] == "type.googleapis.com/google.rpc.ErrorInfo"
+                            && detail["domain"] == "a2a-protocol.org"
+                            && detail["reason"] == "UNSUPPORTED_OPERATION"
+                            && detail["metadata"]["basisReason"] == "AGENT_BUSY"
+                    })
+                })
+    }
+}
+
 impl fmt::Display for RpcError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "A2A error {}: {}", self.code, self.message)
@@ -474,6 +495,37 @@ impl std::error::Error for RpcError {}
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn only_the_exact_mark_says_the_agent_is_busy() {
+        let marked = json!({"code": -32004, "message": "no", "data": [{
+            "@type": "type.googleapis.com/google.rpc.ErrorInfo",
+            "reason": "UNSUPPORTED_OPERATION",
+            "domain": "a2a-protocol.org",
+            "metadata": {"basisReason": "AGENT_BUSY"},
+        }]});
+        let busy = |error: &Value| {
+            serde_json::from_value::<RpcError>(error.clone())
+                .unwrap()
+                .marks_busy()
+        };
+        assert!(busy(&marked));
+        for (field, value) in [
+            ("/code", json!(-32001)),
+            ("/data", json!(null)),
+            ("/data", json!([])),
+            ("/data", json!("AGENT_BUSY")),
+            ("/data/0/@type", json!("google.rpc.BadRequest")),
+            ("/data/0/domain", json!("gateway.example")),
+            ("/data/0/reason", json!("TASK_NOT_FOUND")),
+            ("/data/0/metadata", json!("AGENT_BUSY")),
+            ("/data/0/metadata/basisReason", json!("agent_busy")),
+        ] {
+            let mut other = marked.clone();
+            *other.pointer_mut(field).unwrap() = value;
+            assert!(!busy(&other), "{other}");
+        }
+    }
 
     #[test]
     fn states_read_in_both_spellings_and_write_v1() {

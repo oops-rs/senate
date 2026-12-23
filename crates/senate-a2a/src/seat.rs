@@ -818,6 +818,7 @@ impl Inner {
                 self.exchange(key, message, &attribution, &mut progress),
             ) => match result {
                 Ok(Ok(outcome)) => outcome,
+                Ok(Err(error)) if error.is::<crate::client::AgentBusy>() => Outcome::Busy,
                 Ok(Err(error)) if self.connection.is_some() && matches!(self.agent, Agent::Remote(_)) => {
                     // A valid RPC rejection leaves the transport available to other turns.
                     // The peer's error body can echo request headers; publish only its code.
@@ -1178,6 +1179,14 @@ impl Inner {
                 )
                 .await;
             }
+            Outcome::Busy => {
+                self.answer(
+                    key,
+                    &asker,
+                    "The agent is busy and did not take this. Try again in a minute.".to_owned(),
+                )
+                .await;
+            }
             Outcome::Error(error) => {
                 self.answer(
                     key,
@@ -1428,6 +1437,8 @@ enum Outcome {
     NeedsInput(TaskState, String),
     Ended(TaskState, String),
     TimedOut,
+    /// The agent is at its limit and accepted nothing.
+    Busy,
     Error(String),
     /// Shut down, or the thread was closed.
     Stopped,
@@ -1834,6 +1845,7 @@ mod tests {
         // the last state seen.
         for outcome in [
             Outcome::TimedOut,
+            Outcome::Busy,
             Outcome::Error("connection reset".into()),
             Outcome::Stopped,
             Outcome::NeedsInput(TaskState::InputRequired, "name?".into()),

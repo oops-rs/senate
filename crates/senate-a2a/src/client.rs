@@ -204,6 +204,19 @@ impl std::fmt::Debug for A2aClient {
     }
 }
 
+/// The agent refused a message because it is at its limit. It accepted
+/// nothing, so sending the message again is safe.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AgentBusy;
+
+impl std::fmt::Display for AgentBusy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the A2A agent is busy and did not accept the message")
+    }
+}
+
+impl std::error::Error for AgentBusy {}
+
 /// What `SendMessage` answered.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Sent {
@@ -386,7 +399,8 @@ impl A2aClient {
                 SendMessageRequest { message },
                 attribution,
             )
-            .await?;
+            .await
+            .map_err(refused_send)?;
         match reply.into_update() {
             Some(Update::Task(task)) => Ok(Sent::Task(task)),
             Some(Update::Message(message)) => Ok(Sent::Message(message)),
@@ -441,23 +455,31 @@ impl A2aClient {
                 .json()
                 .await
                 .with_context(|| format!("reading the A2A {method} reply"))?;
-            let response: StreamResponse = rpc_result(method, reply)?;
+            let response: StreamResponse = rpc_result(method, reply).map_err(refused_send)?;
             let updates: Vec<anyhow::Result<Update>> =
                 response.into_update().into_iter().map(Ok).collect();
             return Ok(futures::stream::iter(updates).boxed());
         }
+        let mut begun = false;
         let events = response
             .bytes_stream()
             .eventsource()
             .map_err(|e| anyhow!("reading the A2A stream: {e}"))
-            .try_filter_map(move |event| async move {
-                if event.data.trim().is_empty() {
-                    return Ok(None);
+            .try_filter_map(move |event| {
+                let blank = event.data.trim().is_empty();
+                let first = !begun;
+                begun |= !blank;
+                async move {
+                    if blank {
+                        return Ok(None);
+                    }
+                    let reply: RpcResponse = serde_json::from_str(&event.data)
+                        .context("an A2A stream event that is not JSON-RPC")?;
+                    // Past the first event the agent has taken the message.
+                    let response: StreamResponse = rpc_result(method, reply)
+                        .map_err(|e| if first { refused_send(e) } else { e })?;
+                    Ok(response.into_update())
                 }
-                let reply: RpcResponse = serde_json::from_str(&event.data)
-                    .context("an A2A stream event that is not JSON-RPC")?;
-                let response: StreamResponse = rpc_result(method, reply)?;
-                Ok(response.into_update())
             });
         Ok(events.boxed())
     }
@@ -653,6 +675,14 @@ fn base_headers(accept: &str) -> HeaderMap {
         headers.insert(ACCEPT, value);
     }
     headers
+}
+
+/// Why a send was refused: [`AgentBusy`] when the agent marks it so.
+fn refused_send(error: anyhow::Error) -> anyhow::Error {
+    match error.downcast_ref::<crate::protocol::RpcError>() {
+        Some(reply) if reply.marks_busy() => AgentBusy.into(),
+        _ => error,
+    }
 }
 
 fn rpc_result<R: DeserializeOwned>(method: &str, reply: RpcResponse) -> anyhow::Result<R> {
