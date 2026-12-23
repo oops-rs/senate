@@ -113,39 +113,52 @@ impl Binding<'_> {
     }
 }
 
+/// Only locally constructed errors cross the app boundary. Never copy a peer's
+/// reply, a credential or raw parsing diagnostics into an error message.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum JoinError {
+    #[error("Invalid Senate password")]
+    InvalidPassword,
+    #[error("Join refused")]
+    Refused,
+    #[error("Update Senate on the control plane first")]
+    HostTooOld,
+    #[error("Could not reach {address}")]
+    Unreachable { address: String },
+    #[error("Invalid device name")]
+    InvalidDeviceName,
+    #[error("{message}")]
+    Failed { message: String },
+}
+
+impl JoinError {
+    pub fn localized(&self, locale: Locale) -> String {
+        match self {
+            Self::InvalidPassword=>locale.pick("密码格式有误，未发送加入请求。","Invalid password format. No join request was sent.").into(),
+            Self::Refused=>locale.pick(
+                "加入失败，密码可能有误或已更换。请在控制面运行 senate setup remote password --new。",
+                "Join refused. The password may be wrong or replaced. Run senate setup remote password --new on the control plane.",
+            ).into(),
+            Self::HostTooOld=>locale.pick("请先在控制面更新 Senate。","Update Senate on the control plane first.").into(),
+            Self::Unreachable {address}=>locale.pick(format!("无法连接 {address}。"),format!("Could not reach {address}.")),
+            Self::InvalidDeviceName=>locale.pick("设备名称无效。","Invalid device name.").into(),
+            Self::Failed {message}=>locale.pick("无法完成安全连接。".into(),message.clone()),
+        }
+    }
+}
+
 pub async fn join(
     address: &str,
     password: &str,
     name: Name,
     kind: Kind,
-) -> anyhow::Result<(Device, Credentials, u64)> {
-    join_localized(address, password, name, kind, Locale::default()).await
-}
-
-async fn join_localized(
-    address: &str,
-    password: &str,
-    name: Name,
-    kind: Kind,
-    locale: Locale,
-) -> anyhow::Result<(Device, Credentials, u64)> {
-    let refused = locale.pick(
-        "加入失败，密码可能有误或已更换。请在控制面运行 senate setup remote password --new。",
-        "Join refused. The password may be wrong or replaced. Run senate setup remote password --new on the control plane.",
-    );
-    let update = locale.pick(
-        "控制面可能不支持密码加入，请先在那里更新 Senate。",
-        "The control plane may not support password joins. Update Senate there first.",
-    );
+) -> Result<(Device, Credentials, u64), JoinError> {
+    let key = Key::derive(password).map_err(|_| JoinError::InvalidPassword)?;
     let address = endpoint(address);
-    let key = Key::derive(password).map_err(|_| anyhow!(refused))?;
-    let unreachable = || {
-        locale.pick(
-            format!("无法连接 {address}。"),
-            format!("Could not reach {address}."),
-        )
+    let unreachable = || JoinError::Unreachable {
+        address: address.clone(),
     };
-    tokio::time::timeout(HANDSHAKE, async {
+    let result: anyhow::Result<_> = tokio::time::timeout(HANDSHAKE, async {
         let rcgen::CertifiedKey { cert, signing_key } =
             rcgen::generate_simple_self_signed(vec![tls::HOST.into(), tls::PAIR.into()])?;
         let secret = signing_key.serialize_der();
@@ -153,17 +166,9 @@ async fn join_localized(
         let connector = tls::joining(cert.der().clone(), secret.clone())?;
         let socket = TcpStream::connect(&address)
             .await
-            .with_context(unreachable)?;
+            .map_err(|_| unreachable())?;
         let at = socket.peer_addr()?;
-        let transport = connector
-            .connect(tls::PAIR.try_into()?, socket)
-            .await
-            .with_context(|| {
-                locale.pick(
-                    format!("无法与 {address} 建立安全连接。{update}"),
-                    format!("Could not establish TLS with {address}. {update}"),
-                )
-            })?;
+        let transport = connector.connect(tls::PAIR.try_into()?, socket).await?;
         let connection = transport.get_ref().1;
         let host = connection
             .peer_certificates()
@@ -206,24 +211,23 @@ async fn join_localized(
                         )
                     })
                 {
-                    anyhow!(update)
+                    anyhow!(JoinError::HostTooOld)
                 } else {
                     error
                 }
             })?
         else {
-            bail!("{refused}")
+            bail!(JoinError::Refused)
         };
         binding
             .verify(&key, Some(replaced), &proof)
-            .map_err(|_| anyhow!(refused))?;
+            .map_err(|_| anyhow!(JoinError::Refused))?;
         ensure!(
             device.id == id
                 && device.name == name.as_str()
                 && device.scopes == kind.scopes()
                 && device.expires.is_none(),
-            "{}",
-            locale.pick("设备权限不符", "Unexpected device permissions")
+            "Unexpected device permissions"
         );
         let credentials = Credentials {
             at,
@@ -234,7 +238,14 @@ async fn join_localized(
         Ok((device, credentials, replaced))
     })
     .await
-    .with_context(unreachable)?
+    .map_err(|_| unreachable())?;
+    result.map_err(|error| {
+        error
+            .downcast::<JoinError>()
+            .unwrap_or_else(|_| JoinError::Failed {
+                message: "Could not complete a secure join.".into(),
+            })
+    })
 }
 
 impl Client {
@@ -262,8 +273,9 @@ impl Client {
         let _lock = lock_state(&dir)?;
         let old: Option<Machine> = path.try_exists()?.then(|| read(&path)).transpose()?;
         let locale = crate::BridgeConfig::locale_at(&paths.config());
-        let (device, credentials, replaced) =
-            join_localized(address, password, name, kind, locale).await?;
+        let (device, credentials, replaced) = join(address, password, name, kind)
+            .await
+            .map_err(|error| anyhow!(error.localized(locale)))?;
         save_join(paths, isolated, &dir, &path, credentials).context(locale.pick(
             "控制面已接受，但本机保存失败。请重新加入。",
             "The control plane accepted this device, but saving it locally failed. Join again to fix it.",
@@ -383,21 +395,28 @@ mod tests {
         let at = listener.local_addr()?.to_string();
         drop(listener);
         let (_, password) = Key::generate()?;
+        let error = join(&at, &password, Name::new("fixture")?, Kind::App)
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(
+            error,
+            JoinError::Unreachable {
+                address: at.clone()
+            }
+        );
+        assert!(matches!(
+            join(&at, "invalid", Name::new("fixture")?, Kind::App).await,
+            Err(JoinError::InvalidPassword)
+        ));
         for locale in [Locale::En, Locale::Zh] {
-            let error = join_localized(&at, &password, Name::new("fixture")?, Kind::App, locale)
-                .await
-                .err()
-                .unwrap()
-                .to_string();
-            assert!(error.contains(&at));
-            assert!(!error.contains(&password));
-            let error = join_localized(&at, "invalid", Name::new("fixture")?, Kind::App, locale)
-                .await
-                .err()
-                .unwrap()
-                .to_string();
-            assert!(error.contains("senate setup remote password --new"));
-            assert!(!error.contains("invalid"));
+            assert!(error.localized(locale).contains(&at));
+            assert!(!error.localized(locale).contains(&password));
+            assert!(
+                JoinError::Refused
+                    .localized(locale)
+                    .contains("senate setup remote password --new")
+            );
         }
         Ok(())
     }

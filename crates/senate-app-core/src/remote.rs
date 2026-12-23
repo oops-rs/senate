@@ -21,7 +21,7 @@ use senate_machine::Paths;
 use senate_machine::ipc::{
     HostedRuntime, MachineInfo, MachinesReply, NodeProfile, Request, SpawnProfile, SpawnReply,
 };
-use senate_machine::remote::{self, Credentials, viewer};
+use senate_machine::remote::{self, Credentials, JoinError, viewer};
 use tokio::io::{AsyncWriteExt, BufReader};
 use tokio::sync::mpsc;
 
@@ -65,12 +65,6 @@ fn endpoint(at: &str) -> Result<SocketAddr, CoreError> {
     at.trim().parse().map_err(|e| CoreError::Invalid {
         message: format!("address {at:?}: {e}"),
     })
-}
-
-fn failed(error: impl std::fmt::Display) -> CoreError {
-    CoreError::Failed {
-        message: error.to_string(),
-    }
 }
 
 /// What a device was granted.
@@ -133,20 +127,18 @@ pub async fn join(
     address: String,
     password: String,
     device_name: String,
-) -> Result<EnrolledDevice, CoreError> {
-    let name = Name::new(&device_name).map_err(|e| CoreError::Invalid {
-        message: format!("device name {device_name:?}: {e}"),
-    })?;
-    let task = pairing_runtime()?.spawn(async move {
+) -> Result<EnrolledDevice, JoinError> {
+    let name = Name::new(&device_name).map_err(|_| JoinError::InvalidDeviceName)?;
+    let failed = || JoinError::Failed {
+        message: "Could not complete a secure join.".into(),
+    };
+    let task = pairing_runtime().map_err(|_| failed())?.spawn(async move {
         remote::join(&address, &password, name, remote::DeviceKind::App).await
     });
-    let (device, credentials, replaced) = task
-        .await
-        .map_err(failed)?
-        .map_err(|e| failed(format!("{e:#}")))?;
+    let (device, credentials, replaced) = task.await.map_err(|_| failed())??;
     Ok(EnrolledDevice {
         replaced,
-        host_pin: credentials.host_pin().map_err(failed)?,
+        host_pin: credentials.host_pin().map_err(|_| failed())?,
         device_id: device.id,
         name: device.name,
         expires: device.expires,

@@ -26,7 +26,7 @@ mod bonjour;
 pub mod fake;
 mod join;
 mod limits;
-pub use join::{Kind as DeviceKind, join, read_password};
+pub use join::{JoinError, Kind as DeviceKind, join, read_password};
 pub mod node;
 pub mod node_api;
 mod pack;

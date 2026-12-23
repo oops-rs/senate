@@ -161,3 +161,15 @@ pub enum AttentionTier {
     Idle,
     Inactive,
 }
+
+pub use senate_machine::remote::JoinError;
+
+#[uniffi::remote(Error)]
+pub enum JoinError {
+    InvalidPassword,
+    Refused,
+    HostTooOld,
+    Unreachable { address: String },
+    InvalidDeviceName,
+    Failed { message: String },
+}

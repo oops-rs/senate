@@ -5520,11 +5520,10 @@ async fn password_join_replaces_only_matching_kind_and_keeps_existing_grants() -
         .map(|c| if c == 'A' { 'B' } else { 'A' })
         .take(24)
         .collect::<String>();
-    assert!(
-        join(&address, &wrong, name.clone(), DeviceKind::App)
-            .await
-            .is_err()
-    );
+    assert!(matches!(
+        join(&address, &wrong, name.clone(), DeviceKind::App).await,
+        Err(crate::remote::JoinError::Refused)
+    ));
     assert!(store.read()?.devices.is_empty());
     let mut clients = Vec::new();
     for kind in [DeviceKind::Node, DeviceKind::App, DeviceKind::Cli] {
@@ -5548,6 +5547,10 @@ async fn password_join_replaces_only_matching_kind_and_keeps_existing_grants() -
             .is_err()
     );
     service.speak_at_most(14);
+    assert!(matches!(
+        join(&address, &next, name.clone(), DeviceKind::App).await,
+        Err(crate::remote::JoinError::HostTooOld)
+    ));
     for client in &clients {
         client.list().await?;
     }

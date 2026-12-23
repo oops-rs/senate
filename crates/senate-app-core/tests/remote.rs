@@ -221,11 +221,14 @@ async fn a_read_only_device_writes_nothing_and_a_bad_code_is_refused() {
             .iter()
             .any(|r| matches!(r, Request::Answer { .. }))
     );
-    assert!(
-        senate_app_core::join(String::new(), String::new(), String::new())
-            .await
-            .is_err()
-    );
+    assert!(matches!(
+        senate_app_core::join(String::new(), String::new(), String::new()).await,
+        Err(senate_app_core::JoinError::InvalidDeviceName)
+    ));
+    assert!(matches!(
+        senate_app_core::join(String::new(), "invalid".into(), "fixture".into()).await,
+        Err(senate_app_core::JoinError::InvalidPassword)
+    ));
     machine.abort();
 }
 
