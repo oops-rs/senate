@@ -26,6 +26,7 @@ import SenateCore
     func machine(_ name: String, pin: Character = "a", expires: Int64? = nil, speaker: Bool = true) -> RemoteMachine {
         RemoteMachine(
             enrolled: EnrolledDevice(
+                replaced: 0,
                 config: RemoteConfig(at: "192.168.1.20:9443", host: "h", cert: "c", key: "k"),
                 deviceId: String(repeating: "d", count: 64),
                 name: "macbook",
@@ -51,6 +52,20 @@ import SenateCore
             notifications: false,
             machines: RemoteMachineStore(keychain: MemoryRemoteMachineKeychain(machines), defaults: defaults)
         )
+    }
+
+    @Test func failedJoinProtectsThePasswordAndKeepsTheDestination() async {
+        let draft = MachineJoin(deviceName: "laptop")
+        draft.address = "example.test:8443"
+        draft.password = "sample"
+        let result = await draft.submit { address, password, name in
+            #expect(address == "example.test:8443" && name == "laptop")
+            throw CoreError.Invalid(message: "Refused: " + password)
+        }
+        #expect(result == nil && draft.problem == "Refused: ••••")
+        #expect(draft.address == "example.test:8443" && draft.ready)
+        draft.clearPassword()
+        #expect(draft.password.isEmpty && !draft.ready)
     }
 
     @Test func legacyPairingIsVisibleUntilForgottenAndCurrentPairingWins() throws {

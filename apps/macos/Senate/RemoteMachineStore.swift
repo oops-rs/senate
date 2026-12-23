@@ -34,7 +34,7 @@ nonisolated struct RemoteMachine: Codable, Identifiable, Hashable, Sendable {
     var deviceId: String
     var deviceName: String
     /// When the grant ends, Unix seconds; nil for a permanent machine
-    /// grant (`senate setup remote pair --expires never`).
+    /// grant until revoked.
     var expires: Int64?
     var scopes: Scopes
 
@@ -247,6 +247,15 @@ final class RemoteMachineStore {
         defaults.set(id, forKey: Self.selectedKey)
     }
 
+    /// Save a successful join through the same path as existing machines.
+    func join(address: String, password: String, deviceName: String, label: String,
+              fallbacks: [String]) async throws -> (machine: RemoteMachine, replaced: UInt64) {
+        let device = try await SenateCore.join(address: address, password: password, deviceName: remoteDeviceSlug(deviceName))
+        let machine = RemoteMachine(enrolled: device, name: label, fallbacks: fallbacks)
+        try add(machine)
+        return (machine, device.replaced)
+    }
+
     /// Keep a new pairing (or a renewed one for the same Mac).
     func add(_ machine: RemoteMachine) throws {
         try keychain.save(machine)
@@ -286,93 +295,6 @@ final class RemoteMachineStore {
         keychain.delete(id)
         machines.removeAll { $0.id == id }
         if selectedId == id { select(nil) }
-    }
-}
-
-// MARK: Pairing
-
-/// One pairing in progress: the pairing code a Mac shows (`senate setup
-/// remote pair --app-read --app-control --attach [--app-speaker]
-/// [--expires never]`), then the comparison code to type there, then the
-/// paired Mac.
-@Observable
-final class RemotePairing {
-    enum Phase: Equatable {
-        case idle
-        case connecting
-        /// Type `code` on the Mac; it grants `scopes` until `expires` (nil:
-        /// permanent).
-        case comparing(code: String, scopes: RemoteMachine.Scopes, expires: Date?)
-        case failed(String)
-        case paired(RemoteMachine)
-    }
-
-    private(set) var phase: Phase = .idle
-    @ObservationIgnored private var task: Task<Void, Never>?
-
-    var running: Bool {
-        switch phase {
-        case .connecting, .comparing: true
-        default: false
-        }
-    }
-
-    /// Pair with the Mac `code` offers, as `deviceName`, and keep it as
-    /// `name` with `fallbacks` in `store`.
-    func start(code: String, deviceName: String, name: String, fallbacks: [String], store: RemoteMachineStore) {
-        cancel()
-        let code = code.trimmingCharacters(in: .whitespacesAndNewlines)
-        let offer: PairingOfferView
-        do {
-            offer = try parseOfferCode(code: code)
-        } catch {
-            phase = .failed(describe(error))
-            return
-        }
-        phase = .connecting
-        task = Task { [weak self] in
-            let listener = RemoteEnrollEvents()
-            let comparisons = Task { @MainActor [weak self] in
-                for await (code, scopes, expires) in listener.stream {
-                    self?.phase = .comparing(
-                        code: code, scopes: RemoteMachine.Scopes(scopes),
-                        expires: expires.map { Date(timeIntervalSince1970: TimeInterval($0)) }
-                    )
-                }
-            }
-            defer { comparisons.cancel() }
-            do {
-                let device = try await enrollRemote(code: code, deviceName: deviceName, listener: listener)
-                let label = name.trimmingCharacters(in: .whitespacesAndNewlines)
-                let machine = RemoteMachine(enrolled: device, name: label.isEmpty ? offer.at : label, fallbacks: fallbacks)
-                try store.add(machine)
-                self?.phase = .paired(machine)
-            } catch is CancellationError {
-                self?.phase = .idle
-            } catch {
-                self?.phase = .failed(describe(error))
-            }
-        }
-    }
-
-    func cancel() {
-        task?.cancel()
-        task = nil
-        phase = .idle
-    }
-}
-
-/// The comparison code, from the core's thread to the sheet.
-nonisolated final class RemoteEnrollEvents: EnrollListener {
-    let stream: AsyncStream<(String, RemoteScopes, Int64?)>
-    private let continuation: AsyncStream<(String, RemoteScopes, Int64?)>.Continuation
-
-    init() {
-        (stream, continuation) = AsyncStream.makeStream()
-    }
-
-    func onComparison(code: String, scopes: RemoteScopes, expires: Int64?) {
-        continuation.yield((code, scopes, expires))
     }
 }
 
@@ -503,7 +425,7 @@ final class RemoteReach {
         guard let prefix = store.machine(machineId)?.pinPrefix else { return }
         let parameters = NWParameters()
         parameters.includePeerToPeer = false
-        let browser = NWBrowser(for: .bonjourWithTXTRecord(type: "_senate._tcp", domain: nil), using: parameters)
+        let browser = NWBrowser(for: .bonjourWithTXTRecord(type: LANBrowser.service, domain: nil), using: parameters)
         browser.browseResultsChangedHandler = { [weak self] results, _ in
             let match = results.first { result in
                 if case let .bonjour(txt) = result.metadata { return txt["host_pin"] == prefix }
@@ -520,87 +442,11 @@ final class RemoteReach {
         guard !resolving else { return }
         resolving = true
         defer { resolving = false }
-        guard let address = await Self.resolve(endpoint) else { return }
+        guard let address = await LANBrowser.resolve(endpoint) else { return }
         guard let core else { return }
         if (try? core.updateEndpoint(at: address)) == true {
             Log.app.info("remote: found on the local network at \(address, privacy: .public)")
         }
         store.moved(machineId, to: address)
-    }
-
-    /// The address a service resolves to now, `address:port`.
-    nonisolated static func resolve(_ endpoint: NWEndpoint, timeout: Duration = .seconds(5)) async -> String? {
-        let connection = NWConnection(to: endpoint, using: .tcp)
-        let once = RemoteOnce<String?>()
-        return await withCheckedContinuation { continuation in
-            once.set(continuation)
-            connection.stateUpdateHandler = { state in
-                switch state {
-                case .ready:
-                    once.finish(address(connection.currentPath?.remoteEndpoint))
-                    connection.cancel()
-                case .failed, .cancelled:
-                    once.finish(nil)
-                default:
-                    break
-                }
-            }
-            connection.start(queue: .global(qos: .userInitiated))
-            Task {
-                try? await Task.sleep(for: timeout)
-                once.finish(nil)
-                connection.cancel()
-            }
-        }
-    }
-
-    /// `address:port` for a resolved endpoint; brackets around IPv6, and
-    /// no scoped link-local address (the core cannot pin its interface).
-    nonisolated static func address(_ endpoint: NWEndpoint?) -> String? {
-        guard case let .hostPort(host, port) = endpoint else { return nil }
-        switch host {
-        case let .ipv4(ip):
-            return "\(ip):\(port.rawValue)"
-        case let .ipv6(ip):
-            let text = "\(ip)"
-            guard !text.contains("%") else { return nil }
-            return "[\(text)]:\(port.rawValue)"
-        case let .name(name, _):
-            return "\(name):\(port.rawValue)"
-        @unknown default:
-            return nil
-        }
-    }
-}
-
-/// A continuation resumed once, from whichever callback comes first.
-nonisolated final class RemoteOnce<T: Sendable>: @unchecked Sendable {
-    private let lock = NSLock()
-    private var continuation: CheckedContinuation<T, Never>?
-    private var pending: T?
-    private var done = false
-
-    func set(_ continuation: CheckedContinuation<T, Never>) {
-        lock.lock()
-        defer { lock.unlock() }
-        if done, let pending {
-            continuation.resume(returning: pending)
-            self.pending = nil
-        } else {
-            self.continuation = continuation
-        }
-    }
-
-    func finish(_ value: T) {
-        lock.lock()
-        defer { lock.unlock() }
-        guard !done else { return }
-        done = true
-        if let continuation {
-            continuation.resume(returning: value)
-            self.continuation = nil
-        } else {
-            pending = value
-        }
     }
 }

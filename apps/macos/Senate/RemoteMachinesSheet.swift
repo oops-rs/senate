@@ -18,17 +18,17 @@ extension AppModel {
 /// Remote Machines (its own window, from the menu bar, the account menu or
 /// the sidebar's remote banner): the Mac the app shows, this one or a
 /// paired one such as a Mac Studio; each paired Mac's name, fixed LAN and
-/// mesh addresses, grant and its end; and pairing another with the code
-/// `senate setup remote pair` shows there.
+/// mesh addresses, grants and expiration dates.
 struct RemoteMachinesView: View {
     static let windowID = "remote-machines"
 
     let app: AppModel
-    @State private var pairing = RemotePairing()
-    @State private var code = ""
+    @State private var browser = LANBrowser()
+    @State private var draft = MachineJoin(deviceName: remoteDeviceSlug(Host.current().localizedName ?? "mac"))
+    @State private var joined: RemoteMachine?
+    @State private var replaced: UInt64 = 0
     @State private var newName = ""
     @State private var newFallbacks = ""
-    @State private var deviceName = remoteDeviceSlug(Host.current().localizedName ?? "mac")
     @State private var problem: String?
     @State private var removing: RemoteMachine?
 
@@ -77,101 +77,77 @@ struct RemoteMachinesView: View {
         } message: { _ in
             Text(verbatim: L("remote.remove_message"))
         }
-        .onDisappear { if case .paired = pairing.phase { pairing.cancel() } }
+        .onAppear { browser.start() }
+        .onDisappear {
+            browser.stop()
+            draft.clearPassword()
+            joined = nil
+        }
     }
 
     @ViewBuilder private var pairSection: some View {
         Section {
-            switch pairing.phase {
-            case .idle, .failed:
-                TextField(L("remote.pair.code"), text: $code, axis: .vertical)
-                    .lineLimit(2...4)
-                    .font(Theme.Fonts.code)
-                TextField(L("remote.pair.name"), text: $newName, prompt: Text(verbatim: "Mac Studio"))
-                TextField(L("remote.pair.fallbacks"), text: $newFallbacks, prompt: Text(verbatim: "192.168.1.20:9443, 10.126.0.2:9443"))
-                    .font(Theme.Fonts.code)
-                TextField(L("remote.pair.device"), text: $deviceName)
-                    .font(Theme.Fonts.code)
-                if case let .failed(message) = pairing.phase {
+            if let joined {
+                Label(L("remote.pair.done", joined.name), systemImage: "checkmark.seal")
+                    .foregroundStyle(Theme.success)
+                if replaced > 0 { Text(verbatim: L("join.replaced", replaced)) }
+                HStack {
+                    Button(L("join.another")) { self.joined = nil }
+                    Spacer()
+                    Button(L("remote.use", joined.name)) {
+                        app.switchMachine(to: joined.id)
+                        self.joined = nil
+                    }
+                    .keyboardShortcut(.defaultAction)
+                }
+            } else {
+                Group {
+                    JoinFields(draft: draft, found: browser.found)
+                    TextField(L("remote.pair.name"), text: $newName, prompt: Text(verbatim: "Mac Studio"))
+                    TextField(L("remote.pair.fallbacks"), text: $newFallbacks)
+                        .font(Theme.Fonts.code)
+                }
+                .disabled(draft.busy)
+                if let message = draft.problem {
                     Label(message, systemImage: "exclamationmark.triangle")
                         .foregroundStyle(Theme.danger)
                 }
                 HStack {
-                    Button(L("remote.pair.paste")) {
-                        code = NSPasteboard.general.string(forType: .string)?
-                            .trimmingCharacters(in: .whitespacesAndNewlines) ?? code
-                    }
                     Spacer()
-                    Button(L("remote.pair.start")) { startPairing() }
+                    if draft.busy { ProgressView().controlSize(.small).accessibilityLabel(L("join.busy")) }
+                    Button(L("join.start")) { Task { await submit() } }
                         .keyboardShortcut(.defaultAction)
-                        .disabled(code.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                }
-            case .connecting:
-                HStack(spacing: Theme.Space.s) {
-                    ProgressView().controlSize(.small)
-                    Text(verbatim: L("remote.pair.connecting"))
-                    Spacer()
-                    Button(L("remote.pair.cancel")) { pairing.cancel() }
-                }
-            case let .comparing(comparison, scopes, expires):
-                VStack(alignment: .leading, spacing: Theme.Space.s) {
-                    Text(verbatim: L("remote.pair.compare"))
-                    Text(verbatim: comparison)
-                        .font(.system(.title, design: .monospaced, weight: .semibold))
-                        .textSelection(.enabled)
-                        .accessibilityLabel(comparison.map(String.init).joined(separator: " "))
-                    LabeledContent(L("remote.grant"), value: scopes.summary)
-                    LabeledContent(L("remote.until"), value: expires.map {
-                        $0.formatted(date: .abbreviated, time: .shortened)
-                    } ?? L("remote.permanent"))
-                    HStack(spacing: Theme.Space.s) {
-                        ProgressView().controlSize(.small)
-                        Text(verbatim: L("remote.pair.waiting"))
-                            .foregroundStyle(Theme.onSurfaceVariant)
-                        Spacer()
-                        Button(L("remote.pair.cancel")) { pairing.cancel() }
-                    }
-                }
-            case let .paired(machine):
-                Label(L("remote.pair.done", machine.name), systemImage: "checkmark.seal")
-                    .foregroundStyle(Theme.success)
-                HStack {
-                    Button(L("remote.pair.another")) {
-                        pairing.cancel()
-                        code = ""
-                        newName = ""
-                        newFallbacks = ""
-                    }
-                    Spacer()
-                    Button(L("remote.use", machine.name)) {
-                        app.switchMachine(to: machine.id)
-                        pairing.cancel()
-                    }
-                    .keyboardShortcut(.defaultAction)
+                        .disabled(!draft.ready)
                 }
             }
         } header: {
-            Text(verbatim: L("remote.pair.title"))
+            Text(verbatim: L("join.title"))
         } footer: {
-            VStack(alignment: .leading, spacing: 4) {
-                Text(verbatim: L("remote.pair.footer"))
-                Text(verbatim: "senate setup remote pair --app-read --app-control --app-speaker --attach --expires never --qr")
-                    .font(Theme.Fonts.code)
-                    .textSelection(.enabled)
-            }
-            .foregroundStyle(.secondary)
+            if joined == nil { Text(verbatim: L("join.help")) }
         }
     }
 
-    private func startPairing() {
+    private func submit() async {
         problem = nil
         guard let fallbacks = RemoteMachine.parseAddresses(newFallbacks) else {
             problem = L("remote.bad_address")
             return
         }
-        let device = remoteDeviceSlug(deviceName)
-        deviceName = device
-        pairing.start(code: code, deviceName: device, name: newName, fallbacks: fallbacks, store: app.machines)
+        let label = newName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let count = await draft.submit { address, password, name in
+            let result = try await app.machines.join(
+                address: address, password: password, deviceName: name,
+                label: label.isEmpty ? (draft.selected?.name ?? address) : label, fallbacks: fallbacks
+            )
+            joined = result.machine
+            return result.replaced
+        }
+        if let count {
+            replaced = count
+            draft.address = ""
+            newName = ""
+            newFallbacks = ""
+        }
     }
 }
 

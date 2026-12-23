@@ -21,6 +21,17 @@ and `senated` (`Contents/Helpers`): when nobody has set Senate up in
 (`ManagedDaemon.swift`). It updates itself from GitHub releases
 (`AppUpdater.swift`).
 
+### Remote Machines
+
+On the Mac that hosts Senate, follow [Enable the control plane](../../docs/remote-machines.md#enable-the-control-plane).
+Run `senate setup remote enable` and save the Senate password in your password app.
+On this Mac, open **Remote Machines**, choose the Mac on the network or
+enter its host or host:port (default 7443), fill in the password and click
+**Join**. You can also enter fixed LAN or mesh fallback addresses.
+Reusing a device name replaces earlier app keys under that name.
+The app saves its key in the Keychain and discards the password.
+Older pairings keep their permissions until you join again.
+
 ### Upgrading from `dev.senate.app`
 
 The old updater checks for its own bundle ID. Install the first
