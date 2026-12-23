@@ -877,7 +877,7 @@ mod os {
 
     use anyhow::ensure;
     use windows_sys::Win32::Foundation::{
-        CloseHandle, ERROR_INSUFFICIENT_BUFFER, HANDLE, INVALID_HANDLE_VALUE, LocalFree,
+        CloseHandle, ERROR_INSUFFICIENT_BUFFER, HANDLE, LocalFree,
     };
     use windows_sys::Win32::Security::Authorization::{
         ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
@@ -1189,10 +1189,6 @@ mod os {
 
     pub(super) fn set_mode(_file: &File, path: &Path, _mode: u32) -> io::Result<()> {
         OwnerOnly::current()?.apply(path)
-    }
-
-    pub(super) fn mode(_meta: &fs::Metadata) -> u32 {
-        0
     }
 
     pub(super) fn verify_private(
