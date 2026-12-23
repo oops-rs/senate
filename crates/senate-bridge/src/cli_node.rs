@@ -89,14 +89,16 @@ fn join(
     )
     .map_err(anyhow::Error::msg)?;
     let rt = super::runtime(false)?;
-    let (_, count) = rt.block_on(Client::join(
-        paths,
-        &hub,
-        device.clone(),
-        &address,
-        &super::remote_cli::password(locale)?,
-        remote::DeviceKind::Node,
-    ))?;
+    let (_, count) = rt
+        .block_on(Client::join(
+            paths,
+            &hub,
+            device.clone(),
+            &address,
+            &super::remote_cli::password(locale)?,
+            remote::DeviceKind::Node,
+        ))
+        .map_err(|error| super::remote_cli::join_error(error, locale))?;
     (|| -> anyhow::Result<()> {
         use std::io::Write;
         let mut temp=tempfile::NamedTempFile::new_in(paths.home())?;

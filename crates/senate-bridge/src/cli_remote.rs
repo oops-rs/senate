@@ -177,6 +177,34 @@ fn choose(paths: &Paths, locale: Locale) -> anyhow::Result<SocketAddr> {
         .1)
 }
 
+pub(super) fn join_error(error: anyhow::Error, locale: Locale) -> anyhow::Error {
+    use remote::JoinError;
+    let Some(reason) = error.downcast_ref::<JoinError>() else {
+        return error;
+    };
+    let message = match reason {
+        JoinError::InvalidPassword => locale.pick(
+            "密码格式有误，未发送加入请求。",
+            "Invalid password format. No join request was sent.",
+        ).to_owned(),
+        JoinError::Refused => locale.pick(
+            "加入失败，密码可能有误或已更换。请在控制面运行 senate setup remote password --new。",
+            "Join refused. The password may be wrong or replaced. Run senate setup remote password --new on the control plane.",
+        ).to_owned(),
+        JoinError::HostTooOld => locale.pick(
+            "请先在控制面更新 Senate。",
+            "Update Senate on the control plane first.",
+        ).to_owned(),
+        JoinError::Unreachable {address} => locale.pick(
+            format!("无法连接 {address}。"),
+            format!("Could not reach {address}."),
+        ),
+        JoinError::InvalidDeviceName => locale.pick("设备名称无效。","Invalid device name.").to_owned(),
+        JoinError::Failed {message} => locale.pick("无法完成安全连接。".to_owned(),message.clone()),
+    };
+    anyhow::Error::msg(message)
+}
+
 pub(super) fn password(locale: Locale) -> anyhow::Result<String> {
     remote::read_password(locale)
 }
@@ -281,14 +309,16 @@ pub(super) fn run(command: Command) -> anyhow::Result<()> {
         Command::Disable => remote::authority_for(&paths)?.disable()?,
         Command::Connect { machine, at } => {
             let device = Name::new(remote::local_machine_name(&paths))?;
-            let (_, count) = rt.block_on(Client::join(
-                &paths,
-                &machine,
-                device,
-                &at,
-                &password(locale)?,
-                remote::DeviceKind::Cli,
-            ))?;
+            let (_, count) = rt
+                .block_on(Client::join(
+                    &paths,
+                    &machine,
+                    device,
+                    &at,
+                    &password(locale)?,
+                    remote::DeviceKind::Cli,
+                ))
+                .map_err(|error| join_error(error, locale))?;
             println!(
                 "{}",
                 locale.pick(
@@ -841,6 +871,24 @@ mod tests {
         assert_eq!(said.contains("0600"), cfg!(unix), "{said}");
         assert!(said.contains("senate setup service restart"), "{said}");
         Ok(())
+    }
+
+    #[test]
+    fn join_errors_are_localized_without_peer_text() {
+        for locale in [Locale::En, Locale::Zh] {
+            let refused = join_error(remote::JoinError::Refused.into(), locale).to_string();
+            assert!(refused.contains("senate setup remote password --new"));
+            assert!(!refused.contains(" / "));
+            let unreachable = join_error(
+                remote::JoinError::Unreachable {
+                    address: "fixture".into(),
+                }
+                .into(),
+                locale,
+            )
+            .to_string();
+            assert!(unreachable.contains("fixture"));
+        }
     }
 
     #[test]

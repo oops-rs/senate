@@ -131,22 +131,6 @@ pub enum JoinError {
     Failed { message: String },
 }
 
-impl JoinError {
-    pub fn localized(&self, locale: Locale) -> String {
-        match self {
-            Self::InvalidPassword=>locale.pick("密码格式有误，未发送加入请求。","Invalid password format. No join request was sent.").into(),
-            Self::Refused=>locale.pick(
-                "加入失败，密码可能有误或已更换。请在控制面运行 senate setup remote password --new。",
-                "Join refused. The password may be wrong or replaced. Run senate setup remote password --new on the control plane.",
-            ).into(),
-            Self::HostTooOld=>locale.pick("请先在控制面更新 Senate。","Update Senate on the control plane first.").into(),
-            Self::Unreachable {address}=>locale.pick(format!("无法连接 {address}。"),format!("Could not reach {address}.")),
-            Self::InvalidDeviceName=>locale.pick("设备名称无效。","Invalid device name.").into(),
-            Self::Failed {message}=>locale.pick("无法完成安全连接。".into(),message.clone()),
-        }
-    }
-}
-
 pub async fn join(
     address: &str,
     password: &str,
@@ -273,9 +257,7 @@ impl Client {
         let _lock = lock_state(&dir)?;
         let old: Option<Machine> = path.try_exists()?.then(|| read(&path)).transpose()?;
         let locale = crate::BridgeConfig::locale_at(&paths.config());
-        let (device, credentials, replaced) = join(address, password, name, kind)
-            .await
-            .map_err(|error| anyhow!(error.localized(locale)))?;
+        let (device, credentials, replaced) = join(address, password, name, kind).await?;
         save_join(paths, isolated, &dir, &path, credentials).context(locale.pick(
             "控制面已接受，但本机保存失败。请重新加入。",
             "The control plane accepted this device, but saving it locally failed. Join again to fix it.",
@@ -409,15 +391,7 @@ mod tests {
             join(&at, "invalid", Name::new("fixture")?, Kind::App).await,
             Err(JoinError::InvalidPassword)
         ));
-        for locale in [Locale::En, Locale::Zh] {
-            assert!(error.localized(locale).contains(&at));
-            assert!(!error.localized(locale).contains(&password));
-            assert!(
-                JoinError::Refused
-                    .localized(locale)
-                    .contains("senate setup remote password --new")
-            );
-        }
+        assert!(!format!("{error:?}").contains(&password));
         Ok(())
     }
 
@@ -538,7 +512,7 @@ mod tests {
             fake
         );
         server?;
-        assert!(result.err().unwrap().to_string().contains("Join refused"));
+        assert!(matches!(result, Err(JoinError::Refused)));
         Ok(())
     }
 }
