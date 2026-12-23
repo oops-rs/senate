@@ -54,6 +54,21 @@ import SenateCore
         )
     }
 
+    @Test func existingDeviceNameFollowsTheChosenAddressUntilEdited() {
+        let draft = MachineJoin(deviceName: "desktop")
+        #expect(draft.deviceName == "desktop")
+        draft.saved = [
+            JoinIdentity(pinPrefix: "a", addresses: ["one.test:7443"], name: "first"),
+            JoinIdentity(pinPrefix: "b", addresses: ["two.test:8443"], name: "second")
+        ]
+        #expect(draft.deviceName == "first")
+        draft.address = "two.test:8443"
+        #expect(draft.deviceName == "second")
+        draft.deviceName = "custom"
+        draft.address = "one.test"
+        #expect(draft.deviceName == "custom")
+    }
+
     @Test func failedJoinProtectsThePasswordAndKeepsTheDestination() async {
         let draft = MachineJoin(deviceName: "laptop")
         draft.address = "example.test:8443"

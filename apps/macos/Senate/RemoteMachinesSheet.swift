@@ -102,7 +102,9 @@ struct RemoteMachinesView: View {
                 }
             } else {
                 Group {
-                    JoinFields(draft: draft, found: browser.found)
+                    JoinFields(draft: draft, browser: browser, saved: app.machines.machines.map {
+                        JoinIdentity(pinPrefix: $0.pinPrefix, addresses: $0.candidates, name: $0.deviceName)
+                    })
                     TextField(L("remote.pair.name"), text: $newName, prompt: Text(verbatim: "Mac Studio"))
                     TextField(L("remote.pair.fallbacks"), text: $newFallbacks)
                         .font(Theme.Fonts.code)

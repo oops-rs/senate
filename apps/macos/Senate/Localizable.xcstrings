@@ -1,6 +1,57 @@
 {
   "sourceLanguage": "en",
   "strings": {
+    "join.looking": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Looking for Macs on this network…"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "正在查找此网络上的 Mac…"
+          }
+        }
+      }
+    },
+    "join.denied": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Allow Local Network access for Senate in Settings, or enter the address."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "请在设置中允许 Senate 访问本地网络，或输入地址。"
+          }
+        }
+      }
+    },
+    "join.browseFailed": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Couldn’t look for Macs on this network. Enter the address."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "无法在此网络上查找 Mac，请输入地址。"
+          }
+        }
+      }
+    },
     "join.title": {
       "extractionState": "manual",
       "localizations": {
@@ -109,13 +160,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "On the Mac, run senate setup remote enable and save the Senate password in your password app. Choose a unique device name to avoid replacing an earlier pairing."
+            "value": "On the Mac, run senate setup remote enable and save the Senate password in your password app."
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "在 Mac 上运行 senate setup remote enable，将 Senate 密码保存到密码管理器。请使用不同的设备名称，以免替换旧配对。"
+            "value": "在 Mac 上运行 senate setup remote enable，将 Senate 密码保存到密码管理器。"
           }
         }
       }

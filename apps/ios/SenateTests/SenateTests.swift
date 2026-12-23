@@ -594,6 +594,42 @@ struct LinkTests {
         #expect(router.section == .committees)
     }
 
+    @Test func genericNamesAreStableAndDistinct() {
+        let vendor = UUID()
+        let name = defaultDeviceName("iPhone", vendor: vendor)
+        #expect(name.hasPrefix("iphone-") && name.count == 11)
+        #expect(name == defaultDeviceName("iPhone", vendor: vendor))
+        #expect(defaultDeviceName("iPad", vendor: vendor) == "ipad-" + name.suffix(4))
+        #expect(defaultDeviceName("Travel Phone", vendor: vendor) == "travel-phone")
+    }
+
+    @Test func discoveryRespectsSelectionsAndTypedInput() {
+        let first = FoundMac(name: "Studio", endpoint: .hostPort(host: "studio.test", port: 7443), pinPrefix: "a")
+        let second = FoundMac(name: "Mini", endpoint: .hostPort(host: "mini.test", port: 7443), pinPrefix: "b")
+        let draft = MachineJoin(deviceName: "fallback")
+        draft.saved = [
+            JoinIdentity(pinPrefix: "b", addresses: ["mini.test:7443"], name: "other"),
+            JoinIdentity(pinPrefix: "a", addresses: ["studio.test:7443"], name: "original")
+        ]
+        #expect(draft.deviceName == "other")
+        draft.discovered([first, second])
+        #expect(draft.selected == nil)
+        draft.discovered([first])
+        draft.discovered([second, first])
+        draft.discovered([second])
+        #expect(draft.selected == first && draft.deviceName == "original")
+        draft.address = "mini.test"
+        draft.discovered([first])
+        #expect(draft.selected == nil && draft.deviceName == "other")
+        draft.address = " STUDIO.test "
+        #expect(draft.deviceName == "original")
+        draft.deviceName = "custom"
+        draft.pick(second)
+        #expect(draft.deviceName == "custom")
+        #expect(LANBrowser.message(for: .dns(Int32(kDNSServiceErr_PolicyDenied))) == L("join.denied"))
+        #expect(LANBrowser.message(for: .posix(.ENETDOWN)) == L("join.browseFailed"))
+    }
+
     @Test func joinKeepsInputOnFailureAndClearsPasswordOnSuccess() async {
         let draft = MachineJoin(deviceName: "phone")
         draft.address = "  example.test  "

@@ -44,21 +44,36 @@ final class LANBrowser {
     private(set) var problem: String?
     @ObservationIgnored private var browser: NWBrowser?
 
+    nonisolated static func message(for error: NWError) -> String {
+        switch error {
+        case .dns(Int32(kDNSServiceErr_PolicyDenied)), .posix(.EACCES), .posix(.EPERM):
+            L("join.denied")
+        default:
+            L("join.browseFailed")
+        }
+    }
+
     func start() {
         guard browser == nil else { return }
         let parameters = NWParameters()
         parameters.includePeerToPeer = false
         let browser = NWBrowser(for: .bonjourWithTXTRecord(type: Self.service, domain: nil), using: parameters)
-        browser.browseResultsChangedHandler = { [weak self] results, _ in
+        browser.browseResultsChangedHandler = { [weak self, weak browser] results, _ in
             let macs = results.compactMap(FoundMac.init).sorted { $0.name < $1.name }
-            Task { @MainActor in self?.found = macs }
+            Task { @MainActor [weak browser] in
+                guard let browser, self?.browser === browser else { return }
+                self?.found = macs
+            }
         }
-        browser.stateUpdateHandler = { [weak self] state in
+        browser.stateUpdateHandler = { [weak self, weak browser] state in
             let problem: String? = switch state {
-            case let .failed(error), let .waiting(error): error.localizedDescription
+            case let .failed(error), let .waiting(error): Self.message(for: error)
             default: nil
             }
-            Task { @MainActor in self?.problem = problem }
+            Task { @MainActor [weak browser] in
+                guard let browser, self?.browser === browser else { return }
+                self?.problem = problem
+            }
         }
         browser.start(queue: .main)
         self.browser = browser
@@ -67,6 +82,8 @@ final class LANBrowser {
     func stop() {
         browser?.cancel()
         browser = nil
+        found = []
+        problem = nil
     }
 
     /// The address a service resolves to now, `address:port`: connects to

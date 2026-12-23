@@ -2,6 +2,19 @@ import Network
 import SenateCore
 import SwiftUI
 
+/// Only the metadata needed to suggest this app's existing device name.
+struct JoinIdentity: Equatable {
+    let pinPrefix: String
+    let addresses: [String]
+    let name: String
+
+    func matches(_ host: String) -> Bool {
+        guard !host.isEmpty else { return false }
+        let endpoint = host.contains(":") ? host : host + ":7443"
+        return addresses.contains { $0.caseInsensitiveCompare(endpoint) == .orderedSame }
+    }
+}
+
 /// Only the join screen owns this draft. Resolve a selection at submission
 /// so typing a different destination never races a Bonjour callback.
 @MainActor @Observable
@@ -12,11 +25,31 @@ final class MachineJoin {
     }
     var password = ""
     var revealed = false
-    var deviceName: String
+    var saved: [JoinIdentity] = []
+    private let fallback: String
+    private var editedName: String?
+
+    var deviceName: String {
+        get {
+            if let editedName { return editedName }
+            let match = saved.first { identity in
+                if let selected { return selected.pinPrefix == identity.pinPrefix }
+                return identity.matches(host)
+            }
+            return match?.name ?? saved.first?.name ?? fallback
+        }
+        set { editedName = newValue }
+    }
     private(set) var busy = false
     private(set) var problem: String?
 
-    init(deviceName: String) { self.deviceName = deviceName }
+    init(deviceName: String) { fallback = deviceName }
+
+    func discovered(_ macs: [FoundMac]) {
+        guard macs.count == 1, selected == nil, address.isEmpty, password.isEmpty,
+              editedName == nil, !busy else { return }
+        pick(macs[0])
+    }
 
     func pick(_ mac: FoundMac) {
         address = ""
@@ -75,7 +108,9 @@ final class MachineJoin {
 
 struct JoinFields: View {
     @Bindable var draft: MachineJoin
-    let found: [FoundMac]
+    let browser: LANBrowser
+    let saved: [JoinIdentity]
+    private var found: [FoundMac] { browser.found }
 
     // Keep a selection visible even if its advertisement disappears.
     private var choices: [FoundMac] {
@@ -84,6 +119,11 @@ struct JoinFields: View {
     }
 
     var body: some View {
+        if let problem = browser.problem {
+            Text(verbatim: problem).foregroundStyle(.secondary)
+        } else if found.isEmpty {
+            Text(verbatim: L("join.looking")).foregroundStyle(.secondary)
+        }
         ForEach(choices) { mac in
             Button {
                 draft.pick(mac)
@@ -98,6 +138,8 @@ struct JoinFields: View {
             .buttonStyle(.plain)
             .accessibilityAddTraits(draft.selected == mac ? .isSelected : [])
         }
+        .onChange(of: saved, initial: true) { draft.saved = saved }
+        .onChange(of: found, initial: true) { draft.discovered(found) }
         TextField(L("join.address"), text: $draft.address)
             #if os(iOS)
             .textInputAutocapitalization(.never)
