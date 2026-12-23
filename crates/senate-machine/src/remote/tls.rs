@@ -471,3 +471,63 @@ mod tests {
         Ok(())
     }
 }
+
+// Only used on the pairing SNI. CertificateVerify proves possession here.
+// The exporter-bound host proof authenticates this key before it is saved.
+#[derive(Debug)]
+struct PendingHost;
+impl rustls::client::danger::ServerCertVerifier for PendingHost {
+    fn verify_server_cert(
+        &self,
+        end: &CertificateDer<'_>,
+        chain: &[CertificateDer<'_>],
+        _: &rustls::pki_types::ServerName<'_>,
+        _: &[u8],
+        _: UnixTime,
+    ) -> Result<rustls::client::danger::ServerCertVerified, Error> {
+        if !chain.is_empty() || end.len() > 2048 {
+            return Err(Error::InvalidCertificate(
+                rustls::CertificateError::BadEncoding,
+            ));
+        }
+        fingerprint(end)?;
+        Ok(rustls::client::danger::ServerCertVerified::assertion())
+    }
+    fn verify_tls12_signature(
+        &self,
+        _: &[u8],
+        _: &CertificateDer<'_>,
+        _: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, Error> {
+        Err(Error::General("TLS 1.3 required".into()))
+    }
+    fn verify_tls13_signature(
+        &self,
+        msg: &[u8],
+        cert: &CertificateDer<'_>,
+        sig: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, Error> {
+        rustls::crypto::verify_tls13_signature(
+            msg,
+            cert,
+            sig,
+            &ring_provider().signature_verification_algorithms,
+        )
+    }
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        vec![SignatureScheme::ECDSA_NISTP256_SHA256]
+    }
+}
+
+pub(super) fn joining(
+    cert: CertificateDer<'static>,
+    secret: Vec<u8>,
+) -> anyhow::Result<tokio_rustls::TlsConnector> {
+    let mut config = ClientConfig::builder_with_provider(Arc::new(ring_provider()))
+        .with_protocol_versions(&[&rustls::version::TLS13])?
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(PendingHost))
+        .with_client_auth_cert(vec![cert], PrivatePkcs8KeyDer::from(secret).into())?;
+    config.resumption = rustls::client::Resumption::disabled();
+    Ok(tokio_rustls::TlsConnector::from(Arc::new(config)))
+}

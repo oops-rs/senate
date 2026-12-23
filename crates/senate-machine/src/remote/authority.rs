@@ -1,82 +1,9 @@
-//! Bridge-side access to the minimal administrator crate.
+//! Device profile and local notifications.
 mod store;
 pub use store::*;
 
 pub fn store_dir(paths: &crate::Paths) -> std::path::PathBuf {
     paths.home().join("remote-authority")
-}
-
-pub fn installation_checks(paths: &crate::Paths) -> Vec<crate::doctor::Check> {
-    use crate::doctor::Check;
-
-    fn missing(error: &anyhow::Error) -> bool {
-        error
-            .downcast_ref::<std::io::Error>()
-            .is_some_and(|error| error.kind() == std::io::ErrorKind::NotFound)
-    }
-
-    if cfg!(windows) {
-        let dir = store_dir(paths);
-        let authority = match check_user_store(&dir) {
-            Ok(()) => Check::warn(
-                "remote.authority",
-                format!(
-                    "advisory user-owned store at {} (OwnerOnly SID DACL; weaker than Unix root-owned /etc/senate)",
-                    dir.display()
-                ),
-                None::<String>,
-            ),
-            Err(error) if missing(&error) => Check::ok(
-                "remote.authority",
-                format!(
-                    "not installed (Windows uses an advisory user-owned store at {})",
-                    dir.display()
-                ),
-            ),
-            Err(error) => Check::fail("remote.authority", error.to_string(), None::<String>),
-        };
-        return vec![
-            Check::ok(
-                "remote.helper",
-                "not required on Windows (uses user-owned authority store)",
-            ),
-            authority,
-        ];
-    }
-    let helper = match installed_helper_hash() {
-        Ok(sha) => match option_env!("SENATE_REMOTE_ADMIN_SHA256") {
-            Some(expected) if sha == expected => Check::ok(
-                "remote.helper",
-                format!("root-owned 0755, SHA-256 {sha} matches this build"),
-            ),
-            // A helper built by hand differs too, and works.
-            Some(expected) => Check::warn(
-                "remote.helper",
-                format!(
-                    "root-owned 0755, SHA-256 {sha} is not the release's own helper ({expected}). Expected if you built it yourself"
-                ),
-                None::<String>,
-            ),
-            None => Check::warn(
-                "remote.helper",
-                format!(
-                    "root-owned 0755, SHA-256 {sha}. Compare it with a trusted release checksum"
-                ),
-                None::<String>,
-            ),
-        },
-        Err(error) if missing(&error) => Check::ok("remote.helper", "not installed"),
-        Err(error) => Check::fail("remote.helper", error.to_string(), None::<String>),
-    };
-    let authority = match check_store() {
-        Ok(()) => Check::ok(
-            "remote.authority",
-            "root-owned directories and profile, no group or other write access",
-        ),
-        Err(error) if missing(&error) => Check::ok("remote.authority", "not installed"),
-        Err(error) => Check::fail("remote.authority", error.to_string(), None::<String>),
-    };
-    vec![helper, authority]
 }
 
 /// Read the protected history even while the remote listener is disabled.
@@ -86,6 +13,18 @@ pub(crate) fn history(paths: &crate::Paths) -> anyhow::Result<Vec<History>> {
 
 pub(crate) fn history_line(entry: &History) -> Option<String> {
     let action = match entry.action.as_str() {
+        "join" => {
+            let mut parts = entry.subject.split_whitespace();
+            let (name, kind, id, count) =
+                (parts.next()?, parts.next()?, parts.next()?, parts.next()?);
+            return Some(format!(
+                "Device joined / 设备已加入 · {name} · {kind} · {:.16} · Replaced / 已替换 {count}",
+                id
+            ));
+        }
+        "revoke" if entry.subject.contains(' ') => {
+            return Some(format!("Device removed / 设备已移除 · {}", entry.subject));
+        }
         "enable" => "The remote listener was enabled",
         "disable" => "The remote listener was disabled",
         "enroll" => "A remote device was enrolled",
@@ -161,45 +100,6 @@ pub(crate) async fn notify_history(
 
 #[cfg(test)]
 mod tests {
-    use crate::doctor::Status;
-
-    #[test]
-    fn windows_reports_user_owned_remote_authority_as_advisory_warning() {
-        let dir = tempfile::tempdir().unwrap();
-        let paths = crate::Paths::new(dir.path());
-        let checks = super::installation_checks(&paths);
-        let ids: Vec<&str> = checks.iter().map(|check| check.id.as_str()).collect();
-        assert_eq!(ids, ["remote.helper", "remote.authority"]);
-        if cfg!(windows) {
-            assert_eq!(checks[0].status, Status::Ok, "{:?}", checks[0]);
-            assert_eq!(checks[1].status, Status::Ok, "{:?}", checks[1]);
-            assert!(checks[1].found.contains("not installed"), "{:?}", checks[1]);
-        }
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn windows_doctor_warns_when_user_owned_remote_authority_exists() {
-        let dir = tempfile::tempdir().unwrap();
-        let paths = crate::Paths::new(dir.path());
-        paths.ensure_home().unwrap();
-        let store_dir = super::store_dir(&paths);
-        std::fs::create_dir(&store_dir).unwrap();
-        crate::win::OwnerOnly::current()
-            .unwrap()
-            .apply(&store_dir)
-            .unwrap();
-        let checks = super::installation_checks(&paths);
-        assert_eq!(checks[1].id, "remote.authority");
-        assert_eq!(checks[1].status, Status::Warn, "{:?}", checks[1]);
-        assert!(
-            checks[1].found.contains("advisory user-owned store")
-                && checks[1].found.contains("OwnerOnly SID DACL"),
-            "{:?}",
-            checks[1]
-        );
-    }
-
     #[tokio::test]
     async fn failing_notifier_advances_seen_generation_and_does_not_re_notify() {
         use std::sync::Arc;

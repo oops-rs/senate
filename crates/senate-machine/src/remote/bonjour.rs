@@ -60,10 +60,53 @@ pub(crate) fn advertise(at: SocketAddr, host_pin: &str) -> Option<Advertisement>
     }
 }
 
+#[cfg(unix)]
+#[allow(unsafe_code)]
+pub(super) fn interfaces() -> Vec<(String, std::net::IpAddr, bool)> {
+    use std::net::IpAddr;
+    let mut list: *mut libc::ifaddrs = std::ptr::null_mut();
+    if unsafe { libc::getifaddrs(&mut list) } != 0 {
+        return Vec::new();
+    }
+    let mut result = Vec::new();
+    let mut at = list;
+    while !at.is_null() {
+        let entry = unsafe { &*at };
+        at = entry.ifa_next;
+        if entry.ifa_addr.is_null() || entry.ifa_name.is_null() {
+            continue;
+        }
+        let address = unsafe { &*entry.ifa_addr };
+        let found = match i32::from(address.sa_family) {
+            libc::AF_INET => {
+                let v4 = unsafe { &*entry.ifa_addr.cast::<libc::sockaddr_in>() };
+                IpAddr::from(u32::from_be(v4.sin_addr.s_addr).to_be_bytes())
+            }
+            libc::AF_INET6 => {
+                let v6 = unsafe { &*entry.ifa_addr.cast::<libc::sockaddr_in6>() };
+                IpAddr::from(v6.sin6_addr.s6_addr)
+            }
+            _ => continue,
+        };
+        let name = unsafe { std::ffi::CStr::from_ptr(entry.ifa_name) };
+        result.push((
+            name.to_string_lossy().into_owned(),
+            found,
+            entry.ifa_flags & libc::IFF_UP as u32 != 0,
+        ));
+    }
+    unsafe { libc::freeifaddrs(list) };
+    result
+}
+#[cfg(not(unix))]
+pub(super) fn interfaces() -> Vec<(String, std::net::IpAddr, bool)> {
+    Vec::new()
+}
+
 #[cfg(target_os = "macos")]
 #[allow(unsafe_code)]
 mod imp {
-    use std::ffi::{CStr, CString, c_char, c_void};
+    use std::ffi::{CString, c_char, c_void};
     use std::net::{IpAddr, SocketAddr};
 
     type ServiceRef = *mut c_void;
@@ -131,40 +174,12 @@ mod imp {
 
     /// The index of the interface that has `ip`, or 0 (every interface).
     fn interface_of(ip: IpAddr) -> u32 {
-        let mut list: *mut libc::ifaddrs = std::ptr::null_mut();
-        if unsafe { libc::getifaddrs(&mut list) } != 0 {
-            return 0;
-        }
-        let mut index = 0;
-        let mut at = list;
-        while !at.is_null() {
-            let entry = unsafe { &*at };
-            at = entry.ifa_next;
-            if entry.ifa_addr.is_null() || entry.ifa_name.is_null() {
-                continue;
-            }
-            let address = unsafe { &*entry.ifa_addr };
-            let found = match i32::from(address.sa_family) {
-                libc::AF_INET => {
-                    let v4 = unsafe { &*entry.ifa_addr.cast::<libc::sockaddr_in>() };
-                    IpAddr::from(u32::from_be(v4.sin_addr.s_addr).to_be_bytes()) == ip
-                }
-                libc::AF_INET6 => {
-                    let v6 = unsafe { &*entry.ifa_addr.cast::<libc::sockaddr_in6>() };
-                    IpAddr::from(v6.sin6_addr.s6_addr) == ip
-                }
-                _ => false,
-            };
-            if found {
-                let name = unsafe { CStr::from_ptr(entry.ifa_name) };
-                index = unsafe { libc::if_nametoindex(name.as_ptr()) };
-                break;
-            }
-        }
-        unsafe { libc::freeifaddrs(list) };
-        index
+        super::interfaces()
+            .into_iter()
+            .find(|(_, address, _)| *address == ip)
+            .and_then(|(name, _, _)| CString::new(name).ok())
+            .map_or(0, |name| unsafe { libc::if_nametoindex(name.as_ptr()) })
     }
-
     #[cfg(test)]
     mod tests {
         use super::*;
@@ -219,7 +234,7 @@ mod tests {
     fn the_record_names_the_version_and_a_pin_prefix() {
         let record = txt(&"ab".repeat(32));
         let version = format!("v={}", super::super::VERSION);
-        assert_eq!(version, "v=14");
+        assert_eq!(version, "v=15");
         let pin = 1 + version.len();
         assert_eq!(record[0] as usize, version.len());
         assert_eq!(&record[1..pin], version.as_bytes());

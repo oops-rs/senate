@@ -5495,3 +5495,77 @@ async fn appointment_review_reconnects() {
     }
     panic!("sweep restarted the same probe for 20 consecutive connections");
 }
+
+#[tokio::test]
+async fn password_join_replaces_only_matching_kind_and_keeps_existing_grants() -> anyhow::Result<()>
+{
+    use crate::remote::{DeviceKind, join};
+    senate_keystore::keychain::use_fake();
+    let dir = tempfile::tempdir()?;
+    let front = test_front(&dir.path().join("home")).await;
+    let (mut service, listener) = Service::for_test(&dir.path().join("remote")).await?;
+    let address = listener.local_addr()?.to_string();
+    let (store, password) = service.enable_for_test()?;
+    assert!(
+        store
+            .enable(store.read()?.policy.unwrap().listener, true)?
+            .is_none()
+    );
+    assert!(front.remote.set(service.clone()).is_ok());
+    let (stop, shutdown) = watch::channel(false);
+    let task = tokio::spawn(service.clone().serve(listener, Arc::new(front), shutdown));
+    let name = Name::new("fixture")?;
+    let wrong = password
+        .chars()
+        .map(|c| if c == 'A' { 'B' } else { 'A' })
+        .take(24)
+        .collect::<String>();
+    assert!(
+        join(&address, &wrong, name.clone(), DeviceKind::App)
+            .await
+            .is_err()
+    );
+    assert!(store.read()?.devices.is_empty());
+    let mut clients = Vec::new();
+    for kind in [DeviceKind::Node, DeviceKind::App, DeviceKind::Cli] {
+        let (device, credentials, count) = join(
+            &address,
+            &password.to_ascii_lowercase().replace('-', " "),
+            name.clone(),
+            kind,
+        )
+        .await?;
+        assert_eq!(count, 0);
+        assert_eq!(device.scopes.node, kind == DeviceKind::Node);
+        assert_eq!(store.read()?.kind(&device), kind);
+        clients.push(Client::from_credentials(&credentials)?);
+    }
+    assert!(store.revoke(name.as_str()).is_err());
+    let next = store.rotate_password()?;
+    assert!(
+        join(&address, &password, name.clone(), DeviceKind::App)
+            .await
+            .is_err()
+    );
+    service.speak_at_most(14);
+    for client in &clients {
+        client.list().await?;
+    }
+    service.speak_at_most(15);
+    let mut watch = clients[1].app_stream(AppStream::Watch).await?;
+    let (device, _, count) = join(&address, &next, name.clone(), DeviceKind::App).await?;
+    assert_eq!(count, 1);
+    let mut remaining = Vec::new();
+    let _ = within(watch.read_to_end(&mut remaining)).await;
+    assert!(clients[1].list().await.is_err());
+    clients[0].list().await?;
+    clients[2].list().await?;
+    store.revoke(&device.id[..16])?;
+    let other = store.read()?.devices.keys().next().unwrap().clone();
+    store.revoke(&other)?;
+    store.revoke(name.as_str())?;
+    assert!(store.read()?.devices.is_empty());
+    stop.send(true)?;
+    task.await??;
+    Ok(())
+}

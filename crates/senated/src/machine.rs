@@ -275,7 +275,7 @@ impl Machine {
         let path = paths.config();
         let Some(node) = NodeConfig::load(&path)? else {
             return Err(MachineError::Invalid(format!(
-                "--node needs [node] hub in {}: join a control plane first with `senate setup node join <code>`",
+                "--node needs [node] hub in {}: join a control plane first with `senate setup node join <host:port>`",
                 path.display()
             )));
         };

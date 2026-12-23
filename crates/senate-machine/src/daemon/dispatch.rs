@@ -1376,6 +1376,11 @@ pub(super) async fn serve_connection(
                         (on_heap(|| shared.outside(request, same_owner && !remote_operator, hosted)).await, false)
                     }
                     Ok(Request::Personal(_)) if remote_operator || !same_owner => (Reply::err(approval_guard::behind_ssh_refusal()), false),
+                    // The local profile belongs to this user. Reads and a listener
+                    // with presence disabled need no additional operator check.
+                    Ok(Request::RemoteControl { command }) if same_owner && (!shared.user_presence_auth ||
+                        matches!(command,crate::remote::Control::PresenceAuth|crate::remote::Control::Devices)) =>
+                        (shared.dispatch_remote_control(command),false),
                     Ok(request)
                         if shared.user_presence_auth
                             && remote_operator

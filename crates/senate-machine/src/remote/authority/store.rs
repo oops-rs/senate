@@ -1,9 +1,9 @@
-//! Root-owned remote authorization. The bridge reads this store; only the
-//! standalone administrator command changes it.
-
+//! Private listener policy, device grants and legacy profile reader.
+use super::super::audit;
+use super::super::join::{Binding, Key, Kind};
 use std::collections::BTreeMap;
 use std::fs::{self, DirBuilder, File, OpenOptions};
-use std::io::{self, BufRead, BufReader, IsTerminal, Read, Write};
+use std::io::{self, Write};
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 
@@ -13,11 +13,7 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 
-pub const HELPER: &str = "/usr/local/libexec/senate-remote-admin";
 pub const SYSTEM_DIR: &str = "/etc/senate/remote";
-pub const SUDOERS_PATH: &str = "/etc/sudoers.d/99-senate-remote-admin";
-pub const SUDOERS_RULE: &str =
-    "Defaults!/usr/local/libexec/senate-remote-admin timestamp_timeout=0";
 const VERSION: u8 = 3;
 pub const REQUEST_LIMIT: usize = 2048;
 pub const MAX_VALID_SECS: u64 = 30 * 86400;
@@ -226,6 +222,11 @@ pub struct Profile {
     pub generation: u64,
     pub policy: Option<Policy>,
     pub devices: BTreeMap<String, Device>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    join_key: Option<Key>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    kinds: BTreeMap<String, Kind>,
+
     #[serde(default)]
     failures: BTreeMap<String, FailedConfirmation>,
     #[serde(default)]
@@ -249,6 +250,8 @@ impl Default for Profile {
             generation: 0,
             policy: None,
             devices: BTreeMap::new(),
+            join_key: None,
+            kinds: BTreeMap::new(),
             failures: BTreeMap::new(),
             history: Vec::new(),
             approved: BTreeMap::new(),
@@ -267,21 +270,22 @@ enum StoreKind {
 
 #[derive(Clone)]
 pub struct Store {
+    audit_dir: Option<PathBuf>,
     dir: PathBuf,
     uid: u32,
     owner: u32,
     kind: StoreKind,
-    gid: Option<u32>,
 }
 
 impl Store {
-    pub fn system(uid: u32) -> Self {
+    #[cfg(all(unix, not(test)))]
+    pub(crate) fn system(uid: u32) -> Self {
         Self {
             dir: SYSTEM_DIR.into(),
             uid,
             owner: 0,
+            audit_dir: None,
             kind: StoreKind::System,
-            gid: None,
         }
     }
 
@@ -291,8 +295,8 @@ impl Store {
             dir: dir.to_path_buf(),
             uid,
             owner: uid,
+            audit_dir: None,
             kind: StoreKind::UserOwned,
-            gid: None,
         }
     }
 
@@ -303,8 +307,8 @@ impl Store {
             dir: root.join("authorization"),
             uid,
             owner: uid,
+            audit_dir: None,
             kind: StoreKind::Isolated,
-            gid: None,
         }
     }
 
@@ -316,7 +320,7 @@ impl Store {
         &self.dir
     }
 
-    fn is_isolated(&self) -> bool {
+    pub(crate) fn is_isolated(&self) -> bool {
         self.kind == StoreKind::Isolated
     }
 
@@ -331,6 +335,11 @@ impl Store {
                 self.owner,
                 true,
             )?;
+            #[cfg(unix)]
+            ensure!(
+                os::mode(&fs::symlink_metadata(&self.dir)?) & 0o077 == 0,
+                "Remote profile directory must be private"
+            );
             return Ok(self.dir.clone());
         }
         let etc = Path::new("/etc").canonicalize()?;
@@ -372,6 +381,11 @@ impl Store {
         };
         let meta = file.metadata()?;
         verify_node(&meta, &profile_path, self.owner, false)?;
+        #[cfg(unix)]
+        ensure!(
+            self.kind == StoreKind::System || os::mode(&meta) & 0o077 == 0,
+            "Remote profile must be private"
+        );
         ensure!(
             meta.len() <= STORE_LIMIT,
             "oversized remote authority store"
@@ -402,6 +416,10 @@ impl Store {
     }
 
     fn lock_profile(&self) -> anyhow::Result<(PathBuf, File)> {
+        ensure!(
+            self.kind != StoreKind::System,
+            "Legacy profiles are read only"
+        );
         let dir = self.directory(true)?;
         let lock_path = dir.join(format!("{}.lock", self.uid));
         let lock = OpenOptions::new()
@@ -424,9 +442,6 @@ impl Store {
             "remote grant store is full"
         );
         let mut file = tempfile::NamedTempFile::new_in(dir)?;
-        if let Some(gid) = self.gid {
-            os::set_group(file.as_file(), gid)?;
-        }
         os::set_mode(file.as_file(), file.path(), 0o600)?;
         file.write_all(&bytes)?;
         file.as_file().sync_all()?;
@@ -462,6 +477,192 @@ impl Store {
         receipt.persist(&marker)?;
         os::sync_dir(home)?;
         Ok(())
+    }
+
+    pub(crate) fn with_audit(mut self, dir: PathBuf) -> Self {
+        self.audit_dir = Some(dir);
+        self
+    }
+
+    fn describe(&self, p: &Profile, devices: &[&Device]) -> Vec<String> {
+        let seen = self
+            .audit_dir
+            .as_ref()
+            .map(|dir| audit::last_connections(dir))
+            .unwrap_or_default();
+        devices
+            .iter()
+            .map(|d| {
+                let line = p.describe(d);
+                match seen.get(&d.id) {
+                    Some(at) => format!("{line}  {at}"),
+                    None => line,
+                }
+            })
+            .collect()
+    }
+
+    pub fn devices(&self) -> anyhow::Result<Vec<String>> {
+        let profile = self.read()?;
+        Ok(self.describe(&profile, &profile.devices.values().collect::<Vec<_>>()))
+    }
+
+    fn update<T>(
+        &self,
+        change: impl FnOnce(&mut Profile) -> anyhow::Result<T>,
+    ) -> anyhow::Result<T> {
+        let (dir, _lock) = self.lock_profile()?;
+        let mut profile = self.read_at(&dir)?;
+        let previous = profile.devices.clone();
+        let output = change(&mut profile)?;
+        profile.validate(self.is_isolated())?;
+        self.persist(&dir, &profile)?;
+        if let Some(dir) = &self.audit_dir {
+            let mut count = 0;
+            for d in previous
+                .values()
+                .filter(|d| !profile.devices.contains_key(&d.id))
+            {
+                audit::device_change(dir, d, "revoke", 0);
+                count += 1;
+            }
+            for d in profile
+                .devices
+                .values()
+                .filter(|d| !previous.contains_key(&d.id))
+            {
+                audit::device_change(dir, d, "join", count);
+            }
+        }
+        Ok(output)
+    }
+
+    pub fn enable(
+        &self,
+        listener: Listener,
+        issue_password: bool,
+    ) -> anyhow::Result<Option<String>> {
+        self.update(|p| {
+            ensure!(
+                p.policy
+                    .as_ref()
+                    .is_none_or(|policy| policy.listener.host_pin == listener.host_pin),
+                "Host key changed / 主机密钥已更改"
+            );
+            if p.policy
+                .as_ref()
+                .is_none_or(|current| current.listener != listener)
+            {
+                p.event("enable", listener.at.to_string())?;
+                p.policy = Some(Policy {
+                    revision: p.generation,
+                    listener,
+                });
+            }
+            if p.join_key.is_some() || !issue_password {
+                return Ok(None);
+            }
+            let (key, password) = Key::generate()?;
+            p.event("password", String::new())?;
+            p.join_key = Some(key);
+            Ok(Some(password))
+        })
+    }
+    pub fn rotate_password(&self) -> anyhow::Result<String> {
+        let (key, password) = Key::generate()?;
+        self.update(|p| {
+            ensure!(
+                p.policy.is_some(),
+                "Run senate setup remote enable / 请运行 senate setup remote enable"
+            );
+            p.event("password", String::new())?;
+            p.join_key = Some(key);
+            Ok(password)
+        })
+    }
+    pub fn disable(&self) -> anyhow::Result<()> {
+        self.update(|p| {
+            for id in p.devices.keys().cloned().collect::<Vec<_>>() {
+                p.remove(&id)?;
+            }
+            p.policy = None;
+            p.join_key = None;
+            p.event("disable", String::new())
+        })
+    }
+    pub fn set_files(&self, files: bool) -> anyhow::Result<()> {
+        self.update(|p| {
+            p.keys_in_files = files;
+            p.event("key_store", if files { "file" } else { "keychain" }.into())
+        })
+    }
+    pub fn revoke(&self, selector: &str) -> anyhow::Result<()> {
+        self.update(|p| {
+            let matches: Vec<_> = p
+                .devices
+                .values()
+                .filter(|d| {
+                    d.name == selector || (selector.len() >= 8 && d.id.starts_with(selector))
+                })
+                .collect();
+            match matches.as_slice() {
+                [] => bail!("Unknown device / 未找到设备"),
+                [device] => p.remove(&device.id.clone()),
+                _ => bail!(
+                    "Use a device ID / 请指定设备 ID\n{}",
+                    self.describe(p, &matches).join("\n")
+                ),
+            }
+        })
+    }
+
+    pub(crate) fn join(
+        &self,
+        policy: &Policy,
+        binding: &Binding<'_>,
+        proof: &[u8; 32],
+    ) -> anyhow::Result<(Device, u64, [u8; 32])> {
+        self.update(|p| {
+            ensure!(
+                p.policy.as_ref() == Some(policy) && policy.listener.host_pin == binding.pin,
+                "Listener changed"
+            );
+            let key = p.join_key.clone().context("Join disabled")?;
+            binding.verify(&key, None, proof)?;
+            ensure!(
+                !p.revoked.contains_key(binding.id) && !p.devices.contains_key(binding.id),
+                "Device key unavailable"
+            );
+            let previous: Vec<_> = p
+                .devices
+                .values()
+                .filter(|d| d.name == binding.name && p.kind(d) == binding.kind)
+                .map(|d| d.id.clone())
+                .collect();
+            let count = previous.len() as u64;
+            for id in previous {
+                p.remove(&id)?;
+            }
+            let device = Device {
+                id: binding.id.into(),
+                name: binding.name.into(),
+                scopes: binding.kind.scopes(),
+                expires: None,
+                deadline: now(),
+            };
+            p.kinds.insert(device.id.clone(), binding.kind);
+            p.devices.insert(device.id.clone(), device.clone());
+            p.event(
+                "join",
+                format!(
+                    "{} {} {} {count}",
+                    device.name,
+                    binding.kind.label(),
+                    device.id
+                ),
+            )?;
+            Ok((device, count, binding.proof(&key, Some(count))))
+        })
     }
 
     fn transaction(&self, command: Command, tty: &mut impl Terminal) -> anyhow::Result<()> {
@@ -523,7 +724,7 @@ fn create_dir(path: &Path, mode: u32) -> io::Result<()> {
 fn verify_node(meta: &fs::Metadata, path: &Path, uid: u32, directory: bool) -> anyhow::Result<()> {
     ensure!(
         os::SUPPORTED,
-        "remote authority needs a root-owned store and sudo, which this platform does not have"
+        "private profiles unavailable on this platform"
     );
     ensure!(
         if directory {
@@ -566,6 +767,37 @@ fn listener_ok(listener: &Listener, isolated: bool) -> bool {
 }
 
 impl Profile {
+    pub fn joining(&self) -> bool {
+        self.join_key.is_some()
+    }
+    pub fn kind(&self, d: &Device) -> Kind {
+        self.kinds.get(&d.id).copied().unwrap_or(if d.scopes.node {
+            Kind::Node
+        } else if d.scopes.app_read || d.scopes.app_control || d.scopes.app_speaker {
+            Kind::App
+        } else {
+            Kind::Cli
+        })
+    }
+    pub fn describe(&self, d: &Device) -> String {
+        format!("{}  {}  {}", d.name, self.kind(d).label(), &d.id[..16])
+    }
+    fn event(&mut self, action: &str, subject: String) -> anyhow::Result<()> {
+        self.generation = self
+            .generation
+            .checked_add(1)
+            .context("Profile generation exhausted")?;
+        self.record_history(now(), action, subject);
+        Ok(())
+    }
+    fn remove(&mut self, id: &str) -> anyhow::Result<()> {
+        let device = self.devices.remove(id).context("Unknown device")?;
+        self.kinds.remove(id);
+        self.revoked
+            .insert(id.into(), device.expires.unwrap_or(i64::MAX));
+        self.event("revoke", format!("{} {id}", device.name))
+    }
+
     fn validate(&self, isolated: bool) -> anyhow::Result<()> {
         ensure!(
             self.version == VERSION,
@@ -772,7 +1004,7 @@ fn parse(args: impl IntoIterator<Item = String>) -> anyhow::Result<Command> {
             }
         }
         _ => bail!(
-            "usage: senate-remote-admin enable REQUEST | disable | enroll REQUEST | revoke DEVICE-SPKI | key-store file|keychain"
+            "fixture: enable REQUEST | disable | enroll REQUEST | revoke DEVICE-SPKI | key-store file|keychain"
         ),
     };
     Ok(command)
@@ -861,15 +1093,6 @@ fn normalize(value: &str) -> Option<[u8; 20]> {
 
 trait Terminal: Write {
     fn answer(&mut self) -> io::Result<String>;
-}
-
-impl Terminal for File {
-    fn answer(&mut self) -> io::Result<String> {
-        os::flush_input(self)?;
-        let mut answer = String::new();
-        BufReader::new(self).take(256).read_line(&mut answer)?;
-        Ok(answer)
-    }
 }
 
 fn authorize(
@@ -975,79 +1198,6 @@ fn authorize(
     }
 }
 
-pub fn run() -> anyhow::Result<()> {
-    let (uid, gid) = os::check_sudo()?;
-    verify_helper()?;
-    // The sudoers timeout is command-specific. A copy at a different path
-    // is not covered by that rule.
-    ensure!(
-        std::env::current_exe()?.canonicalize()? == Path::new(HELPER),
-        "run the helper at its protected installation path"
-    );
-    ensure!(
-        std::env::var("SUDO_COMMAND")
-            .ok()
-            .as_deref()
-            .and_then(|command| command.split_whitespace().next())
-            == Some(HELPER),
-        "invoke the protected helper directly through sudo"
-    );
-    verify_sudoers_drop_in()?;
-    os::set_private_umask();
-    let args = std::env::args_os()
-        .skip(1)
-        .map(|arg| {
-            arg.into_string()
-                .map_err(|_| anyhow::anyhow!("administrator argument is not UTF-8"))
-        })
-        .collect::<Result<Vec<_>, _>>()?;
-    let command = parse(args)?;
-    let mut tty = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open("/dev/tty")
-        .context("remote authorization requires a controlling terminal")?;
-    ensure!(
-        tty.is_terminal(),
-        "remote authorization requires a controlling terminal"
-    );
-    Store {
-        gid: Some(gid),
-        ..Store::system(uid)
-    }
-    .transaction(command, &mut tty)
-}
-
-pub fn verify_sudoers_drop_in() -> anyhow::Result<()> {
-    // /etc itself is a system symlink on macOS.
-    let etc = Path::new("/etc").canonicalize()?;
-    let path = etc.join("sudoers.d/99-senate-remote-admin");
-    verify_system_chain(&path, false).context("verify the helper's sudoers drop-in")?;
-    let file = OpenOptions::new().read(true).no_follow().open(&path)?;
-    let meta = file.metadata()?;
-    verify_node(&meta, &path, 0, false)?;
-    ensure!(
-        os::mode(&meta) & 0o7777 == 0o440,
-        "helper sudoers drop-in mode must be 0440"
-    );
-    let mut contents = String::new();
-    file.take(256).read_to_string(&mut contents)?;
-    ensure!(
-        contents == format!("{SUDOERS_RULE}\n"),
-        "unexpected helper sudoers rule"
-    );
-    Ok(())
-}
-
-fn verify_helper() -> anyhow::Result<()> {
-    verify_system_chain(Path::new(HELPER), false)?;
-    ensure!(
-        os::mode(&fs::metadata(HELPER)?) & 0o7777 == 0o755,
-        "helper mode must be 0755"
-    );
-    Ok(())
-}
-
 pub fn check_install_location() -> anyhow::Result<()> {
     let prefix = Path::new("/usr/local/libexec");
     if prefix.exists() {
@@ -1055,62 +1205,6 @@ pub fn check_install_location() -> anyhow::Result<()> {
     } else {
         verify_system_chain(Path::new("/usr/local"), true)
     }
-}
-
-pub fn installed_helper_hash() -> anyhow::Result<String> {
-    verify_helper()?;
-    Ok(hex::encode(Sha256::digest(fs::read(HELPER)?)))
-}
-
-pub fn check_store() -> anyhow::Result<()> {
-    let store = Store::system(os::current_uid());
-    store.read_at(&store.directory(false)?)?;
-    Ok(())
-}
-
-/// Verify a user-owned remote authority store (used on Windows).
-pub fn check_user_store(dir: &Path) -> anyhow::Result<()> {
-    let store = Store::user_owned(dir);
-    store.read_at(&store.directory(false)?)?;
-    Ok(())
-}
-
-/// Execute a remote authorization command against a user-owned store
-/// (used on Windows, where no `sudo` helper exists).
-pub fn run_user(store: Store, args: &[String]) -> anyhow::Result<()> {
-    ensure!(
-        store.is_user_owned(),
-        "expected a user-owned remote authority store"
-    );
-    ensure!(
-        os::SUPPORTED,
-        "user-owned remote authority is not supported on this platform"
-    );
-    struct StdioTerminal;
-    impl Write for StdioTerminal {
-        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-            io::stdout().write(bytes)
-        }
-
-        fn flush(&mut self) -> io::Result<()> {
-            io::stdout().flush()
-        }
-    }
-    impl Terminal for StdioTerminal {
-        fn answer(&mut self) -> io::Result<String> {
-            if io::stdin().is_terminal() {
-                os::flush_stdin();
-            }
-            let mut answer = String::new();
-            BufReader::new(io::stdin().lock())
-                .take(256)
-                .read_line(&mut answer)?;
-            Ok(answer)
-        }
-    }
-    let command = parse(args.iter().cloned())?;
-    let mut tty = StdioTerminal;
-    store.transaction(command, &mut tty)
 }
 
 #[doc(hidden)]
@@ -1168,7 +1262,7 @@ impl OpenExt for OpenOptions {
     }
 }
 
-/// Remote authority rests on root-owned files, Unix modes and sudo.
+/// Verify Unix ownership and permissions.
 #[cfg(unix)]
 mod os {
     use std::fs::{self, DirBuilder, File, OpenOptions};
@@ -1176,7 +1270,7 @@ mod os {
     use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
     use std::path::Path;
 
-    use anyhow::{Context, ensure};
+    use anyhow::ensure;
 
     pub(super) const SUPPORTED: bool = true;
 
@@ -1225,55 +1319,6 @@ mod os {
     }
 
     #[allow(unsafe_code)]
-    pub(super) fn set_group(file: &File, gid: u32) -> io::Result<()> {
-        use std::os::fd::AsRawFd;
-        // SAFETY: the descriptor refers to the new root-owned temporary profile.
-        if unsafe { libc::fchown(file.as_raw_fd(), !0, gid) } == 0 {
-            Ok(())
-        } else {
-            Err(io::Error::last_os_error())
-        }
-    }
-
-    #[allow(unsafe_code)]
-    pub(super) fn check_sudo() -> anyhow::Result<(u32, u32)> {
-        // SAFETY: geteuid is scalar. getpwuid returns a pointer to libc-owned
-        // storage. This process is single-threaded and copies pw_gid before
-        // making another account lookup.
-        ensure!(
-            unsafe { libc::geteuid() } == 0,
-            "run the installed helper through sudo"
-        );
-        let uid: u32 = std::env::var("SUDO_UID")
-            .context("missing sudo identity")?
-            .parse()?;
-        let account = unsafe { libc::getpwuid(uid).as_ref() };
-        let account = account
-            .filter(|_| uid != 0)
-            .context("sudo must name a real non-root user")?;
-        Ok((uid, account.pw_gid))
-    }
-
-    #[allow(unsafe_code)]
-    pub(super) fn set_private_umask() {
-        // SAFETY: this runs once in the single-threaded administrator binary.
-        unsafe { libc::umask(0o077) };
-    }
-
-    #[allow(unsafe_code)]
-    pub(super) fn flush_input(tty: &File) -> io::Result<()> {
-        use std::os::fd::AsRawFd;
-        // SAFETY: the live descriptor refers to the controlling terminal.
-        if unsafe { libc::tcflush(tty.as_raw_fd(), libc::TCIFLUSH) } == 0 {
-            Ok(())
-        } else {
-            Err(io::Error::last_os_error())
-        }
-    }
-
-    pub(super) fn flush_stdin() {}
-
-    #[allow(unsafe_code)]
     pub(super) fn current_uid() -> u32 {
         // SAFETY: getuid has no arguments and touches no caller memory.
         unsafe { libc::getuid() }
@@ -1305,9 +1350,6 @@ mod os {
         TOKEN_OWNER, TOKEN_QUERY, TOKEN_USER, TokenOwner, TokenUser,
     };
     use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
-    use windows_sys::Win32::System::Console::{
-        FlushConsoleInputBuffer, GetConsoleMode, GetStdHandle, STD_INPUT_HANDLE,
-    };
     use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
     pub(super) const SUPPORTED: bool = true;
@@ -1631,42 +1673,12 @@ mod os {
         Ok(())
     }
 
-    pub(super) fn set_group(_file: &File, _gid: u32) -> io::Result<()> {
-        Ok(())
-    }
-
-    pub(super) fn check_sudo() -> anyhow::Result<(u32, u32)> {
-        anyhow::bail!(
-            "senate-remote-admin sudo helper is Unix-only; on Windows use `senate setup remote`"
-        )
-    }
-
-    pub(super) fn set_private_umask() {}
-
-    pub(super) fn flush_input(_tty: &File) -> io::Result<()> {
-        Ok(())
-    }
-
-    pub(super) fn flush_stdin() {
-        // SAFETY: `GetStdHandle` and `GetConsoleMode` take scalar arguments.
-        let handle = unsafe { GetStdHandle(STD_INPUT_HANDLE) };
-        if handle.is_null() || handle == INVALID_HANDLE_VALUE {
-            return;
-        }
-        let mut mode = 0u32;
-        // SAFETY: `handle` is valid and `mode` is initialized.
-        if unsafe { GetConsoleMode(handle, &mut mode) } != 0 {
-            // SAFETY: `handle` is a console input handle.
-            let _ = unsafe { FlushConsoleInputBuffer(handle) };
-        }
-    }
-
     pub(super) fn current_uid() -> u32 {
         0
     }
 }
 
-/// No root-owned store and no sudo: every check fails closed, so no remote
+/// Without ownership checks every check fails closed, so no remote
 /// device is ever authorized and the administrator command refuses to run.
 #[cfg(all(not(unix), not(windows)))]
 mod os {
@@ -1704,22 +1716,6 @@ mod os {
         Err(io::Error::new(io::ErrorKind::Unsupported, UNSUPPORTED))
     }
 
-    pub(super) fn set_group(_: &File, _: u32) -> io::Result<()> {
-        Err(io::Error::new(io::ErrorKind::Unsupported, UNSUPPORTED))
-    }
-
-    pub(super) fn check_sudo() -> anyhow::Result<(u32, u32)> {
-        anyhow::bail!(UNSUPPORTED)
-    }
-
-    pub(super) fn set_private_umask() {}
-
-    pub(super) fn flush_input(_: &File) -> io::Result<()> {
-        Err(io::Error::new(io::ErrorKind::Unsupported, UNSUPPORTED))
-    }
-
-    pub(super) fn flush_stdin() {}
-
     pub(super) fn current_uid() -> u32 {
         u32::MAX
     }
@@ -1728,6 +1724,11 @@ mod os {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn check_user_store(dir: &Path) -> anyhow::Result<()> {
+        let store = Store::user_owned(dir);
+        store.read_at(&store.directory(false)?)?;
+        Ok(())
+    }
 
     #[test]
     fn app_scopes_are_optional_on_the_wire_and_bound_by_the_digest() -> anyhow::Result<()> {
@@ -1877,7 +1878,7 @@ mod tests {
         let store = Store::isolated(root.path());
         assert!(store.directory(true).is_err());
         assert!(store.read().is_err());
-        assert!(os::check_sudo().is_err());
+
         assert!(run().is_err());
         Ok(())
     }
@@ -1991,6 +1992,61 @@ mod tests {
         store.initialize(|| panic!("receipt must prevent import"))?;
         assert!(store.read()?.devices.is_empty());
         assert!(store.read()?.policy.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn join_retires_three_legacy_nodes_in_one_write_and_audits_each_change() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = Store::isolated(dir.path()).with_audit(dir.path().into());
+        let password = store.enable(listener()?, true)?.unwrap();
+        let mut profile = store.read()?;
+        let key = profile.join_key.clone().unwrap();
+        let old = profile.policy.clone().unwrap();
+        for c in ['a', 'b', 'c'] {
+            let mut d = grant(None, now());
+            d.id = c.to_string().repeat(64);
+            d.name = "fixture".into();
+            d.scopes.node = true;
+            profile.devices.insert(d.id.clone(), d);
+        }
+        store.persist(store.dir(), &profile)?;
+        let id = "d".repeat(64);
+        let binding = Binding {
+            pin: &old.listener.host_pin,
+            id: &id,
+            name: "fixture",
+            kind: Kind::Node,
+            exporter: [0; 32],
+        };
+        let failed = store.join(&old, &binding, &[0; 32]);
+        assert!(failed.is_err());
+        assert_eq!(store.read()?.devices.len(), 3);
+        let (_, count, _) = store.join(&old, &binding, &binding.proof(&key, None))?;
+        assert_eq!(count, 3);
+        let current = store.read()?;
+        assert_eq!(current.devices.len(), 1);
+        assert_eq!(current.revoked.len(), 3);
+        assert!(current.devices.contains_key(&id));
+        let audit = fs::read_to_string(dir.path().join("audit-important.jsonl"))?;
+        assert_eq!(audit.lines().count(), 4);
+        let encoded = serde_json::to_string(&key)?;
+        for output in [
+            audit,
+            format!("{current:?}"),
+            serde_json::to_string(&current.history)?,
+        ] {
+            assert!(!output.contains(&password));
+            assert!(!output.contains(&encoded));
+        }
+        store.disable()?;
+        let disabled = store.read()?;
+        assert!(disabled.devices.is_empty() && !disabled.joining() && disabled.policy.is_none());
+        assert!(
+            store
+                .join(&old, &binding, &binding.proof(&key, None))
+                .is_err()
+        );
         Ok(())
     }
 

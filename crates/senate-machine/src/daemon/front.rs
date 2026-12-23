@@ -987,6 +987,7 @@ impl Front {
 
     pub(super) fn dispatch_remote_control(&self, command: crate::remote::Control) -> Reply {
         match command {
+            crate::remote::Control::PresenceAuth => Reply::ok(&self.user_presence_auth),
             crate::remote::Control::PrepareEnable { listen } => wrap(
                 crate::remote::prepare_enable(&Paths::new(&self.primary().home), listen)
                     .map_err(|error| IpcError::bad_request(error.to_string())),

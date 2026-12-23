@@ -211,6 +211,39 @@ pub(super) fn key_store(dir: &Path, store: &str, identity: &str, event: &str) ->
     )
 }
 
+pub(super) fn device_change(dir: &Path, device: &Device, action: &str, replaced: usize) {
+    if let Err(error) = append(
+        &dir.join("audit-important.jsonl"),
+        &json!({
+            "at":chrono::Utc::now(),"device":device.id,"name":device.name,"action":action,"replaced":replaced,
+        }),
+        CRITICAL_FILE_LIMIT,
+    ) {
+        tracing::warn!(kind=?error.kind(),"remote device audit unavailable");
+    }
+}
+
+pub(super) fn last_connections(dir: &Path) -> BTreeMap<String, String> {
+    let mut seen = BTreeMap::new();
+    for file in ["audit.jsonl.1", "audit.jsonl"] {
+        let Ok(bytes) = fs::read(dir.join(file)) else {
+            continue;
+        };
+        for line in bytes.split(|b| *b == b'\n') {
+            let Ok(row) = serde_json::from_slice::<Value>(line) else {
+                continue;
+            };
+            if row["action"] == "connect"
+                && let (Some(id), Some(at)) = (row["device"].as_str(), row["at"].as_str())
+                && let Ok(time) = chrono::DateTime::parse_from_rfc3339(at)
+            {
+                seen.insert(id.to_owned(), time.to_rfc3339());
+            }
+        }
+    }
+    seen
+}
+
 fn open(path: &Path) -> io::Result<File> {
     let mut options = OpenOptions::new();
     options.create(true).append(true).mode(0o600);

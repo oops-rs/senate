@@ -432,7 +432,9 @@ pub(crate) fn request_effect(request: &Request) -> RequestEffect {
         Request::RemoteControl { command } => {
             if matches!(
                 command,
-                crate::remote::Control::Devices | crate::remote::Control::Candidate
+                crate::remote::Control::PresenceAuth
+                    | crate::remote::Control::Devices
+                    | crate::remote::Control::Candidate
             ) {
                 SessionOrRead
             } else {
