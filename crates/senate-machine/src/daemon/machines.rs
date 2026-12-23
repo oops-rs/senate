@@ -9,8 +9,7 @@
 //!
 //! [`Front`] routes by it. `sessions` lists this machine's sessions first,
 //! then every online node's. A `spawn` that names another machine goes to
-//! that node (a person's always; an agent's only to a node
-//! `[remote] allow_agent_spawn_from` names), and a request about a session
+//! that node. A request about a session
 //! this machine does not have goes to the node that has it. The node still
 //! decides for itself: its trusted repositories, session limit and review
 //! modes, and a writable attach's confirmation.
@@ -1017,15 +1016,6 @@ impl Front {
             return Reply::err(IpcError::bad_request("no machine named"));
         };
         if caller_is_agent {
-            let paths = Paths::new(&self.primary().home);
-            if !crate::remote::agent_spawn_allowed(&paths, target.as_str()) {
-                return Reply::err(IpcError::new(
-                    codes::NOT_A_PERSON,
-                    format!(
-                        "An agent may not start a session on another machine ({target}) on its own. Ask the person to start it there (the Senate app, or `senate` on this machine), or ask them to allow it by adding \"{target}\" to [remote] allow_agent_spawn_from in this machine's senate.toml."
-                    ),
-                ));
-            }
             if *secretary || *chair {
                 return Reply::err(IpcError::new(
                     codes::NOT_A_PERSON,
@@ -1231,30 +1221,10 @@ impl Front {
         if !admitted {
             return Err("this request is not served for a compute node".into());
         }
-        if let Request::Spawn {
-            remote_caller,
-            machine,
-            ..
-        } = &request
+        if let Request::Spawn { remote_caller, .. } = &request
+            && caller_is_agent != remote_caller.is_some()
         {
-            if caller_is_agent != remote_caller.is_some() {
-                return Ok(super::node_mode::agent_spawn_refusal());
-            }
-            // Other targets are checked in spawn_on_node_as.
-            if caller_is_agent
-                && machine
-                    .as_ref()
-                    .is_none_or(|target| target.as_str() == self.machines.local())
-                && !crate::remote::agent_spawn_allowed(
-                    &Paths::new(&self.primary().home),
-                    self.machines.local(),
-                )
-            {
-                return Ok(Reply::err(IpcError::new(
-                    codes::NOT_A_PERSON,
-                    "agent spawn destination absent from [remote] allow_agent_spawn_from",
-                )));
-            }
+            return Ok(super::node_mode::agent_spawn_refusal());
         }
         let user_verified = user_verified && !caller_is_agent;
         if crate::remote::app_requires_verification(&request) && !user_verified && !caller_is_agent

@@ -159,13 +159,6 @@ impl Hub {
         assert!(reply.ok, "{reply:?}");
         serde_json::from_value(reply.result.unwrap()).unwrap()
     }
-
-    fn allow_agent_spawns_on(&self, machine: &str) {
-        let path = Paths::new(self.dir.path().join("home")).senate_toml();
-        let mut text = std::fs::read_to_string(&path).unwrap();
-        text.push_str(&format!("allow_agent_spawn_from = [\"{machine}\"]\n"));
-        std::fs::write(path, text).unwrap();
-    }
 }
 
 fn row(id: &str, primary: &str, alias: &str) -> SessionRow {
@@ -1098,22 +1091,6 @@ async fn machines_a_spawn_on_another_machine_goes_to_it_for_a_person_and_an_allo
     assert_eq!(machine, None);
     assert_eq!(session, SessionSelector::default());
 
-    // An agent's: refused, with what to do, until this machine allows it.
-    let refused = Box::pin(
-        hub.front
-            .dispatch_authorized(spawn(Some("macbook"), agent())),
-    )
-    .await
-    .error
-    .unwrap();
-    assert_eq!(refused.code, codes::NOT_A_PERSON);
-    assert!(
-        refused.message.contains("allow_agent_spawn_from") && refused.message.contains("person"),
-        "{}",
-        refused.message
-    );
-    assert_eq!(node.calls().len(), 1);
-    hub.allow_agent_spawns_on("macbook");
     let unknown = Box::pin(
         hub.front
             .dispatch_authorized(spawn(Some("macbook"), agent())),
@@ -1568,7 +1545,6 @@ async fn remote_chair_is_verified_and_authors_every_event_in_both_directions() -
 async fn receivers_refuse_agent_spawns_before_local_authorization() {
     let dir = tempfile::tempdir().unwrap();
     let hub = Hub::start().await;
-    hub.allow_agent_spawns_on("studio");
     let node = super::super::node_mode::FrontNode::new(
         Arc::new(test_front(dir.path()).await),
         "studio".into(),
@@ -1938,16 +1914,13 @@ async fn machines_a_node_routes_every_machines_requests_through_its_control_plan
         "a local session's timeline left the node"
     );
 
-    // A person's spawn on another machine; an agent's only where allowed.
+    // A person's spawn on another machine; an agent's with its identity.
     let reply: serde_json::Value =
         ask_node(&laptop, spawn(Some("desk"), SessionSelector::default())).await;
     assert_eq!(reply["on"], "macbook");
     let (_, verified, caller_is_agent) = desk.calls().last().cloned().unwrap();
     assert!(verified && !caller_is_agent);
     local_session(&laptop, "agent-on-studio");
-    let refused = Box::pin(laptop.dispatch_authorized(spawn(Some("desk"), agent()))).await;
-    assert_eq!(refused.error.unwrap().code, codes::NOT_A_PERSON);
-    hub.allow_agent_spawns_on("desk");
     let _: serde_json::Value = ask_node(&laptop, spawn(Some("desk"), agent())).await;
     let (forwarded, verified, caller_is_agent) = desk.calls().last().cloned().unwrap();
     assert!(!verified && caller_is_agent);

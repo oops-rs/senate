@@ -396,19 +396,6 @@ impl Shared {
         report: Option<(&str, Option<EventId>, Counts)>,
         action: Action,
     ) -> Result<Outcome, IpcError> {
-        if matches!(
-            action,
-            Action::Start {
-                source: Source::RemoteQueued,
-                ..
-            }
-        ) && !crate::remote::agent_spawn_allowed(&Paths::new(&self.home), node)
-        {
-            return Err(IpcError::new(
-                codes::NOT_A_PERSON,
-                "Remote launch no longer allowed / 远程启动权限已撤回",
-            ));
-        }
         let mut guard = lock(&self.workers.ledger);
         if guard.is_none() {
             *guard = Some(

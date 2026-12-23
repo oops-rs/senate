@@ -1196,11 +1196,9 @@ struct Config {
     /// This machine's name among its compute nodes (`Request::Machines`);
     /// unset: its host name.
     machine_name: Option<Name>,
-    /// The compute nodes an agent on this control plane may start a
-    /// session on (`spawn` with `machine`). Empty, the default: none; a
-    /// person starts them.
-    #[serde(default)]
-    allow_agent_spawn_from: Vec<Name>,
+    // Accept the legacy key even with deny_unknown_fields.
+    #[serde(default, rename = "allow_agent_spawn_from")]
+    _legacy_spawn: Option<serde::de::IgnoredAny>,
 }
 
 #[derive(Deserialize, Default)]
@@ -1259,18 +1257,6 @@ fn host_name() -> Option<String> {
 #[cfg(not(unix))]
 fn host_name() -> Option<String> {
     std::env::var("COMPUTERNAME").ok()
-}
-
-/// Whether an agent here may start a session on compute node `machine`:
-/// `[remote] allow_agent_spawn_from` names it. A configuration that does
-/// not read allows none.
-pub fn agent_spawn_allowed(paths: &Paths, machine: &str) -> bool {
-    read_config(paths).is_ok_and(|config| {
-        config
-            .allow_agent_spawn_from
-            .iter()
-            .any(|name| name.as_str() == machine)
-    })
 }
 
 /// `[remote] default_machine` in senate.toml, if set.

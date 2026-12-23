@@ -762,8 +762,7 @@ struct SpawnLaunchParams {
     prompt: Option<String>,
     /// The compute node to start the session on, as `senate machines`
     /// names it (default: this machine); `cwd` is then a directory there.
-    /// An agent's cross-machine spawn needs the control plane's `[remote]
-    /// allow_agent_spawn_from`.
+    /// The destination checks the agent's role and [worktrees] trusted_repos.
     #[serde(default)]
     machine: Option<String>,
 }
@@ -6274,7 +6273,7 @@ mod tests {
             .find(|tool| tool.name == SPAWN_TOOL)
             .unwrap();
         let schema = serde_json::to_string(&tool.input_schema).unwrap();
-        assert!(schema.contains("allow_agent_spawn_from"), "{schema}");
+        assert!(schema.contains("trusted_repos"), "{schema}");
     }
 
     #[test]
