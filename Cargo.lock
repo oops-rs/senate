@@ -2588,7 +2588,6 @@ dependencies = [
  "senate-machine",
  "senate-observe",
  "senate-observe-protocol",
- "senate-remote-admin",
  "senate-server",
  "serde",
  "serde_json",
@@ -2829,7 +2828,6 @@ dependencies = [
  "senate-markdown",
  "senate-observe",
  "senate-observe-protocol",
- "senate-remote-admin",
  "senate-server",
  "serde",
  "serde_json",
@@ -2918,23 +2916,6 @@ dependencies = [
  "schemars",
  "serde",
  "serde_json",
-]
-
-[[package]]
-name = "senate-remote-admin"
-version = "0.43.0"
-dependencies = [
- "anyhow",
- "base64 0.22.1",
- "chrono",
- "hex",
- "libc",
- "serde",
- "serde_json",
- "sha2 0.10.9",
- "subtle",
- "tempfile",
- "windows-sys 0.61.2",
 ]
 
 [[package]]

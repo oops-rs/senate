@@ -1150,7 +1150,7 @@ async fn ios_fixture_child() {
         .as_str()
         .unwrap()
         .to_owned();
-    let comparison = senate_remote_admin::comparison(&host_pin, &device).unwrap();
+    let comparison = senate_bridge::remote::authority::comparison(&host_pin, &device).unwrap();
     admin(&target, &["enroll", &enrolled], &comparison);
     println!("ios fixture: paired {}", device.name);
     std::fs::write(out.join("paired"), &device.name).unwrap();

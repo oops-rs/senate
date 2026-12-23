@@ -108,7 +108,7 @@ const MAX_APP_REQUEST: usize = 256 * 1024;
 /// A reply: an app reply is as long as a local one may be, and its wrapper.
 const MAX_REPLY: usize = crate::ipc::MAX_LINE + 4096;
 
-pub use senate_remote_admin::{Device, Scopes};
+pub use authority::{Device, Scopes};
 
 /// The `senate://` link a phone's camera opens the app with: a pairing
 /// code, as `senate setup remote pair --qr` shows it.

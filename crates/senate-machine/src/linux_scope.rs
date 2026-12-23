@@ -29,7 +29,7 @@ pub(crate) fn available() -> bool {
             || !Path::new("/sys/fs/cgroup/cgroup.controllers").is_file()
             || !root_controls(Path::new("/sys/fs/cgroup/cgroup.procs"))
             || (Path::new(ROOT).exists() && !root_controls(&Path::new(ROOT).join("cgroup.procs")))
-            || senate_remote_admin::check_install_location().is_err()
+            || crate::remote::authority::check_install_location().is_err()
             || !std::fs::symlink_metadata(HELPER).is_ok_and(|meta| {
                 meta.is_file() && meta.uid() == 0 && meta.mode() & 0o7777 == 0o4755
             })
@@ -147,9 +147,9 @@ pub fn install(source: Option<&Path>, expected: &str) -> anyhow::Result<()> {
         hex::encode(Sha256::digest(&bytes)) == expected.to_ascii_lowercase(),
         "Helper checksum differs"
     );
-    senate_remote_admin::check_install_location()?;
+    crate::remote::authority::check_install_location()?;
     std::fs::create_dir_all("/usr/local/libexec")?;
-    senate_remote_admin::check_install_location()?;
+    crate::remote::authority::check_install_location()?;
     std::fs::create_dir_all(ROOT)?;
     let scope = std::fs::symlink_metadata(ROOT)?;
     ensure!(

@@ -49,7 +49,6 @@ agentamer = { workspace = true, features = [
 senate-ipc.workspace = true
 senate-observe.workspace = true
 senate-observe-protocol.workspace = true
-senate-remote-admin.workspace = true
 senate-keystore.workspace = true
 senate-core = { workspace = true }
 senate-markdown = { workspace = true }

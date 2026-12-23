@@ -1,5 +1,6 @@
 //! Bridge-side access to the minimal administrator crate.
-pub use senate_remote_admin::*;
+mod store;
+pub use store::*;
 
 pub fn store_dir(paths: &crate::Paths) -> std::path::PathBuf {
     paths.home().join("remote-authority")

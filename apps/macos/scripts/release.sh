@@ -87,20 +87,11 @@ if [[ "$identity" != "-" ]]; then
   [[ -n "$team" ]] || die "could not read the team of the signing certificate $identity"
   team_flags=(DEVELOPMENT_TEAM="$team")
 fi
-say "building the separate remote administrator artifact and CLI"
+say "building the CLI"
 repo="$app_dir/../.."
-helper_timestamp=--timestamp=none
-[[ $notarize == 1 ]] && helper_timestamp=--timestamp
-SENATE_REMOTE_ADMIN_SIGN_IDENTITY="$identity" SENATE_REMOTE_ADMIN_TIMESTAMP="$helper_timestamp" \
-  "$repo/scripts/deploy/build-remote-admin.sh" "$app_dir/$out"
-helper_sha="$(awk 'NR == 1 { print $1 }' "$out/senate-remote-admin.sha256")"
-[[ "$helper_sha" =~ ^[0-9a-f]{64}$ ]] || die "invalid administrator artifact checksum"
-export SENATE_REMOTE_ADMIN_SHA256="$helper_sha"
 if [[ -n "$team" ]]; then
-  export SENATE_REMOTE_ADMIN_TEAM_ID="$team"
   export SENATE_PERSON_TEAM_ID="$team"
 else
-  unset SENATE_REMOTE_ADMIN_TEAM_ID
   unset SENATE_PERSON_TEAM_ID
 fi
 cargo build --manifest-path "$repo/Cargo.toml" --locked --release --target-dir "$repo/target" \
