@@ -1,134 +1,36 @@
 name: CI
-
 on:
   pull_request:
-  push:
-    branches:
-      - main
-  workflow_dispatch:
-
 permissions:
   contents: read
-
-concurrency:
-  group: ci-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
-
 env:
-  CARGO_TERM_COLOR: always
-
+  CARGO_TERM_COLOR: never
 jobs:
-  check:
-    name: Format & Version Check
-    runs-on: ubuntu-22.04
+  probe:
+    name: Probe (windows)
+    runs-on: windows-2022
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
         with:
-          components: rustfmt
-
-      - name: Check formatting
-        run: |
-          cargo fmt --all --check
-          cargo fmt --check --manifest-path examples/kernel-consumer/Cargo.toml
-          cargo fmt --check --manifest-path examples/assembly-consumer/Cargo.toml
-
-      - name: Check workspace version consistency
-        run: scripts/deploy/bump-version.sh --check
-
-      - name: Check that only tests use the in-memory Keychain
-        run: scripts/check-fake-keychain.sh
-
-  embedders:
-    # Separate workspaces that use only Senate's public API: the kernel
-    # alone, and a daemon assembled from every extension point. A change
-    # that breaks an embedder fails here.
-    name: Embedder examples
-    runs-on: ubuntu-22.04
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-
-      - name: Cache Cargo dependencies
-        uses: Swatinem/rust-cache@v2
-        with:
-          key: ci-embedders
-          workspaces: |
-            examples/kernel-consumer
-            examples/assembly-consumer
-
-      - name: Test the kernel consumer
-        run: cargo test --locked --manifest-path examples/kernel-consumer/Cargo.toml
-
-      - name: Test the assembly consumer
-        run: cargo test --locked --manifest-path examples/assembly-consumer/Cargo.toml
-
-  test:
-    name: Build & Test (${{ matrix.name }})
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - name: linux
-            os: ubuntu-22.04
-          - name: macos
-            os: macos-latest
-          - name: windows
-            os: windows-2022
-
-    runs-on: ${{ matrix.os }}
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          components: clippy
-
-      - name: Cache Cargo dependencies
-        uses: Swatinem/rust-cache@v2
-        with:
-          key: ci-${{ matrix.name }}
-
-      - name: Configure macOS SDKROOT
-        if: runner.os == 'macOS'
-        shell: bash
-        run: echo "SDKROOT=$(xcrun --show-sdk-path)" >> "$GITHUB_ENV"
-
-      - name: Clippy
-        run: cargo clippy --locked --workspace --all-targets -- -D warnings
-
-      - name: Build senate and senated
-        run: cargo build --locked -p senate -p senated --bin senate --bin senated
-
-      - name: Smoke-test CLI and daemon binaries (Unix)
-        if: runner.os != 'Windows'
+          key: ci-windows
+          save-if: false
+      - name: Build
+        run: cargo test --locked -p senate-machine --lib --no-run
+      - name: Probe
         shell: bash
         run: |
-          set -euo pipefail
-          ./target/debug/senate --version
-          ./target/debug/senated --version
-
-      - name: Smoke-test CLI and daemon binaries (Windows)
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          & .\target\debug\senate.exe --version
-          & .\target\debug\senated.exe --version
-          & .\scripts\test-install.ps1
-          & powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\test-install.ps1
-
-      - name: Test workspace
-        # Platform-specific integration suites are gated in-tree with `#![cfg(unix)]`,
-        # and live/hardware tests are marked `#[ignore]`. Four test threads, as docs/release.md
-        # gates a release: the hosted suites time real daemons and terminals,
-        # which an unbounded pool starves on a 2-vCPU runner.
-        run: cargo test --locked --workspace --no-fail-fast -- --test-threads=4
+          exe=$(cargo test --locked -p senate-machine --lib --no-run --message-format=json 2>/dev/null | grep -o '"executable":"[^"]*senate_machine[^"]*"' | tail -1 | sed 's/.*:"//;s/"$//;s/\\\\/\//g')
+          echo "$exe"
+          for load in 1 3; do
+            for mode in observe index index-held raw raw-held; do
+              for i in $(seq 1 $load); do
+                PROBE_MODE=$mode PROBE_SECS=40 "$exe" --ignored --exact context::tests::probe_concurrent_open --nocapture > out-$mode-$i.txt 2>&1 &
+              done
+              wait
+              echo "== $mode, $load at once"
+              cat out-$mode-*.txt | grep -E 'round|RESULT|file|panicked' | head -40
+              rm -f out-*.txt
+            done
+          done

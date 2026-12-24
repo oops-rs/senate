@@ -1693,3 +1693,77 @@ fn legacy_child_scope_rebuilds_before_cache_hit_or_resume() {
         assert_eq!(report(home, &s).requests.observed_requests, 0);
     }
 }
+
+/// Probe only: what a concurrent open of the index does on Windows.
+#[test]
+#[ignore = "probe"]
+fn probe_concurrent_open() {
+    use std::time::{Duration, Instant};
+    let mode = std::env::var("PROBE_MODE").unwrap_or_else(|_| "index".into());
+    let secs: u64 = std::env::var("PROBE_SECS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(20);
+    let (home, s, path) = fixture(Runtime::Codex);
+    let home = home.path();
+    append(&path, &[meta(), count(10, 2, 10, 2)]);
+    drop(Index::open_with_context(home, true).unwrap());
+    let db = home.join("history").join("raw.db");
+    let raw = |path: &Path| -> rusqlite::Result<Connection> {
+        let c = Connection::open(path)?;
+        c.busy_timeout(Duration::from_secs(2))?;
+        c.execute_batch("PRAGMA journal_mode=WAL; BEGIN IMMEDIATE; CREATE TABLE IF NOT EXISTS t(v); INSERT INTO t VALUES(1); COMMIT;")?;
+        Ok(c)
+    };
+    drop(raw(&db).unwrap());
+    let held = match mode.as_str() {
+        "index-held" => Some(Index::open_with_context(home, true).unwrap().0),
+        "raw-held" => Some(raw(&db).unwrap()),
+        _ => None,
+    };
+    let end = Instant::now() + Duration::from_secs(secs);
+    let (mut rounds, mut bad, mut slow) = (0u32, 0u32, Duration::ZERO);
+    while Instant::now() < end {
+        rounds += 1;
+        let barrier = std::sync::Barrier::new(4);
+        let results: Vec<_> = std::thread::scope(|scope| {
+            let all: Vec<_> = (0..4)
+                .map(|_| {
+                    scope.spawn(|| {
+                        barrier.wait();
+                        let t = Instant::now();
+                        let r = match mode.as_str() {
+                            "observe" => observe_session(home, &s, opts(), || false).map(drop),
+                            "raw" | "raw-held" => raw(&db).map(drop).map_err(Into::into),
+                            _ => Index::open_with_context(home, true).map(drop),
+                        };
+                        (t.elapsed(), r)
+                    })
+                })
+                .collect();
+            all.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        for (t, r) in results {
+            slow = slow.max(t);
+            if let Err(e) = r {
+                bad += 1;
+                let code = match e.downcast_ref::<rusqlite::Error>() {
+                    Some(rusqlite::Error::SqliteFailure(f, _)) => f.extended_code,
+                    _ => -1,
+                };
+                eprintln!("{mode} round {rounds} after {t:?} code {code}: {e:#}");
+            }
+        }
+        if bad > 0 && bad <= 12 {
+            for f in fs::read_dir(home.join("history")).unwrap().flatten() {
+                eprintln!(
+                    "  file {:?} {:?}",
+                    f.file_name(),
+                    f.metadata().map(|m| m.len())
+                );
+            }
+        }
+    }
+    drop(held);
+    eprintln!("RESULT {mode} rounds {rounds} failures {bad} slowest {slow:?}");
+}
