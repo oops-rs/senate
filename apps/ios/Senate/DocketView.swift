@@ -84,8 +84,15 @@ struct DeskItemDetail: View {
                     .foregroundStyle(.secondary)
             }
         }
+        if actions.contains(.forwardForTask) {
+            Section {
+                decide(String(localized: "Approve for This Task"), .forwardForTask)
+            } footer: {
+                Text(String(localized: "Both committees can work together directly until this task ends. Merging, releasing and deploying still ask you."))
+            }
+        }
         if actions.contains(.forward) || actions.contains(.forwardAndAuthorize) {
-            Section(String(localized: "Forward")) {
+            Section(String(localized: "Only This Once")) {
                 if actions.contains(.forward) {
                     decide(String(localized: "Forward"), .forward)
                 }

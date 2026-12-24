@@ -795,12 +795,32 @@ impl Shared {
             tokio::task::spawn_blocking(move || crate::joint::omitted_dependents(&dirs, &members))
                 .await
                 .unwrap_or_default();
-        let command = crate::joint::command(&mandate);
+        let with: Vec<&CommitteeId> = mandate
+            .committees
+            .iter()
+            .filter(|c| **c != committee)
+            .collect();
+        let list = with
+            .iter()
+            .map(|c| c.as_str())
+            .collect::<Vec<_>>()
+            .join(", ");
         let goal = mandate.goal.as_deref().map_or_else(String::new, |goal| {
             self.locale
-                .pick(format!("目标：{goal}\n"), format!("Goal: {goal}\n"))
+                .pick(format!("\n目标：{goal}"), format!("\nGoal: {goal}"))
         });
-        let mut body = self.locale.pick(format!("提议设立联席委员会。请 Speaker 本人审阅并确认。\n{goal}{command}\n\n{reason}"),format!("Proposed joint committee. The human Speaker can confirm with\n{goal}{command}\n\n{reason}"));
+        let mut body = self.locale.pick(
+            format!("请求在任务结束前与 {list} 直接往来。{goal}\n\n{reason}"),
+            format!("Asks to work directly with {list} until this task ends.{goal}\n\n{reason}"),
+        );
+        // A name asks for one that outlasts a task: the person opens it.
+        if mandate.name.as_str() != crate::joint::TASK {
+            let command = crate::joint::command(&mandate);
+            body.push_str(&self.locale.pick(
+                format!("\n\n如需长期授权，请 Speaker 本人运行：\n{command}"),
+                format!("\n\nFor a standing mandate instead, the human Speaker can run\n{command}"),
+            ));
+        }
         let warning = crate::joint::dependents_warning(&dependents, self.locale);
         if !warning.is_empty() {
             body.push_str("\n\n");
@@ -814,7 +834,8 @@ impl Shared {
                     Address::senator(&session.agent),
                     body,
                 )
-                .to(Address::Speaker),
+                .to(Address::Speaker)
+                .with_meta(super::task_joint::PROPOSAL, serde_json::json!(with)),
             )
             .await?;
         Ok(crate::joint::Proposed { posted, dependents })

@@ -2201,13 +2201,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Forward & Authorize"
+            "value": "Approve Once"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "转发并授权执行"
+            "value": "只批准这一次"
           }
         }
       }
@@ -22034,7 +22034,7 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Authorize, refuse or decide; nothing is granted until you act. Desk item: Forward & Authorize. Proposal: Approve. Escalation: open the thread to answer. A request the Speaker held: senate thread authorize <thread> in Terminal."
+            "value": "Authorize, refuse or decide; nothing is granted until you act. Desk item: Approve for This Task. Proposal: Approve. Escalation: open the thread to answer. A request the Speaker held: senate thread authorize <thread> in Terminal."
           }
         },
         "zh-Hans": {
@@ -22330,6 +22330,40 @@
           "stringUnit": {
             "state": "translated",
             "value": "不批准也不驳回，直接收起"
+          }
+        }
+      }
+    },
+    "desk.forward_task_title": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Approve for This Task"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "批准，到任务结束"
+          }
+        }
+      }
+    },
+    "desk.forward_task_help": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Approve it and let both committees work together directly until this task ends. Merging, releasing and deploying still ask you."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "批准，并让双方在任务结束前直接往来。合并、发版和部署仍会询问你。"
           }
         }
       }

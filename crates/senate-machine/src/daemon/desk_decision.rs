@@ -164,6 +164,9 @@ impl Shared {
                 Err(why) => (Vec::new(), Some(why)),
                 Ok(()) => {
                     let mut actions = Vec::new();
+                    if worker.is_none() && super::task_joint::proposed(&item).is_some() {
+                        actions.push(DeskAction::ForwardForTask);
+                    }
                     if destination.is_ok() {
                         // Only the person opens a mandate.
                         if worker.is_none() {
@@ -179,11 +182,19 @@ impl Shared {
                 }
             },
         };
+        let item_for_names = item.clone();
         Ok(DeskItemDetail {
             origin: origin_name(&item),
             item,
             events,
-            destination: destination.ok().map(|target| target.name()),
+            destination: destination.ok().map(|target| target.name()).or_else(|| {
+                super::task_joint::proposed(&item_for_names).map(|with| {
+                    with.iter()
+                        .map(CommitteeId::as_str)
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                })
+            }),
             blocked,
             actions,
             waits_on,
@@ -324,6 +335,9 @@ impl Shared {
                             _ => false,
                         }
                 }
+                (DeskDecision::ForwardForTask, Some(DeskOutcome::Answered { .. })) => {
+                    super::task_joint::proposed(&item).is_some()
+                }
                 (DeskDecision::Refuse { reason }, Some(DeskOutcome::Refused { .. })) => {
                     existing.body == reason.trim()
                 }
@@ -385,6 +399,33 @@ impl Shared {
                     .with_id(id.clone()),
             )
         };
+        if matches!(decision, DeskDecision::ForwardForTask)
+            && let Some(with) = super::task_joint::proposed(&item)
+        {
+            if worker.is_some() {
+                return Err(self.desk_no_authority());
+            }
+            self.open_task_joint(&item, &with).await?;
+            let list = with
+                .iter()
+                .map(CommitteeId::as_str)
+                .collect::<Vec<_>>()
+                .join(", ");
+            let body = self.locale.pick(
+                format!("已批准：任务结束前可与 {list} 直接往来。关闭此 thread 即结束。合并、发版和部署仍须本人确认。"),
+                format!("Approved: until this task ends, you can work with {list} directly. Closing this thread ends it. Merging, releasing and deploying still need the person."),
+            );
+            let posted = self
+                .post(source(Kind::Answer, body).with_meta(
+                    meta::DESK_OUTCOME,
+                    serde_json::json!({"kind": "answered", "by": me.person, "committee": committee, "seq": 0}),
+                ))
+                .await?;
+            return Ok(DeskOutcome::Answered {
+                committee,
+                seq: posted.seq,
+            });
+        }
         match decision {
             DeskDecision::Answer { body } => {
                 self.desk_answerable(&on_desk)
@@ -472,7 +513,8 @@ impl Shared {
                 };
                 let target = self.desk_destination(&item).await?;
                 if for_task {
-                    self.open_task_joint(&item, &target.committee).await?;
+                    self.open_task_joint(&item, std::slice::from_ref(&target.committee))
+                        .await?;
                 }
                 let (_, _, outcome) = self
                     .desk_forward(

@@ -66,6 +66,9 @@ pub fn mandate(
     Ok(mandate)
 }
 
+/// The name of a proposal that gives none: a mandate for one task.
+pub const TASK: &str = "task";
+
 pub(crate) fn command(mandate: &JointMandate) -> String {
     let committees = mandate
         .committees

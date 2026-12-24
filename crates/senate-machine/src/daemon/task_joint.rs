@@ -5,6 +5,9 @@
 //! the item (`task-191-ibot`), and delivers the item. What the two send each
 //! other afterwards goes there directly. The mandate ends when the item's
 //! thread is closed, or when nothing was said under it for [`QUIET`].
+//!
+//! A chair can ask for one ahead of its first request ([`PROPOSAL`]). The
+//! person approves that the same way.
 
 use std::collections::BTreeSet;
 
@@ -17,6 +20,9 @@ use senate_core::{Handoff, HandoffBasis, StatusPayload, StatusState};
 use super::*;
 
 const PREFIX: &str = "task-";
+/// On a chair's question to the Speaker: the committees it asks to work with
+/// directly for one task. It grants nothing until the person approves it.
+pub(super) const PROPOSAL: &str = "task_joint_with";
 /// A task nobody closed keeps its mandate no longer than this after the last
 /// word under it.
 const QUIET: chrono::Duration = chrono::Duration::days(7);
@@ -39,6 +45,16 @@ fn task(mandate: &JointMandate) -> Option<(CommitteeId, Seq)> {
     let seq = mandate.name.as_str().strip_prefix(PREFIX)?;
     let seq = Seq(seq.split_once('-')?.0.parse().ok()?);
     (name(committee, seq).ok()? == mandate.name).then(|| (committee.clone(), seq))
+}
+
+/// The committees a chair asks to work with, when `item` is such a question.
+/// Its own committee is not among them.
+pub(super) fn proposed(item: &Event) -> Option<Vec<CommitteeId>> {
+    if item.kind != Kind::Question || item.thread.is_some() {
+        return None;
+    }
+    let with: Vec<CommitteeId> = serde_json::from_value(item.meta.get(PROPOSAL)?.clone()).ok()?;
+    (!with.is_empty() && !with.contains(&item.committee)).then_some(with)
 }
 
 /// What the asker's log says of one task mandate, read up to `read`. Every
@@ -86,12 +102,12 @@ impl Progress {
 }
 
 impl Shared {
-    /// Open the mandate for `item`'s task with `target`. Opening it again
+    /// Open the mandate for `item`'s task with `targets`. Opening it again
     /// for the same item finds the one already open.
     pub(super) async fn open_task_joint(
         &self,
         item: &Event,
-        target: &CommitteeId,
+        targets: &[CommitteeId],
     ) -> Result<CommitteeId, IpcError> {
         let summary: String = senate_core::task::summarize_line(&item.body)
             .chars()
@@ -100,7 +116,10 @@ impl Shared {
             .collect();
         let mandate = JointMandate {
             name: name(&item.committee, item.seq)?,
-            committees: vec![item.committee.clone(), target.clone()],
+            committees: std::iter::once(&item.committee)
+                .chain(targets)
+                .cloned()
+                .collect(),
             participants: JointParticipants::AllMembers,
             scope: JointScope::Execute,
             ttl_secs: None,

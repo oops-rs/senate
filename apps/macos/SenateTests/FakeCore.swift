@@ -90,7 +90,7 @@ nonisolated final class FakeCore: AppCoreProtocol, @unchecked Sendable {
         let actions: [DeskAction] = switch seq {
         case 62: []
         case 63: [.answer, .close]
-        default: [.forwardAndAuthorize, .forward, .refuse, .answer, .close]
+        default: [.forwardForTask, .forwardAndAuthorize, .forward, .refuse, .answer, .close]
         }
         return DeskItemView(eventId: "source-item", item: item, thread: thread, origin: nil,
                             destination: seq == 63 ? nil : "payments::senator::ledger",
@@ -101,6 +101,7 @@ nonisolated final class FakeCore: AppCoreProtocol, @unchecked Sendable {
     func deskDecide(committee: String, seq: UInt64, itemId: String, id: String, decision: DeskChoice, userVerified: Bool) async throws -> DeskOutcomeView {
         let word: String = switch decision {
         case .forward: "forward"
+        case .forwardForTask: "forward-for-task"
         case .forwardAndAuthorize: "forward-and-authorize"
         case let .refuse(reason): reason
         case .answer: "answer"
@@ -108,7 +109,7 @@ nonisolated final class FakeCore: AppCoreProtocol, @unchecked Sendable {
         }
         try record("desk-decide \(committee) \(seq) \(id) \(word)")
         let kind: DeskOutcomeKind = switch decision {
-        case .forward, .forwardAndAuthorize: .delivered
+        case .forward, .forwardForTask, .forwardAndAuthorize: .delivered
         case .refuse: .refused
         case .answer: .answered
         case .close: .closed

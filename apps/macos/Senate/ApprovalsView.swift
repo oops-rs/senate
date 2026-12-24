@@ -73,6 +73,7 @@ struct TerminalPromptCard: View {
 /// Menu bar bridge for the active `DeskEntryDetail`'s toolbar actions.
 @MainActor
 struct DeskCommandBridge {
+    var forwardForTask: (() -> Void)?
     var forwardAndAuthorize: (() -> Void)?
     var forwardOnly: (() -> Void)?
     var refuse: (() -> Void)?
@@ -301,13 +302,23 @@ struct DeskEntryDetail: View {
         .sharedBackgroundVisibility(.hidden)
         ToolbarSpacer(.flexible)
         if let detail, outcome == nil, actionError == nil,
-           detail.actions.contains(.forwardAndAuthorize) || detail.actions.contains(.forward) || detail.actions.contains(.refuse) {
+           !Set(detail.actions).isDisjoint(with: [.forwardForTask, .forwardAndAuthorize, .forward, .refuse]) {
             ToolbarItemGroup(placement: .primaryAction) {
+                if detail.actions.contains(.forwardForTask) {
+                Button { Task { await submit(.forwardForTask) } } label: {
+                    Label(L("desk.forward_task_title"), systemImage: "checkmark.seal.fill")
+                }
+                .labelStyle(.titleAndIcon)
+                .buttonStyle(.borderedProminent)
+                .accessibilityIdentifier("desk-forward-task")
+                .help(L("desk.forward_task_help"))
+                .disabled(busy || !store.state.online)
+                }
                 if detail.actions.contains(.forwardAndAuthorize) {
                 Button { Task { await submit(.forwardAndAuthorize(note: nil)) } } label: {
-                    Label(L("desk.forward_authorize_title"), systemImage: "checkmark.seal.fill")
+                    Label(L("desk.forward_authorize_title"), systemImage: "checkmark.seal")
                 }
-                .buttonStyle(.borderedProminent)
+                .buttonStyle(.bordered)
                 .accessibilityIdentifier("desk-forward-authorize")
                 .help(L("desk.forward_authorize_title"))
                 .disabled(busy || !store.state.online)
@@ -388,6 +399,8 @@ struct DeskEntryDetail: View {
         }
         let actions = detail.actions
         store.deskCommands = DeskCommandBridge(
+            forwardForTask: actions.contains(.forwardForTask)
+                ? { Task { await submit(.forwardForTask) } } : nil,
             forwardAndAuthorize: actions.contains(.forwardAndAuthorize)
                 ? { Task { await submit(.forwardAndAuthorize(note: nil)) } } : nil,
             forwardOnly: actions.contains(.forward)

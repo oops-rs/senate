@@ -1203,19 +1203,19 @@ final class CoreStore {
     }
 
     /// One-step confirm/refuse for a desk item from the Inspector context menu.
-    func quickDecideDesk(_ entry: DocketEntry, authorize: Bool) async {
+    enum QuickDesk { case task, once, refuse }
+
+    func quickDecideDesk(_ entry: DocketEntry, _ quick: QuickDesk) async {
         await run("desk:\(entry.committee):\(entry.seq)") { core in
             let detail = try await core.deskItem(committee: entry.committee, seq: entry.seq)
             let actionId = core.newDeskActionId()
-            let choice: DeskChoice
-            if authorize {
-                if detail.actions.contains(.forwardAndAuthorize) {
-                    choice = .forwardAndAuthorize(note: nil)
-                } else {
-                    choice = .forward
-                }
-            } else {
-                choice = .refuse(reason: L("desk.refuse_title"))
+            // What the item allows, never more: a question is only forwarded.
+            let once: DeskChoice = detail.actions.contains(.forwardAndAuthorize)
+                ? .forwardAndAuthorize(note: nil) : .forward
+            let choice: DeskChoice = switch quick {
+            case .task: detail.actions.contains(.forwardForTask) ? .forwardForTask : once
+            case .once: once
+            case .refuse: .refuse(reason: L("desk.refuse_title"))
             }
             _ = try await core.deskDecide(
                 committee: entry.committee,

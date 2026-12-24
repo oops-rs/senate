@@ -365,6 +365,8 @@ struct SenateCommands: Commands {
             .disabled(threadRow == nil || threadArchived || threadBusy || !online)
             Divider()
             let desk = store?.deskCommands
+            Button(L("desk.forward_task_title")) { desk?.forwardForTask?() }
+                .disabled(desk?.forwardForTask == nil || !online)
             Button(L("desk.forward_authorize_title")) { desk?.forwardAndAuthorize?() }
                 .disabled(desk?.forwardAndAuthorize == nil || !online)
             Button(L("desk.forward_only_title")) { desk?.forwardOnly?() }

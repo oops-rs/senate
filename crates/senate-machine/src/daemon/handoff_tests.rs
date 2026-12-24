@@ -1453,3 +1453,114 @@ async fn one_approval_covers_a_task_until_it_ends() {
     assert!(open().await.is_empty());
     server.shutdown().await.unwrap();
 }
+
+/// A chair asks ahead of its first request. The person approves it with the
+/// same decision, and closing the chair's thread ends it. A note held at the
+/// desk can be sent on too.
+#[tokio::test]
+async fn a_chair_asks_for_a_task_mandate_and_a_held_note_is_forwarded() {
+    let dir = tempfile::tempdir().unwrap();
+    let (server, mut front) = rig(dir.path(), Arc::default()).await;
+    front.user_presence_auth = false;
+    chairs(&front, dir.path()).await;
+    let s = front.primary();
+    let decide = async |seq: Seq, decision| {
+        let item = s.fetch_event(&here(), seq).await.unwrap();
+        s.on_desk_decide(here(), seq, item.id, EventId::new(), decision, None)
+            .await
+            .unwrap()
+    };
+    let propose = |who: &str, committees| {
+        s.dispatch(Request::Joint(ipc::JointRequest::Propose {
+            session: caller(who),
+            mandate: senate_core::joint::JointMandate {
+                name: crate::joint::TASK.parse().unwrap(),
+                committees,
+                scope: Default::default(),
+                participants: Default::default(),
+                ttl_secs: None,
+                goal: Some("Ship file messages".into()),
+            },
+            reason: "The interface needs both sides.".into(),
+        }))
+    };
+    assert!(!propose("worker", vec![here(), there()]).await.ok);
+
+    // A note to the other chair goes straight there. One to a member waits.
+    s.api
+        .heartbeat(
+            &there(),
+            &senate_core::api::Heartbeat {
+                dir: None,
+                branch: None,
+                hosted: None,
+                paused: false,
+                agent: seat("worker"),
+                sessions: 1,
+                cursor: Seq::ZERO,
+                left: false,
+            },
+        )
+        .await
+        .unwrap();
+    let mut note = ask("note");
+    note.kind = ipc::SayKind::Note;
+    note.id = None;
+    note.at = Some("web::senator::worker".parse().unwrap());
+    let held = s.on_send(&caller("lead"), note).await.unwrap().posted;
+    let detail = s.on_desk_item(here(), held.seq, None).await.unwrap();
+    assert!(
+        detail.actions.contains(&ipc::DeskAction::Forward),
+        "{detail:?}"
+    );
+    assert!(
+        !detail
+            .actions
+            .contains(&ipc::DeskAction::ForwardAndAuthorize)
+    );
+    let sent = decide(held.seq, ipc::DeskDecision::Forward).await;
+    let ipc::DeskOutcome::Delivered { committee, seq, .. } = sent else {
+        panic!("{sent:?}")
+    };
+    let delivered = s.fetch_event(&committee, seq).await.unwrap();
+    assert_eq!(
+        (delivered.kind, delivered.body.as_str()),
+        (Kind::Note, "please check")
+    );
+
+    let reply = propose("lead", vec![here(), there()]).await;
+    assert!(reply.ok, "{:?}", reply.error);
+    let asked: crate::joint::Proposed = serde_json::from_value(reply.result.unwrap()).unwrap();
+    let root = asked.posted.seq;
+    assert!(
+        s.api.joints().await.unwrap().is_empty(),
+        "asking grants nothing"
+    );
+    let detail = s.on_desk_item(here(), root, None).await.unwrap();
+    assert_eq!(detail.actions[0], ipc::DeskAction::ForwardForTask);
+    assert_eq!(detail.destination.as_deref(), Some("web"));
+    assert!(!detail.item.body.contains("senate committee joint open"));
+    let done = decide(root, ipc::DeskDecision::ForwardForTask).await;
+    assert!(
+        matches!(done, ipc::DeskOutcome::Answered { .. }),
+        "{done:?}"
+    );
+    let work = s.on_send(&caller("lead"), ask("work")).await.unwrap();
+    assert!(work.posted.handoff.unwrap().delivered);
+    let closed = s
+        .dispatch(Request::Task {
+            session: caller("lead"),
+            thread: root,
+            status: StatusPayload::new(StatusState::Archived),
+            id: None,
+            committee: None,
+            agent: None,
+            as_person: false,
+        })
+        .await;
+    assert!(closed.ok, "{:?}", closed.error);
+    s.end_task_joints(chrono::Utc::now()).await.unwrap();
+    let after = s.on_send(&caller("lead"), ask("after")).await.unwrap();
+    assert!(after.posted.handoff.is_none());
+    server.shutdown().await.unwrap();
+}

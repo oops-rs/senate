@@ -124,7 +124,7 @@ const SECRETARY_COVER: &str = "As an away agent's secretary, answer a question (
 
 const SECRETARY: &str = "Inspect secretaries for this session's agent (`action`: `list`; `add` and `remove` require the person's local `senate secretary` command). A secretary covers away questions via `secretary_cover`.";
 
-const JOINT: &str = "Standing cross-committee mandates. Actions: `list` (any seat: inspect active mandates covering your committee) or `propose` (committee chair only: propose a mandate with `name`, `committees` including yours, `reason`, optional `goal`/`scope`/`participants`/`ttl`; only a human can activate it). See `senate://guide/joint`.";
+const JOINT: &str = "Standing cross-committee mandates. Actions: `list` (any seat: inspect active mandates covering your committee) or `propose` (committee chair only: ask to work directly with other `committees` (list yours too) until one task ends, with `reason` and an optional one-line `goal`; the person approves once, and closing the proposal's thread ends it. A request to another committee asks for the same by itself, so propose only when you know ahead that the work crosses committees. `name`/`scope`/`participants`/`ttl` describe a longer-standing mandate the person opens by command). It never authorizes a merge, release or deployment. See `senate://guide/joint`.";
 
 const CONFERENCE: &str = "Asynchronous cross-committee conference rooms (`conf-<ulid>`). Actions: `convene` (`topic`, `seats`, `idempotency_key` with random component, repeat only with identical key and parameters on unknown outcome, optional `profile`/`origin`/`linked_threads`/`sla_secs`/`deadline`), `rsvp` (`id`, `response`: `attend` or `delegate` with `senator`/`brief`/`ephemeral`), `signoff` (`id`, `stance`: `approve`/`concern`/`abstain`, `note`, `target`), `escalate_overdue` (`id`), `post` (`id`, `body`, optional `to`: seated agents named there are notified, a bounded number of times per round, and the reply lists them as `addressed` or `held`), `read` (optional `id`; omit to list; `after` returns only events after that seq, with the floor and sign-offs, and `next_after` for the next read), `adjourn` (`id`, `summary`, optional `decisions`/`action_items`/`record_decision`/`decision_summary`). Only participants read posts. Origin and invited committees see room metadata subject to privacy. Other sessions can only read published outcomes by ID. For a chair delegating its seat, spawn a dedicated session in the chair’s project cwd with the conference profile or local [conference].profile, then RSVP as delegate with ephemeral=true and a concise brief. Adjournment closes the dedicated session. See `senate://guide/conferences`.";
 
@@ -899,7 +899,7 @@ pub struct SecretaryParams {
 pub struct JointParams {
     /// `list` (any seat) or `propose` (committee chair only).
     pub action: String,
-    /// Mandate name (`propose`).
+    /// Name of a longer-standing mandate (`propose`). Leave it out for one task.
     #[serde(default)]
     pub name: Option<String>,
     /// Participating committees including your own (`propose`).
@@ -4332,7 +4332,7 @@ impl SenateMcp {
                     .join("\n"))
             }
             "propose" => {
-                let raw_name = p.name.ok_or("`name` is required for `propose`")?;
+                let raw_name = p.name.unwrap_or_else(|| crate::joint::TASK.to_owned());
                 let raw_committees = p
                     .committees
                     .ok_or("`committees` is required for `propose`")?;

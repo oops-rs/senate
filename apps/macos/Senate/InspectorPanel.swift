@@ -1758,13 +1758,19 @@ private struct NeedsYouRow: View {
                 InboxThreadContextMenu(store: store, thread: thread)
             } else if let docket {
                 Button {
-                    Task { await store.quickDecideDesk(docket, authorize: true) }
+                    Task { await store.quickDecideDesk(docket, .task) }
+                } label: {
+                    Label(L("desk.forward_task_title"), systemImage: "checkmark.seal.fill")
+                }
+                .disabled(disabled)
+                Button {
+                    Task { await store.quickDecideDesk(docket, .once) }
                 } label: {
                     Label(L("desk.forward_authorize_title"), systemImage: "checkmark.seal.fill")
                 }
                 .disabled(disabled)
                 Button(role: .destructive) {
-                    Task { await store.quickDecideDesk(docket, authorize: false) }
+                    Task { await store.quickDecideDesk(docket, .refuse) }
                 } label: {
                     Label(L("desk.refuse_title"), systemImage: "xmark.circle")
                 }

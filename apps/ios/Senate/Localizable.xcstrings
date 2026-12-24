@@ -2678,6 +2678,36 @@
         }
       }
     },
+    "Approve for This Task" : {
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "批准，到任务结束"
+          }
+        }
+      }
+    },
+    "Only This Once" : {
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "只这一次"
+          }
+        }
+      }
+    },
+    "Both committees can work together directly until this task ends. Merging, releasing and deploying still ask you." : {
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "双方在任务结束前可直接往来。合并、发版和部署仍会询问你。"
+          }
+        }
+      }
+    },
     "Inbox" : {
       "localizations" : {
         "zh-Hans" : {
