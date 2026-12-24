@@ -115,6 +115,19 @@ impl Record {
     }
 }
 
+/// Why an appointment call is refused, for the person or agent reading it.
+enum Why {
+    NoSpeaker,
+    /// Who the Speaker is.
+    Speaker(String),
+    /// An agent's session asked for what only a person decides.
+    Agent,
+    NotYours,
+    Session,
+    NoRequest,
+    OwnRequest,
+}
+
 impl dyn AppointmentGrant + '_ {
     async fn authority(
         &self,
@@ -125,18 +138,20 @@ impl dyn AppointmentGrant + '_ {
         let office = me
             .office
             .as_ref()
-            .ok_or_else(|| shared.appointment_denied())?;
-        if !me.person_kind.is_person()
-            || me.person != shared.config.person
-            // A person seated in the parent Senate presides here too, as
-            // SINS decides it. An agent of another Senate does not.
-            || office.desk_owner().is_none()
-            || me.epoch.is_empty()
-            || senator.is_some_and(|s| !me.agents.contains(s))
-        {
+            .ok_or_else(|| shared.appointment_refused(&Why::NoSpeaker))?;
+        // A person seated in the parent Senate presides here too, as SINS
+        // decides it. An agent of another Senate does not.
+        if office.desk_owner().is_none() {
+            return Err(shared.appointment_refused(&Why::Speaker(office.speaker.to_string())));
+        }
+        if senator.is_some_and(|s| !me.agents.contains(s)) {
+            return Err(shared.appointment_refused(&Why::NotYours));
+        }
+        if !me.person_kind.is_person() || me.person != shared.config.person || me.epoch.is_empty() {
             return Err(shared.appointment_denied());
         }
-        let speaker = desk_decision::actor(&me).ok_or_else(|| shared.appointment_denied())?;
+        let speaker = desk_decision::actor(&me)
+            .ok_or_else(|| shared.appointment_refused(&Why::Speaker(office.speaker.to_string())))?;
         let held = me
             .committees
             .iter()
@@ -310,7 +325,7 @@ impl Front {
             .try_with(|o| *o)
             .unwrap_or("");
         if !matches!(origin, "app" | "person-terminal") {
-            return Reply::err(shared.appointment_denied());
+            return Reply::err(shared.appointment_refused(&Why::Agent));
         }
         self.person_appointment(decision, self.user_presence_auth, shared.machines.local())
             .await
@@ -362,6 +377,43 @@ impl Front {
 }
 
 impl Shared {
+    /// [`Self::appointment_denied`] when it is known what is wrong, with what
+    /// to do about it.
+    fn appointment_refused(&self, why: &Why) -> IpcError {
+        let l = self.locale;
+        let message = match why {
+            Why::NoSpeaker => l.pick(
+                "这个 Senate 没有议长，无人能决定任命。请在 senate.toml 的 [local] 中设置 speaker。".into(),
+                "This Senate has no Speaker, so nobody can decide appointments. Set speaker under [local] in senate.toml.".into(),
+            ),
+            Why::Speaker(who) => l.pick(
+                format!("只有议长 {who} 能决定任命。"),
+                format!("Only the Speaker, {who}, can decide appointments."),
+            ),
+            Why::Agent => l.pick(
+                "这条命令来自代理的会话，代理不能决定任命。请在 Senate 应用中处理，或在代理之外的终端里运行。".into(),
+                "This came from an agent's session, and an agent cannot decide appointments. Use the Senate app, or a terminal outside any agent.".into(),
+            ),
+            Why::NotYours => l.pick(
+                "这个 Senate 还不认识此会话的代理。请先在该会话里发一条消息，然后重试。".into(),
+                "This Senate does not know this session's agent yet. Send a prompt in that session, then try again.".into(),
+            ),
+            Why::Session => l.pick(
+                "申请的会话已结束或已重启。请在当前会话里重新申请。".into(),
+                "The session that asked has ended or restarted. Ask again from the current one.".into(),
+            ),
+            Why::NoRequest => l.pick(
+                "没有这个任命申请，或它不属于你。用 `senate appointment list` 查看待处理的申请。".into(),
+                "There is no such appointment request, or it is not yours. `senate appointment list` shows the open ones.".into(),
+            ),
+            Why::OwnRequest => l.pick(
+                "会话不能批准自己的申请。".into(),
+                "A session cannot decide its own request.".into(),
+            ),
+        };
+        IpcError::new(codes::NOT_PRESIDING, message)
+    }
+
     fn appointment_denied(&self) -> IpcError {
         IpcError::new(codes::NOT_PRESIDING,self.locale.pick(
             "无法核实此会话或任命权限。只有当前 Speaker 能答复。",
@@ -457,7 +509,7 @@ impl Shared {
             return Reply::err(unavailable(self.locale));
         }
         let Some((device, _)) = self.machines.appointment_connection(node) else {
-            return Reply::err(self.appointment_denied());
+            return Reply::err(self.offline_appointment());
         };
         let gate = lock(&self.appointments.nodes)
             .entry(node.to_owned())
@@ -466,7 +518,7 @@ impl Shared {
         let one = gate.lock().await;
         let probe = match self.probe_appointment(node, Some(&device), &id).await {
             Ok(Some(p)) if p.live && p.incarnation == incarnation => p,
-            Ok(_) => return Reply::err(self.appointment_denied()),
+            Ok(_) => return Reply::err(self.appointment_refused(&Why::Session)),
             Err(e) => return Reply::err(e),
         };
         drop(one);
@@ -516,7 +568,7 @@ impl Shared {
     fn record(&self, id: &EventId) -> Result<Record, IpcError> {
         self.store
             .appointment(id)?
-            .ok_or_else(|| self.appointment_denied())
+            .ok_or_else(|| self.appointment_refused(&Why::NoRequest))
     }
 
     async fn refresh_card(&self, r: &mut Record, probes: &Probes) -> Result<(), IpcError> {
@@ -601,7 +653,7 @@ impl Shared {
                 let mut r = self.record(&id)?;
                 if !matches!(caller, Caller::Session(ref who) if r.requester.as_ref().is_some_and(|old|who.same_session(old)))
                 {
-                    return Err(self.appointment_denied());
+                    return Err(self.appointment_refused(&Why::NoRequest));
                 }
                 self.refresh_card(&mut r, &probes).await?;
                 return Ok(vec![r.display(self.locale)]);
@@ -613,7 +665,7 @@ impl Shared {
         let facts = grant.authority(self, None).await?;
         let actor = facts
             .actor(&caller)
-            .ok_or_else(|| self.appointment_denied())?;
+            .ok_or_else(|| self.appointment_refused(&facts.not_the_speaker(&caller)))?;
         let id = match &decision {
             Decision::Overview | Decision::ReviewRules => return Err(self.appointment_denied()),
             Decision::ReviewRemoval { senator, committee } => {
@@ -641,7 +693,7 @@ impl Shared {
         if let Caller::Session(s) = &caller
             && s.senator == r.card.senator
         {
-            return Err(self.appointment_denied());
+            return Err(self.appointment_refused(&Why::OwnRequest));
         }
         if matches!(decision, Decision::AllowRetry { .. })
             && r.card.state == State::Refused
@@ -1130,6 +1182,13 @@ impl Authority {
                 _ => true,
             }
     }
+    fn not_the_speaker(&self, caller: &Caller) -> Why {
+        match caller {
+            Caller::Session(_) if !self.agent_speaker => Why::Agent,
+            _ => Why::Speaker(self.speaker.to_string()),
+        }
+    }
+
     fn actor(&self, caller: &Caller) -> Option<Actor> {
         let speaker = self.speaker.clone();
         match caller {

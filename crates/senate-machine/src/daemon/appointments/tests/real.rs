@@ -49,6 +49,17 @@ async fn device(front: &Arc<Front>, origin: &'static str, decision: Decision) ->
             .await,
     )
 }
+async fn device_error(front: &Arc<Front>, decision: Decision) -> String {
+    approval_guard::VERIFIED_ORIGIN
+        .scope(
+            "person-terminal",
+            front.dispatch_authorized(Request::AppointmentDesk { decision }),
+        )
+        .await
+        .error
+        .unwrap()
+        .message
+}
 async fn heartbeat(s: &Shared, cs: &[&str]) {
     worker_presence(s, cs, false).await
 }
@@ -613,12 +624,19 @@ async fn a_person_seated_in_the_parent_senate_decides_appointments() {
         device(&front, "person-terminal", Decision::List).await.id,
         card.id
     );
-    // The session that asked cannot decide.
+    // The session that asked cannot decide, and it is told why.
+    let refused = s
+        .appointment_call(worker.clone(), answer(&card, true))
+        .await
+        .error
+        .unwrap();
+    assert_eq!(refused.code, codes::NOT_PRESIDING);
     assert!(
-        !s.appointment_call(worker.clone(), answer(&card, true))
-            .await
-            .ok
+        refused.message.contains("a terminal outside any agent"),
+        "{refused:?}"
     );
+    let missing = device_error(&front, Decision::Show { id: EventId::new() }).await;
+    assert!(missing.contains("no such appointment request"), "{missing}");
     let done = device(&front, "person-terminal", approve(&card)).await;
     assert_eq!(done.state, State::Applied, "{done:?}");
     assert!(matches!(done.decided_by, Some(Actor::Person { .. })));

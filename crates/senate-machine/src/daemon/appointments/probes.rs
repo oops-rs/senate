@@ -50,7 +50,7 @@ impl Probes {
     pub(super) fn live(&self, shared: &Shared, who: &Identity) -> Result<Probe, IpcError> {
         self.lookup(shared, who)?
             .filter(|s| s.live && s.incarnation == who.incarnation && s.senator == who.senator)
-            .ok_or_else(|| shared.appointment_denied())
+            .ok_or_else(|| shared.appointment_refused(&Why::Session))
     }
 }
 
