@@ -1320,6 +1320,18 @@ mod direct_tests {
         keys(&mut view, b"\x03");
         keys(&mut view, b"\x1b[<0;4;22M\x1b[<0;4;22m");
         assert!(view.secretary.direct());
+        // The hint is dim until something is typed.
+        let typed_at = |view: &Viewer, text: &str| {
+            let painted = super::super::tests::shows(24, 90, &view.paint(24, 90));
+            let cell = painted.screen().cell(21, 3).unwrap();
+            assert!(text.starts_with(cell.contents()), "{cell:?}");
+            cell.dim()
+        };
+        assert!(typed_at(&view, "Message or /command"));
+        keys(&mut view, b"x");
+        assert!(!typed_at(&view, "x"));
+        keys(&mut view, b"\x7f");
+        assert!(typed_at(&view, "Message or /command"));
         keys(&mut view, b"\x1b");
         keys(&mut view, b"/model foo\r");
         view.secretary.receive(Locale::En).await;

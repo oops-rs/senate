@@ -6,6 +6,8 @@ pub(in super::super) struct Dock {
     area: Rect,
     title: String,
     lines: Vec<String>,
+    /// The line says what can be typed; nothing is.
+    hint: bool,
     cursor: Option<(u16, u16)>,
 }
 
@@ -98,6 +100,7 @@ impl Secretary {
             area,
             title,
             lines,
+            hint: draft.is_empty(),
             cursor,
         })
     }
@@ -121,7 +124,7 @@ impl Dock {
         for (i, line) in self.lines.iter().enumerate() {
             let out = row(frame, area, 1 + i as u16, style);
             out.push_str(" ❯ ");
-            out.push_str(if self.cursor.is_some() {
+            out.push_str(if self.cursor.is_some() && !self.hint {
                 "\x1b[0m"
             } else {
                 "\x1b[0;2m"
