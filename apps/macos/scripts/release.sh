@@ -44,6 +44,10 @@ archive="build/Senate.xcarchive"
 rm -rf "$out" "$archive"
 mkdir -p "$out"
 
+# A notarized build needs Apple's secure timestamp on every signature.
+sign_timestamp=--timestamp=none
+[[ $notarize == 1 ]] && sign_timestamp=--timestamp
+
 if [[ "$identity" != "-" ]]; then
   security find-identity -v -p codesigning | grep -q "$identity" || die "no codesigning identity matching \"$identity\" in the keychain.
   A Developer ID Application certificate is needed to distribute outside the App Store:
@@ -100,9 +104,9 @@ cp "$repo/target/release/senated" "$out/senated"
 # Signed as the CLI archive's are (dev.senate.cli, dev.senate.daemon), with
 # the hardened runtime: these are also the helpers the app carries.
 codesign --force --options runtime --identifier dev.senate.cli \
-  --sign "$identity" "$helper_timestamp" "$out/senate"
+  --sign "$identity" "$sign_timestamp" "$out/senate"
 codesign --force --options runtime --identifier dev.senate.daemon \
-  --sign "$identity" "$helper_timestamp" "$out/senated"
+  --sign "$identity" "$sign_timestamp" "$out/senated"
 if [[ -n "$team" ]]; then
   codesign --verify --strict \
     -R "=anchor apple generic and identifier \"dev.senate.cli\" and certificate leaf[subject.OU] = \"$team\"" \
@@ -134,7 +138,7 @@ xcodebuild -project Senate.xcodeproj -scheme Senate -configuration Release \
   -skipPackagePluginValidation -skipMacroValidation archive ARCHS=arm64 \
   CODE_SIGN_STYLE=Manual CODE_SIGN_IDENTITY="$identity" ${team_flags[@]+"${team_flags[@]}"} \
   SENATE_BUNDLED_SCENES_STAGE="$scenes_stage" \
-  OTHER_CODE_SIGN_FLAGS="$helper_timestamp" | awk '/^(\*\*|error|warning: [^S])|: error: /'
+  OTHER_CODE_SIGN_FLAGS="$sign_timestamp" | awk '/^(\*\*|error|warning: [^S])|: error: /'
 [[ -d "$archive/Products/Applications/Senate.app" ]] || die "the archive has no Senate.app"
 ditto "$archive/Products/Applications/Senate.app" "$out/Senate.app"
 app="$out/Senate.app"
@@ -149,7 +153,7 @@ say "adding the senate and senated helpers"
 mkdir -p "$app/Contents/Helpers"
 ditto "$out/senate" "$app/Contents/Helpers/senate"
 ditto "$out/senated" "$app/Contents/Helpers/senated"
-codesign --force --sign "$identity" "$helper_timestamp" \
+codesign --force --sign "$identity" "$sign_timestamp" \
   --preserve-metadata=identifier,entitlements,requirements,flags,runtime "$app"
 for helper in senate senated; do
   codesign --verify --strict "$app/Contents/Helpers/$helper"

@@ -121,6 +121,13 @@ cargo publish --workspace --exclude senate-e2e --exclude senate-app-core --exclu
 packages and builds every crate as crates.io will see it; fix what it finds
 and amend the release commit before going on.
 
+Run the Mac app's release script too, with an ad hoc signature. The CI dry
+run skips the DMG, so nothing else runs this script before the tag:
+
+```sh
+cd apps/macos && SENATE_SIGN_IDENTITY=- scripts/release.sh --no-notarize
+```
+
 ## 5. Tag, push, publish
 
 Each of these is done by hand, on the owner's word:
