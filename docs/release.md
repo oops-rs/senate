@@ -146,8 +146,7 @@ scripts/release.sh
 ```
 
 It builds, signs with the Developer ID, notarizes and staples the app and
-its DMG, and builds the remote administrator helper with its checksum, into
-`apps/macos/build/release/`. It reads the version from `project.yml`.
+its DMG, into `apps/macos/build/release/`. It reads the version from `project.yml`.
 
 - `SENATE_SIGN_IDENTITY`: the codesign identity (default `Developer ID
   Application`).

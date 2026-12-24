@@ -15,8 +15,7 @@
 #                          the app (default apps/macos/BundledScenes; see its README)
 #
 # Output in build/release/: Senate.app (with senate and senated in
-# Contents/Helpers), Senate-<version>.dmg, and the separate remote
-# administrator helper and its SHA-256 checksum.
+# Contents/Helpers) and Senate-<version>.dmg.
 set -euo pipefail
 
 app_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
