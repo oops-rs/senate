@@ -771,6 +771,10 @@ pub const HOSTED_CLAUDE_ENV: &str = "SENATE_HOSTED_CLAUDE";
 /// conversation ID once it starts, and its first SessionStart hook names
 /// it to the daemon with this host ID.
 pub const HOSTED_AGY_ENV: &str = "SENATE_HOSTED_AGY";
+/// Claude Code's own setting: `1` shows the terminal's cursor at its input
+/// instead of an inverted cell it paints there, which a terminal that
+/// animates its cursor cannot move.
+const CLAUDE_NATIVE_CURSOR_ENV: &str = "CLAUDE_CODE_NATIVE_CURSOR";
 
 pub(crate) fn executable(path: &Path) -> bool {
     #[cfg(unix)]
@@ -1681,6 +1685,11 @@ fn configure_runtime_command(ctx: &LaunchContext<'_>) -> anyhow::Result<Launch> 
     let command = match runtime {
         HostedRuntime::Claude => command
             .env(HOSTED_CLAUDE_ENV, id.to_string())
+            // The person's own value stands.
+            .env(
+                CLAUDE_NATIVE_CURSOR_ENV,
+                std::env::var_os(CLAUDE_NATIVE_CURSOR_ENV).unwrap_or_else(|| "1".into()),
+            )
             .env_remove(HOSTED_AGY_ENV),
         HostedRuntime::Agy => command
             .env(HOSTED_AGY_ENV, id.to_string())
@@ -4005,6 +4014,52 @@ mod relay_tests {
         // ACP's own `--permission-mode` is its profile's, never this.
         let acp = args(HostedRuntime::Acp, Some(Auto), false);
         assert!(!acp.iter().any(is_mode_flag), "{acp:?}");
+    }
+
+    /// Claude Code shows the terminal's own cursor, unless the person set
+    /// that themselves; no other runtime is told anything.
+    #[test]
+    fn a_hosted_claude_shows_the_terminals_cursor() {
+        let temp = tempfile::tempdir().unwrap();
+        let model = HostedModel::default();
+        let id = EventId::new();
+        let cursor = |runtime: HostedRuntime, resume: bool| {
+            let session_dir = tempfile::tempdir_in(temp.path()).unwrap();
+            let session = SessionCommand {
+                program: Path::new("tui"),
+                session_id: match runtime {
+                    HostedRuntime::Agy => "agy:0a1b2c3d-0000-4000-8000-000000000001",
+                    _ => "0a1b2c3d-0000-4000-8000-000000000001",
+                },
+                name: None,
+                resume,
+                codex_remote: Some("unix:///tmp/codex.sock"),
+                codex_lease: None,
+                model: &model,
+                review_mode: None,
+                prompt_quiet: Duration::from_secs(1),
+                test_owner: None,
+            };
+            configure_runtime_command(&LaunchContext {
+                runtime,
+                cwd: temp.path(),
+                session: &session,
+                id: &id,
+                dir: session_dir.path(),
+                codex_override: None,
+                scheme: Scheme::Dark,
+            })
+            .unwrap()
+            .environment(CLAUDE_NATIVE_CURSOR_ENV)
+            .map(ToOwned::to_owned)
+        };
+        let wanted = std::env::var_os(CLAUDE_NATIVE_CURSOR_ENV).unwrap_or_else(|| "1".into());
+        for resume in [false, true] {
+            assert_eq!(cursor(HostedRuntime::Claude, resume), Some(wanted.clone()));
+            for other in [HostedRuntime::Codex, HostedRuntime::Agy, HostedRuntime::Acp] {
+                assert_eq!(cursor(other, resume), None, "{other:?}");
+            }
+        }
     }
 
     #[test]
