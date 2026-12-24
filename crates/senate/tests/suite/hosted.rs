@@ -1460,7 +1460,7 @@ case "$1" in
     *) exit 1 ;;
 esac
 if [ -f "$output/report-idle" ]; then
-    printf '\033]7501;idle\007'
+    printf '\033]7501;state=idle\007'
 fi
 if [ -f "$output/spawn-mcp" ]; then
     mkfifo "$output/mcp.in"

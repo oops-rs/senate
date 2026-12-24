@@ -259,6 +259,8 @@ impl State {
         } else {
             s.app
         };
+        // A control character would make the terminal drop the whole report.
+        let label: String = label.chars().filter(|c| !c.is_control()).collect();
         let title = STANDARD.encode(&label[..label.floor_char_boundary(192)]);
         let report = format!("\x1b]7501;state={state}{kind}:app={app}:title={title}\x1b\\");
         Some(report)
@@ -301,15 +303,17 @@ impl Boundary {
         for &b in bytes {
             *self = match (*self, b) {
                 (_, 0x18 | 0x1a) | (End(_), b'\\') | (String(true), 7) => Ground,
-                (String(osc) | End(osc), 27) => End(osc),
-                (String(osc) | End(osc), _) => String(osc),
+                (String(osc), 27) => End(osc),
+                (String(osc), _) => String(osc),
                 (_, 27) => Escape,
-                (Escape, b'[') => Csi,
-                (Escape, b']') => String(true),
-                (Escape, b'P' | b'_' | b'^' | b'X') => String(false),
-                (Escape | Intermediate, 0x20..=0x2f) => Intermediate,
-                (Escape | Intermediate, 0x30..=0x7e) | (Csi, 0x40..=0x7e) => Ground,
-                (Csi | Escape | Intermediate, _) => *self,
+                // An ESC inside a string either ends it or cancels it and
+                // starts a sequence of its own.
+                (Escape | End(_), b'[') => Csi,
+                (Escape | End(_), b']') => String(true),
+                (Escape | End(_), b'P' | b'_' | b'^' | b'X') => String(false),
+                (Escape | End(_) | Intermediate, 0x20..=0x2f) => Intermediate,
+                (Escape | End(_) | Intermediate, 0x30..=0x7e) | (Csi, 0x40..=0x7e) => Ground,
+                (Csi | Escape | End(_) | Intermediate, _) => *self,
                 (_, 0xc2..=0xdf) => Utf8(1),
                 (_, 0xe0..=0xef) => Utf8(2),
                 (_, 0xf0..=0xf4) => Utf8(3),
@@ -366,7 +370,7 @@ mod tests {
         let mut record = Record::default();
         let mut send = |s| {
             record
-                .update(state.report(s, "", "a:b"))
+                .update(state.report(s, "", "a:\u{85}b\n"))
                 .map(|b| String::from_utf8_lossy(b).into_owned())
         };
         assert_eq!(
@@ -445,5 +449,9 @@ mod tests {
                 assert!(boundary == Boundary::Ground);
             }
         }
+        // A string cut short by another sequence does not hold reports back.
+        let mut boundary = Boundary::Ground;
+        boundary.feed(b"\x1b]2;label\x1b[2J");
+        assert!(boundary == Boundary::Ground);
     }
 }

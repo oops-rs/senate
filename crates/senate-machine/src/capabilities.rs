@@ -749,7 +749,7 @@ Convening and adjourning are human-gated: offer them, do not start them unasked.
    - `resize` / `list` / `close`: manage up to 4 concurrent terminals; close when finished.
 3. The same actions exist in the shell as `senate terminal screen|type|key|wait|resize|close <id>`, where `<id>` may be the last 4+ characters of the id. `senate terminal wait <id> --exit` waits for the program to end and exits with its status (its code, or 128 + signal); `--exit-status` does that only if it has ended when the wait ends.
 4. Committee chairs may pass `session: \"<alias>\"` with `action: \"screen\"` to inspect a stuck hosted member read-only.
-5. Programs may report their state with `OSC 7501`: `ESC ] 7501 ; <idle|working|done|blocked|error> [; kind=<permission|question|auth|…>] [; message=<text>] BEL`. The host consumes it (the viewer never sees it) and trusts it over screen heuristics.
+5. Programs may report their state with `OSC 7501`: `ESC ] 7501 ; state=<idle|working|done|blocked|error> [:kind=<permission|question|auth>] BEL` (the public Program Status Protocol). The host consumes it (the viewer never sees it) and trusts it over screen heuristics.
 
 ## Scripting the `senate` CLI
 - Exit codes: `0` success, `1` failure, `2` usage error, `3` not found or ambiguous, `4` daemon unreachable, `5` refused at an authorization boundary (person/chair only, or a declined confirmation).
