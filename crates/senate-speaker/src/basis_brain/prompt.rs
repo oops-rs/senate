@@ -2190,6 +2190,273 @@ impl OfflineWire {
     }
 }
 
+// ---- Digesting the discussion -----------------------------------------
+
+/// The digest tool's description; also how a scripted test finds it.
+pub(crate) const DIGEST_DESCRIPTION: &str =
+    "Report the digest of this discussion and the memory points it adds. Call this exactly once.";
+
+pub(crate) fn digest_spec() -> OutputSpec {
+    OutputSpec::new("speaker_digest", DIGEST_DESCRIPTION, digest_schema())
+}
+
+fn digest_schema() -> Value {
+    let refs = json!({
+        "type": "array",
+        "items": { "type": "integer" },
+        "description": "The seq of every message listed above this comes from, e.g. [12, 15]. Only seqs listed above."
+    });
+    json!({
+        "type": "object",
+        "properties": {
+            "points": {
+                "type": "array",
+                "maxItems": senate_core::memory::MAX_DIGEST_POINTS,
+                "description": "What was discussed, most important first: one short line each.",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "text": { "type": "string", "description": "One line, in the language asked for." },
+                        "refs": refs.clone()
+                    },
+                    "required": ["text", "refs"],
+                    "additionalProperties": false
+                }
+            },
+            "memory": {
+                "type": "array",
+                "description": "Facts from this discussion that will still matter in weeks: who owns what, how something works, a constraint, a date. Empty when nothing lasting was said.",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "text": { "type": "string", "description": "The fact, one self-contained line, in the language asked for." },
+                        "refs": refs,
+                        "supersedes": {
+                            "type": "array",
+                            "items": { "type": "integer" },
+                            "description": "The seq of each point under \"What we know\" this fact replaces (it is no longer true, or this says it better). Never a point marked (by a person). Usually empty."
+                        }
+                    },
+                    "required": ["text", "refs", "supersedes"],
+                    "additionalProperties": false
+                }
+            }
+        },
+        "required": ["points", "memory"],
+        "additionalProperties": false
+    })
+}
+
+pub(crate) fn digest(input: &DigestInput) -> String {
+    let discussion: Vec<String> = input.events.iter().map(render_event).collect();
+    let memory = if input.memory.is_empty() {
+        "(nothing yet)".to_owned()
+    } else {
+        input
+            .memory
+            .iter()
+            .map(|p| {
+                let by = if p.by_person() { " (by a person)" } else { "" };
+                format!("- seq {}{by}: {}", p.seq, cut(&p.text, 200))
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    let decisions = if input.decisions.is_empty() {
+        "(none)".to_owned()
+    } else {
+        input
+            .decisions
+            .iter()
+            .map(|d| format!("- seq {}: {}", d.seq, cut(&d.body, 200)))
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    format!(
+        "You keep the memory of committee {committee}. Below is what was said in its groups since \
+         the last digest (and what crossed in from other committees), oldest first.\n\n\
+         {discussion}\n\n\
+         What we know (memory points in force):\n{memory}\n\n\
+         Decisions in force (already recorded; do not restate them):\n{decisions}\n\n{edits}\n\
+         Report:\n\
+         - points: at most {max} one-line points of what was discussed, settled or left open, \
+         most important first. Group the messages by topic; skip greetings and chit-chat.\n\
+         - memory: only facts that will still matter later, each one self-contained line. When \
+         one replaces a point under \"What we know\", name that point's seq in supersedes; never \
+         a point marked (by a person).\n\
+         Every point and fact cites the seqs listed above it comes from, and nothing else. Write \
+         in {language}; keep names, numbers and identifiers as written. Use only what is above: \
+         do not guess.",
+        committee = input.committee,
+        edits = input.edits,
+        discussion = discussion.join("\n"),
+        max = senate_core::memory::MAX_DIGEST_POINTS,
+        language = language(input.locale),
+    )
+}
+
+/// The digest tool's payload.
+#[derive(Debug, Deserialize)]
+pub(crate) struct DigestWire {
+    #[serde(default)]
+    points: Vec<DigestPointWire>,
+    #[serde(default)]
+    memory: Vec<MemoryWire>,
+}
+
+#[derive(Debug, Deserialize)]
+struct DigestPointWire {
+    text: String,
+    #[serde(default)]
+    refs: Vec<u64>,
+}
+
+#[derive(Debug, Deserialize)]
+struct MemoryWire {
+    text: String,
+    #[serde(default)]
+    refs: Vec<u64>,
+    #[serde(default)]
+    supersedes: Vec<u64>,
+}
+
+impl DigestWire {
+    /// As the Brain's answer; the engine checks every seq against what it
+    /// showed.
+    pub(crate) fn into_out(self) -> DigestOut {
+        let seqs = |v: Vec<u64>| v.into_iter().map(Seq).collect();
+        DigestOut {
+            points: self
+                .points
+                .into_iter()
+                .map(|p| senate_core::DigestPoint {
+                    text: p.text,
+                    refs: seqs(p.refs),
+                })
+                .collect(),
+            memory: self
+                .memory
+                .into_iter()
+                .map(|m| MemoryDraft {
+                    text: m.text,
+                    refs: seqs(m.refs),
+                    supersedes: seqs(m.supersedes),
+                })
+                .collect(),
+        }
+    }
+}
+
+// ---- Agreements in discussion -----------------------------------------
+
+/// The agreement tool's description; also how a scripted test finds it.
+pub(crate) const AGREEMENT_DESCRIPTION: &str = "Report the one clear agreement in this discussion, or null when there is none. Call this exactly once.";
+
+pub(crate) fn agreement_spec() -> OutputSpec {
+    OutputSpec::new(
+        "speaker_agreement",
+        AGREEMENT_DESCRIPTION,
+        agreement_schema(),
+    )
+}
+
+fn agreement_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "agreement": {
+                "type": ["object", "null"],
+                "properties": {
+                    "statement": { "type": "string", "description": "What was agreed, as one concrete sentence a decision would read, in the language asked for." },
+                    "topic": { "type": "string", "description": "What it is about, two to four words." },
+                    "refs": { "type": "array", "items": { "type": "integer" }, "description": "The seq of each message above that shows the agreement." },
+                    "agreeing": { "type": "array", "items": { "type": "string" }, "description": "Who agreed, as written above, e.g. \"[senator::ana]\"." }
+                },
+                "required": ["statement", "topic", "refs", "agreeing"],
+                "additionalProperties": false,
+                "description": "null unless two people or more clearly agreed on one concrete statement and nobody objected or hesitated."
+            }
+        },
+        "required": ["agreement"],
+        "additionalProperties": false
+    })
+}
+
+pub(crate) fn agreement(input: &AgreementInput) -> String {
+    let discussion: Vec<String> = input.events.iter().map(render_event).collect();
+    let proposed = if input.proposed.is_empty() {
+        "(none)".to_owned()
+    } else {
+        input.proposed.join("; ")
+    };
+    let decisions = if input.decisions.is_empty() {
+        "(none)".to_owned()
+    } else {
+        input
+            .decisions
+            .iter()
+            .map(|d| format!("- {}", cut(&d.body, 200)))
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    format!(
+        "Below is a burst of discussion in a group of committee {committee}, oldest first.\n\n\
+         {discussion}\n\n\
+         Topics already proposed as decisions: {proposed}\n\
+         Decisions already recorded:\n{decisions}\n\n\
+         Is there one clear agreement here: two people or more agreeing on one concrete \
+         statement (a choice, a number, a rule, an owner), with nobody objecting, hesitating or \
+         asking to wait? A question, an idea one person floated, a vague \"sounds good\" to \
+         nothing specific, or anything already proposed or recorded is not one. When in doubt, \
+         answer null: people are asked only when it is clear. Write the statement in \
+         {language}; keep names and numbers as written.",
+        committee = input.committee,
+        discussion = discussion.join("\n"),
+        language = language(input.locale),
+    )
+}
+
+/// The agreement tool's payload.
+#[derive(Debug, Deserialize)]
+pub(crate) struct AgreementWire {
+    #[serde(default)]
+    agreement: Option<AgreementBody>,
+}
+
+#[derive(Debug, Deserialize)]
+struct AgreementBody {
+    statement: String,
+    topic: String,
+    #[serde(default)]
+    refs: Vec<u64>,
+    #[serde(default)]
+    agreeing: Vec<String>,
+}
+
+impl AgreementWire {
+    /// As the Brain's answer; who agreed is read as addresses, and the
+    /// engine checks them against the burst.
+    pub(crate) fn into_agreement(self) -> Option<Agreement> {
+        let body = self.agreement?;
+        Some(Agreement {
+            statement: body.statement,
+            topic: body.topic,
+            refs: body.refs.into_iter().map(Seq).collect(),
+            agreeing: body
+                .agreeing
+                .iter()
+                .filter_map(|who| {
+                    who.trim()
+                        .trim_start_matches('[')
+                        .trim_end_matches(']')
+                        .parse()
+                        .ok()
+                })
+                .collect(),
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2812,272 +3079,5 @@ mod tests {
             assert!(reason.contains("claude, codex"), "{reason}");
         }
         assert!(serde_json::from_value::<PickWire>(json!({ "reason": "r" })).is_err());
-    }
-}
-
-// ---- Digesting the discussion -----------------------------------------
-
-/// The digest tool's description; also how a scripted test finds it.
-pub(crate) const DIGEST_DESCRIPTION: &str =
-    "Report the digest of this discussion and the memory points it adds. Call this exactly once.";
-
-pub(crate) fn digest_spec() -> OutputSpec {
-    OutputSpec::new("speaker_digest", DIGEST_DESCRIPTION, digest_schema())
-}
-
-fn digest_schema() -> Value {
-    let refs = json!({
-        "type": "array",
-        "items": { "type": "integer" },
-        "description": "The seq of every message listed above this comes from, e.g. [12, 15]. Only seqs listed above."
-    });
-    json!({
-        "type": "object",
-        "properties": {
-            "points": {
-                "type": "array",
-                "maxItems": senate_core::memory::MAX_DIGEST_POINTS,
-                "description": "What was discussed, most important first: one short line each.",
-                "items": {
-                    "type": "object",
-                    "properties": {
-                        "text": { "type": "string", "description": "One line, in the language asked for." },
-                        "refs": refs.clone()
-                    },
-                    "required": ["text", "refs"],
-                    "additionalProperties": false
-                }
-            },
-            "memory": {
-                "type": "array",
-                "description": "Facts from this discussion that will still matter in weeks: who owns what, how something works, a constraint, a date. Empty when nothing lasting was said.",
-                "items": {
-                    "type": "object",
-                    "properties": {
-                        "text": { "type": "string", "description": "The fact, one self-contained line, in the language asked for." },
-                        "refs": refs,
-                        "supersedes": {
-                            "type": "array",
-                            "items": { "type": "integer" },
-                            "description": "The seq of each point under \"What we know\" this fact replaces (it is no longer true, or this says it better). Never a point marked (by a person). Usually empty."
-                        }
-                    },
-                    "required": ["text", "refs", "supersedes"],
-                    "additionalProperties": false
-                }
-            }
-        },
-        "required": ["points", "memory"],
-        "additionalProperties": false
-    })
-}
-
-pub(crate) fn digest(input: &DigestInput) -> String {
-    let discussion: Vec<String> = input.events.iter().map(render_event).collect();
-    let memory = if input.memory.is_empty() {
-        "(nothing yet)".to_owned()
-    } else {
-        input
-            .memory
-            .iter()
-            .map(|p| {
-                let by = if p.by_person() { " (by a person)" } else { "" };
-                format!("- seq {}{by}: {}", p.seq, cut(&p.text, 200))
-            })
-            .collect::<Vec<_>>()
-            .join("\n")
-    };
-    let decisions = if input.decisions.is_empty() {
-        "(none)".to_owned()
-    } else {
-        input
-            .decisions
-            .iter()
-            .map(|d| format!("- seq {}: {}", d.seq, cut(&d.body, 200)))
-            .collect::<Vec<_>>()
-            .join("\n")
-    };
-    format!(
-        "You keep the memory of committee {committee}. Below is what was said in its groups since \
-         the last digest (and what crossed in from other committees), oldest first.\n\n\
-         {discussion}\n\n\
-         What we know (memory points in force):\n{memory}\n\n\
-         Decisions in force (already recorded; do not restate them):\n{decisions}\n\n{edits}\n\
-         Report:\n\
-         - points: at most {max} one-line points of what was discussed, settled or left open, \
-         most important first. Group the messages by topic; skip greetings and chit-chat.\n\
-         - memory: only facts that will still matter later, each one self-contained line. When \
-         one replaces a point under \"What we know\", name that point's seq in supersedes; never \
-         a point marked (by a person).\n\
-         Every point and fact cites the seqs listed above it comes from, and nothing else. Write \
-         in {language}; keep names, numbers and identifiers as written. Use only what is above: \
-         do not guess.",
-        committee = input.committee,
-        edits = input.edits,
-        discussion = discussion.join("\n"),
-        max = senate_core::memory::MAX_DIGEST_POINTS,
-        language = language(input.locale),
-    )
-}
-
-/// The digest tool's payload.
-#[derive(Debug, Deserialize)]
-pub(crate) struct DigestWire {
-    #[serde(default)]
-    points: Vec<DigestPointWire>,
-    #[serde(default)]
-    memory: Vec<MemoryWire>,
-}
-
-#[derive(Debug, Deserialize)]
-struct DigestPointWire {
-    text: String,
-    #[serde(default)]
-    refs: Vec<u64>,
-}
-
-#[derive(Debug, Deserialize)]
-struct MemoryWire {
-    text: String,
-    #[serde(default)]
-    refs: Vec<u64>,
-    #[serde(default)]
-    supersedes: Vec<u64>,
-}
-
-impl DigestWire {
-    /// As the Brain's answer; the engine checks every seq against what it
-    /// showed.
-    pub(crate) fn into_out(self) -> DigestOut {
-        let seqs = |v: Vec<u64>| v.into_iter().map(Seq).collect();
-        DigestOut {
-            points: self
-                .points
-                .into_iter()
-                .map(|p| senate_core::DigestPoint {
-                    text: p.text,
-                    refs: seqs(p.refs),
-                })
-                .collect(),
-            memory: self
-                .memory
-                .into_iter()
-                .map(|m| MemoryDraft {
-                    text: m.text,
-                    refs: seqs(m.refs),
-                    supersedes: seqs(m.supersedes),
-                })
-                .collect(),
-        }
-    }
-}
-
-// ---- Agreements in discussion -----------------------------------------
-
-/// The agreement tool's description; also how a scripted test finds it.
-pub(crate) const AGREEMENT_DESCRIPTION: &str = "Report the one clear agreement in this discussion, or null when there is none. Call this exactly once.";
-
-pub(crate) fn agreement_spec() -> OutputSpec {
-    OutputSpec::new(
-        "speaker_agreement",
-        AGREEMENT_DESCRIPTION,
-        agreement_schema(),
-    )
-}
-
-fn agreement_schema() -> Value {
-    json!({
-        "type": "object",
-        "properties": {
-            "agreement": {
-                "type": ["object", "null"],
-                "properties": {
-                    "statement": { "type": "string", "description": "What was agreed, as one concrete sentence a decision would read, in the language asked for." },
-                    "topic": { "type": "string", "description": "What it is about, two to four words." },
-                    "refs": { "type": "array", "items": { "type": "integer" }, "description": "The seq of each message above that shows the agreement." },
-                    "agreeing": { "type": "array", "items": { "type": "string" }, "description": "Who agreed, as written above, e.g. \"[senator::ana]\"." }
-                },
-                "required": ["statement", "topic", "refs", "agreeing"],
-                "additionalProperties": false,
-                "description": "null unless two people or more clearly agreed on one concrete statement and nobody objected or hesitated."
-            }
-        },
-        "required": ["agreement"],
-        "additionalProperties": false
-    })
-}
-
-pub(crate) fn agreement(input: &AgreementInput) -> String {
-    let discussion: Vec<String> = input.events.iter().map(render_event).collect();
-    let proposed = if input.proposed.is_empty() {
-        "(none)".to_owned()
-    } else {
-        input.proposed.join("; ")
-    };
-    let decisions = if input.decisions.is_empty() {
-        "(none)".to_owned()
-    } else {
-        input
-            .decisions
-            .iter()
-            .map(|d| format!("- {}", cut(&d.body, 200)))
-            .collect::<Vec<_>>()
-            .join("\n")
-    };
-    format!(
-        "Below is a burst of discussion in a group of committee {committee}, oldest first.\n\n\
-         {discussion}\n\n\
-         Topics already proposed as decisions: {proposed}\n\
-         Decisions already recorded:\n{decisions}\n\n\
-         Is there one clear agreement here: two people or more agreeing on one concrete \
-         statement (a choice, a number, a rule, an owner), with nobody objecting, hesitating or \
-         asking to wait? A question, an idea one person floated, a vague \"sounds good\" to \
-         nothing specific, or anything already proposed or recorded is not one. When in doubt, \
-         answer null: people are asked only when it is clear. Write the statement in \
-         {language}; keep names and numbers as written.",
-        committee = input.committee,
-        discussion = discussion.join("\n"),
-        language = language(input.locale),
-    )
-}
-
-/// The agreement tool's payload.
-#[derive(Debug, Deserialize)]
-pub(crate) struct AgreementWire {
-    #[serde(default)]
-    agreement: Option<AgreementBody>,
-}
-
-#[derive(Debug, Deserialize)]
-struct AgreementBody {
-    statement: String,
-    topic: String,
-    #[serde(default)]
-    refs: Vec<u64>,
-    #[serde(default)]
-    agreeing: Vec<String>,
-}
-
-impl AgreementWire {
-    /// As the Brain's answer; who agreed is read as addresses, and the
-    /// engine checks them against the burst.
-    pub(crate) fn into_agreement(self) -> Option<Agreement> {
-        let body = self.agreement?;
-        Some(Agreement {
-            statement: body.statement,
-            topic: body.topic,
-            refs: body.refs.into_iter().map(Seq).collect(),
-            agreeing: body
-                .agreeing
-                .iter()
-                .filter_map(|who| {
-                    who.trim()
-                        .trim_start_matches('[')
-                        .trim_end_matches(']')
-                        .parse()
-                        .ok()
-                })
-                .collect(),
-        })
     }
 }

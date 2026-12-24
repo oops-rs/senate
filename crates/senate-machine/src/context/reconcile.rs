@@ -246,7 +246,7 @@ fn build_context_window(
             capacity_tokens: Some(cap),
             occupancy_tokens: Some(used),
             remaining_tokens: cap.checked_sub(used),
-            occupancy_pct: (cap > 0).then(|| (used as f64 / cap as f64) * 100.0),
+            occupancy_pct: (cap > 0).then_some((used as f64 / cap as f64) * 100.0),
             source: Some(OccupancySource::AcpLive),
             observed_at: Some(acp.observed_at),
             window_changes,

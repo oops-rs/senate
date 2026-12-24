@@ -906,7 +906,7 @@ impl AppState {
                 .into_iter()
                 .filter(|c| {
                     !hidden_sessions.contains(&c.thread)
-                        && !c.committee.as_deref().is_some_and(&is_hidden)
+                        && !c.committee.as_deref().is_some_and(is_hidden)
                 })
                 .collect()
         } else {
