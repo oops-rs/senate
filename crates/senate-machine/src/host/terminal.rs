@@ -34,6 +34,7 @@ use super::{
 use crate::paths::Paths;
 use serde_json::{Value, json};
 
+mod status;
 #[cfg(any(windows, test))]
 mod win_console;
 #[cfg(windows)]
@@ -103,10 +104,10 @@ pub(super) fn split_input(bytes: &[u8]) -> (usize, bool) {
 }
 
 // Foreground, background, light-or-dark and input modes, drag and drop
-// (OSC 72), then DA. Every terminal answers the last one, so its answer
+// (OSC 72), program status (OSC 7501), then DA. The last answer
 // ends the wait whether or not the terminal knew the others.
 const ASK_COLORS: &[u8] =
-    b"\x1b]10;?\x1b\\\x1b]11;?\x1b\\\x1b[?996n\x1b[?u\x1b[?1$p\x1b[?66$p\x1b]72;t=q\x1b\\\x1b[c";
+    b"\x1b]10;?\x1b\\\x1b]11;?\x1b\\\x1b[?996n\x1b[?u\x1b[?1$p\x1b[?66$p\x1b]72;t=q\x1b\\\x1b]7501;?\x1b\\\x1b[c";
 
 #[derive(Default)]
 struct TerminalProbe {
@@ -371,13 +372,13 @@ impl RawTerminal {
 impl RawTerminal {
     /// What this terminal says its colours are, and what the person typed
     /// while it was being asked.
-    async fn colors(&self) -> (TerminalProbe, Vec<u8>, bool) {
+    async fn colors(&self, replies: &mut status::Replies) -> (TerminalProbe, Vec<u8>, bool) {
         let mut answers = Vec::new();
         if self.draw(ASK_COLORS).await.is_ok() {
             let mut chunk = [0u8; 256];
             let read = async {
                 while let Ok(n @ 1..) = self.read(&mut chunk).await {
-                    answers.extend_from_slice(&chunk[..n]);
+                    answers.extend(replies.feed(&chunk[..n]));
                     if read_colors(&answers).2 {
                         break;
                     }
@@ -608,13 +609,19 @@ async fn attach_socket(
             let stream = super::open_viewer(path, true, Some(trace))
                 .await
                 .with_context(|| format!("connect to {label}'s terminal host"))?;
+            let drops = super::dnd::LocalDrop {
+                daemon_socket: paths.socket(),
+                host_id: host_id.clone(),
+            };
+            let source = if super::scratch::is_scratch(&paths, &host_id) {
+                status::Source::Scratch
+            } else {
+                status::Source::Local(&drops)
+            };
             drive(
                 stream,
                 label,
-                super::dnd::LocalDrop {
-                    daemon_socket: paths.socket(),
-                    host_id: host_id.clone(),
-                },
+                (&drops, source),
                 attempt == 0,
                 // Only the first connection takes over: one that reconnects
                 // after a drop never displaces whoever attached meanwhile.
@@ -679,9 +686,17 @@ pub async fn attach_remote(
                 to: super::dnd::DropTo::Paired(client.clone()),
                 session_id: session.clone(),
             };
-            drive(stream, label, drops, true, false, tokio::io::split, trace)
-                .await
-                .map(|_| ())
+            drive(
+                stream,
+                label,
+                (&drops, status::Source::Remote(&drops)),
+                true,
+                false,
+                tokio::io::split,
+                trace,
+            )
+            .await
+            .map(|_| ())
         }
         Err(error) => Err(error).context(Failure("remote_stream_failed")),
     };
@@ -707,9 +722,17 @@ pub async fn attach_through_daemon(
         to: super::dnd::DropTo::Daemon(socket.to_path_buf()),
         session_id: session,
     };
-    let result = drive(stream, label, drops, true, false, tokio::io::split, trace)
-        .await
-        .map(|_| ());
+    let result = drive(
+        stream,
+        label,
+        (&drops, status::Source::Remote(&drops)),
+        true,
+        false,
+        tokio::io::split,
+        trace,
+    )
+    .await
+    .map(|_| ());
     report_result(trace, &result);
     result
 }
@@ -783,7 +806,7 @@ impl TakenOverScan {
 async fn drive<S, R, W>(
     mut stream: S,
     label: &str,
-    drops: impl super::dnd::Destination,
+    (drops, source): (&impl super::dnd::Destination, status::Source<'_>),
     show_separator: bool,
     takeover: bool,
     split: impl FnOnce(S) -> (R, W),
@@ -843,7 +866,8 @@ where
     }
     let probe_started = std::time::Instant::now();
     trace.event("terminal_probe_started", Value::Null);
-    let (mut probe, typed, complete) = terminal.colors().await;
+    let mut replies = status::Replies::default();
+    let (mut probe, typed, complete) = terminal.colors(&mut replies).await;
     trace.event(
         "terminal_probe",
         json!({
@@ -865,7 +889,12 @@ where
     let _ = terminal.draw(&super::title::set(label)).await;
     let (mut screen, mut keys) = split(stream);
 
+    let (support, detected) = tokio::sync::oneshot::channel();
+    let (updates, mut reports) = tokio::sync::watch::channel::<Option<String>>(None);
+    let (controls, mut control) = tokio::sync::mpsc::channel::<Vec<u8>>(4);
+    let mut record = status::Record::default();
     let to_host = async {
+        let mut support = Some(support);
         let mut last_size = terminal.window().ok();
         if native {
             terminal
@@ -912,17 +941,23 @@ where
             return Ok("detach_key");
         }
         loop {
+            if let Some(caps) = replies.caps.take()
+                && let Some(tx) = support.take()
+            {
+                let _ = tx.send(caps);
+            }
             let n = tokio::select! {
                 n = terminal.read(&mut input) => n?,
                 () = tokio::time::sleep(super::dnd::FRAME_TIMEOUT), if dnd.in_frame() => {
                     let cancel = dnd.abandon();
                     if !cancel.is_empty() {
-                        terminal.draw(cancel).await?;
+                        let _ = controls.send(cancel.to_vec()).await;
                     }
                     continue;
                 }
-                _ = tokio::time::sleep(Duration::from_millis(35)), if pastes.waiting_for_key() || focus.has_pending() || dnd.holding() => {
+                _ = tokio::time::sleep(Duration::from_millis(35)), if pastes.waiting_for_key() || focus.has_pending() || dnd.holding() || replies.key_pending() => {
                     let mut flushed = dnd.flush();
+                    flushed.extend(replies.flush_key());
                     if focus_handoff {
                         let (clean, events) = focus.feed(&flushed);
                         for focused in events {
@@ -962,16 +997,17 @@ where
             if n == 0 {
                 return Ok("tty_closed");
             }
+            let input = replies.feed(&input[..n]);
             let mut typed_drop = Vec::new();
             let read = if probe.osc72_dnd {
-                let fed = dnd.feed(&input[..n], &drops).await;
+                let fed = dnd.feed(&input, drops).await;
                 if !fed.replies.is_empty() {
-                    terminal.draw(&fed.replies).await?;
+                    let _ = controls.send(fed.replies).await;
                 }
                 typed_drop = fed.typed;
                 fed.keys
             } else {
-                input[..n].to_vec()
+                input
             };
             let raw = if focus_handoff {
                 let (clean, events) = focus.feed(&read);
@@ -1008,40 +1044,47 @@ where
                 "timeout_ms": native.then_some(ATTACH_STARTUP_TIMEOUT.as_millis()),
             }),
         );
-        let first = screen.read(&mut bytes);
-        let n = if native {
-            tokio::time::timeout(ATTACH_STARTUP_TIMEOUT, first)
-                .await
-                .with_context(|| {
-                    format!("{label}'s terminal host did not send its initial screen in time")
-                })
-                .context(Failure("initial_screen_timeout"))?
-        } else {
-            first.await
-        }
-        .map_err(|error| {
-            let reason = match error.kind() {
-                io::ErrorKind::UnexpectedEof | io::ErrorKind::ConnectionReset => "early_eof",
-                _ => "initial_screen_read_failed",
-            };
-            anyhow::Error::new(error).context(Failure(reason))
-        })?;
-        ensure!(n != 0, Failure("early_eof"));
+        let mut boundary = status::Boundary::default();
         let mut taken = TakenOverScan::default();
-        let (first, gone) = taken.feed(&bytes[..n]);
-        terminal
-            .draw(&first)
-            .await
-            .context(Failure("initial_screen_draw_failed"))?;
-        if gone {
-            return Ok("taken_over");
-        }
-        trace.event(
-            "initial_screen",
-            json!({"elapsed_ms": waiting.elapsed().as_millis()}),
-        );
+        let mut initial = true;
+        let deadline = tokio::time::Instant::now() + ATTACH_STARTUP_TIMEOUT;
+        // The screen, drop replies and status share a single writer. A
+        // complete draw can still leave the terminal inside a VT string.
         loop {
-            let n = screen.read(&mut bytes).await?;
+            let safe = boundary == status::Boundary::Ground;
+            let n = tokio::select! {
+                n = screen.read(&mut bytes) => n,
+                () = tokio::time::sleep_until(deadline), if initial && native => {
+                    return Err(anyhow::anyhow!("{label}'s terminal host did not send its initial screen in time"))
+                        .context(Failure("initial_screen_timeout"));
+                }
+                Some(reply) = control.recv(), if safe => {
+                    terminal.draw(&reply).await?;
+                    continue;
+                }
+                Ok(()) = reports.changed(), if safe => {
+                    let report = reports.borrow_and_update().clone();
+                    if let Some(bytes) = record.update(report) {
+                        terminal.draw(bytes).await?;
+                    }
+                    continue;
+                }
+            };
+            let n = if initial {
+                let n = n.map_err(|error| {
+                    let reason = match error.kind() {
+                        io::ErrorKind::UnexpectedEof | io::ErrorKind::ConnectionReset => {
+                            "early_eof"
+                        }
+                        _ => "initial_screen_read_failed",
+                    };
+                    anyhow::Error::new(error).context(Failure(reason))
+                })?;
+                ensure!(n != 0, Failure("early_eof"));
+                n
+            } else {
+                n?
+            };
             if n == 0 {
                 let rest = taken.finish();
                 if !rest.is_empty() {
@@ -1051,22 +1094,35 @@ where
             }
             let (draw, gone) = taken.feed(&bytes[..n]);
             if !draw.is_empty() {
-                terminal.draw(&draw).await?;
+                boundary.feed(&draw);
+                let result = terminal.draw(&draw).await;
+                if initial {
+                    result.context(Failure("initial_screen_draw_failed"))?;
+                } else {
+                    result?;
+                }
             }
             if gone {
                 return Ok("taken_over");
             }
+            if initial {
+                initial = false;
+                trace.event(
+                    "initial_screen",
+                    json!({"elapsed_ms": waiting.elapsed().as_millis()}),
+                );
+            }
         }
     };
     let result = tokio::select! {
+        () = source.follow(detected, updates, label) => unreachable!(),
         result = to_host => result,
         result = to_screen => result,
         reason = signals.terminated() => Ok(reason),
     };
     // draw handles partial writes and waits for writable readiness. Bound
     // cleanup in case the attached terminal has disappeared.
-    let mut reset = reset_display(native, &probe);
-    reset.extend_from_slice(super::title::RESTORE);
+    let reset = attachment_reset(native, &probe, &record);
     let _ = tokio::time::timeout(Duration::from_millis(250), terminal.draw(&reset)).await;
     let elapsed = started.elapsed();
     if let Ok(reason) = result {
@@ -1076,6 +1132,14 @@ where
         );
     }
     result.map(|reason| Detach { reason, elapsed })
+}
+
+// All exits share this reset, including failed draws and interrupted writes.
+fn attachment_reset(native: bool, probe: &TerminalProbe, record: &status::Record) -> Vec<u8> {
+    let mut reset = reset_display(native, probe);
+    reset.extend_from_slice(super::title::RESTORE);
+    reset.extend_from_slice(record.clear());
+    reset
 }
 
 fn reset_display(native: bool, probe: &TerminalProbe) -> Vec<u8> {
@@ -1336,7 +1400,7 @@ mod tests {
 
     #[test]
     fn the_drop_protocol_is_detected_only_from_its_own_answer() {
-        assert!(ASK_COLORS.ends_with(b"\x1b]72;t=q\x1b\\\x1b[c"));
+        assert!(ASK_COLORS.ends_with(b"\x1b]72;t=q\x1b\\\x1b]7501;?\x1b\\\x1b[c"));
         // Kitty or Ghostty: an answer with an empty payload, then DA.
         for answer in [
             &b"\x1b]72;t=q\x1b\\\x1b[?62;22c"[..],
@@ -1351,6 +1415,22 @@ mod tests {
         // A future capability list still fits.
         let long = format!("\x1b]72;t=q;{}\x1b\\\x1b[?62c", "k=v:".repeat(20));
         assert!(read_colors(long.as_bytes()).0.osc72_dnd);
+    }
+
+    #[test]
+    fn the_common_exit_reset_clears_only_a_published_record() {
+        for native in [true, false] {
+            let mut record = status::Record::default();
+            let probe = TerminalProbe::default();
+            assert!(
+                attachment_reset(native, &probe, &record).ends_with(super::super::title::RESTORE)
+            );
+            record.update(Some("working".to_owned()));
+            record.update(None);
+            assert!(
+                attachment_reset(native, &probe, &record).ends_with(b"\x1b]7501;state=clear\x1b\\")
+            );
+        }
     }
 
     #[test]

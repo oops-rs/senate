@@ -36,6 +36,10 @@ The CLI and MCP send the room request to the configured Senate through the daemo
 
 When an agent connects or takes office, its committee stream can trigger an in-process check for missing invitations. The server rechecks the stream identity before acting. The stream retains its authorization in memory only while connected. No additional network endpoint or external service is involved.
 
+## Terminal status during attach
+
+When your terminal answers the OSC 7501 query, interactive attach follows session changes through the daemon or requests session listings over the selected machine’s existing connection. Status reports go only to the local terminal. They contain the state, an optional reason category, the runtime identifier and the attach label. The terminal may store or sync them. Senate includes no commands, questions, approval details or transcript text.
+
 ## Direct input from Watch
 
 The Direct bar opens a separate writable terminal connection for the

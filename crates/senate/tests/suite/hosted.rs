@@ -3663,12 +3663,20 @@ async fn interactive_attach_uses_the_native_screen_and_cleans_up_on_detach() {
     let initial = b"painted before anyone looked";
     let mut answered = false;
     tokio::time::timeout(TIMEOUT, async {
-        while !bytes.windows(initial.len()).any(|part| part == initial) {
+        let report = b":app=claude-code:title=";
+        while !bytes.windows(initial.len()).any(|part| part == initial)
+            || !bytes.windows(report.len()).any(|part| part == report)
+        {
             let n = output.read(&mut chunk).await.unwrap();
             assert_ne!(n, 0);
             bytes.extend_from_slice(&chunk[..n]);
             if !answered && bytes.windows(3).any(|part| part == b"\x1b[c") {
-                input.write_all(b"\x1b[?62;22c").await.unwrap();
+                assert!(String::from_utf8_lossy(&bytes).contains("\x1b]7501;?\x1b\\\x1b[c"));
+                input.write_all(b"\x1b[?62;22c\x1b]750").await.unwrap();
+                input
+                    .write_all(b"1;?:states=working,done,idle,blocked\x1b\\")
+                    .await
+                    .unwrap();
                 answered = true;
             }
         }
@@ -3680,11 +3688,33 @@ async fn interactive_attach_uses_the_native_screen_and_cleans_up_on_detach() {
     assert!(!bytes.windows(5).any(|part| part == b"?1000"));
     assert!(!bytes.windows(4).any(|part| part == b"\x1b[3J"));
 
-    input.write_all(b"\x1d").await.unwrap();
+    // A stop hook marks this turn done even though the viewer is already
+    // attached and the listing can go straight from working to read.
+    let sessions: ipc::SessionsReply = call(&h, &Request::Sessions).await;
+    let _: ipc::WaitingReply = call(
+        &h,
+        &Request::Waiting {
+            session_id: sessions.rows[0].session_id.clone(),
+        },
+    )
+    .await;
     tokio::time::timeout(
         TIMEOUT,
-        wait_terminal_output(&mut output, b"\x1b[?25h\x1b[9999;1H\r\n"),
+        wait_terminal_output(&mut output, b"\x1b]7501;state=done:app=claude-code:title="),
     )
+    .await
+    .unwrap();
+
+    input.write_all(b"\x1d").await.unwrap();
+    tokio::time::timeout(TIMEOUT, async {
+        let mut reset = Vec::new();
+        while !reset.ends_with(b"\x1b]7501;state=clear\x1b\\") {
+            let n = output.read(&mut chunk).await.unwrap();
+            assert_ne!(n, 0);
+            reset.extend_from_slice(&chunk[..n]);
+        }
+        assert!(String::from_utf8_lossy(&reset).contains("\x1b[?25h\x1b[9999;1H\r\n"));
+    })
     .await
     .unwrap();
     assert!(

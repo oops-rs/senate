@@ -1,0 +1,449 @@
+//! Program Status Protocol for the outer terminal only.
+use crate::host::{
+    dnd::{DropTo, LocalDrop, RemoteDrop},
+    view::relist::Events,
+};
+use crate::ipc::{self, AttentionTier as Tier, Request};
+use base64::{Engine, engine::general_purpose::STANDARD};
+use std::{path::Path, time::Duration};
+use tokio::sync::{oneshot, watch};
+
+const PREFIX: &[u8] = b"\x1b]7501;?";
+const CLEAR: &[u8] = b"\x1b]7501;state=clear\x1b\\";
+
+#[derive(Default)]
+pub(super) struct Replies {
+    held: Vec<u8>,
+    overflow: bool,
+    pub caps: Option<String>,
+}
+
+impl Replies {
+    // Only ambiguous key prefixes need the same short timeout as Alt keys.
+    pub fn key_pending(&self) -> bool {
+        matches!(self.held.as_slice(), b"\x1b" | b"\x1b]")
+    }
+
+    pub fn flush_key(&mut self) -> Vec<u8> {
+        if self.key_pending() {
+            std::mem::take(&mut self.held)
+        } else {
+            Vec::new()
+        }
+    }
+
+    pub fn feed(&mut self, input: &[u8]) -> Vec<u8> {
+        let mut keys = Vec::with_capacity(input.len());
+        for &b in input {
+            if self.held.len() < PREFIX.len() {
+                if PREFIX[self.held.len()] == b {
+                    self.held.push(b);
+                } else {
+                    keys.append(&mut self.held);
+                    if b == 27 {
+                        self.held.push(b);
+                    } else {
+                        keys.push(b);
+                    }
+                }
+            } else if b == 7 || (b == b'\\' && self.held.last() == Some(&27)) {
+                if !self.overflow
+                    && let Ok(s) = std::str::from_utf8(&self.held[PREFIX.len()..])
+                {
+                    let s = s.trim_end_matches('\x1b');
+                    if s.is_empty() || s.starts_with(':') {
+                        self.caps = Some(s.to_owned());
+                    }
+                }
+                self.held.clear();
+                self.overflow = false;
+            } else if b.is_ascii_control() && b != 27 {
+                // A truncated answer must not swallow Ctrl-] or Enter.
+                self.held.clear();
+                self.overflow = false;
+                keys.push(b);
+            } else if self.held.len() < 4096 {
+                self.held.push(b);
+            } else {
+                self.overflow = true;
+                self.held[4095] = b;
+            }
+        }
+        keys
+    }
+}
+
+pub(super) enum Source<'a> {
+    Local(&'a LocalDrop),
+    Remote(&'a RemoteDrop),
+    Scratch,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Sample {
+    app: &'static str,
+    tier: Tier,
+    since: Option<i64>,
+    kind: Option<&'static str>,
+}
+
+const LIMIT: Duration = Duration::from_secs(3);
+
+impl Source<'_> {
+    fn socket(&self) -> Option<&Path> {
+        match self {
+            Self::Local(d) => Some(&d.daemon_socket),
+            Self::Remote(RemoteDrop {
+                to: DropTo::Daemon(path),
+                ..
+            }) => Some(path),
+            _ => None,
+        }
+    }
+
+    async fn sample(&self) -> Option<Sample> {
+        if let Self::Remote(RemoteDrop {
+            to: DropTo::Paired(client),
+            session_id,
+        }) = self
+        {
+            let row = client
+                .watch_list()
+                .await
+                .ok()?
+                .into_iter()
+                .find(|r| r.running && r.session == *session_id)?;
+            return Some(Sample {
+                app: crate::session::Runtime::parse(&row.runtime)?.as_str(),
+                tier: row.attention_tier?,
+                since: row.attention_since,
+                kind: None,
+            });
+        }
+        let socket = self.socket()?;
+        // AttachChoices skips transcripts. Only Sessions includes cluster nodes.
+        let request = if matches!(self, Self::Local(_)) {
+            Request::AttachChoices
+        } else {
+            Request::Sessions
+        };
+        let rows: ipc::SessionsReply = ipc::request(socket, &request, LIMIT, LIMIT).await.ok()?;
+        let row = rows.rows.into_iter().find(|r| {
+            r.is_running()
+                && match self {
+                    Self::Local(d) => r.host_id == d.host_id,
+                    Self::Remote(d) => r.session_id == d.session_id,
+                    Self::Scratch => false,
+                }
+        })?;
+        let mut kind = row
+            .prompt
+            .map(|p| if p.screen { "question" } else { "permission" });
+        if row.attention_tier == Tier::NeedsYou
+            && kind != Some("permission")
+            && matches!(self, Self::Local(_))
+        {
+            let approvals: ipc::ApprovalsReply =
+                ipc::request(socket, &Request::Approvals, LIMIT, LIMIT)
+                    .await
+                    .ok()?;
+            kind = Some(
+                if approvals
+                    .approvals
+                    .iter()
+                    .any(|a| a.session_id == row.session_id)
+                {
+                    "permission"
+                } else {
+                    "question"
+                },
+            );
+        }
+        Some(Sample {
+            app: row.runtime.as_str(),
+            tier: row.attention_tier,
+            since: row.attention_since,
+            kind,
+        })
+    }
+
+    pub async fn follow(
+        &self,
+        support: oneshot::Receiver<String>,
+        tx: watch::Sender<Option<String>>,
+        label: &str,
+    ) {
+        let Ok(caps) = support.await else {
+            return std::future::pending().await;
+        };
+        if matches!(self, Self::Scratch) {
+            return std::future::pending().await;
+        }
+        let events = self.socket().map(|path| Events::follow(path.to_owned()));
+        let mut state = State::default();
+        loop {
+            let sample = tokio::time::timeout(LIMIT, self.sample())
+                .await
+                .ok()
+                .flatten();
+            // Replace even a pending report if the state becomes unknown
+            // while the screen is partway through a control string.
+            tx.send_replace(sample.and_then(|s| state.report(s, &caps, label)));
+            // Activity inferred from recent output can expire without a push.
+            let period = if events.is_some() && sample.is_some_and(|s| s.tier != Tier::Working) {
+                5
+            } else {
+                2
+            };
+            let earliest = tokio::time::Instant::now() + Duration::from_secs(1);
+            let wake = async {
+                if let Some(events) = &events {
+                    events.next().await;
+                    tokio::time::sleep_until(earliest).await;
+                } else {
+                    std::future::pending().await
+                }
+            };
+            let _ = tokio::time::timeout(Duration::from_secs(period), wake).await;
+        }
+    }
+}
+
+#[derive(Default)]
+struct State {
+    working: bool,
+    done: Option<i64>,
+}
+
+impl State {
+    fn report(&mut self, s: Sample, caps: &str, label: &str) -> Option<String> {
+        let supports = |key: &str, value: &str| {
+            caps.split(':')
+                .filter_map(|p| p.split_once('='))
+                .find(|p| p.0 == key)
+                .is_none_or(|(_, list)| list.split(',').any(|v| v == value))
+        };
+        let state = match s.tier {
+            _ if s.kind.is_some() || s.tier == Tier::NeedsYou => "blocked",
+            Tier::Working => {
+                self.working = true;
+                self.done = None;
+                "working"
+            }
+            Tier::DoneUnread => {
+                self.working = false;
+                self.done = s.since;
+                "done"
+            }
+            // A viewer can mark a completion read before the first listing
+            // after a turn. Untimed Idle is unverifiable (History::project).
+            Tier::Idle if s.since.is_some() => {
+                if self.working {
+                    self.done = s.since;
+                    self.working = false;
+                }
+                if self.done == s.since { "done" } else { "idle" }
+            }
+            _ => return None,
+        };
+        if !supports("states", state) {
+            return None;
+        }
+        let kind = s
+            .kind
+            .filter(|k| supports("kinds", k))
+            .map(|k| format!(":kind={k}"))
+            .unwrap_or_default();
+        let app = if s.app == "claude" {
+            "claude-code"
+        } else {
+            s.app
+        };
+        let title = STANDARD.encode(&label[..label.floor_char_boundary(192)]);
+        let report = format!("\x1b]7501;state={state}{kind}:app={app}:title={title}\x1b\\");
+        Some(report)
+    }
+}
+
+/// Deduplicate at the writer, since several observations can coalesce.
+#[derive(Default)]
+pub(super) struct Record(Option<String>);
+
+impl Record {
+    pub fn update(&mut self, report: Option<String>) -> Option<&[u8]> {
+        if report.is_none() || report == self.0 {
+            return None;
+        }
+        self.0 = report;
+        self.0.as_deref().map(str::as_bytes)
+    }
+
+    pub fn clear(&self) -> &'static [u8] {
+        if self.0.is_some() { CLEAR } else { b"" }
+    }
+}
+
+// A write boundary need not be a VT or even UTF-8 boundary.
+#[derive(Default, Clone, Copy, PartialEq)]
+pub(super) enum Boundary {
+    #[default]
+    Ground,
+    Escape,
+    Intermediate,
+    Csi,
+    String(bool),
+    End(bool),
+    Utf8(u8),
+}
+impl Boundary {
+    pub fn feed(&mut self, bytes: &[u8]) {
+        use Boundary::*;
+        for &b in bytes {
+            *self = match (*self, b) {
+                (_, 0x18 | 0x1a) | (End(_), b'\\') | (String(true), 7) => Ground,
+                (String(osc) | End(osc), 27) => End(osc),
+                (String(osc) | End(osc), _) => String(osc),
+                (_, 27) => Escape,
+                (Escape, b'[') => Csi,
+                (Escape, b']') => String(true),
+                (Escape, b'P' | b'_' | b'^' | b'X') => String(false),
+                (Escape | Intermediate, 0x20..=0x2f) => Intermediate,
+                (Escape | Intermediate, 0x30..=0x7e) | (Csi, 0x40..=0x7e) => Ground,
+                (Csi | Escape | Intermediate, _) => *self,
+                (_, 0xc2..=0xdf) => Utf8(1),
+                (_, 0xe0..=0xef) => Utf8(2),
+                (_, 0xf0..=0xf4) => Utf8(3),
+                (Utf8(n), 0x80..=0xbf) if n > 1 => Utf8(n - 1),
+                _ => Ground,
+            };
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reply_survives_the_probe_boundary_and_late_reads() {
+        let reply = b"\x1b]7501;?:states=working,blocked:kinds=question\x1b\\";
+        for at in 0..=reply.len() {
+            let mut replies = Replies::default();
+            let mut input = b"a\x1b[?62c".to_vec();
+            input.extend_from_slice(&reply[..at]);
+            let (_, mut keys, complete) = super::super::read_colors(&replies.feed(&input));
+            assert!(complete);
+            keys.extend(replies.feed(&reply[at..]));
+            keys.extend(replies.feed(b"b\x1b[A"));
+            assert_eq!(keys, b"ab\x1b[A");
+            assert_eq!(
+                replies.caps.as_deref(),
+                Some(":states=working,blocked:kinds=question")
+            );
+        }
+        let mut replies = Replies::default();
+        assert_eq!(replies.feed(b"\x1b[?62c\x1b"), b"\x1b[?62c");
+        assert_eq!(replies.flush_key(), b"\x1b");
+        assert!(replies.caps.is_none());
+        assert_eq!(replies.feed(b"\x1b]7501;?:states=idle\x1d"), b"\x1d");
+        assert!(replies.caps.is_none());
+        assert!(replies.feed(b"\x1b]7501;?\x07").is_empty());
+        assert_eq!(replies.caps.as_deref(), Some(""));
+    }
+
+    fn sample(tier: Tier) -> Sample {
+        Sample {
+            tier,
+            app: "claude",
+            since: Some(1),
+            kind: None,
+        }
+    }
+
+    #[test]
+    fn change_only_even_when_the_viewer_immediately_reads_the_completion() {
+        let mut state = State::default();
+        let mut record = Record::default();
+        let mut send = |s| {
+            record
+                .update(state.report(s, "", "a:b"))
+                .map(|b| String::from_utf8_lossy(b).into_owned())
+        };
+        assert_eq!(
+            send(sample(Tier::Working)).as_deref(),
+            Some("\x1b]7501;state=working:app=claude-code:title=YTpi\x1b\\")
+        );
+        assert!(send(sample(Tier::Working)).is_none());
+        assert!(
+            send(Sample {
+                since: None,
+                ..sample(Tier::Idle)
+            })
+            .is_none()
+        );
+        assert!(send(sample(Tier::Inactive)).is_none());
+        assert!(send(sample(Tier::Idle)).unwrap().contains("state=done:"));
+        assert!(send(sample(Tier::DoneUnread)).is_none());
+        assert!(send(sample(Tier::Idle)).is_none());
+        assert!(
+            send(Sample {
+                since: Some(2),
+                ..sample(Tier::Idle)
+            })
+            .unwrap()
+            .contains("state=idle:")
+        );
+    }
+
+    #[test]
+    fn attention_wins_and_unsupported_kinds_are_omitted() {
+        for tier in [Tier::Working, Tier::DoneUnread, Tier::Idle, Tier::NeedsYou] {
+            let mut state = State::default();
+            let mut s = Sample {
+                kind: Some("permission"),
+                ..sample(tier)
+            };
+            assert!(state.report(s, ":states=idle,working", "").is_none());
+            assert!(
+                state
+                    .report(s, ":states=blocked:kinds=question", "")
+                    .unwrap()
+                    .contains("state=blocked:app=")
+            );
+            assert!(
+                state
+                    .report(s, "", "")
+                    .unwrap()
+                    .contains("state=blocked:kind=permission:")
+            );
+            s.kind = Some("question");
+            assert!(
+                state
+                    .report(s, "", "")
+                    .unwrap()
+                    .contains("state=blocked:kind=question:")
+            );
+        }
+    }
+
+    #[test]
+    fn reports_wait_for_complete_vt_and_utf8_sequences() {
+        for seq in [
+            "\x1b[?1049h",
+            "\x1b(B",
+            "\x1b]8;;url\x1b\\",
+            "\x1b]2;label\x07",
+            "\x1bPq123\x1b\\",
+            "\x1b_Gabc\x1b\\",
+            "界",
+        ] {
+            for at in 1..seq.len() {
+                let mut boundary = Boundary::Ground;
+                boundary.feed(&seq.as_bytes()[..at]);
+                assert!(boundary != Boundary::Ground, "{seq:?} at {at}");
+                boundary.feed(&seq.as_bytes()[at..]);
+                assert!(boundary == Boundary::Ground);
+            }
+        }
+    }
+}

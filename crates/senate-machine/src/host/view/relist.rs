@@ -38,7 +38,7 @@ const BACKOFF: (Duration, Duration) = (Duration::from_millis(250), Duration::fro
 
 /// What an event says about the listing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Wake {
+pub(in crate::host) enum Wake {
     /// The sessions (or their prompts) changed, or events were missed.
     Change,
     /// Committee activity: an inbox's attention may have changed.
@@ -117,7 +117,7 @@ impl Schedule {
 
 /// The local daemon's event stream, kept open in the background: connected
 /// again with backoff when it ends.
-pub(super) struct Events {
+pub(in crate::host) struct Events {
     woken: Arc<Notify>,
     wake: Arc<std::sync::Mutex<Option<Wake>>>,
     up: Arc<AtomicBool>,
@@ -132,7 +132,7 @@ impl Drop for Events {
 
 impl Events {
     /// Follow the daemon's events at `socket`.
-    pub(super) fn follow(socket: PathBuf) -> Self {
+    pub(in crate::host) fn follow(socket: PathBuf) -> Self {
         let woken = Arc::new(Notify::new());
         let wake = Arc::new(std::sync::Mutex::new(None));
         let up = Arc::new(AtomicBool::new(false));
@@ -152,7 +152,7 @@ impl Events {
 
     /// The next event that says something about the listing: a change
     /// outranks activity that came with it.
-    pub(super) async fn next(&self) -> Wake {
+    pub(in crate::host) async fn next(&self) -> Wake {
         loop {
             self.woken.notified().await;
             if let Some(wake) = lock(&self.wake).take() {

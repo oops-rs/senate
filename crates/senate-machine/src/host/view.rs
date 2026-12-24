@@ -98,7 +98,7 @@ pub use sidebar::{
 };
 use sidebar::{Item, Sidebar};
 use timeline::{TimelineSource, TimelineState, TimelineStatus, paint_timeline};
-mod relist;
+pub(super) mod relist;
 mod widths;
 use finder::{Edit, Finder};
 use widths::Widths;
