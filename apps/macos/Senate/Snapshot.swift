@@ -111,6 +111,10 @@ enum Snapshot {
             store.place = .section(.inbox)
             store.folded = []
             await shot("inbox")
+            // What the person sent: with FAKE_QUIET, what went quiet is folded last.
+            store.inboxFilter = .sent
+            await shot("inbox-sent")
+            store.inboxFilter = .all
             // ⌘J on a browse page: the Secretary, summoned in place.
             store.summonSecretary(text: "Summarize what waits on me")
             await shot("inbox-secretary")

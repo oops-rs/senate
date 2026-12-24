@@ -68,6 +68,11 @@ async fn main() {
     }
     w.status.roles = Some(common::roles());
     common::busy_senate(&mut w);
+    // FAKE_QUIET=1: work nobody closed and decisions nobody voted on, days
+    // old, beside what is current.
+    if std::env::var("FAKE_QUIET").is_ok_and(|v| v == "1") {
+        common::quiet(&mut w);
+    }
     // Every session state on every committee, and their timelines, which
     // grow while watched (`FAKE_TIMELINE_EVERY=<s>`, 0 for never).
     common::session_tree(&mut w);

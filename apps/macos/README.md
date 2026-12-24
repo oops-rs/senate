@@ -99,6 +99,7 @@ SENATE_HOME=/tmp/sh SENATE_APP_SHOW=1 "$BUILT_PRODUCTS_DIR/Senate.app/Contents/M
 | `FAKE_SESSIONS_EVERY_MS=<ms>` | the fake daemon: that often a session did something and the daemon says `sessions`, as on every hook (50: twenty busy agents); `FAKE_INBOX_EVERY_MS` likewise for an `inbox` line |
 | `FAKE_TIMELINE_EVERY=<s>` | the fake daemon: how often a watched timeline grows (default 6; 0 never) |
 | `FAKE_SECRETARY=<state>` | the fake daemon: the default secretary already there (`running`, `paused`, `ended`, `stopped`, `elsewhere`); none by default |
+| `FAKE_QUIET=1` | the fake daemon: requests and open decisions that went quiet days ago |
 | `FAKE_STREAM=1` | the fake daemon: a session, `stream`, whose reply arrives a few characters every 20-40 ms while watched |
 | `FAKE_WORKING=N` | the fake daemon: N more sessions, all working, cycling the four runtimes |
 | `SENATE_APP_MD_DEBUG=1` | the conversation page starts with its debug overlay (⌥D): blocks replaced and appended, lines highlighted, render times |

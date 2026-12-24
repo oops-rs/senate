@@ -4431,6 +4431,40 @@ pub fn proposal(
     )
 }
 
+/// Alice's own requests that went quiet days ago, and open decisions: old
+/// ones (one in the older form) and one from today.
+pub fn quiet(w: &mut World) {
+    let ago = |days: i64| Utc::now() - chrono::Duration::days(days);
+    for (root, title, days) in [
+        (801, "Sync the base branch changes", 11),
+        (802, "Move the build to the new runner", 9),
+        (803, "Check the release notes for 2.4", 6),
+        (804, "Compare the two search indexes", 2),
+    ] {
+        let mut t = suspended(root, title, "claude");
+        t.kind = Kind::Request;
+        t.from = Address::senior(&alice());
+        t.on_behalf_of = None;
+        t.state = StatusState::Processing;
+        t.triage = None;
+        t.reason = None;
+        t.since_ts = ago(days);
+        w.threads.push(t);
+    }
+    let c = committee();
+    for (root, title, days) in [
+        (820, "One cache with one freshness rule", 20),
+        (821, "Keep the ledger export read-only", 12),
+        (822, "Drop the old refund endpoint", 0),
+    ] {
+        let mut p = proposal(&c, root, title, senate_core::ProposalEffect::Decision);
+        p.1.opened_at = ago(days);
+        p.1.updated_at = ago(days);
+        p.1.legacy = root == 820;
+        w.governance.proposals.push(p);
+    }
+}
+
 /// The action a proposal hands `deployer`: params with a bidi override and
 /// a zero-width space hidden in them, which every surface shows escaped.
 pub fn action_spec() -> senate_core::ActionSpec {

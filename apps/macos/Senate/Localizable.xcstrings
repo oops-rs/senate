@@ -22204,13 +22204,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Nothing happened in these for a day, or a week for decisions. Close what is finished."
+            "value": "Quiet for a day, or a week for decisions. Close what is done."
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "这些事一天内没有动静（决定为一周）。做完的可以关闭。"
+            "value": "一天没有动静（决定为一周）。做完的可以关闭。"
           }
         }
       }
