@@ -728,8 +728,9 @@ Convening and adjourning are human-gated: offer them, do not start them unasked.
 # Standing Cross-Committee Mandates (Joint)
 
 - Any senator can inspect active standing mandates covering its committee with `joint(action=\"list\")`.
-- When two or more committees repeatedly need cross-committee execution without per-request confirmation, a **committee chair** can propose a scoped, time-bounded mandate with `joint(action=\"propose\")` (naming its own committee, target committees, and reason).
-- Only a human operator can activate a proposed mandate; agents never self-activate.
+- Send a request to another committee as usual. If nothing covers the two, it waits for the person, who can approve it for the whole task at once. After that, requests, questions and notes between the two go there directly until the task's thread is closed or a week passes in silence.
+- A **committee chair** that knows ahead that its work crosses committees can ask first with `joint(action=\"propose\", committees, reason, goal?)`. The person approves once. Close that thread when the task is done: it ends the mandate.
+- Only the person can approve either; agents never do. Neither authorizes a merge, release or deployment.
 ",
     },
     GuideEntry {

@@ -344,11 +344,25 @@ senate committee joint list
 senate committee joint dissolve interface-review
 ```
 
+#### One approval for a task
+
+You rarely need to open a mandate yourself. When a request for another committee waits on your desk, approve it for its whole task: **Approve for This Task** in the apps, or
+
+```sh
+senate desk forward ibot#191 --for-task
+```
+
+It is delivered with your authorization, and both committees can then send each other requests, questions and notes directly. The receiving chair still decides which requests to accept. This ends when the task's thread is closed or after 7 days without a message, and `senate committee joint list` shows it as `task-191-ibot`. Merging, releasing and deploying keep their own confirmations. To let only that one request through, use **Approve Once** or `--authorize`.
+
+A chair that knows its work will cross committees can ask first with `joint(action="propose", committees, reason, goal?)`. You approve that the same way, once, and closing the proposal's thread ends it.
+
+#### Standing mandates
+
 By default, each committee’s chair can send questions, notes and execution requests to a seat in another member committee for seven days. For example, a chair can use `ask(to="commons::chair", request=true, body="Verify the interface")`. Both logs identify the mandate and the person who authorized it. Replies to forwarded requests return to the originating thread.
 
 Use `--participants all` to include seated members, `--scope discuss` for questions and notes, and `--ttl 2d` or `--no-expiry` to change the lifetime. New messages follow ordinary routing as soon as the mandate expires or is dissolved. Existing direct chair discussions continue under the usual rules. Permission prompts, appointments, host configuration and human decisions retain their own authorization checks.
 
-Chairs can send a proposal with `joint(action="propose", name, committees, reason, scope?, participants?, ttl?)`. The Speaker’s docket shows the reason and exact activation command. Submitting or answering the proposal grants no authority. Senators can use `joint(action="list")` to see active mandates for their seat.
+A chair's proposal that also gives a `name` (and `scope?`, `participants?`, `ttl?`) shows you the command for such a longer mandate. Submitting or answering a proposal grants no authority. Senators can use `joint(action="list")` to see active mandates for their seat.
 
 A committee that has served its purpose can be archived. Nothing is deleted: archiving is an event in the committee's own log, and unarchiving undoes it.
 
