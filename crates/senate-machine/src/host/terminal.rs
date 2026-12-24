@@ -1132,12 +1132,13 @@ where
     };
     // draw handles partial writes and waits for writable readiness. Bound
     // cleanup in case the attached terminal has disappeared.
-    let mut reset = attachment_reset(native, &probe, &record);
-    if moved.into_inner()
-        && let Ok(own) = std::env::current_dir()
-    {
-        reset.extend(super::folder::set(&own));
-    }
+    let own = if moved.into_inner() {
+        std::env::current_dir().ok()
+    } else {
+        None
+    };
+    let folder = own.map(|dir| super::folder::set(&dir)).unwrap_or_default();
+    let reset = attachment_reset(native, &probe, &folder, &record);
     let _ = tokio::time::timeout(Duration::from_millis(250), terminal.draw(&reset)).await;
     let elapsed = started.elapsed();
     if let Ok(reason) = result {
@@ -1150,8 +1151,14 @@ where
 }
 
 // All exits share this reset, including failed draws and interrupted writes.
-fn attachment_reset(native: bool, probe: &TerminalProbe, record: &status::Record) -> Vec<u8> {
+fn attachment_reset(
+    native: bool,
+    probe: &TerminalProbe,
+    folder: &[u8],
+    record: &status::Record,
+) -> Vec<u8> {
     let mut reset = reset_display(native, probe);
+    reset.extend_from_slice(folder);
     reset.extend_from_slice(super::title::RESTORE);
     reset.extend_from_slice(record.clear());
     reset
@@ -1438,12 +1445,14 @@ mod tests {
             let mut record = status::Record::default();
             let probe = TerminalProbe::default();
             assert!(
-                attachment_reset(native, &probe, &record).ends_with(super::super::title::RESTORE)
+                attachment_reset(native, &probe, b"", &record)
+                    .ends_with(super::super::title::RESTORE)
             );
             record.update(Some("working".to_owned()));
             record.update(None);
             assert!(
-                attachment_reset(native, &probe, &record).ends_with(b"\x1b]7501;state=clear\x1b\\")
+                attachment_reset(native, &probe, b"", &record)
+                    .ends_with(b"\x1b]7501;state=clear\x1b\\")
             );
         }
     }
