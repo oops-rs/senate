@@ -103,6 +103,14 @@ struct Cursor {
     offset: u64,
 }
 
+/// The database file in `dir`, as SQLite must get it. On Windows it takes a
+/// path starting with `\\` for a network one, `\\?\C:\` too, and shares one lock
+/// handle between the connections of a process. Two that take a shared lock at
+/// once there can leave it held, and no later open gets past the recovery.
+fn database(dir: &Path) -> io::Result<PathBuf> {
+    Ok(crate::paths::without_verbatim(&dir.canonicalize()?).join(DB))
+}
+
 impl Index {
     fn new(conn: Connection, _home: &Path) -> Self {
         Self(
@@ -146,7 +154,7 @@ impl Index {
             meta.is_dir() && crate::fsmode::private(&dir, &meta),
             "session search directory must be private"
         );
-        let path = dir.canonicalize()?.join(DB);
+        let path = database(&dir)?;
         if let Err(error) = fs::symlink_metadata(&path)
             && error.kind() == io::ErrorKind::NotFound
         {
@@ -224,7 +232,7 @@ impl Index {
             meta.is_dir() && crate::fsmode::private(&dir, &meta),
             "session search directory must be private"
         );
-        let path = dir.canonicalize()?.join(DB);
+        let path = database(&dir)?;
         let meta = fs::symlink_metadata(&path)?;
         ensure!(
             meta.is_file() && crate::fsmode::private(&path, &meta),
@@ -831,6 +839,18 @@ mod tests {
                 .1,
             long
         );
+    }
+
+    /// SQLite reads `\\?\C:\` as a network path and then locks unsafely
+    /// between threads; see [`database`].
+    #[test]
+    fn sqlite_never_takes_the_local_index_for_a_network_file() -> anyhow::Result<()> {
+        let home = tempfile::tempdir()?;
+        for index in [Index::open(home.path())?, Index::open_read(home.path())?] {
+            let path = index.0.path().context("the index is a file")?;
+            assert!(!path.starts_with(r"\\"), "{path}");
+        }
+        Ok(())
     }
 
     #[test]
