@@ -34,7 +34,7 @@ use super::{
 use crate::paths::Paths;
 use serde_json::{Value, json};
 
-mod status;
+pub(super) mod status;
 #[cfg(any(windows, test))]
 mod win_console;
 #[cfg(windows)]
@@ -613,10 +613,9 @@ async fn attach_socket(
                 daemon_socket: paths.socket(),
                 host_id: host_id.clone(),
             };
-            let source = if super::scratch::is_scratch(&paths, &host_id) {
-                status::Source::Scratch
-            } else {
-                status::Source::Local(&drops)
+            let source = match super::scratch::record(&paths, &host_id) {
+                Some(scratch) => status::Source::Scratch(scratch.cwd),
+                None => status::Source::Local(&drops),
             };
             drive(
                 stream,
@@ -893,6 +892,16 @@ where
     let (updates, mut reports) = tokio::sync::watch::channel::<Option<String>>(None);
     let (controls, mut control) = tokio::sync::mpsc::channel::<Vec<u8>>(4);
     let mut record = status::Record::default();
+    let moved = std::sync::atomic::AtomicBool::new(false);
+    let folder = async {
+        if let Some(dir) = source.folder().await {
+            let said = super::folder::set(&dir);
+            if !said.is_empty() && controls.send(said).await.is_ok() {
+                moved.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+        std::future::pending::<()>().await;
+    };
     let to_host = async {
         let mut support = Some(support);
         let mut last_size = terminal.window().ok();
@@ -1116,13 +1125,19 @@ where
     };
     let result = tokio::select! {
         () = source.follow(detected, updates, label) => unreachable!(),
+        () = folder => unreachable!(),
         result = to_host => result,
         result = to_screen => result,
         reason = signals.terminated() => Ok(reason),
     };
     // draw handles partial writes and waits for writable readiness. Bound
     // cleanup in case the attached terminal has disappeared.
-    let reset = attachment_reset(native, &probe, &record);
+    let mut reset = attachment_reset(native, &probe, &record);
+    if moved.into_inner()
+        && let Ok(own) = std::env::current_dir()
+    {
+        reset.extend(super::folder::set(&own));
+    }
     let _ = tokio::time::timeout(Duration::from_millis(250), terminal.draw(&reset)).await;
     let elapsed = started.elapsed();
     if let Ok(reason) = result {

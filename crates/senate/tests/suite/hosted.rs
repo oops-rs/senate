@@ -3789,6 +3789,79 @@ async fn a_read_only_attach_shows_the_screen_and_types_nothing() {
     attach(&h, &alias, b"\x1d").await;
 }
 
+/// The person's terminal learns the session's folder while it is attached
+/// and gets their own back; around `senate watch` it learns the title and,
+/// having said it takes one, the status, both taken back at the end.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_terminal_learns_the_folder_and_what_the_grid_shows() {
+    async fn until(output: &mut pty_process::OwnedReadPty, seen: &mut Vec<u8>, marker: &str) {
+        let read = async {
+            let mut buf = [0; 4096];
+            while !seen.windows(marker.len()).any(|w| w == marker.as_bytes()) {
+                let n = output.read(&mut buf).await.unwrap();
+                assert_ne!(n, 0, "closed before {marker:?}");
+                seen.extend_from_slice(&buf[..n]);
+            }
+        };
+        let found = tokio::time::timeout(TIMEOUT, read).await;
+        let seen = String::from_utf8_lossy(seen);
+        assert!(found.is_ok(), "no {marker:?} in {seen:?}");
+    }
+    let (h, alias, _) = watched_session().await;
+    let open = |args: &[&str]| {
+        let mut cmd = tokio::process::Command::new(BIN);
+        testenv::isolate_async(&mut cmd, h.dir.path());
+        cmd.args(args)
+            .current_dir(h.dir.path())
+            .env("SENATE_HOME", h.paths.home())
+            .kill_on_drop(true);
+        let (pty, pts) = pty_process::open().unwrap();
+        pty.resize(pty_process::Size::new(30, 120)).unwrap();
+        let child = pty_process::Command::from(cmd).spawn(pts).unwrap();
+        let (output, input) = pty.into_split();
+        (child, output, input, Vec::new())
+    };
+    let own = h.dir.path().canonicalize().unwrap();
+    let (own, project) = (own.to_str().unwrap(), "/watched\x1b\\");
+
+    let (mut child, mut output, mut input, mut seen) = open(&["attach", &alias]);
+    until(&mut output, &mut seen, "\x1b[c").await;
+    input.write_all(b"\x1b[?62;22c").await.unwrap();
+    until(&mut output, &mut seen, "\x1b]7;file://").await;
+    until(&mut output, &mut seen, project).await;
+    seen.clear();
+    input.write_all(b"\x1d").await.unwrap();
+    until(&mut output, &mut seen, &format!("{own}\x1b\\")).await;
+    let ended = tokio::time::timeout(TIMEOUT, child.wait()).await.unwrap();
+    assert!(ended.unwrap().success());
+
+    // A listed session is a link to it.
+    let (mut child, mut output, _input, mut seen) = open(&["status"]);
+    let link = "\x1b]8;;senate://open/v1/session/";
+    until(&mut output, &mut seen, link).await;
+    child.kill().await.unwrap();
+
+    let (mut child, mut output, mut input, mut seen) = open(&["watch"]);
+    until(&mut output, &mut seen, "\x1b]7501;?\x1b\\").await;
+    input
+        .write_all(b"\x1b]7501;?:states=idle,working,done,blocked\x1b\\")
+        .await
+        .unwrap();
+    until(&mut output, &mut seen, "\x1b[22;0t\x1b]2;").await;
+    until(&mut output, &mut seen, "senate watch\x07").await;
+    until(&mut output, &mut seen, ":app=senate:title=").await;
+    seen.clear();
+    input.write_all(b"q").await.unwrap();
+    until(
+        &mut output,
+        &mut seen,
+        "\x1b[23;0t\x1b]7501;state=clear\x1b\\",
+    )
+    .await;
+    let ended = tokio::time::timeout(TIMEOUT, child.wait()).await.unwrap();
+    assert!(ended.unwrap().success());
+}
+
 /// A raw watcher of a host's `see` socket: the sizes it was told and the
 /// text the TUI wrote, as they come.
 struct RawWatcher {

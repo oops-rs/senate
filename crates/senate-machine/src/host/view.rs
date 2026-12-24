@@ -75,6 +75,7 @@ mod finder;
 mod footer;
 pub mod governance;
 mod header;
+mod outer;
 mod proposal;
 mod secretary;
 mod selection;
@@ -2453,8 +2454,12 @@ async fn stay(
 ) -> anyhow::Result<Left> {
     let terminal = RawTerminal::open(true).await?;
     terminal.draw(b"\x1b[?2004h").await?;
+    let mut outer = outer::Outer::default();
+    terminal.draw(outer::Outer::ASK).await?;
     let (widths, typed) = Widths::measure(&terminal).await;
+    let typed = outer.answered(&typed);
     viewer.widths = widths;
+    terminal.draw(&outer.open(viewer)).await?;
     let mut signals = Signals::new()?;
     let mut listing = tokio::time::interval(REFRESH);
     let mut in_flight: Option<Listing> = None;
@@ -2497,6 +2502,7 @@ async fn stay(
             if recover || viewer.displayed.is_none() {
                 changes.push_str(std::str::from_utf8(scroll::MOUSE_ON).unwrap_or_default());
             }
+            changes.push_str(&outer.changes(viewer));
             if !changes.is_empty() {
                 // Terminals that support synchronized output present the
                 // whole patch at once. Other terminals ignore the brackets.
@@ -2510,6 +2516,7 @@ async fn stay(
                         stuck = true;
                         recover = true;
                         viewer.displayed = None;
+                        outer.forget();
                     }
                 }
             }
@@ -2610,7 +2617,7 @@ async fn stay(
                 Ok((n > 0).then(|| input[..n].to_vec()))
             } => {
                 let Some(bytes) = n? else {break Left::Quit;};
-                pending.extend(bytes);
+                pending.extend(outer.answered(&bytes));
                 let (rows, cols) = terminal.window()?;
                 let previous_csi = viewer.unknown_csi;
                 let room_before = viewer.conferences.room.as_ref().map(|room| room.id.clone());
@@ -2670,6 +2677,7 @@ async fn stay(
         b"\x18\x1b[?2026l".as_slice(),
         scroll::MOUSE_OFF,
         RESET_DISPLAY,
+        &outer.close(),
     ]
     .concat();
     let _ = tokio::time::timeout(Duration::from_millis(250), terminal.draw(&cleanup)).await;
@@ -3450,7 +3458,7 @@ mod tests {
         assert_eq!(viewer.focus, 0, "still on d");
     }
 
-    fn viewer_session(alias: &str) -> Session {
+    pub(super) fn viewer_session(alias: &str) -> Session {
         Session {
             key: alias.to_owned(),
             alias: alias.to_owned(),

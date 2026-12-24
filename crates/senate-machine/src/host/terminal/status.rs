@@ -5,14 +5,51 @@ use crate::host::{
 };
 use crate::ipc::{self, AttentionTier as Tier, Request};
 use base64::{Engine, engine::general_purpose::STANDARD};
-use std::{path::Path, time::Duration};
+use std::{
+    path::{Path, PathBuf},
+    time::Duration,
+};
 use tokio::sync::{oneshot, watch};
 
 const PREFIX: &[u8] = b"\x1b]7501;?";
-const CLEAR: &[u8] = b"\x1b]7501;state=clear\x1b\\";
+/// Ask the terminal whether it takes reports.
+pub(in crate::host) const ASK: &[u8] = b"\x1b]7501;?\x1b\\";
+pub(in crate::host) const CLEAR: &[u8] = b"\x1b]7501;state=clear\x1b\\";
+
+/// Whether a terminal that answered `caps` takes `value` for `key`.
+fn supports(caps: &str, key: &str, value: &str) -> bool {
+    caps.split(':')
+        .filter_map(|p| p.split_once('='))
+        .find(|p| p.0 == key)
+        .is_none_or(|(_, list)| list.split(',').any(|v| v == value))
+}
+
+/// The report of `state` for a terminal that answered `caps`; `None` when
+/// it does not take that state.
+pub(in crate::host) fn report(
+    caps: &str,
+    state: &str,
+    kind: Option<&str>,
+    app: &str,
+    title: &str,
+) -> Option<String> {
+    if !supports(caps, "states", state) {
+        return None;
+    }
+    let kind = kind
+        .filter(|kind| supports(caps, "kinds", kind))
+        .map(|kind| format!(":kind={kind}"))
+        .unwrap_or_default();
+    // A control character would make the terminal drop the whole report.
+    let title: String = title.chars().filter(|c| !c.is_control()).collect();
+    let title = STANDARD.encode(&title[..title.floor_char_boundary(192)]);
+    Some(format!(
+        "\x1b]7501;state={state}{kind}:app={app}:title={title}\x1b\\"
+    ))
+}
 
 #[derive(Default)]
-pub(super) struct Replies {
+pub(in crate::host) struct Replies {
     held: Vec<u8>,
     overflow: bool,
     pub caps: Option<String>,
@@ -76,7 +113,8 @@ impl Replies {
 pub(super) enum Source<'a> {
     Local(&'a LocalDrop),
     Remote(&'a RemoteDrop),
-    Scratch,
+    /// A scratch terminal, opened in this directory.
+    Scratch(PathBuf),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -98,6 +136,24 @@ impl Source<'_> {
                 ..
             }) => Some(path),
             _ => None,
+        }
+    }
+
+    /// The directory it works in, when that is on this machine.
+    pub async fn folder(&self) -> Option<PathBuf> {
+        match self {
+            Self::Local(drop) => {
+                let rows: ipc::SessionsReply =
+                    ipc::request(&drop.daemon_socket, &Request::AttachChoices, LIMIT, LIMIT)
+                        .await
+                        .ok()?;
+                rows.rows
+                    .into_iter()
+                    .find(|row| row.host_id == drop.host_id)
+                    .map(|row| row.dir)
+            }
+            Self::Remote(_) => None,
+            Self::Scratch(dir) => Some(dir.clone()),
         }
     }
 
@@ -133,7 +189,7 @@ impl Source<'_> {
                 && match self {
                     Self::Local(d) => r.host_id == d.host_id,
                     Self::Remote(d) => r.session_id == d.session_id,
-                    Self::Scratch => false,
+                    Self::Scratch(_) => false,
                 }
         })?;
         let mut kind = row
@@ -176,7 +232,7 @@ impl Source<'_> {
         let Ok(caps) = support.await else {
             return std::future::pending().await;
         };
-        if matches!(self, Self::Scratch) {
+        if matches!(self, Self::Scratch(_)) {
             return std::future::pending().await;
         }
         let events = self.socket().map(|path| Events::follow(path.to_owned()));
@@ -217,12 +273,6 @@ struct State {
 
 impl State {
     fn report(&mut self, s: Sample, caps: &str, label: &str) -> Option<String> {
-        let supports = |key: &str, value: &str| {
-            caps.split(':')
-                .filter_map(|p| p.split_once('='))
-                .find(|p| p.0 == key)
-                .is_none_or(|(_, list)| list.split(',').any(|v| v == value))
-        };
         let state = match s.tier {
             _ if s.kind.is_some() || s.tier == Tier::NeedsYou => "blocked",
             Tier::Working => {
@@ -246,24 +296,12 @@ impl State {
             }
             _ => return None,
         };
-        if !supports("states", state) {
-            return None;
-        }
-        let kind = s
-            .kind
-            .filter(|k| supports("kinds", k))
-            .map(|k| format!(":kind={k}"))
-            .unwrap_or_default();
         let app = if s.app == "claude" {
             "claude-code"
         } else {
             s.app
         };
-        // A control character would make the terminal drop the whole report.
-        let label: String = label.chars().filter(|c| !c.is_control()).collect();
-        let title = STANDARD.encode(&label[..label.floor_char_boundary(192)]);
-        let report = format!("\x1b]7501;state={state}{kind}:app={app}:title={title}\x1b\\");
-        Some(report)
+        report(caps, state, s.kind, app, label)
     }
 }
 

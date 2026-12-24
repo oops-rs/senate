@@ -9,8 +9,13 @@
 
 /// Save the viewer's title, then set it to `label` (at attach).
 pub(crate) fn set(label: &str) -> Vec<u8> {
+    format!("\x1b[22;0t{}", change(label)).into_bytes()
+}
+
+/// Change the title set at attach, keeping the one saved then.
+pub(crate) fn change(label: &str) -> String {
     let label: String = label.chars().filter(|c| !c.is_control()).collect();
-    format!("\x1b[22;0t\x1b]2;{label}\x07").into_bytes()
+    format!("\x1b]2;{label}\x07")
 }
 
 /// Restore the title the viewer had before it attached (at detach).

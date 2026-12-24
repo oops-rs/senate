@@ -57,6 +57,7 @@ pub mod prompt;
 use agentamer::terminal::{emulation, input, keyboard, scroll};
 pub mod scratch;
 
+mod folder;
 mod terminal;
 #[cfg(windows)]
 pub(crate) use terminal::ConsoleEvents;

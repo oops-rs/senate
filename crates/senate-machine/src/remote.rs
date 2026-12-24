@@ -1148,7 +1148,7 @@ pub fn local_machine_name(paths: &Paths) -> String {
 
 #[cfg(unix)]
 #[allow(unsafe_code)]
-fn host_name() -> Option<String> {
+pub(crate) fn host_name() -> Option<String> {
     let mut buffer = [0u8; 256];
     // SAFETY: the buffer is valid for its length; gethostname writes a
     // NUL-terminated name into it (truncated if longer).
@@ -1161,7 +1161,7 @@ fn host_name() -> Option<String> {
 }
 
 #[cfg(not(unix))]
-fn host_name() -> Option<String> {
+pub(crate) fn host_name() -> Option<String> {
     std::env::var("COMPUTERNAME").ok()
 }
 
