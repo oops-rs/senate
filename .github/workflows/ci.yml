@@ -7,7 +7,11 @@ env:
   CARGO_TERM_COLOR: never
 jobs:
   probe:
-    name: Probe (windows)
+    name: Probe ${{ matrix.mode }}
+    strategy:
+      fail-fast: false
+      matrix:
+        mode: [index, observe, raw]
     runs-on: windows-2022
     steps:
       - uses: actions/checkout@v4
@@ -23,14 +27,12 @@ jobs:
         run: |
           exe=$(cargo test --locked -p senate-machine --lib --no-run --message-format=json 2>/dev/null | grep -o '"executable":"[^"]*senate_machine[^"]*"' | tail -1 | sed 's/.*:"//;s/"$//;s/\\\\/\//g')
           echo "$exe"
-          for load in 1 3; do
-            for mode in observe index index-held raw raw-held; do
-              for i in $(seq 1 $load); do
-                PROBE_MODE=$mode PROBE_SECS=40 "$exe" --ignored --exact context::tests::probe_concurrent_open --nocapture > out-$mode-$i.txt 2>&1 &
-              done
-              wait
-              echo "== $mode, $load at once"
-              cat out-$mode-*.txt | grep -E 'round|RESULT|file|panicked' | head -40
-              rm -f out-*.txt
+          for i in 1 2; do
+            for path in verbatim plain; do
+              if [ $path = verbatim ]; then export PROBE_VERBATIM=1; else unset PROBE_VERBATIM; fi
+              PROBE_MODE=${{ matrix.mode }} PROBE_SECS=100 "$exe" --ignored --exact context::tests::probe_concurrent_open --nocapture > out.txt 2>&1 || true
+              echo "== ${{ matrix.mode }} $path"
+              grep -E 'RESULT|raw path|panicked' out.txt || true
+              grep -m 4 'round ' out.txt || true
             done
           done

@@ -108,6 +108,9 @@ struct Cursor {
 /// handle between the connections of a process. Two that take a shared lock at
 /// once there can leave it held, and no later open gets past the recovery.
 fn database(dir: &Path) -> io::Result<PathBuf> {
+    if std::env::var_os("PROBE_VERBATIM").is_some() {
+        return Ok(dir.canonicalize()?.join(DB));
+    }
     Ok(crate::paths::without_verbatim(&dir.canonicalize()?).join(DB))
 }
 

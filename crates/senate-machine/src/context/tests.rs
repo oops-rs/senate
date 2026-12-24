@@ -1708,7 +1708,16 @@ fn probe_concurrent_open() {
     let home = home.path();
     append(&path, &[meta(), count(10, 2, 10, 2)]);
     drop(Index::open_with_context(home, true).unwrap());
-    let db = home.join("history").join("raw.db");
+    let history = home.join("history").canonicalize().unwrap();
+    let db = if std::env::var_os("PROBE_VERBATIM").is_some() {
+        history.join("raw.db")
+    } else {
+        crate::paths::without_verbatim(&history).join("raw.db")
+    };
+    eprintln!(
+        "raw path {}",
+        db.display().to_string().chars().take(4).collect::<String>()
+    );
     let raw = |path: &Path| -> rusqlite::Result<Connection> {
         let c = Connection::open(path)?;
         c.busy_timeout(Duration::from_secs(2))?;
@@ -1754,7 +1763,7 @@ fn probe_concurrent_open() {
                 eprintln!("{mode} round {rounds} after {t:?} code {code}: {e:#}");
             }
         }
-        if bad > 0 && bad <= 12 {
+        if false {
             for f in fs::read_dir(home.join("history")).unwrap().flatten() {
                 eprintln!(
                     "  file {:?} {:?}",
