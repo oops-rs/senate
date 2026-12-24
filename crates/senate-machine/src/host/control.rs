@@ -555,9 +555,13 @@ async fn type_line_once(
                 | super::evidence::Program::Done
                 | super::evidence::Program::Error,
             ) => None,
-            Some(super::evidence::Program::Working) => Some((TUI_BUSY, quiet)),
             Some(super::evidence::Program::Blocked) => None,
-            None => remaining(tty.screen.last_output()).map(|wait| (TUI_BUSY, wait)),
+            // Claude Code and agy also report `working` at their own prompt
+            // while a background task runs, however long that takes. A turn
+            // keeps drawing, so a quiet screen is one that takes a line.
+            Some(super::evidence::Program::Working) | None => {
+                remaining(tty.screen.last_output()).map(|wait| (TUI_BUSY, wait))
+            }
         },
     };
     if let Some((why, wait)) = wait {
@@ -1377,11 +1381,18 @@ mod tests {
         let (mut server, mut client) = UnixStream::pair()?;
         let now = 100_000_000_000;
 
-        // Quiet screen, but program explicitly reports Working -> still TUI_BUSY.
-        tty.screen.set_last_output(now - 60_000_000_000);
+        // Working and still drawing -> TUI_BUSY until the screen is quiet.
+        tty.screen.set_last_output(now - 4_000_000_000);
         tty.screen.report_program(Some(Program::Working));
         wake_once(&mut server, &viewer, &tty, Duration::from_secs(10), || now).await;
-        assert_eq!(reply(&mut client).await?.0, TUI_BUSY);
+        assert_eq!(reply(&mut client).await?, (TUI_BUSY, Some(6000)));
+
+        // Working for a background task, but at its prompt and quiet -> wakes.
+        tty.screen.set_last_output(now - 60_000_000_000);
+        wake_once(&mut server, &viewer, &tty, Duration::from_secs(10), || now).await;
+        assert_eq!(reply(&mut client).await?, (NUDGED, None));
+        let mut line = [0; 64];
+        assert!(slave.read(&mut line).unwrap_or(0) > 0);
 
         // Program reports Blocked (even without a menu on screen) -> PROMPT_SHOWN.
         tty.screen.report_program(Some(Program::Blocked));
