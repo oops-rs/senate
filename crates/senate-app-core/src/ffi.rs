@@ -411,7 +411,11 @@ pub fn project_inbox_feed(
     agent_filter: Option<String>,
     query: Option<String>,
 ) -> crate::state::InboxFeed {
-    state.project_inbox(agent_filter.as_deref(), query.as_deref())
+    state.project_inbox(
+        agent_filter.as_deref(),
+        query.as_deref(),
+        std::time::SystemTime::now(),
+    )
 }
 
 /// Return the items of `feed` matching `filter`.
@@ -700,10 +704,13 @@ impl AppCore {
     pub async fn close(&self, committee: String, thread: u64) -> Result<(), CoreError> {
         let committee = self.committee_id(&committee)?;
         self.act(Action::Close {
-            committee,
+            committee: committee.clone(),
             thread: Seq(thread),
         })
-        .await
+        .await?;
+        // An open proposal is put away the same way, without a vote.
+        self.proposals_changed(committee);
+        Ok(())
     }
 
     /// Accept a delivered task thread awaiting verification and archive/close it.

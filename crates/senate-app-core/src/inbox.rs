@@ -2,7 +2,7 @@
 
 use std::cmp::Reverse;
 use std::collections::BTreeMap;
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use crate::state::{
     AppState, ApprovalRequest, ArtifactItem, CommissionThread, DocketEntry, HostedSession,
@@ -108,8 +108,21 @@ impl From<&ApprovalRequest> for SessionGate {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
 pub enum UnifiedThreadState {
     NeedsAction,
+    /// Not finished, and something was said in it within [`QUIET_THREAD`].
     InProgress,
     Done,
+    /// Not finished and not closed, but nothing has happened in it lately.
+    Quiet,
+}
+
+/// How long nothing may be said in a thread that is still "in progress".
+const QUIET_THREAD: Duration = Duration::from_secs(24 * 3600);
+/// How long an open decision stays among what needs the person now.
+const QUIET_PROPOSAL: Duration = Duration::from_secs(7 * 24 * 3600);
+
+/// Whether `last` is more than `after` ago. A clock behind it is not.
+fn quiet(last: SystemTime, after: Duration, now: SystemTime) -> bool {
+    now.duration_since(last).is_ok_and(|ago| ago > after)
 }
 
 /// One row per committee thread. A desk entry supplies the event needed by
@@ -121,6 +134,9 @@ pub struct UnifiedThread {
     pub root_seq: Option<u64>,
     pub title: String,
     pub since: SystemTime,
+    /// When anything was last said in it, when the server says.
+    #[uniffi(default = None)]
+    pub last_activity: Option<SystemTime>,
     pub updated: Option<u64>,
     /// The Inbox section it is listed in, as [`InboxItem::section`].
     #[uniffi(default = None)]
@@ -165,10 +181,18 @@ pub struct InboxItem {
     /// of the person now (their agents' work, what they sent).
     #[uniffi(default = None)]
     pub section: Option<InboxSection>,
+    /// Nothing has happened to it lately and it needs nothing of the person
+    /// now: listed last, folded, and not counted. An old open decision is
+    /// one too; it can still be decided or closed.
+    #[uniffi(default = false)]
+    pub quiet: bool,
 }
 
 impl InboxItem {
     fn matches(&self, filter: InboxFilter) -> bool {
+        if self.quiet && filter == InboxFilter::NeedsMe {
+            return false;
+        }
         match (filter, &self.payload) {
             (InboxFilter::All, _)
             | (InboxFilter::Gates | InboxFilter::NeedsMe, InboxItemPayload::Gate { .. })
@@ -298,7 +322,7 @@ impl ThreadSources<'_> {
             })
     }
 
-    fn project(self, key: ThreadKey<'_>, person: Option<&str>) -> UnifiedThread {
+    fn project(self, key: ThreadKey<'_>, person: Option<&str>, now: SystemTime) -> UnifiedThread {
         let Self {
             waiting,
             sent,
@@ -346,11 +370,23 @@ impl ThreadSources<'_> {
         } else {
             None
         };
+        let since = waiting
+            .map(|t| t.since)
+            .or_else(|| docket.map(|e| e.since))
+            .or_else(|| sent.map(|t| t.since))
+            .unwrap_or(SystemTime::UNIX_EPOCH);
+        let last_activity = waiting
+            .and_then(|t| t.last_activity)
+            .max(sent.and_then(|t| t.last_activity));
         let done = current_sent.is_some_and(|t| t.bucket == "completed_unread")
             || current_waiting.is_some_and(|t| t.answered && t.state != "processing");
         let state = match (needs_action, done, unread_for_me) {
             (true, _, _) | (false, false, true) => UnifiedThreadState::NeedsAction,
             (_, true, _) => UnifiedThreadState::Done,
+            // An older server does not say when: then when its state began.
+            _ if quiet(last_activity.unwrap_or(since), QUIET_THREAD, now) => {
+                UnifiedThreadState::Quiet
+            }
             _ => UnifiedThreadState::InProgress,
         };
 
@@ -372,11 +408,8 @@ impl ThreadSources<'_> {
                 .or_else(|| sent.map(|t| t.title.clone()))
                 .or_else(|| docket.map(|entry| entry.body.clone()))
                 .unwrap_or_default(),
-            since: waiting
-                .map(|t| t.since)
-                .or_else(|| docket.map(|e| e.since))
-                .or_else(|| sent.map(|t| t.since))
-                .unwrap_or(SystemTime::UNIX_EPOCH),
+            since,
+            last_activity,
             status_label: current_sent
                 .map(|t| t.bucket_label.clone())
                 .or_else(|| {
@@ -407,7 +440,12 @@ impl ThreadSources<'_> {
 }
 
 impl AppState {
-    pub(crate) fn project_inbox(&self, agent: Option<&str>, query: Option<&str>) -> InboxFeed {
+    pub(crate) fn project_inbox(
+        &self,
+        agent: Option<&str>,
+        query: Option<&str>,
+        now: SystemTime,
+    ) -> InboxFeed {
         if !self.online {
             return InboxFeed::default();
         }
@@ -505,7 +543,7 @@ impl AppState {
                 ThreadKey::Docket(..) => true,
             })
             .filter(|(_, sources)| sources.matches_agent(agent) && sources.matches_query(&query))
-            .map(|(key, sources)| sources.project(key, person))
+            .map(|(key, sources)| sources.project(key, person, now))
             .collect();
         threads.sort_by(|a, b| thread_order(a).cmp(&thread_order(b)));
 
@@ -517,17 +555,23 @@ impl AppState {
                     gate: Box::new(gate),
                 },
                 section: Some(InboxSection::HostedPrompt),
+                quiet: false,
             })
-            .chain(proposals.into_iter().map(|proposal| InboxItem {
-                id: format!("proposal:{}:{}", proposal.committee, proposal.root_seq),
-                payload: InboxItemPayload::Proposal {
-                    proposal: Box::new(proposal.clone()),
-                },
-                section: Some(InboxSection::Authorization),
+            .chain(proposals.into_iter().map(|proposal| {
+                let quiet = quiet(proposal.updated_at, QUIET_PROPOSAL, now);
+                InboxItem {
+                    id: format!("proposal:{}:{}", proposal.committee, proposal.root_seq),
+                    payload: InboxItemPayload::Proposal {
+                        proposal: Box::new(proposal.clone()),
+                    },
+                    section: (!quiet).then_some(InboxSection::Authorization),
+                    quiet,
+                }
             }))
             .chain(threads.into_iter().map(|thread| InboxItem {
                 id: thread.id.clone(),
                 section: thread.section,
+                quiet: thread.state == UnifiedThreadState::Quiet,
                 payload: InboxItemPayload::Thread {
                     thread: Box::new(thread),
                 },
@@ -584,6 +628,11 @@ mod tests {
     use crate::model::Model;
     use crate::state::inbox_fixtures::{approval, commission, docket, prompt_session, thread_item};
 
+    /// The fixtures' times are seconds after the epoch.
+    fn now() -> SystemTime {
+        SystemTime::UNIX_EPOCH + Duration::from_secs(1_000)
+    }
+
     fn fixture() -> AppState {
         let mut model = Model::default();
         model.online = true;
@@ -629,7 +678,7 @@ mod tests {
     #[test]
     fn one_thread_keeps_every_facet_and_the_original_desk_action_key() {
         let state = fixture();
-        let feed = state.project_inbox(None, None);
+        let feed = state.project_inbox(None, None, now());
         assert_eq!(
             feed.counts,
             InboxCounts {
@@ -702,8 +751,12 @@ mod tests {
     #[test]
     fn removing_each_source_independently_removes_its_facts() {
         let state = fixture();
-        let project =
-            |state: &AppState| thread(&state.project_inbox(None, None), "thread:payments:10");
+        let project = |state: &AppState| {
+            thread(
+                &state.project_inbox(None, None, now()),
+                "thread:payments:10",
+            )
+        };
 
         let mut without_waiting = state.clone();
         without_waiting.inbox.clear();
@@ -731,9 +784,12 @@ mod tests {
     #[test]
     fn filters_match_all_source_text_without_discarding_other_facets() {
         let state = fixture();
-        let full = thread(&state.project_inbox(None, None), "thread:payments:10");
+        let full = thread(
+            &state.project_inbox(None, None, now()),
+            "thread:payments:10",
+        );
         for query in ["  DESK FORWARDING ", "handoff", "thread payments"] {
-            let filtered = state.project_inbox(Some("unrelated-agent"), Some(query));
+            let filtered = state.project_inbox(Some("unrelated-agent"), Some(query), now());
             assert_eq!(filtered.counts.all, 1);
             assert_eq!(thread(&filtered, &full.id), full);
         }
@@ -750,7 +806,7 @@ mod tests {
         for (awaiting_acceptance, unread) in [(true, false), (false, true), (true, true)] {
             state.inbox[0].awaiting_acceptance = awaiting_acceptance;
             state.inbox[0].unread = unread;
-            let feed = state.project_inbox(None, None);
+            let feed = state.project_inbox(None, None, now());
             let review = thread(&feed, "thread:webway:10");
             assert_eq!(review.awaiting_acceptance, awaiting_acceptance);
             assert_eq!(review.unread, unread);
@@ -775,16 +831,16 @@ mod tests {
 
         for owner in ["alice", "senator::alice", "[senator::alice]"] {
             state.inbox[0].next_owner = Some(owner.into());
-            let feed = state.project_inbox(None, None);
+            let feed = state.project_inbox(None, None, now());
             let review = thread(&feed, "thread:webway:10");
             assert!(review.needs_me, "{owner}");
             assert_eq!(review.next_owner.as_deref(), Some(owner));
         }
 
         state.inbox[0].next_owner = None;
-        assert!(!thread(&state.project_inbox(None, None), "thread:webway:10").needs_me);
+        assert!(!thread(&state.project_inbox(None, None, now()), "thread:webway:10").needs_me);
         state.inbox[0].from = "[senator::alice]".into();
-        assert!(thread(&state.project_inbox(None, None), "thread:webway:10").needs_me);
+        assert!(thread(&state.project_inbox(None, None, now()), "thread:webway:10").needs_me);
 
         // The newer sent snapshot assigns review elsewhere, even on my own thread.
         state.inbox[0].next_owner = Some("[senator::alice]".into());
@@ -792,12 +848,12 @@ mod tests {
         sent.updated = 11;
         sent.next_owner = Some("[senator::claude1]".into());
         state.commissions = vec![sent];
-        let review = thread(&state.project_inbox(None, None), "thread:webway:10");
+        let review = thread(&state.project_inbox(None, None, now()), "thread:webway:10");
         assert_eq!(review.next_owner.as_deref(), Some("[senator::claude1]"));
         assert!(review.awaiting_acceptance && review.initiated_by_me && !review.needs_me);
 
         state.inbox[0].unread = true;
-        assert!(thread(&state.project_inbox(None, None), "thread:webway:10").needs_me);
+        assert!(thread(&state.project_inbox(None, None, now()), "thread:webway:10").needs_me);
     }
 
     fn open_proposal(
@@ -833,7 +889,7 @@ mod tests {
             open_proposal("payments", 10, 1),
             open_proposal("docs", 77, 2),
         ];
-        let feed = state.project_inbox(None, None);
+        let feed = state.project_inbox(None, None, now());
         assert_eq!(feed.counts.proposals, 2);
         // The proposal's own thread (payments #10) is the proposal item now.
         assert!(!feed.items.iter().any(|i| i.id == "thread:payments:10"));
@@ -865,13 +921,13 @@ mod tests {
         );
         // Searched by title, order or seq.
         for query in ["proposal 77", "NIGHTLY", "77"] {
-            let found = state.project_inbox(None, Some(query));
+            let found = state.project_inbox(None, Some(query), now());
             assert!(
                 found.items.iter().any(|i| i.id == "proposal:docs:77"),
                 "{query}"
             );
         }
-        let none = state.project_inbox(None, Some("zzz-nothing"));
+        let none = state.project_inbox(None, Some("zzz-nothing"), now());
         assert_eq!(none.counts.proposals, 0);
     }
 
@@ -885,10 +941,54 @@ mod tests {
         entry.can_decide = false;
         entry.can_forward = false;
         state.docket.push(rootless);
-        let feed = state.project_inbox(None, None);
+        let feed = state.project_inbox(None, None, now());
         let entry = thread(&feed, "docket:other-senate:payments:10");
         assert_eq!(entry.root_seq, None);
         assert!(!entry.needs_me && !entry.needs_authorization);
         assert!(thread(&feed, "thread:payments:10").needs_authorization);
+    }
+
+    #[test]
+    fn in_progress_needs_activity_within_a_day_and_an_old_decision_is_folded() {
+        let day = Duration::from_secs(24 * 3600);
+        let at = SystemTime::UNIX_EPOCH + day * 30;
+        let mut state = fixture();
+        state.inbox.clear();
+        state.docket.clear();
+        state.commissions = vec![
+            commission("a", 1, 1, "in_progress"),
+            commission("a", 2, 2, "in_progress"),
+            commission("a", 3, 3, "in_progress"),
+            commission("a", 4, 4, "completed_unread"),
+        ];
+        state.commissions[0].last_activity = Some(at - day / 2);
+        state.commissions[1].last_activity = Some(at - day * 2);
+        state.open_proposals = vec![open_proposal("a", 20, 0), open_proposal("a", 21, 0)];
+        state.open_proposals[0].updated_at = at - day * 8;
+        state.open_proposals[1].updated_at = at - day * 6;
+        let feed = state.project_inbox(None, None, at);
+        let of = |id: &str| feed.items.iter().find(|i| i.id == id).unwrap();
+        let state_of = |id: &str| thread(&feed, id).state;
+        assert_eq!(state_of("thread:a:1"), UnifiedThreadState::InProgress);
+        assert_eq!(state_of("thread:a:2"), UnifiedThreadState::Quiet);
+        // An older server says no time: its state's own start decides.
+        assert_eq!(state_of("thread:a:3"), UnifiedThreadState::Quiet);
+        // Unread news is not folded away, however old.
+        assert!(!of("thread:a:4").quiet);
+        assert_eq!(of("thread:a:4").section, Some(InboxSection::Unread));
+        assert!(of("proposal:a:20").quiet && of("proposal:a:20").section.is_none());
+        assert_eq!(
+            of("proposal:a:21").section,
+            Some(InboxSection::Authorization)
+        );
+        assert!(!of("proposal:a:21").quiet);
+        // What is folded counts nowhere as needing the person.
+        assert_eq!(feed.counts.authorization, 1);
+        assert_eq!(
+            usize::try_from(feed.counts.needs_me).unwrap(),
+            feed.filtered(InboxFilter::NeedsMe).len()
+        );
+        assert!(feed.filtered(InboxFilter::NeedsMe).iter().all(|i| !i.quiet));
+        assert!(feed.filtered(InboxFilter::All).len() > 5);
     }
 }

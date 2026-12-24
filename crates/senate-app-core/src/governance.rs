@@ -754,7 +754,7 @@ impl AppCore {
 
     /// Re-read a committee's open proposals into the snapshot, in the
     /// background: after the person acted on one.
-    fn proposals_changed(&self, committee: CommitteeId) {
+    pub(crate) fn proposals_changed(&self, committee: CommitteeId) {
         if let Ok(driver) = self.started() {
             let driver = std::sync::Arc::clone(driver);
             self.handle.spawn(async move {

@@ -1384,6 +1384,20 @@ final class CoreStore {
         return ok
     }
 
+    /// Close every one of `targets`, one after another, and stop at the
+    /// first that fails: the failure is shown, what is left stays listed.
+    func closeAll(_ targets: [InboxTarget]) async {
+        for target in targets {
+            guard await close(committee: target.committee, root: target.root) else { return }
+        }
+    }
+
+    func markAllRead(_ targets: [InboxTarget]) async {
+        for target in targets {
+            guard await markRead(committee: target.committee, root: target.root, seen: target.seen) else { return }
+        }
+    }
+
     func accept(_ thread: InboxThread) async {
         await accept(committee: thread.committee, root: thread.root)
     }

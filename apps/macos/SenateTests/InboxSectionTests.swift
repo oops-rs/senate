@@ -55,6 +55,22 @@ import SenateCore
         #expect(Int(feed.counts.unread) == groups[.unread])
     }
 
+    /// Old work and old decisions are one folded group at the end. They
+    /// count nowhere as needing the person, and each can be closed.
+    @Test func whatWentQuietIsLastAndUncounted() {
+        var feed = feed()
+        for i in feed.items.indices where id(feed.items[i]) == "thread:14" { feed.items[i].quiet = true }
+        let groups = InboxSectionGroup.groups(feed.items)
+        #expect(groups.last?.quiet == true && groups.last?.id == "quiet")
+        #expect(groups.last?.items.map(id) == ["thread:14"])
+        #expect(!groups.dropLast().contains { $0.quiet || $0.items.contains(where: \.quiet) })
+        #expect(groups.last?.items.first?.matches(.needsMe) == false)
+        #expect(groups.last?.items.first?.matches(.all) == true)
+        #expect(groups.last?.items.compactMap(\.closeTarget).map(\.root) == [14])
+        let unread = groups.first { $0.section == .unread }?.items.compactMap(\.readTarget)
+        #expect(unread?.map(\.root) == [9])
+    }
+
     @Test func emptySectionsAreLeftOutAndNothingIsRegrouped() {
         #expect(InboxSectionGroup.groups([]).isEmpty)
         let gatesOnly = feed().items.filter { $0.section == .hostedPrompt }
@@ -63,8 +79,9 @@ import SenateCore
     }
 
     @Test func everyHeaderHasItsTitleAndAction() {
-        for section in InboxSectionGroup.order {
-            let group = InboxSectionGroup(section: section, items: [])
+        let groups = InboxSectionGroup.order.map { InboxSectionGroup(section: $0, items: []) }
+            + [InboxSectionGroup(section: nil, quiet: true, items: [])]
+        for group in groups {
             for key in [group.titleKey, group.actionKey] {
                 #expect(L(key) != key, "\(key) has no entry")
             }

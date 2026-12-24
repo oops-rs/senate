@@ -182,6 +182,7 @@ fn an_older_snapshot_without_sections_still_decodes() {
     // A record from before `section` existed: its default is none.
     let item = InboxItem {
         id: "thread:a:1".into(),
+        quiet: false,
         payload: InboxItemPayload::Thread {
             thread: Box::new(
                 project_inbox_feed(state(reply()), None, None)

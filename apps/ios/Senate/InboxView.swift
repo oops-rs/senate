@@ -12,15 +12,19 @@ struct InboxSections {
     let needsAction: [UnifiedThread]
     let inProgress: [UnifiedThread]
     let done: [UnifiedThread]
+    /// Not finished, but nothing has happened in them lately: folded.
+    let quiet: [UnifiedThread]
+    let quietProposals: [ProposalSummaryView]
     let counts: InboxCounts
 
     var isEmpty: Bool {
         gates.isEmpty && proposals.isEmpty && needsAction.isEmpty && inProgress.isEmpty && done.isEmpty
+            && quiet.isEmpty && quietProposals.isEmpty
     }
 
     /// Every thread, in the core's order (authorization first, then what
     /// needs the person, then what they sent).
-    var threads: [UnifiedThread] { needsAction + inProgress + done }
+    var threads: [UnifiedThread] { needsAction + inProgress + done + quiet }
 
     /// The Speaker's desk requests the person may decide now: what a batch
     /// approval covers.
@@ -33,22 +37,26 @@ struct InboxSections {
         var needsAction: [UnifiedThread] = []
         var inProgress: [UnifiedThread] = []
         var done: [UnifiedThread] = []
+        var quiet: [UnifiedThread] = []
+        var quietProposals: [ProposalSummaryView] = []
         for item in filterInboxItems(feed: feed, filter: filter.core)
             where kind.admits(item.payload) && (committee == nil || item.payload.committee == committee) {
             switch item.payload {
             case let .gate(gate):
                 gates.append(gate)
             case let .proposal(proposal):
-                proposals.append(proposal)
+                if item.quiet { quietProposals.append(proposal) } else { proposals.append(proposal) }
             case let .thread(thread):
                 switch thread.state {
                 case .needsAction: needsAction.append(thread)
                 case .inProgress: inProgress.append(thread)
                 case .done: done.append(thread)
+                case .quiet: quiet.append(thread)
                 }
             }
         }
         return InboxSections(gates: gates, proposals: proposals, needsAction: needsAction, inProgress: inProgress, done: done,
+                             quiet: quiet, quietProposals: quietProposals,
                              counts: feed.counts)
     }
 }
@@ -169,6 +177,7 @@ struct InboxView: View {
     var showsProfileButton = true
 
     @State private var appointmentWork = false
+    @State private var quietShown = false
 
     var body: some View {
         @Bindable var router = router
@@ -206,17 +215,15 @@ struct InboxView: View {
                     }
                     if !sections.proposals.isEmpty {
                         Section(String(localized: "Proposals Awaiting Your Vote")) {
-                            ForEach(sections.proposals, id: \.rootSeq) { proposal in
-                                NavigationLink(value: Router.ProposalRef(committee: proposal.committee,
-                                                                         root: proposal.rootSeq)) {
-                                    ProposalInboxRow(proposal: proposal)
-                                }
+                            ForEach(sections.proposals, id: \.inboxKey) { proposal in
+                                proposalLink(proposal)
                             }
                         }
                     }
                     threadSection(String(localized: "Needs You"), sections.needsAction)
                     threadSection(String(localized: "In Progress"), sections.inProgress)
                     threadSection(String(localized: "Done"), sections.done)
+                    quietSection(sections)
 
                     if sections.isEmpty && !appointmentWork {
                         Section {
@@ -278,6 +285,44 @@ struct InboxView: View {
         switch thread.destination {
         case let .desk(ref): NavigationLink(value: ref) { InboxThreadRow(thread: thread) }
         case let .thread(ref): NavigationLink(value: ref) { InboxThreadRow(thread: thread) }
+        }
+    }
+
+    @ViewBuilder
+    private func quietSection(_ sections: InboxSections) -> some View {
+        let count = sections.quiet.count + sections.quietProposals.count
+        if count > 0 {
+            Section {
+                DisclosureGroup(isExpanded: $quietShown) {
+                    ForEach(sections.quietProposals, id: \.inboxKey) { proposalLink($0) }
+                    ForEach(sections.quiet, id: \.id) { thread in
+                        link(thread)
+                            .inboxThreadActions(thread: thread, store: store)
+                    }
+                } label: {
+                    Text(String(localized: "No Recent Activity")).badge(count)
+                }
+                .accessibilityIdentifier("inbox-quiet")
+            }
+        }
+    }
+
+    /// An open decision: it opens to be read and voted on, and can be put
+    /// away without a vote.
+    private func proposalLink(_ proposal: ProposalSummaryView) -> some View {
+        let key = "\(proposal.committee):\(proposal.rootSeq)"
+        return NavigationLink(value: Router.ProposalRef(committee: proposal.committee, root: proposal.rootSeq)) {
+            ProposalInboxRow(proposal: proposal)
+        }
+        .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+            Button(String(localized: "Close"), systemImage: "archivebox") {
+                Task {
+                    await store.control("close:\(key)") {
+                        try await $0.close(committee: proposal.committee, thread: proposal.rootSeq)
+                    }
+                }
+            }
+            .disabled(!store.canControl || store.busy.contains { $0.hasSuffix(key) })
         }
     }
 
@@ -446,6 +491,7 @@ struct InboxThreadRow: View {
         case .needsAction: thread.needsAuthorization ? "hand.raised" : "exclamationmark.circle"
         case .done: "checkmark.circle"
         case .inProgress: "arrow.triangle.2.circlepath"
+        case .quiet: "moon.zzz"
         }
     }
 
@@ -453,7 +499,7 @@ struct InboxThreadRow: View {
         switch thread.state {
         case .needsAction: Theme.attention
         case .done: Theme.primary
-        case .inProgress: Theme.onSurfaceVariant
+        case .inProgress, .quiet: Theme.onSurfaceVariant
         }
     }
 
@@ -494,7 +540,9 @@ struct InboxThreadRow: View {
                     if let entry = thread.docket { Chip(entry.kindLabel, tone: .agent) }
                     if thread.needsAuthorization { Chip(String(localized: "to decide"), tone: .attention) }
                     if thread.awaitingAcceptance { Chip(String(localized: "to accept"), tone: .attention) }
-                    if let status = thread.statusLabel { Chip(status) }
+                    if thread.state == .quiet {
+                        Chip(String(localized: "No Recent Activity"))
+                    } else if let status = thread.statusLabel { Chip(status) }
                     if let phase = thread.phase { Chip(phase, tone: .accent) }
                     Spacer(minLength: 0)
                     Text(thread.since, style: .relative)
@@ -712,4 +760,9 @@ struct UnsafeModeToggle: View {
         }
         .disabled(!store.canSpeak)
     }
+}
+
+extension ProposalSummaryView {
+    /// Two committees may each have a proposal at the same seq.
+    var inboxKey: String { "\(committee):\(rootSeq)" }
 }

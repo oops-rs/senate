@@ -1713,7 +1713,7 @@ private struct PermissionRow: View {
                     }
                     .disabled(disabled)
                 }
-        case .thread, .docket:
+        case .thread, .docket, .proposal:
             EmptyView()
         }
     }

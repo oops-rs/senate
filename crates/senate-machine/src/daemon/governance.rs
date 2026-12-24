@@ -40,6 +40,46 @@ pub(super) fn one_line(text: &str, max: usize) -> Option<String> {
     (!line.is_empty()).then_some(line)
 }
 
+/// The threads of one committee that stand closed, and who closed each.
+/// A proposal can be put away without a vote: its thread is archived. One
+/// revised, or taken up again, after that is open once more.
+#[derive(Debug, Clone, Default)]
+pub(super) struct ClosedThreads {
+    read: Seq,
+    by: std::collections::BTreeMap<Seq, senate_core::Address>,
+}
+
+impl ClosedThreads {
+    fn observe(&mut self, event: &senate_core::Event) {
+        let Some(root) = event.thread else { return };
+        match senate_core::StatusPayload::of(event) {
+            Some(status) if status.state == senate_core::StatusState::Archived => {
+                self.by.insert(root, event.from.clone());
+            }
+            Some(_) => {
+                self.by.remove(&root);
+            }
+            None if ProposalPayload::of(event).is_some() => {
+                self.by.remove(&root);
+            }
+            None => {}
+        }
+    }
+
+    /// Whether the proposal at `root` was put away by a person or by its
+    /// own author. Nobody else can take it out of the person's sight.
+    fn settles(
+        &self,
+        root: Seq,
+        author: &senate_core::Address,
+        people: &senate_core::People,
+    ) -> bool {
+        self.by.get(&root).is_some_and(|by| {
+            by == author || by.as_senator().is_some_and(|name| people.is_person(name))
+        })
+    }
+}
+
 impl Shared {
     /// The committee a governance read acts on and the client it reads
     /// with: the session's scope when there is a session.
@@ -59,7 +99,56 @@ impl Shared {
         state: ProposalStateFilter,
     ) -> Result<ProposalsPage, IpcError> {
         let (committee, api) = self.governance_read(selector, committee)?;
-        api.proposals(&committee, state).await.map_err(server_error)
+        let mut page = api
+            .proposals(&committee, state)
+            .await
+            .map_err(server_error)?;
+        if state == ProposalStateFilter::Open
+            && let Some(oldest) = page.proposals.iter().map(|p| p.root_seq).min()
+        {
+            let closed = self
+                .closed_proposals(&api, &committee, oldest, page.head)
+                .await?;
+            let people = self.people();
+            page.proposals
+                .retain(|p| !closed.settles(p.root_seq, &p.author, &people));
+        }
+        Ok(page)
+    }
+
+    /// Which threads of `committee` since `oldest` were closed, up to `head`.
+    /// Only what was written since the last read is fetched again.
+    async fn closed_proposals(
+        &self,
+        api: &ApiClient,
+        committee: &CommitteeId,
+        oldest: Seq,
+        head: Seq,
+    ) -> Result<ClosedThreads, IpcError> {
+        let mut all = self.closed_proposals.lock().await;
+        let known = all.entry(committee.clone()).or_default();
+        if known.read > head {
+            // Another log took its place.
+            *known = ClosedThreads::default();
+        }
+        // Nothing before the oldest open proposal can close it.
+        known.read = known.read.max(oldest);
+        while known.read < head {
+            let page = api
+                .events(committee, known.read, Some(senate_core::api::MAX_PAGE))
+                .await
+                .map_err(server_error)?;
+            let Some(last) = page.events.iter().filter_map(crate::client::seq_of).max() else {
+                break;
+            };
+            for value in page.events {
+                if let crate::client::Decoded::Event(event) = crate::client::decode_event(value) {
+                    known.observe(&event);
+                }
+            }
+            known.read = last;
+        }
+        Ok(known.clone())
     }
 
     pub(super) async fn on_proposal_get(
@@ -509,5 +598,98 @@ mod tests {
         assert_eq!(one_line("abc\u{7}def", 100).as_deref(), Some("abcdef"));
         assert_eq!(one_line("abcdef", 3).as_deref(), Some("abc"));
         assert_eq!(one_line("  \n ", 3), None);
+    }
+
+    /// The person puts an open proposal away without voting on it, the
+    /// older form too. Its author may withdraw it. Another agent cannot
+    /// take it out of the person's sight, and a new revision reopens it.
+    #[tokio::test]
+    async fn a_closed_proposal_is_no_longer_open_and_was_not_voted_on() {
+        use senate_core::{ProposalState, StatusPayload, StatusState};
+        let dir = tempfile::tempdir().unwrap();
+        let (server, front) = super::super::appointed_tests::rig(dir.path(), Arc::default()).await;
+        let s = front.primary();
+        let c: CommitteeId = "studio".parse().unwrap();
+        let lead: Address = "senator::lead".parse().unwrap();
+        let snapshot = |title: &str| {
+            serde_json::json!({
+                "v": 1, "title": title, "resolution": title, "effect": {"kind": "decision"}
+            })
+        };
+        let open = async |meta: serde_json::Value| {
+            let event = NewEvent::new(c.clone(), Kind::Note, lead.clone(), "Adopt it")
+                .with_meta(meta::PROPOSAL, meta);
+            s.api.append(&event).await.unwrap().event.seq
+        };
+        let listed = async || {
+            let page = s
+                .on_proposals(
+                    &SessionSelector::default(),
+                    Some(c.clone()),
+                    ProposalStateFilter::Open,
+                )
+                .await
+                .unwrap();
+            let mut roots: Vec<_> = page.proposals.iter().map(|p| p.root_seq).collect();
+            roots.sort();
+            roots
+        };
+        let close = async |root: Seq, by: Option<&str>| {
+            let status = StatusPayload::new(StatusState::Archived);
+            let Some(by) = by else {
+                let reply = s
+                    .dispatch(Request::Task {
+                        session: SessionSelector::default(),
+                        thread: root,
+                        status,
+                        id: None,
+                        committee: Some(c.clone()),
+                        agent: None,
+                        as_person: true,
+                    })
+                    .await;
+                assert!(reply.ok, "{:?}", reply.error);
+                return;
+            };
+            let event = NewEvent::new(c.clone(), Kind::Status, by.parse().unwrap(), "")
+                .in_thread(root)
+                .with_meta(meta::STATUS, status.value());
+            let closed = s.api.append(&event).await;
+            assert_eq!(closed.is_ok(), by == "senator::lead", "{closed:?}");
+        };
+        let new = open(snapshot("one")).await;
+        let old = open(serde_json::json!(senate_core::PROPOSAL_DECISION)).await;
+        let withdrawn = open(snapshot("two")).await;
+        let kept = open(snapshot("three")).await;
+        assert_eq!(listed().await, [new, old, withdrawn, kept]);
+        close(new, None).await;
+        close(old, None).await;
+        close(withdrawn, Some("senator::lead")).await;
+        close(kept, Some("senator::worker")).await;
+        assert_eq!(listed().await, [kept]);
+        // A chair may archive any thread. That does not hide a proposal.
+        let mut closed = ClosedThreads::default();
+        closed.by.insert(kept, "senator::worker".parse().unwrap());
+        assert!(!closed.settles(kept, &lead, &s.people()));
+        let all = s
+            .on_proposals(
+                &SessionSelector::default(),
+                Some(c.clone()),
+                ProposalStateFilter::All,
+            )
+            .await
+            .unwrap()
+            .proposals;
+        assert_eq!(all.len(), 4);
+        assert!(
+            all.iter()
+                .all(|p| p.vote.is_none() && p.state == ProposalState::Open)
+        );
+        let revised = NewEvent::new(c.clone(), Kind::Note, lead.clone(), "Adopt it now")
+            .in_thread(new)
+            .with_meta(meta::PROPOSAL, snapshot("one, revised"));
+        s.api.append(&revised).await.unwrap();
+        assert_eq!(listed().await, [new, kept]);
+        server.shutdown().await.unwrap();
     }
 }

@@ -14,7 +14,7 @@ struct UnifiedThreadRow: View {
         switch item.state {
         case .needsAction: Theme.attention
         case .done: Theme.primary
-        case .inProgress: Theme.onSurfaceVariant
+        case .inProgress, .quiet: Theme.onSurfaceVariant
         }
     }
 
@@ -23,6 +23,7 @@ struct UnifiedThreadRow: View {
         case .needsAction: item.needsAuthorization ? "hand.raised" : "exclamationmark.circle"
         case .done: "checkmark.circle"
         case .inProgress: "arrow.triangle.2.circlepath"
+        case .quiet: "moon.zzz"
         }
     }
 
@@ -67,7 +68,7 @@ struct UnifiedThreadRow: View {
         let root = item.rootSeq
         let title = Mentions.shared.plain(item.title, committee: item.committee)
         let summary = Mentions.shared.plain(detail, committee: item.committee)
-        let status = item.statusLabel ?? item.phase
+        let status = item.state == .quiet ? L("inbox.section.quiet.title") : item.statusLabel ?? item.phase
         let meta = Self.meta(committee: item.committee, seq: root ?? item.docket?.seq, status: status)
         let acceptable = root != nil && item.awaitingAcceptance && item.needsMe
         HoverActionsRow {

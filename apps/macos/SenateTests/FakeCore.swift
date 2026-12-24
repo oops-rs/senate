@@ -718,7 +718,7 @@ func proposalDetail(
     ProposalDetailView(
         committee: committee, rootSeq: root, revision: "01JF3ZKQ7Y8N2B5C9XK3QA", revisionShort: "9xk3qa",
         revisionCount: 1, title: title, author: "[senator::claude]", authorDisplay: "claude",
-        createdAt: Date(timeIntervalSince1970: 1000), updatedAt: Date(timeIntervalSince1970: 1000), state: .open,
+        createdAt: Date(timeIntervalSince1970: 1000), updatedAt: .now, state: .open,
         legacy: legacy, resolution: "Resolve: \(title)", effectKind: effect, agendaSpec: nil,
         orderSpec: effect == .standingOrder ? orderSpec() : nil, actionSpec: effect == .action ? actionSpec() : nil,
         bodyMarkdown: "## Why\n\nIt needs **you**.",

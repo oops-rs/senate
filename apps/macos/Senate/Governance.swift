@@ -122,6 +122,19 @@ final class ProposalReader {
         }
     }
 
+    /// Any open proposal can be put away without a vote, the older form too.
+    var canClose: Bool {
+        guard let detail, let store else { return false }
+        return detail.state == .open && !busy && store.state.online
+    }
+
+    func close() async {
+        guard let store, canClose else { return }
+        busy = true
+        defer { busy = false }
+        if await store.close(committee: committee, root: root) { store.place = .section(.inbox) }
+    }
+
     func approve() async { await resolve(approve: true, reason: nil) }
 
     func reject(reason: String) async { await resolve(approve: false, reason: reason) }

@@ -170,6 +170,9 @@ private struct InboxList: View {
     let store: CoreStore
     let items: [InboxItem]
     let isOnline: Bool
+    @State private var quietShown = false
+    /// What Close All asks about before it closes anything.
+    @State private var closing: [InboxTarget] = []
 
     var body: some View {
         let busy = store.busy
@@ -179,7 +182,7 @@ private struct InboxList: View {
         List {
             ForEach(InboxSectionGroup.groups(items)) { group in
                 Section {
-                    ForEach(group.items, id: \.id) { item in
+                    ForEach(group.quiet && !quietShown ? [] : group.items, id: \.id) { item in
                         row(item.payload, busy: busy)
                             .frame(maxWidth: 840, alignment: .leading)
                             .frame(maxWidth: .infinity, alignment: .center)
@@ -188,7 +191,11 @@ private struct InboxList: View {
                             .listRowBackground(Color.clear)
                     }
                 } header: {
-                    InboxSectionHeader(group: group)
+                    InboxSectionHeader(
+                        group: group,
+                        shown: group.quiet ? $quietShown : nil,
+                        bulk: bulk(group)
+                    )
                         .frame(maxWidth: 840, alignment: .leading)
                         .frame(maxWidth: .infinity, alignment: .center)
                 }
@@ -202,6 +209,36 @@ private struct InboxList: View {
             $0.animation = nil
             $0.disablesAnimations = true
         }
+        .confirmationDialog(
+            L("inbox.close_all.title", Int64(closing.count)),
+            isPresented: Binding(get: { !closing.isEmpty }, set: { if !$0 { closing = [] } })
+        ) {
+            Button(L("inbox.close_all.confirm", Int64(closing.count)), role: .destructive) {
+                let targets = closing
+                closing = []
+                Task { await store.closeAll(targets) }
+            }
+        } message: {
+            Text(verbatim: L("inbox.close_all.message"))
+        }
+    }
+
+    /// The one button that settles a whole section: what has gone quiet is
+    /// closed (after asking), unread updates are marked read.
+    private func bulk(_ group: InboxSectionGroup) -> InboxSectionHeader.Bulk? {
+        if group.quiet {
+            let targets = group.items.compactMap(\.closeTarget)
+            guard !targets.isEmpty else { return nil }
+            return .init(title: L("inbox.close_all"), id: "inbox-close-all", enabled: isOnline) { closing = targets }
+        }
+        if group.section == .unread {
+            let unread = group.items.compactMap(\.readTarget)
+            guard unread.count > 1 else { return nil }
+            return .init(title: L("inbox.read_all"), id: "inbox-read-all", enabled: isOnline) {
+                Task { await store.markAllRead(unread) }
+            }
+        }
+        return nil
     }
 
     @ViewBuilder private func row(_ payload: InboxItemPayload, busy: Set<String>) -> some View {
@@ -214,7 +251,7 @@ private struct InboxList: View {
                 ApprovalCard(store: store, approval: approval, gate: gate)
             }
         case let .proposal(proposal):
-            ProposalRow(store: store, proposal: proposal)
+            ProposalRow(store: store, proposal: proposal, isOnline: isOnline)
         case let .thread(thread):
             let isBusy = thread.rootSeq.map { busy.contains("\(thread.committee):\($0)") } ?? false
             UnifiedThreadRow(store: store, item: thread, isBusy: isBusy, isOnline: isOnline)
@@ -230,20 +267,24 @@ private struct InboxList: View {
 struct InboxSectionGroup: Identifiable, Equatable {
     /// `nil`: needs nothing of the person now.
     let section: InboxSection?
+    /// Nothing has happened to these lately: listed last and folded.
+    var quiet = false
     let items: [InboxItem]
 
-    var id: String { section.map { "\($0)" } ?? "other" }
+    var id: String { quiet ? "quiet" : section.map { "\($0)" } ?? "other" }
 
     static let order: [InboxSection?] = [.authorization, .hostedPrompt, .acceptance, .unread, nil]
 
     /// `items` grouped by section, in `order`, keeping their order within
     /// each; empty sections are left out.
     static func groups(_ items: [InboxItem]) -> [InboxSectionGroup] {
-        let bySection = Dictionary(grouping: items, by: \.section)
-        return order.compactMap { section in
+        let bySection = Dictionary(grouping: items.filter { !$0.quiet }, by: \.section)
+        let live = order.compactMap { section -> InboxSectionGroup? in
             guard let items = bySection[section], !items.isEmpty else { return nil }
             return InboxSectionGroup(section: section, items: items)
         }
+        let quiet = items.filter(\.quiet)
+        return quiet.isEmpty ? live : live + [InboxSectionGroup(section: nil, quiet: true, items: quiet)]
     }
 
     var titleKey: String { "inbox.section.\(key).title" }
@@ -251,7 +292,8 @@ struct InboxSectionGroup: Identifiable, Equatable {
     var actionKey: String { "inbox.section.\(key).action" }
 
     private var key: String {
-        switch section {
+        if quiet { return "quiet" }
+        return switch section {
         case .authorization: "authorization"
         case .hostedPrompt: "hosted_prompt"
         case .acceptance: "acceptance"
@@ -263,11 +305,51 @@ struct InboxSectionGroup: Identifiable, Equatable {
 
 /// A section's heading: its name and count, then the action it needs.
 struct InboxSectionHeader: View {
+    /// One button for the whole section.
+    struct Bulk {
+        let title: String
+        let id: String
+        let enabled: Bool
+        let action: () -> Void
+    }
+
     let group: InboxSectionGroup
+    /// Whether a folded section's items show; `nil`: it does not fold.
+    var shown: Binding<Bool>?
+    var bulk: Bulk?
 
     var body: some View {
+        HStack(alignment: .firstTextBaseline, spacing: Theme.Space.s) {
+            if let shown {
+                Button { shown.wrappedValue.toggle() } label: { heading.contentShape(Rectangle()) }
+                    .buttonStyle(.plain)
+                    .accessibilityValue(L(shown.wrappedValue ? "a11y.expanded" : "a11y.collapsed"))
+                    .accessibilityIdentifier("inbox-section-\(group.id)")
+            } else {
+                heading.accessibilityIdentifier("inbox-section-\(group.id)")
+            }
+            Spacer(minLength: 0)
+            if let bulk {
+                Button(bulk.title, action: bulk.action)
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .disabled(!bulk.enabled)
+                    .accessibilityIdentifier(bulk.id)
+            }
+        }
+        .padding(.top, Theme.Space.m)
+        .padding(.leading, Theme.Space.xs)
+    }
+
+    private var heading: some View {
         VStack(alignment: .leading, spacing: 2) {
             HStack(spacing: 6) {
+                if let shown {
+                    Image(systemName: shown.wrappedValue ? "chevron.down" : "chevron.right")
+                        .font(Theme.Fonts.meta)
+                        .foregroundStyle(Theme.onSurfaceVariant)
+                        .accessibilityHidden(true)
+                }
                 Text(verbatim: L(group.titleKey))
                     .font(Theme.Fonts.row.weight(.semibold))
                     .foregroundStyle(urgent ? Theme.attention : Theme.onSurface)
@@ -280,11 +362,8 @@ struct InboxSectionHeader: View {
                 .foregroundStyle(Theme.onSurfaceVariant)
                 .fixedSize(horizontal: false, vertical: true)
         }
-        .padding(.top, Theme.Space.m)
-        .padding(.leading, Theme.Space.xs)
         .accessibilityElement(children: .combine)
         .accessibilityAddTraits(.isHeader)
-        .accessibilityIdentifier("inbox-section-\(group.id)")
     }
 
     /// What holds an agent or waits on the person's say gets the attention
@@ -327,9 +406,35 @@ extension InboxFeed {
     }
 }
 
+/// A thread an Inbox action names, and what the person has seen of it.
+struct InboxTarget: Equatable {
+    let committee: String
+    let root: UInt64
+    var seen: UInt64 = 0
+}
+
 extension InboxItem {
+    /// What closing this item closes. A proposal is put away without a vote.
+    var closeTarget: InboxTarget? {
+        switch payload {
+        case let .proposal(proposal):
+            InboxTarget(committee: proposal.committee, root: proposal.rootSeq)
+        case let .thread(thread) where thread.updated != nil:
+            thread.rootSeq.map { InboxTarget(committee: thread.committee, root: $0) }
+        case .thread, .gate: nil
+        }
+    }
+
+    /// What marking this item read marks.
+    var readTarget: InboxTarget? {
+        guard case let .thread(thread) = payload, thread.unread, let root = thread.rootSeq,
+              let seen = thread.updated else { return nil }
+        return InboxTarget(committee: thread.committee, root: root, seen: seen)
+    }
+
     /// Mirror of `senate_app_core::inbox::InboxItem::matches`.
     func matches(_ filter: InboxFilter) -> Bool {
+        if quiet, filter == .needsMe { return false }
         switch (filter, payload) {
         case (.all, _), (.gates, .gate), (.needsMe, .gate), (.needsMe, .proposal):
             return true

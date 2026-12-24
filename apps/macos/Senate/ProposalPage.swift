@@ -100,6 +100,12 @@ struct ProposalPage: View {
                     .help(L("proposal.revision_help", detail.revision))
                 Spacer()
                 if reader.busy { ProgressView().controlSize(.small) }
+                Button(L("proposal.close")) { Task { await reader.close() } }
+                    .buttonStyle(.bordered)
+                    .controlSize(.large)
+                    .disabled(!reader.canClose)
+                    .help(L("proposal.close_help"))
+                    .accessibilityIdentifier("proposal-close")
                 Button(L("proposal.reject")) {
                     reason = ""
                     rejecting = true
@@ -465,8 +471,30 @@ private struct VoteLine: View {
 struct ProposalRow: View {
     let store: CoreStore
     let proposal: ProposalSummaryView
+    var isOnline = true
+
+    private var closable: Bool {
+        isOnline && !store.isBusy("\(proposal.committee):\(proposal.rootSeq)")
+    }
 
     var body: some View {
+        HoverActionsRow {
+            row
+        } actions: {
+            RowIconButton(symbol: "xmark.circle", label: L("proposal.close"), action: close)
+                .disabled(!closable)
+        }
+        .contextMenu {
+            Button(L("proposal.close"), action: close).disabled(!closable)
+        }
+    }
+
+    /// Put away without a vote.
+    private func close() {
+        Task { await store.close(committee: proposal.committee, root: proposal.rootSeq) }
+    }
+
+    private var row: some View {
         Button {
             store.openProposal(committee: proposal.committee, root: proposal.rootSeq)
         } label: {

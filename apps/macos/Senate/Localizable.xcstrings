@@ -20912,13 +20912,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "This proposal is in the older form: the Speaker asks people to confirm it."
+            "value": "This decision is in an older form that cannot be approved or rejected here. You can close it."
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "这是旧格式议案：由 Speaker 请人确认。"
+            "value": "这是旧格式的决定，不能在这里批准或驳回，但可以关闭。"
           }
         }
       }
@@ -22170,13 +22170,166 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Nothing waits on you here now; open one to follow it."
+            "value": "Active in the last day. Nothing here waits on you; open one to follow it."
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "这里暂时没有等你处理的事；打开即可查看进展。"
+            "value": "过去一天内有动静，不需要你处理；可以打开查看。"
+          }
+        }
+      }
+    },
+    "inbox.section.quiet.title": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "No Recent Activity"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "近期无动静"
+          }
+        }
+      }
+    },
+    "inbox.section.quiet.action": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Nothing happened in these for a day, or a week for decisions. Close what is finished."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "这些事一天内没有动静（决定为一周）。做完的可以关闭。"
+          }
+        }
+      }
+    },
+    "inbox.close_all": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Close All…"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "全部关闭…"
+          }
+        }
+      }
+    },
+    "inbox.close_all.title": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Close %lld items?"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "关闭 %lld 项？"
+          }
+        }
+      }
+    },
+    "inbox.close_all.confirm": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Close %lld"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "关闭 %lld 项"
+          }
+        }
+      }
+    },
+    "inbox.close_all.message": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Closing is not a vote: open decisions are neither approved nor rejected. Nothing is deleted, and everything stays readable in its committee."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "关闭不是表决：未定的决定既不算批准，也不算驳回。内容不会删除，仍可在所属委员会中查阅。"
+          }
+        }
+      }
+    },
+    "inbox.read_all": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Mark All as Read"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "全部标为已读"
+          }
+        }
+      }
+    },
+    "proposal.close": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Close"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "关闭"
+          }
+        }
+      }
+    },
+    "proposal.close_help": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Put it away without approving or rejecting it"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "不批准也不驳回，直接收起"
           }
         }
       }

@@ -798,6 +798,8 @@ pub(crate) struct Shared {
     /// Prompt hooks without a matching Stop or SessionEnd in this daemon run.
     working_sessions: Mutex<HashMap<String, Instant>>,
     desk_decisions: tokio::sync::Mutex<()>,
+    /// Proposals put away without a vote, by committee.
+    closed_proposals: tokio::sync::Mutex<BTreeMap<CommitteeId, governance::ClosedThreads>>,
     session_titles: Arc<tokio::sync::Mutex<crate::timeline::TitleCache>>,
     history_titles: Mutex<crate::timeline::TitleCache>,
     history_index: Arc<tokio::sync::Mutex<()>>,
@@ -1815,6 +1817,7 @@ impl Shared {
             checks: delivery_check::Checks::default(),
             working_sessions: Mutex::new(HashMap::new()),
             desk_decisions: tokio::sync::Mutex::new(()),
+            closed_proposals: tokio::sync::Mutex::default(),
             session_titles: Arc::default(),
             history_titles: Mutex::default(),
             history_index: Arc::default(),

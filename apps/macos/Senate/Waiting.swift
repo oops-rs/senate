@@ -12,6 +12,7 @@ struct Waiting: Identifiable {
         case approval(ApprovalRequest)
         case thread(InboxThread)
         case docket(DocketEntry)
+        case proposal(ProposalSummaryView)
     }
 
     let kind: Kind
@@ -37,6 +38,9 @@ struct Waiting: Identifiable {
         case let .docket(entry):
             self.committee = entry.committee
             self.asker = entry.by
+        case let .proposal(proposal):
+            self.committee = proposal.committee
+            self.asker = proposal.author
         }
     }
 
@@ -46,6 +50,7 @@ struct Waiting: Identifiable {
         case let .approval(approval): "approval:\(approval.id)"
         case let .thread(thread): "thread:\(thread.key)"
         case let .docket(entry): "docket:\(entry.id)"
+        case let .proposal(proposal): "proposal:\(proposal.committee):\(proposal.rootSeq)"
         }
     }
 
@@ -56,6 +61,7 @@ struct Waiting: Identifiable {
         case let .approval(approval): approval.receivedAt
         case let .thread(thread): thread.since
         case let .docket(entry): entry.since
+        case let .proposal(proposal): proposal.updatedAt
         }
     }
 
@@ -65,6 +71,7 @@ struct Waiting: Identifiable {
         case .approval: "checkmark.shield"
         case let .thread(thread): thread.escalated ? "arrow.up.forward.circle" : "text.bubble"
         case .docket: "tray"
+        case .proposal: "checkmark.seal"
         }
     }
 
@@ -75,6 +82,7 @@ struct Waiting: Identifiable {
         case let .approval(approval): approval.summary
         case let .thread(thread): thread.title
         case let .docket(entry): firstLine(entry.body)
+        case let .proposal(proposal): proposal.title
         }
     }
 
@@ -90,6 +98,8 @@ struct Waiting: Identifiable {
             return "\(thread.asker): \(line)"
         case let .docket(entry):
             return entry.why
+        case let .proposal(proposal):
+            return "\(proposal.author): \(L("proposal.awaiting_vote"))"
         }
     }
 
@@ -99,6 +109,7 @@ struct Waiting: Identifiable {
         case .prompt, .approval: nil
         case let .thread(thread): thread.escalated ? L("inbox.escalated") : thread.kindLabel
         case .docket: L("waiting.to_speaker")
+        case let .proposal(proposal): proposal.effectKind.title
         }
     }
 
@@ -106,7 +117,7 @@ struct Waiting: Identifiable {
     var isPermission: Bool {
         switch kind {
         case .prompt, .approval: true
-        case .thread, .docket: false
+        case .thread, .docket, .proposal: false
         }
     }
 
@@ -167,11 +178,20 @@ extension AppModel {
         state.docket.flatMap(\.committees).flatMap(\.items)
     }
 
+    /// Open decisions put to the person lately. Older ones are folded in the
+    /// Inbox and count nowhere.
+    var openProposals: [ProposalSummaryView] {
+        state.inboxFeed.items.compactMap { item in
+            guard !item.quiet, case let .proposal(proposal) = item.payload else { return nil }
+            return proposal
+        }
+    }
+
     /// How many things wait on the person: the number beside the menu bar
     /// icon, including the private cards shown beside the thread list.
     var waitingCount: Int {
         prompts.count + state.approvals.count + personThreads.count + docketEntries.count
-            + Int(state.counts.openAppointments)
+            + openProposals.count + Int(state.counts.openAppointments)
     }
 
     /// Everything waiting on the person, the most pressing first: what
@@ -186,6 +206,7 @@ extension AppModel {
     var waitingByCommittee: [CommitteeWaiting] {
         let items = personThreads.map { Waiting(kind: .thread($0)) }
             + docketEntries.map { Waiting(kind: .docket($0)) }
+            + openProposals.map { Waiting(kind: .proposal($0)) }
         let groups = Dictionary(grouping: items) { $0.committee ?? "" }
         return groups
             .map { CommitteeWaiting(committee: $0.key, items: $0.value.sorted { $0.since < $1.since }) }
@@ -229,6 +250,7 @@ extension AppModel {
         case let .prompt(session): .session(session.sessionId)
         case .approval: .section(.approvals)
         case let .docket(entry): .desk(entry)
+        case let .proposal(proposal): .proposal(committee: proposal.committee, root: proposal.rootSeq)
         case let .thread(thread): .thread(thread.key)
         }
     }
@@ -334,6 +356,7 @@ extension AppModel {
         case .prompt: "hand.raised"
         case .approval: "checkmark.shield"
         case .docket: "arrow.up.right.circle"
+        case .proposal: "checkmark.seal"
         case .thread: "bubble.left.and.bubble.right"
         }
     }
@@ -353,6 +376,9 @@ extension AppModel {
         case let .docket(entry):
             parts.append(entry.committee)
             parts.append(Mentions.shared.plain(entry.by, committee: entry.committee))
+        case let .proposal(proposal):
+            parts.append(proposal.committee)
+            parts.append(proposal.authorDisplay)
         }
         parts.append(Ago.text(item.since, now: now))
         return parts.joined(separator: " · ")

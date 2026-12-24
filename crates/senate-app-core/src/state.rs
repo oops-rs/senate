@@ -641,6 +641,9 @@ pub struct CommissionThread {
     pub steps_done: u32,
     #[uniffi(default = 0)]
     pub steps_total: u32,
+    /// When anything was last said in it. `None`: the server does not say.
+    #[uniffi(default = None)]
+    pub last_activity: Option<SystemTime>,
 }
 
 /// An open thread waiting on the person. Addresses are bracketed mentions;
@@ -712,6 +715,9 @@ pub struct InboxThread {
     pub steps_done: u32,
     #[uniffi(default = 0)]
     pub steps_total: u32,
+    /// When anything was last said in it. `None`: the server does not say.
+    #[uniffi(default = None)]
+    pub last_activity: Option<SystemTime>,
 }
 
 /// A Codex app-server approval request the daemon relays.
@@ -1109,7 +1115,7 @@ impl AppState {
             open_proposals,
             last_error: model.last_error.as_ref().map(|f| f.text(locale)),
         };
-        state.inbox_feed = state.project_inbox(None, None);
+        state.inbox_feed = state.project_inbox(None, None, now.into());
         state
     }
 }
@@ -1483,6 +1489,7 @@ pub(crate) fn commission_thread(c: &CommissionEntry, locale: Locale) -> Commissi
         summary_line,
         unread: c.bucket == CommissionBucket::CompletedUnread,
         since: t.since_ts.into(),
+        last_activity: t.activity.as_ref().map(|a| a.last_at.into()),
         origin_label,
         phase: t.phase.clone(),
         artifacts: artifact_items(&t.artifacts),
@@ -1524,6 +1531,7 @@ pub(crate) fn inbox_thread(w: &Waiting, locale: Locale) -> InboxThread {
         },
         to: t.to.iter().map(Address::in_text).collect(),
         since: t.since_ts.into(),
+        last_activity: t.activity.as_ref().map(|a| a.last_at.into()),
         owner: t
             .owner
             .as_ref()
@@ -1948,6 +1956,7 @@ pub(crate) mod inbox_fixtures {
             linked_downstream: None,
             steps_done: 0,
             steps_total: 0,
+            last_activity: None,
         }
     }
 
@@ -2006,6 +2015,7 @@ pub(crate) mod inbox_fixtures {
             linked_downstream: None,
             steps_done: 0,
             steps_total: 0,
+            last_activity: None,
         }
     }
 
