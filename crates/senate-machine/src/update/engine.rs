@@ -192,7 +192,16 @@ impl UpdateStateRecord {
 /// `<home>/update.lock`, held exclusively while it lives.
 #[derive(Debug)]
 pub struct UpdateLock {
-    _file: std::fs::File,
+    file: std::fs::File,
+}
+
+impl Drop for UpdateLock {
+    /// Closing the file is not enough: a program being started elsewhere in
+    /// this process holds a copy of the descriptor until it execs, and the
+    /// lock with it.
+    fn drop(&mut self) {
+        let _ = self.file.unlock();
+    }
 }
 
 impl UpdateLock {
@@ -206,7 +215,7 @@ impl UpdateLock {
             .open(&path)
             .with_context(|| format!("opening {}", path.display()))?;
         match file.try_lock() {
-            Ok(()) => Ok(Self { _file: file }),
+            Ok(()) => Ok(Self { file }),
             Err(std::fs::TryLockError::WouldBlock) => {
                 bail!(
                     "another Senate update is in progress ({} is held)",
@@ -1261,6 +1270,18 @@ mod tests {
         assert!(error.contains("in progress"), "{error}");
         drop(held);
         UpdateLock::acquire(dir.path()).unwrap();
+    }
+
+    #[test]
+    fn a_released_update_lock_is_free_while_a_starting_program_has_its_descriptor() {
+        let dir = tempfile::tempdir().unwrap();
+        let held = UpdateLock::acquire(dir.path()).unwrap();
+        // What a fork copies before the new program execs.
+        let inherited = held.file.try_clone().unwrap();
+        assert!(UpdateLock::acquire(dir.path()).is_err());
+        drop(held);
+        UpdateLock::acquire(dir.path()).unwrap();
+        drop(inherited);
     }
 
     // A release server, as GitHub serves one.

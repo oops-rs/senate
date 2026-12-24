@@ -8,6 +8,17 @@ use anyhow::{Context, Result, bail, ensure};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::time::timeout;
 
+/// The socket directory, unlocked when dropped. Closing it is not enough: a
+/// program being started elsewhere in this process holds a copy of the
+/// descriptor until it execs, and the lock with it.
+struct Directory(File);
+
+impl Drop for Directory {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
 pub(super) struct BoundSocket {
     pub(super) listener: UnixListener,
     path: PathBuf,
@@ -24,15 +35,16 @@ impl BoundSocket {
             .recursive(true)
             .mode(0o700)
             .create(parent)?;
-        let directory = File::open(parent)?;
+        let directory = Directory(File::open(parent)?);
         ensure!(
-            directory.metadata()?.mode() & 0o022 == 0,
+            directory.0.metadata()?.mode() & 0o022 == 0,
             "chat gateway socket directory must not be writable by other accounts"
         );
         // Serialize competing binders through stale-socket recovery. This
         // lock is released as soon as bind returns, including for other
         // endpoints under the same private directory.
         directory
+            .0
             .try_lock()
             .context("locking gateway socket directory")?;
         match fs::symlink_metadata(path) {
