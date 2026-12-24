@@ -579,21 +579,7 @@ fn detect_hyperlinks(is_tty: bool, term: &str) -> bool {
     {
         return true;
     }
-    if let Ok(program) = std::env::var("TERM_PROGRAM")
-        && matches!(
-            program.as_str(),
-            "ghostty"
-                | "WezTerm"
-                | "iTerm.app"
-                | "Apple_Terminal"
-                | "vscode"
-                | "Hyper"
-                | "Tabby"
-                | "Alacritty"
-                | "WarpTerminal"
-                | "rio"
-        )
-    {
+    if std::env::var("TERM_PROGRAM").is_ok_and(|program| supports_links(&program)) {
         return true;
     }
     let lower = term.to_ascii_lowercase();
@@ -603,10 +589,32 @@ fn detect_hyperlinks(is_tty: bool, term: &str) -> bool {
         || lower.contains("alacritty")
 }
 
+fn supports_links(program: &str) -> bool {
+    matches!(
+        program,
+        "lunae"
+            | "ghostty"
+            | "WezTerm"
+            | "iTerm.app"
+            | "Apple_Terminal"
+            | "vscode"
+            | "Hyper"
+            | "Tabby"
+            | "Alacritty"
+            | "WarpTerminal"
+            | "rio"
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::{Document, Format, RenderCache};
+
+    #[test]
+    fn lunae_supports_links() {
+        assert!(supports_links("lunae"));
+    }
 
     fn render_doc(source: &str, terminal: Terminal) -> String {
         let doc = Document::parse(source);
