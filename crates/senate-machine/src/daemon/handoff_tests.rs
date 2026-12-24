@@ -1340,3 +1340,116 @@ async fn a_node_under_a_parent_sets_up_a_secretary_and_a_mandate() -> anyhow::Re
     server.shutdown().await?;
     Ok(())
 }
+
+/// The person approves one request for its task. Until that task ends,
+/// everything else between the two committees goes there directly.
+#[tokio::test]
+async fn one_approval_covers_a_task_until_it_ends() {
+    let dir = tempfile::tempdir().unwrap();
+    let (server, mut front) = rig_under(
+        dir.path(),
+        Arc::default(),
+        Arc::default(),
+        "alice",
+        false,
+        Some("/acme"),
+    )
+    .await;
+    front.user_presence_auth = false;
+    chairs(&front, dir.path()).await;
+    let s = front.primary();
+    let waiting = async || s.api.docket(&here()).await.unwrap().items.len();
+    let approve = async |seq: Seq, id: EventId| {
+        let item = s.fetch_event(&here(), seq).await.unwrap();
+        s.on_desk_decide(
+            here(),
+            seq,
+            item.id,
+            id,
+            ipc::DeskDecision::ForwardForTask,
+            None,
+        )
+        .await
+    };
+    let open = async || {
+        let all = s.api.joints().await.unwrap();
+        all.into_iter()
+            .filter(|j| j.status == senate_core::joint::JointStatus::Active)
+            .map(|j| j.joint.mandate.name.to_string())
+            .collect::<Vec<_>>()
+    };
+
+    let first = s.on_send(&caller("lead"), ask("first")).await.unwrap();
+    let root = first.posted.seq;
+    assert!(first.posted.handoff.is_none());
+    assert_eq!(waiting().await, 1);
+    let detail = s.on_desk_item(here(), root, None).await.unwrap();
+    assert_eq!(detail.actions[0], ipc::DeskAction::ForwardForTask);
+    // A secretary working the desk cannot open a mandate.
+    let by_agent = s
+        .on_desk_item(here(), root, Some(&seat("worker")))
+        .await
+        .unwrap();
+    assert!(!by_agent.actions.contains(&ipc::DeskAction::ForwardForTask));
+
+    let id = EventId::new();
+    let outcome = approve(root, id.clone()).await.unwrap();
+    let ipc::DeskOutcome::Delivered { committee, seq, .. } = &outcome else {
+        panic!("{outcome:?}")
+    };
+    assert_eq!(committee, &there());
+    let delivered = s.fetch_event(committee, *seq).await.unwrap();
+    assert!(senate_core::ExecutionAuthPayload::of(&delivered).is_some());
+    assert_eq!(open().await, [format!("task-{}-studio", root.0)]);
+    // The reply was lost: the same decision again changes nothing.
+    assert_eq!(approve(root, id).await.unwrap(), outcome);
+    assert_eq!(waiting().await, 0);
+
+    // Both ways, a request and a note, nothing waits on the person.
+    let more = s.on_send(&caller("lead"), ask("more")).await.unwrap();
+    assert!(more.posted.handoff.unwrap().delivered);
+    let mut note = ask("note");
+    note.kind = ipc::SayKind::Note;
+    note.id = None;
+    note.at = Some("studio::chair".parse().unwrap());
+    s.on_send(&caller("next"), note).await.unwrap();
+    assert_eq!(waiting().await, 0);
+    assert_eq!(s.api.docket(&there()).await.unwrap().items.len(), 0);
+
+    // It stands while the task does.
+    let now = chrono::Utc::now();
+    s.end_task_joints(now + chrono::Duration::days(6))
+        .await
+        .unwrap();
+    assert_eq!(open().await.len(), 1);
+    // The person closes the task, and the mandate with it.
+    let closed = s
+        .dispatch(Request::Task {
+            session: SessionSelector::default(),
+            thread: root,
+            status: StatusPayload::new(StatusState::Archived),
+            id: None,
+            committee: Some(here()),
+            agent: None,
+            as_person: true,
+        })
+        .await;
+    assert!(closed.ok, "{:?}", closed.error);
+    s.end_task_joints(now).await.unwrap();
+    assert!(open().await.is_empty());
+    let after = s.on_send(&caller("lead"), ask("after")).await.unwrap();
+    assert!(after.posted.handoff.is_none());
+    assert_eq!(waiting().await, 1);
+
+    // One nobody closes ends after a quiet week.
+    approve(after.posted.seq, EventId::new()).await.unwrap();
+    s.end_task_joints(now + chrono::Duration::days(6))
+        .await
+        .unwrap();
+    assert_eq!(open().await.len(), 1);
+    s.end_task_joints(now + chrono::Duration::days(8))
+        .await
+        .unwrap();
+    assert!(open().await.is_empty());
+    server.shutdown().await.unwrap();
+}

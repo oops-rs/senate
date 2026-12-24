@@ -1145,7 +1145,12 @@ fn handle(world: &Mutex<World>, events: &broadcast::Sender<WatchEvent>, request:
             if let Some(outcome) = w.desk_receipts.get(&id) {
                 return Reply::ok(outcome);
             }
-            if seq == Seq(61) && matches!(decision, DeskDecision::Forward) {
+            if seq == Seq(61)
+                && matches!(
+                    decision,
+                    DeskDecision::Forward | DeskDecision::ForwardForTask
+                )
+            {
                 return Reply::err(IpcError::bad_request(
                     "The destination is temporarily unavailable.",
                 ));
@@ -1162,13 +1167,13 @@ fn handle(world: &Mutex<World>, events: &broadcast::Sender<WatchEvent>, request:
                 ));
             }
             let receipt = match decision {
-                DeskDecision::Forward | DeskDecision::ForwardAndAuthorize { .. } => {
-                    DeskOutcome::Delivered {
-                        destination: "payments::senator::ledger".into(),
-                        committee: CommitteeId::new("payments").unwrap(),
-                        seq: Seq(75),
-                    }
-                }
+                DeskDecision::Forward
+                | DeskDecision::ForwardForTask
+                | DeskDecision::ForwardAndAuthorize { .. } => DeskOutcome::Delivered {
+                    destination: "payments::senator::ledger".into(),
+                    committee: CommitteeId::new("payments").unwrap(),
+                    seq: Seq(75),
+                },
                 DeskDecision::Refuse { reason } if !reason.trim().is_empty() => {
                     DeskOutcome::Refused {
                         destination: "refund-v2::senator::tester".into(),

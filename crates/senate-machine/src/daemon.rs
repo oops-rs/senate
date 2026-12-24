@@ -239,6 +239,7 @@ pub(crate) mod session_terminal;
 mod session_timeline;
 use crate::host::evidence::{self, Hook};
 mod spawn_attempt;
+mod task_joint;
 mod terminal_use;
 pub(crate) mod update;
 mod workers;
@@ -798,6 +799,8 @@ pub(crate) struct Shared {
     /// Prompt hooks without a matching Stop or SessionEnd in this daemon run.
     working_sessions: Mutex<HashMap<String, Instant>>,
     desk_decisions: tokio::sync::Mutex<()>,
+    /// What was read of each open task mandate ([`task_joint`]).
+    task_joints: tokio::sync::Mutex<BTreeMap<CommitteeId, task_joint::Progress>>,
     /// Proposals put away without a vote, by committee.
     closed_proposals: tokio::sync::Mutex<BTreeMap<CommitteeId, governance::ClosedThreads>>,
     session_titles: Arc<tokio::sync::Mutex<crate::timeline::TitleCache>>,
@@ -1817,6 +1820,7 @@ impl Shared {
             checks: delivery_check::Checks::default(),
             working_sessions: Mutex::new(HashMap::new()),
             desk_decisions: tokio::sync::Mutex::new(()),
+            task_joints: tokio::sync::Mutex::default(),
             closed_proposals: tokio::sync::Mutex::default(),
             session_titles: Arc::default(),
             history_titles: Mutex::default(),
@@ -3195,6 +3199,9 @@ async fn sweeper(shared: Arc<Shared>, mut shutdown: watch::Receiver<bool>, contr
                             tracing::warn!(code=%error.code,"recovering appointments");
                         }
                     }
+                }
+                if control_plane && let Err(error) = shared.end_task_joints(chrono::Utc::now()).await {
+                    tracing::warn!(code = %error.code, "ending task mandates");
                 }
                 shared.auto_hibernate().await;
                 shared.reconcile_approvals();

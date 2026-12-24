@@ -3747,6 +3747,10 @@ impl SendReply {
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum DeskDecision {
     Forward,
+    /// Deliver it, and let the two committees work together directly until
+    /// its task ends: one approval for all of it. Merging, releasing and the
+    /// like keep their own confirmations.
+    ForwardForTask,
     /// Forward across committees AND attach direct person execution authorization.
     ForwardAndAuthorize {
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -3772,6 +3776,7 @@ pub enum DeskDecision {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DeskAction {
+    ForwardForTask,
     Forward,
     ForwardAndAuthorize,
     Refuse,

@@ -83,6 +83,11 @@ enum Action {
         /// `committee#seq`, or the seq alone when only one item has it.
         #[arg(add = ArgValueCandidates::new(items))]
         item: String,
+        /// Approve it and let both committees work together directly until this
+        /// task ends: when its thread is closed, or after 7 quiet days.
+        /// Merging, releasing and deploying still ask you.
+        #[arg(long, conflicts_with = "authorize")]
+        for_task: bool,
         /// Attach direct execution authorization (`meta::EXECUTION_AUTH`) via Touch ID.
         #[arg(long)]
         authorize: bool,
@@ -257,10 +262,17 @@ pub(super) fn run(args: Desk) -> anyhow::Result<()> {
         Action::Close { item, reason } => (item, DeskDecision::Close { reason }, DeskAction::Close),
         Action::Forward {
             item,
+            for_task,
             authorize,
             note,
         } => {
-            if authorize {
+            if for_task {
+                (
+                    item,
+                    DeskDecision::ForwardForTask,
+                    DeskAction::ForwardForTask,
+                )
+            } else if authorize {
                 (
                     item,
                     DeskDecision::ForwardAndAuthorize { note },
@@ -444,7 +456,10 @@ pub(super) fn run(args: Desk) -> anyhow::Result<()> {
             receipt.push_str(&senate_machine::format::forwarded_request_status(
                 committee,
                 *seq,
-                wanted == DeskAction::ForwardAndAuthorize,
+                matches!(
+                    wanted,
+                    DeskAction::ForwardAndAuthorize | DeskAction::ForwardForTask
+                ),
                 locale,
             ));
         }
@@ -790,7 +805,7 @@ fn render_list(docket: &DocketReply, locale: Locale) -> String {
 
 fn action_word(action: DeskAction) -> &'static str {
     match action {
-        DeskAction::Forward => "forward",
+        DeskAction::ForwardForTask | DeskAction::Forward => "forward",
         DeskAction::ForwardAndAuthorize => "forward",
         DeskAction::Refuse => "refuse",
         DeskAction::Answer => "answer",
@@ -840,6 +855,9 @@ fn render_item(committee: &CommitteeId, detail: &DeskItemDetail, locale: Locale)
             .actions
             .iter()
             .map(|a| match a {
+                DeskAction::ForwardForTask => {
+                    format!("senate desk forward {committee}#{} --for-task", item.seq.0)
+                }
                 DeskAction::ForwardAndAuthorize => {
                     format!("senate desk forward {committee}#{} --authorize", item.seq.0)
                 }

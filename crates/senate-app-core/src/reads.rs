@@ -156,6 +156,8 @@ pub struct StatusLink {
 /// What the person may do with a desk item.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
 pub enum DeskAction {
+    /// Deliver it and let both committees work together until its task ends.
+    ForwardForTask,
     Forward,
     ForwardAndAuthorize,
     Refuse,
@@ -167,6 +169,7 @@ impl From<senate_machine::ipc::DeskAction> for DeskAction {
     fn from(action: senate_machine::ipc::DeskAction) -> Self {
         use senate_machine::ipc::DeskAction as A;
         match action {
+            A::ForwardForTask => Self::ForwardForTask,
             A::Forward => Self::Forward,
             A::ForwardAndAuthorize => Self::ForwardAndAuthorize,
             A::Refuse => Self::Refuse,
@@ -179,6 +182,7 @@ impl From<senate_machine::ipc::DeskAction> for DeskAction {
 /// A decision on a desk item ([`crate::ffi::AppCore::desk_decide`]).
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Enum)]
 pub enum DeskChoice {
+    ForwardForTask,
     Forward,
     ForwardAndAuthorize {
         note: Option<String>,
@@ -199,6 +203,7 @@ pub enum DeskChoice {
 impl From<DeskChoice> for senate_machine::ipc::DeskDecision {
     fn from(choice: DeskChoice) -> Self {
         match choice {
+            DeskChoice::ForwardForTask => Self::ForwardForTask,
             DeskChoice::Forward => Self::Forward,
             DeskChoice::ForwardAndAuthorize { note } => Self::ForwardAndAuthorize { note },
             DeskChoice::Refuse { reason } => Self::Refuse { reason },

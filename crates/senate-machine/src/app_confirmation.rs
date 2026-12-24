@@ -517,6 +517,17 @@ pub(crate) fn request_reason(
         Request::DeskDecide {
             committee,
             seq,
+            decision: crate::ipc::DeskDecision::ForwardForTask,
+            ..
+        } => locale.pick(
+            format!("批准桌面事项 {committee} #{seq}，任务结束前两个委员会可直接往来"),
+            format!(
+                "Approve desk item {committee} #{seq} and let both committees work together until its task ends"
+            ),
+        ),
+        Request::DeskDecide {
+            committee,
+            seq,
             decision: crate::ipc::DeskDecision::ForwardAndAuthorize { .. },
             ..
         } => locale.pick(

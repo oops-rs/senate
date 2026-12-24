@@ -78,9 +78,10 @@ impl Shared {
             .and_then(serde_json::Value::as_str)
             .and_then(|value| value.parse::<senate_core::Locator>().ok())
             .ok_or_else(unsupported)?;
-        // A question goes through the desk as a request does (forward or
-        // refuse); only a request can also carry execution authorization.
-        if !matches!(item.kind, Kind::Request | Kind::Question)
+        // A question or a note goes through the desk as a request does
+        // (forward or refuse); only a request can also carry execution
+        // authorization.
+        if !matches!(item.kind, Kind::Request | Kind::Question | Kind::Note)
             || item.thread.is_some()
             || !item.to.contains(&Address::Speaker)
         {
@@ -164,6 +165,10 @@ impl Shared {
                 Ok(()) => {
                     let mut actions = Vec::new();
                     if destination.is_ok() {
+                        // Only the person opens a mandate.
+                        if worker.is_none() {
+                            actions.push(DeskAction::ForwardForTask);
+                        }
                         if item.kind == Kind::Request {
                             actions.push(DeskAction::ForwardAndAuthorize);
                         }
@@ -305,12 +310,19 @@ impl Shared {
             }
             let matches = match (&decision, &recorded) {
                 (
-                    DeskDecision::Forward | DeskDecision::ForwardAndAuthorize { .. },
+                    DeskDecision::Forward
+                    | DeskDecision::ForwardForTask
+                    | DeskDecision::ForwardAndAuthorize { .. },
                     Some(DeskOutcome::Delivered { committee, seq, .. }),
                 ) => {
                     let delivered = self.fetch_event(committee, *seq).await?;
                     let authorized = senate_core::ExecutionAuthPayload::of(&delivered).is_some();
-                    authorized == matches!(decision, DeskDecision::ForwardAndAuthorize { .. })
+                    authorized
+                        == match decision {
+                            DeskDecision::ForwardAndAuthorize { .. } => true,
+                            DeskDecision::ForwardForTask => item.kind == Kind::Request,
+                            _ => false,
+                        }
                 }
                 (DeskDecision::Refuse { reason }, Some(DeskOutcome::Refused { .. })) => {
                     existing.body == reason.trim()
@@ -420,13 +432,19 @@ impl Shared {
                     reason,
                 })
             }
-            DeskDecision::Forward | DeskDecision::ForwardAndAuthorize { .. } => {
+            DeskDecision::Forward
+            | DeskDecision::ForwardForTask
+            | DeskDecision::ForwardAndAuthorize { .. } => {
                 if matches!(decision, DeskDecision::ForwardAndAuthorize { .. })
                     && item.kind != Kind::Request
                 {
                     return Err(IpcError::bad_request(
                         "execution authorization can only be attached to a request",
                     ));
+                }
+                let for_task = matches!(decision, DeskDecision::ForwardForTask);
+                if for_task && worker.is_some() {
+                    return Err(self.desk_no_authority());
                 }
                 let auth = match decision {
                     DeskDecision::ForwardAndAuthorize { note } => {
@@ -442,9 +460,20 @@ impl Shared {
                             target_event_id: None,
                         })
                     }
+                    DeskDecision::ForwardForTask if item.kind == Kind::Request => {
+                        Some(senate_core::ExecutionAuthPayload {
+                            authorized_by: me.person.clone(),
+                            mode: senate_core::ExecutionAuthMode::Direct,
+                            note: None,
+                            target_event_id: None,
+                        })
+                    }
                     _ => None,
                 };
                 let target = self.desk_destination(&item).await?;
+                if for_task {
+                    self.open_task_joint(&item, &target.committee).await?;
+                }
                 let (_, _, outcome) = self
                     .desk_forward(
                         &me,

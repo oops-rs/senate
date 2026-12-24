@@ -976,7 +976,8 @@ pub(crate) fn always_requires_touch(request: &Request) -> bool {
     matches!(
         request,
         Request::AppointmentDesk {..} | Request::DeskDecide {
-            decision: ipc::DeskDecision::ForwardAndAuthorize { .. },
+            decision:
+                ipc::DeskDecision::ForwardAndAuthorize { .. } | ipc::DeskDecision::ForwardForTask,
             ..
         } | Request::DeskApproveBatch { .. }
             | Request::Personal(ipc::PersonalRequest::EnableChairs { .. })
