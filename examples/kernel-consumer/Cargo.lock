@@ -1733,9 +1733,9 @@ checksum = "3a219298ac11a56ea9a6d2120044824d6f01aeb034955e7af7bc16858527deea"
 
 [[package]]
 name = "sins"
-version = "0.6.1"
+version = "0.6.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "98cc7594a416b4ef0f6a89a2f3b4b825925dd7b56290b3a9cc9902b9c6387891"
+checksum = "1d8c358e5b0b02c781e70d2e4b1b14a986cc4ae74cbd78a63f88b3853b2631d7"
 dependencies = [
  "anyhow",
  "async-trait",

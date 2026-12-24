@@ -21,7 +21,7 @@ Depend on the exact version Senate uses, so your `sins` types and Senate's
 are the same types:
 
 ```toml
-sins = "=0.6.1"
+sins = "=0.6.2"
 ```
 
 With another version, Cargo builds two copies of `sins`, and a `LogStore`,
