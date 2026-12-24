@@ -3776,7 +3776,6 @@ pub enum DeskDecision {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DeskAction {
-    ForwardForTask,
     Forward,
     ForwardAndAuthorize,
     Refuse,
@@ -3869,6 +3868,11 @@ pub struct DeskItemDetail {
     /// Exactly what this person may do with the item now.
     #[serde(default)]
     pub actions: Vec<DeskAction>,
+    /// Whether [`DeskDecision::ForwardForTask`] is possible too. Not one of
+    /// `actions`: an app or a node from before it cannot read a list that
+    /// names it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub for_task: bool,
     /// When nobody here can act: on whom or what it waits, ready to show.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub waits_on: Option<String>,

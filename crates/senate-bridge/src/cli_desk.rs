@@ -267,11 +267,7 @@ pub(super) fn run(args: Desk) -> anyhow::Result<()> {
             note,
         } => {
             if for_task {
-                (
-                    item,
-                    DeskDecision::ForwardForTask,
-                    DeskAction::ForwardForTask,
-                )
+                (item, DeskDecision::ForwardForTask, DeskAction::Forward)
             } else if authorize {
                 (
                     item,
@@ -356,7 +352,13 @@ pub(super) fn run(args: Desk) -> anyhow::Result<()> {
         let session = crate::ipc::caller_selector(&paths.socket()).await?;
         let (committee, seq) = resolve(&paths, &session, &item).await?;
         let detail = detail(&paths, &session, &committee, seq).await?;
-        if !detail.actions.contains(&wanted) {
+        let for_task = matches!(decision, DeskDecision::ForwardForTask);
+        let possible = if for_task {
+            detail.for_task
+        } else {
+            detail.actions.contains(&wanted)
+        };
+        if !possible {
             anyhow::bail!(
                 "{}",
                 detail.waits_on.clone().unwrap_or_else(|| locale
@@ -456,10 +458,7 @@ pub(super) fn run(args: Desk) -> anyhow::Result<()> {
             receipt.push_str(&senate_machine::format::forwarded_request_status(
                 committee,
                 *seq,
-                matches!(
-                    wanted,
-                    DeskAction::ForwardAndAuthorize | DeskAction::ForwardForTask
-                ),
+                wanted == DeskAction::ForwardAndAuthorize || for_task,
                 locale,
             ));
         }
@@ -805,7 +804,7 @@ fn render_list(docket: &DocketReply, locale: Locale) -> String {
 
 fn action_word(action: DeskAction) -> &'static str {
     match action {
-        DeskAction::ForwardForTask | DeskAction::Forward => "forward",
+        DeskAction::Forward => "forward",
         DeskAction::ForwardAndAuthorize => "forward",
         DeskAction::Refuse => "refuse",
         DeskAction::Answer => "answer",
@@ -855,15 +854,19 @@ fn render_item(committee: &CommitteeId, detail: &DeskItemDetail, locale: Locale)
             .actions
             .iter()
             .map(|a| match a {
-                DeskAction::ForwardForTask => {
-                    format!("senate desk forward {committee}#{} --for-task", item.seq.0)
-                }
                 DeskAction::ForwardAndAuthorize => {
                     format!("senate desk forward {committee}#{} --authorize", item.seq.0)
                 }
                 _ => format!("senate desk {} {committee}#{}", action_word(*a), item.seq.0),
             })
             .collect();
+        if detail.for_task {
+            let _ = writeln!(
+                out,
+                "senate desk forward {committee}#{} --for-task",
+                item.seq.0
+            );
+        }
         let _ = writeln!(out, "{}", actions.join("\n"));
     }
     out

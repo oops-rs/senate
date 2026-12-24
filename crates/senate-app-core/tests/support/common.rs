@@ -1130,7 +1130,7 @@ fn handle(world: &Mutex<World>, events: &broadcast::Sender<WatchEvent>, request:
                         62 => vec![],
                         _ => vec![DeskAction::Answer, DeskAction::Close],
                     },
-                    waits_on: (seq.0 == 62).then(|| "Only the Speaker or the owner of the agent serving as Speaker can decide this request.".into()),
+                    for_task: matches!(seq.0, 60 | 61), waits_on: (seq.0 == 62).then(|| "Only the Speaker or the owner of the agent serving as Speaker can decide this request.".into()),
                 }),
                 None => Reply::err(IpcError::bad_request("desk item not found")),
             }

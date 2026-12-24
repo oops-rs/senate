@@ -1384,13 +1384,13 @@ async fn one_approval_covers_a_task_until_it_ends() {
     assert!(first.posted.handoff.is_none());
     assert_eq!(waiting().await, 1);
     let detail = s.on_desk_item(here(), root, None).await.unwrap();
-    assert_eq!(detail.actions[0], ipc::DeskAction::ForwardForTask);
+    assert!(detail.for_task);
     // A secretary working the desk cannot open a mandate.
     let by_agent = s
         .on_desk_item(here(), root, Some(&seat("worker")))
         .await
         .unwrap();
-    assert!(!by_agent.actions.contains(&ipc::DeskAction::ForwardForTask));
+    assert!(!by_agent.for_task);
 
     let id = EventId::new();
     let outcome = approve(root, id.clone()).await.unwrap();
@@ -1537,7 +1537,7 @@ async fn a_chair_asks_for_a_task_mandate_and_a_held_note_is_forwarded() {
         "asking grants nothing"
     );
     let detail = s.on_desk_item(here(), root, None).await.unwrap();
-    assert_eq!(detail.actions[0], ipc::DeskAction::ForwardForTask);
+    assert!(detail.for_task);
     assert_eq!(detail.destination.as_deref(), Some("web"));
     assert!(!detail.item.body.contains("senate committee joint open"));
     let done = decide(root, ipc::DeskDecision::ForwardForTask).await;

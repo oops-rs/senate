@@ -164,14 +164,7 @@ impl Shared {
                 Err(why) => (Vec::new(), Some(why)),
                 Ok(()) => {
                     let mut actions = Vec::new();
-                    if worker.is_none() && super::task_joint::proposed(&item).is_some() {
-                        actions.push(DeskAction::ForwardForTask);
-                    }
                     if destination.is_ok() {
-                        // Only the person opens a mandate.
-                        if worker.is_none() {
-                            actions.push(DeskAction::ForwardForTask);
-                        }
                         if item.kind == Kind::Request {
                             actions.push(DeskAction::ForwardAndAuthorize);
                         }
@@ -182,6 +175,10 @@ impl Shared {
                 }
             },
         };
+        // Only the person opens a mandate, on what is still to be decided.
+        let for_task = worker.is_none()
+            && !actions.is_empty()
+            && (destination.is_ok() || super::task_joint::proposed(&item).is_some());
         let item_for_names = item.clone();
         Ok(DeskItemDetail {
             origin: origin_name(&item),
@@ -197,6 +194,7 @@ impl Shared {
             }),
             blocked,
             actions,
+            for_task,
             waits_on,
         })
     }

@@ -169,7 +169,6 @@ impl From<senate_machine::ipc::DeskAction> for DeskAction {
     fn from(action: senate_machine::ipc::DeskAction) -> Self {
         use senate_machine::ipc::DeskAction as A;
         match action {
-            A::ForwardForTask => Self::ForwardForTask,
             A::Forward => Self::Forward,
             A::ForwardAndAuthorize => Self::ForwardAndAuthorize,
             A::Refuse => Self::Refuse,
@@ -334,7 +333,12 @@ pub(crate) fn desk_item_view(
             .map(|raw| crate::names::current().desk_destination(raw, locale)),
         destination: detail.destination,
         blocked: detail.blocked,
-        actions: detail.actions.into_iter().map(DeskAction::from).collect(),
+        actions: detail
+            .for_task
+            .then_some(DeskAction::ForwardForTask)
+            .into_iter()
+            .chain(detail.actions.into_iter().map(DeskAction::from))
+            .collect(),
         waits_on: detail.waits_on,
     }
 }
