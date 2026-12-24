@@ -1,6 +1,6 @@
 //! Real local desk, SINS committee writers, and isolated device transports.
 use super::*;
-use crate::daemon::appointed_tests::{check_presence, rig, rig_counted};
+use crate::daemon::appointed_tests::{check_presence, rig, rig_counted, rig_under};
 use senate_core::CommitteeSeatAction;
 use senate_log::MemoryStore;
 
@@ -575,6 +575,62 @@ async fn real_scope_resumes_partial_writes_and_only_speaker_removes() {
         .await
         .unwrap();
     assert!(scopes.iter().all(|scope| scope.committees.is_empty()));
+    server.shutdown().await.unwrap();
+}
+
+/// Under a parent the Speaker is written as the parent's senator
+/// (`/acme::senator::alice`). It is still the person whose machine this is.
+#[tokio::test]
+async fn a_person_seated_in_the_parent_senate_decides_appointments() {
+    let dir = tempfile::tempdir().unwrap();
+    let (server, mut front) = rig_under(
+        dir.path(),
+        Arc::new(MemoryStore::new()),
+        Arc::default(),
+        "alice",
+        false,
+        Some("/acme"),
+    )
+    .await;
+    server
+        .admin()
+        .unwrap()
+        .set_appointed_authority(true)
+        .await
+        .unwrap();
+    front.user_presence_auth = false;
+    let front = Arc::new(front);
+    let s = front.primary();
+    let me = s.verified_me().await.unwrap();
+    assert!(me.office.unwrap().speaker_here().is_none());
+    heartbeat(s, &["alpha", "middle"]).await;
+    let worker = session(s, "run", "worker");
+
+    let asked = request(Role::Secretary, &["alpha", "middle"]);
+    let card = one(s, &worker, asked).await;
+    assert_eq!(card.committees, names(&["alpha", "middle"]));
+    assert_eq!(
+        device(&front, "person-terminal", Decision::List).await.id,
+        card.id
+    );
+    // The session that asked cannot decide.
+    assert!(
+        !s.appointment_call(worker.clone(), answer(&card, true))
+            .await
+            .ok
+    );
+    let done = device(&front, "person-terminal", approve(&card)).await;
+    assert_eq!(done.state, State::Applied, "{done:?}");
+    assert!(matches!(done.decided_by, Some(Actor::Person { .. })));
+    let who = "worker".parse::<SenatorName>().unwrap();
+    for (name, held) in [("alpha", true), ("middle", true), ("studio", false)] {
+        let info = s.verified_chair_info(&name.parse().unwrap()).await.unwrap();
+        assert_eq!(info.secretary(&who).is_some(), held, "{name}");
+    }
+
+    let chair = one(s, &worker, request(Role::Chair, &["studio"])).await;
+    let done = device(&front, "app", approve(&chair)).await;
+    assert_eq!(done.state, State::Applied, "{done:?}");
     server.shutdown().await.unwrap();
 }
 

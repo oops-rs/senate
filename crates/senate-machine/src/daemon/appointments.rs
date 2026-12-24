@@ -128,7 +128,9 @@ impl dyn AppointmentGrant + '_ {
             .ok_or_else(|| shared.appointment_denied())?;
         if !me.person_kind.is_person()
             || me.person != shared.config.person
-            || office.speaker_here().is_none()
+            // A person seated in the parent Senate presides here too, as
+            // SINS decides it. An agent of another Senate does not.
+            || office.desk_owner().is_none()
             || me.epoch.is_empty()
             || senator.is_some_and(|s| !me.agents.contains(s))
         {

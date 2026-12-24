@@ -37,7 +37,7 @@ pub(super) async fn rig_counted(
 }
 
 /// [`rig_counted`], as a child of the Senate `parent` if one is given.
-async fn rig_under(
+pub(super) async fn rig_under(
     home: &std::path::Path,
     store: Arc<senate_log::MemoryStore>,
     reads: Arc<std::sync::atomic::AtomicUsize>,
