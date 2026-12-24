@@ -2123,7 +2123,8 @@ pub(super) fn run_session(command: SessionCmd, output: Output) -> anyhow::Result
                             &reply,
                             chrono::Utc::now(),
                             locale,
-                            output.verbose
+                            output.verbose,
+                            output.terminal
                         )
                     );
                 }

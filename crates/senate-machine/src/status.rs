@@ -547,6 +547,16 @@ fn push_route(session: &Session, locale: Locale) -> String {
 }
 
 fn table(headers: &[&str], rows: &[Vec<String>]) -> String {
+    linked_table(headers, rows, &|_, cell| cell.to_owned())
+}
+
+/// [`table`], with `first(row, cell)` for the first cell of each row, which
+/// may link it but not change what is seen.
+fn linked_table(
+    headers: &[&str],
+    rows: &[Vec<String>],
+    first: &dyn Fn(usize, &str) -> String,
+) -> String {
     let mut widths: Vec<usize> = headers.iter().map(|h| h.chars().count()).collect();
     for row in rows {
         for (i, cell) in row.iter().enumerate() {
@@ -555,22 +565,26 @@ fn table(headers: &[&str], rows: &[Vec<String>]) -> String {
             }
         }
     }
-    let line = |cells: Vec<&str>| {
+    let line = |cells: Vec<&str>, row: Option<usize>| {
         let mut s = String::from(" ");
         for (i, cell) in cells.iter().enumerate() {
             let w = widths.get(i).copied().unwrap_or(0);
             let pad = w.saturating_sub(cell.chars().count());
-            let _ = write!(s, " {cell}{}", " ".repeat(pad));
+            let shown = match row {
+                Some(row) if i == 0 => first(row, cell),
+                _ => (*cell).to_owned(),
+            };
+            let _ = write!(s, " {shown}{}", " ".repeat(pad));
             if i + 1 < cells.len() {
                 s.push(' ');
             }
         }
         s.trim_end().to_string()
     };
-    let mut out = line(headers.to_vec());
-    for row in rows {
+    let mut out = line(headers.to_vec(), None);
+    for (i, row) in rows.iter().enumerate() {
         out.push('\n');
-        out.push_str(&line(row.iter().map(String::as_str).collect()));
+        out.push_str(&line(row.iter().map(String::as_str).collect(), Some(i)));
     }
     out
 }
@@ -579,6 +593,7 @@ pub fn render_committees(
     roster: &[crate::ipc::RosterCommittee],
     locale: Locale,
     full_ids: bool,
+    terminal: Option<crate::terminal::Terminal>,
 ) -> String {
     let headers = locale.pick(
         ["委员会", "主席", "状态", "活跃成员", "待处理"],
@@ -613,7 +628,10 @@ pub fn render_committees(
             ]
         })
         .collect();
-    table(&headers, &rows)
+    linked_table(&headers, &rows, &|row, cell| {
+        let route = format!("committee/{}", roster[row].committee);
+        crate::terminal::link(terminal, cell, &route)
+    })
 }
 
 fn advisories(view: &StatusView) -> Vec<String> {
@@ -1692,6 +1710,51 @@ mod tests {
             tty.contains("at hooks · 2 waiting 6m, not getting through"),
             "{tty}"
         );
+    }
+
+    #[test]
+    fn sessions_and_committees_open_in_the_app_and_look_the_same() {
+        let now = Utc::now();
+        let mut view = view(Locale::En);
+        view.sessions.push(
+            serde_json::from_value(serde_json::json!({
+                "session_id": "0a1b-2c", "agent": "tester", "agent_source": "session",
+                "runtime": "codex", "cwd": "/work", "state": "live", "started_at": now,
+                "last_seen": now,
+            }))
+            .unwrap(),
+        );
+        let plain = Terminal::new(160, true);
+        let links = plain.with_links();
+        let brief = |terminal| render_brief(&view, now, false, None, terminal);
+        let (text, routes) = crate::terminal::unlinked(&brief(links));
+        assert_eq!(text, brief(plain));
+        assert_eq!(routes, ["session/0a1b-2c"]);
+        let full = |terminal| render_terminal(&view, now, false, None, terminal);
+        let (text, routes) = crate::terminal::unlinked(&full(links));
+        assert_eq!(text, full(plain));
+        assert_eq!(
+            routes,
+            [
+                "committee/refund-v2",
+                "committee/refund-v2",
+                "session/0a1b-2c"
+            ]
+        );
+
+        let roster = [crate::ipc::RosterCommittee {
+            committee: CommitteeId::new("refund-v2").unwrap(),
+            chair: None,
+            chair_display_name: None,
+            chair_live: false,
+            members: vec![],
+            pending: 2,
+            private: true,
+        }];
+        let list = |terminal| render_committees(&roster, Locale::En, false, terminal);
+        let (text, routes) = crate::terminal::unlinked(&list(Some(links)));
+        assert_eq!(text, list(None));
+        assert_eq!(routes, ["committee/refund-v2"]);
     }
 
     #[test]

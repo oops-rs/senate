@@ -16,6 +16,7 @@ use crate::inbox_section::{self, InboxSection};
 use crate::ipc::{DocketReply, InboxReply, SessionRow};
 use crate::mcp::{self, ShowAll};
 use crate::preside;
+use crate::terminal::Terminal;
 
 /// Who wrote an event addressed to the person, as a mention.
 pub fn byline(from: &Address, on_behalf_of: Option<&Address>) -> String {
@@ -170,6 +171,12 @@ fn indented_lines(text: &str, max: usize, root: senate_core::Seq, locale: Locale
     out
 }
 
+/// `thread 42`, which opens it.
+fn thread_link(reply: &InboxReply, t: &ThreadSummary, terminal: Option<Terminal>) -> String {
+    let route = format!("thread/{}/{}", reply.committee, t.root);
+    crate::terminal::link(terminal, &format!("thread {}", t.root), &route)
+}
+
 /// One thread that waits on the person: its title, what is new (who wrote
 /// it, what kind, its first line), the escalation with its reason, and the
 /// commands to read and answer.
@@ -178,11 +185,13 @@ fn person_thread(
     t: &ThreadSummary,
     locale: Locale,
     display_byline: &impl Fn(String) -> String,
+    terminal: Option<Terminal>,
 ) -> String {
     let seen = reply.seen_of(t.root);
     let unread = t.unread_for(&reply.person, seen);
     let title = format::one_line(&t.title);
-    let mut out = format!("\n- thread {} · {title}", t.root);
+    let thread = thread_link(reply, t, terminal);
+    let mut out = format!("\n- {thread} · {title}");
     if let Some((_, info)) = reply.handoffs.iter().find(|(seq, _)| *seq == t.root) {
         out.push_str(&format!(" · {}", crate::ipc::handoff_label(info, locale)));
     }
@@ -280,7 +289,7 @@ pub struct InboxView<'a> {
     pub verbose: bool,
     /// The terminal it is printed to: section headings in colour there
     /// (unless `NO_COLOR`), plain when piped or `None`.
-    pub terminal: Option<crate::terminal::Terminal>,
+    pub terminal: Option<Terminal>,
 }
 
 /// Filter for [`render_unified_inbox`].
@@ -313,7 +322,7 @@ fn section_heading(
     section: InboxSection,
     n: usize,
     locale: Locale,
-    terminal: Option<crate::terminal::Terminal>,
+    terminal: Option<Terminal>,
 ) -> String {
     let title = section.title(locale);
     let action = section.action(locale);
@@ -327,7 +336,7 @@ fn section_heading(
     }
 }
 
-fn render_prompt_line(row: &SessionRow, locale: Locale) -> String {
+fn render_prompt_line(row: &SessionRow, locale: Locale, terminal: Option<Terminal>) -> String {
     let label = row.label();
     let committee_tag = row
         .committee
@@ -355,7 +364,8 @@ fn render_prompt_line(row: &SessionRow, locale: Locale) -> String {
             ),
         }
     };
-    format!("\n- [prompt] {label}{committee_tag} · {tool}\n    {action}")
+    let name = crate::terminal::link(terminal, &label, &format!("session/{}", row.session_id));
+    format!("\n- [prompt] {name}{committee_tag} · {tool}\n    {action}")
 }
 
 fn render_approval_line(approval: &Approval, locale: Locale) -> String {
@@ -561,7 +571,7 @@ pub fn render_unified_inbox_with_appointments(
             InboxSection::HostedPrompt => {
                 n += waiting_prompts.len() + approvals.len();
                 for row in &waiting_prompts {
-                    body.push_str(&render_prompt_line(row, locale));
+                    body.push_str(&render_prompt_line(row, locale, terminal));
                 }
                 for item in approvals {
                     body.push_str(&render_approval_line(item, locale));
@@ -617,7 +627,7 @@ pub fn render_unified_inbox_with_appointments(
             InboxSection::Acceptance | InboxSection::Unread => {}
         }
         for t in &threads {
-            let mut line = person_thread(reply, t, locale, &display_byline);
+            let mut line = person_thread(reply, t, locale, &display_byline, terminal);
             // The section's own action goes above the commands line.
             let action = section_action(reply, t, section, locale);
             match line.rfind("\n    ") {
@@ -681,7 +691,14 @@ pub fn render_unified_inbox_with_appointments(
                 }
             };
             for (bucket, t) in shown_commissions {
-                sec.push_str(&commission_line(reply, t, bucket, locale, &display_byline));
+                sec.push_str(&commission_line(
+                    reply,
+                    t,
+                    bucket,
+                    locale,
+                    &display_byline,
+                    terminal,
+                ));
             }
             sections.push(sec);
             showed_thread_or_commission = true;
@@ -770,11 +787,13 @@ fn commission_line(
     bucket: CommissionBucket,
     locale: Locale,
     display_byline: &impl Fn(String) -> String,
+    terminal: Option<Terminal>,
 ) -> String {
     let title = format::one_line(&t.title);
     let label = commission_bucket_label(bucket, locale);
     let c = &reply.committee;
-    let mut out = format!("\n- [{label}] thread {} · {title}", t.root);
+    let thread = thread_link(reply, t, terminal);
+    let mut out = format!("\n- [{label}] {thread} · {title}");
     if let Some(phase) = t.phase.as_deref() {
         out.push_str(&format!(" · {phase}"));
     }
@@ -897,7 +916,7 @@ fn render_person_inbox(
             Locale::En => format!("{n} thread(s) on {c} wait on you ({me}); {news} with news:"),
         });
         for t in &mine {
-            out.push_str(&person_thread(reply, t, locale, &display_byline));
+            out.push_str(&person_thread(reply, t, locale, &display_byline, None));
         }
     }
     if !sponsored.is_empty() {
@@ -912,7 +931,14 @@ fn render_person_inbox(
             Locale::En => format!("My Commissions ({c}, {n}):"),
         });
         for (bucket, t) in sponsored {
-            out.push_str(&commission_line(reply, t, bucket, locale, &display_byline));
+            out.push_str(&commission_line(
+                reply,
+                t,
+                bucket,
+                locale,
+                &display_byline,
+                None,
+            ));
         }
     }
     if others.is_empty() && !mcp::has_receipts(reply) {

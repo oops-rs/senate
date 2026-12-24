@@ -307,6 +307,23 @@ fn headings_are_coloured_only_for_a_colour_terminal() {
 }
 
 #[test]
+fn threads_and_prompts_open_in_the_app_and_look_the_same() {
+    let f = fixture();
+    let plain = Terminal::new(100, true);
+    for filter in [InboxViewFilter::All, InboxViewFilter::Commissions] {
+        let linked = render(&f, filter, Locale::En, Some(plain.with_links()));
+        let (text, routes) = crate::terminal::unlinked(&linked);
+        assert_eq!(text, render(&f, filter, Locale::En, Some(plain)));
+        assert!(
+            routes
+                .iter()
+                .any(|r| r.starts_with(&format!("thread/{}/", f.reply.committee))),
+            "{routes:?}"
+        );
+    }
+}
+
+#[test]
 fn filters_keep_their_sections() {
     let f = fixture();
     let approvals = render(&f, InboxViewFilter::Approvals, Locale::En, None);

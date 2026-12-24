@@ -264,6 +264,7 @@ pub fn render_brief(
                 cells.insert(1, Cell::Text(session_committee(s, l)));
             }
             Row {
+                route: format!("session/{}", s.session_id),
                 cells,
                 details: vec![(cwd, view.display_directory(s))],
             }
@@ -334,6 +335,8 @@ impl Cell {
 }
 
 struct Row {
+    /// What opens in the app from the first cell: `session/<id>`.
+    route: String,
     cells: Vec<Cell>,
     details: Vec<(&'static str, String)>,
 }
@@ -411,7 +414,11 @@ fn records(
                 .zip(&widths)
                 .map(|(cell, &w)| cell.fit(w))
                 .collect();
-            out.push_str(&table_line(values.iter().map(String::as_str), &widths));
+            let line = table_line(values.iter().map(String::as_str), &widths);
+            let first = 2 + values[0].len();
+            out.push_str(&line[..2]);
+            out.push_str(&terminal.link(&line[2..first], &row.route));
+            out.push_str(&line[first..]);
             out.push('\n');
         } else {
             if i != 0 {
@@ -498,7 +505,11 @@ fn delivery(
             if show_committee {
                 cells.insert(0, Cell::Text(f.committee.to_string()));
             }
-            Row { cells, details }
+            Row {
+                route: format!("committee/{}", f.committee),
+                cells,
+                details,
+            }
         })
         .collect();
     records(terminal, out, headers, rows, full_ids, &[]);
@@ -569,7 +580,11 @@ fn sessions(
                 details.push((branch_label, branch.clone()));
             }
             details.push((cwd, view.display_directory(s)));
-            Row { cells, details }
+            Row {
+                route: format!("session/{}", s.session_id),
+                cells,
+                details,
+            }
         })
         .collect();
     records(

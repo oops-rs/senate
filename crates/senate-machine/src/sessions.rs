@@ -19,6 +19,7 @@ use chrono::{DateTime, Utc};
 use senate_core::Locale;
 
 use crate::ipc::{SessionRow, SessionsReply};
+use crate::terminal::{Terminal, link};
 
 /// Sidebar sessions with a known start time come first, oldest first.
 /// Session IDs settle ties and order rows from inventories without timestamps.
@@ -163,7 +164,7 @@ pub fn uptime(since: DateTime<Utc>, now: DateTime<Utc>) -> String {
 /// `senate session list`: one line per session, the running first, then the
 /// hosts running with no session.
 pub fn render(reply: &SessionsReply, now: DateTime<Utc>, locale: Locale) -> String {
-    render_with_ids(reply, now, locale, false)
+    render_with_ids(reply, now, locale, false, None)
 }
 
 pub fn render_with_ids(
@@ -171,6 +172,7 @@ pub fn render_with_ids(
     now: DateTime<Utc>,
     locale: Locale,
     verbose: bool,
+    terminal: Option<Terminal>,
 ) -> String {
     if reply.rows.is_empty() && reply.orphans.is_empty() {
         return locale
@@ -241,9 +243,20 @@ pub fn render_with_ids(
         }
     }
     let mut out = String::new();
-    let mut row = |cells: &[&str]| {
+    // A session's name opens it.
+    let mut row = |cells: &[&str], opens: Option<&SessionRow>| {
         let mut line = String::new();
         for (i, (cell, w)) in cells.iter().zip(&widths).enumerate() {
+            if let (0, Some(session)) = (i, opens) {
+                let route = format!("session/{}", session.session_id);
+                line.push_str(&link(terminal, cell, &route));
+                let _ = write!(
+                    line,
+                    "{}  ",
+                    " ".repeat(w.saturating_sub(textwrap::core::display_width(cell)))
+                );
+                continue;
+            }
             if i + 1 == cells.len() {
                 line.push_str(cell);
             } else {
@@ -254,9 +267,11 @@ pub fn render_with_ids(
         out.push_str(line.trim_end());
         out.push('\n');
     };
-    row(&header);
-    for line in &lines {
-        row(&line.iter().map(String::as_str).collect::<Vec<_>>());
+    row(&header, None);
+    for (line, session) in lines.iter().zip(&reply.rows) {
+        // Another machine's sessions are not in this one's app.
+        let here = session.machine.is_none().then_some(session);
+        row(&line.iter().map(String::as_str).collect::<Vec<_>>(), here);
     }
     if verbose {
         for row in &reply.rows {
@@ -685,12 +700,30 @@ pub(crate) mod tests {
         assert!(lines[4].contains("running *~"), "{text}");
         assert!(lines[8].starts_with("* 4 host(s) need a restart"), "{text}");
         assert!(lines[9].starts_with("~ 3 on the shared Codex"), "{text}");
-        let verbose = render_with_ids(&reply, Utc::now(), Locale::En, true);
+        let verbose = render_with_ids(&reply, Utc::now(), Locale::En, true, None);
         assert!(verbose.lines().count() > 10, "{verbose}");
         assert!(
             verbose.contains("needs restart to be protected"),
             "{verbose}"
         );
+    }
+
+    #[test]
+    fn a_sessions_name_opens_it_and_the_table_looks_the_same() {
+        let mut away = row("codex-away", Some("away"), HostState::Running);
+        away.machine = Some("other".into());
+        let here = row("claude-here", Some("here"), HostState::Running);
+        let id = here.session_id.clone();
+        let reply = SessionsReply {
+            rows: vec![here, away],
+            ..Default::default()
+        };
+        let now = Utc::now();
+        let terminal = Terminal::new(200, true).with_links();
+        let linked = render_with_ids(&reply, now, Locale::En, false, Some(terminal));
+        let (plain, routes) = crate::terminal::unlinked(&linked);
+        assert_eq!(plain, render(&reply, now, Locale::En));
+        assert_eq!(routes, [format!("session/{id}")], "only this machine's");
     }
 
     /// A Codex speed shows with the model; a speed Codex did not take is
@@ -721,7 +754,7 @@ pub(crate) mod tests {
         );
         assert_eq!(lines[2], "! 1 with a model warning; details with --verbose");
         assert!(!text.contains("requested speed"), "{text}");
-        let verbose = render_with_ids(&reply, Utc::now(), Locale::En, true);
+        let verbose = render_with_ids(&reply, Utc::now(), Locale::En, true, None);
         assert!(
             verbose.contains(
                 ": Codex: requested speed ultrafast, app-server reports no explicit speed"

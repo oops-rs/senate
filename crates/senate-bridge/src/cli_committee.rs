@@ -993,7 +993,10 @@ pub(super) fn run_committee(command: CommitteeCmd, output: Output) -> anyhow::Re
             if hide_private {
                 roster.retain(|c| !c.private);
             }
-            println!("{}", status::render_committees(&roster, locale, verbose));
+            println!(
+                "{}",
+                status::render_committees(&roster, locale, verbose, terminal)
+            );
             Ok(())
         }
     }

@@ -10,6 +10,7 @@ use textwrap::core::display_width;
 pub struct Terminal {
     columns: usize,
     color: bool,
+    links: bool,
 }
 
 impl Terminal {
@@ -31,18 +32,44 @@ impl Terminal {
             .map_or(80, usize::from);
         let color = !std::env::var_os("NO_COLOR").is_some_and(|v| !v.is_empty())
             && !std::env::var_os("TERM").is_some_and(|v| v == "dumb");
-        Some(Self::new(columns, color))
+        Some(Self {
+            links: senate_markdown::Terminal::stdout_supports_hyperlinks(),
+            ..Self::new(columns, color)
+        })
     }
 
     pub fn new(columns: usize, color: bool) -> Self {
         Self {
             columns: columns.max(2),
             color,
+            links: false,
         }
     }
 
     pub fn columns(self) -> usize {
         self.columns
+    }
+
+    /// With links written, as [`Self::stdout`] decides for a real terminal.
+    #[cfg(test)]
+    pub(crate) fn with_links(self) -> Self {
+        Self {
+            links: true,
+            ..self
+        }
+    }
+
+    /// `text` as a link (`OSC 8`) that opens `route`, such as
+    /// `thread/senate/42`, in the Senate app; the plain text where links are
+    /// off or no link can say `route`. It is as wide as `text`: link it once
+    /// it is laid out.
+    pub(crate) fn link(self, text: &str, route: &str) -> String {
+        match senate_observe_protocol::link::AppLink::from_route(route) {
+            Ok(link) if self.links && !text.is_empty() => {
+                format!("\x1b]8;;{link}\x1b\\{text}\x1b]8;;\x1b\\")
+            }
+            _ => text.to_owned(),
+        }
     }
 
     pub(crate) fn emphasis(self, text: &str) -> Cow<'_, str> {
@@ -90,6 +117,11 @@ fn label(terminal: Option<Terminal>, text: &str) -> Cow<'_, str> {
         Some(terminal) => terminal.emphasis(text),
         None => text.into(),
     }
+}
+
+/// [`Terminal::link`] at a terminal, the plain text elsewhere.
+pub(crate) fn link(terminal: Option<Terminal>, text: &str, route: &str) -> String {
+    terminal.map_or_else(|| text.to_owned(), |terminal| terminal.link(text, route))
 }
 
 /// Label and value lines, the values in one column.
@@ -205,6 +237,22 @@ pub fn printable(text: &str) -> Cow<'_, str> {
         .into()
 }
 
+/// `text` with its links taken out, and where they led.
+#[cfg(test)]
+pub(crate) fn unlinked(text: &str) -> (String, Vec<String>) {
+    let mut parts = text.split("\x1b]8;;");
+    let mut plain = parts.next().unwrap().to_owned();
+    let mut routes = Vec::new();
+    for part in parts {
+        let (url, rest) = part.split_once("\x1b\\").unwrap();
+        if let Some(route) = url.strip_prefix("senate://open/v1/") {
+            routes.push(route.to_owned());
+        }
+        plain.push_str(rest);
+    }
+    (plain, routes)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -224,6 +272,23 @@ mod tests {
             brief_names("[senator::codex-<session-id>]"),
             "codex-<session-id>"
         );
+    }
+
+    #[test]
+    fn a_link_opens_the_app_only_where_links_are_on() {
+        let on = Terminal::new(80, false).with_links();
+        assert_eq!(
+            on.link("lead", "session/senate::lead"),
+            "\x1b]8;;senate://open/v1/session/senate%3A%3Alead\x1b\\lead\x1b]8;;\x1b\\"
+        );
+        for (terminal, route) in [
+            (Some(on), "session/no\x1b such"),
+            (Some(on), "nowhere/x"),
+            (Some(Terminal::new(80, true)), "inbox"),
+            (None, "inbox"),
+        ] {
+            assert_eq!(link(terminal, "x", route), "x");
+        }
     }
 
     #[test]

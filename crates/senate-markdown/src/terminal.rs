@@ -48,7 +48,7 @@ impl Terminal {
         self
     }
 
-    /// Whether stdout appears to support OSC 8 hyperlinks.
+    /// Whether to write OSC 8 hyperlinks to stdout.
     pub fn stdout_supports_hyperlinks() -> bool {
         let out = std::io::stdout();
         let term = std::env::var("TERM").unwrap_or_default();
@@ -558,63 +558,19 @@ fn safe_osc8_url(url: &str) -> bool {
         )
 }
 
+/// Every terminal is sent links: one that does not know them ignores the
+/// sequence. `FORCE_HYPERLINK=0` turns them off, `=1` on even when piped.
 fn detect_hyperlinks(is_tty: bool, term: &str) -> bool {
-    if let Some(force) = std::env::var_os("FORCE_HYPERLINK") {
-        return force != "0" && !force.is_empty();
+    match std::env::var_os("FORCE_HYPERLINK") {
+        Some(force) => force != "0" && !force.is_empty(),
+        None => is_tty && term != "dumb",
     }
-    if !is_tty || term == "dumb" {
-        return false;
-    }
-    if std::env::var_os("GHOSTTY_RESOURCES_DIR").is_some()
-        || std::env::var_os("KITTY_WINDOW_ID").is_some()
-        || std::env::var_os("WEZTERM_EXECUTABLE").is_some()
-        || std::env::var_os("ITERM_SESSION_ID").is_some()
-        || std::env::var_os("WT_SESSION").is_some()
-        || std::env::var_os("KONSOLE_VERSION").is_some()
-    {
-        return true;
-    }
-    if let Ok(vte) = std::env::var("VTE_VERSION")
-        && vte.parse::<u32>().is_ok_and(|v| v >= 5000)
-    {
-        return true;
-    }
-    if std::env::var("TERM_PROGRAM").is_ok_and(|program| supports_links(&program)) {
-        return true;
-    }
-    let lower = term.to_ascii_lowercase();
-    lower.contains("kitty")
-        || lower.contains("ghostty")
-        || lower.contains("wezterm")
-        || lower.contains("alacritty")
-}
-
-fn supports_links(program: &str) -> bool {
-    matches!(
-        program,
-        "lunae"
-            | "ghostty"
-            | "WezTerm"
-            | "iTerm.app"
-            | "Apple_Terminal"
-            | "vscode"
-            | "Hyper"
-            | "Tabby"
-            | "Alacritty"
-            | "WarpTerminal"
-            | "rio"
-    )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::{Document, Format, RenderCache};
-
-    #[test]
-    fn lunae_supports_links() {
-        assert!(supports_links("lunae"));
-    }
 
     fn render_doc(source: &str, terminal: Terminal) -> String {
         let doc = Document::parse(source);
