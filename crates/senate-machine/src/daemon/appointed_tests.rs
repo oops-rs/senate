@@ -965,8 +965,13 @@ pub(super) async fn paired(
         client.clone(),
     ));
     let routes = server.local_bridge.clone().unwrap();
-    let local: crate::client::LocalTransport = Arc::new(move |request| {
+    // As the control plane passes a node's requests on ([`Front::node_api`]).
+    let local: crate::client::LocalTransport = Arc::new(move |mut request| {
         let routes = routes.clone();
+        request.headers_mut().insert(
+            senate_core::api::NODE_RELAY_HEADER,
+            reqwest::header::HeaderValue::from_static("1"),
+        );
         Box::pin(async move { routes.send(request).await })
     });
     let mut laptop = test_front_configured(&dir.join("node"), "laptop", Some(local), |_, cfg| {

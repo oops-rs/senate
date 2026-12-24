@@ -1251,3 +1251,92 @@ async fn a_standing_mandate_carries_work_and_notes_under_a_parent() {
     assert!(senate_core::ExecutionAuthPayload::of(&thread.events[0]).is_none());
     server.shutdown().await.unwrap();
 }
+
+/// The person's laptop is where both are set up: its own session asks to be
+/// the secretary, the person decides there, and either way work then reaches
+/// the other chair directly.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_node_under_a_parent_sets_up_a_secretary_and_a_mandate() -> anyhow::Result<()> {
+    let dir = crate::testenv::short_tempdir()?;
+    let (server, mut front) = rig_under(
+        dir.path(),
+        Arc::default(),
+        Arc::default(),
+        "alice",
+        false,
+        Some("/acme"),
+    )
+    .await;
+    front.user_presence_auth = false;
+    chairs(&front, dir.path()).await;
+    let front = Arc::new(front);
+    let (node, stop) = super::appointed_tests::paired(&server, front.clone(), dir.path()).await?;
+    for shared in [front.primary(), node.primary()] {
+        shared
+            .machines
+            .require_appointed
+            .store(true, Ordering::SeqCst);
+    }
+    for (name, c) in [("lead", here()), ("worker", here())] {
+        join(node.primary(), name, &c, dir.path());
+    }
+    let session = node.primary().resolve(&caller("worker"))?;
+    let hub = node.hub.clone().unwrap();
+    let asked = hub
+        .call(
+            &ipc::Request::AppointmentRelay {
+                session_id: session.session_id.clone(),
+                incarnation: session.incarnation,
+                action: ipc::AppointmentAction::Request {
+                    role: ipc::AppointmentRole::Secretary,
+                    committees: vec![here(), there()],
+                    note: None,
+                },
+            },
+            true,
+        )
+        .await;
+    assert!(asked.ok, "{:?}", asked.error);
+    let person = async |decision| {
+        let reply = approval_guard::VERIFIED_ORIGIN
+            .scope("person-terminal", node.appointment_desk(decision))
+            .await;
+        assert!(reply.ok, "{:?}", reply.error);
+        serde_json::from_value::<Vec<ipc::AppointmentCard>>(reply.result.unwrap())
+            .unwrap()
+            .remove(0)
+    };
+    let card = person(ipc::AppointmentDecision::List).await;
+    assert_eq!(card.committees, [here(), there()]);
+    let done = person(ipc::AppointmentDecision::Approve { id: card.id }).await;
+    assert_eq!(done.state, ipc::AppointmentState::Applied, "{done:?}");
+    let sent = node
+        .primary()
+        .on_send(&caller("worker"), ask("one"))
+        .await?;
+    let by = sent.posted.handoff.unwrap();
+    assert!(by.delivered && matches!(by.handoff.basis, HandoffBasis::Secretary { .. }));
+
+    set_scope(&server, "worker", vec![]).await;
+    let opened = node
+        .primary()
+        .dispatch(Request::Joint(ipc::JointRequest::Open {
+            mandate: senate_core::joint::JointMandate {
+                name: "work".parse()?,
+                committees: vec![here(), there()],
+                scope: Default::default(),
+                participants: Default::default(),
+                ttl_secs: None,
+                goal: None,
+            },
+        }))
+        .await;
+    assert!(opened.ok, "{:?}", opened.error);
+    let sent = node.primary().on_send(&caller("lead"), ask("two")).await?;
+    let by = sent.posted.handoff.unwrap();
+    assert!(by.delivered && matches!(by.handoff.basis, HandoffBasis::Joint { .. }));
+    stop.send(true)?;
+    server.shutdown().await?;
+    Ok(())
+}
