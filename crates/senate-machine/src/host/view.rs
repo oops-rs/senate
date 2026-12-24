@@ -118,10 +118,19 @@ fn wrapped(note: &str, width: usize) -> Vec<String> {
         .collect()
 }
 
-/// The least time between two paints: a busy session repaints often.
-const FRAME: Duration = Duration::from_millis(40);
+/// The least time from one paint to the next: 120 a second at most.
+const FRAME: Duration = Duration::from_millis(8);
+/// How long a terminal that took no paint is left alone.
+const RETRY: Duration = Duration::from_millis(40);
 /// How long one paint may take before the keys are looked at again.
 const STUCK: Duration = Duration::from_millis(250);
+
+/// When the next paint may start. What changes until then goes into it. A
+/// paint that took long, of a full grid or over a slow connection, is given
+/// as long again, so painting never takes more than half the time.
+fn next_paint(started: tokio::time::Instant, ended: tokio::time::Instant) -> tokio::time::Instant {
+    (started + FRAME).max(ended + (ended - started))
+}
 
 /// A session state as the viewer presents it.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -2463,12 +2472,14 @@ async fn stay(
     let mut initial_keys = Some(typed).filter(|keys| !keys.is_empty());
     let mut input = [0u8; 256];
     let mut dirty = true;
-    let mut stuck = false;
+    let mut paint_at = tokio::time::Instant::now();
     viewer.displayed = None;
     viewer.selection = None;
     let mut recover = false;
     let left = loop {
-        if dirty {
+        let started = tokio::time::Instant::now();
+        if dirty && started >= paint_at {
+            let mut stuck = false;
             let (rows, cols) = terminal.window()?;
             if viewer.person.is_none() {
                 viewer.person = viewer.gov.inbox_person();
@@ -2502,16 +2513,17 @@ async fn stay(
                     }
                 }
             }
-            if !stuck {
+            let ended = tokio::time::Instant::now();
+            if stuck {
+                paint_at = ended + RETRY;
+            } else {
                 for read in &frame.viewed {
                     read.notify_one();
                 }
                 viewer.displayed = Some(frame);
                 recover = false;
                 dirty = false;
-                if !changes.is_empty() {
-                    tokio::time::sleep(FRAME).await;
-                }
+                paint_at = next_paint(started, ended);
             }
         }
         let now = Instant::now();
@@ -2542,7 +2554,7 @@ async fn stay(
             }
             () = viewer.secretary.receive(viewer.locale) => dirty = true,
             () = viewer.changed.notified(), if !dirty => dirty = true,
-            () = tokio::time::sleep(FRAME), if std::mem::take(&mut stuck) => {}
+            () = tokio::time::sleep_until(paint_at), if dirty => {}
             () = terminal.resized() => {
                 viewer.selection = None;
                 dirty = true;
@@ -4090,6 +4102,14 @@ mod tests {
                 .contents()
                 .contains("关闭帮助")
         );
+    }
+
+    #[test]
+    fn paints_keep_a_least_gap_and_a_slow_one_is_given_as_long_again() {
+        let start = tokio::time::Instant::now();
+        let ms = Duration::from_millis;
+        assert_eq!(next_paint(start, start + ms(1)), start + FRAME);
+        assert_eq!(next_paint(start, start + ms(20)), start + ms(40));
     }
 
     /// Whatever is typed in the grid and in the finder, all a session's
