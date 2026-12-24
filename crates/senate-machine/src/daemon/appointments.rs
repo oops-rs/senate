@@ -347,6 +347,7 @@ impl Front {
                     | Decision::List
                     | Decision::Show { .. }
                     | Decision::ReviewRemoval { .. }
+                    | Decision::ReviewAddition { .. }
             )
         {
             return Reply::err(shared.appointment_denied());
@@ -671,6 +672,15 @@ impl Shared {
             Decision::ReviewRemoval { senator, committee } => {
                 return self
                     .review_removal(&facts, senator.clone(), committee.as_ref())
+                    .await
+                    .map(|card| vec![card]);
+            }
+            Decision::ReviewAddition {
+                senator,
+                committees,
+            } => {
+                return self
+                    .review_addition(&facts, senator.clone(), committees.clone())
                     .await
                     .map(|card| vec![card]);
             }
@@ -1038,6 +1048,102 @@ impl Shared {
             return Ok(());
         }
         self.save_card(r)
+    }
+
+    /// The Speaker names a secretary without the session asking first.
+    async fn review_addition(
+        &self,
+        facts: &Authority,
+        senator: SenatorName,
+        mut committees: Vec<CommitteeId>,
+    ) -> Result<Card, IpcError> {
+        let l = self.locale;
+        committees.sort();
+        committees.dedup();
+        if committees.is_empty() || committees.len() > 64 {
+            return Err(IpcError::bad_request(
+                l.pick("请指定 1 至 64 个委员会。", "Name 1 to 64 committees."),
+            ));
+        }
+        if facts.speaker == senator || !facts.agents.contains(&senator) {
+            return Err(self.appointment_refused(&Why::NotYours));
+        }
+        let mut card = blank_card(senator, Role::Secretary, committees);
+        let snapshot = self
+            .appointments
+            .grant()
+            .snapshot(self, &card, Some(facts))
+            .await?;
+        if !snapshot.pending.is_empty() {
+            return Err(pending_scope(l));
+        }
+        let Expected::Secretary(scope) = &snapshot.expected else {
+            return Err(self.appointment_denied());
+        };
+        card.retained = scope
+            .appointments
+            .keys()
+            .filter(|c| !facts.archived.contains(c))
+            .cloned()
+            .collect();
+        card.committees
+            .retain(|c| !scope.appointments.contains_key(c));
+        if card.committees.is_empty() {
+            return Err(IpcError::bad_request(
+                l.pick("已管理这些委员会。", "Already managing these committees."),
+            ));
+        }
+        if let Some(not) = card.committees.iter().find(|c| !facts.permits(c)) {
+            return Err(IpcError::bad_request(l.pick(
+                format!("{not} 不存在、已归档或为私密委员会，不能由秘书管理。"),
+                format!(
+                    "{not} does not exist, is archived or is private: a secretary cannot manage it."
+                ),
+            )));
+        }
+        // The same question still open, with nothing changed since, is asked
+        // once.
+        for r in self.store.active_appointments()? {
+            if r.requester.is_none()
+                && !r.card.removal
+                && r.card.state == State::Open
+                && r.card.senator == card.senator
+                && r.card.committees == card.committees
+                && r.before == snapshot.expected
+                && facts.valid(&r)
+                && Utc::now() < r.card.expires_at
+            {
+                return Ok(r.display(l));
+            }
+        }
+        let names = joined(l, &card.committees);
+        card.question = l.pick(
+            format!("允许 {} 管理 {names} 吗？", card.senator),
+            format!("Allow {} to manage {names}?", card.senator),
+        );
+        if !card.retained.is_empty() {
+            let held = joined(l, &card.retained);
+            card.question.push_str(&l.pick(
+                format!("\n已管理 {held}。"),
+                format!("\nAlready manages {held}."),
+            ));
+        }
+        let record = Record {
+            card,
+            requester: None,
+            asked: None,
+            removal_target: None,
+            note: None,
+            alias: None,
+            owner: facts.owner.clone(),
+            term: facts.term.clone(),
+            before: snapshot.expected,
+            recorded: false,
+            sent: false,
+            approving_session: None,
+        };
+        self.save_card(&record)?;
+        Ok(record.display(l))
     }
 
     async fn review_removal(

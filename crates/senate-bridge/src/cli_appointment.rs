@@ -36,6 +36,13 @@ pub(super) enum Operation {
         #[arg(help = cli_help::locale().pick("申请 ID。", "Request ID."))]
         id: EventId,
     },
+    #[command(about = cli_help::locale().pick("让一名成员担任所列委员会的秘书。", "Make a senator the secretary of the committees you name."))]
+    Add {
+        #[arg(help = cli_help::locale().pick("成员名。", "Senator to appoint."))]
+        senator: senate_core::SenatorName,
+        #[arg(required = true, help = cli_help::locale().pick("要管理的委员会。", "Committees it will manage."))]
+        committees: Vec<CommitteeId>,
+    },
     #[command(about=cli_help::locale().pick("撤销一个或全部委员会的秘书任命。","Remove a secretary from one committee or all committees."))]
     Remove {
         #[arg(help = cli_help::locale().pick("秘书的成员名。", "Senator serving as secretary."))]
@@ -72,6 +79,15 @@ pub(super) enum Operation {
 impl Operation {
     fn request(self, session: SessionSelector) -> Request {
         let action = match self {
+            Self::Add {
+                senator,
+                committees,
+            } => Action::Desk {
+                decision: Decision::ReviewAddition {
+                    senator,
+                    committees,
+                },
+            },
             Self::Remove {
                 senator, committee, ..
             } => Action::Desk {
@@ -153,13 +169,11 @@ pub(super) fn run(Commands::Appointment { action }: Commands) -> anyhow::Result<
             println!("{}", ipc::chair_authority(&info, cli_help::locale()));
             return Ok(());
         }
-        let removal = matches!(action, Operation::Remove { .. });
+        // Naming who and what on the command line is the person's decision.
+        let own = matches!(action, Operation::Remove { .. } | Operation::Add { .. });
         let cards: Vec<ipc::AppointmentCard> =
             daemon_call(&paths, &action.request(session.clone())).await?;
-        if removal
-            && let [card] = cards.as_slice()
-            && card.removal
-        {
+        if own && let [card] = cards.as_slice() {
             eprintln!("{}", card.question);
             let result: Vec<ipc::AppointmentCard> = daemon_call(
                 &paths,
@@ -175,12 +189,73 @@ pub(super) fn run(Commands::Appointment { action }: Commands) -> anyhow::Result<
     })
 }
 
+/// Appoint a secretary the person has just started. Prints what it manages.
+pub(super) async fn appoint(
+    paths: &Paths,
+    senator: senate_core::SenatorName,
+    committees: Vec<CommitteeId>,
+) -> anyhow::Result<()> {
+    let desk = |decision| Request::AppointmentDesk { decision };
+    let cards: Vec<ipc::AppointmentCard> = daemon_call(
+        paths,
+        &desk(Decision::ReviewAddition {
+            senator,
+            committees,
+        }),
+    )
+    .await?;
+    let [card] = cards.as_slice() else {
+        anyhow::bail!("the appointment has no single question");
+    };
+    let done: Vec<ipc::AppointmentCard> = daemon_call(
+        paths,
+        &desk(Decision::Approve {
+            id: card.id.clone(),
+        }),
+    )
+    .await?;
+    let l = cli_help::locale();
+    match done.first() {
+        Some(done) if done.state == ipc::AppointmentState::Applied => {
+            let names = done
+                .committees
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(", ");
+            eprintln!(
+                "{}",
+                l.pick(
+                    format!("秘书，管理 {names}。"),
+                    format!("Secretary of {names}.")
+                )
+            );
+            Ok(())
+        }
+        other => anyhow::bail!(
+            "{}",
+            other.and_then(|c| c.reason.clone()).unwrap_or_else(|| l
+                .pick("任命未生效。", "The appointment did not take effect.")
+                .into())
+        ),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     #[test]
     fn appointment_preserves_session_identity_and_requires_an_explicit_removal_target() {
         assert!(Cli::try_parse_from(["senate", "appointment", "list"]).is_ok());
+        assert!(Cli::try_parse_from(["senate", "appointment", "add", "worker"]).is_err());
+        assert!(
+            Cli::try_parse_from(["senate", "appointment", "add", "worker", "web", "api"]).is_ok()
+        );
+        let spawn = ["senate", "spawn", "codex", "--manages", "web,api"];
+        assert!(Cli::try_parse_from(spawn).is_ok());
+        for other in ["--chair", "--secretary"] {
+            assert!(Cli::try_parse_from(spawn.iter().chain([&other])).is_err());
+        }
         assert!(Cli::try_parse_from(["senate", "appointment", "remove", "worker"]).is_err());
         for target in ["--all", "senate"] {
             assert!(

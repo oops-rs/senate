@@ -53,6 +53,11 @@ Allowing another request explicitly releases the block on that refusal ID.
 A new session or hosted child can ask independently. A card flags overlapping
 requests refused for the same person in the preceding 24 hours.
 
+The Speaker can also name a secretary without a request from its session.
+`senate appointment add SENATOR COMMITTEE...` and `senate spawn --manages`
+prepare the question and send the approval through the ordinary confirmation
+path. The session does not have to run. An identical open question is reused.
+
 Only the Speaker can reduce a scope. Run
 `senate appointment remove SENATOR COMMITTEE` for one committee or
 `senate appointment remove SENATOR --all` for the entire appointment.

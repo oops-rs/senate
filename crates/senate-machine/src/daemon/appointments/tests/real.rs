@@ -1269,3 +1269,61 @@ async fn review_sent_after_speaker_returns() {
     assert_eq!(result, State::Expired);
     assert!(info.secretary(&c.senator).is_none());
 }
+
+/// The Speaker names a secretary itself, with no session asking and none
+/// running, for the committees it lists and no others.
+#[tokio::test]
+async fn the_speaker_names_a_secretary_for_chosen_committees() {
+    let dir = tempfile::tempdir().unwrap();
+    let (server, mut front) = start(dir.path(), Arc::new(MemoryStore::new()), "alice").await;
+    front.user_presence_auth = false;
+    let front = Arc::new(front);
+    let s = front.primary();
+    heartbeat(s, &["alpha", "middle", "zeta"]).await;
+    let add = |who: &str, cs: &[&str]| Decision::ReviewAddition {
+        senator: who.parse().unwrap(),
+        committees: names(cs),
+    };
+    let card = device(
+        &front,
+        "person-terminal",
+        add("worker", &["alpha", "middle"]),
+    )
+    .await;
+    assert_eq!(card.question, "Allow worker to manage alpha, middle?");
+    let again = device(&front, "app", add("worker", &["middle", "alpha"])).await;
+    assert_eq!(again.id, card.id);
+    let who = "worker".parse::<SenatorName>().unwrap();
+    let held = async |c: &str| {
+        let info = s.verified_chair_info(&c.parse().unwrap()).await.unwrap();
+        info.secretary(&who).is_some()
+    };
+    assert!(!held("alpha").await, "naming it is not approving it");
+    let done = device(&front, "person-terminal", approve(&card)).await;
+    assert_eq!(done.state, State::Applied, "{done:?}");
+    assert!(held("alpha").await && held("middle").await && !held("zeta").await);
+    let more = device(&front, "app", add("worker", &["middle", "zeta"])).await;
+    assert_eq!(more.committees, names(&["zeta"]));
+    assert_eq!(more.retained, names(&["alpha", "middle"]));
+    let done = device(&front, "app", approve(&more)).await;
+    assert_eq!(done.state, State::Applied, "{done:?}");
+    assert!(held("alpha").await && held("zeta").await);
+    for (who, cs) in [
+        ("worker", &["nowhere"][..]),
+        ("worker", &[]),
+        ("stranger", &["alpha"]),
+        ("alice", &["alpha"]),
+    ] {
+        assert!(
+            !device_error(&front, add(who, cs)).await.is_empty(),
+            "{who} {cs:?}"
+        );
+    }
+    // An agent cannot name one, for itself or another.
+    let agent = session(s, "run", "worker");
+    let action = Action::Desk {
+        decision: add("next", &["alpha"]),
+    };
+    assert!(!s.appointment_call(agent, action).await.ok);
+    server.shutdown().await.unwrap();
+}

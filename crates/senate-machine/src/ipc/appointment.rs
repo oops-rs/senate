@@ -43,6 +43,12 @@ pub enum AppointmentDecision {
         senator: SenatorName,
         committee: Option<CommitteeId>,
     },
+    /// The Speaker's own wish: `senator` manages these committees too. The
+    /// card asks the question; nothing is granted until it is approved.
+    ReviewAddition {
+        senator: SenatorName,
+        committees: Vec<CommitteeId>,
+    },
     Show {
         id: EventId,
     },
@@ -156,7 +162,12 @@ impl Request {
         };
         match decision {
             Approve { id } | Refuse { id } | AllowRetry { id } => Some(id),
-            Overview | ReviewRules | List | Show { .. } | ReviewRemoval { .. } => None,
+            Overview
+            | ReviewRules
+            | List
+            | Show { .. }
+            | ReviewRemoval { .. }
+            | ReviewAddition { .. } => None,
         }
     }
 

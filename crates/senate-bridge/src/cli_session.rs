@@ -36,6 +36,11 @@ pub(super) struct SpawnArgs {
     /// Appoint the new senator as a secretary of the Speaker’s desk.
     #[arg(long)]
     secretary: bool,
+    /// Appoint it as the secretary of these committees only, comma-separated.
+    /// It sits on `office` unless --committee says otherwise, sends work
+    /// straight to their chairs, and has no part in the Speaker's desk.
+    #[arg(long, value_name = "COMMITTEES", value_delimiter = ',', conflicts_with_all = ["chair", "secretary"], add = ArgValueCandidates::new(completion::committees))]
+    manages: Vec<CommitteeId>,
     /// The directory where the coding session will run. With --machine, write
     /// an absolute path as that node does, such as /srv/app or D:\work.
     #[arg(long, default_value = ".")]
@@ -1599,7 +1604,13 @@ pub(super) fn choose_alias(
     }
 }
 
-fn launch(request: &Request, output: Output, attach: bool) -> anyhow::Result<()> {
+/// `manages`: the committees the person appoints it secretary of.
+fn launch(
+    request: &Request,
+    output: Output,
+    attach: bool,
+    manages: Vec<CommitteeId>,
+) -> anyhow::Result<()> {
     let reply: SpawnReply = if matches!(request, Request::Spawn { .. }) {
         let paths = Paths::from_env()?;
         let timeout = if announce_authentication(request) {
@@ -1656,6 +1667,26 @@ fn launch(request: &Request, output: Output, attach: bool) -> anyhow::Result<()>
                 ),
             )
         );
+    }
+    if !manages.is_empty() {
+        let list = manages
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join(" ");
+        let paths = Paths::from_env()?;
+        runtime(false)?
+            .block_on(super::cli_appointment::appoint(
+                &paths,
+                reply.senator.clone(),
+                manages,
+            ))
+            .with_context(|| {
+                locale.pick(
+                    format!("会话已启动，但尚未任命为秘书。重试：senate appointment add {} {list}", reply.senator),
+                    format!("The session is running but is not a secretary yet. To retry: senate appointment add {} {list}", reply.senator),
+                )
+            })?;
     }
     if attach {
         use std::io::Write as _;
@@ -1730,6 +1761,7 @@ pub(super) fn run_spawn(args: SpawnArgs, output: Output) -> anyhow::Result<()> {
         duty,
         chair,
         secretary,
+        manages,
         dir,
         prompt,
         prompt_file,
@@ -1770,6 +1802,20 @@ pub(super) fn run_spawn(args: SpawnArgs, output: Output) -> anyhow::Result<()> {
         Err(ipc::ClientError::Connect { .. }) => None,
         Err(error) => return Err(error.into()),
     };
+    if !manages.is_empty() && caller.is_some() {
+        anyhow::bail!(
+            "{}",
+            cli_locale().pick(
+                "只有本人能任命秘书。请在代理之外的终端里运行。",
+                "Only you can appoint a secretary. Run this from a terminal outside any agent.",
+            )
+        );
+    }
+    let committee = if manages.is_empty() {
+        committee
+    } else {
+        committee.or_else(|| crate::daemon::default_secretary::COMMITTEE.parse().ok())
+    };
     let committee = rt.block_on(spawn_committee(
         committee.or_else(|| caller.as_ref()?.committee.clone()),
         &dir,
@@ -1806,6 +1852,7 @@ pub(super) fn run_spawn(args: SpawnArgs, output: Output) -> anyhow::Result<()> {
         },
         output,
         attach,
+        manages,
     )
 }
 
@@ -2264,6 +2311,7 @@ pub(super) fn run_session(command: SessionCmd, output: Output) -> anyhow::Result
                 },
                 output,
                 attach,
+                Vec::new(),
             )
             .or_else(|error| {
                 Err(runtime(false)?.block_on(machine_route::explain_elsewhere(

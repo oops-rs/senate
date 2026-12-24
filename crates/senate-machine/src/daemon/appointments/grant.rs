@@ -302,7 +302,8 @@ impl Shared {
                     return self.save_card(r);
                 }
                 Some(who) => probes.current(self, who)?,
-                None => r.card.removal,
+                // The Speaker's own: nobody's session has to be there.
+                None => true,
             };
             if let Some(ai) = &r.approving_session
                 && !probes.current(self, ai)?

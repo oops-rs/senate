@@ -152,7 +152,8 @@ pub(crate) fn request_effect(request: &Request) -> RequestEffect {
                 | ipc::AppointmentDecision::ReviewRules
                 | ipc::AppointmentDecision::List
                 | ipc::AppointmentDecision::Show { .. }
-                | ipc::AppointmentDecision::ReviewRemoval { .. },
+                | ipc::AppointmentDecision::ReviewRemoval { .. }
+                | ipc::AppointmentDecision::ReviewAddition { .. },
         } => Operator,
         Request::AppointmentDesk { .. } => Presence,
         Request::Appointment { .. }

@@ -332,6 +332,16 @@ The first `ask` starts it, using `[local] secretary_profile` when set, else the 
 
 Asked to carry work across projects, it opens one committee per project with `open_committee`, starting each chair in the named directory with a self-contained brief, records a work item per committee (`senate desk secretary work list`), tells you their names, and follows up through the chairs. `senate setup doctor` shows its state.
 
+### A secretary for some committees
+
+To have one agent plan work across a few committees, name them when you start it:
+
+```sh
+senate spawn claude --manages web,api --alias file-messages --prompt 'Add file messages to both'
+```
+
+It sits on `office` and manages only those committees: it sends work straight to their chairs, may replace their chairs, and has no part in your Speaker's desk. `--secretary` is different, it puts the session on your whole desk. For a session that already runs, use `senate appointment add SENATOR web api`; `senate appointment remove SENATOR --all` ends it.
+
 ## Archiving Committees
 
 ### Joint committees (联席委员会)
