@@ -1,4 +1,4 @@
-use super::appointed_tests::{enable, rig};
+use super::appointed_tests::{enable, rig, rig_under};
 use super::*;
 use senate_core::{HandoffBasis, HandoffLapse};
 use senate_server::Running;
@@ -1173,4 +1173,81 @@ async fn handoff_closing_accepted_work_does_not_repeat_the_outcome() -> anyhow::
     assert!(!list.handoffs.iter().any(|(r, _)| *r == sent.seq));
     server.shutdown().await?;
     Ok(())
+}
+
+/// One standing mandate opened by the person carries work and notes between
+/// the chairs of their committees, also where the Speaker is written as the
+/// parent's senator. Nothing waits on the desk, and nothing is authorized:
+/// the receiving chair accepts the request.
+#[tokio::test]
+async fn a_standing_mandate_carries_work_and_notes_under_a_parent() {
+    let dir = tempfile::tempdir().unwrap();
+    let (server, front) = rig_under(
+        dir.path(),
+        Arc::default(),
+        Arc::default(),
+        "alice",
+        false,
+        Some("/acme"),
+    )
+    .await;
+    chairs(&front, dir.path()).await;
+    let s = front.primary();
+    s.api
+        .heartbeat(
+            &here(),
+            &senate_core::api::Heartbeat {
+                dir: None,
+                branch: None,
+                hosted: None,
+                paused: false,
+                agent: seat("worker"),
+                sessions: 1,
+                cursor: Seq::ZERO,
+                left: false,
+            },
+        )
+        .await
+        .unwrap();
+    let desk = async || {
+        let page = s.api.docket(&here()).await.unwrap();
+        page.items.len()
+    };
+    let before = s.on_send(&caller("lead"), ask("before")).await.unwrap();
+    assert!(before.posted.handoff.is_none());
+    assert_eq!(desk().await, 1, "without a mandate it waits on the person");
+
+    let reply = s
+        .dispatch(Request::Joint(ipc::JointRequest::Open {
+            mandate: senate_core::joint::JointMandate {
+                name: "work".parse().unwrap(),
+                committees: vec![here(), there()],
+                scope: senate_core::joint::JointScope::Execute,
+                participants: senate_core::joint::JointParticipants::AllMembers,
+                ttl_secs: None,
+                goal: None,
+            },
+        }))
+        .await;
+    assert!(reply.ok, "{:?}", reply.error);
+
+    for (from, key) in [("lead", "by-chair"), ("worker", "by-member")] {
+        let posted = s.on_send(&caller(from), ask(key)).await.unwrap().posted;
+        assert!(posted.handoff.as_ref().unwrap().delivered, "{from}");
+    }
+    let mut note = ask("note");
+    note.kind = ipc::SayKind::Note;
+    note.id = None;
+    s.on_send(&caller("lead"), note).await.unwrap();
+    assert_eq!(desk().await, 1, "only the one from before the mandate");
+
+    let inbox = s.on_inbox(&caller("next"), None, None, true).await.unwrap();
+    assert_eq!(inbox.handoffs.len(), 2, "{inbox:?}");
+    let root = inbox.handoffs[0].0;
+    let thread = s
+        .on_thread(&caller("next"), None, root, false)
+        .await
+        .unwrap();
+    assert!(senate_core::ExecutionAuthPayload::of(&thread.events[0]).is_none());
+    server.shutdown().await.unwrap();
 }
