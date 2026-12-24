@@ -278,7 +278,7 @@ async fn a_crashed_writer_restarts_and_rebuilds_from_the_log() {
 }
 
 #[tokio::test]
-async fn a_retry_after_a_lost_commit_ack_is_fanned_out_once() {
+async fn a_commit_whose_ack_is_lost_is_fanned_out_once() {
     let store = Arc::new(Faulty::default());
     let server = TestServer::start_with(store.clone(), None).await;
     let mut subscriber = server
@@ -294,9 +294,10 @@ async fn a_retry_after_a_lost_commit_ack_is_fanned_out_once() {
         assert_eq!(subscriber.recv().await.unwrap().seq, Seq(n));
     }
 
-    // The commit lands, but the writer only sees an error: nothing to fan
-    // out. (A writer fans out before it replies, so any fan-out would already
-    // be in the subscriber's queue.)
+    // The commit lands, but the writer only sees an error. It reads from the
+    // log what it missed, so live consumers get the event without a retry.
+    // (A writer fans out before it replies, so any fan-out is already in the
+    // subscriber's queue.)
     store.arm(LOSE_ACK_AFTER_COMMIT);
     let lost = note("three");
     api_error(
@@ -305,15 +306,16 @@ async fn a_retry_after_a_lost_commit_ack_is_fanned_out_once() {
         "internal",
     )
     .await;
-    assert!(matches!(subscriber.try_recv(), Err(TryRecvError::Empty)));
-
-    // The retry finds it stored, and that is when live consumers get it.
-    let retry: AppendResponse = server.post_event(ALICE, &lost).await.json().await.unwrap();
-    assert!(retry.duplicate);
-    assert_eq!(retry.event.seq, Seq(3));
-    assert_eq!(subscriber.try_recv().unwrap(), retry.event);
+    let kept = subscriber.try_recv().unwrap();
+    assert_eq!((kept.seq, kept.body.as_str()), (Seq(3), "three"));
     let live = stream.event().await.unwrap();
     assert_eq!((live.seq, live.body.as_str()), (Seq(3), "three"));
+
+    // The retry finds it stored, and nobody gets it again.
+    let retry: AppendResponse = server.post_event(ALICE, &lost).await.json().await.unwrap();
+    assert!(retry.duplicate);
+    assert_eq!(retry.event, kept);
+    assert!(matches!(subscriber.try_recv(), Err(TryRecvError::Empty)));
 
     // Never twice: another retry, then the next event, arrive once each.
     let again: AppendResponse = server.post_event(ALICE, &lost).await.json().await.unwrap();
