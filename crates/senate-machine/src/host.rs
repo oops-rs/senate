@@ -382,20 +382,23 @@ fn remove_if_ended(path: &Path) -> io::Result<bool> {
 }
 
 /// Remove abandoned, old launch directories. A live lock or a recent
-/// directory can belong to a launch at any point in its startup.
+/// directory can belong to a launch at any point in its startup. One that
+/// cannot be removed does not keep the others: the first such error is
+/// returned, naming its directory, once all were tried.
 pub(crate) fn prune_abandoned(paths: &Paths, age: Duration) -> io::Result<()> {
     let entries = match std::fs::read_dir(hosts(paths)) {
         Ok(entries) => entries,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
         Err(error) => return Err(error),
     };
+    let mut failed = None;
     for entry in entries {
         let entry = entry?;
         let known_id = entry
             .file_name()
             .to_str()
             .is_some_and(|name| name.parse::<EventId>().is_ok());
-        if !known_id || !entry.file_type()?.is_dir() {
+        if !known_id || !entry.file_type().is_ok_and(|kind| kind.is_dir()) {
             continue;
         }
         let old = entry
@@ -408,9 +411,13 @@ pub(crate) fn prune_abandoned(paths: &Paths, age: Duration) -> io::Result<()> {
             continue;
         }
         let path = entry.path();
-        remove_if_ended(&path)?;
+        if let Err(error) = remove_if_ended(&path) {
+            failed.get_or_insert_with(|| {
+                io::Error::new(error.kind(), format!("{}: {error}", path.display()))
+            });
+        }
     }
-    Ok(())
+    failed.map_or(Ok(()), Err)
 }
 
 /// The daemon selects this native identity before the TUI is started.
@@ -3591,6 +3598,34 @@ mod tests {
         );
         owner.unlock().unwrap();
         assert!(running_ids(&paths).unwrap().is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_directory_that_cannot_be_removed_does_not_keep_the_others() {
+        let home = tempfile::tempdir().unwrap();
+        let paths = Paths::new(home.path());
+        let mut dirs: Vec<PathBuf> = (0..4)
+            .map(|_| {
+                let dir = directory(&paths, &EventId::new());
+                std::fs::create_dir_all(&dir).unwrap();
+                dir
+            })
+            .collect();
+        // Whichever is read first: two of them refuse, on either side.
+        let kept: Vec<PathBuf> = [dirs.remove(3), dirs.remove(0)].into();
+        for dir in &kept {
+            // An owner that is not a regular file is never opened.
+            std::os::unix::fs::symlink(home.path().join("elsewhere"), dir.join("owner")).unwrap();
+        }
+        let error = prune_abandoned(&paths, Duration::ZERO).unwrap_err();
+        assert!(
+            kept.iter()
+                .any(|dir| error.to_string().contains(&dir.display().to_string())),
+            "{error}"
+        );
+        assert!(kept.iter().all(|dir| dir.exists()));
+        assert!(dirs.iter().all(|dir| !dir.exists()));
     }
 
     #[tokio::test]
