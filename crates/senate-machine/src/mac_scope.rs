@@ -546,8 +546,40 @@ impl ProofFailure {
     }
 }
 
-/// Ask the daemon for a one-time proof binding `request` to this process.
+/// How long to wait before asking again after a [`Refusal::Busy`]: the
+/// daemon checks a few callers at a time and turns the next away at once,
+/// so a burst of commands is over within a moment.
+const BUSY_WAITS: [Duration; 5] = [
+    Duration::from_millis(50),
+    Duration::from_millis(100),
+    Duration::from_millis(200),
+    Duration::from_millis(400),
+    Duration::from_millis(800),
+];
+
+/// Ask the daemon for a one-time proof binding `request` to this process,
+/// again after [`BUSY_WAITS`] while it is busy. Any other answer is final.
 pub(crate) async fn prove(
+    path: &Path,
+    request: &[u8],
+    kind: ProofKind,
+) -> Result<String, (ProofFailure, String)> {
+    past_busy(|| prove_once(path, request, kind)).await
+}
+
+async fn past_busy<T, F: Future<Output = Result<T, (ProofFailure, String)>>>(
+    mut ask: impl FnMut() -> F,
+) -> Result<T, (ProofFailure, String)> {
+    for wait in BUSY_WAITS {
+        match ask().await {
+            Err((ProofFailure::Refused(Refusal::Busy), _)) => tokio::time::sleep(wait).await,
+            answer => return answer,
+        }
+    }
+    ask().await
+}
+
+async fn prove_once(
     path: &Path,
     request: &[u8],
     kind: ProofKind,
@@ -581,6 +613,35 @@ pub(crate) async fn prove(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn a_busy_daemon_is_asked_again_and_any_other_refusal_is_final() {
+        use std::cell::Cell;
+        let asked = Cell::new(0);
+        let answers = |busy: usize, then: Result<&'static str, Refusal>| {
+            asked.set(0);
+            let asked = &asked;
+            past_busy(move || {
+                let n = asked.replace(asked.get() + 1);
+                let then = then.clone();
+                async move {
+                    let answer = if n < busy { Err(Refusal::Busy) } else { then };
+                    answer.map_err(|refused| (ProofFailure::Refused(refused), "scope".to_owned()))
+                }
+            })
+        };
+        assert_eq!(answers(3, Ok("ticket")).await, Ok("ticket"));
+        assert_eq!(asked.get(), 4);
+        let refused = answers(0, Err(Refusal::HostedAgent)).await.unwrap_err();
+        assert_eq!(refused.0, ProofFailure::Refused(Refusal::HostedAgent));
+        assert_eq!(asked.get(), 1);
+        // Busy to the end: said so, after a bounded wait.
+        let began = tokio::time::Instant::now();
+        let refused = answers(usize::MAX, Ok("never")).await.unwrap_err();
+        assert_eq!(refused.0, ProofFailure::Refused(Refusal::Busy));
+        assert_eq!(asked.get(), BUSY_WAITS.len() + 1);
+        assert!(began.elapsed() < Duration::from_secs(2));
+    }
 
     #[test]
     fn refusal_warnings_have_independent_origin_and_reason_windows() {
