@@ -1503,24 +1503,41 @@ impl Shared {
         if let Some(refs) = root.refs {
             forwarded = forwarded.with_refs(refs);
         }
-        if let Some(id) = id {
+        // Above, an item is asked once, whoever of the desk forwards it and
+        // however often: its reply may be lost, and the note here not kept.
+        let once = |what: &str| {
+            let at = root.ts.timestamp_millis().try_into().unwrap_or_default();
+            EventId::derived(at, &format!("{what}:{}", root.id))
+        };
+        if above.is_some() {
+            forwarded = forwarded.with_id(once("desk-forward-above"));
+        } else if let Some(id) = id {
             forwarded = forwarded.with_id(id);
         }
         let posted = match &above {
             Some((_, client)) => {
-                let r = client
-                    .append(&forwarded)
-                    .await
-                    .map_err(|e| self.refusal(e))?;
+                let (event, duplicate) = match client.append(&forwarded).await {
+                    Ok(stored) => (stored.event, stored.duplicate),
+                    // The id is taken: by another worker's forward, if that
+                    // is there.
+                    Err(e) if e.status() == Some(409) => {
+                        match find_above(client, &forwarded.committee, &forwarded.id).await {
+                            Ok(Some(event)) => (event, true),
+                            Ok(None) => return Err(self.refusal(e)),
+                            Err(e) => return Err(self.refusal(e)),
+                        }
+                    }
+                    Err(e) => return Err(self.refusal(e)),
+                };
                 Posted {
                     handoff: None,
                     intended: None,
                     notes: Vec::new(),
-                    committee: r.event.committee,
-                    seq: r.event.seq,
-                    to: r.event.to,
-                    thread: r.event.thread,
-                    duplicate: r.duplicate,
+                    committee: event.committee,
+                    seq: event.seq,
+                    to: event.to,
+                    thread: event.thread,
+                    duplicate,
                     unseen_escalation: None,
                 }
             }
@@ -2307,6 +2324,32 @@ impl Shared {
     /// The Speaker of this Senate, as a senator id, when known.
     pub(crate) fn speaker_id(&self) -> Option<SenatorId> {
         self.office().map(|o| o.speaker)
+    }
+}
+
+/// The event `id` on `committee` in the Senate above, if it is there.
+async fn find_above(
+    above: &ApiClient,
+    committee: &CommitteeId,
+    id: &EventId,
+) -> Result<Option<Event>, crate::client::ApiClientError> {
+    let mut after = Seq::ZERO;
+    loop {
+        let page = above.events(committee, after, Some(200)).await?;
+        let mut last = after;
+        for raw in page.events {
+            match crate::client::decode_event(raw) {
+                crate::client::Decoded::Event(event) if event.id == *id => return Ok(Some(*event)),
+                crate::client::Decoded::Event(event) => last = last.max(event.seq),
+                crate::client::Decoded::Undecodable { seq, .. } => {
+                    last = last.max(seq.unwrap_or(last));
+                }
+            }
+        }
+        if !page.has_more || last == after {
+            return Ok(None);
+        }
+        after = last;
     }
 }
 

@@ -3733,6 +3733,7 @@ impl SenateMcp {
                          in the asker's thread."
                     ),
                 };
+                receipt.push_str(already(&reply.posted, l));
                 if let Some(authorized) = reply.execution_authorized {
                     receipt.push(' ');
                     receipt.push_str(&format::forwarded_request_status(c, seq, authorized, l));

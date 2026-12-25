@@ -1635,3 +1635,92 @@ async fn a_private_committee_below_forwards_nothing_and_reads_nothing_above() {
     desk.stop().await;
     world.stop().await;
 }
+
+/// A question the desk forwards up is asked there once: a forward whose
+/// reply was lost, or that another worker of the desk made at the same
+/// time, is found and not made again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_question_forwarded_twice_is_asked_once_above() {
+    let world = team_above().await;
+    let ledger = CommitteeId::new("ledger").unwrap();
+    speak(
+        &world.server_url(),
+        "tok-bob",
+        &NewEvent::new(ledger.clone(), Kind::Note, person("bob"), "here"),
+    )
+    .await
+    .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let mut desk = Desk::new(
+        dir.path(),
+        "alice",
+        Locale::En,
+        &under(&world, "tok-alice", "secretaries = [\"claude\"]\n"),
+    );
+    desk.start().await;
+    desk.wait_registration().await;
+    let claude = desk.inbox("s-claude");
+    desk.session_start("s-claude", &claude).await.unwrap();
+    let codex = desk.inbox("s-codex");
+    desk.session_start_as("s-codex", &codex, "codex")
+        .await
+        .unwrap();
+    desk.wait_connected("claude", true).await;
+    desk.wait_connected("codex", true).await;
+    for (question, first_worker) in [("retry refunds?", "claude"), ("retry credits?", "agy")] {
+        let sent: senate_bridge::ipc::SendReply = desk
+            .ipc(senate_bridge::ipc::Request::Send {
+                session: Laptop::session("s-codex"),
+                kind: SayKind::Question,
+                to: Vec::new(),
+                at: Some("/acme::ledger::senator::bob".parse().unwrap()),
+                body: question.into(),
+                refs: None,
+                id: None,
+            })
+            .await;
+        let asked = desk.events_of(&refund()).await;
+        let asked = asked.iter().find(|e| e.seq == sent.posted.seq).unwrap();
+        // The first forward got there; nothing about it was kept here.
+        let origin = Origin {
+            locator: "/acme/alice-desk::refund-v2::senator::codex"
+                .parse()
+                .unwrap(),
+            thread: asked.seq,
+        };
+        let first = NewEvent::new(ledger.clone(), Kind::Question, alice_desk(), question)
+            .to(person("bob"))
+            .with_meta(meta::ORIGIN, origin.value())
+            .with_meta(meta::ACTED_BY, serde_json::json!(first_worker))
+            .with_id(senate_core::EventId::derived(
+                asked.ts.timestamp_millis().try_into().unwrap(),
+                &format!("desk-forward-above:{}", asked.id),
+            ));
+        speak(&world.server_url(), "tok-alice", &first)
+            .await
+            .unwrap();
+
+        let forwarded: senate_bridge::ipc::Forwarded = desk
+            .ipc(senate_bridge::ipc::Request::Forward {
+                session: Laptop::session("s-claude"),
+                committee: refund(),
+                seq: asked.seq,
+                authorize: false,
+                note: None,
+                id: None,
+            })
+            .await;
+        let above = world.events_of(&ledger).await;
+        let above: Vec<_> = above.iter().filter(|e| e.body == question).collect();
+        assert_eq!(above.len(), 1, "{question}");
+        assert!(forwarded.posted.duplicate, "{question}");
+        assert_eq!(forwarded.posted.seq, above[0].seq);
+        let here = desk.events_of(&refund()).await;
+        let noted = here
+            .iter()
+            .filter(|e| e.thread == Some(asked.seq) && e.meta.contains_key(meta::FORWARDED_TO));
+        assert_eq!(noted.count(), 1, "{question}");
+    }
+    desk.stop().await;
+    world.stop().await;
+}
