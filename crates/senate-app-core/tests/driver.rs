@@ -53,6 +53,7 @@ impl Sink for Recorder {
 const FAST: Backoff = Backoff {
     min: Duration::from_millis(20),
     max: Duration::from_millis(100),
+    refused: Duration::from_millis(100),
 };
 
 fn driver(socket: &std::path::Path, locale: Locale) -> (Arc<Driver<Recorder>>, Recorder) {
@@ -499,6 +500,7 @@ async fn reconnect_now_cuts_a_long_wait_short() {
     let slow = Backoff {
         min: Duration::from_secs(60),
         max: Duration::from_secs(60),
+        refused: Duration::from_secs(60),
     };
     let driver = Driver::new(Link::new(&socket), Recorder::default(), slow, Locale::En);
     tokio::spawn(Arc::clone(&driver).run());
@@ -509,6 +511,52 @@ async fn reconnect_now_cuts_a_long_wait_short() {
     let _daemon = FakeDaemon::start(&socket, world);
     driver.reconnect_now();
     until(&driver, "online at once", |s| s.online).await;
+}
+
+/// A daemon that does not take this app for the person's goes on refusing
+/// it: the app says why and asks less and less. Another daemon at the same
+/// socket is tried at once.
+#[tokio::test]
+async fn a_refused_app_says_why_asks_less_and_notices_another_daemon() {
+    use senate_machine::ipc::{IpcError, Reply, codes};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    let (_dir, socket, world) = setup();
+    let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+    let asked = Arc::new(AtomicUsize::new(0));
+    let count = Arc::clone(&asked);
+    let refusing = tokio::spawn(async move {
+        loop {
+            let (conn, _) = listener.accept().await.unwrap();
+            count.fetch_add(1, Ordering::SeqCst);
+            let (read, mut write) = conn.into_split();
+            let mut line = String::new();
+            let _ = BufReader::new(read).read_line(&mut line).await;
+            let refusal = Reply::err(IpcError::new(codes::NOT_A_PERSON, "fake: not this app"));
+            let mut reply = serde_json::to_vec(&refusal).unwrap();
+            reply.push(b'\n');
+            let _ = write.write_all(&reply).await;
+        }
+    });
+    let backoff = Backoff {
+        min: Duration::from_millis(20),
+        max: Duration::from_millis(40),
+        refused: Duration::from_secs(60),
+    };
+    let driver = Driver::new(Link::new(&socket), Recorder::default(), backoff, Locale::En);
+    tokio::spawn(Arc::clone(&driver).run());
+    let s = until(&driver, "refused", |s| s.offline_reason.is_some()).await;
+    assert!(s.offline_reason.unwrap().contains("fake: not this app"));
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    let asked = asked.load(Ordering::SeqCst);
+    // 20 ms doubling: six or seven in the time; at `max` it were forty.
+    assert!((3..=9).contains(&asked), "asked {asked} times");
+
+    refusing.abort();
+    let _ = refusing.await;
+    let _daemon = FakeDaemon::start(&socket, world);
+    until(&driver, "online with the next daemon", |s| s.online).await;
 }
 
 /// Changes that come faster than [`PUBLISH_EVERY`] share snapshots: the sink

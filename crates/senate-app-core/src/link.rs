@@ -57,6 +57,8 @@ pub const PUBLISH_EVERY: Duration = Duration::from_millis(40);
 /// How often the aliases are read again on a status sweep.
 const ALIASES_EVERY: Duration = Duration::from_secs(300);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
+/// How often a refused app looks whether another daemon has started.
+const SOCKET_LOOK: Duration = Duration::from_secs(2);
 /// Local reads.
 const READ_TIMEOUT: Duration = Duration::from_secs(5);
 /// Ops that append to the server's log through the daemon.
@@ -192,6 +194,24 @@ impl Link {
         match self {
             Self::Local(socket) => Some(socket),
             Self::Remote(_) => None,
+        }
+    }
+
+    /// Which file the local socket is now: a daemon that starts makes its
+    /// own. `None` for a remote link, or with no socket there.
+    fn socket_stamp(&self) -> Option<std::time::SystemTime> {
+        std::fs::metadata(self.socket()?).ok()?.modified().ok()
+    }
+
+    /// Returns once the local socket is not the one `stamp` was read of,
+    /// and is there; never for a remote link. Costs the daemon nothing.
+    async fn socket_replaced(&self, stamp: Option<std::time::SystemTime>) {
+        loop {
+            tokio::time::sleep(SOCKET_LOOK).await;
+            let now = self.socket_stamp();
+            if now.is_some() && now != stamp {
+                return;
+            }
         }
     }
 
@@ -720,10 +740,13 @@ pub trait Sink: Send + Sync + 'static {
 }
 
 /// Reconnect delays: doubling from `min` to `max`, reset by a connection.
+/// A daemon that refuses this app goes on refusing it until something is
+/// installed or changed, so then they double on to `refused`.
 #[derive(Debug, Clone, Copy)]
 pub struct Backoff {
     pub min: Duration,
     pub max: Duration,
+    pub refused: Duration,
 }
 
 impl Default for Backoff {
@@ -731,6 +754,7 @@ impl Default for Backoff {
         Self {
             min: Duration::from_millis(500),
             max: Duration::from_secs(10),
+            refused: Duration::from_secs(10 * 60),
         }
     }
 }
@@ -739,6 +763,16 @@ impl Backoff {
     pub fn next(&self, current: Duration) -> Duration {
         (current * 2).clamp(self.min, self.max)
     }
+
+    fn next_refused(&self, current: Duration) -> Duration {
+        (current * 2).clamp(self.min, self.refused.max(self.max))
+    }
+}
+
+/// Whether the daemon is there and does not take this app for the person's:
+/// no reason to try again soon, unlike one that is down or restarting.
+fn refused(error: &ClientError) -> bool {
+    matches!(error, ClientError::Remote(e) if e.code == ipc::codes::NOT_A_PERSON)
 }
 
 /// One read the driver makes to keep the model current: what a
@@ -938,6 +972,8 @@ impl<S: Sink> Driver<S> {
         let mut connects: u64 = 0;
         loop {
             let attempt = Instant::now();
+            let socket = self.link.socket_stamp();
+            let mut refusal = false;
             match self.link.watch().await {
                 Ok(mut stream) => {
                     delay = self.backoff.min;
@@ -1002,6 +1038,11 @@ impl<S: Sink> Driver<S> {
                     self.changed();
                 }
                 Err(e) => {
+                    refusal = refused(&e);
+                    if !refusal {
+                        // Only down now, after a long refusal.
+                        delay = delay.min(self.backoff.max);
+                    }
                     let reason = Offline::from(&e);
                     let first = {
                         let mut m = self.model();
@@ -1021,7 +1062,15 @@ impl<S: Sink> Driver<S> {
                 }
             }
             tokio::select! {
-                () = tokio::time::sleep(delay) => delay = self.backoff.next(delay),
+                () = tokio::time::sleep(delay) => delay = if refusal {
+                    self.backoff.next_refused(delay)
+                } else {
+                    self.backoff.next(delay)
+                },
+                // Another daemon took over the socket: it may take this app.
+                () = self.link.socket_replaced(socket), if refusal => {
+                    delay = self.backoff.min;
+                }
                 // Asked to try now: from the shortest wait again.
                 () = self.wake.notified() => delay = self.backoff.min,
             }
@@ -1556,6 +1605,7 @@ mod tests {
         let b = Backoff {
             min: Duration::from_millis(100),
             max: Duration::from_millis(350),
+            refused: Duration::from_millis(900),
         };
         assert_eq!(
             b.next(Duration::from_millis(100)),
@@ -1566,6 +1616,11 @@ mod tests {
             Duration::from_millis(350)
         );
         assert_eq!(b.next(Duration::ZERO), Duration::from_millis(100));
+        // Refused: on past `max`, and back to it once it is only down.
+        let on = b.next_refused(Duration::from_millis(350));
+        assert_eq!(on, Duration::from_millis(700));
+        assert_eq!(b.next_refused(on), Duration::from_millis(900));
+        assert_eq!(b.next(on), Duration::from_millis(350));
     }
 
     fn stream(wire: Vec<u8>, packed: bool) -> WatchStream {
