@@ -181,9 +181,13 @@ fn name(handle: &str) -> senate_core::Name {
 
 /// alice's machine under `above`, its Senate registered there.
 async fn machine_under(above: &Senated, paths: &Paths) -> Machine {
+    machine_at(&above.base_url(), paths).await
+}
+
+/// alice's machine under the Senate that answers at `url`.
+async fn machine_at(url: &str, paths: &Paths) -> Machine {
     let text = format!(
-        "person = \"alice\"\nserver_url = \"{}\"\ntoken = \"tok-alice\"\n[local]\nsecretaries = [\"claude\"]\n",
-        above.base_url()
+        "person = \"alice\"\nserver_url = \"{url}\"\ntoken = \"tok-alice\"\n[local]\nsecretaries = [\"claude\"]\n",
     );
     let config: BridgeConfig = toml::from_str(&text).unwrap();
     let hosted: Hosted = toml::from_str(&text).unwrap();
@@ -1623,5 +1627,352 @@ token = "tok-bob"
 
     machine.shutdown().await;
     above.settle_speaker().await;
+    above.shutdown().await.unwrap();
+}
+
+/// What stands between a machine and the Senate above, on loopback: it
+/// passes everything on, but answers what it was told to in that Senate's
+/// place, until it is healed.
+#[derive(Clone, Default)]
+struct Gate(std::sync::Arc<std::sync::Mutex<GateState>>);
+
+#[derive(Default)]
+struct GateState {
+    /// A request that contains the text is answered with the status and body.
+    failing: Vec<(&'static str, u16, &'static str)>,
+    /// `METHOD uri\nbody` of every request that was failed.
+    failed: Vec<String>,
+}
+
+/// As the Senate itself answers, and as a proxy in front of it does.
+const OWN_WORDS: &str = r#"{"code":"unavailable","message":"not now"}"#;
+const A_PROXY: &str = "<html>Bad Gateway</html>";
+
+impl Gate {
+    /// The gate in front of `above`, and its address.
+    async fn before(above: &Senated) -> (Self, String) {
+        let gate = Self::default();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let (state, target) = (gate.clone(), above.base_url());
+        let http = reqwest::Client::new();
+        let app = axum::Router::new().fallback(move |request: axum::extract::Request| {
+            let (state, target, http) = (state.clone(), target.clone(), http.clone());
+            async move { state.pass(&http, &target, request).await }
+        });
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        (gate, url)
+    }
+
+    async fn pass(
+        &self,
+        http: &reqwest::Client,
+        target: &str,
+        request: axum::extract::Request,
+    ) -> axum::response::Response {
+        let (head, body) = request.into_parts();
+        let body = axum::body::to_bytes(body, usize::MAX).await.unwrap();
+        let said = format!(
+            "{} {}\n{}",
+            head.method,
+            head.uri,
+            String::from_utf8_lossy(&body)
+        );
+        {
+            let mut state = self.0.lock().unwrap();
+            let failing = state.failing.iter().find(|(text, ..)| said.contains(text));
+            if let Some(&(_, status, answer)) = failing {
+                state.failed.push(said);
+                return axum::response::Response::builder()
+                    .status(status)
+                    .body(answer.into())
+                    .unwrap();
+            }
+        }
+        let mut headers = head.headers;
+        headers.remove("host");
+        headers.remove("content-length");
+        let answer = http
+            .request(head.method, format!("{target}{}", head.uri))
+            .headers(headers)
+            .body(body)
+            .send()
+            .await
+            .unwrap();
+        let mut back = axum::response::Response::builder().status(answer.status());
+        for (name, value) in answer.headers() {
+            if !matches!(name.as_str(), "content-length" | "transfer-encoding") {
+                back = back.header(name, value);
+            }
+        }
+        back.body(axum::body::Body::from_stream(answer.bytes_stream()))
+            .unwrap()
+    }
+
+    /// Answer what contains `text` with `status` from now on.
+    fn fails(&self, text: &'static str, status: u16, answer: &'static str) {
+        let mut state = self.0.lock().unwrap();
+        state.failing.push((text, status, answer));
+    }
+
+    /// Pass everything on again.
+    fn heals(&self) {
+        self.0.lock().unwrap().failing.clear();
+    }
+
+    fn times(&self, text: &str) -> usize {
+        let state = self.0.lock().unwrap();
+        state.failed.iter().filter(|s| s.contains(text)).count()
+    }
+
+    /// Wait until what contains `text` was failed `count` times.
+    async fn failed(&self, text: &str, count: usize) {
+        eventually(&format!("{text} is tried {count} times"), || async {
+            (self.times(text) >= count).then_some(())
+        })
+        .await;
+    }
+}
+
+impl Desk<'_> {
+    /// The desk here answers what came down as `incoming`.
+    async fn answers(&self, incoming: &Event, body: &str) -> Event {
+        self.here()
+            .append(
+                NewEvent::new(
+                    incoming.committee.clone(),
+                    Kind::Answer,
+                    Address::Speaker,
+                    body,
+                )
+                .in_thread(incoming.seq),
+            )
+            .await
+            .unwrap()
+            .event
+    }
+
+    /// How far the uplink has read `committee` here.
+    async fn read_here(&self, committee: &CommitteeId) -> Seq {
+        self.here()
+            .checkpoint(&format!("uplink:child-cursor:{committee}"))
+            .await
+            .unwrap()
+            .map_or(Seq::ZERO, |seq| serde_json::from_value(seq).unwrap())
+    }
+}
+
+/// Answers the Senate above could not take when they were sent (it was
+/// stopping, too busy, or a proxy stood in for it) are sent again until it
+/// does: each is there once, in order, and the uplink reads no further on
+/// that committee meanwhile. Another committee's go up all the same.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_answer_the_senate_above_could_not_take_is_sent_again_until_it_does() {
+    let above = acme().await;
+    let (gate, url) = Gate::before(&above).await;
+    let dir = tempfile::tempdir().unwrap();
+    let machine = machine_at(&url, &Paths::new(dir.path().join("h"))).await;
+    let desk = |committee: &str| Desk {
+        above: &above,
+        top: machine.senate().unwrap(),
+        committee: CommitteeId::new(committee).unwrap(),
+    };
+    let (work, other) = (desk("desk"), desk("ledger"));
+    for (status, answer, asked, first, second, beside) in [
+        (
+            503,
+            OWN_WORDS,
+            "one?",
+            "one: first",
+            "one: second",
+            "one: beside",
+        ),
+        (
+            502,
+            A_PROXY,
+            "two?",
+            "two: first",
+            "two: second",
+            "two: beside",
+        ),
+        (
+            429,
+            OWN_WORDS,
+            "three?",
+            "three: first",
+            "three: second",
+            "three: beside",
+        ),
+    ] {
+        let root = work.asked_by("bob", asked).await;
+        let incoming = arrives(work.here(), &work.committee, asked).await;
+        let elsewhere = other.asked_by("bob", asked).await;
+        let incoming_elsewhere = arrives(other.here(), &other.committee, asked).await;
+
+        gate.fails(first, status, answer);
+        let held = work.answers(&incoming, first).await;
+        work.answers(&incoming, second).await;
+        gate.failed(first, 2).await;
+        assert!(work.read_here(&work.committee).await < held.seq, "{status}");
+        other.answers(&incoming_elsewhere, beside).await;
+        let through = arrives(above.admin.as_ref(), &other.committee, beside).await;
+        assert_eq!(through.thread, Some(elsewhere.seq));
+
+        gate.heals();
+        arrives(above.admin.as_ref(), &work.committee, second).await;
+        let answers: Vec<String> = above
+            .admin
+            .thread(&work.committee, root.seq)
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|event| event.kind == Kind::Answer)
+            .map(|event| event.body)
+            .collect();
+        assert_eq!(answers, [first, second], "{status}");
+    }
+    machine.shutdown().await;
+    above.shutdown().await.unwrap();
+}
+
+/// What the Senate above, or a proxy before it, refuses for what it is
+/// goes up once, and what comes after it goes on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_answer_the_senate_above_refuses_is_sent_once() {
+    let above = acme().await;
+    let (gate, url) = Gate::before(&above).await;
+    let dir = tempfile::tempdir().unwrap();
+    let machine = machine_at(&url, &Paths::new(dir.path().join("h"))).await;
+    let desk = Desk {
+        above: &above,
+        top: machine.senate().unwrap(),
+        committee: CommitteeId::new("desk").unwrap(),
+    };
+    for (status, answer, asked, first, second) in [
+        (400, OWN_WORDS, "one?", "one: refused", "one: after"),
+        (413, A_PROXY, "two?", "two: refused", "two: after"),
+    ] {
+        desk.asked_by("bob", asked).await;
+        let incoming = arrives(desk.here(), &desk.committee, asked).await;
+        gate.fails(first, status, answer);
+        desk.answers(&incoming, first).await;
+        desk.answers(&incoming, second).await;
+        arrives(above.admin.as_ref(), &desk.committee, second).await;
+        assert_eq!(gate.times(first), 1, "{status}");
+    }
+    machine.shutdown().await;
+    above.shutdown().await.unwrap();
+}
+
+/// A thread that waits on a person is said to wait on the right one above,
+/// and to wait no longer, though the Senate above could not take either at
+/// first.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_wait_on_a_person_and_its_end_outlast_a_senate_above_that_cannot_take_them() {
+    let above = acme().await;
+    let (gate, url) = Gate::before(&above).await;
+    let dir = tempfile::tempdir().unwrap();
+    let machine = machine_at(&url, &Paths::new(dir.path().join("h"))).await;
+    let desk = Desk {
+        above: &above,
+        top: machine.senate().unwrap(),
+        committee: CommitteeId::new("desk").unwrap(),
+    };
+    let (alice, bob) = (person("alice"), person("bob"));
+
+    // It goes up as the wait it is, not as a note that parks nothing.
+    let root = desk.asked_by("bob", "review the parser").await;
+    let (_, task) = desk.handed(&root).await;
+    gate.fails("which branch?", 503, OWN_WORDS);
+    desk.parks(task.seq, "alice", "which branch?").await;
+    gate.failed("which branch?", 2).await;
+    gate.heals();
+    let (_, status) = desk.passed_up(root.seq, "which branch?").await;
+    assert_eq!(status.escalated_to, Some(name("alice")));
+    let thread = above.admin.thread(&desk.committee, root.seq).await.unwrap();
+    assert!(!thread.iter().any(|event| event.kind == Kind::Note));
+
+    // The person's word comes down, and the wait ends above as well.
+    let withdrawal = r#""withdraw":true"#;
+    gate.fails(withdrawal, 502, A_PROXY);
+    desk.says(
+        "tok-alice",
+        NewEvent::new(
+            desk.committee.clone(),
+            Kind::Answer,
+            alice.clone(),
+            "use main",
+        )
+        .in_thread(root.seq)
+        .to(desk.address()),
+    )
+    .await;
+    desk.resumed(task.seq).await;
+    gate.failed(withdrawal, 2).await;
+    // What else is said above still comes down.
+    let next = desk.asked_by("bob", "port the lexer").await;
+    let (_, port) = desk.handed(&next).await;
+    gate.heals();
+    assert_eq!(desk.taken_back(root.seq, 1).await.len(), 1);
+    assert_eq!(desk.above_thread(root.seq).await.escalation, None);
+    let word = all(desk.here(), &desk.committee).await;
+    assert_eq!(word.iter().filter(|e| e.body == "use main").count(), 1);
+
+    // Whom to ask is read above: a read that fails there asks nobody else.
+    gate.fails("limit=1\n", 503, OWN_WORDS);
+    desk.parks(port.seq, "zoe", "which target?").await;
+    gate.failed("limit=1\n", 2).await;
+    gate.heals();
+    let (_, status) = desk.passed_up(next.seq, "which target?").await;
+    assert_eq!(bob, person(status.escalated_to.unwrap().as_str()));
+    machine.shutdown().await;
+    above.shutdown().await.unwrap();
+}
+
+/// A thread for a committee archived here is refused above, once the
+/// Senate above can take that; what comes after it is not kept waiting.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_archived_committees_refusal_outlasts_a_senate_above_that_cannot_take_it() {
+    let above = acme().await;
+    let (gate, url) = Gate::before(&above).await;
+    let dir = tempfile::tempdir().unwrap();
+    let machine = machine_at(&url, &Paths::new(dir.path().join("h"))).await;
+    let desk = |committee: &str| Desk {
+        above: &above,
+        top: machine.senate().unwrap(),
+        committee: CommitteeId::new(committee).unwrap(),
+    };
+    let (closed, open) = (desk("closed"), desk("open"));
+    closed.asked_by("bob", "before").await;
+    arrives(closed.here(), &closed.committee, "before").await;
+    closed
+        .top
+        .local_api()
+        .unwrap()
+        .set_committee_archive(
+            &closed.committee,
+            &senate_core::api::SetCommitteeArchive {
+                archived: true,
+                id: senate_core::EventId::derived(0, "archive-closed"),
+            },
+        )
+        .await
+        .unwrap();
+
+    gate.fails("is archived and takes no new threads", 503, OWN_WORDS);
+    let root = closed.asked_by("bob", "anyone there?").await;
+    gate.failed("is archived", 2).await;
+    open.asked_by("bob", "and here?").await;
+    arrives(open.here(), &open.committee, "and here?").await;
+    gate.heals();
+    let refusal = eventually("the refusal is said above", || async {
+        let thread = above.admin.thread(&closed.committee, root.seq).await;
+        let notes = thread.unwrap().into_iter();
+        let notes: Vec<_> = notes.filter(|event| event.kind == Kind::Note).collect();
+        (!notes.is_empty()).then_some(notes)
+    })
+    .await;
+    assert_eq!(refusal.len(), 1);
+    machine.shutdown().await;
     above.shutdown().await.unwrap();
 }

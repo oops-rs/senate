@@ -83,6 +83,17 @@
 //! | `uplink:escalated:<committee>:<thread>` | a thread here whose escalation is in force above (`{above, thread, desk, seq, at, asked, resolve}`) |
 //! | `uplink:epoch` | the epoch of the log above that the `cursor`, `down`, `up` and `escalated` entries belong to |
 //!
+//! # A Senate above that cannot take something now
+//!
+//! What it refuses for what it is (a 4xx) is said once and passed over.
+//! Anything else it answers to a write (it is stopping, its log cannot be
+//! written, it is too busy, a proxy stands in for it) says nothing about
+//! the event: that one is tried again, less and less often, for a day
+//! ([`HOLD`]), and the cursor stays before it. Here the rest of its
+//! committee waits with it, so that answers go up in order; other
+//! committees, and what comes down, do not. The ids being derived, what
+//! did get there the first time is not there twice.
+//!
 //! # A log above that was reset
 //!
 //! A seq above means something within one epoch of that log only
@@ -119,12 +130,17 @@ use senate_machine::client::{ApiClient, ApiClientError, Decoded, decode_event};
 use senate_machine::ipc::{Registration, UplinkStatus};
 use senate_server::Admin;
 use serde::{Deserialize, Serialize};
+use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 pub use senate_core::api::{MAX_BACKOFF, UPLINK_POLL as POLL};
 
 /// Bound on one request to the Senate above.
 const TIMEOUT: Duration = Duration::from_secs(5);
+/// How long an event is tried again while the Senate above answers and yet
+/// cannot take what it has to say. Then it is passed over: it may be this
+/// one alone that it cannot take, and what comes after it waits.
+const HOLD: Duration = Duration::from_secs(24 * 60 * 60);
 /// Events read per page.
 const PAGE: usize = 200;
 /// The most events here [`UplinkHealth::pending_events`] counts.
@@ -183,6 +199,7 @@ impl Uplink {
             status: None,
             health: UplinkHealth::default(),
             written: None,
+            held: HashMap::new(),
         };
         let token = stop.clone();
         let task = tokio::spawn(async move { worker.run(token).await });
@@ -383,6 +400,10 @@ struct Worker {
     health: UplinkHealth,
     /// What was last written of `health`, to write only a change.
     written: Option<UplinkHealth>,
+    /// The events, here or above, the Senate above could not take the word
+    /// of yet, and with `None` those passed over that the cursor above is
+    /// still before. Kept in memory: after a restart they are tried at once.
+    held: HashMap<EventId, Option<Held>>,
 }
 
 /// How many events here lie past the uplink's cursors
@@ -426,8 +447,38 @@ async fn pending_here(
 enum Pass {
     /// The Senate above did not answer: register again when it does.
     Lost(String),
+    /// The Senate above could not take what one event has to say there now
+    /// ([`refused`] says when it will not at all): that event is tried
+    /// again ([`Held`]).
+    Later(String),
     /// Anything else: logged, tried again next time.
     Failed(String),
+}
+
+/// An event whose word the Senate above could not take yet.
+#[derive(Debug, Clone, Copy)]
+struct Held {
+    since: Instant,
+    /// When it is tried next, and how long that wait was.
+    next: Instant,
+    wait: Duration,
+}
+
+impl Held {
+    /// Not taken at `now`, after `before` when that was not the first
+    /// time: the next try, or `None` when it was tried for [`HOLD`].
+    fn after(before: Option<Self>, now: Instant, poll: Duration) -> Option<Self> {
+        let since = before.map_or(now, |held| held.since);
+        if now.duration_since(since) >= HOLD {
+            return None;
+        }
+        let wait = next_backoff(before.map_or(Duration::ZERO, |held| held.wait), poll);
+        Some(Self {
+            since,
+            next: now + wait,
+            wait,
+        })
+    }
 }
 
 impl Worker {
@@ -454,7 +505,7 @@ impl Worker {
                         self.health.failed(chrono::Utc::now());
                         self.note(Registration::Unreachable { error: e });
                     }
-                    Err(Pass::Failed(e)) => tracing::warn!("uplink: {e}"),
+                    Err(Pass::Later(e) | Pass::Failed(e)) => tracing::warn!("uplink: {e}"),
                 }
             } else {
                 self.health.failed(chrono::Utc::now());
@@ -785,6 +836,41 @@ impl Worker {
         self.hub.senate_path().expect("hosted Senate path")
     }
 
+    /// Whether `event` waits for its next try.
+    fn waits(&self, event: &Event) -> bool {
+        matches!(self.held.get(&event.id), Some(Some(held)) if Instant::now() < held.next)
+    }
+
+    /// Whether `event` was tried for [`HOLD`] and is not tried again.
+    fn passed_over(&self, event: &Event) -> bool {
+        matches!(self.held.get(&event.id), Some(None))
+    }
+
+    /// What came of `event`: true when it is done with, false when the
+    /// Senate above could not take its word and it is to be tried again.
+    fn done(&mut self, event: &Event, outcome: Result<(), Pass>) -> Result<bool, Pass> {
+        match outcome {
+            Ok(()) => {
+                self.held.remove(&event.id);
+                Ok(true)
+            }
+            Err(Pass::Later(why)) => {
+                let before = self.held.remove(&event.id).flatten();
+                let Some(held) = Held::after(before, Instant::now(), self.config.poll) else {
+                    tracing::warn!(id = %event.id, committee = %event.committee, seq = %event.seq, "the Senate above could not take this for a day; passed over: {why}");
+                    self.held.insert(event.id.clone(), None);
+                    return Ok(true);
+                };
+                if before.is_none() {
+                    tracing::warn!(id = %event.id, committee = %event.committee, seq = %event.seq, "the Senate above could not take this now; trying again: {why}");
+                }
+                self.held.insert(event.id.clone(), Some(held));
+                Ok(false)
+            }
+            Err(other) => Err(other),
+        }
+    }
+
     /// What is new above.
     async fn down(&mut self) -> Result<(), Pass> {
         let me = tokio::time::timeout(TIMEOUT, self.above.me())
@@ -850,10 +936,26 @@ impl Worker {
                 }
             }
             let settled = self.settled_above(&pending);
+            // One whose word above is not taken keeps the cursor, not the
+            // others: what was brought down is brought down once.
+            let mut all = true;
             for event in &pending {
-                self.on_above(&parent, event, &above, &settled).await?;
+                if self.passed_over(event) {
+                    continue;
+                }
+                if self.waits(event) {
+                    all = false;
+                    continue;
+                }
+                let outcome = self.on_above(&parent, event, &above, &settled).await;
+                all &= self.done(event, outcome)?;
             }
-            self.put(&key, &next_cursor).await?;
+            if all {
+                self.put(&key, &next_cursor).await?;
+                for event in &pending {
+                    self.held.remove(&event.id);
+                }
+            }
         }
         Ok(())
     }
@@ -1162,15 +1264,16 @@ impl Worker {
     }
 
     /// Append `up` above, and where it is stored there. `Err` when the
-    /// Senate above did not answer (the pass is over); the inner error
-    /// when it refused.
+    /// Senate above did not answer (the pass is over) or could not take it
+    /// now; the inner error when it refused.
     async fn send_up(&self, up: &NewEvent) -> Result<Result<Seq, ApiClientError>, Pass> {
         match tokio::time::timeout(TIMEOUT, self.above.append(up)).await {
             Err(_) => Err(Pass::Lost("timed out".into())),
             Ok(Ok(stored)) => Ok(Ok(stored.event.seq)),
             Ok(Err(e)) => match lost_or_failed(&e) {
                 lost @ Pass::Lost(_) => Err(lost),
-                Pass::Failed(_) => Ok(Err(e)),
+                _ if refused(&e) => Ok(Err(e)),
+                _ => Err(Pass::Later(e.to_string())),
             },
         }
     }
@@ -1363,7 +1466,8 @@ impl Worker {
                 Ok(Err(e)) => {
                     return match lost_or_failed(&e) {
                         lost @ Pass::Lost(_) => Err(lost),
-                        Pass::Failed(_) => Ok(None),
+                        _ if refused(&e) => Ok(None),
+                        _ => Err(Pass::Later(e.to_string())),
                     };
                 }
             };
@@ -1551,17 +1655,10 @@ impl Worker {
         .to(event.from.clone())
         .in_thread(thread)
         .with_id(derived(event, "uplink:archived"));
-        match tokio::time::timeout(TIMEOUT, self.above.append(&up)).await {
-            Err(_) => Err(Pass::Lost("timed out".into())),
-            Ok(Ok(_)) => Ok(()),
-            Ok(Err(e)) => match lost_or_failed(&e) {
-                lost @ Pass::Lost(_) => Err(lost),
-                Pass::Failed(why) => {
-                    tracing::warn!(id = %event.id, "the Senate above refused the archived notice: {why}");
-                    Ok(())
-                }
-            },
+        if let Err(why) = self.send_up(&up).await? {
+            tracing::warn!(id = %event.id, "the Senate above refused the archived notice: {why}");
         }
+        Ok(())
     }
 
     /// The seat of this Senate on `committee` that `intended` names, if it
@@ -1646,7 +1743,7 @@ impl Worker {
             .committees()
             .await
             .map_err(|e| Pass::Failed(e.to_string()))?;
-        for committee in committees {
+        'committees: for committee in committees {
             let key = format!("{CHILD_CURSOR}{committee}");
             let mut cursor: Seq = self.get(&key).await?.unwrap_or(Seq::ZERO);
             loop {
@@ -1657,9 +1754,18 @@ impl Worker {
                     .map_err(|e| Pass::Failed(e.to_string()))?;
                 let full = events.len() == PAGE;
                 for event in events {
-                    self.on_here(&event).await?;
+                    // What is said here goes up in order: the rest of the
+                    // committee waits with it, the others do not.
+                    if self.waits(&event) {
+                        continue 'committees;
+                    }
+                    let outcome = self.on_here(&event).await;
+                    if !self.done(&event, outcome)? {
+                        continue 'committees;
+                    }
                     cursor = cursor.max(event.seq);
                     self.put(&key, &cursor).await?;
+                    self.held.remove(&event.id);
                 }
                 if !full {
                     break;
@@ -1986,6 +2092,16 @@ fn lost_or_failed(e: &ApiClientError) -> Pass {
     }
 }
 
+/// Whether the answer to a write is no and would be no again: a client
+/// error, but for the ones that ask to try again. A proxy's own client
+/// error counts as well (a body it finds too large, say), unlike in
+/// [`ApiClientError::definitive_rejection`]: what follows the event must
+/// not wait on one that will not pass.
+fn refused(e: &ApiClientError) -> bool {
+    matches!(e, ApiClientError::Api { status, .. }
+        if (400..500).contains(status) && !matches!(status, 401 | 408 | 421 | 425 | 429))
+}
+
 /// The id of what `event` becomes on the other side: derived, so crossing
 /// it again stores nothing new.
 fn derived(event: &Event, what: &str) -> EventId {
@@ -2162,6 +2278,44 @@ mod health_tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
     use chrono::{TimeZone as _, Utc};
+
+    /// An event the Senate above cannot take is tried less and less often,
+    /// and passed over after a day, so that what follows it is not kept
+    /// for good.
+    #[test]
+    fn an_event_that_is_never_taken_is_tried_less_often_and_only_for_a_day() {
+        let start = Instant::now();
+        let mut held = Held::after(None, start, POLL).unwrap();
+        assert_eq!(held.next, start + POLL);
+        let mut tries = 1;
+        while let Some(again) = Held::after(Some(held), held.next, POLL) {
+            assert!(again.wait >= held.wait && again.wait <= MAX_BACKOFF);
+            assert_eq!(again.since, start);
+            held = again;
+            tries += 1;
+        }
+        assert_eq!(held.wait, MAX_BACKOFF);
+        assert!(held.next >= start + HOLD && held.next < start + HOLD + MAX_BACKOFF);
+        assert!(tries > 10);
+    }
+
+    #[test]
+    fn only_a_client_error_that_does_not_ask_to_try_again_is_a_refusal() {
+        let answer = |status: u16, code: &str| ApiClientError::Api {
+            status,
+            code: code.into(),
+            message: String::new(),
+            epoch: None,
+            candidates: Vec::new(),
+        };
+        for status in [400, 403, 404, 409, 413] {
+            assert!(refused(&answer(status, "invalid")), "{status}");
+            assert!(refused(&answer(status, "http")), "{status}");
+        }
+        for status in [401, 408, 421, 425, 429, 500, 502, 503, 504] {
+            assert!(!refused(&answer(status, "unavailable")), "{status}");
+        }
+    }
 
     fn status() -> UplinkStatus {
         UplinkStatus::now(
