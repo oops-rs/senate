@@ -314,8 +314,7 @@ async fn reconnect_resumes_from_the_delivered_cursor_in_order() {
     h.server.append(relayed_question("7: fresh question"));
     h.server.set_offline(false);
 
-    let msgs = inbox.wait_messages(2).await;
-    let m = &msgs[1];
+    let m = &pushed_up_to(&inbox, 7).await;
     assert!(pos(m, 3).is_none(), "the recipient answered seq 3: {m}");
     assert!(
         pos(m, 5).unwrap() < pos(m, 7).unwrap(),
@@ -339,8 +338,18 @@ async fn reconnect_resumes_from_the_delivered_cursor_in_order() {
     assert_eq!(reopened.after, 1);
     h.wait_delivered_cursor("refund-v2", 7).await;
     tokio::time::sleep(Duration::from_millis(400)).await;
-    assert_eq!(inbox.messages().len(), 2);
+    assert_eq!(&inbox.messages()[1..].concat(), m);
     h.stop().await;
+}
+
+/// What was pushed after the first message, once `seq` was: in one batch or
+/// more, which depends on how fast it comes in.
+async fn pushed_up_to(inbox: &FakeInbox, seq: u64) -> String {
+    eventually(&format!("seq {seq} is pushed"), WAIT, || {
+        let after = inbox.messages().get(1..)?.concat();
+        pos(&after, seq).map(|_| after)
+    })
+    .await
 }
 
 /// Criterion 3, laptop closed: the daemon itself stops, traffic happens, the
@@ -370,8 +379,7 @@ async fn restart_resumes_from_the_persisted_cursor() {
     let before = h.server.stream_opens().len();
 
     h.start().await;
-    let msgs = inbox.wait_messages(2).await;
-    let m = &msgs[1];
+    let m = &pushed_up_to(&inbox, 4).await;
     assert!(pos(m, 2).unwrap() < pos(m, 4).unwrap());
     assert!(pos(m, 1).is_none() && pos(m, 3).is_none());
     let first = h.server.stream_opens()[before..]

@@ -840,6 +840,14 @@ async fn startup_repairs_only_interrupted_deterministic_writes() {
     // Without a presiding office even the partial verdict is left alone.
     // On recovery the current owner determines both routing and own-agent.
     for presiding in [false, true, true] {
+        // The last connection takes these away as it closes, which can be
+        // after the shutdown. Until then nobody else may open the file.
+        let sidecars = ["-wal", "-shm"].map(|end| dir.path().join(format!("partial.db{end}")));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while sidecars.iter().any(|file| file.exists()) {
+            assert!(std::time::Instant::now() < deadline, "the log stays open");
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
         let server = start_server(
             Arc::new(senate_log::SqliteStore::open(&db).await.unwrap()),
             None,

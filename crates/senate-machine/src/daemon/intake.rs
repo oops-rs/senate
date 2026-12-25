@@ -4261,11 +4261,7 @@ pub(super) mod tests {
     async fn expired_action_dispatch_and_untriaged_routing_honor_verdicts_and_bounded_waits()
     -> anyhow::Result<()> {
         let home = tempfile::tempdir()?;
-        let timing = Timing {
-            triage_wait: Duration::from_millis(60),
-            ..Timing::default()
-        };
-        let (shared, pushes, _mock) = auth_recheck_fixture(home.path(), timing);
+        let (shared, pushes, _mock) = auth_recheck_fixture(home.path(), Timing::default());
         shared.triaged.store(false, Ordering::Relaxed);
         let agent: SenatorName = "worker".parse()?;
         let project: CommitteeId = "project".parse()?;
@@ -4364,11 +4360,13 @@ pub(super) mod tests {
         .into_event(Seq(4), chrono::Utc::now());
         shared.store.ingest(&agent, &batch_ev, true, None)?;
         let mut batch_item = shared.store.item(&agent, &project, Seq(4))?.unwrap();
+        // However long storing it took: the wait starts here.
+        batch_item.enqueued_at = chrono::Utc::now();
         assert!(matches!(
             shared.route(&batch_item, &[&session])?,
             Route::Wait { to: None, .. }
         ));
-        batch_item.enqueued_at -= chrono::TimeDelta::milliseconds(100);
+        batch_item.enqueued_at -= chrono::TimeDelta::seconds(10);
         assert!(matches!(
             shared.route(&batch_item, &[&session])?,
             Route::Nowhere
