@@ -69,6 +69,36 @@ pub(super) fn check_person_author(is_person: bool) -> Result<(), IpcError> {
     Ok(())
 }
 
+/// A program without a proof may ask again every few seconds for days (an
+/// old app left open): one warning per op in this long, with how many more
+/// there were since the last.
+const NO_PROOF_WARNING_EVERY: Duration = Duration::from_secs(60 * 60);
+static NO_PROOF_WARNINGS: std::sync::Mutex<RepeatedWarnings> =
+    std::sync::Mutex::new(RepeatedWarnings(BTreeMap::new()));
+
+/// Per op, when it was last warned of and how often it came since. Ops are
+/// the requests' own names, so there are only so many.
+struct RepeatedWarnings(BTreeMap<String, (Instant, u64)>);
+
+impl RepeatedWarnings {
+    /// Whether to warn of `op` now, with how many went unsaid before it.
+    fn due(&mut self, op: &str, now: Instant) -> Option<u64> {
+        match self.0.get_mut(op) {
+            Some((said, unsaid))
+                if now.saturating_duration_since(*said) < NO_PROOF_WARNING_EVERY =>
+            {
+                *unsaid += 1;
+                None
+            }
+            Some(entry) => Some(std::mem::replace(entry, (now, 0)).1),
+            None => {
+                self.0.insert(op.to_owned(), (now, 0));
+                Some(0)
+            }
+        }
+    }
+}
+
 pub(super) struct PresencePeer {
     pub operator: Option<u32>,
     pub session: Option<u32>,
@@ -1865,7 +1895,18 @@ impl Front {
         guidance: &str,
     ) -> Result<(), IpcError> {
         let Some(peer) = peer else {
-            tracing::warn!(op, guidance, "refused person-only IPC: no caller proof");
+            let repeated = NO_PROOF_WARNINGS
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .due(op, Instant::now());
+            if let Some(repeated) = repeated {
+                tracing::warn!(
+                    op,
+                    guidance,
+                    repeated,
+                    "refused person-only IPC: no caller proof"
+                );
+            }
             return Err(refusal(NO_PROOF));
         };
         let me = std::process::id();
@@ -2156,6 +2197,22 @@ mod tests {
     const EXHAUSTED: [i32; 2] = [libc::EMFILE, libc::ENFILE];
     #[cfg(windows)]
     const EXHAUSTED: [i32; 1] = [4];
+
+    #[test]
+    fn a_program_that_keeps_asking_without_a_proof_is_warned_of_once_an_hour() {
+        let mut warnings = RepeatedWarnings(BTreeMap::new());
+        let began = Instant::now();
+        let mut said = Vec::new();
+        // The incident: `watch` every 10 s, here for two and a half hours.
+        for n in 0..900 {
+            if let Some(repeated) = warnings.due("watch", began + Duration::from_secs(10 * n)) {
+                said.push((n, repeated));
+            }
+        }
+        assert_eq!(said, [(0, 0), (360, 359), (720, 359)]);
+        // Another request is news of its own.
+        assert_eq!(warnings.due("conference", began), Some(0));
+    }
 
     #[tokio::test]
     async fn request_effect_and_final_author_do_not_inherit_session_authority() {

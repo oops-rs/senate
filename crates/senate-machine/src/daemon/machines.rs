@@ -1237,13 +1237,23 @@ impl Front {
             // A selector names a session on the node, not here.
             *selector = SessionSelector::default();
         }
-        tracing::info!(
-            node,
-            kind = %crate::remote::app_kind(&request),
-            user_verified,
-            caller_is_agent,
-            "serving a compute node's request"
-        );
+        let kind = crate::remote::app_kind(&request);
+        // An app on the node reads these again and again: at `info` they
+        // were nine lines in ten of the log.
+        if matches!(
+            request,
+            Request::Machines
+                | Request::Sessions
+                | Request::Docket { .. }
+                | Request::Roster
+                | Request::Aliases
+                | Request::Timeline { .. }
+                | Request::FindSession { .. }
+        ) {
+            tracing::debug!(node, %kind, user_verified, caller_is_agent, "serving a compute node's read");
+        } else {
+            tracing::info!(node, %kind, user_verified, caller_is_agent, "serving a compute node's request");
+        }
         let person = !caller_is_agent;
         let origin = if person {
             super::remote_app::REMOTE_APP
