@@ -2145,3 +2145,178 @@ async fn nothing_from_above_reaches_a_private_committee() {
     machine.shutdown().await;
     above.shutdown().await.unwrap();
 }
+
+impl Desk<'_> {
+    /// alice archives the committee here.
+    async fn archived(&self, id: &str) {
+        self.top
+            .local_api()
+            .unwrap()
+            .set_committee_archive(
+                &self.committee,
+                &senate_core::api::SetCommitteeArchive {
+                    archived: true,
+                    id: senate_core::EventId::derived(0, id),
+                },
+            )
+            .await
+            .unwrap();
+    }
+}
+
+/// A thread above that turns to a second committee, archived here: whoever
+/// asked is told so, and what else comes down is not stopped by it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_thread_above_that_turns_to_an_archived_committee_does_not_stop_the_link() {
+    let above = acme().await;
+    let dir = tempfile::tempdir().unwrap();
+    let machine = machine_under(&above, &Paths::new(dir.path().join("h"))).await;
+    let desk = |committee: &str| Desk {
+        above: &above,
+        top: machine.senate().unwrap(),
+        committee: CommitteeId::new(committee).unwrap(),
+    };
+    let (closed, open) = (desk("closed"), desk("open"));
+    closed.asked_by("bob", "before").await;
+    arrives(closed.here(), &closed.committee, "before").await;
+    closed.archived("archive-closed").await;
+
+    let root = open.asked_by("bob", "who takes this?").await;
+    arrives(open.here(), &open.committee, "who takes this?").await;
+    open.says(
+        "tok-bob",
+        NewEvent::new(
+            open.committee.clone(),
+            Kind::Question,
+            person("bob"),
+            "or you?",
+        )
+        .in_thread(root.seq)
+        .to(closed.address()),
+    )
+    .await;
+    open.asked_by("bob", "and this?").await;
+    arrives(open.here(), &open.committee, "and this?").await;
+    let told = open.said_above(root.seq, Kind::Note).await;
+    assert_eq!(told.len(), 1);
+    assert_eq!(told[0].from, closed.address());
+    assert!(told[0].body.contains("archived"), "{}", told[0].body);
+    machine.shutdown().await;
+    above.shutdown().await.unwrap();
+}
+
+/// What the Senate above decided is not a decision of this one: it comes
+/// down as a note.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_decision_above_comes_down_as_a_note() {
+    let above = acme().await;
+    let dir = tempfile::tempdir().unwrap();
+    let machine = machine_under(&above, &Paths::new(dir.path().join("h"))).await;
+    let desk = Desk {
+        above: &above,
+        top: machine.senate().unwrap(),
+        committee: CommitteeId::new("desk").unwrap(),
+    };
+    desk.says(
+        "tok-bob",
+        NewEvent::new(
+            desk.committee.clone(),
+            Kind::Decision,
+            person("bob"),
+            "we ship on Friday",
+        )
+        .to(desk.address()),
+    )
+    .await;
+    let here = arrives(desk.here(), &desk.committee, "we ship on Friday").await;
+    assert_eq!(here.kind, Kind::Note);
+    machine.shutdown().await;
+    above.shutdown().await.unwrap();
+}
+
+/// A Senate above that no longer knows this child, and says so, is
+/// registered with again: without a restart here or another log there.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_senate_above_that_forgot_this_child_is_registered_with_again() {
+    let above = acme().await;
+    let (gate, url) = Gate::before(&above).await;
+    let dir = tempfile::tempdir().unwrap();
+    let machine = machine_at(&url, &Paths::new(dir.path().join("h"))).await;
+    const UNKNOWN: &str = r#"{"code":"not_found","message":"no child Senate is registered here"}"#;
+    gate.fails("PUT /v1/children/alice-desk/seats", 404, UNKNOWN);
+    gate.failed("PUT /v1/children/alice-desk/seats", 1).await;
+    // Any further registration is seen here, and nothing else puts there.
+    gate.fails("PUT /v1/children/alice-desk\n", 503, OWN_WORDS);
+    gate.failed("PUT /v1/children/alice-desk\n", 1).await;
+    gate.heals();
+    let desk = Desk {
+        above: &above,
+        top: machine.senate().unwrap(),
+        committee: CommitteeId::new("desk").unwrap(),
+    };
+    desk.asked_by("bob", "back again?").await;
+    arrives(desk.here(), &desk.committee, "back again?").await;
+    machine.shutdown().await;
+    above.shutdown().await.unwrap();
+}
+
+/// The answer to what the desk had forwarded up goes to that question here,
+/// and not to another one that stands at its seq: this log was set back or
+/// started again since.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_answer_above_does_not_land_in_another_thread_here() {
+    let above = acme().await;
+    let dir = tempfile::tempdir().unwrap();
+    let machine = machine_under(&above, &Paths::new(dir.path().join("h"))).await;
+    let desk = Desk {
+        above: &above,
+        top: machine.senate().unwrap(),
+        committee: CommitteeId::new("desk").unwrap(),
+    };
+    let asked = desk
+        .here()
+        .append(
+            NewEvent::new(
+                desk.committee.clone(),
+                Kind::Question,
+                Desk::claude(),
+                "which port?",
+            )
+            .to(Address::Speaker),
+        )
+        .await
+        .unwrap()
+        .event;
+    let origin = senate_core::Origin {
+        locator: "/acme/alice-desk::desk::senator::claude".parse().unwrap(),
+        thread: asked.seq,
+    };
+    for (question, answer) in [("which colour?", "blue"), ("which port?", "8080")] {
+        let up = desk
+            .says(
+                "tok-alice",
+                NewEvent::new(
+                    desk.committee.clone(),
+                    Kind::Question,
+                    desk.address(),
+                    question,
+                )
+                .to(person("bob"))
+                .with_meta(meta::ORIGIN, origin.value()),
+            )
+            .await;
+        desk.says(
+            "tok-bob",
+            NewEvent::new(desk.committee.clone(), Kind::Answer, person("bob"), answer)
+                .in_thread(up.seq)
+                .to(desk.address()),
+        )
+        .await;
+    }
+    let answered = arrives(desk.here(), &desk.committee, "8080").await;
+    assert_eq!(answered.thread, Some(asked.seq));
+    let thread = desk.here().thread(&desk.committee, asked.seq).await;
+    assert!(!thread.unwrap().iter().any(|event| event.body == "blue"));
+    machine.shutdown().await;
+    above.shutdown().await.unwrap();
+}

@@ -128,8 +128,8 @@ use std::time::Duration;
 
 use senate_core::api::Me;
 use senate_core::{
-    Address, ChildSeat, ChildSeats, CommitteeId, Event, EventId, Kind, Locale, Locator, Name,
-    NewEvent, Origin, People, PresenceState, SenatePath, SenatorId, SenatorName, Seq,
+    Address, ChildSeat, ChildSeats, CommitteeId, Event, EventId, HubError, Kind, Locale, Locator,
+    Name, NewEvent, Origin, People, PresenceState, SenatePath, SenatorId, SenatorName, Seq,
     StatusPayload, StatusState, TaskBoard, is_provisional, meta,
 };
 #[cfg(test)]
@@ -831,15 +831,22 @@ impl Worker {
                 paused: p.paused,
             }));
         }
-        tokio::time::timeout(
+        let declared = tokio::time::timeout(
             TIMEOUT,
             self.above
                 .put_child_seats(&self.config.name, &ChildSeats { seats }),
         )
         .await
-        .map_err(|_| Pass::Lost("timed out".into()))?
-        .map_err(|e| lost_or_failed(&e))?;
-        Ok(())
+        .map_err(|_| Pass::Lost("timed out".into()))?;
+        match declared {
+            Ok(_) => Ok(()),
+            // In that Senate's own words: it does not know this one (any
+            // more). Registering again is what a lost link does.
+            Err(e) if e.status() == Some(404) && e.code() != Some("http") => {
+                Err(Pass::Lost(e.to_string()))
+            }
+            Err(e) => Err(lost_or_failed(&e)),
+        }
     }
 
     /// This Senate's path.
@@ -962,7 +969,9 @@ impl Worker {
                 all &= self.done(event, outcome)?;
             }
             if all {
-                self.put(&key, &next_cursor).await?;
+                if next_cursor != cursor {
+                    self.put(&key, &next_cursor).await?;
+                }
                 for event in &pending {
                     self.held.remove(&event.id);
                 }
@@ -1016,8 +1025,10 @@ impl Worker {
                     .senate()
                     .is_some_and(|s| self.here().ends_with(s))
             {
-                let key = format!("{UP}{}:{}", event.committee, event.seq);
-                self.put(&key, &origin).await?;
+                if self.asked_here(event, &origin).await? {
+                    let key = format!("{UP}{}:{}", event.committee, event.seq);
+                    self.put(&key, &origin).await?;
+                }
             } else if event.kind == Kind::Answer
                 && !is_provisional(event)
                 && let Some(thread) = event.thread
@@ -1080,6 +1091,21 @@ impl Worker {
         Ok(())
     }
 
+    /// Whether what the desk forwarded up as `event` is what stands here at
+    /// its `origin`. A log here that was set back or started again has
+    /// something else at that seq, which the answer above is not for.
+    async fn asked_here(&self, event: &Event, origin: &Origin) -> Result<bool, Pass> {
+        let Some(committee) = origin.locator.committee() else {
+            return Ok(false);
+        };
+        let asked = self
+            .hub
+            .get(committee, origin.thread)
+            .await
+            .map_err(|e| Pass::Failed(format!("reading {} here: {e}", origin.thread)))?;
+        Ok(asked.is_some_and(|asked| asked.kind == event.kind && asked.body == event.body))
+    }
+
     /// Our own final answer above in a thread already brought down here:
     /// normally the local thread already holds the answer that produced it
     /// (no-op). If it does not (for instance after restoring an older local
@@ -1133,10 +1159,7 @@ impl Worker {
         .with_meta(meta::ORIGIN, origin.value())
         .with_meta(meta::ANSWERED_BY, serde_json::Value::String(answered_by));
         here.refs = event.refs.clone();
-        self.hub
-            .append(here)
-            .await
-            .map_err(|e| Pass::Failed(format!("mirroring answer {} down: {e}", event.id)))?;
+        self.store_here(here, event).await?;
         Ok(())
     }
 
@@ -1162,12 +1185,13 @@ impl Worker {
             .unwrap_or_else(|| Locator::at(self.here(), committee.clone(), Address::Speaker));
         let down_key = format!("{DOWN}{}:{thread}", event.committee);
         let kept: Option<Brought> = self.get(&down_key).await?;
+        let brought = kept.as_ref().filter(|b| b.committee == committee);
         // A new thread for a committee archived here: said above, in its
-        // thread, and passed over (the committee takes no new threads).
-        if kept.is_none() && self.archived_here(&committee).await? {
+        // thread, and passed over (the committee takes no new threads). It
+        // is new here also when the thread there was brought to another.
+        if brought.is_none() && self.archived_here(&committee).await? {
             return self.refuse_archived(event, &committee, thread).await;
         }
-        let brought = kept.as_ref().filter(|b| b.committee == committee);
         // The seat it is for: the one named, else the one its thread here
         // was brought to.
         let seat = match self.seat_of(&intended, &committee) {
@@ -1181,19 +1205,19 @@ impl Worker {
             Some(seat) if self.online_here(&committee, &seat).await? => Address::Senator(seat),
             _ => Address::Speaker,
         };
-        let mut here = NewEvent::new(
-            committee.clone(),
-            event.kind.clone(),
-            Address::Committee,
-            &event.body,
-        )
-        .to(to)
-        .with_id(derived(event, "uplink:down"))
-        .with_meta(meta::ORIGIN, origin.value())
-        .with_meta(
-            meta::INTENDED,
-            serde_json::Value::String(intended.to_string()),
-        );
+        // What was decided above is no decision of this Senate.
+        let kind = match &event.kind {
+            Kind::Decision => Kind::Note,
+            kind => kind.clone(),
+        };
+        let mut here = NewEvent::new(committee.clone(), kind, Address::Committee, &event.body)
+            .to(to)
+            .with_id(derived(event, "uplink:down"))
+            .with_meta(meta::ORIGIN, origin.value())
+            .with_meta(
+                meta::INTENDED,
+                serde_json::Value::String(intended.to_string()),
+            );
         here.refs = event.refs.clone();
         if here.kind == Kind::Answer {
             here = here.with_meta(
@@ -1240,13 +1264,18 @@ impl Worker {
                 answered = word.map(|person| (committee.clone(), *seq, recipient.clone(), person));
             }
         }
-        let stored = self
-            .hub
-            .append(here)
-            .await
-            .map_err(|e| Pass::Failed(format!("bringing {} down: {e}", event.id)))?;
+        let Some(stored) = self.store_here(here, event).await? else {
+            if !matches!(event.kind, Kind::Question | Kind::Request) {
+                return Ok(());
+            }
+            let body = format!(
+                "The committee {committee} of {} could not take this: it was not delivered.",
+                self.config.name
+            );
+            return self.not_delivered(event, &committee, thread, body).await;
+        };
         if self.hub.office().is_some()
-            && let Err(error) = self.hub.triage_deterministic_root(&stored.event).await
+            && let Err(error) = self.hub.triage_deterministic_root(&stored).await
         {
             tracing::warn!(%error, "deterministic triage on uplinked event failed");
         }
@@ -1259,12 +1288,40 @@ impl Worker {
             // was put then is where its thread stays.
             let b = Brought {
                 committee,
-                seq: stored.event.thread.unwrap_or(stored.event.seq),
+                seq: stored.thread.unwrap_or(stored.seq),
                 recipient: None,
             };
             self.put(&down_key, &b).await?;
         }
         Ok(())
+    }
+
+    /// Append `here`, what `event` above becomes in this log, and what is
+    /// stored. `None` when this log refuses it for what it is: that would
+    /// be so each time, and what comes after it is not kept waiting.
+    async fn store_here(&self, here: NewEvent, event: &Event) -> Result<Option<Event>, Pass> {
+        let (committee, id) = (here.committee.clone(), here.id.clone());
+        let why = match self.hub.append(here).await {
+            Ok(stored) => return Ok(Some(stored.event)),
+            Err(e @ (HubError::Rejected(_) | HubError::Unresolved(_) | HubError::NotFound(_))) => e,
+            Err(e) => return Err(Pass::Failed(format!("bringing {} down: {e}", event.id))),
+        };
+        // It may be here from before, in other words (an earlier version's).
+        let mut after = Seq::ZERO;
+        loop {
+            let page = self
+                .hub
+                .read(&committee, after, PAGE)
+                .await
+                .map_err(|e| Pass::Failed(format!("reading {committee}: {e}")))?;
+            let Some(last) = page.last() else { break };
+            after = last.seq;
+            if let Some(stored) = page.into_iter().find(|stored| stored.id == id) {
+                return Ok(Some(stored));
+            }
+        }
+        tracing::warn!(id = %event.id, %committee, "what came down is refused here and passed over: {why}");
+        Ok(None)
     }
 
     /// Whether the thread `thread` on `committee` here is parked on a
@@ -1405,10 +1462,7 @@ impl Worker {
             meta::ANSWERED_BY,
             serde_json::Value::String(origin.locator.to_string()),
         );
-        self.hub
-            .append(here)
-            .await
-            .map_err(|e| Pass::Failed(format!("bringing the status {} down: {e}", event.id)))?;
+        self.store_here(here, event).await?;
         Ok(())
     }
 
@@ -1797,10 +1851,7 @@ impl Worker {
                 serde_json::Value::String(answered_by.to_string()),
             );
         here.refs = event.refs.clone();
-        self.hub
-            .append(here)
-            .await
-            .map_err(|e| Pass::Failed(format!("relaying {} down: {e}", event.id)))?;
+        self.store_here(here, event).await?;
         Ok(())
     }
 
