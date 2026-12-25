@@ -140,11 +140,6 @@ impl DialogueHolds {
             HoldMark::Held(at) | HoldMark::Released(at) => now.saturating_duration_since(at),
         })
     }
-
-    #[cfg(test)]
-    pub(super) fn released_at(&self, key: ItemKey, at: Instant) {
-        lock(&self.0).insert(key, HoldMark::Released(at));
-    }
 }
 
 /// How soon a message must reach its agent (see the module docs).

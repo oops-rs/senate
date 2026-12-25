@@ -611,6 +611,12 @@ With no chat platform the person would learn nothing unless they polled.
   macOS runs `osascript -e 'display notification "<body>" with title
   "<title>"'` (text escaped for an AppleScript string); Linux runs
   `notify-send --app-name Senate -- <title> <body>` when it is on `PATH`.
+- The same notifier says when a message for an agent on this machine needs the
+  person. For a hosted session that is only when the message is stuck: a
+  prompt or unsent text in its terminal for five minutes, or no answer to
+  three wakes. An agent in the middle of a long step is not stuck. It takes
+  the message when the step ends, and the person is not told. A session Senate
+  does not host and cannot push to is told of at once.
 
 ## Guests
 

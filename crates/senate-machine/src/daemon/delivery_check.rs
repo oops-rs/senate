@@ -57,7 +57,9 @@
 //! terminal Senate does not host. A busy session is not stuck: it is told
 //! of only after [`CheckTiming::busy_after`] of work without a pause. A
 //! note of this kind is never itself reported, and one follows when the
-//! message gets through.
+//! message gets through. The person at this machine gets a desktop
+//! notification at the same moment, never for a busy session
+//! ([`super::nudge`]).
 
 mod recovery;
 pub(super) use recovery::recover;
@@ -267,6 +269,13 @@ fn age(row: &Tracked) -> Duration {
     (chrono::Utc::now() - row.waiting_since())
         .to_std()
         .unwrap_or_default()
+}
+
+/// How long a message has gone unread: since it came in `waited` ago, or
+/// since a conversation's hold let it go `released_ago`
+/// ([`super::delivery::DialogueHolds`]), whichever is later.
+fn unread_for(waited: Duration, released_ago: Option<Duration>) -> Duration {
+    released_ago.map_or(waited, |released| released.min(waited))
 }
 
 /// Split `rows` into those the check follows and the items held for hooks
@@ -631,26 +640,11 @@ impl Shared {
     }
 
     /// Check one session with something not known seen. Returns when to
-    /// look at it again: what the check itself waits on, or a person's
-    /// nudge ([`super::nudge`]) coming due.
-    async fn check_session(
+    /// look at it again.
+    pub(super) async fn check_session(
         &self,
         session: &Session,
         rows: Vec<Tracked>,
-    ) -> anyhow::Result<Option<Instant>> {
-        let mut nudge_at = None;
-        let next = self.check_session_for(session, rows, &mut nudge_at).await?;
-        Ok(match (next, nudge_at) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (a, b) => a.or(b),
-        })
-    }
-
-    async fn check_session_for(
-        &self,
-        session: &Session,
-        rows: Vec<Tracked>,
-        nudge_at: &mut Option<Instant>,
     ) -> anyhow::Result<Option<Instant>> {
         let sid = session.session_id.as_str();
         if self.agy_bootstrapping(session)? {
@@ -678,8 +672,18 @@ impl Shared {
             return Ok(None);
         }
         let waited = age;
-        let longest = held.iter().chain(&injected).map(waited).max();
-        let longest = longest.unwrap_or_default();
+        // Time a conversation held a message is not time it went unread.
+        let longest = held
+            .iter()
+            .chain(&injected)
+            .map(|row| {
+                unread_for(
+                    age(row),
+                    self.dialogue_holds.released_ago(&row.item.key(), now),
+                )
+            })
+            .max()
+            .unwrap_or_default();
         let all = || held.iter().chain(&injected).collect::<Vec<_>>();
 
         let paths = Paths::new(&self.home);
@@ -696,9 +700,6 @@ impl Shared {
         if crate::host::unbound_context(&paths, &host).is_some() {
             return Ok(None);
         }
-        // Hosted, and none of this seen yet: the person hears of what a
-        // peer waits on before the wakes and the stuck note run out.
-        *nudge_at = self.nudge_unconsumed(session, &all());
 
         // What a wake is due for. A push comes first wherever one can be
         // made: held items wait for its retries, and an item a runtime
@@ -895,8 +896,10 @@ impl Shared {
 
     /// Tell the sender and the chair that `rows` are not getting through to
     /// `session`, one note per thread, once per item. A note of this kind
-    /// is never itself reported.
+    /// is never itself reported. The person at this machine is told too
+    /// ([`super::nudge`]), unless the session is only busy.
     async fn tell_stuck(&self, session: &Session, why: Why, rows: Vec<&Tracked>, waited: Duration) {
+        self.nudge_stuck(session, why, &rows);
         let agent = &session.agent;
         let mut threads: BTreeMap<(CommitteeId, Seq), Vec<&Tracked>> = BTreeMap::new();
         // Busy is said once and is not stuck: the item stays unreported, so
@@ -1339,6 +1342,17 @@ mod tests {
     /// record shows: settled once by the current incarnation, and neither
     /// logged nor redrawn again on later passes. A stale incarnation's
     /// look settles and redraws nothing.
+    /// The incident: in 73s ago, held 72.85s by a conversation, let go just
+    /// now. It has not gone unread for 73s.
+    #[test]
+    fn unread_time_counts_from_the_dialogue_release() {
+        let s = Duration::from_secs;
+        assert_eq!(unread_for(s(73), None), s(73));
+        assert_eq!(unread_for(s(73), Some(Duration::ZERO)), Duration::ZERO);
+        // A release can never make it look older than it is.
+        assert_eq!(unread_for(s(5), Some(s(600))), s(5));
+    }
+
     #[tokio::test]
     async fn what_a_record_shows_is_settled_once_across_a_reconnect() {
         use crate::session::CommitteeSource;

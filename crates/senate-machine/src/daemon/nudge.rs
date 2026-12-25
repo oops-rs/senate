@@ -11,26 +11,24 @@
 //!   takes the message, so the person is told at once to trigger it in
 //!   their terminal, or to use `senate spawn` for a session that is pushed
 //!   to.
-//! - **Unconsumed** ([`Nudge::Unconsumed`]): a blocking or urgent message
-//!   for a hosted session is still not in its record [`UNCONSUMED_AFTER`]
-//!   after it came in, or after a conversation's hold let it go (a
-//!   conversation holds such messages on purpose, see [`super::delivery`]:
-//!   the time it spent held is not time it went unread), and nobody is
-//!   talking with the session.
+//! - **Stuck** ([`Nudge::Stuck`]): the delivery check
+//!   ([`super::delivery_check`]) found that a blocking or urgent message
+//!   does not get through to a hosted session, for a reason only a person
+//!   can clear: a prompt or a draft in its terminal, or no answer to any
+//!   wake. A session at work is not stuck: it takes the message itself when
+//!   its step ends, so nobody is told.
 //!
 //! Either is said once per `(committee, seq)` for the daemon's run. Never
 //! for bookkeeping (it is not queued at all), the delivery check's own
 //! notes, or the person's own words, and never for Senate's own sessions
 //! (the companion, a managed ACP agent): nobody sits at their terminal.
 
-use super::delivery::{DIALOGUE_QUIET, DeliveryClass, classify};
+use super::delivery::{DeliveryClass, classify};
+use super::delivery_check::Why;
 use super::*;
 use crate::notify::News;
 use senate_core::Mention;
 
-/// How long a blocking or urgent message may wait unseen in a hosted
-/// session before the person is told.
-pub(super) const UNCONSUMED_AFTER: Duration = Duration::from_secs(30);
 /// Messages remembered as nudged: the newest this many.
 const NUDGED_CAP: usize = 4096;
 
@@ -38,7 +36,7 @@ const NUDGED_CAP: usize = 4096;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Nudge {
     Unmanaged,
-    Unconsumed,
+    Stuck(Why),
 }
 
 /// The messages already nudged about, `(committee, seq)`.
@@ -58,10 +56,6 @@ impl Nudged {
         }
         true
     }
-
-    pub(super) fn contains(&self, committee: &CommitteeId, seq: Seq) -> bool {
-        lock(&self.0).contains(&(committee.clone(), seq))
-    }
 }
 
 /// Whether `event` is worth a nudge at all: something an agent acts on,
@@ -71,44 +65,6 @@ pub(super) fn worth_nudging(event: &Event, people: &People, person: &Name) -> bo
     classify(event, people) != DeliveryClass::Bookkeeping
         && !event.meta.contains_key(meta::DELIVERY_CHECK)
         && !event.from.as_senator().is_some_and(|s| s.name() == person)
-}
-
-/// How long a message has waited unread, for [`unconsumed_due`]: since it
-/// came in `enqueued_ago`, or since a conversation's hold let it go
-/// `released_ago` ([`super::delivery::DialogueHolds`]), whichever is later.
-pub(super) fn unconsumed_waited(
-    enqueued_ago: Duration,
-    released_ago: Option<Duration>,
-) -> Duration {
-    released_ago.map_or(enqueued_ago, |released| released.min(enqueued_ago))
-}
-
-/// When an unseen message for a hosted session is due an
-/// [`Nudge::Unconsumed`]: `Some(ZERO)` now, `Some(wait)` to look again
-/// then, `None` never. `waited`: since it came in; `typed_ago`: since a
-/// person last typed into the session's terminal.
-pub(super) fn unconsumed_due(
-    class: DeliveryClass,
-    waited: Duration,
-    typed_ago: Option<Duration>,
-) -> Option<Duration> {
-    if !matches!(class, DeliveryClass::Urgent | DeliveryClass::Blocking) {
-        return None;
-    }
-    if let Some(wait) = UNCONSUMED_AFTER
-        .checked_sub(waited)
-        .filter(|d| !d.is_zero())
-    {
-        return Some(wait);
-    }
-    // A person talking with the session sees it there.
-    if let Some(quiet_in) = typed_ago
-        .and_then(|typed| DIALOGUE_QUIET.checked_sub(typed))
-        .filter(|d| !d.is_zero())
-    {
-        return Some(quiet_in);
-    }
-    Some(Duration::ZERO)
 }
 
 /// What the nudge says: `seat` and `sender` as the app names them.
@@ -121,14 +77,28 @@ pub(super) fn nudge_line(nudge: Nudge, seat: &str, sender: &str, locale: Locale)
             "📩 {seat} has a new message from {sender} (unmanaged session: trigger it in your \
              terminal, or use senate spawn for auto-push)"
         ),
-        (Nudge::Unconsumed, Locale::Zh) => format!(
-            "⏳ {seat} 还没接收来自 {sender} 的消息（已等 {}s）：到它的终端或用 senate attach 看看",
-            UNCONSUMED_AFTER.as_secs()
+        (Nudge::Stuck(Why::Prompt), Locale::Zh) => format!(
+            "⏳ {seat} 的终端停在一个提示上，来自 {sender} 的消息因此送不到：用 senate attach 到终端里决定"
         ),
-        (Nudge::Unconsumed, Locale::En) => format!(
-            "⏳ {seat} has not taken the message from {sender} yet (waiting {}s): check its \
-             terminal or senate attach",
-            UNCONSUMED_AFTER.as_secs()
+        (Nudge::Stuck(Why::Prompt), Locale::En) => format!(
+            "⏳ A prompt in {seat}'s terminal holds up the message from {sender}: decide there \
+             with senate attach"
+        ),
+        (Nudge::Stuck(Why::Draft), Locale::Zh) => format!(
+            "⏳ {seat} 的输入框里有未发送的文字，来自 {sender} 的消息因此送不到：用 senate attach 发送或清除它"
+        ),
+        (Nudge::Stuck(Why::Draft), Locale::En) => format!(
+            "⏳ Unsent text in {seat}'s terminal holds up the message from {sender}: send or \
+             clear it with senate attach"
+        ),
+        (Nudge::Stuck(_), Locale::Zh) => {
+            format!(
+                "⏳ {seat} 没有回应，还没接收来自 {sender} 的消息：用 senate attach 看看它的终端"
+            )
+        }
+        (Nudge::Stuck(_), Locale::En) => format!(
+            "⏳ {seat} does not respond and has not taken the message from {sender}: check its \
+             terminal with senate attach"
         ),
     }
 }
@@ -228,41 +198,26 @@ impl Shared {
         }
     }
 
-    /// [`Nudge::Unconsumed`] for what in `rows` is due, `session` hosted
-    /// and nothing in `rows` seen. Returns when to look again for the rest.
-    pub(super) fn nudge_unconsumed(
-        &self,
-        session: &Session,
-        rows: &[&crate::state::Tracked],
-    ) -> Option<Instant> {
-        self.notifications.as_ref()?;
-        let people = self.people();
-        let typed_ago = self.typed_ago(session);
-        let now = Instant::now();
-        let mut due = Vec::new();
-        let mut next: Option<Duration> = None;
-        for row in rows {
-            let event = &row.item.event;
-            if self.nudged.contains(&event.committee, event.seq)
-                || !worth_nudging(event, &people, &self.config.person)
-            {
-                continue;
-            }
-            let enqueued_ago = (chrono::Utc::now() - row.item.enqueued_at)
-                .to_std()
-                .unwrap_or_default();
-            let waited = unconsumed_waited(
-                enqueued_ago,
-                self.dialogue_holds.released_ago(&row.item.key(), now),
-            );
-            match unconsumed_due(classify(event, &people), waited, typed_ago) {
-                Some(Duration::ZERO) => due.push(event),
-                Some(wait) => next = Some(next.map_or(wait, |n| n.min(wait))),
-                None => {}
-            }
+    /// [`Nudge::Stuck`] for what a peer waits on in `rows`, which the
+    /// delivery check found stuck because of `why`. Nothing for a session
+    /// that is only busy, or one Senate does not host (told already, see
+    /// [`Self::nudge_unmanaged`]).
+    pub(super) fn nudge_stuck(&self, session: &Session, why: Why, rows: &[&crate::state::Tracked]) {
+        if matches!(why, Why::Busy | Why::NotHosted) {
+            return;
         }
-        self.nudge(Nudge::Unconsumed, session, due);
-        next.map(|wait| Instant::now() + wait.max(Duration::from_millis(50)))
+        let people = self.people();
+        let events = rows
+            .iter()
+            .filter(|row| !row.stuck())
+            .map(|row| &row.item.event)
+            .filter(|event| {
+                matches!(
+                    classify(event, &people),
+                    DeliveryClass::Urgent | DeliveryClass::Blocking
+                )
+            });
+        self.nudge(Nudge::Stuck(why), session, events);
     }
 }
 
@@ -398,68 +353,28 @@ mod tests {
         assert!(!worth_nudging(&note, &p, &me));
     }
 
-    #[tokio::test]
-    async fn a_hosted_message_unconsumed_past_the_threshold_is_nudged_once() {
-        use DeliveryClass::*;
-        let s = Duration::from_secs;
-        // Before the threshold: look again when it is reached.
-        assert_eq!(unconsumed_due(Blocking, s(10), None), Some(s(20)));
-        assert_eq!(unconsumed_due(Urgent, s(30), None), Some(Duration::ZERO));
-        assert_eq!(
-            unconsumed_due(Blocking, s(300), Some(s(500))),
-            Some(Duration::ZERO)
-        );
-        // Informational and bookkeeping never.
-        assert_eq!(unconsumed_due(Informational, s(300), None), None);
-        assert_eq!(unconsumed_due(Bookkeeping, s(300), None), None);
-        // Someone talking with the session: not until they go quiet.
-        assert_eq!(unconsumed_due(Urgent, s(40), Some(s(30))), Some(s(60)));
-
-        let rec = Recording::new();
-        let (nudged, n) = nudger(&rec, Locale::En);
-        let question = event("claude-a", Kind::Question, 9);
-        // Every delivery-check pass sees it again; one notification.
-        for _ in 0..4 {
-            if unconsumed_due(Blocking, s(45), None) == Some(Duration::ZERO) {
-                offer(&nudged, &n, &question, Nudge::Unconsumed, Locale::En);
-            }
-            tokio::time::sleep(Duration::from_millis(40)).await;
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        assert_eq!(
-            rec.posted(),
-            [(
-                "Senate · project".to_string(),
-                "⏳ codex-1 has not taken the message from claude-a yet (waiting 30s): check its terminal or senate attach".to_string()
-            )]
-        );
-        assert!(nudged.contains(&committee(), Seq(9)));
-    }
-
-    /// Time a conversation held a message is not time it went unread: the
-    /// count starts again when the hold lets it go.
     #[test]
-    fn unread_time_counts_from_the_dialogue_release() {
-        use DeliveryClass::*;
-        let s = Duration::from_secs;
-        // Never held: from when it came in.
-        assert_eq!(unconsumed_waited(s(73), None), s(73));
-        // The incident: in 73s ago, held 72.85s, let go just now.
-        let waited = unconsumed_waited(s(73), Some(Duration::ZERO));
-        assert_eq!(waited, Duration::ZERO);
+    fn a_stuck_nudge_says_what_the_person_can_do_in_either_language() {
+        let line = |why, locale| nudge_line(Nudge::Stuck(why), "codex-1", "claude-a", locale);
         assert_eq!(
-            unconsumed_due(Blocking, waited, Some(s(90))),
-            Some(UNCONSUMED_AFTER),
-            "a full window to take it after the release"
+            line(Why::NoResponse, Locale::En),
+            "⏳ codex-1 does not respond and has not taken the message from claude-a: check its terminal with senate attach"
         );
-        // Let go 31s ago and still unread: due.
-        let waited = unconsumed_waited(s(103), Some(s(31)));
         assert_eq!(
-            unconsumed_due(Blocking, waited, Some(s(121))),
-            Some(Duration::ZERO)
+            line(Why::Prompt, Locale::En),
+            "⏳ A prompt in codex-1's terminal holds up the message from claude-a: decide there with senate attach"
         );
-        // A release can never make it look older than it is.
-        assert_eq!(unconsumed_waited(s(5), Some(s(600))), s(5));
+        assert_eq!(
+            line(Why::Draft, Locale::En),
+            "⏳ Unsent text in codex-1's terminal holds up the message from claude-a: send or clear it with senate attach"
+        );
+        for why in [Why::NoResponse, Why::Prompt, Why::Draft, Why::OldHost] {
+            let zh = line(why, Locale::Zh);
+            assert!(
+                zh.starts_with('⏳') && zh.contains("codex-1") && zh.contains("claude-a"),
+                "{zh}"
+            );
+        }
     }
 
     #[test]

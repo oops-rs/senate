@@ -2951,15 +2951,15 @@ pub(super) mod tests {
         Ok(())
     }
 
-    /// A message the dialogue hold kept back is not reported unread the
-    /// moment it is let go: its unread time counts from the release. One
-    /// truly left unread past the threshold still is.
+    /// A hosted session in the middle of a long step has not taken a
+    /// message yet and will: the person is not told, however long it waits.
+    /// One that is stuck for a reason they can clear is told once.
     #[tokio::test]
-    async fn a_message_the_hold_let_go_is_not_reported_unread_at_once() -> anyhow::Result<()> {
-        use super::super::nudge::UNCONSUMED_AFTER;
+    async fn the_person_is_told_of_a_stuck_session_and_never_of_a_busy_one() -> anyhow::Result<()> {
+        use super::super::delivery_check::Why;
         use crate::notify::{Notifications, Recording};
         let home = tempfile::tempdir()?;
-        let (mut shared, pushes) = pushing_fixture(home.path());
+        let mut shared = conference_fixture(home.path());
         let rec = Recording::new();
         Arc::get_mut(&mut shared).unwrap().notifications = Some(Notifications::spawn(
             rec.clone(),
@@ -2971,63 +2971,48 @@ pub(super) mod tests {
         let project: CommitteeId = "project".parse().unwrap();
         let (session, host, _owner) = hosted_session(home.path(), &shared, &agent, &project)?;
         ingest_peer_messages(&shared, &agent, &project)?;
-
-        // Held while the person types, then let go.
-        typed(home.path(), &host, Duration::from_secs(1))?;
         shared.delivery_pass().await?;
-        assert!(seqs(&pushes).is_empty());
-        typed(home.path(), &host, DIALOGUE_QUIET + Duration::from_secs(1))?;
-        shared.delivery_pass().await?;
-        assert_eq!(seqs(&pushes), vec![vec![2, 3]]);
-
-        // As in the incident: it came in 73s ago, past the threshold, and
-        // nobody has typed for longer than the quiet window.
-        let row = |seq: u64| -> anyhow::Result<crate::state::Tracked> {
-            let mut item = shared.store.item(&agent, &project, Seq(seq))?.unwrap();
-            item.enqueued_at -= chrono::Duration::seconds(73);
-            Ok(crate::state::Tracked {
-                item,
-                via: Some("inbox".into()),
-                injected_at: Some(chrono::Utc::now()),
-                seen_at: None,
-                acted_at: None,
-                stuck_at: None,
-            })
+        let rows = || -> anyhow::Result<Vec<crate::state::Tracked>> {
+            [2, 3]
+                .into_iter()
+                .map(|seq| {
+                    let mut item = shared.store.item(&agent, &project, Seq(seq))?.unwrap();
+                    item.enqueued_at -= chrono::Duration::minutes(20);
+                    Ok(crate::state::Tracked {
+                        item,
+                        via: None,
+                        injected_at: None,
+                        seen_at: None,
+                        acted_at: None,
+                        stuck_at: None,
+                    })
+                })
+                .collect()
         };
-        let released = row(2)?;
-        let before = Instant::now();
-        let next = shared.nudge_unconsumed(&session, &[&released]);
-        let next = next.expect("looked at again once the threshold passes");
-        assert!(
-            next >= before + UNCONSUMED_AFTER - Duration::from_secs(2),
-            "a full window after the release: {:?}",
-            next - before
-        );
-        tokio::time::sleep(Duration::from_millis(120)).await;
-        assert!(
-            rec.posted().is_empty(),
-            "no nudge on release: {:?}",
-            rec.posted()
-        );
 
-        // Never held, 73s unread: the person is told.
-        let mut never_held = row(2)?;
-        never_held.item.event.seq = Seq(9);
-        shared.nudge_unconsumed(&session, &[&never_held]);
+        // Its terminal wrote a second ago: a step is running.
+        talking(
+            home.path(),
+            &host,
+            DIALOGUE_QUIET + Duration::from_secs(60),
+            false,
+            Some(Duration::from_secs(1)),
+        )?;
+        let next = shared.check_session(&session, rows()?).await?;
+        assert!(next.is_some(), "looked at again while it works");
+        let stuck = rows()?;
+        let stuck: Vec<_> = stuck.iter().collect();
+        shared.nudge_stuck(&session, Why::Busy, &stuck);
+        shared.nudge_stuck(&session, Why::NotHosted, &stuck);
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        assert!(rec.posted().is_empty(), "{:?}", rec.posted());
+
+        // Stuck: told, and once however often the check comes back to it.
+        for _ in 0..3 {
+            shared.nudge_stuck(&session, Why::Draft, &stuck);
+        }
         tokio::time::sleep(Duration::from_millis(120)).await;
         assert_eq!(rec.posted().len(), 1, "{:?}", rec.posted());
-
-        // Let go long enough ago and still unread: told as well.
-        shared.dialogue_holds.released_at(
-            released.item.key(),
-            Instant::now()
-                .checked_sub(UNCONSUMED_AFTER + Duration::from_secs(1))
-                .unwrap(),
-        );
-        shared.nudge_unconsumed(&session, &[&released]);
-        tokio::time::sleep(Duration::from_millis(120)).await;
-        assert_eq!(rec.posted().len(), 2, "{:?}", rec.posted());
-        assert!(rec.posted().iter().all(|(_, line)| line.starts_with('⏳')));
         Ok(())
     }
 
