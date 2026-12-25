@@ -668,6 +668,13 @@ is no log synchronisation between levels.**
   declared above, nothing goes up or is brought to it, its desk forwards
   nothing up and its agents read no `parent_context`. A question or a
   request from above gets a note that it was not delivered.
+- What one says to the other gets there, or its author is told. When the
+  Senate above gives no clear answer, only that thread waits. It is tried
+  again, and each time whether it may go up is asked again. What the Senate
+  above refuses comes back to its author as a note that it was not
+  delivered. After a day with no clear answer the note says that nobody
+  knows. `senate status` names the threads that wait. An older version
+  leaves them behind: let it show none before going back to one.
 
 ### One daemon, at every level
 

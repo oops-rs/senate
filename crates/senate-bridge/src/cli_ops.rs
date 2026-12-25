@@ -453,10 +453,12 @@ pub(super) fn run_status(
         .roles
         .as_ref()
         .is_some_and(|roles| roles.uplink.is_some())
-        && let Some(line) = UplinkHealth::read(&paths.hosted(crate::paths::HOSTED_KEY))
-            .and_then(|health| health.line(now, view.locale))
+        && let Some(health) = UplinkHealth::read(&paths.hosted(crate::paths::HOSTED_KEY))
     {
-        println!("{line}");
+        let line = health.line(now, view.locale);
+        for line in line.into_iter().chain(health.late_lines(now, view.locale)) {
+            println!("{line}");
+        }
     }
     if !view.hosted.is_empty() {
         println!(
@@ -501,6 +503,17 @@ struct UplinkHealth {
     pending_events: usize,
     #[serde(default)]
     oldest_pending_at: Option<chrono::DateTime<chrono::Utc>>,
+    #[serde(default)]
+    late: Vec<LateThread>,
+}
+
+/// A thread with something to say above that got no clear answer yet.
+#[derive(Debug, PartialEq, Eq, serde::Deserialize)]
+struct LateThread {
+    thread: String,
+    since: chrono::DateTime<chrono::Utc>,
+    #[serde(default)]
+    reason: Option<String>,
 }
 
 /// Events waiting this long on a connected uplink are worth a line: the
@@ -563,6 +576,26 @@ impl UplinkHealth {
             }
             (None, _) => None,
         }
+    }
+
+    /// One line per thread that has been late for a while, with what the
+    /// last try came to.
+    fn late_lines(&self, now: chrono::DateTime<chrono::Utc>, l: Locale) -> Vec<String> {
+        let old = |late: &&LateThread| (now - late.since).num_seconds() >= UPLINK_BEHIND_SECS;
+        let line = |late: &LateThread| {
+            let age = u64::try_from((now - late.since).num_seconds()).unwrap_or(0);
+            let age = crate::sessions::short(age);
+            let thread = &late.thread;
+            let why = late
+                .reason
+                .as_deref()
+                .unwrap_or(l.pick("等待重试", "waiting to try again"));
+            match l {
+                Locale::Zh => format!("上行：线程 {thread} 已滞后 {age}：{why}"),
+                Locale::En => format!("uplink: thread {thread} is late by {age}: {why}"),
+            }
+        };
+        self.late.iter().filter(old).map(line).collect()
     }
 }
 
@@ -736,6 +769,17 @@ fn status_says_how_long_the_uplink_is_down_and_what_waits() {
     assert_eq!(
         behind.line(now, Locale::En).unwrap(),
         "uplink: 1 event here waits for the uplink, from 2m ago"
+    );
+
+    // A thread that is late is named, with why.
+    let late: UplinkHealth = serde_json::from_value(serde_json::json!({"late": [
+        {"thread": "desk:12", "since": ago(7200), "reason": "not now"},
+        {"thread": "desk:13", "since": ago(5)},
+    ]}))
+    .unwrap();
+    assert_eq!(
+        late.late_lines(now, Locale::En),
+        ["uplink: thread desk:12 is late by 2h: not now"]
     );
 }
 

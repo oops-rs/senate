@@ -89,18 +89,30 @@
 //! | `uplink:down:<committee>:<thread>` | the root here a thread above was brought to (`{committee, seq}`) |
 //! | `uplink:up:<committee>:<seq>` | a root above the desk forwarded, and where it was asked here ([`Origin`]) |
 //! | `uplink:escalated:<committee>:<thread>` | a thread here whose escalation is in force above (`{above, thread, desk, seq, at, asked, resolve}`) |
-//! | `uplink:epoch` | the epoch of the log above that the `cursor`, `down`, `up` and `escalated` entries belong to |
+//! | `uplink:cursor-id:<committee>` | the event the cursor above is on (`{seq, id}`) |
+//! | `uplink:late:here:<committee>:<thread>` | a thread here that is late (`{from, since}`) |
+//! | `uplink:late:above:<committee>:<thread>` | a thread above that a notice of this Senate is late in |
+//! | `uplink:epoch` | the epoch of the log above that all but `child-cursor` and `late:here` belong to |
 //!
-//! # A Senate above that cannot take something now
+//! # A Senate above that gives no clear answer
 //!
-//! What it refuses for what it is (a 4xx) is said once and passed over.
-//! Anything else it answers to a write (it is stopping, its log cannot be
-//! written, it is too busy, a proxy stands in for it) says nothing about
-//! the event: that one is tried again, less and less often, for a day
-//! ([`HOLD`]), and the cursor stays before it. Here the rest of its
-//! committee waits with it, so that answers go up in order; other
-//! committees, and what comes down, do not. The ids being derived, what
-//! did get there the first time is not there twice.
+//! It takes what is said to it, or refuses it itself (a 4xx in its own
+//! words, or a 413 from anyone). Anything else (it is stopping or too
+//! busy, a proxy stands in for it, its reply is lost) says nothing about
+//! the event. Its thread is **late** from that event on: an entry says so,
+//! the cursor goes on, and only that thread waits. A late thread is tried
+//! less and less often, each time built again from the log, so whether it
+//! may go up is asked at every try. The ids being derived, what did get
+//! there the first time is not there twice.
+//!
+//! Before anyone is told that something was not delivered, the thread above
+//! is read for it. Then whoever wrote it gets a `note` from `committee`
+//! here, in words of this Senate. An event with no clear answer for a day
+//! ([`GIVE_UP`]), and [`ENOUGH`] tries since the link was last up, is given
+//! up: its author is told that nobody knows. What cannot be read proves
+//! nothing, neither that something is there nor that it is not. A committee
+//! above that cannot be read holds up no other, and nothing is said on it
+//! meanwhile.
 //!
 //! # A log above that was reset
 //!
@@ -120,17 +132,21 @@
 //! A cursor beyond a committee's head (409 `cursor_ahead`) is the same
 //! fact found from the other side, by a Senate above that names no epoch:
 //! what is kept about that committee is dropped and it is read from the
-//! start.
+//! start. So is another event where the cursor stands: the log was restored
+//! from a backup and went on from there. A thread there may have the number
+//! of one that is gone, so before anything goes up, the thread above is
+//! compared with the root it became here.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use senate_core::api::Me;
 use senate_core::{
-    Address, ChildSeat, ChildSeats, CommitteeId, Event, EventId, HubError, Kind, Locale, Locator,
-    Name, NewEvent, Origin, People, PresenceState, SenatePath, SenatorId, SenatorName, Seq,
-    StatusPayload, StatusState, TaskBoard, is_provisional, meta,
+    Address, ChildSeat, ChildSeats, CommitteeId, CommitteeVisibility, Event, EventId, HubError,
+    Kind, Locale, Locator, Name, NewEvent, Origin, People, PresenceState, SenatePath, SenatorId,
+    SenatorName, Seq, StatusPayload, StatusState, TaskBoard, is_provisional, meta, seen_by_author,
 };
 #[cfg(test)]
 use senate_log::LogStore;
@@ -145,10 +161,15 @@ pub use senate_core::api::{MAX_BACKOFF, UPLINK_POLL as POLL};
 
 /// Bound on one request to the Senate above.
 const TIMEOUT: Duration = Duration::from_secs(5);
-/// How long an event is tried again while the Senate above answers and yet
-/// cannot take what it has to say. Then it is passed over: it may be this
-/// one alone that it cannot take, and what comes after it waits.
-const HOLD: Duration = Duration::from_secs(24 * 60 * 60);
+/// How long a thread is late with one event, at least, before that is given
+/// up and its author told: the Senate above answers, but not to this.
+const GIVE_UP: chrono::Duration = chrono::Duration::hours(24);
+/// The tries that have failed by then since the link was last up.
+const ENOUGH: u32 = 10;
+/// So many tries in a row with no clear answer end a pass.
+const UNCLEAR: u32 = 3;
+/// The most late threads [`UplinkHealth::late`] lists.
+const LATE_CAP: usize = 20;
 /// Events read per page.
 const PAGE: usize = 200;
 /// The most events here [`UplinkHealth::pending_events`] counts.
@@ -156,12 +177,16 @@ const PENDING_CAP: usize = 10_000;
 
 /// Registry key prefixes.
 const CURSOR: &str = "uplink:cursor:";
+const CURSOR_ID: &str = "uplink:cursor-id:";
 const CHILD_CURSOR: &str = "uplink:child-cursor:";
 const DOWN: &str = "uplink:down:";
 const UP: &str = "uplink:up:";
 const ESCALATED: &str = "uplink:escalated:";
-/// The epoch of the log above that the [`CURSOR`], [`DOWN`], [`UP`] and
-/// [`ESCALATED`] entries belong to.
+const LATE: &str = "uplink:late:";
+const LATE_HERE: &str = "uplink:late:here:";
+const LATE_ABOVE: &str = "uplink:late:above:";
+/// The epoch of the log above that the [`CURSOR`], [`DOWN`], [`UP`],
+/// [`ESCALATED`] and [`LATE_ABOVE`] entries belong to.
 const EPOCH: &str = "uplink:epoch";
 
 /// What the uplink needs to run.
@@ -195,20 +220,7 @@ impl Uplink {
     pub fn spawn(hub: Arc<Admin>, config: UplinkConfig) -> Result<Self, ApiClientError> {
         let above = ApiClient::new(&config.url, &config.token)?;
         let stop = CancellationToken::new();
-        let mut worker = Worker {
-            hub,
-            above,
-            config,
-            registered: false,
-            shared: Vec::new(),
-            last: None,
-            backoff: Duration::ZERO,
-            known: None,
-            status: None,
-            health: UplinkHealth::default(),
-            written: None,
-            held: HashMap::new(),
-        };
+        let mut worker = Worker::new(hub, above, config);
         let token = stop.clone();
         let task = tokio::spawn(async move { worker.run(token).await });
         Ok(Self { stop, task })
@@ -237,13 +249,32 @@ pub struct UplinkHealth {
     #[serde(default, skip_serializing_if = "is_zero_u32")]
     pub consecutive_failures: u32,
     /// Events here past the uplink's cursors (`uplink:child-cursor:*`)
-    /// that it has not read yet: those that go up (answers, escalations,
-    /// forwards) are among them. At most `PENDING_CAP`.
+    /// that it has not read yet, and those of late threads: those that go
+    /// up (answers, escalations, forwards) are among them. At most
+    /// `PENDING_CAP`.
     #[serde(default, skip_serializing_if = "is_zero_usize")]
     pub pending_events: usize,
     /// When the oldest of them was written, when there are any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub oldest_pending_at: Option<chrono::DateTime<chrono::Utc>>,
+    /// The threads that are late, the ones late longest first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub late: Vec<LateThread>,
+}
+
+/// A thread with something to say above that the Senate there has neither
+/// taken nor refused.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LateThread {
+    /// `<committee>:<thread>`, of the log it is late in.
+    pub thread: String,
+    /// The thread is one above: a notice to it is late.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub above: bool,
+    pub since: chrono::DateTime<chrono::Utc>,
+    /// What the last try came to, when there was one since the start.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
 }
 
 fn is_zero_u32(n: &u32) -> bool {
@@ -337,6 +368,14 @@ struct Escalated {
     resolve: EventId,
 }
 
+impl Escalated {
+    /// Whether what `event` says above can be about this wait: it was there
+    /// by then, and its author had seen it (when they say what they saw).
+    fn is_answered_by(&self, event: &Event) -> bool {
+        event.seq > self.at && seen_by_author(event).is_none_or(|seen| seen >= self.at)
+    }
+}
+
 /// What the uplink knows of the Senate above, from its last `/v1/me`.
 #[derive(Debug, Clone)]
 struct Above {
@@ -345,6 +384,8 @@ struct Above {
     built_in: Option<SenatorName>,
     /// The person whose token this Senate registers with: its owner there.
     person: Name,
+    /// Its archived committees.
+    archived: Vec<CommitteeId>,
 }
 
 impl Above {
@@ -353,6 +394,7 @@ impl Above {
             people: me.people.clone(),
             built_in: me.office.as_ref().and_then(|o| o.built_in.clone()),
             person: me.person.clone(),
+            archived: me.archived.clone(),
         }
     }
 
@@ -386,6 +428,15 @@ impl Above {
     }
 }
 
+/// When a committee here became private or public.
+#[derive(Default)]
+struct Privacy {
+    /// How far its log was read for that.
+    read: Seq,
+    /// Each change, and whether it is private from there on.
+    changes: Vec<(Seq, bool)>,
+}
+
 struct Worker {
     hub: Arc<Admin>,
     above: ApiClient,
@@ -408,10 +459,79 @@ struct Worker {
     health: UplinkHealth,
     /// What was last written of `health`, to write only a change.
     written: Option<UplinkHealth>,
-    /// The events, here or above, the Senate above could not take the word
-    /// of yet, and with `None` those passed over that the cursor above is
-    /// still before. Kept in memory: after a restart they are tried at once.
-    held: HashMap<EventId, Option<Held>>,
+    /// Why the last pass ended early, to log it once.
+    trouble: Option<String>,
+    /// The committees above that could not be read in this pass: nothing is
+    /// said on them, what was said there meanwhile is not known.
+    unread: HashSet<CommitteeId>,
+    /// When each committee here became private or public: a log is read for
+    /// it once.
+    privacy: tokio::sync::Mutex<HashMap<CommitteeId, Privacy>>,
+    /// When this pass began to read above.
+    began: Instant,
+    /// Those that failed when they were last asked for, and when that was.
+    failing: HashMap<CommitteeId, Instant>,
+    /// How the late threads fare, by their registry key. Kept in memory:
+    /// after a restart they are tried at once.
+    tries: HashMap<String, Tries>,
+    /// The tries in a row, in this pass, that got no clear answer.
+    unclear: u32,
+    /// The event at hand is given up unless there is a clear answer now.
+    last_try: bool,
+    /// The Senate above took or refused something of the event at hand.
+    clear: AtomicBool,
+}
+
+/// A thread that is late (`uplink:late:<side>:<committee>:<thread>`): from
+/// the event `from` on, what it has to say above is still to be said.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+struct Late {
+    from: Seq,
+    /// Since when nothing of it got through.
+    since: chrono::DateTime<chrono::Utc>,
+}
+
+/// How a late thread fares since the start.
+#[derive(Debug, Clone)]
+struct Tries {
+    /// How many failed since the link was last up.
+    failed: u32,
+    last: Instant,
+    /// How long to wait after `last`.
+    wait: Duration,
+    why: String,
+}
+
+/// The event the cursor above stands on: another one there means that the
+/// log was set back.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct Stands {
+    seq: Seq,
+    id: EventId,
+}
+
+/// What came with an event above.
+struct Context {
+    parent: SenatePath,
+    above: Above,
+    /// [`Worker::settled_above`].
+    settled: HashMap<Seq, Seq>,
+    /// The ids of what this Senate itself said there after it.
+    said: HashSet<EventId>,
+    /// The ids here of what anyone else did ([`Worker::hear`]).
+    came: HashSet<EventId>,
+}
+
+impl Context {
+    fn new(parent: SenatePath, above: Above) -> Self {
+        Self {
+            parent,
+            above,
+            settled: HashMap::new(),
+            said: HashSet::new(),
+            came: HashSet::new(),
+        }
+    }
 }
 
 /// How many events here lie past the uplink's cursors
@@ -455,41 +575,44 @@ async fn pending_here(
 enum Pass {
     /// The Senate above did not answer: register again when it does.
     Lost(String),
-    /// The Senate above could not take what one event has to say there now
-    /// ([`refused`] says when it will not at all): that event is tried
-    /// again ([`Held`]).
+    /// The Senate above gave no clear answer about one event ([`refused`]
+    /// says what is one): its thread is late.
     Later(String),
+    /// The same, after a wait as long as [`TIMEOUT`]: the pass ends.
+    Slow(String),
+    /// Nothing was asked: this committee above could not be read in this
+    /// pass. That says nothing about the event.
+    Unread(CommitteeId),
     /// Anything else: logged, tried again next time.
     Failed(String),
 }
 
-/// An event whose word the Senate above could not take yet.
-#[derive(Debug, Clone, Copy)]
-struct Held {
-    since: Instant,
-    /// When it is tried next, and how long that wait was.
-    next: Instant,
-    wait: Duration,
-}
-
-impl Held {
-    /// Not taken at `now`, after `before` when that was not the first
-    /// time: the next try, or `None` when it was tried for [`HOLD`].
-    fn after(before: Option<Self>, now: Instant, poll: Duration) -> Option<Self> {
-        let since = before.map_or(now, |held| held.since);
-        if now.duration_since(since) >= HOLD {
-            return None;
-        }
-        let wait = next_backoff(before.map_or(Duration::ZERO, |held| held.wait), poll);
-        Some(Self {
-            since,
-            next: now + wait,
-            wait,
-        })
-    }
-}
-
 impl Worker {
+    fn new(hub: Arc<Admin>, above: ApiClient, config: UplinkConfig) -> Self {
+        Self {
+            hub,
+            above,
+            config,
+            registered: false,
+            shared: Vec::new(),
+            last: None,
+            backoff: Duration::ZERO,
+            known: None,
+            status: None,
+            health: UplinkHealth::default(),
+            written: None,
+            trouble: None,
+            unread: HashSet::new(),
+            privacy: tokio::sync::Mutex::default(),
+            began: Instant::now(),
+            failing: HashMap::new(),
+            tries: HashMap::new(),
+            unclear: 0,
+            last_try: false,
+            clear: AtomicBool::new(false),
+        }
+    }
+
     async fn run(&mut self, stop: CancellationToken) {
         loop {
             let mut wait = self.config.poll;
@@ -502,18 +625,30 @@ impl Worker {
                     // ask less and less often, this Senate runs meanwhile.
                     self.backoff = next_backoff(self.backoff, self.config.poll);
                     wait = self.backoff;
+                    // What fails now says nothing about any one event.
+                    self.tries.values_mut().for_each(|t| t.failed = 0);
                 }
             }
             if self.registered {
                 match self.pass().await {
-                    Ok(()) => self.health.connected(),
+                    Ok(()) => {
+                        self.trouble = None;
+                        self.health.connected();
+                    }
                     Err(Pass::Lost(e)) => {
                         tracing::info!("the Senate above stopped answering: {e}");
                         self.registered = false;
                         self.health.failed(chrono::Utc::now());
                         self.note(Registration::Unreachable { error: e });
                     }
-                    Err(Pass::Later(e) | Pass::Failed(e)) => tracing::warn!("uplink: {e}"),
+                    Err(Pass::Later(e) | Pass::Slow(e) | Pass::Failed(e)) => {
+                        // Every pass may end the same way for a while.
+                        if self.trouble.as_ref() != Some(&e) {
+                            tracing::warn!("uplink: {e}");
+                        }
+                        self.trouble = Some(e);
+                    }
+                    Err(Pass::Unread(_)) => {}
                 }
             } else {
                 self.health.failed(chrono::Utc::now());
@@ -597,7 +732,42 @@ impl Worker {
                 self.health.pending_events = count;
                 self.health.oldest_pending_at = oldest;
             }
-            Err(e) => tracing::debug!("uplink: counting what waits here: {e}"),
+            Err(e) => return tracing::debug!("uplink: counting what waits here: {e}"),
+        }
+        let Ok(mut late) = self.late(LATE).await else {
+            return;
+        };
+        late.sort_by_key(|(_, late)| late.since);
+        let keys: HashSet<&String> = late.iter().map(|(key, _)| key).collect();
+        self.tries.retain(|key, _| keys.contains(key));
+        self.health.late.clear();
+        for (key, late) in &late {
+            let Some((above, committee, thread)) = place(key) else {
+                continue;
+            };
+            if above && self.not_shared(&committee) {
+                continue;
+            }
+            // One above has a notice to send, about an event there.
+            let waiting = match above {
+                true => vec![late.since],
+                false => match self.late_here(&committee, thread, late.from).await {
+                    Ok(events) => events.iter().map(|e| e.ts).collect(),
+                    Err(_) => continue,
+                },
+            };
+            self.health.pending_events += waiting.len();
+            let oldest = waiting.first().copied();
+            let known = self.health.oldest_pending_at;
+            self.health.oldest_pending_at = known.into_iter().chain(oldest).min();
+            if self.health.late.len() < LATE_CAP {
+                self.health.late.push(LateThread {
+                    thread: format!("{committee}:{thread}"),
+                    above,
+                    since: late.since,
+                    reason: self.tries.get(key).map(|t| one_line(&t.why)),
+                });
+            }
         }
     }
 
@@ -728,7 +898,7 @@ impl Worker {
         // The entries go first and the epoch is recorded last: stopped in
         // between, the next pass finds entries with no epoch and finishes.
         let mut dropped = 0;
-        for prefix in [CURSOR, DOWN, UP, ESCALATED] {
+        for prefix in [CURSOR, CURSOR_ID, DOWN, UP, ESCALATED, LATE_ABOVE] {
             dropped += self.forget(prefix).await?;
         }
         self.put(EPOCH, &observed).await?;
@@ -756,6 +926,8 @@ impl Worker {
     async fn forget_committee(&self, committee: &CommitteeId) -> Result<(), Pass> {
         let mut dropped = self.forget(&format!("{DOWN}{committee}:")).await?;
         dropped += self.forget(&format!("{UP}{committee}:")).await?;
+        dropped += self.forget(&format!("{LATE_ABOVE}{committee}:")).await?;
+        self.drop_key(&format!("{CURSOR_ID}{committee}")).await?;
         // What was passed up in that committee's threads went with its log.
         let escalated = self
             .hub
@@ -776,22 +948,25 @@ impl Worker {
         tracing::warn!(
             %committee,
             dropped,
-            "the Senate above says the uplink's cursor is beyond the committee's log \
-             (cursor_ahead), so the log was reset: dropped the committee's cursor and what was \
+            "the uplink's cursor is beyond the committee's log above (cursor_ahead), or on \
+             another event than it was, so that log was reset or set back: dropped the committee's cursor and what was \
              kept about its threads; reading it from the start"
         );
         Ok(())
     }
 
-    /// One pass: down, then up. Nothing goes up to a Senate this one has
-    /// to register with again first.
+    /// One pass: down, then up, what is new before what is late. Nothing
+    /// goes up to a Senate this one has to register with again first.
     async fn pass(&mut self) -> Result<(), Pass> {
+        self.unclear = 0;
         self.down().await?;
         if !self.registered {
             return Ok(());
         }
         self.declare().await?;
-        self.up().await
+        self.unclear = 0;
+        self.scan().await?;
+        self.retry().await
     }
 
     /// Declare this Senate's seats above: every senator on each committee
@@ -854,38 +1029,242 @@ impl Worker {
         self.hub.senate_path().expect("hosted Senate path")
     }
 
-    /// Whether `event` waits for its next try.
-    fn waits(&self, event: &Event) -> bool {
-        matches!(self.held.get(&event.id), Some(Some(held)) if Instant::now() < held.next)
+    /// The late threads whose registry key starts with `side`.
+    async fn late(&self, side: &str) -> Result<Vec<(String, Late)>, Pass> {
+        let found = self
+            .hub
+            .checkpoints(side)
+            .await
+            .map_err(|e| Pass::Failed(format!("reading {side}*: {e}")))?;
+        Ok(found
+            .into_iter()
+            .filter_map(|(key, late)| Some((key, serde_json::from_value(late).ok()?)))
+            .collect())
     }
 
-    /// Whether `event` was tried for [`HOLD`] and is not tried again.
-    fn passed_over(&self, event: &Event) -> bool {
-        matches!(self.held.get(&event.id), Some(None))
-    }
-
-    /// What came of `event`: true when it is done with, false when the
-    /// Senate above could not take its word and it is to be tried again.
-    fn done(&mut self, event: &Event, outcome: Result<(), Pass>) -> Result<bool, Pass> {
-        match outcome {
+    /// Say above what `event` has to say there: one above with what came
+    /// `with` it, else one here. True when that is done with, either way;
+    /// false when there was no clear answer, and its thread (`key`, as it
+    /// is `late` already) is late from it on.
+    async fn attempt(
+        &mut self,
+        key: &str,
+        late: Option<Late>,
+        event: &Event,
+        with: Option<&Context>,
+    ) -> Result<bool, Pass> {
+        let now = chrono::Utc::now();
+        self.last_try = late.is_some_and(|late| self.spent(key, &late));
+        self.clear.store(false, Ordering::Relaxed);
+        let outcome = match with {
+            Some(with) => self.on_above(event, with).await,
+            None => self.on_here(event).await,
+        };
+        let mut asked = 1;
+        let (why, lost) = match outcome {
+            Err(Pass::Later(why) | Pass::Slow(why) | Pass::Lost(why))
+                if self.last_try && with.is_some() =>
+            {
+                tracing::warn!(id = %event.id, "what this Senate had to say above to this is given up: {why}");
+                return Ok(true);
+            }
             Ok(()) => {
-                self.held.remove(&event.id);
-                Ok(true)
+                if self.clear.load(Ordering::Relaxed) {
+                    self.unclear = 0;
+                }
+                return Ok(true);
             }
             Err(Pass::Later(why)) => {
-                let before = self.held.remove(&event.id).flatten();
-                let Some(held) = Held::after(before, Instant::now(), self.config.poll) else {
-                    tracing::warn!(id = %event.id, committee = %event.committee, seq = %event.seq, "the Senate above could not take this for a day; passed over: {why}");
-                    self.held.insert(event.id.clone(), None);
-                    return Ok(true);
-                };
-                if before.is_none() {
-                    tracing::warn!(id = %event.id, committee = %event.committee, seq = %event.seq, "the Senate above could not take this now; trying again: {why}");
-                }
-                self.held.insert(event.id.clone(), Some(held));
-                Ok(false)
+                self.unclear += 1;
+                (why, false)
             }
-            Err(other) => Err(other),
+            Err(Pass::Slow(why)) => {
+                self.unclear = UNCLEAR;
+                (why, false)
+            }
+            Err(Pass::Lost(why)) => (why, true),
+            Err(Pass::Unread(committee)) => {
+                // Its own reading failed, or was only not its turn.
+                asked = u32::from(self.failed_now(&committee));
+                (format!("{committee} above cannot be read now"), false)
+            }
+            Err(failed @ Pass::Failed(_)) => return Err(failed),
+        };
+        let from = event.seq;
+        let since = late.map_or(now, |late| late.since);
+        if late != Some(Late { from, since }) {
+            tracing::warn!(id = %event.id, committee = %event.committee, seq = %from, "no clear answer from the Senate above about this; its thread is late: {why}");
+            self.put(key, &Late { from, since }).await?;
+        }
+        self.tried(key, asked, &why);
+        if lost {
+            Err(Pass::Lost(why))
+        } else {
+            Ok(false)
+        }
+    }
+
+    /// Whether the thread `key`, `late` as it is, was tried long enough.
+    fn spent(&self, key: &str, late: &Late) -> bool {
+        chrono::Utc::now() - late.since >= GIVE_UP
+            && self.tries.get(key).is_some_and(|t| t.failed >= ENOUGH)
+    }
+
+    /// One more try for the late thread `key` came to `why`: how it fares.
+    fn tried(&mut self, key: &str, asked: u32, why: &str) {
+        let before = self.tries.get(key);
+        let tries = Tries {
+            failed: before.map_or(0, |t| t.failed) + asked,
+            last: Instant::now(),
+            wait: next_backoff(before.map_or(Duration::ZERO, |t| t.wait), self.config.poll),
+            why: why.to_owned(),
+        };
+        self.tries.insert(key.to_owned(), tries);
+    }
+
+    /// Try the late threads that are due: the ones tried least first, then
+    /// the ones tried longest ago.
+    async fn retry(&mut self) -> Result<(), Pass> {
+        let now = Instant::now();
+        let mut due = self.late(LATE).await?;
+        due.retain(|(key, _)| self.tries.get(key).is_none_or(|t| t.last + t.wait <= now));
+        due.sort_by_key(|(key, _)| self.tries.get(key).map(|t| (t.failed, t.last)));
+        for (key, mut late) in due {
+            if self.unclear >= UNCLEAR {
+                break;
+            }
+            let Some((above, committee, thread)) = place(&key) else {
+                continue;
+            };
+            let (events, with) = if above {
+                if self.unread.contains(&committee) || self.not_shared(&committee) {
+                    continue;
+                }
+                match self.late_above(&committee, thread, late.from).await {
+                    Ok(Some((events, with))) => (events, Some(with)),
+                    Err(failed @ Pass::Failed(_)) => return Err(failed),
+                    // However long: what waits behind it would be lost.
+                    unread => {
+                        self.unclear = match unread {
+                            // Whether the link is lost shows at the next pass.
+                            Err(Pass::Slow(_) | Pass::Lost(_)) => UNCLEAR,
+                            _ => self.unclear + 1,
+                        };
+                        self.tried(&key, 1, "it cannot be read above now");
+                        continue;
+                    }
+                }
+            } else {
+                (self.late_here(&committee, thread, late.from).await?, None)
+            };
+            let mut events = events.iter().peekable();
+            loop {
+                let Some(event) = events.next() else {
+                    self.drop_key(&key).await?;
+                    self.tries.remove(&key);
+                    break;
+                };
+                if !self.attempt(&key, Some(late), event, with.as_ref()).await? {
+                    break;
+                }
+                if self.clear.load(Ordering::Relaxed) {
+                    late.since = chrono::Utc::now();
+                    self.tries.remove(&key);
+                }
+                if let Some(next) = events.peek() {
+                    late.from = next.seq;
+                    self.put(&key, &late).await?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether the Senate above shows this one no such `committee` now. What
+    /// waits there is kept for when it does again. An archived one can still
+    /// be read, and its threads answered.
+    fn not_shared(&self, committee: &CommitteeId) -> bool {
+        self.known
+            .as_ref()
+            .is_some_and(|a| !self.shared.contains(committee) && !a.archived.contains(committee))
+    }
+
+    /// Whether reading `committee` above failed in this pass: it was not
+    /// only passed over.
+    fn failed_now(&self, committee: &CommitteeId) -> bool {
+        self.failing
+            .get(committee)
+            .is_some_and(|at| *at >= self.began)
+    }
+
+    /// The events of the thread `thread` on `committee` here from `from`
+    /// on that the uplink has read.
+    async fn late_here(
+        &self,
+        committee: &CommitteeId,
+        thread: Seq,
+        from: Seq,
+    ) -> Result<Vec<Event>, Pass> {
+        let read = self.get(&format!("{CHILD_CURSOR}{committee}")).await?;
+        let read: Seq = read.unwrap_or(Seq::ZERO);
+        let mut events = self
+            .hub
+            .thread(committee, thread)
+            .await
+            .map_err(|e| Pass::Failed(format!("reading the thread {thread} here: {e}")))?;
+        events.retain(|event| (from..=read).contains(&event.seq));
+        Ok(events)
+    }
+
+    /// The same of a thread above, with what comes with them; `None` when
+    /// they cannot be read now.
+    async fn late_above(
+        &self,
+        committee: &CommitteeId,
+        thread: Seq,
+        from: Seq,
+    ) -> Result<Option<(Vec<Event>, Context)>, Pass> {
+        let (Some(parent), Some(above)) = (self.parent().cloned(), self.known.clone()) else {
+            return Ok(None);
+        };
+        let read = self.get(&format!("{CURSOR}{committee}")).await?;
+        let read: Seq = read.unwrap_or(Seq::ZERO);
+        let mut events = Vec::new();
+        let mut with = Context::new(parent, above);
+        let mut after = Seq(from.0.saturating_sub(1));
+        loop {
+            let page = self.above.events(committee, after, Some(PAGE));
+            let Ok(page) = self.ask(committee, page).await? else {
+                return Ok(None);
+            };
+            let (found, last) = decoded(page.events, after);
+            self.hear(&mut with, &found);
+            events.extend(
+                found
+                    .into_iter()
+                    .filter(|e| e.seq <= read && e.thread.unwrap_or(e.seq) == thread),
+            );
+            if !page.has_more {
+                break;
+            }
+            if last <= after {
+                return Ok(None);
+            }
+            after = last;
+        }
+        with.settled = self.settled_above(&events);
+        Ok(Some((events, with)))
+    }
+
+    /// Note in `with` what `events` above say of what crossed before.
+    fn hear(&self, with: &mut Context, events: &[Event]) {
+        let name = &self.config.name;
+        for event in events {
+            if matches!(&event.from, Address::Child { senate, .. } if senate == name) {
+                with.said.insert(event.id.clone());
+            } else {
+                with.came.insert(derived(event, "uplink:down"));
+            }
         }
     }
 
@@ -904,78 +1283,139 @@ impl Worker {
         self.shared.clone_from(&me.committees);
         let above = Above::of(&me);
         self.known = Some(above.clone());
-        for committee in me.committees {
-            let key = format!("{CURSOR}{committee}");
-            let mut cursor: Seq = self.get(&key).await?.unwrap_or(Seq::ZERO);
-            let mut next_cursor = cursor;
-            let mut pending = Vec::new();
-            loop {
-                let page = match tokio::time::timeout(
-                    TIMEOUT,
-                    self.above.events(&committee, next_cursor, Some(PAGE)),
-                )
-                .await
-                {
-                    Err(_) => return Err(Pass::Lost("timed out".into())),
-                    Ok(Ok(page)) => page,
-                    Ok(Err(e)) => {
-                        if self.follow(e.epoch()).await? {
-                            return Ok(());
-                        }
-                        if e.is_cursor_ahead() && cursor > Seq::ZERO {
-                            self.forget_committee(&committee).await?;
-                            pending.clear();
-                            cursor = Seq::ZERO;
-                            next_cursor = Seq::ZERO;
-                            continue;
-                        }
-                        return Err(lost_or_failed(&e));
+        let mut with = Context::new(parent, above);
+        // One that cannot be read holds up no other: those that failed are
+        // read last, in turn.
+        self.unread.clear();
+        self.began = Instant::now();
+        let mut committees = me.committees;
+        // An archived one only while something waits there.
+        let late = self.late(LATE_ABOVE).await?;
+        let late = late.iter().filter_map(|(key, _)| place(key));
+        let late: HashSet<CommitteeId> = late.map(|(_, committee, _)| committee).collect();
+        committees.extend(me.archived.into_iter().filter(|c| late.contains(c)));
+        committees.sort_by_key(|committee| self.failing.get(committee).copied());
+        for committee in committees {
+            if self.unclear >= UNCLEAR {
+                self.unread.insert(committee);
+                continue;
+            }
+            match self.read_above(&committee, &mut with).await {
+                Ok(()) if !self.registered => return Ok(()),
+                Ok(()) | Err(Pass::Unread(_)) => {
+                    self.failing.remove(&committee);
+                }
+                Err(Pass::Later(why)) => {
+                    if self
+                        .failing
+                        .insert(committee.clone(), Instant::now())
+                        .is_none()
+                    {
+                        tracing::warn!(%committee, "this committee above cannot be read now: {why}");
                     }
-                };
-                if self.follow(page.epoch.as_deref()).await? {
-                    return Ok(());
+                    self.unread.insert(committee);
                 }
-                for raw in page.events {
-                    let seq = match decode_event(raw) {
-                        Decoded::Event(event) => {
-                            let seq = event.seq;
-                            pending.push(event);
-                            seq
-                        }
-                        Decoded::Undecodable { seq, error } => {
-                            tracing::debug!(%committee, "an event above this build cannot read: {error}");
-                            seq.unwrap_or(next_cursor)
-                        }
-                    };
-                    next_cursor = next_cursor.max(seq);
+                Err(other) => return Err(other),
+            }
+        }
+        Ok(())
+    }
+
+    /// What is new on `committee` above.
+    async fn read_above(
+        &mut self,
+        committee: &CommitteeId,
+        with: &mut Context,
+    ) -> Result<(), Pass> {
+        let key = format!("{CURSOR}{committee}");
+        let id_key = format!("{CURSOR_ID}{committee}");
+        let mut cursor: Seq = self.get(&key).await?.unwrap_or(Seq::ZERO);
+        // Read again the event the cursor is on, to see that it still is.
+        let mut stands: Option<Stands> = self
+            .get(&id_key)
+            .await?
+            .filter(|at: &Stands| at.seq == cursor && cursor > Seq::ZERO);
+        let mut next = Seq(cursor.0 - u64::from(stands.is_some()));
+        let mut pending = Vec::new();
+        loop {
+            let page = match self
+                .ask(committee, self.above.events(committee, next, Some(PAGE)))
+                .await
+            {
+                Ok(Ok(page)) => page,
+                Ok(Err(e)) => {
+                    if self.follow(e.epoch()).await? {
+                        return Ok(());
+                    }
+                    if e.is_cursor_ahead() && cursor > Seq::ZERO {
+                        self.forget_committee(committee).await?;
+                        (cursor, next, stands) = (Seq::ZERO, Seq::ZERO, None);
+                        pending.clear();
+                        continue;
+                    }
+                    return Err(Pass::Later(e.to_string()));
                 }
-                if !page.has_more {
+                // Whether the link is lost shows at the next pass: this one
+                // committee may be all that fails.
+                Err(Pass::Slow(why) | Pass::Lost(why)) => {
+                    self.unclear = UNCLEAR;
+                    return Err(Pass::Later(why));
+                }
+                Err(other) => return Err(other),
+            };
+            if self.follow(page.epoch.as_deref()).await? {
+                return Ok(());
+            }
+            let (mut events, last) = decoded(page.events, next);
+            if let Some(at) = stands.take() {
+                if events.first().is_none_or(|event| event.id != at.id) {
+                    self.forget_committee(committee).await?;
+                    (cursor, next) = (Seq::ZERO, Seq::ZERO);
+                    continue;
+                }
+                events.remove(0);
+            }
+            pending.extend(events);
+            if !page.has_more {
+                next = next.max(last);
+                break;
+            }
+            if last <= next {
+                return Err(Pass::Later("a page there does not go on".into()));
+            }
+            next = last;
+        }
+        with.settled = self.settled_above(&pending);
+        with.said.clear();
+        with.came.clear();
+        self.hear(with, &pending);
+        let mut late: HashSet<String> = self
+            .late(LATE_ABOVE)
+            .await?
+            .into_iter()
+            .map(|l| l.0)
+            .collect();
+        for event in &pending {
+            let thread = event.thread.unwrap_or(event.seq);
+            let key = format!("{LATE_ABOVE}{committee}:{thread}");
+            if !late.contains(&key) && !self.attempt(&key, None, event, Some(with)).await? {
+                late.insert(key);
+                if self.unclear >= UNCLEAR {
+                    next = event.seq;
                     break;
                 }
             }
-            let settled = self.settled_above(&pending);
-            // One whose word above is not taken keeps the cursor, not the
-            // others: what was brought down is brought down once.
-            let mut all = true;
-            for event in &pending {
-                if self.passed_over(event) {
-                    continue;
-                }
-                if self.waits(event) {
-                    all = false;
-                    continue;
-                }
-                let outcome = self.on_above(&parent, event, &above, &settled).await;
-                all &= self.done(event, outcome)?;
+        }
+        if next != cursor {
+            // First what is only used with the cursor beside it.
+            if let Some(event) = pending.iter().find(|event| event.seq == next) {
+                let at = Stands {
+                    seq: next,
+                    id: event.id.clone(),
+                };
+                self.put(&id_key, &at).await?;
             }
-            if all {
-                if next_cursor != cursor {
-                    self.put(&key, &next_cursor).await?;
-                }
-                for event in &pending {
-                    self.held.remove(&event.id);
-                }
-            }
+            self.put(&key, &next).await?;
         }
         Ok(())
     }
@@ -984,7 +1424,7 @@ impl Worker {
     /// child Senate already gave a final answer (or the parent archived the
     /// thread). On a fresh or wiped local log, older messages in those
     /// threads are already settled and are not brought down again.
-    fn settled_above(&self, events: &[Box<Event>]) -> HashMap<Seq, Seq> {
+    fn settled_above(&self, events: &[Event]) -> HashMap<Seq, Seq> {
         let name = &self.config.name;
         let mut settled = HashMap::new();
         for event in events {
@@ -1007,13 +1447,17 @@ impl Worker {
     }
 
     /// One event above.
-    async fn on_above(
-        &self,
-        parent: &SenatePath,
-        event: &Event,
-        above: &Above,
-        settled: &HashMap<Seq, Seq>,
-    ) -> Result<(), Pass> {
+    async fn on_above(&self, event: &Event, with: &Context) -> Result<(), Pass> {
+        let Context {
+            parent,
+            above,
+            settled,
+            said,
+            came,
+        } = with;
+        if event.thread.is_none() {
+            self.forget_another(event, came).await?;
+        }
         let name = &self.config.name;
         let ours = matches!(&event.from, Address::Child { senate, .. } if senate == name);
         if ours {
@@ -1034,6 +1478,10 @@ impl Worker {
                 && let Some(thread) = event.thread
             {
                 self.mirror_own_answer_down(parent, event, thread).await?;
+            } else if event.kind == Kind::Status
+                && let Some(thread) = event.thread
+            {
+                self.note_wait(event, thread).await?;
             }
             return Ok(());
         }
@@ -1073,6 +1521,10 @@ impl Worker {
                     return Ok(());
                 }
             }
+            // It was refused, whatever would become of it now.
+            if said.contains(&derived(event, "uplink:archived")) {
+                return Ok(());
+            }
             if self.private_here(&committee).await? {
                 // Whoever waits for an answer is told there is none, once
                 // each; a note above in return for a note could go on
@@ -1084,9 +1536,35 @@ impl Worker {
                     "The committee {committee} of {name} takes nothing from the Senate above: \
                      this was not delivered."
                 );
-                return self.not_delivered(event, &committee, thread, body).await;
+                return self.refuse_above(event, &committee, thread, body).await;
             }
             return self.bring_down(parent, event, committee, above).await;
+        }
+        Ok(())
+    }
+
+    /// Drop what is kept about another thread above that had the number of
+    /// `event`, a root there: that log was set back before the cursor got
+    /// past it. A thread can come down from its middle: then what it came
+    /// from stands after `event`, and is in `came`.
+    async fn forget_another(&self, event: &Event, came: &HashSet<EventId>) -> Result<(), Pass> {
+        let key = format!("{UP}{}:{}", event.committee, event.seq);
+        // One the desk forwarded is noted again below.
+        if self.get::<Origin>(&key).await?.is_some() {
+            self.drop_key(&key).await?;
+        }
+        let key = format!("{DOWN}{}:{}", event.committee, event.seq);
+        if let Some(b) = self.get::<Brought>(&key).await?
+            && self
+                .hub
+                .get(&b.committee, b.seq)
+                .await
+                .map_err(|e| Pass::Failed(format!("reading the root {} here: {e}", b.seq)))?
+                .is_none_or(|root| {
+                    root.id != derived(event, "uplink:down") && !came.contains(&root.id)
+                })
+        {
+            self.drop_key(&key).await?;
         }
         Ok(())
     }
@@ -1261,7 +1739,7 @@ impl Worker {
                 here.committee = committee.clone();
                 here.thread = Some(*seq);
                 here.to = vec![recipient.clone()];
-                answered = word.map(|person| (committee.clone(), *seq, recipient.clone(), person));
+                answered = word.map(|person| (committee.clone(), *seq, person));
             }
         }
         let Some(stored) = self.store_here(here, event).await? else {
@@ -1272,15 +1750,15 @@ impl Worker {
                 "The committee {committee} of {} could not take this: it was not delivered.",
                 self.config.name
             );
-            return self.not_delivered(event, &committee, thread, body).await;
+            return self.refuse_above(event, &committee, thread, body).await;
         };
         if self.hub.office().is_some()
             && let Err(error) = self.hub.triage_deterministic_root(&stored).await
         {
             tracing::warn!(%error, "deterministic triage on uplinked event failed");
         }
-        if let Some((committee, seq, seat, person)) = answered {
-            self.resume_below(parent, event, &committee, seq, &seat, &person)
+        if let Some((committee, seq, person)) = answered {
+            self.resume_below(parent, event, &committee, seq, &person)
                 .await?;
         }
         if kept.is_none() {
@@ -1307,31 +1785,47 @@ impl Worker {
             Err(e) => return Err(Pass::Failed(format!("bringing {} down: {e}", event.id))),
         };
         // It may be here from before, in other words (an earlier version's).
-        let mut after = Seq::ZERO;
-        loop {
-            let page = self
-                .hub
-                .read(&committee, after, PAGE)
-                .await
-                .map_err(|e| Pass::Failed(format!("reading {committee}: {e}")))?;
-            let Some(last) = page.last() else { break };
-            after = last.seq;
-            if let Some(stored) = page.into_iter().find(|stored| stored.id == id) {
-                return Ok(Some(stored));
-            }
+        if let Some(stored) = self
+            .find_here(&committee, Seq::ZERO, |e| e.id == id)
+            .await?
+        {
+            return Ok(Some(stored));
         }
         tracing::warn!(id = %event.id, %committee, "what came down is refused here and passed over: {why}");
         Ok(None)
     }
 
-    /// Whether the thread `thread` on `committee` here is parked on a
+    /// The first event on `committee` here after `after` that is `wanted`.
+    async fn find_here(
+        &self,
+        committee: &CommitteeId,
+        mut after: Seq,
+        mut wanted: impl FnMut(&Event) -> bool,
+    ) -> Result<Option<Event>, Pass> {
+        loop {
+            let page = self
+                .hub
+                .read(committee, after, PAGE)
+                .await
+                .map_err(|e| Pass::Failed(format!("reading {committee}: {e}")))?;
+            let Some(last) = page.last() else {
+                return Ok(None);
+            };
+            after = last.seq;
+            if let Some(found) = page.into_iter().find(&mut wanted) {
+                return Ok(Some(found));
+            }
+        }
+    }
+
+    /// The status that parks the thread `thread` on `committee` here on a
     /// person, as of the event `upto`: an escalation is in force.
-    async fn parked_here(
+    async fn waits_here(
         &self,
         committee: &CommitteeId,
         thread: Seq,
         upto: Seq,
-    ) -> Result<bool, Pass> {
+    ) -> Result<Option<Seq>, Pass> {
         let events = self
             .hub
             .thread(committee, thread)
@@ -1341,34 +1835,116 @@ impl Worker {
         for event in events.iter().filter(|e| e.seq <= upto) {
             board.observe(event);
         }
-        Ok(board.get(thread).is_some_and(|t| t.escalation.is_some()))
+        Ok(board
+            .get(thread)
+            .and_then(|t| Some(t.escalation.as_ref()?.seq)))
     }
 
-    /// Append `up` above, and where it is stored there. `Err` when the
-    /// Senate above did not answer (the pass is over) or could not take it
-    /// now; the inner error when it refused.
-    async fn send_up(&self, up: &NewEvent) -> Result<Result<Seq, ApiClientError>, Pass> {
-        match tokio::time::timeout(TIMEOUT, self.above.append(up)).await {
-            Err(_) => Err(Pass::Lost("timed out".into())),
-            Ok(Ok(stored)) => Ok(Ok(stored.event.seq)),
-            Ok(Err(e)) => match lost_or_failed(&e) {
+    /// Our own `status` above, `event` in the thread `thread` there: when
+    /// it parks that on a person, the wait is in force there. Noted when it
+    /// is read, so that a reply that was lost makes no difference; one that
+    /// is over here meanwhile is still to be ended there.
+    async fn note_wait(&self, event: &Event, thread: Seq) -> Result<(), Pass> {
+        let Some(asked) = StatusPayload::of(event).and_then(|s| s.escalated_to) else {
+            return Ok(());
+        };
+        let Address::Child {
+            committee: desk, ..
+        } = &event.from
+        else {
+            return Ok(());
+        };
+        let key = format!("{DOWN}{}:{thread}", event.committee);
+        let brought: Option<Brought> = self.get(&key).await?;
+        let Some((committee, ..)) = brought.and_then(|b| b.recipient) else {
+            return Ok(());
+        };
+        let ours = |e: &Event| derived(e, "uplink:escalate") == event.id;
+        let Some(wait) = self.find_here(&committee, Seq::ZERO, ours).await? else {
+            return Ok(());
+        };
+        let pending = Escalated {
+            above: event.committee.clone(),
+            thread,
+            desk: desk.clone(),
+            seq: wait.seq,
+            at: event.seq,
+            asked,
+            resolve: derived(&wait, "uplink:resolve"),
+        };
+        // Nothing on it may be read here again, so this is said right away.
+        if self.private_here(&committee).await? {
+            let by = Locator::at(self.here(), committee, Address::Speaker);
+            return self.withdraw_above(&pending, &by, None).await;
+        }
+        let root = wait.thread.unwrap_or(wait.seq);
+        let after = self
+            .find_here(&committee, wait.seq, |e| e.thread == Some(root))
+            .await?;
+        if let Some(next) = after
+            && self
+                .waits_here(&committee, root, Seq(u64::MAX))
+                .await?
+                .is_none()
+        {
+            let key = format!("{LATE_HERE}{committee}:{root}");
+            let late: Option<Late> = self.get(&key).await?;
+            let from = late.map_or(next.seq, |late| late.from.min(next.seq));
+            let since = late.map_or_else(chrono::Utc::now, |late| late.since);
+            self.put(&key, &Late { from, since }).await?;
+        }
+        self.put(&format!("{ESCALATED}{committee}:{root}"), &pending)
+            .await
+    }
+
+    /// `asked` of the Senate above about `committee` there; the inner error
+    /// when that Senate itself says no ([`refused`]). Nothing is asked
+    /// about a committee that could not be read in this pass.
+    async fn ask<T>(
+        &self,
+        committee: &CommitteeId,
+        asked: impl Future<Output = Result<T, ApiClientError>>,
+    ) -> Result<Result<T, ApiClientError>, Pass> {
+        if self.unread.contains(committee) {
+            return Err(Pass::Unread(committee.clone()));
+        }
+        match tokio::time::timeout(TIMEOUT, asked).await {
+            Err(_) => Err(Pass::Slow("timed out".into())),
+            Ok(Err(e)) if !refused(&e) => match lost_or_failed(&e) {
                 lost @ Pass::Lost(_) => Err(lost),
-                _ if refused(&e) => Ok(Err(e)),
                 _ => Err(Pass::Later(e.to_string())),
             },
+            Ok(answer) => Ok(answer),
         }
     }
 
+    /// Append `up` above; the inner error when it was refused.
+    async fn send_up(&self, up: &NewEvent) -> Result<Result<(), Why>, Pass> {
+        let answer = self.ask(&up.committee, self.above.append(up)).await?;
+        self.clear.store(true, Ordering::Relaxed);
+        let Err(e) = answer else {
+            return Ok(Ok(()));
+        };
+        tracing::warn!(id = %up.id, committee = %up.committee, "the Senate above does not take this: {e}");
+        let why = match e.status() {
+            Some(413) => Why::TooLarge,
+            _ => Why::Refused,
+        };
+        Ok(Err(why))
+    }
+
     /// Say above that the thread no longer waits on a person: the child's
-    /// own withdrawal of the escalation it passed up, after `cause`. Its
-    /// id is the escalation's, so it is stored there once.
+    /// own withdrawal of the escalation it passed up. Its id is the
+    /// escalation's, so it is stored there once.
     async fn withdraw_above(
         &self,
-        cause: &Event,
         pending: &Escalated,
         by: &Locator,
         reason: Option<String>,
     ) -> Result<(), Pass> {
+        if self.closed_above(&pending.above, pending.thread).await? {
+            return Ok(());
+        }
         let mut status = StatusPayload::new(StatusState::Processing);
         status.withdraw = true;
         status.reason = reason;
@@ -1382,49 +1958,53 @@ impl Worker {
         .with_id(pending.resolve.clone())
         .with_meta(meta::STATUS, status.value())
         .with_meta(meta::ANSWERED_BY, serde_json::Value::String(by.to_string()));
-        if let Err(why) = self.send_up(&up).await? {
-            // Refused above: it will be refused again. Said, and passed over.
-            tracing::warn!(id = %cause.id, "the Senate above refused the withdrawal of an escalation: {why}");
+        if self.send_up(&up).await? == Err(Why::Refused) {
+            // Not a status then (a child that changed its name may write
+            // none in its old threads): whoever was asked can read it.
+            let id = EventId::derived(0, &format!("uplink:resolve-note:{}", pending.resolve));
+            let body = self
+                .config
+                .locale
+                .pick("不再等待答复。", "No longer waiting for an answer.");
+            let mut note = up.with_id(id);
+            note.kind = Kind::Note;
+            note.body = body.to_owned();
+            note.meta.remove(meta::STATUS);
+            self.send_up(&note).await?.ok();
         }
         Ok(())
     }
 
-    /// The person asked above has spoken (`event`, now delivered to `seat`
-    /// in its thread `seq` on `committee` here): the escalation that was
-    /// passed up is over. It is withdrawn here when the person's word did
-    /// not end it by itself (it carries no platform source, or the person
-    /// asked above is not the one named here), and above, where a reply
-    /// relayed by the Speaker's office leaves it in force. Somebody else's
-    /// word, or one said above before the escalation got there, is
-    /// delivered and changes nothing: the thread still waits on whom it
-    /// was passed to.
+    /// The person asked above has spoken (`event`, now delivered to the seat
+    /// in its thread `seq` on `committee` here): the wait they were asked
+    /// about is over. It is ended here when the person's word did not do
+    /// that by itself (it carries no platform source, or the person asked
+    /// above is not the one named here); that it is over is then said
+    /// above like any other end. Somebody else's word, one said before the
+    /// escalation got there, or one about an earlier wait than the thread
+    /// is parked by now, is delivered and changes nothing.
     async fn resume_below(
         &self,
         parent: &SenatePath,
         event: &Event,
         committee: &CommitteeId,
         seq: Seq,
-        seat: &Address,
         person: &Address,
     ) -> Result<(), Pass> {
         let key = format!("{ESCALATED}{committee}:{seq}");
         let Some(pending) = self.get::<Escalated>(&key).await? else {
             return Ok(());
         };
-        if event.seq <= pending.at
+        if !pending.is_answered_by(event)
             || person.as_senator().map(SenatorName::name) != Some(&pending.asked)
+            || self.waits_here(committee, seq, Seq(u64::MAX)).await? != Some(pending.seq)
         {
             return Ok(());
         }
-        if self.parked_here(committee, seq, Seq(u64::MAX)).await? {
-            let mut status = StatusPayload::new(StatusState::Processing);
-            status.withdraw = true;
-            self.status_below(parent, event, committee, seq, &status, "uplink:down-resume")
-                .await?;
-        }
-        let by = Locator::at(self.here(), committee.clone(), seat.clone());
-        self.withdraw_above(event, &pending, &by, None).await?;
-        self.drop_key(&key).await
+        let mut status = StatusPayload::new(StatusState::Processing);
+        status.withdraw = true;
+        self.status_below(parent, event, committee, seq, &status, "uplink:down-resume")
+            .await
     }
 
     /// A `status` here in the thread `seq` on `committee`, written for the
@@ -1509,7 +2089,7 @@ impl Worker {
         let pending = self
             .get::<Escalated>(&key)
             .await?
-            .filter(|p| event.seq > p.at);
+            .filter(|p| p.is_answered_by(event));
         let archived = status.state == StatusState::Archived;
         let asked = pending
             .as_ref()
@@ -1517,11 +2097,15 @@ impl Worker {
         if !archived && !asked {
             return Ok(());
         }
-        let mut here = StatusPayload::new(status.state);
-        here.withdraw = !archived;
-        here.reason = status.reason;
-        self.status_below(parent, event, &committee, seq, &here, "uplink:down")
-            .await?;
+        // One resumed above ends the wait it was about, not a later one.
+        let waits = self.waits_here(&committee, seq, Seq(u64::MAX)).await?;
+        if archived || waits.is_none() || waits == pending.as_ref().map(|p| p.seq) {
+            let mut here = StatusPayload::new(status.state);
+            here.withdraw = !archived;
+            here.reason = status.reason;
+            self.status_below(parent, event, &committee, seq, &here, "uplink:down")
+                .await?;
+        }
         if pending.is_some() {
             // Over above by the status itself: nothing to say back.
             self.drop_key(&key).await?;
@@ -1529,46 +2113,84 @@ impl Worker {
         Ok(())
     }
 
-    /// The root of the thread `thread` above, read again.
-    async fn root_above(
+    /// The first event of the thread `thread` above that is `wanted`, read
+    /// again from its root on, `limit` events a page. `None` only when all
+    /// of it was read: what cannot be read proves nothing.
+    async fn find_above(
         &self,
         committee: &CommitteeId,
         thread: Seq,
+        limit: usize,
+        mut wanted: impl FnMut(&Event) -> bool,
     ) -> Result<Option<Event>, Pass> {
-        let Some(before) = thread.0.checked_sub(1) else {
-            return Ok(None);
-        };
-        let page =
-            match tokio::time::timeout(TIMEOUT, self.above.events(committee, Seq(before), Some(1)))
-                .await
-            {
-                Err(_) => return Err(Pass::Lost("timed out".into())),
-                Ok(Ok(page)) => page,
-                Ok(Err(e)) => {
-                    return match lost_or_failed(&e) {
-                        lost @ Pass::Lost(_) => Err(lost),
-                        _ if refused(&e) => Ok(None),
-                        _ => Err(Pass::Later(e.to_string())),
-                    };
-                }
+        let mut after = Seq(thread.0.saturating_sub(1));
+        loop {
+            let page = self.above.events(committee, after, Some(limit));
+            let page = match self.ask(committee, page).await? {
+                Ok(page) => page,
+                // That log ends before it.
+                Err(e) if e.is_cursor_ahead() => return Ok(None),
+                Err(e) => return Err(Pass::Later(e.to_string())),
             };
-        Ok(page
-            .events
-            .into_iter()
-            .next()
-            .and_then(|raw| match decode_event(raw) {
-                Decoded::Event(root) if root.seq == thread && root.thread.is_none() => Some(*root),
-                _ => None,
-            }))
+            let (events, last) = decoded(page.events, after);
+            let mut of_it = events
+                .into_iter()
+                .filter(|e| e.thread.unwrap_or(e.seq) == thread);
+            if let Some(found) = of_it.find(&mut wanted) {
+                return Ok(Some(found));
+            }
+            if limit == 1 || !page.has_more {
+                return Ok(None);
+            }
+            if last <= after {
+                return Err(Pass::Later("a page there does not go on".into()));
+            }
+            after = last;
+        }
+    }
+
+    /// Whether the thread `thread` above is closed: a status of this Senate
+    /// would open it again.
+    async fn closed_above(&self, committee: &CommitteeId, thread: Seq) -> Result<bool, Pass> {
+        let people = self.known.as_ref().map(|above| above.people.clone());
+        let mut board = TaskBoard::new(people.unwrap_or_default());
+        let fold = |event: &Event| {
+            board.observe(event);
+            false
+        };
+        self.find_above(committee, thread, PAGE, fold).await?;
+        let state = board.get(thread).map(|t| t.state);
+        Ok(state == Some(StatusState::Archived))
+    }
+
+    /// The root of the thread `thread` above, when `root` here came from
+    /// that thread. After that log was reset or set back, another one can
+    /// have its number.
+    async fn asked_above(
+        &self,
+        committee: &CommitteeId,
+        thread: Seq,
+        root: &Event,
+    ) -> Result<Option<Event>, Pass> {
+        let same = |event: &Event| derived(event, "uplink:down") == root.id;
+        let there = self
+            .find_above(committee, thread, 1, |e| e.seq == thread)
+            .await?;
+        if there.as_ref().is_some_and(same) {
+            return Ok(there);
+        }
+        // One can come down from its middle.
+        let found = self.find_above(committee, thread, PAGE, same).await?;
+        Ok(found.map(|found| there.unwrap_or(found)))
     }
 
     /// Whom the Senate above may be asked for `person`, a person here, in
     /// the order tried: the same handle when it has that person; whoever
-    /// asked the thread there; this Senate's owner there. Only people of
+    /// asked the thread there, `root`; this Senate's owner there. Only people of
     /// the Senate above; none when it has none of them.
-    async fn people_to_ask(&self, origin: &Origin, person: &Name) -> Result<Vec<Name>, Pass> {
+    fn people_to_ask(&self, root: &Event, origin: &Origin, person: &Name) -> Vec<Name> {
         let Some(above) = &self.known else {
-            return Ok(Vec::new());
+            return Vec::new();
         };
         let mut found: Vec<Name> = Vec::new();
         let mut add = |name: &Name| {
@@ -1577,13 +2199,8 @@ impl Worker {
             }
         };
         add(person);
-        let root = match origin.locator.committee() {
-            Some(committee) => self.root_above(committee, origin.thread).await?,
-            None => None,
-        };
-        let askers = root
-            .iter()
-            .flat_map(|root| [root.on_behalf_of.as_ref(), Some(&root.from)])
+        let askers = [root.on_behalf_of.as_ref(), Some(&root.from)]
+            .into_iter()
             .flatten()
             .chain([origin.locator.address()]);
         for asker in askers {
@@ -1593,30 +2210,26 @@ impl Worker {
         }
         add(self.config.speaker.name());
         add(&above.person);
-        Ok(found)
+        found
     }
 
-    /// A seat here parked a thread from above on `person`: pass that up as
-    /// the structured `status` it is, naming a person the Senate above
-    /// has. One it refuses for that person (403: not theirs to be asked)
-    /// is tried for the next; when it takes none as a status (a Senate
-    /// from before this answers 400, as does a thread that is no task
-    /// there), `legacy` goes up instead, the note it always was.
-    async fn pass_escalation_up(
+    /// A seat here parked a thread from above on `person`: the structured
+    /// `status` that says so there, for each person the Senate above may
+    /// be asked for, in the order tried (it refuses one that is not theirs
+    /// to be asked).
+    fn escalations(
         &self,
         event: &Event,
-        desk: &CommitteeId,
-        origin: &Origin,
-        person: &Name,
+        people: Vec<Name>,
         reason: Option<&str>,
-        legacy: NewEvent,
-    ) -> Result<(), Pass> {
+        legacy: &NewEvent,
+    ) -> Vec<NewEvent> {
         let text = reason
             .filter(|r| !r.is_empty())
             .unwrap_or_else(|| self.config.locale.pick("请回复。", "Please reply."));
-        for asked in self.people_to_ask(origin, person).await? {
+        let status = |asked: Name| {
             let mut status = StatusPayload::new(StatusState::Suspended);
-            status.escalated_to = Some(asked.clone());
+            status.escalated_to = Some(asked);
             status.reason = Some(text.to_owned());
             let mut up = NewEvent::new(
                 legacy.committee.clone(),
@@ -1624,43 +2237,53 @@ impl Worker {
                 legacy.from.clone(),
                 text,
             )
-            .in_thread(origin.thread)
             .with_id(derived(event, "uplink:escalate"))
             .with_meta(meta::STATUS, status.value());
+            up.thread = legacy.thread;
             for key in [meta::ANSWERED_BY, meta::ACTED_BY] {
                 if let Some(value) = legacy.meta.get(key) {
                     up = up.with_meta(key, value.clone());
                 }
             }
-            match self.send_up(&up).await? {
-                Ok(at) => {
-                    let pending = Escalated {
-                        above: legacy.committee.clone(),
-                        thread: origin.thread,
-                        desk: desk.clone(),
-                        seq: event.seq,
-                        at,
-                        asked,
-                        resolve: derived(event, "uplink:resolve"),
-                    };
-                    // The status is a step of the thread it parks.
-                    let thread = event.thread.unwrap_or(event.seq);
-                    let key = format!("{ESCALATED}{}:{thread}", event.committee);
-                    return self.put(&key, &pending).await;
-                }
-                Err(why) if why.status() == Some(403) => {
-                    tracing::debug!(id = %event.id, %asked, "the Senate above will not ask this person: {why}");
-                }
-                Err(why) => {
-                    tracing::info!(id = %event.id, "the Senate above takes no status for this thread; passing the escalation up as a note: {why}");
-                    break;
-                }
-            }
+            up
+        };
+        people.into_iter().map(status).collect()
+    }
+
+    /// Tell whoever wrote `event` here that it was not delivered above, in
+    /// words of this Senate: its seat; for the desk, the worker that acted
+    /// or the seat it spoke for; else the desk, as a new item.
+    async fn not_delivered(&self, event: &Event, why: Why) -> Result<(), Pass> {
+        let said = |key: &str| event.meta.get(key).and_then(|v| v.as_str());
+        let author = match &event.from {
+            Address::Senator(_) => Some(event.from.clone()),
+            _ => said(meta::ACTED_BY)
+                .and_then(|name| name.parse::<Name>().ok())
+                .map(|name| Address::senior(&name))
+                .or_else(|| {
+                    let seat: Locator = said(meta::ANSWERED_BY)?.parse().ok()?;
+                    let here = seat.senate() == Some(&self.here())
+                        && seat.committee() == Some(&event.committee);
+                    (here && seat.address().as_senator().is_some()).then(|| seat.address().clone())
+                }),
+        };
+        let note = NewEvent::new(
+            event.committee.clone(),
+            Kind::Note,
+            Address::Committee,
+            why.told(event.seq, self.config.locale),
+        )
+        .with_id(derived(event, "uplink:not-delivered"));
+        let thread = event.thread.unwrap_or(event.seq);
+        if let Some(author) = author
+            && let told = note.clone().to(author).in_thread(thread)
+            && self.store_here(told, event).await?.is_some()
+        {
+            return Ok(());
         }
-        if let Err(why) = self.send_up(&legacy).await? {
-            tracing::warn!(id = %event.id, "the Senate above refused the thread update: {why}");
-        }
-        Ok(())
+        self.store_here(note.to(Address::Speaker), event)
+            .await
+            .map(drop)
     }
 
     /// An event here in a thread whose escalation is in force above: when
@@ -1673,17 +2296,28 @@ impl Worker {
         };
         if event.seq <= pending.seq
             || self
-                .parked_here(&event.committee, thread, event.seq)
+                .waits_here(&event.committee, thread, event.seq)
                 .await?
+                .is_some()
         {
             return Ok(());
         }
-        let by = local_author(
+        let mut by = local_author(
             &self.here(),
             &event.committee,
             &event.from,
             event.meta.get(meta::ANSWERED_BY),
         );
+        // The person's word above, brought to the seat that waited.
+        if event.from == Address::Committee
+            && let Some(wait) = self
+                .hub
+                .get(&event.committee, pending.seq)
+                .await
+                .map_err(|e| Pass::Failed(e.to_string()))?
+        {
+            by = Locator::at(self.here(), wait.committee, wait.from);
+        }
         let closed = StatusPayload::of(event).is_some_and(|s| s.state == StatusState::Archived);
         // Closed by the Senate above itself (its person's `archived`,
         // brought down): it knows, and a withdrawal would open it again.
@@ -1702,7 +2336,7 @@ impl Worker {
                 )
                 .to_owned()
         });
-        self.withdraw_above(event, &pending, &by, reason).await?;
+        self.withdraw_above(&pending, &by, reason).await?;
         self.drop_key(&key).await
     }
 
@@ -1724,10 +2358,31 @@ impl Worker {
             .map_err(|e| Pass::Failed(format!("reading who may read {committee}: {e}")))
     }
 
+    /// Whether the committee of `event` was private when it was written,
+    /// public as it may be now.
+    async fn written_in_private(&self, event: &Event) -> Result<bool, Pass> {
+        let mut all = self.privacy.lock().await;
+        let known = all.entry(event.committee.clone()).or_default();
+        if known.read < event.seq {
+            let mut new = Vec::new();
+            let until = |e: &Event| {
+                if let Some(change) = CommitteeVisibility::of(e) {
+                    new.push((e.seq, change.private));
+                }
+                e.seq >= event.seq
+            };
+            self.find_here(&event.committee, known.read, until).await?;
+            known.changes.append(&mut new);
+            known.read = event.seq;
+        }
+        let mut changes = known.changes.iter().rev();
+        let before = changes.find(|(seq, _)| *seq < event.seq);
+        Ok(before.is_some_and(|(_, private)| *private))
+    }
+
     /// Take back above what waits there on a person for `committee` here,
-    /// which is private now (`cause` is what is read on it): an answer
-    /// there would reach nobody. Said by the desk: not who sits on it.
-    async fn leave_waits_above(&self, committee: &CommitteeId, cause: &Event) -> Result<(), Pass> {
+    /// which is private now: an answer there would reach nobody. Said by the desk: not who sits on it.
+    async fn leave_waits_above(&self, committee: &CommitteeId) -> Result<(), Pass> {
         let prefix = format!("{ESCALATED}{committee}:");
         let waits = self
             .hub
@@ -1737,7 +2392,7 @@ impl Worker {
         let by = Locator::at(self.here(), committee.clone(), Address::Speaker);
         for (key, _) in waits {
             if let Some(pending) = self.get::<Escalated>(&key).await? {
-                self.withdraw_above(cause, &pending, &by, None).await?;
+                self.withdraw_above(&pending, &by, None).await?;
                 self.drop_key(&key).await?;
             }
         }
@@ -1756,12 +2411,12 @@ impl Worker {
             "The committee {committee} of {name} is archived and takes no new threads: \
              this was not delivered. Its Speaker can unarchive it (`senate committees unarchive {committee}`)."
         );
-        self.not_delivered(event, committee, thread, body).await
+        self.refuse_above(event, committee, thread, body).await
     }
 
     /// Say `body` to who wrote `event` above, in its thread, from
     /// `committee` here.
-    async fn not_delivered(
+    async fn refuse_above(
         &self,
         event: &Event,
         committee: &CommitteeId,
@@ -1777,10 +2432,8 @@ impl Worker {
         .to(event.from.clone())
         .in_thread(thread)
         .with_id(derived(event, "uplink:archived"));
-        if let Err(why) = self.send_up(&up).await? {
-            tracing::warn!(id = %event.id, "the Senate above refused the notice that this was not delivered: {why}");
-        }
-        Ok(())
+        // Refused: it will be refused again, and nobody waits for it here.
+        self.send_up(&up).await.map(drop)
     }
 
     /// The seat of this Senate on `committee` that `intended` names, if it
@@ -1855,14 +2508,17 @@ impl Worker {
         Ok(())
     }
 
-    /// What is new here.
-    async fn up(&mut self) -> Result<(), Pass> {
+    /// What is new here, to the end of every log. What a late thread says is
+    /// covered by its entry, which is written before the cursor moves.
+    async fn scan(&mut self) -> Result<(), Pass> {
+        let late = self.late(LATE_HERE).await?;
+        let mut late: HashSet<String> = late.into_iter().map(|l| l.0).collect();
         let committees = self
             .hub
             .committees()
             .await
             .map_err(|e| Pass::Failed(e.to_string()))?;
-        'committees: for committee in committees {
+        for committee in committees {
             let key = format!("{CHILD_CURSOR}{committee}");
             let mut cursor: Seq = self.get(&key).await?.unwrap_or(Seq::ZERO);
             loop {
@@ -1873,18 +2529,16 @@ impl Worker {
                     .map_err(|e| Pass::Failed(e.to_string()))?;
                 let full = events.len() == PAGE;
                 for event in events {
-                    // What is said here goes up in order: the rest of the
-                    // committee waits with it, the others do not.
-                    if self.waits(&event) {
-                        continue 'committees;
-                    }
-                    let outcome = self.on_here(&event).await;
-                    if !self.done(&event, outcome)? {
-                        continue 'committees;
+                    let thread = event.thread.unwrap_or(event.seq);
+                    let at = format!("{LATE_HERE}{committee}:{thread}");
+                    if !late.contains(&at) && !self.attempt(&at, None, &event, None).await? {
+                        late.insert(at);
                     }
                     cursor = cursor.max(event.seq);
                     self.put(&key, &cursor).await?;
-                    self.held.remove(&event.id);
+                    if self.unclear >= UNCLEAR {
+                        return Ok(());
+                    }
                 }
                 if !full {
                     break;
@@ -1925,16 +2579,83 @@ impl Worker {
     /// One event here: an answer in a thread that came from above goes up,
     /// as does a seat parking that thread on a person, and the end of that.
     async fn on_here(&self, event: &Event) -> Result<(), Pass> {
+        let private = self.private_here(&event.committee).await?;
+        let ended = match event.thread {
+            _ if private => self.leave_waits_above(&event.committee).await,
+            Some(thread) => self.settle_escalation(event, thread).await,
+            None => Ok(()),
+        };
+        match ended {
+            Err(unclear) if self.gives_up(&unclear) => {
+                tracing::warn!(id = %event.id, "the end of a wait is given up above");
+            }
+            ended => ended?,
+        }
+        let archived = self.archived_notice(event).await?;
+        let notice = archived.as_ref().unwrap_or(event);
+        let roster = self.hub.roster_now();
+        let approval = notice
+            .meta
+            .get(meta::APPROVAL_WAIT)
+            .filter(|_| notice.is_hosted_approval(&roster.people()));
+        match self.say(event, private, archived.as_ref(), approval).await {
+            Err(unclear) if self.gives_up(&unclear) => match approval {
+                // Nobody's message: it is answered here.
+                Some(_) => Ok(()),
+                None => self.not_delivered(event, Why::Unclear).await,
+            },
+            said => said,
+        }
+    }
+
+    /// Whether what came to `pass` is given up: it was the last try, and
+    /// the Senate above was asked.
+    fn gives_up(&self, pass: &Pass) -> bool {
+        self.last_try
+            && match pass {
+                Pass::Later(_) | Pass::Slow(_) | Pass::Lost(_) => true,
+                Pass::Unread(committee) => self.failed_now(committee),
+                Pass::Failed(_) => false,
+            }
+    }
+
+    /// The notice of a hosted session's permission prompt that `event`
+    /// archives.
+    async fn archived_notice(&self, event: &Event) -> Result<Option<Event>, Pass> {
+        // An archive names the notice by seq and stable ID. Follow the notice's
+        // original link even if this worker has since started another task.
+        if let Some(id) = event
+            .meta
+            .get(meta::HOSTED_APPROVAL)
+            .and_then(|v| v.as_str())
+            && let Some(seq) = event.thread
+            && StatusPayload::of(event).is_some_and(|s| s.state == StatusState::Archived)
+        {
+            let notice = self.hub.get(&event.committee, seq).await;
+            let notice = notice.map_err(|e| Pass::Failed(e.to_string()))?;
+            return Ok(notice.filter(|notice| {
+                notice.id.to_string() == id
+                    && (notice.from == event.from || event.from == Address::Speaker)
+            }));
+        }
+        Ok(None)
+    }
+
+    /// Say above what `event` here has to say there, if anything. With
+    /// `approval` that is about a permission prompt, whose end is `event`
+    /// when it archives the notice, `archived`.
+    async fn say(
+        &self,
+        event: &Event,
+        private: bool,
+        archived: Option<&Event>,
+        approval: Option<&serde_json::Value>,
+    ) -> Result<(), Pass> {
         let Some(parent) = self.parent() else {
             return Ok(());
         };
-        if self.private_here(&event.committee).await? {
-            return self.leave_waits_above(&event.committee, event).await;
-        }
-        if let Some(thread) = event.thread {
-            self.settle_escalation(event, thread).await?;
-        }
-        if event.thread.is_none()
+        if !private
+            && event.thread.is_none()
             && event.from == Address::Speaker
             && event.source.is_some()
             && let Some(local) = Origin::of(event)
@@ -1950,33 +2671,8 @@ impl Worker {
             self.link_recipient(&incoming, event, event.seq, seat)
                 .await?;
         }
-        // An archive names the notice by seq and stable ID. Follow the notice's
-        // original link even if this worker has since started another task.
-        let archived = if let Some(id) = event
-            .meta
-            .get(meta::HOSTED_APPROVAL)
-            .and_then(|v| v.as_str())
-            && let Some(seq) = event.thread
-            && senate_core::StatusPayload::of(event)
-                .is_some_and(|s| s.state == senate_core::StatusState::Archived)
-        {
-            self.hub
-                .get(&event.committee, seq)
-                .await
-                .map_err(|e| Pass::Failed(e.to_string()))?
-                .filter(|notice| {
-                    notice.id.to_string() == id
-                        && (notice.from == event.from || event.from == Address::Speaker)
-                })
-        } else {
-            None
-        };
-        let notice = archived.as_ref().unwrap_or(event);
+        let notice = archived.unwrap_or(event);
         let roster = self.hub.roster_now();
-        let approval = notice
-            .meta
-            .get(meta::APPROVAL_WAIT)
-            .filter(|_| notice.is_hosted_approval(&roster.people()));
         // A seat parking the thread on a person is passed up as that; a
         // hosted session's permission prompt never is (it stays a note),
         // and a plain question to a person goes up as the note it was.
@@ -2056,14 +2752,11 @@ impl Worker {
         if from_above(meta::ANSWERED_BY) {
             return Ok(());
         }
-        // Nor is anything the uplink itself brought down (it carries where
-        // it started above): an answer given above in this Senate's name
-        // while it was offline lands in the desk's thread as an answer,
-        // and is not this Senate's to say again.
-        let brought = Origin::of(event)
-            .and_then(|origin| origin.locator.senate().cloned())
-            .is_some_and(|senate| !self.here().ends_with(&senate));
-        if brought {
+        // Nor is anything the uplink itself brought down (from `committee`,
+        // it carries where it started above): an answer given above in this
+        // Senate's name while it was offline lands in the desk's thread as
+        // an answer, and is not this Senate's to say again.
+        if event.from == Address::Committee && event.meta.contains_key(meta::ORIGIN) {
             return Ok(());
         }
         let Some(mut root) = self
@@ -2128,6 +2821,47 @@ impl Worker {
         let Some(asked_on) = origin.locator.committee().cloned() else {
             return Ok(());
         };
+        // A wait that is over by now is not said to have begun.
+        let thread = event.thread.unwrap_or(event.seq);
+        if escalated
+            && self
+                .waits_here(&event.committee, thread, Seq(u64::MAX))
+                .await?
+                != Some(event.seq)
+        {
+            return Ok(());
+        }
+        // Its author was told already, before a stop.
+        let told = derived(event, "uplink:not-delivered");
+        if self
+            .find_here(&event.committee, event.seq, |e| e.id == told)
+            .await?
+            .is_some()
+        {
+            return Ok(());
+        }
+        // What stands there from a try whose reply was lost was delivered.
+        let ids = ["uplink:up", "uplink:escalate"].map(|what| derived(event, what));
+        let stands = async || {
+            let ours = |e: &Event| ids.contains(&e.id);
+            let found = self.find_above(&asked_on, origin.thread, PAGE, ours);
+            found.await.map(|found| found.is_some())
+        };
+        let undelivered = async |why| {
+            if approval.is_some() || stands().await? {
+                return Ok(());
+            }
+            self.not_delivered(event, why).await
+        };
+        if private || self.written_in_private(event).await? {
+            return undelivered(Why::Private).await;
+        }
+        let Some(asked) = self.asked_above(&asked_on, origin.thread, &root).await? else {
+            return undelivered(Why::Gone).await;
+        };
+        if escalated && self.closed_above(&asked_on, origin.thread).await? {
+            return undelivered(Why::Closed).await;
+        }
         let answered_by = local_author(
             &self.here(),
             &event.committee,
@@ -2142,7 +2876,7 @@ impl Worker {
         )
         .to(origin.locator.address().clone())
         .in_thread(origin.thread)
-        .with_id(match &archived {
+        .with_id(match archived {
             Some(notice) => derived(notice, "uplink:approval-ended"),
             None => derived(event, "uplink:up"),
         })
@@ -2157,6 +2891,7 @@ impl Worker {
             up = up.with_meta(meta::ACTED_BY, acted_by.clone());
         }
         up.refs = event.refs.clone();
+        let mut tries = Vec::new();
         if let Some((person, reason)) = question {
             if !self
                 .link_recipient(&root, event, root_seq, &event.from)
@@ -2166,23 +2901,36 @@ impl Worker {
             }
             up = up.with_meta(meta::RELAY_ASKED_PERSON, serde_json::json!(person));
             if escalated {
-                return self
-                    .pass_escalation_up(
-                        event,
-                        &root.committee,
-                        &origin,
-                        &person,
-                        reason.as_deref(),
-                        up,
-                    )
-                    .await;
+                let people = self.people_to_ask(&asked, &origin, &person);
+                tries = self.escalations(event, people, reason.as_deref(), &up);
             }
         }
-        if let Err(why) = self.send_up(&up).await? {
-            // Refused above: it will be refused again. Said, and passed over.
-            tracing::warn!(id = %event.id, "the Senate above refused the thread update: {why}");
+        // A Senate from before this takes no such status, nor does a thread
+        // that is no task there: then the note it always was.
+        tries.push(up);
+        let mut why = Why::Refused;
+        for up in &tries {
+            match self.send_up(up).await {
+                Ok(Ok(())) => return Ok(()),
+                Ok(Err(refused)) => why = refused,
+                Err(unclear) if !self.last_try => return Err(unclear),
+                Err(unclear) => {
+                    return if stands().await? {
+                        Ok(())
+                    } else {
+                        Err(unclear)
+                    };
+                }
+            }
+            // It may stand there from an earlier try whose reply was lost.
+            if approval.is_none() && stands().await? {
+                return Ok(());
+            }
         }
-        Ok(())
+        match approval {
+            Some(_) => Ok(()),
+            None => self.not_delivered(event, why).await,
+        }
     }
 }
 
@@ -2214,14 +2962,102 @@ fn lost_or_failed(e: &ApiClientError) -> Pass {
     }
 }
 
-/// Whether the answer to a write is no and would be no again: a client
-/// error, but for the ones that ask to try again. A proxy's own client
-/// error counts as well (a body it finds too large, say), unlike in
-/// [`ApiClientError::definitive_rejection`]: what follows the event must
-/// not wait on one that will not pass.
+/// Whether the answer is no and would be no again: the Senate above says so
+/// itself, or anyone that the body is too large. What a proxy before it
+/// says (a 404 while that Senate is being replaced, say) ends nothing.
 fn refused(e: &ApiClientError) -> bool {
-    matches!(e, ApiClientError::Api { status, .. }
-        if (400..500).contains(status) && !matches!(status, 401 | 408 | 421 | 425 | 429))
+    e.status() == Some(413) || (e.definitive_rejection() && e.status() != Some(401))
+}
+
+/// Why something said here was not delivered above.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Why {
+    Private,
+    Gone,
+    Closed,
+    TooLarge,
+    Refused,
+    Unclear,
+}
+
+impl Why {
+    /// What the author of the event `seq` here is told: never in the words
+    /// of the Senate above, which would speak as this one.
+    fn told(self, seq: Seq, locale: Locale) -> String {
+        let why = match self {
+            Self::Private => locale.pick(
+                "私密委员会里说的话不外传",
+                "what is said on a private committee stays there",
+            ),
+            Self::Gone => locale.pick(
+                "上级已没有这个线程",
+                "that Senate no longer has this thread",
+            ),
+            Self::Closed => locale.pick("该线程在上级已关闭", "the thread is closed there"),
+            Self::TooLarge => locale.pick("内容过大", "it is too large"),
+            Self::Refused => locale.pick("上级拒绝接收", "that Senate refused it"),
+            // It may be there after all: not said otherwise.
+            Self::Unclear => {
+                return match locale {
+                    Locale::Zh => format!(
+                        "无法确认 seq {seq} 是否已送达上级 Senate：一天内没有得到明确答复。"
+                    ),
+                    Locale::En => format!(
+                        "Whether seq {seq} got to the Senate above could not be confirmed: \
+                         there was no clear answer for a day."
+                    ),
+                };
+            }
+        };
+        match locale {
+            Locale::Zh => format!("seq {seq} 未送达上级 Senate（not delivered）：{why}。"),
+            Locale::En => format!("Seq {seq} was not delivered to the Senate above: {why}."),
+        }
+    }
+}
+
+/// `text` of the Senate above, or of a proxy, as it may be shown: the start
+/// of its first line, without control characters.
+fn one_line(text: &str) -> String {
+    let line = text.lines().next().unwrap_or_default();
+    line.chars().filter(|c| !c.is_control()).take(120).collect()
+}
+
+/// The side, committee and thread of a late thread's registry key; true for
+/// one above.
+fn place(key: &str) -> Option<(bool, CommitteeId, Seq)> {
+    let (above, rest) = match key.strip_prefix(LATE_ABOVE) {
+        Some(rest) => (true, rest),
+        None => (false, key.strip_prefix(LATE_HERE)?),
+    };
+    let (committee, thread) = rest.rsplit_once(':')?;
+    Some((
+        above,
+        CommitteeId::new(committee).ok()?,
+        Seq(thread.parse().ok()?),
+    ))
+}
+
+/// The events of a page read after `after` that this build can read, and
+/// the last seq in it.
+fn decoded(page: Vec<serde_json::Value>, after: Seq) -> (Vec<Event>, Seq) {
+    let mut last = after;
+    let mut events = Vec::new();
+    for raw in page {
+        let seq = match decode_event(raw) {
+            Decoded::Event(event) => {
+                let seq = event.seq;
+                events.push(*event);
+                seq
+            }
+            Decoded::Undecodable { seq, error } => {
+                tracing::debug!("an event above this build cannot read: {error}");
+                seq.unwrap_or(last)
+            }
+        };
+        last = last.max(seq);
+    }
+    (events, last)
 }
 
 /// The id of what `event` becomes on the other side: derived, so crossing
@@ -2258,6 +3094,7 @@ mod attribution_tests {
             people: People::new(["alice".parse().unwrap(), "bob".parse().unwrap()]),
             built_in: Some("clerk".parse().unwrap()),
             person: "alice".parse().unwrap(),
+            archived: Vec::new(),
         };
         let committee = CommitteeId::new("desk").unwrap();
         let alice: Address = "senator::alice".parse().unwrap();
@@ -2401,28 +3238,10 @@ mod health_tests {
     use super::*;
     use chrono::{TimeZone as _, Utc};
 
-    /// An event the Senate above cannot take is tried less and less often,
-    /// and passed over after a day, so that what follows it is not kept
-    /// for good.
+    /// Only what a Senate says itself ends a try, or anyone that the body
+    /// is too large.
     #[test]
-    fn an_event_that_is_never_taken_is_tried_less_often_and_only_for_a_day() {
-        let start = Instant::now();
-        let mut held = Held::after(None, start, POLL).unwrap();
-        assert_eq!(held.next, start + POLL);
-        let mut tries = 1;
-        while let Some(again) = Held::after(Some(held), held.next, POLL) {
-            assert!(again.wait >= held.wait && again.wait <= MAX_BACKOFF);
-            assert_eq!(again.since, start);
-            held = again;
-            tries += 1;
-        }
-        assert_eq!(held.wait, MAX_BACKOFF);
-        assert!(held.next >= start + HOLD && held.next < start + HOLD + MAX_BACKOFF);
-        assert!(tries > 10);
-    }
-
-    #[test]
-    fn only_a_client_error_that_does_not_ask_to_try_again_is_a_refusal() {
+    fn a_refusal_is_the_senates_own_no_or_a_body_too_large() {
         let answer = |status: u16, code: &str| ApiClientError::Api {
             status,
             code: code.into(),
@@ -2430,13 +3249,24 @@ mod health_tests {
             epoch: None,
             candidates: Vec::new(),
         };
-        for status in [400, 403, 404, 409, 413] {
+        for status in [400, 403, 404, 409] {
             assert!(refused(&answer(status, "invalid")), "{status}");
-            assert!(refused(&answer(status, "http")), "{status}");
+            assert!(!refused(&answer(status, "http")), "{status}");
         }
+        assert!(refused(&answer(413, "http")));
         for status in [401, 408, 421, 425, 429, 500, 502, 503, 504] {
             assert!(!refused(&answer(status, "unavailable")), "{status}");
         }
+    }
+
+    #[test]
+    fn a_late_thread_is_read_back_from_its_key() {
+        let desk = CommitteeId::new("desk").unwrap();
+        for (side, above) in [(LATE_HERE, false), (LATE_ABOVE, true)] {
+            let key = format!("{side}{desk}:12");
+            assert_eq!(place(&key), Some((above, desk.clone(), Seq(12))));
+        }
+        assert_eq!(place("uplink:late:here:desk"), None);
     }
 
     fn status() -> UplinkStatus {
@@ -2495,6 +3325,12 @@ mod health_tests {
             consecutive_failures: 3,
             pending_events: 7,
             oldest_pending_at: Some(at),
+            late: vec![LateThread {
+                thread: "desk:12".into(),
+                above: false,
+                since: at,
+                reason: Some("not now".into()),
+            }],
         };
         UplinkRecord {
             status: &status,
@@ -2509,6 +3345,371 @@ mod health_tests {
             serde_json::from_str::<UplinkHealth>(&plain).unwrap(),
             UplinkHealth::default()
         );
+    }
+
+    /// What a Senate above gives no clear answer about for a day is given
+    /// up, after enough tries since the link was up, and its author told
+    /// once; what stands there after all is not. A restart does not start
+    /// the day again.
+    #[tokio::test]
+    async fn what_gets_no_clear_answer_for_a_day_is_given_up() {
+        use axum::http::StatusCode;
+        use senate_core::{Principal, RosterConfig};
+        use senate_server::{Server, ServerConfig, TokenConfig};
+        let alice: Name = "alice".parse().unwrap();
+        let roster = RosterConfig {
+            speaker: None,
+            secretaries: Default::default(),
+            execution_proxies: Default::default(),
+            principals: vec![Principal::new(alice.clone())],
+            agents: Vec::new(),
+        };
+        let mut config = ServerConfig::new(roster, vec![TokenConfig::with_token(alice, "t")]);
+        config.name = Some("studio".parse().unwrap());
+        config.parent = Some("/acme".parse().unwrap());
+        let store: Arc<dyn LogStore> = Arc::new(senate_log::MemoryStore::new());
+        let running = Server::builder(config, store)
+            .with_administration(sins::Administration::ServicesAndGovernance)
+            .start()
+            .await
+            .unwrap();
+        let hub = running.admin().unwrap().clone();
+        let desk = CommitteeId::new("desk").unwrap();
+        let office = Address::child("studio".parse().unwrap(), desk.clone());
+
+        // The thread above, and a Senate there that never says yes or no.
+        let asked = NewEvent::new(
+            desk.clone(),
+            Kind::Question,
+            "senator::bob".parse().unwrap(),
+            "well?",
+        )
+        .to(office.clone())
+        .into_event(Seq(1), Utc::now());
+        let log = Arc::new(std::sync::Mutex::new(vec![asked.clone()]));
+        let shown = log.clone();
+        let tried = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let posted = tried.clone();
+        let no = |status: StatusCode| {
+            let no = serde_json::json!({"code": "not_found", "message": "no"});
+            axum::routing::get(move || async move { (status, axum::Json(no)) })
+        };
+        let app =
+            axum::Router::new()
+                .route("/v1/committees/cut/events", no(StatusCode::UNAUTHORIZED))
+                .route(
+                    "/v1/committees/stuck/events",
+                    no(StatusCode::SERVICE_UNAVAILABLE),
+                )
+                .route(
+                    "/v1/committees/desk/events",
+                    axum::routing::get(move || {
+                        let events = shown.lock().unwrap().clone();
+                        async move {
+                            axum::Json(serde_json::json!({"events": events, "has_more": false}))
+                        }
+                    })
+                    .post(move || {
+                        posted.fetch_add(1, Ordering::Relaxed);
+                        async { StatusCode::BAD_GATEWAY }
+                    }),
+                );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let started = || {
+            Worker::new(
+                hub.clone(),
+                ApiClient::new(&url, "t").unwrap(),
+                UplinkConfig {
+                    url: url.clone(),
+                    token: "t".into(),
+                    name: "studio".parse().unwrap(),
+                    speaker: "alice".parse().unwrap(),
+                    parent: Some("/acme".parse().unwrap()),
+                    dir: std::path::PathBuf::new(),
+                    poll: Duration::ZERO,
+                    locale: Locale::En,
+                },
+            )
+        };
+
+        let origin = Origin {
+            locator: "/acme::desk::senator::bob".parse().unwrap(),
+            thread: asked.seq,
+        };
+        let root = NewEvent::new(desk.clone(), Kind::Question, Address::Committee, "well?")
+            .to(Address::Speaker)
+            .with_id(derived(&asked, "uplink:down"))
+            .with_meta(meta::ORIGIN, origin.value());
+        let root = hub.append(root).await.unwrap().event;
+        let answer = async |body: &str| {
+            let claude = "senator::claude".parse().unwrap();
+            let said = NewEvent::new(desk.clone(), Kind::Answer, claude, body);
+            hub.append(said.in_thread(root.seq)).await.unwrap().event
+        };
+        let notes = async || {
+            let thread = hub.thread(&desk, root.seq).await.unwrap().into_iter();
+            thread.filter(|e| e.kind == Kind::Note).collect::<Vec<_>>()
+        };
+        let key = format!("{LATE_HERE}desk:{}", root.seq);
+        let hours_ago = async |worker: &Worker, hours| {
+            let late: Late = worker.get(&key).await.ok().flatten().unwrap();
+            let since = Utc::now() - chrono::Duration::hours(hours);
+            worker
+                .put(&key, &Late { since, ..late })
+                .await
+                .ok()
+                .unwrap();
+        };
+        let due = |worker: &mut Worker| {
+            worker.unclear = 0;
+            worker
+                .tries
+                .values_mut()
+                .for_each(|t| t.wait = Duration::ZERO);
+        };
+
+        let first = answer("first").await;
+        let mut worker = started();
+        worker.scan().await.ok().unwrap();
+        // Long tried, but not for a day.
+        hours_ago(&worker, 23).await;
+        for _ in 0..12 {
+            due(&mut worker);
+            worker.retry().await.ok().unwrap();
+        }
+        assert!(notes().await.is_empty());
+        // For a day, but hardly tried since the start.
+        hours_ago(&worker, 25).await;
+        let mut worker = started();
+        for _ in 0..ENOUGH {
+            due(&mut worker);
+            worker.retry().await.ok().unwrap();
+            assert!(notes().await.is_empty());
+        }
+        // What stands there after all was delivered, whoever lost the reply.
+        let second = answer("second").await;
+        let stands = NewEvent::new(desk.clone(), Kind::Answer, office, "second")
+            .in_thread(asked.seq)
+            .with_id(derived(&second, "uplink:up"))
+            .into_event(Seq(2), Utc::now());
+        log.lock().unwrap().push(stands);
+        worker.scan().await.ok().unwrap();
+        due(&mut worker);
+        worker.retry().await.ok().unwrap();
+        let told = notes().await;
+        assert_eq!(told.len(), 1);
+        assert_eq!(told[0].to, std::slice::from_ref(&first.from));
+        let unsure = format!("Whether seq {} got to the Senate above", first.seq);
+        assert!(told[0].body.starts_with(&unsure), "{}", told[0].body);
+        assert!(worker.late(LATE).await.ok().unwrap().is_empty());
+        // Stopped before the entry was gone, it tells nobody again.
+        let (from, since) = (first.seq, Utc::now());
+        worker.put(&key, &Late { from, since }).await.ok().unwrap();
+        worker.retry().await.ok().unwrap();
+        assert_eq!(notes().await.len(), 1);
+        let late: Late = worker.get(&key).await.ok().flatten().unwrap();
+        assert_eq!(late.from, second.seq);
+        worker.drop_key(&key).await.ok().unwrap();
+
+        // What waits above stays, however long it cannot be read; while the
+        // Senate above shows no such committee, nothing is asked. One that
+        // cannot be read holds up no other, though it looks like a lost link.
+        let above = Above {
+            people: hub.roster_now().people(),
+            built_in: None,
+            person: "alice".parse().unwrap(),
+            archived: Vec::new(),
+        };
+        worker.known = Some(above.clone());
+        worker.shared = ["cut", "desk", "stuck"]
+            .map(|id| CommitteeId::new(id).unwrap())
+            .into();
+        let since = Utc::now() - chrono::Duration::hours(25);
+        let waiting = ["cut", "gone", "stuck"].map(|id| format!("{LATE_ABOVE}{id}:1"));
+        for key in &waiting {
+            let late = Late {
+                from: Seq(1),
+                since,
+            };
+            worker.put(key, &late).await.ok().unwrap();
+        }
+        for _ in 0..=2 * ENOUGH {
+            due(&mut worker);
+            worker.retry().await.ok().unwrap();
+        }
+        assert_eq!(worker.late(LATE).await.ok().unwrap().len(), 3);
+        let asked = |key: &String| worker.tries.get(key).map_or(0, |t| t.failed);
+        let asked = waiting.each_ref().map(asked);
+        assert!(asked[0] >= ENOUGH && asked[2] >= ENOUGH, "{asked:?}");
+        assert_eq!(asked[1], 0);
+        for key in &waiting {
+            worker.drop_key(key).await.ok().unwrap();
+        }
+
+        // A committee above that itself fails for a day ends it too; one
+        // that is only not read yet does not.
+        let third = answer("third").await;
+        worker.unclear = 0;
+        worker.scan().await.ok().unwrap();
+        hours_ago(&worker, 25).await;
+        worker.unread.insert(desk.clone());
+        for _ in 0..=ENOUGH {
+            due(&mut worker);
+            worker.retry().await.ok().unwrap();
+        }
+        assert_eq!(notes().await.len(), 1);
+        // Nor does one that failed in an earlier pass and was passed over.
+        worker.failing.insert(desk.clone(), Instant::now());
+        worker.began = Instant::now() + Duration::from_secs(60);
+        for _ in 0..=ENOUGH {
+            due(&mut worker);
+            worker.retry().await.ok().unwrap();
+        }
+        assert_eq!(notes().await.len(), 1);
+        worker.failing.insert(desk.clone(), worker.began);
+        for _ in 0..=ENOUGH {
+            due(&mut worker);
+            worker.retry().await.ok().unwrap();
+        }
+        let told = notes().await;
+        assert_eq!(told.len(), 2);
+        let unsure = format!("Whether seq {} got to the Senate above", third.seq);
+        assert!(told[1].body.starts_with(&unsure), "{}", told[1].body);
+        worker.unread.clear();
+        worker.failing.clear();
+        assert!(worker.late(LATE).await.ok().unwrap().is_empty());
+
+        // Three in a row with no clear answer are enough for one pass.
+        for n in 0..5 {
+            let asked = NewEvent::new(
+                desk.clone(),
+                Kind::Question,
+                "senator::bob".parse().unwrap(),
+                format!("{n}?"),
+            )
+            .into_event(Seq(3 + n), Utc::now());
+            let origin = Origin {
+                thread: asked.seq,
+                ..origin.clone()
+            };
+            let root = NewEvent::new(desk.clone(), Kind::Question, Address::Committee, "?")
+                .to(Address::Speaker)
+                .with_id(derived(&asked, "uplink:down"))
+                .with_meta(meta::ORIGIN, origin.value());
+            log.lock().unwrap().push(asked);
+            let root = hub.append(root).await.unwrap().event;
+            let said = NewEvent::new(desk.clone(), Kind::Answer, Address::Speaker, "!");
+            hub.append(said.in_thread(root.seq)).await.unwrap();
+        }
+        for _ in 0..2 {
+            let before = tried.load(Ordering::Relaxed);
+            worker.unclear = 0;
+            worker.scan().await.ok().unwrap();
+            assert!(tried.load(Ordering::Relaxed) - before <= 3);
+        }
+        assert_eq!(worker.late(LATE).await.ok().unwrap().len(), 5);
+        due(&mut worker);
+        let before = tried.load(Ordering::Relaxed);
+        worker.retry().await.ok().unwrap();
+        assert_eq!(tried.load(Ordering::Relaxed) - before, 3);
+
+        // One that came down from its middle is still known when it is read
+        // again from its root, though it was closed above meanwhile.
+        let bob: Address = "senator::bob".parse().unwrap();
+        let said = |seq, event: NewEvent| event.into_event(Seq(seq), Utc::now());
+        let root = NewEvent::new(desk.clone(), Kind::Question, bob.clone(), "among us?");
+        let middle = NewEvent::new(desk.clone(), Kind::Question, bob, "and you?")
+            .to(Address::child("studio".parse().unwrap(), desk.clone()))
+            .in_thread(Seq(20));
+        *log.lock().unwrap() = vec![said(20, root), said(21, middle)];
+        let parent: SenatePath = "/acme".parse().unwrap();
+        let mut with = Context::new(parent, above);
+        worker.unclear = 0;
+        worker.read_above(&desk, &mut with).await.ok().unwrap();
+        let link = format!("{DOWN}desk:20");
+        let brought: Brought = worker.get(&link).await.ok().flatten().unwrap();
+        let cursor = format!("{CURSOR}desk");
+        assert_eq!(worker.get(&cursor).await.ok().flatten(), Some(Seq(21)));
+        worker.put(&cursor, &Seq(19)).await.ok().unwrap();
+        let person = "senator::alice".parse().unwrap();
+        let closed = NewEvent::new(desk.clone(), Kind::Status, person, "")
+            .in_thread(Seq(20))
+            .with_meta(
+                meta::STATUS,
+                StatusPayload::new(StatusState::Archived).value(),
+            );
+        log.lock().unwrap().push(said(22, closed));
+        worker.read_above(&desk, &mut with).await.ok().unwrap();
+        let again: Option<Brought> = worker.get(&link).await.ok().flatten();
+        assert_eq!(again.map(|b| b.seq), Some(brought.seq));
+        // The end of a wait does not open a closed thread there.
+        let asked = NewEvent::new(
+            desk.clone(),
+            Kind::Request,
+            "senator::bob".parse().unwrap(),
+            "review it",
+        )
+        .to(Address::child("studio".parse().unwrap(), desk.clone()));
+        let closed = NewEvent::new(
+            desk.clone(),
+            Kind::Status,
+            "senator::alice".parse().unwrap(),
+            "",
+        )
+        .in_thread(Seq(30))
+        .with_meta(
+            meta::STATUS,
+            StatusPayload::new(StatusState::Archived).value(),
+        );
+        *log.lock().unwrap() = vec![said(30, asked), said(31, closed)];
+        let pending = Escalated {
+            above: desk.clone(),
+            thread: Seq(30),
+            desk: desk.clone(),
+            seq: Seq(1),
+            at: Seq(30),
+            asked: "alice".parse().unwrap(),
+            resolve: EventId::derived(0, "resolve"),
+        };
+        let by = Locator::at(worker.here(), desk.clone(), Address::Speaker);
+        let before = tried.load(Ordering::Relaxed);
+        let ended = worker.withdraw_above(&pending, &by, None).await;
+        assert!(ended.is_ok());
+        assert_eq!(tried.load(Ordering::Relaxed), before);
+        // Another thread of that number, in a log that was set back, is not.
+        let other = "senator::bob".parse().unwrap();
+        let other = NewEvent::new(desk.clone(), Kind::Question, other, "lunch?");
+        *log.lock().unwrap() = vec![said(20, other)];
+        worker.put(&cursor, &Seq(19)).await.ok().unwrap();
+        worker.read_above(&desk, &mut with).await.ok().unwrap();
+        let again: Option<Brought> = worker.get(&link).await.ok().flatten();
+        assert!(again.is_none());
+
+        // What was private when it was said is private, though a later one,
+        // said in public, was asked about first.
+        let alice: Name = "alice".parse().unwrap();
+        let turns = async |private: bool, id: &str| {
+            let change = CommitteeVisibility {
+                private,
+                owner: Some(alice.clone()),
+                members: Vec::new(),
+                by: alice.clone(),
+            };
+            let change = change.event(desk.clone(), EventId::derived(0, id), String::new());
+            hub.append(change).await.unwrap();
+        };
+        let before = answer("before").await;
+        turns(true, "private").await;
+        let during = answer("during").await;
+        turns(false, "public").await;
+        let after = answer("after").await;
+        for (said, private) in [(after, false), (during, true), (before, false)] {
+            let was = worker.written_in_private(&said).await;
+            assert_eq!(was.ok(), Some(private), "{}", said.body);
+        }
+        running.shutdown().await.unwrap();
     }
 
     /// What lies past `uplink:child-cursor:<committee>` is counted, up to

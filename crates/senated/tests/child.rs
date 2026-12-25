@@ -22,10 +22,15 @@ use senated::{Assembly, HostedSenate, Machine, Senated, SenatedConfig};
 
 /// The Senate above: `acme`, alice and bob its people, no built-in session.
 async fn acme() -> senated::Senated {
-    let config = SenatedConfig::from_toml_str(
+    acme_in("memory:").await
+}
+
+/// The same, with its log in `database`.
+async fn acme_in(database: &str) -> senated::Senated {
+    let config = SenatedConfig::from_toml_str(&format!(
         r#"
 listen = "127.0.0.1:0"
-database_url = "memory:"
+database_url = '{database}'
 name = "acme"
 
 [roster]
@@ -44,8 +49,8 @@ token = "tok-alice"
 [[tokens]]
 person = "bob"
 token = "tok-bob"
-"#,
-    )
+"#
+    ))
     .unwrap();
     Assembly::new(config)
         .without_speaker()
@@ -382,12 +387,10 @@ async fn a_machine_under_a_parent_hosts_its_senate_and_registers_it_there() {
         let committee = CommitteeId::new("demo").unwrap();
         let asked = above
             .admin
-            .append(NewEvent::new(
-                committee.clone(),
-                Kind::Request,
-                Address::Speaker,
-                "check",
-            ))
+            .append(
+                NewEvent::new(committee.clone(), Kind::Request, Address::Speaker, "check")
+                    .to("alice-desk::demo::speaker".parse().unwrap()),
+            )
             .await
             .unwrap()
             .event;
@@ -396,22 +399,7 @@ async fn a_machine_under_a_parent_hosts_its_senate_and_registers_it_there() {
             locator: "/acme::demo::speaker".parse().unwrap(),
             thread: asked.seq,
         };
-        let local = top
-            .daemon
-            .admin
-            .append(
-                NewEvent::new(
-                    committee.clone(),
-                    Kind::Request,
-                    Address::Committee,
-                    "check",
-                )
-                .to(Address::senator(&worker))
-                .with_meta(meta::ORIGIN, origin.value()),
-            )
-            .await
-            .unwrap()
-            .event;
+        let local = arrives(top.daemon.admin.as_ref(), &committee, "check").await;
         let client = top.local_api().unwrap();
         let forwarded = client
             .append(
@@ -1638,6 +1626,13 @@ struct Gate(std::sync::Arc<std::sync::Mutex<GateState>>);
 
 #[derive(Default)]
 struct GateState {
+    /// Its own address, and where it leads.
+    url: String,
+    target: String,
+    /// A request that contains the text is passed on, and its reply lost.
+    losing: Vec<&'static str>,
+    /// A request that contains the text is never answered.
+    stalling: Vec<&'static str>,
     /// A request that contains the text is answered with the status and body.
     failing: Vec<(&'static str, u16, &'static str)>,
     /// `METHOD uri\nbody` of every request that was failed.
@@ -1654,11 +1649,13 @@ impl Gate {
         let gate = Self::default();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
-        let (state, target) = (gate.clone(), above.base_url());
+        gate.leads_to(above);
+        gate.0.lock().unwrap().url.clone_from(&url);
+        let state = gate.clone();
         let http = reqwest::Client::new();
         let app = axum::Router::new().fallback(move |request: axum::extract::Request| {
-            let (state, target, http) = (state.clone(), target.clone(), http.clone());
-            async move { state.pass(&http, &target, request).await }
+            let (state, http) = (state.clone(), http.clone());
+            async move { state.pass(&http, request).await }
         });
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         (gate, url)
@@ -1667,7 +1664,6 @@ impl Gate {
     async fn pass(
         &self,
         http: &reqwest::Client,
-        target: &str,
         request: axum::extract::Request,
     ) -> axum::response::Response {
         let (head, body) = request.into_parts();
@@ -1678,7 +1674,7 @@ impl Gate {
             head.uri,
             String::from_utf8_lossy(&body)
         );
-        {
+        let (target, lost) = {
             let mut state = self.0.lock().unwrap();
             let failing = state.failing.iter().find(|(text, ..)| said.contains(text));
             if let Some(&(_, status, answer)) = failing {
@@ -1688,6 +1684,12 @@ impl Gate {
                     .body(answer.into())
                     .unwrap();
             }
+            let lost = state.losing.iter().any(|text| said.contains(text));
+            (state.target.clone(), lost)
+        };
+        let stalls = |state: &GateState| state.stalling.iter().any(|text| said.contains(text));
+        if stalls(&self.0.lock().unwrap()) {
+            tokio::time::sleep(Duration::from_secs(60)).await;
         }
         let mut headers = head.headers;
         headers.remove("host");
@@ -1699,6 +1701,13 @@ impl Gate {
             .send()
             .await
             .unwrap();
+        if lost {
+            self.0.lock().unwrap().failed.push(said);
+            return axum::response::Response::builder()
+                .status(502)
+                .body(A_PROXY.into())
+                .unwrap();
+        }
         let mut back = axum::response::Response::builder().status(answer.status());
         for (name, value) in answer.headers() {
             if !matches!(name.as_str(), "content-length" | "transfer-encoding") {
@@ -1715,9 +1724,31 @@ impl Gate {
         state.failing.push((text, status, answer));
     }
 
+    /// Leave what contains `text` without an answer from now on.
+    fn stalls(&self, text: &'static str) {
+        self.0.lock().unwrap().stalling.push(text);
+    }
+
+    /// Pass on what contains `text` from now on, and lose the reply.
+    fn loses(&self, text: &'static str) {
+        self.0.lock().unwrap().losing.push(text);
+    }
+
+    fn url(&self) -> String {
+        self.0.lock().unwrap().url.clone()
+    }
+
+    /// Lead to `above` from now on.
+    fn leads_to(&self, above: &Senated) {
+        self.0.lock().unwrap().target = above.base_url();
+    }
+
     /// Pass everything on again.
     fn heals(&self) {
-        self.0.lock().unwrap().failing.clear();
+        let mut state = self.0.lock().unwrap();
+        state.failing.clear();
+        state.losing.clear();
+        state.stalling.clear();
     }
 
     fn times(&self, text: &str) -> usize {
@@ -1764,8 +1795,8 @@ impl Desk<'_> {
 
 /// Answers the Senate above could not take when they were sent (it was
 /// stopping, too busy, or a proxy stood in for it) are sent again until it
-/// does: each is there once, in order, and the uplink reads no further on
-/// that committee meanwhile. Another committee's go up all the same.
+/// does: each is there once, in order, though the uplink reads on
+/// meanwhile. Another committee's go up all the same.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_answer_the_senate_above_could_not_take_is_sent_again_until_it_does() {
     let above = acme().await;
@@ -1813,7 +1844,7 @@ async fn an_answer_the_senate_above_could_not_take_is_sent_again_until_it_does()
         let held = work.answers(&incoming, first).await;
         work.answers(&incoming, second).await;
         gate.failed(first, 2).await;
-        assert!(work.read_here(&work.committee).await < held.seq, "{status}");
+        work.passed(held.seq).await;
         other.answers(&incoming_elsewhere, beside).await;
         let through = arrives(above.admin.as_ref(), &other.committee, beside).await;
         assert_eq!(through.thread, Some(elsewhere.seq));
@@ -2317,6 +2348,975 @@ async fn an_answer_above_does_not_land_in_another_thread_here() {
     assert_eq!(answered.thread, Some(asked.seq));
     let thread = desk.here().thread(&desk.committee, asked.seq).await;
     assert!(!thread.unwrap().iter().any(|event| event.body == "blue"));
+    machine.shutdown().await;
+    above.shutdown().await.unwrap();
+}
+
+/// A Senate above behind a gate, and alice's machine under it.
+async fn gated(dir: &tempfile::TempDir) -> (Senated, Gate, Machine) {
+    let above = acme().await;
+    let (gate, url) = Gate::before(&above).await;
+    let machine = machine_at(&url, &Paths::new(dir.path().join("h"))).await;
+    (above, gate, machine)
+}
+
+impl<'a> Desk<'a> {
+    fn on(above: &'a Senated, machine: &'a Machine, committee: &str) -> Self {
+        Self {
+            above,
+            top: machine.senate().unwrap(),
+            committee: CommitteeId::new(committee).unwrap(),
+        }
+    }
+}
+
+impl Desk<'_> {
+    /// `person`'s word above in the thread `root`, to this desk.
+    async fn told(&self, root: Seq, handle: &str, body: &str) -> Event {
+        let word = NewEvent::new(self.committee.clone(), Kind::Answer, person(handle), body)
+            .in_thread(root)
+            .to(self.address());
+        self.says(&format!("tok-{handle}"), word).await
+    }
+}
+
+/// What one thread has to say above and cannot keeps no other thread of its
+/// committee waiting.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_thread_that_cannot_go_on_above_holds_up_no_other() {
+    let dir = tempfile::tempdir().unwrap();
+    let (above, gate, machine) = gated(&dir).await;
+    let desk = Desk::on(&above, &machine, "desk");
+    desk.asked_by("bob", "one?").await;
+    let one = arrives(desk.here(), &desk.committee, "one?").await;
+    desk.asked_by("bob", "two?").await;
+    let two = arrives(desk.here(), &desk.committee, "two?").await;
+    gate.fails("one: stuck", 503, OWN_WORDS);
+    desk.answers(&one, "one: stuck").await;
+    gate.failed("one: stuck", 1).await;
+    desk.answers(&two, "two: through").await;
+    arrives(above.admin.as_ref(), &desk.committee, "two: through").await;
+    gate.heals();
+    arrives(above.admin.as_ref(), &desk.committee, "one: stuck").await;
+    machine.shutdown().await;
+    above.shutdown().await.unwrap();
+}
+
+/// Whoever wrote what the Senate above refuses is told, once, in words of
+/// this Senate: the seat, the desk's worker, or the desk when nobody is
+/// named.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn whoever_wrote_what_is_refused_above_is_told() {
+    let dir = tempfile::tempdir().unwrap();
+    let (above, gate, machine) = gated(&dir).await;
+    let desk = Desk::on(&above, &machine, "desk");
+    for (body, from, acted_by) in [
+        ("a seat's", Desk::claude(), None),
+        ("a worker's", Address::Speaker, Some("claude")),
+        ("nobody's", Address::Speaker, None),
+    ] {
+        desk.asked_by("bob", &format!("{body}?")).await;
+        let incoming = arrives(desk.here(), &desk.committee, &format!("{body}?")).await;
+        gate.fails(body, 400, OWN_WORDS);
+        let mut answer =
+            NewEvent::new(desk.committee.clone(), Kind::Answer, from, body).in_thread(incoming.seq);
+        if let Some(worker) = acted_by {
+            answer = answer.with_meta(meta::ACTED_BY, serde_json::json!(worker));
+        }
+        let answer = desk.here().append(answer).await.unwrap().event;
+        let told = eventually("the author is told", || async {
+            let here = all(desk.here(), &desk.committee).await;
+            let told: Vec<_> = here
+                .into_iter()
+                .filter(|e| e.seq > answer.seq && e.from == Address::Committee)
+                .collect();
+            (!told.is_empty()).then_some(told)
+        })
+        .await;
+        assert_eq!(told.len(), 1, "{body}");
+        assert!(told[0].body.contains("not delivered"), "{}", told[0].body);
+        assert!(!told[0].body.contains("not now"), "{}", told[0].body);
+        if body == "nobody's" {
+            assert_eq!(told[0].thread, None);
+            assert_eq!(told[0].to, [Address::Speaker]);
+        } else {
+            assert_eq!(told[0].thread, Some(incoming.seq));
+            assert_eq!(told[0].to, [Desk::claude()]);
+        }
+        gate.heals();
+    }
+    machine.shutdown().await;
+    above.shutdown().await.unwrap();
+}
+
+/// What a proxy before the Senate above says is not that Senate's word:
+/// nothing is over with it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_a_proxy_refuses_is_sent_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let (above, gate, machine) = gated(&dir).await;
+    let desk = Desk::on(&above, &machine, "desk");
+    for (status, body) in [(403, "past a 403"), (404, "past a 404")] {
+        desk.asked_by("bob", &format!("{body}?")).await;
+        let incoming = arrives(desk.here(), &desk.committee, &format!("{body}?")).await;
+        gate.fails(body, status, A_PROXY);
+        desk.answers(&incoming, body).await;
+        gate.failed(body, 2).await;
+        gate.heals();
+        arrives(above.admin.as_ref(), &desk.committee, body).await;
+    }
+    machine.shutdown().await;
+    above.shutdown().await.unwrap();
+}
+
+/// A wait that stands above though its reply was lost ends with the
+/// person's word like any other.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_wait_whose_reply_was_lost_ends_with_the_persons_word() {
+    let dir = tempfile::tempdir().unwrap();
+    let (above, gate, machine) = gated(&dir).await;
+    let desk = Desk::on(&above, &machine, "desk");
+    let root = desk.asked_by("bob", "review the parser").await;
+    let (_, task) = desk.handed(&root).await;
+    gate.loses("which branch?");
+    desk.parks(task.seq, "alice", "which branch?").await;
+    desk.passed_up(root.seq, "which branch?").await;
+    desk.told(root.seq, "alice", "use main").await;
+    arrives(desk.here(), &desk.committee, "use main").await;
+    gate.heals();
+    desk.resumed(task.seq).await;
+    desk.taken_back(root.seq, 1).await;
+    assert_eq!(desk.above_thread(root.seq).await.escalation, None);
+    machine.shutdown().await;
+    above.shutdown().await.unwrap();
+}
+
+/// A person's answer ends the wait they were asked about, not a later one
+/// that has not got there yet.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_answer_to_an_earlier_wait_leaves_the_next_in_force() {
+    let dir = tempfile::tempdir().unwrap();
+    let (above, gate, machine) = gated(&dir).await;
+    let desk = Desk::on(&above, &machine, "desk");
+    let root = desk.asked_by("bob", "review the parser").await;
+    let (_, task) = desk.handed(&root).await;
+    desk.parks(task.seq, "alice", "which branch?").await;
+    desk.passed_up(root.seq, "which branch?").await;
+    gate.fails("delete the old one?", 503, OWN_WORDS);
+    desk.parks(task.seq, "alice", "delete the old one?").await;
+    gate.failed("delete the old one?", 1).await;
+    desk.told(root.seq, "alice", "yes, main").await;
+    arrives(desk.here(), &desk.committee, "yes, main").await;
+    // What comes down next is read after all that came of the answer.
+    desk.asked_by("bob", "port the lexer").await;
+    arrives(desk.here(), &desk.committee, "port the lexer").await;
+    let waits = folded(desk.here(), &desk.committee, task.seq).await;
+    assert!(waits.escalation.is_some(), "the second wait is over");
+    // Nor does taking the thread up again above.
+    let resumed = StatusPayload::new(StatusState::Processing);
+    desk.says(
+        "tok-alice",
+        NewEvent::new(desk.committee.clone(), Kind::Status, person("alice"), "")
+            .in_thread(root.seq)
+            .with_meta(meta::STATUS, resumed.value()),
+    )
+    .await;
+    desk.asked_by("bob", "port the printer").await;
+    arrives(desk.here(), &desk.committee, "port the printer").await;
+    let waits = folded(desk.here(), &desk.committee, task.seq).await;
+    assert!(waits.escalation.is_some(), "the second wait is over");
+    gate.heals();
+    desk.passed_up(root.seq, "delete the old one?").await;
+    desk.told(root.seq, "alice", "delete it").await;
+    desk.resumed(task.seq).await;
+    machine.shutdown().await;
+    above.shutdown().await.unwrap();
+}
+
+/// An answer in a thread the Senate above no longer has is not put into
+/// another one that has its number there now, and its author is told.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_answer_does_not_land_in_another_thread_above() {
+    let dir = tempfile::tempdir().unwrap();
+    let (above, gate, machine) = gated(&dir).await;
+    let desk = Desk::on(&above, &machine, "desk");
+    let old = desk.asked_by("bob", "which port?").await;
+    let incoming = arrives(desk.here(), &desk.committee, "which port?").await;
+    let anew = acme().await;
+    let after = Desk::on(&anew, &machine, "desk");
+    gate.leads_to(&anew);
+    let client = ApiClient::new(&anew.base_url(), "tok-bob").unwrap();
+    eventually("the machine registers there too", || async {
+        let children = client.children().await.unwrap();
+        (!children.is_empty()).then_some(())
+    })
+    .await;
+    let new = after.asked_by("bob", "delete the data?").await;
+    assert_eq!(new.seq, old.seq);
+    arrives(desk.here(), &desk.committee, "delete the data?").await;
+    desk.answers(&incoming, "yes, 8080").await;
+    after.asked_by("bob", "and then?").await;
+    let next = arrives(desk.here(), &desk.committee, "and then?").await;
+    desk.answers(&next, "nothing").await;
+    arrives(anew.admin.as_ref(), &desk.committee, "nothing").await;
+    let there = after.said_above(new.seq, Kind::Answer).await;
+    let there: Vec<_> = there.iter().map(|event| event.body.as_str()).collect();
+    assert_eq!(there, [""; 0]);
+    eventually("the author is told", || async {
+        let here = all(desk.here(), &desk.committee).await;
+        here.into_iter().find(|e| e.body.contains("not delivered"))
+    })
+    .await;
+    machine.shutdown().await;
+    above.shutdown().await.unwrap();
+    anew.shutdown().await.unwrap();
+}
+
+/// One committee above that cannot be read stops neither direction for the
+/// others.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_committee_above_that_cannot_be_read_stops_no_other() {
+    let dir = tempfile::tempdir().unwrap();
+    let (above, gate, machine) = gated(&dir).await;
+    let (bad, good) = (
+        Desk::on(&above, &machine, "aaa"),
+        Desk::on(&above, &machine, "desk"),
+    );
+    bad.asked_by("bob", "before?").await;
+    arrives(bad.here(), &bad.committee, "before?").await;
+    gate.fails("GET /v1/committees/aaa/events", 500, OWN_WORDS);
+    gate.failed("GET /v1/committees/aaa/events", 1).await;
+    bad.asked_by("bob", "meanwhile?").await;
+    good.asked_by("bob", "and here?").await;
+    let incoming = arrives(good.here(), &good.committee, "and here?").await;
+    good.answers(&incoming, "here, yes").await;
+    arrives(above.admin.as_ref(), &good.committee, "here, yes").await;
+    gate.heals();
+    arrives(bad.here(), &bad.committee, "meanwhile?").await;
+    machine.shutdown().await;
+    above.shutdown().await.unwrap();
+}
+
+/// Our own answer above, brought back into a thread here that lacks it, is
+/// not said above a second time.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_answer_brought_back_from_above_is_not_said_there_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let (above, _gate, machine) = gated(&dir).await;
+    let desk = Desk::on(&above, &machine, "desk");
+    let root = desk.asked_by("bob", "which port?").await;
+    arrives(desk.here(), &desk.committee, "which port?").await;
+    let ours = NewEvent::new(desk.committee.clone(), Kind::Answer, desk.address(), "8080");
+    desk.says("tok-alice", ours.in_thread(root.seq)).await;
+    let back = arrives(desk.here(), &desk.committee, "8080").await;
+    desk.passed(back.seq).await;
+    desk.asked_by("bob", "and then?").await;
+    let next = arrives(desk.here(), &desk.committee, "and then?").await;
+    desk.answers(&next, "nothing").await;
+    arrives(above.admin.as_ref(), &desk.committee, "nothing").await;
+    assert_eq!(desk.said_above(root.seq, Kind::Answer).await.len(), 1);
+    machine.shutdown().await;
+    above.shutdown().await.unwrap();
+}
+
+/// A Senate above whose log was restored from a backup has other events
+/// where the uplink had read already: they come down, and what was asked in
+/// a thread it lost gets no answer into another one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_log_above_that_was_set_back_is_read_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let (log, copy) = (dir.path().join("log"), dir.path().join("copy"));
+    std::fs::create_dir_all(&log).unwrap();
+    let database = format!("sqlite:{}", log.join("acme.db").display());
+    let above = acme_in(&database).await;
+    let (gate, url) = Gate::before(&above).await;
+    let machine = machine_at(&url, &Paths::new(dir.path().join("h"))).await;
+    let desk = Desk::on(&above, &machine, "desk");
+    desk.asked_by("bob", "one?").await;
+    arrives(desk.here(), &desk.committee, "one?").await;
+    above.shutdown().await.unwrap();
+    // The last connection to it takes these away as it closes, which can be
+    // after the shutdown. Until then nobody else may open or copy it.
+    let closed = async || {
+        eventually("the log is closed", || async {
+            let open = |end: &str| log.join(format!("acme.db-{end}")).exists();
+            (!open("wal") && !open("shm")).then_some(())
+        })
+        .await;
+    };
+    closed().await;
+    std::fs::create_dir_all(&copy).unwrap();
+    for file in std::fs::read_dir(&log).unwrap() {
+        let file = file.unwrap();
+        std::fs::copy(file.path(), copy.join(file.file_name())).unwrap();
+    }
+
+    let above = acme_in(&database).await;
+    gate.leads_to(&above);
+    let desk = Desk::on(&above, &machine, "desk");
+    let lost = desk.asked_by("bob", "lost?").await;
+    let incoming = arrives(desk.here(), &desk.committee, "lost?").await;
+    above.shutdown().await.unwrap();
+    closed().await;
+    std::fs::remove_dir_all(&log).unwrap();
+    std::fs::rename(&copy, &log).unwrap();
+
+    let above = acme_in(&database).await;
+    let desk = Desk::on(&above, &machine, "desk");
+    let other = desk.asked_by("bob", "delete the data?").await;
+    assert_eq!(other.seq, lost.seq);
+    gate.leads_to(&above);
+    arrives(desk.here(), &desk.committee, "delete the data?").await;
+    let answer = desk.answers(&incoming, "yes").await;
+    desk.told_undelivered(&answer).await;
+    assert_eq!(desk.said_above(other.seq, Kind::Answer).await.len(), 0);
+    machine.shutdown().await;
+    above.shutdown().await.unwrap();
+}
+
+impl Desk<'_> {
+    /// The note here that `event` was not delivered, once it is there: one.
+    async fn told_undelivered(&self, event: &Event) -> Event {
+        let what = format!("Seq {} was not delivered", event.seq);
+        let told = eventually(&what, || async {
+            let here = all(self.here(), &self.committee).await;
+            let told: Vec<_> = here
+                .into_iter()
+                .filter(|e| e.body.starts_with(&what))
+                .collect();
+            (!told.is_empty()).then_some(told)
+        })
+        .await;
+        assert_eq!(told.len(), 1);
+        told[0].clone()
+    }
+
+    /// How many threads `senate status` shows as late.
+    async fn shows_late(&self, paths: &Paths, count: usize) -> Vec<serde_json::Value> {
+        let file = paths.hosted("top").join(UplinkStatus::FILE);
+        eventually(&format!("{count} late threads are shown"), || async {
+            let text = std::fs::read_to_string(&file).ok()?;
+            let status: serde_json::Value = serde_json::from_str(&text).ok()?;
+            let late = status["late"].as_array().cloned().unwrap_or_default();
+            (late.len() == count).then_some(late)
+        })
+        .await
+    }
+}
+
+/// What is late when this Senate stops is said once it runs again: once, in
+/// order. Meanwhile it is shown.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_is_late_outlasts_a_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = Paths::new(dir.path().join("h"));
+    let (above, gate, machine) = gated(&dir).await;
+    let desk = Desk::on(&above, &machine, "desk");
+    let root = desk.asked_by("bob", "one?").await;
+    let incoming = arrives(desk.here(), &desk.committee, "one?").await;
+    gate.fails("first", 503, OWN_WORDS);
+    let first = desk.answers(&incoming, "first").await;
+    let second = desk.answers(&incoming, "second").await;
+    desk.passed(second.seq).await;
+    let late = desk.shows_late(&paths, 1).await;
+    assert_eq!(late[0]["thread"], format!("desk:{}", incoming.seq));
+    assert!(late[0]["reason"].as_str().unwrap().contains("not now"));
+    machine.shutdown().await;
+    gate.heals();
+
+    let machine = machine_at(&gate.url(), &paths).await;
+    let desk = Desk::on(&above, &machine, "desk");
+    arrives(above.admin.as_ref(), &desk.committee, "second").await;
+    desk.shows_late(&paths, 0).await;
+    let answers = desk.said_above(root.seq, Kind::Answer).await;
+    let answers: Vec<_> = answers.iter().map(|event| event.body.as_str()).collect();
+    assert_eq!(answers, ["first", "second"]);
+    assert!(first.seq < second.seq);
+    machine.shutdown().await;
+    above.shutdown().await.unwrap();
+}
+
+/// Whether something may go up is asked at every try: a committee made
+/// private meanwhile keeps what was late, and its author is told.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_is_late_stays_here_when_its_committee_becomes_private() {
+    let dir = tempfile::tempdir().unwrap();
+    let (above, gate, machine) = gated(&dir).await;
+    let desk = Desk::on(&above, &machine, "desk");
+    let root = desk.asked_by("bob", "one?").await;
+    let incoming = arrives(desk.here(), &desk.committee, "one?").await;
+    gate.fails("a secret", 503, OWN_WORDS);
+    let answer = desk.answers(&incoming, "a secret").await;
+    gate.failed("a secret", 1).await;
+    desk.private(true, "private").await;
+    gate.heals();
+    desk.told_undelivered(&answer).await;
+    assert_eq!(desk.said_above(root.seq, Kind::Answer).await.len(), 0);
+    machine.shutdown().await;
+    above.shutdown().await.unwrap();
+}
+
+/// More threads that cannot go on than a pass tries hold up no other, on a
+/// committee above that cannot be read either.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn many_late_threads_hold_up_no_other() {
+    let dir = tempfile::tempdir().unwrap();
+    let (above, gate, machine) = gated(&dir).await;
+    let (bad, good) = (
+        Desk::on(&above, &machine, "aaa"),
+        Desk::on(&above, &machine, "desk"),
+    );
+    let mut asked = Vec::new();
+    for n in 0..5 {
+        for desk in [&bad, &good] {
+            let body = format!("{} {n}?", desk.committee);
+            desk.asked_by("bob", &body).await;
+            asked.push(arrives(desk.here(), &desk.committee, &body).await);
+        }
+    }
+    good.asked_by("bob", "well?").await;
+    let well = arrives(good.here(), &good.committee, "well?").await;
+    // Its pages cannot be read, though the root of a thread there could.
+    let pages = "GET /v1/committees/aaa/events?after=4&limit=200";
+    gate.fails(pages, 503, OWN_WORDS);
+    gate.failed(pages, 1).await;
+    gate.fails("stuck", 503, OWN_WORDS);
+    for incoming in &asked {
+        let body = format!("stuck {} {}", incoming.committee, incoming.seq);
+        (if incoming.committee == bad.committee {
+            &bad
+        } else {
+            &good
+        })
+        .answers(incoming, &body)
+        .await;
+    }
+    good.answers(&well, "well").await;
+    arrives(above.admin.as_ref(), &good.committee, "well").await;
+    // Nothing is said on a committee that was not read.
+    assert_eq!(gate.times("stuck aaa"), 0);
+    gate.heals();
+    for incoming in &asked {
+        let body = format!("stuck {} {}", incoming.committee, incoming.seq);
+        let through = arrives(above.admin.as_ref(), &incoming.committee, &body).await;
+        assert!(through.thread.is_some());
+    }
+    machine.shutdown().await;
+    above.shutdown().await.unwrap();
+}
+
+/// A wait that is over before it got there is not said there at all; one
+/// whose thread is closed there meanwhile does not open it again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_wait_that_is_over_is_not_said_above() {
+    let dir = tempfile::tempdir().unwrap();
+    let (above, gate, machine) = gated(&dir).await;
+    let desk = Desk::on(&above, &machine, "desk");
+    let root = desk.asked_by("bob", "review the parser").await;
+    let (_, task) = desk.handed(&root).await;
+    gate.fails("which branch?", 503, OWN_WORDS);
+    desk.parks(task.seq, "alice", "which branch?").await;
+    gate.failed("which branch?", 1).await;
+    let mut status = StatusPayload::new(StatusState::Processing);
+    status.withdraw = true;
+    let over = NewEvent::new(desk.committee.clone(), Kind::Status, Desk::claude(), "")
+        .in_thread(task.seq)
+        .with_meta(meta::STATUS, status.value());
+    desk.here().append(over).await.unwrap();
+    gate.heals();
+    desk.shows_late(&Paths::new(dir.path().join("h")), 0).await;
+    let said = child_statuses(above.admin.as_ref(), &desk.committee, root.seq).await;
+    assert!(said.is_empty(), "{said:?}");
+
+    // It stands there, unknown to us, and the person closes the thread.
+    let next = desk.asked_by("bob", "port the lexer").await;
+    let (_, port) = desk.handed(&next).await;
+    gate.loses("which target?");
+    desk.parks(port.seq, "alice", "which target?").await;
+    desk.passed_up(next.seq, "which target?").await;
+    let closed = StatusPayload::new(StatusState::Archived);
+    desk.says(
+        "tok-alice",
+        NewEvent::new(desk.committee.clone(), Kind::Status, person("alice"), "")
+            .in_thread(next.seq)
+            .with_meta(meta::STATUS, closed.value()),
+    )
+    .await;
+    eventually("the thread is closed here", || async {
+        let task = folded(desk.here(), &desk.committee, port.seq).await;
+        (task.state == StatusState::Archived).then_some(())
+    })
+    .await;
+    gate.heals();
+    desk.shows_late(&Paths::new(dir.path().join("h")), 0).await;
+    let thread = desk.above_thread(next.seq).await;
+    assert_eq!(thread.state, StatusState::Archived);
+    machine.shutdown().await;
+    above.shutdown().await.unwrap();
+}
+
+impl Desk<'_> {
+    /// claude takes back what it had parked the thread `thread` on.
+    async fn takes_back(&self, thread: Seq) {
+        let mut status = StatusPayload::new(StatusState::Processing);
+        status.withdraw = true;
+        let over = NewEvent::new(self.committee.clone(), Kind::Status, Self::claude(), "")
+            .in_thread(thread)
+            .with_meta(meta::STATUS, status.value());
+        self.here().append(over).await.unwrap();
+    }
+}
+
+/// A wait that stands above unknown to us (its reply was lost) and is over
+/// here meanwhile is ended there: by the seat, or as the committee became
+/// private.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_wait_that_stands_above_unknown_to_us_is_ended_there() {
+    let dir = tempfile::tempdir().unwrap();
+    let (above, gate, machine) = gated(&dir).await;
+    let desk = Desk::on(&above, &machine, "desk");
+    for (private, asked) in [(false, "which branch?"), (true, "which target?")] {
+        let root = desk.asked_by("bob", asked).await;
+        let (_, task) = desk.handed(&root).await;
+        // The reply is lost, and then nothing there can be read.
+        gate.loses(asked);
+        desk.parks(task.seq, "alice", asked).await;
+        gate.failed(asked, 1).await;
+        gate.fails("GET /v1/committees/desk/events", 503, OWN_WORDS);
+        if private {
+            desk.private(true, "private").await;
+        } else {
+            desk.takes_back(task.seq).await;
+        }
+        gate.failed("GET /v1/committees/desk/events", 1).await;
+        gate.heals();
+        desk.taken_back(root.seq, 1).await;
+        assert_eq!(desk.above_thread(root.seq).await.escalation, None);
+    }
+    machine.shutdown().await;
+    above.shutdown().await.unwrap();
+}
+
+/// Where the Senate above takes no `status` that a wait is over, a note
+/// says so.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_end_of_a_wait_that_is_refused_as_a_status_goes_up_as_a_note() {
+    let dir = tempfile::tempdir().unwrap();
+    let (above, gate, machine) = gated(&dir).await;
+    let desk = Desk::on(&above, &machine, "desk");
+    let root = desk.asked_by("bob", "review the parser").await;
+    let (_, task) = desk.handed(&root).await;
+    desk.parks(task.seq, "alice", "which branch?").await;
+    desk.passed_up(root.seq, "which branch?").await;
+    gate.fails(r#""withdraw":true"#, 403, OWN_WORDS);
+    desk.takes_back(task.seq).await;
+    let body = "No longer waiting for an answer.";
+    let note = arrives(above.admin.as_ref(), &desk.committee, body).await;
+    assert_eq!((note.kind, note.thread), (Kind::Note, Some(root.seq)));
+    machine.shutdown().await;
+    above.shutdown().await.unwrap();
+}
+
+/// What was said while its committee was private stays there, though the
+/// uplink reads it when it is public again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_was_said_in_private_stays_there_once_it_is_public_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let (above, gate, machine) = gated(&dir).await;
+    let desk = Desk::on(&above, &machine, "desk");
+    let root = desk.asked_by("bob", "one?").await;
+    let incoming = arrives(desk.here(), &desk.committee, "one?").await;
+    gate.fails("GET /v1/me", 503, OWN_WORDS);
+    gate.failed("GET /v1/me", 1).await;
+    let before = desk.answers(&incoming, "in public").await;
+    desk.private(true, "private").await;
+    let unsaid = desk.answers(&incoming, "in private").await;
+    desk.private(false, "public").await;
+    desk.answers(&incoming, "in public again").await;
+    gate.heals();
+    arrives(above.admin.as_ref(), &desk.committee, "in public again").await;
+    desk.told_undelivered(&unsaid).await;
+    let there = desk.said_above(root.seq, Kind::Answer).await;
+    let there: Vec<_> = there.iter().map(|event| event.body.as_str()).collect();
+    assert_eq!(there, ["in public", "in public again"]);
+    assert!(before.seq < unsaid.seq);
+    machine.shutdown().await;
+    above.shutdown().await.unwrap();
+}
+
+/// A person who had seen only the first wait answers that one, though the
+/// next stood there already.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_answer_ends_only_a_wait_its_author_had_seen() {
+    let dir = tempfile::tempdir().unwrap();
+    let (above, _gate, machine) = gated(&dir).await;
+    let desk = Desk::on(&above, &machine, "desk");
+    let root = desk.asked_by("bob", "review the parser").await;
+    let (_, task) = desk.handed(&root).await;
+    desk.parks(task.seq, "alice", "which branch?").await;
+    let (first, _) = desk.passed_up(root.seq, "which branch?").await;
+    desk.parks(task.seq, "alice", "delete the old one?").await;
+    desk.passed_up(root.seq, "delete the old one?").await;
+    let word = NewEvent::new(
+        desk.committee.clone(),
+        Kind::Answer,
+        person("alice"),
+        "yes, main",
+    )
+    .in_thread(root.seq)
+    .to(desk.address())
+    .with_meta(meta::SEEN, serde_json::json!(first.seq));
+    desk.says("tok-alice", word).await;
+    desk.asked_by("bob", "port the lexer").await;
+    arrives(desk.here(), &desk.committee, "port the lexer").await;
+    let waits = folded(desk.here(), &desk.committee, task.seq).await;
+    assert!(waits.escalation.is_some(), "the second wait is over");
+    machine.shutdown().await;
+    above.shutdown().await.unwrap();
+}
+
+/// A thread closed above before anybody here waited on a person is not
+/// opened again by that; who waits is told.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_wait_does_not_open_a_closed_thread_above() {
+    let dir = tempfile::tempdir().unwrap();
+    let (above, _gate, machine) = gated(&dir).await;
+    let desk = Desk::on(&above, &machine, "desk");
+    let root = desk.asked_by("bob", "review the parser").await;
+    let (_, task) = desk.handed(&root).await;
+    let closed = StatusPayload::new(StatusState::Archived);
+    desk.says(
+        "tok-bob",
+        NewEvent::new(desk.committee.clone(), Kind::Status, person("bob"), "")
+            .in_thread(root.seq)
+            .with_meta(meta::STATUS, closed.value()),
+    )
+    .await;
+    assert_eq!(
+        desk.above_thread(root.seq).await.state,
+        StatusState::Archived
+    );
+    let wait = desk.parks(task.seq, "alice", "which branch?").await;
+    let told = desk.told_undelivered(&wait).await;
+    assert_eq!(told.to, [Desk::claude()]);
+    assert_eq!(
+        desk.above_thread(root.seq).await.state,
+        StatusState::Archived
+    );
+    machine.shutdown().await;
+    above.shutdown().await.unwrap();
+}
+
+/// What stands above though its reply was lost was delivered: nobody is
+/// told otherwise as the committee becomes private.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_stands_above_is_not_called_undelivered() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = Paths::new(dir.path().join("h"));
+    let (above, gate, machine) = gated(&dir).await;
+    let desk = Desk::on(&above, &machine, "desk");
+    let root = desk.asked_by("bob", "one?").await;
+    let incoming = arrives(desk.here(), &desk.committee, "one?").await;
+    gate.loses("said already");
+    desk.answers(&incoming, "said already").await;
+    gate.failed("said already", 1).await;
+    desk.private(true, "private").await;
+    desk.shows_late(&paths, 0).await;
+    assert_eq!(desk.said_above(root.seq, Kind::Answer).await.len(), 1);
+    let here = all(desk.here(), &desk.committee).await;
+    assert!(!here.iter().any(|e| e.body.contains("not delivered")));
+    machine.shutdown().await;
+    above.shutdown().await.unwrap();
+}
+
+/// What was refused above, for a committee that was private, does not come
+/// down after all when that is public again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_was_refused_does_not_come_down_later() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = Paths::new(dir.path().join("h"));
+    let (above, gate, machine) = gated(&dir).await;
+    let desk = Desk::on(&above, &machine, "desk");
+    desk.asked_by("bob", "before?").await;
+    arrives(desk.here(), &desk.committee, "before?").await;
+    desk.private(true, "private").await;
+    gate.loses("this was not delivered");
+    let refused = desk.asked_by("bob", "anyone there?").await;
+    gate.failed("this was not delivered", 1).await;
+    desk.private(false, "public").await;
+    gate.heals();
+    desk.shows_late(&paths, 0).await;
+    desk.asked_by("bob", "and now?").await;
+    arrives(desk.here(), &desk.committee, "and now?").await;
+    assert_eq!(desk.said_above(refused.seq, Kind::Note).await.len(), 1);
+    let here = all(desk.here(), &desk.committee).await;
+    assert!(!here.iter().any(|e| e.body == "anyone there?"));
+    machine.shutdown().await;
+    above.shutdown().await.unwrap();
+}
+
+/// A committee above that never answers takes its time from the others once,
+/// not in every pass.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_committee_above_that_never_answers_starves_no_other() {
+    let dir = tempfile::tempdir().unwrap();
+    let (above, gate, machine) = gated(&dir).await;
+    let (bad, good) = (
+        Desk::on(&above, &machine, "aaa"),
+        Desk::on(&above, &machine, "desk"),
+    );
+    bad.asked_by("bob", "before?").await;
+    arrives(bad.here(), &bad.committee, "before?").await;
+    gate.stalls("GET /v1/committees/aaa/events");
+    good.asked_by("bob", "and here?").await;
+    let incoming = arrives(good.here(), &good.committee, "and here?").await;
+    good.answers(&incoming, "here, yes").await;
+    arrives(above.admin.as_ref(), &good.committee, "here, yes").await;
+    machine.shutdown().await;
+    above.shutdown().await.unwrap();
+}
+
+impl Desk<'_> {
+    /// bob makes the committee above private, or public again.
+    async fn private_above(&self, private: bool, id: &str) {
+        ApiClient::new(&self.above.base_url(), "tok-bob")
+            .unwrap()
+            .set_committee_visibility(
+                &self.committee,
+                &senate_core::api::SetCommitteeVisibility {
+                    private,
+                    members: None,
+                    id: senate_core::EventId::derived(0, id),
+                },
+            )
+            .await
+            .unwrap();
+    }
+}
+
+/// What this Senate may not read above any more proves nothing: an answer
+/// that stands there, its reply lost, is not called undelivered.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_cannot_be_read_above_is_not_called_undelivered() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = Paths::new(dir.path().join("h"));
+    let (above, gate, machine) = gated(&dir).await;
+    let desk = Desk::on(&above, &machine, "desk");
+    let root = desk.asked_by("bob", "one?").await;
+    let incoming = arrives(desk.here(), &desk.committee, "one?").await;
+    gate.loses("said already");
+    desk.answers(&incoming, "said already").await;
+    gate.failed("said already", 1).await;
+    desk.private_above(true, "private-above").await;
+    gate.heals();
+    let late = eventually("it is tried without reading", || async {
+        let late = desk.shows_late(&paths, 1).await;
+        let why = late[0]["reason"].as_str()?.to_owned();
+        (!why.contains("502")).then_some(why)
+    })
+    .await;
+    assert!(!late.is_empty());
+    let here = all(desk.here(), &desk.committee).await;
+    assert!(!here.iter().any(|e| e.body.contains("not delivered")));
+    desk.private_above(false, "public-above").await;
+    desk.shows_late(&paths, 0).await;
+    assert_eq!(desk.said_above(root.seq, Kind::Answer).await.len(), 1);
+    let here = all(desk.here(), &desk.committee).await;
+    assert!(!here.iter().any(|e| e.body.contains("not delivered")));
+    machine.shutdown().await;
+    above.shutdown().await.unwrap();
+}
+
+/// Whether a thread above is closed is known only when all of it was read:
+/// until then nobody's wait goes up into it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_wait_does_not_go_up_into_a_thread_that_cannot_be_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let (above, gate, machine) = gated(&dir).await;
+    let desk = Desk::on(&above, &machine, "desk");
+    let root = desk.asked_by("bob", "review the parser").await;
+    let (_, task) = desk.handed(&root).await;
+    let closed = StatusPayload::new(StatusState::Archived);
+    desk.says(
+        "tok-bob",
+        NewEvent::new(desk.committee.clone(), Kind::Status, person("bob"), "")
+            .in_thread(root.seq)
+            .with_meta(meta::STATUS, closed.value()),
+    )
+    .await;
+    desk.asked_by("bob", "port the lexer").await;
+    arrives(desk.here(), &desk.committee, "port the lexer").await;
+    let history = "after=0&limit=200";
+    gate.fails(history, 413, A_PROXY);
+    let wait = desk.parks(task.seq, "alice", "which branch?").await;
+    gate.failed(history, 2).await;
+    let state = desk.above_thread(root.seq).await.state;
+    assert_eq!(state, StatusState::Archived);
+    gate.heals();
+    desk.told_undelivered(&wait).await;
+    let state = desk.above_thread(root.seq).await.state;
+    assert_eq!(state, StatusState::Archived);
+    machine.shutdown().await;
+    above.shutdown().await.unwrap();
+}
+
+/// A wait that got there just before its committee became private is taken
+/// back when it is read there: nothing further has to happen here.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_wait_read_above_once_its_committee_is_private_is_taken_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let (above, gate, machine) = gated(&dir).await;
+    let desk = Desk::on(&above, &machine, "desk");
+    let root = desk.asked_by("bob", "review the parser").await;
+    let (_, task) = desk.handed(&root).await;
+    desk.parks(task.seq, "alice", "which branch?").await;
+    let pages = "GET /v1/committees/desk/events";
+    desk.passed_up(root.seq, "which branch?").await;
+    gate.fails(pages, 503, OWN_WORDS);
+    desk.private(true, "private").await;
+    let change = all(desk.here(), &desk.committee).await.pop().unwrap();
+    desk.passed(change.seq).await;
+    gate.heals();
+    desk.taken_back(root.seq, 1).await;
+    assert_eq!(desk.above_thread(root.seq).await.escalation, None);
+    machine.shutdown().await;
+    above.shutdown().await.unwrap();
+}
+
+/// Of several committees above that failed, one that can be read again is,
+/// though another goes on failing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn failing_committees_above_take_turns() {
+    let dir = tempfile::tempdir().unwrap();
+    let (above, gate, machine) = gated(&dir).await;
+    let (bad, good) = (
+        Desk::on(&above, &machine, "aaa"),
+        Desk::on(&above, &machine, "desk"),
+    );
+    for desk in [&bad, &good] {
+        let body = format!("{} before?", desk.committee);
+        desk.asked_by("bob", &body).await;
+        arrives(desk.here(), &desk.committee, &body).await;
+    }
+    let (one, two) = (
+        "GET /v1/committees/aaa/events",
+        "GET /v1/committees/desk/events",
+    );
+    gate.fails(one, 503, OWN_WORDS);
+    gate.fails(two, 503, OWN_WORDS);
+    gate.failed(one, 2).await;
+    gate.failed(two, 2).await;
+    gate.heals();
+    // As good as a lost link, to this committee alone: it ends the reading.
+    gate.fails(one, 401, OWN_WORDS);
+    good.asked_by("bob", "and here?").await;
+    arrives(good.here(), &good.committee, "and here?").await;
+    machine.shutdown().await;
+    above.shutdown().await.unwrap();
+}
+
+/// Only a hosted session's own permission prompt is nobody's message: an
+/// answer that merely carries the word for one is, and its author is told.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_answer_that_looks_like_a_prompt_is_not_lost_in_silence() {
+    let dir = tempfile::tempdir().unwrap();
+    let (above, gate, machine) = gated(&dir).await;
+    let desk = Desk::on(&above, &machine, "desk");
+    desk.asked_by("bob", "one?").await;
+    let incoming = arrives(desk.here(), &desk.committee, "one?").await;
+    gate.fails("refuse me", 400, OWN_WORDS);
+    let answer = NewEvent::new(
+        desk.committee.clone(),
+        Kind::Answer,
+        Address::Speaker,
+        "refuse me",
+    )
+    .in_thread(incoming.seq)
+    .with_meta(meta::APPROVAL_WAIT, serde_json::json!(false));
+    let answer = desk.here().append(answer).await.unwrap().event;
+    desk.told_undelivered(&answer).await;
+    machine.shutdown().await;
+    above.shutdown().await.unwrap();
+}
+
+/// What was said while its committee was private stays there, also when the
+/// thread came down to another committee and was handed on to that one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_was_said_in_private_stays_there_in_a_thread_handed_on() {
+    let dir = tempfile::tempdir().unwrap();
+    let (above, gate, machine) = gated(&dir).await;
+    let desk = Desk::on(&above, &machine, "desk");
+    let work = Desk::on(&above, &machine, "work");
+    // The thread at the desk has a higher number than all that follows.
+    for n in 0..4 {
+        desk.asked_by("bob", &format!("{n}?")).await;
+    }
+    let root = desk.asked_by("bob", "review it").await;
+    let incoming = arrives(desk.here(), &desk.committee, "review it").await;
+    let origin = senate_core::Origin {
+        locator: "/acme/alice-desk::desk::committee".parse().unwrap(),
+        thread: incoming.seq,
+    };
+    let task = NewEvent::new(
+        work.committee.clone(),
+        Kind::Request,
+        Address::Speaker,
+        "review it",
+    )
+    .with_meta(meta::ACTED_BY, serde_json::json!("alice"))
+    .with_meta(meta::ORIGIN, origin.value())
+    .to(Desk::claude());
+    let task = work.top.local_api().unwrap().append(&task).await.unwrap();
+    gate.fails("GET /v1/me", 503, OWN_WORDS);
+    gate.failed("GET /v1/me", 1).await;
+    work.private(true, "private").await;
+    let unsaid = work.parks(task.event.seq, "alice", "private detail").await;
+    work.private(false, "public").await;
+    gate.heals();
+    work.told_undelivered(&unsaid).await;
+    work.parks(task.event.seq, "alice", "which branch?").await;
+    desk.passed_up(root.seq, "which branch?").await;
+    let there = all(above.admin.as_ref(), &desk.committee).await;
+    let there = serde_json::to_string(&there).unwrap();
+    assert!(!there.contains("private detail"));
+    machine.shutdown().await;
+    above.shutdown().await.unwrap();
+}
+
+/// A committee that was archived above meanwhile can still be read, and is
+/// told what it waits for.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_waits_on_a_committee_archived_above_gets_there() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = Paths::new(dir.path().join("h"));
+    let (above, gate, machine) = gated(&dir).await;
+    let desk = Desk::on(&above, &machine, "desk");
+    desk.asked_by("bob", "before?").await;
+    arrives(desk.here(), &desk.committee, "before?").await;
+    desk.archived("archived-here").await;
+    let notice = "is archived and takes no new threads";
+    gate.fails(notice, 503, OWN_WORDS);
+    let asked = desk.asked_by("bob", "anyone there?").await;
+    desk.shows_late(&paths, 1).await;
+    ApiClient::new(&above.base_url(), "tok-bob")
+        .unwrap()
+        .set_committee_archive(
+            &desk.committee,
+            &senate_core::api::SetCommitteeArchive {
+                archived: true,
+                id: senate_core::EventId::derived(0, "archived-above"),
+            },
+        )
+        .await
+        .unwrap();
+    gate.heals();
+    let told = eventually("bob is told", || async {
+        let said = desk.said_above(asked.seq, Kind::Note).await;
+        (!said.is_empty()).then_some(said)
+    })
+    .await;
+    assert!(told[0].body.contains(notice), "{}", told[0].body);
+    desk.shows_late(&paths, 0).await;
     machine.shutdown().await;
     above.shutdown().await.unwrap();
 }
