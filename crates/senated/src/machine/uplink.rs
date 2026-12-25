@@ -66,6 +66,14 @@
 //!   thread archived above by a person is archived here, and nothing is
 //!   said back.
 //!
+//! A committee that is private here takes no part in any of this, whether
+//! or not the Senate above has one of that name: its seats are not
+//! declared, nothing the uplink reads on it meanwhile goes up, then or
+//! later, and nothing is brought to it. A question or a request for it is
+//! answered above with a `note` that it was not delivered, and what waited
+//! on a person there is taken back. Only the answer to what its desk had
+//! forwarded up before still comes down to whoever asked.
+//!
 //! # Polling
 //!
 //! Every [`POLL`] (2 s), or the bridge's sweep period when that is shorter
@@ -804,6 +812,9 @@ impl Worker {
             .map_err(|e| Pass::Failed(format!("reading the aliases here: {e}")))?;
         let mut seats = Vec::new();
         for committee in self.shared.iter().filter(|c| here.contains(c)) {
+            if self.private_here(committee).await? {
+                continue;
+            }
             let page =
                 self.hub.presence(committee).await.map_err(|e| {
                     Pass::Failed(format!("reading the presence on {committee}: {e}"))
@@ -1050,6 +1061,19 @@ impl Worker {
                 if self.get::<Brought>(&down_key).await?.is_none() {
                     return Ok(());
                 }
+            }
+            if self.private_here(&committee).await? {
+                // Whoever waits for an answer is told there is none, once
+                // each; a note above in return for a note could go on
+                // between two Senates for ever.
+                if !matches!(event.kind, Kind::Question | Kind::Request) {
+                    return Ok(());
+                }
+                let body = format!(
+                    "The committee {committee} of {name} takes nothing from the Senate above: \
+                     this was not delivered."
+                );
+                return self.not_delivered(event, &committee, thread, body).await;
             }
             return self.bring_down(parent, event, committee, above).await;
         }
@@ -1423,6 +1447,9 @@ impl Worker {
         else {
             return Ok(());
         };
+        if self.private_here(&committee).await? {
+            return Ok(());
+        }
         let key = format!("{ESCALATED}{committee}:{seq}");
         // What was passed up after this status is not what it speaks of.
         let pending = self
@@ -1634,6 +1661,35 @@ impl Worker {
         Ok(archived.contains(committee))
     }
 
+    /// Whether `committee` is private here. Then it takes no part in what
+    /// passes between the two Senates, as a private one above does not.
+    async fn private_here(&self, committee: &CommitteeId) -> Result<bool, Pass> {
+        self.hub
+            .is_committee_private(committee)
+            .await
+            .map_err(|e| Pass::Failed(format!("reading who may read {committee}: {e}")))
+    }
+
+    /// Take back above what waits there on a person for `committee` here,
+    /// which is private now (`cause` is what is read on it): an answer
+    /// there would reach nobody. Said by the desk: not who sits on it.
+    async fn leave_waits_above(&self, committee: &CommitteeId, cause: &Event) -> Result<(), Pass> {
+        let prefix = format!("{ESCALATED}{committee}:");
+        let waits = self
+            .hub
+            .checkpoints(&prefix)
+            .await
+            .map_err(|e| Pass::Failed(format!("reading {prefix}*: {e}")))?;
+        let by = Locator::at(self.here(), committee.clone(), Address::Speaker);
+        for (key, _) in waits {
+            if let Some(pending) = self.get::<Escalated>(&key).await? {
+                self.withdraw_above(cause, &pending, &by, None).await?;
+                self.drop_key(&key).await?;
+            }
+        }
+        Ok(())
+    }
+
     /// Tell the asker above that `committee` here is archived.
     async fn refuse_archived(
         &self,
@@ -1646,17 +1702,29 @@ impl Worker {
             "The committee {committee} of {name} is archived and takes no new threads: \
              this was not delivered. Its Speaker can unarchive it (`senate committees unarchive {committee}`)."
         );
+        self.not_delivered(event, committee, thread, body).await
+    }
+
+    /// Say `body` to who wrote `event` above, in its thread, from
+    /// `committee` here.
+    async fn not_delivered(
+        &self,
+        event: &Event,
+        committee: &CommitteeId,
+        thread: Seq,
+        body: String,
+    ) -> Result<(), Pass> {
         let up = NewEvent::new(
             event.committee.clone(),
             Kind::Note,
-            Address::child(name.clone(), committee.clone()),
+            Address::child(self.config.name.clone(), committee.clone()),
             body,
         )
         .to(event.from.clone())
         .in_thread(thread)
         .with_id(derived(event, "uplink:archived"));
         if let Err(why) = self.send_up(&up).await? {
-            tracing::warn!(id = %event.id, "the Senate above refused the archived notice: {why}");
+            tracing::warn!(id = %event.id, "the Senate above refused the notice that this was not delivered: {why}");
         }
         Ok(())
     }
@@ -1809,6 +1877,9 @@ impl Worker {
         let Some(parent) = self.parent() else {
             return Ok(());
         };
+        if self.private_here(&event.committee).await? {
+            return self.leave_waits_above(&event.committee, event).await;
+        }
         if let Some(thread) = event.thread {
             self.settle_escalation(event, thread).await?;
         }

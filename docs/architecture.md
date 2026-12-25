@@ -663,6 +663,11 @@ is no log synchronisation between levels.**
     superseded or deleted.
   - Nothing is cached or written on either side, so there is still no
     synchronisation.
+- A committee that is private in the child takes no part in any of this,
+  whether or not the parent has one of that name. Its seats are not
+  declared above, nothing goes up or is brought to it, its desk forwards
+  nothing up and its agents read no `parent_context`. A question or a
+  request from above gets a note that it was not delivered.
 
 ### One daemon, at every level
 

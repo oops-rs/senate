@@ -1472,6 +1472,9 @@ impl Shared {
                 self.locale,
             )));
         }
+        if above.is_some() {
+            self.takes_part_above(&committee).await?;
+        }
         let target = intended.committee().cloned().unwrap_or(committee.clone());
         let to = intended.address().clone();
         let root = item.event;
@@ -1570,6 +1573,25 @@ impl Shared {
             to: intended,
             execution_authorized,
         })
+    }
+
+    /// Refused when `committee` is private here: it takes no part in what
+    /// passes between this Senate and the one above, which checks only the
+    /// privacy of its own committee of that name.
+    pub(super) async fn takes_part_above(&self, committee: &CommitteeId) -> Result<(), IpcError> {
+        if !self
+            .on_committee_visibility(committee.clone())
+            .await?
+            .private
+        {
+            return Ok(());
+        }
+        Err(IpcError::bad_request(self.locale.pick(
+            format!("委员会 {committee} 是私密的，不与上级 Senate 往来。"),
+            format!(
+                "Committee {committee} is private: it takes no part in what passes between this Senate and the one above."
+            ),
+        )))
     }
 
     /// The Senate above, when `intended` is in it: this Senate's name

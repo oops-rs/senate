@@ -1531,3 +1531,107 @@ async fn an_archived_committee_below_leaves_the_parent_and_refuses_new_threads_c
     desk.stop().await;
     world.stop().await;
 }
+
+/// A committee that is private below takes no part in what passes between
+/// the two Senates, as one that is private above does not, though both have
+/// one of that name: its seats (who, in which folder, on which branch) are
+/// not declared above, the desk does not forward what is asked on it, and
+/// its sessions do not read the one above as theirs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_private_committee_below_forwards_nothing_and_reads_nothing_above() {
+    let world = team_above().await;
+    let ledger = CommitteeId::new("ledger").unwrap();
+    for committee in [ledger.clone(), refund()] {
+        speak(
+            &world.server_url(),
+            "tok-bob",
+            &NewEvent::new(committee, Kind::Note, person("bob"), "here"),
+        )
+        .await
+        .unwrap();
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let mut desk = Desk::new(
+        dir.path(),
+        "alice",
+        Locale::En,
+        &under(&world, "tok-alice", "secretaries = [\"claude\"]\n"),
+    );
+    desk.start().await;
+    desk.wait_registration().await;
+    let claude = desk.inbox("s-claude");
+    desk.session_start("s-claude", &claude).await.unwrap();
+    let codex = desk.inbox("s-codex");
+    desk.session_start_as("s-codex", &codex, "codex")
+        .await
+        .unwrap();
+    desk.wait_connected("claude", true).await;
+    desk.wait_connected("codex", true).await;
+    let sent: senate_bridge::ipc::SendReply = desk
+        .ipc(senate_bridge::ipc::Request::Send {
+            session: Laptop::session("s-codex"),
+            kind: SayKind::Question,
+            to: Vec::new(),
+            at: Some("/acme::ledger::senator::bob".parse().unwrap()),
+            body: "Does the hidden project retry too?".into(),
+            refs: None,
+            id: None,
+        })
+        .await;
+    let declared = || {
+        let children = world.daemon().admin.child_snapshot();
+        let seats = children.iter().flat_map(|child| &child.seats);
+        seats.filter(|seat| seat.committee == refund()).count()
+    };
+    eventually("its seats are declared above", || {
+        (declared() == 2).then_some(())
+    })
+    .await;
+    let top = desk.senate();
+    let response = reqwest::Client::new()
+        .put(format!(
+            "{}{}",
+            top.url,
+            senate_core::api::committee_visibility_path(&refund())
+        ))
+        .bearer_auth(&top.token)
+        .json(&senate_core::api::SetCommitteeVisibility {
+            private: true,
+            members: None,
+            id: senate_core::EventId::derived(0, "hide-refund"),
+        })
+        .send()
+        .await
+        .unwrap();
+    assert!(response.status().is_success(), "{response:?}");
+    eventually("its seats are no longer declared above", || {
+        (declared() == 0).then_some(())
+    })
+    .await;
+
+    let refused = desk
+        .try_ipc::<serde_json::Value>(senate_bridge::ipc::Request::Forward {
+            session: Laptop::session("s-claude"),
+            committee: refund(),
+            seq: sent.posted.seq,
+            authorize: false,
+            note: None,
+            id: None,
+        })
+        .await
+        .expect_err("a private committee's item stays below");
+    assert!(refused.to_string().contains("private"), "{refused:?}");
+    let above = world.events_of(&ledger).await;
+    assert!(!above.iter().any(|e| e.body.contains("hidden project")));
+
+    let refused = desk
+        .try_ipc::<serde_json::Value>(senate_bridge::ipc::Request::ParentContext {
+            session: Laptop::session("s-codex"),
+            ask: Default::default(),
+        })
+        .await
+        .expect_err("it has no committee above");
+    assert!(refused.to_string().contains("private"), "{refused:?}");
+    desk.stop().await;
+    world.stop().await;
+}

@@ -1976,3 +1976,172 @@ async fn an_archived_committees_refusal_outlasts_a_senate_above_that_cannot_take
     machine.shutdown().await;
     above.shutdown().await.unwrap();
 }
+
+impl Desk<'_> {
+    /// alice makes the committee here private, or public again.
+    async fn private(&self, private: bool, id: &str) {
+        self.top
+            .local_api()
+            .unwrap()
+            .set_committee_visibility(
+                &self.committee,
+                &senate_core::api::SetCommitteeVisibility {
+                    private,
+                    members: None,
+                    id: senate_core::EventId::derived(0, id),
+                },
+            )
+            .await
+            .unwrap();
+    }
+
+    /// Wait until the uplink has read `committee` here up to `seq`.
+    async fn passed(&self, seq: Seq) {
+        eventually("the uplink reads on", || async {
+            (self.read_here(&self.committee).await >= seq).then_some(())
+        })
+        .await;
+    }
+
+    /// What the thread `root` above holds of `kind`.
+    async fn said_above(&self, root: Seq, kind: Kind) -> Vec<Event> {
+        let thread = self.above.admin.thread(&self.committee, root).await;
+        let thread = thread.unwrap().into_iter();
+        thread.filter(|event| event.kind == kind).collect()
+    }
+}
+
+/// Nothing said on a committee that is private here goes up, into a thread
+/// it was asked in before either, and not later when it is public again. A
+/// wait on a person that is in force above still ends there, without a
+/// word on who ended it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn nothing_said_on_a_private_committee_goes_up() {
+    let above = acme().await;
+    let dir = tempfile::tempdir().unwrap();
+    let machine = machine_under(&above, &Paths::new(dir.path().join("h"))).await;
+    let desk = Desk {
+        above: &above,
+        top: machine.senate().unwrap(),
+        committee: CommitteeId::new("desk").unwrap(),
+    };
+    let asked = desk.asked_by("bob", "which parser?").await;
+    let incoming = arrives(desk.here(), &desk.committee, "which parser?").await;
+    let waiting = desk.asked_by("bob", "review it").await;
+    let (_, parked) = desk.handed(&waiting).await;
+    desk.parks(parked.seq, "alice", "which branch?").await;
+    desk.passed_up(waiting.seq, "which branch?").await;
+    let other = desk.asked_by("bob", "port it").await;
+    let (_, port) = desk.handed(&other).await;
+
+    desk.private(true, "close").await;
+    desk.answers(&incoming, "the secret one").await;
+    desk.parks(port.seq, "alice", "a secret question").await;
+    // alice answers claude here: above, the wait was over before that.
+    let last = desk
+        .here()
+        .append(
+            NewEvent::new(
+                desk.committee.clone(),
+                Kind::Answer,
+                person("alice"),
+                "the secret branch",
+            )
+            .in_thread(parked.seq)
+            .to(Desk::claude()),
+        )
+        .await
+        .unwrap()
+        .event;
+    desk.passed(last.seq).await;
+    assert!(desk.said_above(asked.seq, Kind::Answer).await.is_empty());
+    assert!(
+        child_statuses(above.admin.as_ref(), &desk.committee, other.seq)
+            .await
+            .is_empty()
+    );
+
+    let back = desk.taken_back(waiting.seq, 1).await;
+    assert_eq!(
+        back[0].0.meta[meta::ANSWERED_BY],
+        "/acme/alice-desk::desk::speaker"
+    );
+
+    desk.private(false, "open").await;
+    desk.answers(&incoming, "the open one").await;
+    arrives(above.admin.as_ref(), &desk.committee, "the open one").await;
+    let everything = all(above.admin.as_ref(), &desk.committee).await;
+    let everything = serde_json::to_string(&everything).unwrap();
+    assert!(!everything.contains("secret"), "{everything}");
+    machine.shutdown().await;
+    above.shutdown().await.unwrap();
+}
+
+/// Nothing from above is brought to a committee that is private here. Who
+/// asks it something there is told it was not delivered, once, and not
+/// why; nobody else is answered.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn nothing_from_above_reaches_a_private_committee() {
+    let above = acme().await;
+    let dir = tempfile::tempdir().unwrap();
+    let machine = machine_under(&above, &Paths::new(dir.path().join("h"))).await;
+    let desk = |committee: &str| Desk {
+        above: &above,
+        top: machine.senate().unwrap(),
+        committee: CommitteeId::new(committee).unwrap(),
+    };
+    let (closed, open) = (desk("closed"), desk("open"));
+    let before = closed.asked_by("bob", "asked before").await;
+    let (_, task) = closed.handed(&before).await;
+    closed.parks(task.seq, "alice", "which branch?").await;
+    closed.passed_up(before.seq, "which branch?").await;
+    closed.private(true, "close").await;
+    // Nobody is asked above any more what they could not answer.
+    closed.taken_back(before.seq, 1).await;
+
+    let bob = person("bob");
+    let from_bob = |kind: Kind, body: &str| {
+        NewEvent::new(closed.committee.clone(), kind, bob.clone(), body).to(closed.address())
+    };
+    let fresh = closed.asked_by("bob", "asked after").await;
+    closed
+        .says(
+            "tok-bob",
+            from_bob(Kind::Question, "and this?").in_thread(before.seq),
+        )
+        .await;
+    let note = closed
+        .says("tok-bob", from_bob(Kind::Note, "just so you know"))
+        .await;
+    let archived = StatusPayload::new(StatusState::Archived);
+    closed
+        .says(
+            "tok-bob",
+            NewEvent::new(closed.committee.clone(), Kind::Status, bob.clone(), "")
+                .in_thread(before.seq)
+                .with_meta(meta::STATUS, archived.value()),
+        )
+        .await;
+    // Each is answered above before what follows it is read.
+    for (root, count) in [(fresh.seq, 1), (before.seq, 1)] {
+        let told = eventually("the asker is told", || async {
+            let told = closed.said_above(root, Kind::Note).await;
+            (told.len() >= count).then_some(told)
+        })
+        .await;
+        assert_eq!(told.len(), count);
+        assert_eq!(told[0].to, std::slice::from_ref(&bob));
+        assert!(!told[0].body.contains("private"), "{}", told[0].body);
+    }
+    open.asked_by("bob", "still there?").await;
+    arrives(open.here(), &open.committee, "still there?").await;
+    assert_eq!(closed.said_above(note.seq, Kind::Note).await.len(), 1);
+    let here = all(closed.here(), &closed.committee).await;
+    for body in ["asked after", "and this?", "just so you know"] {
+        assert!(!here.iter().any(|event| event.body == body), "{body}");
+    }
+    let thread = folded(closed.here(), &closed.committee, task.seq).await;
+    assert_eq!(thread.state, StatusState::Suspended);
+    machine.shutdown().await;
+    above.shutdown().await.unwrap();
+}

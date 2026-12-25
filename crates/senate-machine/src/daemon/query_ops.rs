@@ -629,6 +629,8 @@ impl Shared {
         let Some(above) = &self.uplink else {
             return Err(refused(crate::parent::ParentError::NoParent));
         };
+        // Asking alone would name the committee there.
+        self.takes_part_above(&committee).await?;
         crate::parent::read(above, &committee, ask)
             .await
             .map_err(refused)
