@@ -71,6 +71,12 @@ is not the workspace's version. `cargo test -p senate-app-core` tests the
 core (state folding, names, sessions, both languages, the FFI against a
 fake daemon); it never touches `~/.senate`.
 
+To macOS a Debug build is an app of its own: "Senate Debug",
+`ai.elata.senate.macos.debug`, opening `senate-debug://` links. It keeps its
+own settings and is never started in the installed app's place. It checks no
+code identity either, so a signed daemon refuses it; use the fake daemon
+below.
+
 Without a Senate server, run the core's fake daemon. It serves `alice`
 with four committees, eight sessions on this machine in every state
 (`lead` chairs refund-v2 with a permission prompt waiting, `ledger` and
