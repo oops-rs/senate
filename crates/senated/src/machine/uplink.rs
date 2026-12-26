@@ -2117,7 +2117,7 @@ impl Worker {
             } else if unclear {
                 // First: once the word is in its thread, it is not asked
                 // again whose it is.
-                self.ask_whose(event, b).await?;
+                self.ask_whose(event, word.as_ref(), b).await?;
                 here.kind = Kind::Note;
                 here.to = vec![Address::Committee];
                 here.meta.remove(meta::ANSWERED_BY);
@@ -2162,8 +2162,14 @@ impl Worker {
     }
 
     /// Ask the desk here to pass `event` above on, a word that stays in the
-    /// thread of `b`: it is on its docket then, and its person is told.
-    async fn ask_whose(&self, event: &Event, b: &Brought) -> Result<(), Pass> {
+    /// thread of `b`: it is on its docket then, and its person is told. It
+    /// is said to be of `person` only when it is their own word.
+    async fn ask_whose(
+        &self,
+        event: &Event,
+        person: Option<&Address>,
+        b: &Brought,
+    ) -> Result<(), Pass> {
         let mut tasks = Vec::new();
         for (committee, seq, _) in b.tasks() {
             if !self.private_here(committee).await? {
@@ -2171,7 +2177,15 @@ impl Worker {
             }
         }
         let (tasks, seq, body) = (tasks.join(", "), b.seq, &event.body);
-        let by = event.on_behalf_of.as_ref().unwrap_or(&event.from);
+        let simulated = event.source.clone().filter(|source| source.simulated);
+        let by = match (&simulated, person) {
+            (Some(_), _) => self
+                .config
+                .locale
+                .pick("模拟聊天", "a simulated chat")
+                .into(),
+            (None, person) => person.unwrap_or(&event.from).to_string(),
+        };
         let ask = match self.config.locale {
             Locale::Zh => format!(
                 "无法确定 {by} 在上级 Senate 说的这句话是给哪个任务的，它留在线程 #{seq}，\
@@ -2184,9 +2198,10 @@ impl Worker {
             ),
         };
         let from = Address::Committee;
-        let ask = NewEvent::new(b.committee.clone(), Kind::Note, from, ask)
+        let mut ask = NewEvent::new(b.committee.clone(), Kind::Note, from, ask)
             .to(Address::Speaker)
             .with_id(derived(event, "uplink:whose"));
+        ask.source = simulated;
         self.store_here(ask, event).await.map(drop)
     }
 
@@ -2244,7 +2259,12 @@ impl Worker {
             }
             _ => question,
         };
-        Ok(task.map_or(Whose::Desk, |link| Whose::Task(link.task.clone(), false)))
+        // Some task has the thread, and it is not known to be for that one.
+        Ok(match task {
+            Some(link) => Whose::Task(link.task.clone(), false),
+            None if b.linked.is_empty() => Whose::Desk,
+            None => Whose::Unclear,
+        })
     }
 
     /// Whether the seat that has `task` asks a person something that the

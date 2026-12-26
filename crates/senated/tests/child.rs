@@ -3419,6 +3419,13 @@ impl Desk<'_> {
         let root = self.above.admin.append(root).await.unwrap().event;
         let task = arrives(self.here(), &self.committee, body).await;
         assert_eq!(task.to, [Self::claude()]);
+        // The office here puts such a request to the person first: a wait
+        // from before that would be over.
+        eventually("it is triaged", || async {
+            let task = folded(self.here(), &self.committee, task.seq).await;
+            task.escalation.is_some().then_some(())
+        })
+        .await;
         (online, root, task)
     }
 
@@ -4418,6 +4425,54 @@ async fn an_unclear_answer_ends_no_wait_in_the_thread_it_stays_in() {
         assert!(waits.escalation.is_some(), "a wait on {}", at.committee);
     }
     assert_eq!(desk.asked_to_pass_on("yes, the docs").await, 1);
+    machine.shutdown().await;
+    above.shutdown().await.unwrap();
+}
+
+/// The desk is asked to pass on also what the only task with the thread is
+/// not given, as its question was not seen; and a simulated chat is not said
+/// to be the word of whom it is played for.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_desk_is_asked_to_pass_on_what_no_task_is_given() {
+    let above = acme().await;
+    let dir = tempfile::tempdir().unwrap();
+    let machine = machine_under(&above, &Paths::new(dir.path().join("h"))).await;
+    let desk = Desk::on(&above, &machine, "desk");
+    let work = Desk::on(&above, &machine, "work");
+    let root = desk.asked_by("bob", "review it").await;
+    let incoming = arrives(desk.here(), &desk.committee, "review it").await;
+    let task = desk.handed_in_chat(&incoming, &work).await;
+    work.parks(task.seq, "alice", "delete it?").await;
+    desk.passed_up(root.seq, "delete it?").await;
+    desk.noted(1).await;
+    desk.told_having_seen(root.seq, "alice", "yes, review it", root.seq)
+        .await;
+    arrives(desk.here(), &desk.committee, "yes, review it").await;
+    assert_eq!(desk.asked_to_pass_on("yes, review it").await, 1);
+    assert!(!work.holds("yes, review it").await);
+
+    work.private(true, "private").await;
+    desk.taken_back(root.seq, 1).await;
+    let mut source = Desk::chat();
+    source.simulated = true;
+    let office = Address::Speaker;
+    let word = NewEvent::new(desk.committee.clone(), Kind::Note, office, "yes, delete it")
+        .on_behalf_of(person("alice"))
+        .with_source(source)
+        .to(desk.address())
+        .in_thread(root.seq);
+    above.admin.append(word).await.unwrap();
+    arrives(desk.here(), &desk.committee, "yes, delete it").await;
+    assert_eq!(desk.asked_to_pass_on("yes, delete it").await, 1);
+    let here = all(desk.here(), &desk.committee).await;
+    let said = |of: &str| {
+        let mut asks = here.iter().filter(|e| e.to == [Address::Speaker]);
+        asks.find(|e| e.body.ends_with(of)).unwrap()
+    };
+    assert!(said("yes, review it").body.contains("senator::alice"));
+    let simulated = said("yes, delete it");
+    assert!(simulated.is_simulated());
+    assert!(!simulated.body.contains("alice"), "{}", simulated.body);
     machine.shutdown().await;
     above.shutdown().await.unwrap();
 }
