@@ -667,7 +667,11 @@ is no log synchronisation between levels.**
   whether or not the parent has one of that name. Its seats are not
   declared above, nothing goes up or is brought to it, its desk forwards
   nothing up and its agents read no `parent_context`. A question or a
-  request from above gets a note that it was not delivered.
+  request from above gets a note that it was not delivered, and so does a
+  person's answer.
+- When a thread from above was handed to several tasks in the child, a
+  person's answer goes to the task that asked last, of what that person had
+  seen. When that is not clear it stays with the desk it was sent to.
 - What one says to the other gets there, or its author is told. When the
   Senate above gives no clear answer, only that thread waits. It is tried
   again, and each time whether it may go up is asked again. What the Senate
