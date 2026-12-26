@@ -3391,6 +3391,14 @@ impl Desk<'_> {
         }
     }
 
+    /// What `handle` says above that is no answer.
+    async fn remarks(&self, root: Seq, handle: &str, body: &str) -> Event {
+        let word = NewEvent::new(self.committee.clone(), Kind::Note, person(handle), body)
+            .in_thread(root)
+            .to(self.address());
+        self.says(&format!("tok-{handle}"), word).await
+    }
+
     /// What `handle` answers above, having seen all up to `seen`.
     async fn told_having_seen(&self, root: Seq, handle: &str, body: &str, seen: Seq) -> Event {
         let word = NewEvent::new(self.committee.clone(), Kind::Answer, person(handle), body)
@@ -3777,7 +3785,7 @@ async fn a_yes_does_not_go_to_a_question_that_is_not_there() {
     desk.passed_up(root.seq, "which branch?").await;
     desk.noted(1).await;
     let second = desk.handed_in_chat(&incoming, &work).await;
-    desk.told(root.seq, "bob", "be quick").await;
+    desk.remarks(root.seq, "bob", "be quick").await;
     let word = arrives(work.here(), &work.committee, "be quick").await;
     assert_eq!(word.thread, Some(second.seq));
 
@@ -3785,7 +3793,7 @@ async fn a_yes_does_not_go_to_a_question_that_is_not_there() {
     gate.fails("delete everything?", 503, OWN_WORDS);
     work.parks(second.seq, "alice", "delete everything?").await;
     gate.failed("delete everything?", 1).await;
-    desk.told(root.seq, "alice", "yes, main").await;
+    desk.remarks(root.seq, "alice", "yes, main").await;
     let word = arrives(work.here(), &work.committee, "yes, main").await;
     assert_eq!(word.thread, Some(first.seq));
     work.resumed(first.seq).await;
@@ -3796,11 +3804,11 @@ async fn a_yes_does_not_go_to_a_question_that_is_not_there() {
     let waits = waits.escalation.unwrap();
     let asked = work.here().get(&work.committee, waits.seq).await;
     work.told_undelivered(&asked.unwrap().unwrap()).await;
-    desk.told(root.seq, "alice", "yes, do").await;
+    desk.remarks(root.seq, "alice", "yes, do").await;
     let word = arrives(work.here(), &work.committee, "yes, do").await;
     assert_eq!(word.thread, Some(first.seq));
     work.takes_back(second.seq).await;
-    desk.told(root.seq, "alice", "thanks").await;
+    desk.remarks(root.seq, "alice", "thanks").await;
     let word = arrives(work.here(), &work.committee, "thanks").await;
     assert_eq!(word.thread, Some(second.seq));
     // A plain question that was refused is not taken back.
@@ -3813,7 +3821,7 @@ async fn a_yes_does_not_go_to_a_question_that_is_not_there() {
     let plain = plain.in_thread(second.seq).to(person("alice"));
     let plain = work.here().append(plain).await.unwrap().event;
     work.told_undelivered(&plain).await;
-    desk.told(root.seq, "alice", "yes, v2").await;
+    desk.remarks(root.seq, "alice", "yes, v2").await;
     let word = arrives(work.here(), &work.committee, "yes, v2").await;
     assert_eq!(word.thread, Some(first.seq));
     machine.shutdown().await;
@@ -3994,8 +4002,8 @@ async fn an_answer_in_a_chat_is_as_old_as_the_chat() {
 }
 
 /// A chat written just after the thread was handed on goes to that task,
-/// though the hand-over was seen here only later. A question that is still
-/// open goes first then.
+/// though the hand-over was seen here only later; an answer to a question
+/// from before stays with the desk.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_chat_goes_to_the_task_the_thread_was_just_handed_to() {
     let dir = tempfile::tempdir().unwrap();
@@ -4031,18 +4039,20 @@ async fn a_chat_goes_to_the_task_the_thread_was_just_handed_to() {
         });
         desk.passed_on(&chat).await;
         desk.caught_up().await;
-        let open = case == "still asked";
-        assert_eq!(one.holds(&chat.body).await, open, "{case}");
-        assert_eq!(two.holds(&chat.body).await, !open, "{case}");
+        assert!(!one.holds(&chat.body).await, "{case}");
+        let handed = case == "nothing asked";
+        assert_eq!(two.holds(&chat.body).await, handed, "{case}");
+        assert_eq!(desk.holds(&chat.body).await, !handed, "{case}");
     }
     machine.shutdown().await;
     above.shutdown().await.unwrap();
 }
 
-/// An answer goes to the task that still asks its author something, also
-/// when the thread was handed on since; else to the one it was handed to.
+/// An answer after the thread was handed on to another task stays with the
+/// desk, whoever was asked and whether it was answered: it ends no wait.
+/// Any other word goes to that task, and so does the answer to what it asks.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn an_answer_goes_to_the_task_that_still_asks_its_author() {
+async fn an_answer_after_a_hand_over_stays_with_the_desk() {
     let above = acme().await;
     let dir = tempfile::tempdir().unwrap();
     let machine = machine_under(&above, &Paths::new(dir.path().join("h"))).await;
@@ -4052,48 +4062,134 @@ async fn an_answer_goes_to_the_task_that_still_asks_its_author() {
         Desk::on(&above, &machine, "two"),
     );
     // Whom the first task asks, whether plainly, whether they answered it
-    // before the thread was handed on, and whether what alice says then is
-    // for the first.
-    for (asked, plainly, answered, first) in [
-        ("alice", false, false, true),
-        ("alice", true, false, true),
-        ("alice", false, true, false),
-        ("alice", true, true, false),
-        ("bob", false, false, false),
+    // before the thread was handed on, how alice says it then, and whether
+    // all is read above again in between.
+    for (asked, plainly, answered, how, anew) in [
+        ("alice", false, false, "chat", false),
+        ("alice", false, false, "app", false),
+        ("alice", false, false, "app, seen", false),
+        ("alice", true, false, "chat", false),
+        ("alice", false, true, "app", false),
+        ("alice", true, true, "chat", false),
+        ("bob", false, false, "app", false),
+        ("alice", false, false, "app", true),
     ] {
-        for chat in [true, false] {
-            let case = format!("{asked}, plainly {plainly}, answered {answered}, chat {chat}");
-            let root = desk.asked_by("bob", &case).await;
-            let incoming = arrives(desk.here(), &desk.committee, &case).await;
-            let task = desk.handed_on(&incoming, &one).await;
-            let question = format!("which branch? {case}");
-            if plainly {
-                one.asks_plainly(task.seq, asked, &question, &desk).await;
-            } else {
-                one.parks(task.seq, asked, &question).await;
-                desk.passed_up(root.seq, &question).await;
-            }
-            desk.caught_up().await;
-            let says = async |body: &str| {
-                if chat {
+        let case = format!("{asked}, plainly {plainly}, answered {answered}, {how}, anew {anew}");
+        let root = desk.asked_by("bob", &case).await;
+        let incoming = arrives(desk.here(), &desk.committee, &case).await;
+        let task = desk.handed_on(&incoming, &one).await;
+        let question = format!("which branch? {case}");
+        let asks = if plainly {
+            one.asks_plainly(task.seq, asked, &question, &desk).await
+        } else {
+            one.parks(task.seq, asked, &question).await;
+            desk.passed_up(root.seq, &question).await.0
+        };
+        desk.caught_up().await;
+        let says = async |body: &str, seen: Seq| {
+            match how {
+                "chat" => {
                     let chat = desk.chats(root.seq, "alice", body).await;
                     desk.passed_on(&chat).await;
-                } else {
+                }
+                "app" => {
                     desk.told(root.seq, "alice", body).await;
                 }
-                desk.caught_up().await;
-            };
-            if answered {
-                let body = format!("main: {case}");
-                says(&body).await;
-                assert!(one.holds(&body).await, "{case}");
+                _ => {
+                    desk.told_having_seen(root.seq, "alice", body, seen).await;
+                }
             }
-            desk.handed_in_chat(&incoming, &two).await;
-            let body = format!("yes: {case}");
-            says(&body).await;
-            assert_eq!(one.holds(&body).await, first, "{case}");
-            assert_eq!(two.holds(&body).await, !first, "{case}");
+            desk.caught_up().await;
+        };
+        if answered {
+            let body = format!("main: {case}");
+            says(&body, asks.seq).await;
+            assert!(one.holds(&body).await, "{case}");
         }
+        let second = desk.handed_in_chat(&incoming, &two).await;
+        if anew {
+            for _ in 0..5 {
+                let beyond = Some(serde_json::json!(99_999));
+                let beyond = desk.here().save_checkpoint("uplink:cursor:desk", beyond);
+                beyond.await.unwrap();
+                desk.caught_up().await;
+            }
+        }
+        let body = format!("yes: {case}");
+        says(&body, asks.seq).await;
+        assert!(desk.holds(&body).await, "{case}");
+        assert!(!one.holds(&body).await, "{case}");
+        assert!(!two.holds(&body).await, "{case}");
+        let first = folded(one.here(), &one.committee, task.seq).await;
+        let waits = !plainly && !answered;
+        assert_eq!(first.escalation.is_some(), waits, "{case}");
+
+        let body = format!("by the way: {case}");
+        desk.remarks(root.seq, "bob", &body).await;
+        desk.caught_up().await;
+        if !anew {
+            assert!(two.holds(&body).await, "{case}");
+        }
+        let question = format!("delete it? {case}");
+        two.parks(second.seq, "alice", &question).await;
+        let (asks, _) = desk.passed_up(root.seq, &question).await;
+        desk.caught_up().await;
+        let body = format!("yes, delete it: {case}");
+        says(&body, asks.seq).await;
+        assert!(two.holds(&body).await, "{case}");
+        assert!(!one.holds(&body).await, "{case}");
+        two.resumed(second.seq).await;
+        let first = folded(one.here(), &one.committee, task.seq).await;
+        assert_eq!(first.escalation.is_some(), waits, "{case}");
+    }
+    machine.shutdown().await;
+    above.shutdown().await.unwrap();
+}
+
+/// A yes goes to who asked last of what was seen, also when that one asked
+/// something else since: not to another task that waits on its author.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_yes_to_a_question_that_was_replaced_ends_no_other_wait() {
+    let above = acme().await;
+    let dir = tempfile::tempdir().unwrap();
+    let machine = machine_under(&above, &Paths::new(dir.path().join("h"))).await;
+    let desk = Desk::on(&above, &machine, "desk");
+    let (one, two) = (
+        Desk::on(&above, &machine, "one"),
+        Desk::on(&above, &machine, "two"),
+    );
+    for plainly in [true, false] {
+        let case = format!("plainly {plainly}");
+        let root = desk.asked_by("bob", &case).await;
+        let incoming = arrives(desk.here(), &desk.committee, &case).await;
+        let first = desk.handed_on(&incoming, &one).await;
+        let second = desk.handed_on(&incoming, &two).await;
+        let delete = format!("delete it? {case}");
+        one.parks(first.seq, "alice", &delete).await;
+        desk.passed_up(root.seq, &delete).await;
+        desk.caught_up().await;
+        let mut seen = Vec::new();
+        for what in ["docs", "tests"] {
+            let question = format!("review the {what}? {case}");
+            seen.push(if plainly {
+                two.asks_plainly(second.seq, "alice", &question, &desk)
+                    .await
+            } else {
+                two.parks(second.seq, "alice", &question).await;
+                desk.passed_up(root.seq, &question).await.0
+            });
+            desk.caught_up().await;
+        }
+        let yes = format!("yes, the docs: {case}");
+        desk.told_having_seen(root.seq, "alice", &yes, seen[0].seq)
+            .await;
+        arrives(two.here(), &two.committee, &yes).await;
+        desk.caught_up().await;
+        assert!(!one.holds(&yes).await, "{case}");
+        let first = folded(one.here(), &one.committee, first.seq).await;
+        assert!(first.escalation.is_some(), "{case}: the first wait is over");
+        let second = folded(two.here(), &two.committee, second.seq).await;
+        assert_eq!(second.escalation.is_some(), !plainly, "{case}");
     }
     machine.shutdown().await;
     above.shutdown().await.unwrap();
@@ -4147,55 +4243,6 @@ async fn a_question_is_still_asked_after_a_word_that_is_not_about_it() {
         assert!(!one.holds(&yes).await, "{case}");
         let waits = folded(one.here(), &one.committee, first.seq).await;
         assert!(waits.escalation.is_some(), "{case}: the wait is over");
-    }
-    machine.shutdown().await;
-    above.shutdown().await.unwrap();
-}
-
-/// A plain question that was answered in an app is so also in what a version
-/// from before kept, and when all is read above again.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_plain_question_that_was_answered_stays_so() {
-    let above = acme().await;
-    let dir = tempfile::tempdir().unwrap();
-    let machine = machine_under(&above, &Paths::new(dir.path().join("h"))).await;
-    let desk = Desk::on(&above, &machine, "desk");
-    let (one, two) = (
-        Desk::on(&above, &machine, "one"),
-        Desk::on(&above, &machine, "two"),
-    );
-    for upgraded in [true, false] {
-        for answered in [true, false] {
-            let case = format!("upgraded {upgraded}, answered {answered}");
-            let root = desk.asked_by("bob", &case).await;
-            let incoming = arrives(desk.here(), &desk.committee, &case).await;
-            let task = desk.handed_on(&incoming, &one).await;
-            let question = format!("which branch? {case}");
-            one.asks_plainly(task.seq, "alice", &question, &desk).await;
-            desk.caught_up().await;
-            if answered {
-                let body = format!("main: {case}");
-                desk.told(root.seq, "alice", &body).await;
-                arrives(one.here(), &one.committee, &body).await;
-            }
-            desk.caught_up().await;
-            if upgraded {
-                desk.as_before_links(root.seq).await;
-            } else {
-                for _ in 0..5 {
-                    let beyond = Some(serde_json::json!(999));
-                    let beyond = desk.here().save_checkpoint("uplink:cursor:desk", beyond);
-                    beyond.await.unwrap();
-                    desk.caught_up().await;
-                }
-            }
-            desk.handed_in_chat(&incoming, &two).await;
-            let yes = format!("yes: {case}");
-            desk.told(root.seq, "alice", &yes).await;
-            desk.caught_up().await;
-            assert_eq!(one.holds(&yes).await, !answered, "{case}");
-            assert_eq!(two.holds(&yes).await, answered, "{case}");
-        }
     }
     machine.shutdown().await;
     above.shutdown().await.unwrap();
@@ -4407,13 +4454,19 @@ async fn an_answer_finds_its_task_after_an_upgrade() {
     desk.passed_up(root.seq, "delete the table?").await;
     desk.noted(2).await;
     desk.as_before_links(root.seq).await;
-    let yes = desk.told_having_seen(root.seq, "alice", "yes", seen.seq);
-    let yes = yes.await;
-    let word = arrives(one.here(), &one.committee, "yes").await;
-    assert_eq!(word.thread, Some(first.seq));
-    one.resumed(first.seq).await;
-    assert!(!two.holds("yes").await, "it went to the other task");
-    // Known from then on, also when the first one waits no more.
+    // When the thread was handed to the second is not known.
+    desk.told_having_seen(root.seq, "alice", "yes, main", seen.seq)
+        .await;
+    arrives(desk.here(), &desk.committee, "yes, main").await;
+    assert!(!one.holds("yes, main").await && !two.holds("yes, main").await);
+    desk.noted(2).await;
+    // The second asked last.
+    let yes = desk.told(root.seq, "alice", "yes").await;
+    let word = arrives(two.here(), &two.committee, "yes").await;
+    assert_eq!(word.thread, Some(second.seq));
+    two.resumed(second.seq).await;
+    assert!(!one.holds("yes").await, "it went to the other task");
+    // Known from then on, also when the second one waits no more.
     desk.noted(1).await;
     desk.read_again(&yes).await;
     assert!(!desk.holds("yes").await, "the desk got it too");

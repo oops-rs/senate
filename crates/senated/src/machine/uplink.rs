@@ -63,10 +63,10 @@
 //!   what they say after the escalation got there counts; anybody else's
 //!   word reaches the seat and ends nothing, and what a senator presiding
 //!   as Speaker says on a person's behalf is nobody's word. When a thread
-//!   was handed to several tasks here, an answer goes to the one that
-//!   still asks its author something they had seen. Any other word goes to
-//!   the one that asked last of that, or that the thread was handed to
-//!   since, else to the desk. A thread archived above by a person is archived here, in each of its
+//!   was handed to several tasks here, a word goes to the one that asked
+//!   last of what its author had seen. The desk gets an answer when the
+//!   thread was handed on since, and what is not clear otherwise. A
+//!   thread archived above by a person is archived here, in each of its
 //!   tasks, and nothing is said back.
 //!
 //! A committee that is private here takes no part in any of this, whether
@@ -377,10 +377,6 @@ struct Linked {
     /// force there then, to say who ends it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     asked: Option<Name>,
-    /// Whether whom a plain question asks has said something to its task
-    /// since they could have seen it: no wait ends then, to tell.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    answered: bool,
 }
 
 impl Linked {
@@ -436,6 +432,14 @@ impl Brought {
     fn question(&self, event: &Event) -> Option<&Linked> {
         let seen = self.linked.iter().filter(|l| l.is_question_seen_in(event));
         seen.max_by_key(|l| l.at)
+    }
+
+    /// Whether the thread was handed on to another task after `question`,
+    /// and before `event` above, or when is not known.
+    fn handed_since(&self, question: &Linked, event: &Event) -> bool {
+        let since = |at| Some(at) >= question.at && event.seq > at;
+        let mut handed = self.linked.iter().filter(|l| l.asks.is_none());
+        handed.any(|l| l.task != question.task && l.at.is_none_or(since))
     }
 
     /// The last task that the thread was handed on to before `event` above.
@@ -1046,7 +1050,6 @@ impl Worker {
                     asks: Some(event.seq),
                     at: waits.map(|pending| pending.at),
                     asked: None,
-                    answered: false,
                 });
             }
         }
@@ -1057,7 +1060,6 @@ impl Worker {
             asks: None,
             at: None,
             asked: None,
-            answered: false,
         });
         Ok(())
     }
@@ -1096,36 +1098,14 @@ impl Worker {
             asked.extend(event.map(|event| (link.clone(), event)));
         }
         let mut found = Vec::new();
-        let mut words = Vec::new();
         let look = |there: &Event| {
-            match asked.iter().find(|(_, event)| is_sent_as(event, there)) {
-                Some((link, event)) => found.push((link.standing_as(there), event)),
-                None if matches!(there.kind, Kind::Answer | Kind::Note) => {
-                    words.push(there.clone())
-                }
-                None => {}
-            }
+            let ours = asked.iter().find(|(_, event)| is_sent_as(event, there));
+            found.extend(ours.map(|(link, _)| link.standing_as(there)));
             false
         };
         self.find_above(above, thread, PAGE, look).await?;
-        for (link, event) in &mut found {
-            let Some((person, _)) = self.asks(event) else {
-                continue;
-            };
-            let here = self.thread_here(&link.task.0, link.task.1).await?;
-            link.answered = words.iter().any(|word| {
-                let by = match word.from == Address::Speaker && !word.is_simulated() {
-                    true => word.on_behalf_of.as_ref(),
-                    false => Some(&word.from),
-                };
-                let id = derived(word, "uplink:down");
-                by.and_then(Address::as_senator).map(SenatorName::name) == Some(&person)
-                    && link.is_question_seen_in(word)
-                    && here.iter().any(|event| event.id == id)
-            });
-        }
         let last = brought.recipient.take();
-        found.into_iter().for_each(|(link, _)| brought.link(link));
+        found.into_iter().for_each(|link| brought.link(link));
         brought.recipient = last;
         Ok(())
     }
@@ -2097,7 +2077,7 @@ impl Worker {
         if let Some(b) = brought {
             here = here.in_thread(b.seq);
             let mut task = match answers {
-                true => self.task_of_word(event, word.as_ref(), b, &entries).await?,
+                true => self.task_of_word(event, b, &entries).await?,
                 false => None,
             };
             if let Some(((committee, ..), again)) = &task
@@ -2144,8 +2124,6 @@ impl Worker {
             tracing::warn!(%error, "deterministic triage on uplinked event failed");
         }
         if let Some((task, b, person)) = answered {
-            self.note_answer(event, thread, &task, &b.committee, &person)
-                .await?;
             self.resume_below(parent, event, &task, b, &person).await?;
         }
         if brought.is_none() {
@@ -2162,15 +2140,14 @@ impl Worker {
 
     /// The task that `event` above, a word to the committee of `b` here, is
     /// for, and whether it has it already; `entries` are all that is kept
-    /// of its thread. An answer of `person` is for the one that asks them
-    /// something still. Else it is the one that asked last of what its author
-    /// can have seen, or one the thread was handed on to later, unless they
-    /// say what they saw. None: the desk's. A yes is not given to who asked
-    /// something else.
+    /// of its thread. It is the one that asked last of what its author can
+    /// have seen. When the thread was handed on to another later, an answer
+    /// is the desk's (None); any other word is for that one, unless its
+    /// author says what they saw. A yes is not given to who asked something
+    /// else.
     async fn task_of_word(
         &self,
         event: &Event,
-        person: Option<&Address>,
         b: &Brought,
         entries: &[(String, Brought)],
     ) -> Result<Option<(Task, bool)>, Pass> {
@@ -2195,11 +2172,12 @@ impl Worker {
         if entries.iter().any(|(_, other)| later(other)) {
             return Ok(None);
         }
+        // Nor is it known whether an answer is for who asked, or for whom
+        // the thread was handed to since.
         if event.kind == Kind::Answer
-            && let Some(person) = person
-            && let Some(open) = self.open_question(event, person, b).await?
+            && question.is_some_and(|question| b.handed_since(question, event))
         {
-            return Ok(Some((open.task.clone(), false)));
+            return Ok(None);
         }
         let on = b.handed(event).filter(|handed| match question {
             Some(question) => handed.at >= question.at && seen_by_author(event).is_none(),
@@ -2216,85 +2194,6 @@ impl Worker {
             _ => question,
         };
         Ok(task.map(|link| (link.task.clone(), false)))
-    }
-
-    /// The last question to `person`, whose answer `event` is above, that
-    /// they can have seen and that has no answer yet.
-    async fn open_question<'b>(
-        &self,
-        event: &Event,
-        person: &Address,
-        b: &'b Brought,
-    ) -> Result<Option<&'b Linked>, Pass> {
-        let Some(name) = person.as_senator().map(SenatorName::name) else {
-            return Ok(None);
-        };
-        let mut last: Option<&Linked> = None;
-        for (committee, thread, seat) in b.tasks() {
-            let board = self.board_here(committee, *thread, Seq(u64::MAX)).await?;
-            let Some(task) = board.get(*thread) else {
-                continue;
-            };
-            let waits = task.escalation.as_ref().filter(|wait| wait.to == *name);
-            let waits = waits.map(|wait| wait.seq);
-            let directed = task.directed.iter();
-            let directed = directed.filter(|asked| asked.person == *name && !asked.escalated);
-            let directed: Vec<Seq> = directed.map(|asked| asked.seq).collect();
-            // What they said above in an app is not stored here as theirs,
-            // and leaves a plain question on the board.
-            let open = |link: &&Linked| {
-                let of = |asks| waits == Some(asks) || !link.answered && directed.contains(&asks);
-                link.task == (committee.clone(), *thread, seat.clone())
-                    && link.is_question_seen_in(event)
-                    && link.asks.is_some_and(of)
-            };
-            last = b
-                .linked
-                .iter()
-                .filter(open)
-                .chain(last)
-                .max_by_key(|l| l.at);
-        }
-        Ok(last)
-    }
-
-    /// `event` above, a word of `person`, is with the task `task` here: note
-    /// which plain questions of it to them that answers, as all they can
-    /// have seen.
-    async fn note_answer(
-        &self,
-        event: &Event,
-        thread: Seq,
-        (committee, seq, _): &Task,
-        desk: &CommitteeId,
-        person: &Address,
-    ) -> Result<(), Pass> {
-        let (key, brought) = self.brought_to(&event.committee, thread, desk).await?;
-        let Some(mut brought) = brought else {
-            return Ok(());
-        };
-        let name = person.as_senator().map(SenatorName::name);
-        let mut noted = false;
-        for i in 0..brought.linked.len() {
-            let link = &brought.linked[i];
-            if link.answered
-                || (&link.task.0, &link.task.1) != (committee, seq)
-                || !link.is_question_seen_in(event)
-            {
-                continue;
-            }
-            let asked = self.asked_as(link).await?;
-            let asked = asked.filter(|asked| asked.kind == Kind::Question);
-            let asked = asked.and_then(|asked| self.asks(&asked));
-            if asked.is_some_and(|(asked, _)| Some(&asked) == name) {
-                brought.linked[i].answered = true;
-                noted = true;
-            }
-        }
-        match noted {
-            true => self.put(&key, &brought).await,
-            false => Ok(()),
-        }
     }
 
     /// Whether the seat that has `task` asks a person something that the
@@ -2459,25 +2358,14 @@ impl Worker {
         thread: Seq,
         upto: Seq,
     ) -> Result<Option<Seq>, Pass> {
-        let board = self.board_here(committee, thread, upto).await?;
-        Ok(board
-            .get(thread)
-            .and_then(|t| Some(t.escalation.as_ref()?.seq)))
-    }
-
-    /// The thread `thread` on `committee` here, as of the event `upto`.
-    async fn board_here(
-        &self,
-        committee: &CommitteeId,
-        thread: Seq,
-        upto: Seq,
-    ) -> Result<TaskBoard, Pass> {
         let events = self.thread_here(committee, thread).await?;
         let mut board = TaskBoard::new(self.hub.roster_now().people());
         for event in events.iter().filter(|e| e.seq <= upto) {
             board.observe(event);
         }
-        Ok(board)
+        Ok(board
+            .get(thread)
+            .and_then(|t| Some(t.escalation.as_ref()?.seq)))
     }
 
     /// Our own `event` above in the thread `thread` there: when it asks a
@@ -3308,7 +3196,6 @@ impl Worker {
             asks: asks.then_some(event.seq),
             at: read,
             asked: None,
-            answered: false,
         });
         self.put(&key, &brought).await
     }
