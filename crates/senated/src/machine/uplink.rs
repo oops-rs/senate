@@ -436,7 +436,7 @@ impl Brought {
     /// The last task that the thread was handed on to before `event` above.
     fn handed(&self, event: &Event) -> Option<&Linked> {
         let handed = self.linked.iter().filter(|l| l.asks.is_none());
-        let before = |l: &&Linked| l.at.is_none_or(|at| event.seq > at);
+        let before = |l: &&Linked| l.at.is_none_or(|at| said_at(event) > at);
         handed.filter(before).max_by_key(|l| l.at)
     }
 }
@@ -452,7 +452,19 @@ fn is_sent_as(event: &Event, there: &Event) -> bool {
 /// it was there by then, and its author had seen it (when they say what
 /// they saw).
 fn can_have_seen(event: &Event, at: Seq) -> bool {
-    event.seq > at && seen_by_author(event).is_none_or(|seen| seen >= at)
+    said_at(event) > at && seen_by_author(event).is_none_or(|seen| seen >= at)
+}
+
+/// When what `event` says above was said there: what the Speaker's office
+/// passes on from a chat platform, when the person wrote it.
+fn said_at(event: &Event) -> Seq {
+    let chat = event.meta.get(meta::RELAYED_FROM).and_then(|v| v.as_u64());
+    match chat {
+        Some(chat) if event.from == Address::Speaker && event.source.is_some() => {
+            event.seq.min(Seq(chat))
+        }
+        _ => event.seq,
+    }
 }
 
 /// A thread here whose escalation was passed up and is in force above:
@@ -2180,14 +2192,26 @@ impl Worker {
         (committee, seq, seat): &Task,
         else_asked: bool,
     ) -> Result<bool, Pass> {
-        let waits = self.waits_here(committee, *seq, Seq(u64::MAX)).await?;
-        let to_go = self.to_go(committee, *seq).await?;
-        let asked = self.thread_here(committee, *seq).await?;
+        let unseen = self.unseen(event, b, committee, *seq, else_asked).await?;
+        Ok(unseen.iter().any(|asked| asked.from == *seat))
+    }
+
+    /// The questions of seats in the thread `thread` here of which
+    /// [`Self::asks_unseen`] speaks.
+    async fn unseen(
+        &self,
+        event: &Event,
+        b: &Brought,
+        committee: &CommitteeId,
+        thread: Seq,
+        else_asked: bool,
+    ) -> Result<Vec<Event>, Pass> {
+        let waits = self.waits_here(committee, thread, Seq(u64::MAX)).await?;
+        let to_go = self.to_go(committee, thread).await?;
+        let mut asked = self.thread_here(committee, thread).await?;
         // The office here can park the thread on a person itself.
-        let mut asked = asked
-            .iter()
-            .filter(|e| e.from == *seat && self.asks(e).is_some());
-        Ok(asked.any(|asked| {
+        asked.retain(|e| e.from != Address::Speaker && self.asks(e).is_some());
+        asked.retain(|asked| {
             let of = |l: &&Linked| l.task.0 == *committee && l.asks == Some(asked.seq);
             match b.linked.iter().find(of).and_then(|link| link.at) {
                 Some(at) => !can_have_seen(event, at),
@@ -2197,12 +2221,13 @@ impl Worker {
                         || (else_asked && asked.kind == Kind::Question)
                 }
             }
-        }))
+        });
+        Ok(asked)
     }
 
     /// How much of the thread `thread` here the person above can have seen
-    /// whose word `event` is: as theirs, from a chat platform, it ends a wait
-    /// on them in that thread, so not one of a seat that they do not know of.
+    /// whose word `event` is: as theirs, from a chat platform, it answers all
+    /// that thread asks them, so not what a seat asks that they do not know.
     async fn seen_here(
         &self,
         event: &Event,
@@ -2210,21 +2235,12 @@ impl Worker {
         committee: &CommitteeId,
         thread: Seq,
     ) -> Result<Seq, Pass> {
+        let unseen = self.unseen(event, b, committee, thread, b.unplaced).await?;
+        if let Some(first) = unseen.first() {
+            return Ok(Seq(first.seq.0 - 1));
+        }
         let events = self.thread_here(committee, thread).await?;
-        let last = events.last().map_or(thread, |last| last.seq);
-        let Some(wait) = self.waits_here(committee, thread, last).await? else {
-            return Ok(last);
-        };
-        let of = |l: &&Linked| l.task.0 == *committee && l.asks == Some(wait);
-        let known = b.linked.iter().find(of);
-        let known = known.is_some_and(|link| link.is_question_seen_in(event));
-        // The office here parks a thread on a person too: that is no question
-        // that goes up.
-        let office = |e: &Event| e.seq == wait && e.from == Address::Speaker;
-        Ok(match known || events.iter().any(office) {
-            true => last,
-            false => Seq(wait.0 - 1),
-        })
+        Ok(events.last().map_or(thread, |last| last.seq))
     }
 
     /// Which events of the thread `thread` here are still to go up.
@@ -2456,7 +2472,8 @@ impl Worker {
         by: &Locator,
         reason: Option<String>,
     ) -> Result<(), Pass> {
-        if self.closed_above(&pending.above, pending.thread).await? {
+        let closed = self.closed_above(&pending.above, pending.thread).await?;
+        if closed.is_some() {
             return Ok(());
         }
         let mut status = StatusPayload::new(StatusState::Processing);
@@ -2602,7 +2619,7 @@ impl Worker {
             // Read again after a reset, it can have been opened since, and
             // handed to a task that was not there yet.
             match self.closed_above(&event.committee, thread).await {
-                Ok(false) => return Ok(()),
+                Ok(since) if since.is_none_or(|since| event.seq < since) => return Ok(()),
                 Err(unread) if !self.gives_up(&unread) => return Err(unread),
                 _ => {}
             }
@@ -2716,9 +2733,13 @@ impl Worker {
         }
     }
 
-    /// Whether the thread `thread` above is closed: a status of this Senate
-    /// would open it again.
-    async fn closed_above(&self, committee: &CommitteeId, thread: Seq) -> Result<bool, Pass> {
+    /// Since when the thread `thread` above is closed, if it is: a status of
+    /// this Senate would open it again.
+    async fn closed_above(
+        &self,
+        committee: &CommitteeId,
+        thread: Seq,
+    ) -> Result<Option<Seq>, Pass> {
         let people = self.known.as_ref().map(|above| above.people.clone());
         let mut board = TaskBoard::new(people.unwrap_or_default());
         let fold = |event: &Event| {
@@ -2726,8 +2747,9 @@ impl Worker {
             false
         };
         self.find_above(committee, thread, PAGE, fold).await?;
-        let state = board.get(thread).map(|t| t.state);
-        Ok(state == Some(StatusState::Archived))
+        let closed = board.get(thread);
+        let closed = closed.filter(|t| t.state == StatusState::Archived);
+        Ok(closed.map(|t| t.since))
     }
 
     /// The root of the thread `thread` above, when `root` here came from
@@ -3438,7 +3460,7 @@ impl Worker {
         let Some(asked) = self.asked_above(&asked_on, origin.thread, &root).await? else {
             return undelivered(Why::Gone).await;
         };
-        if escalated && self.closed_above(&asked_on, origin.thread).await? {
+        if escalated && self.closed_above(&asked_on, origin.thread).await?.is_some() {
             return undelivered(Why::Closed).await;
         }
         let answered_by = local_author(

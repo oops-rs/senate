@@ -3897,6 +3897,97 @@ async fn an_answer_in_a_chat_ends_no_wait_its_author_had_not_seen() {
     above.shutdown().await.unwrap();
 }
 
+/// Nor does it answer a plain question like that, which stays with them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_answer_in_a_chat_leaves_a_question_its_author_had_not_seen() {
+    let dir = tempfile::tempdir().unwrap();
+    let (above, gate, machine) = gated(&dir).await;
+    let desk = Desk::on(&above, &machine, "desk");
+    let root = desk.asked_by("bob", "review it").await;
+    let (_, task) = desk.handed(&root).await;
+    let first = desk
+        .asks_plainly(task.seq, "alice", "use main?", &desk)
+        .await;
+    gate.fails("delete everything?", 503, OWN_WORDS);
+    let ask = NewEvent::new(
+        desk.committee.clone(),
+        Kind::Question,
+        Desk::claude(),
+        "delete everything?",
+    );
+    let ask = ask.in_thread(task.seq).to(person("alice"));
+    let second = desk.here().append(ask).await.unwrap().event;
+    gate.failed("delete everything?", 1).await;
+    let open = async || {
+        desk.caught_up().await;
+        let task = folded(desk.here(), &desk.committee, task.seq).await;
+        task.directed.iter().any(|asked| asked.seq == second.seq)
+    };
+    desk.told_in_chat(root.seq, "alice", "yes, main", None)
+        .await;
+    arrives(desk.here(), &desk.committee, "yes, main").await;
+    assert!(open().await, "it had not got there");
+    gate.heals();
+    let note = "[senator::alice]: delete everything?";
+    arrives(above.admin.as_ref(), &desk.committee, note).await;
+    desk.told_in_chat(root.seq, "alice", "yes, that", Some(first.seq))
+        .await;
+    arrives(desk.here(), &desk.committee, "yes, that").await;
+    assert!(open().await, "she had not seen it");
+    desk.told_in_chat(root.seq, "alice", "no, keep it", None)
+        .await;
+    arrives(desk.here(), &desk.committee, "no, keep it").await;
+    assert!(!open().await);
+    machine.shutdown().await;
+    above.shutdown().await.unwrap();
+}
+
+/// An answer in a chat is about what was asked before it was written, not
+/// before the office above passed it on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_answer_in_a_chat_is_as_old_as_the_chat() {
+    let above = acme().await;
+    let dir = tempfile::tempdir().unwrap();
+    let machine = machine_under(&above, &Paths::new(dir.path().join("h"))).await;
+    let desk = Desk::on(&above, &machine, "desk");
+    let (one, two) = (
+        Desk::on(&above, &machine, "one"),
+        Desk::on(&above, &machine, "two"),
+    );
+    let root = desk.asked_by("bob", "review it").await;
+    let incoming = arrives(desk.here(), &desk.committee, "review it").await;
+    let first = desk.handed_on(&incoming, &one).await;
+    let second = desk.handed_on(&incoming, &two).await;
+    one.parks(first.seq, "alice", "use main?").await;
+    desk.passed_up(root.seq, "use main?").await;
+    let chat = NewEvent::new(
+        desk.committee.clone(),
+        Kind::Chat,
+        person("alice"),
+        "yes, main",
+    );
+    let chat = chat.in_thread(root.seq).with_source(Desk::chat());
+    let chat = above.admin.append(chat).await.unwrap().event;
+    two.parks(second.seq, "alice", "delete everything?").await;
+    desk.passed_up(root.seq, "delete everything?").await;
+    let office = Address::Speaker;
+    let word = NewEvent::new(desk.committee.clone(), Kind::Answer, office, "yes, main")
+        .on_behalf_of(person("alice"))
+        .with_source(Desk::chat())
+        .to(desk.address())
+        .in_thread(root.seq)
+        .with_meta(meta::RELAYED_FROM, serde_json::json!(chat.seq));
+    above.admin.append(word).await.unwrap();
+    let word = arrives(one.here(), &one.committee, "yes, main").await;
+    assert_eq!(word.thread, Some(first.seq));
+    one.resumed(first.seq).await;
+    assert!(!two.holds("yes, main").await);
+    let waits = folded(two.here(), &two.committee, second.seq).await;
+    assert!(waits.escalation.is_some(), "the second wait is over");
+    machine.shutdown().await;
+    above.shutdown().await.unwrap();
+}
+
 /// A thread that was closed above and opened again closes no task that it
 /// was handed to since, when all is read there again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -3908,28 +3999,40 @@ async fn a_thread_opened_again_closes_nothing_when_read_again() {
     let work = Desk::on(&above, &machine, "work");
     let root = desk.asked_by("bob", "clean up").await;
     let incoming = arrives(desk.here(), &desk.committee, "clean up").await;
-    for state in [StatusState::Archived, StatusState::Processing] {
-        let status = StatusPayload::new(state);
+    let set = async |state, reason: &str| {
+        let mut status = StatusPayload::new(state);
+        status.reason = Some(reason.into());
         let status = NewEvent::new(desk.committee.clone(), Kind::Status, person("bob"), "")
             .in_thread(root.seq)
             .with_meta(meta::STATUS, status.value());
         desk.says("tok-bob", status).await;
         desk.caught_up().await;
-    }
+    };
+    // As after a log above that is shorter than it was.
+    let read_anew = async || {
+        for _ in 0..5 {
+            let beyond = Some(serde_json::json!(999));
+            let beyond = desk.here().save_checkpoint("uplink:cursor:desk", beyond);
+            beyond.await.unwrap();
+            desk.caught_up().await;
+        }
+        folded(work.here(), &work.committee, Seq(1)).await
+    };
+    set(StatusState::Archived, "too early").await;
+    set(StatusState::Processing, "go on").await;
     let task = desk.handed_on(&incoming, &work).await;
     work.parks(task.seq, "alice", "which branch?").await;
     desk.passed_up(root.seq, "which branch?").await;
     desk.noted(1).await;
-    // As after a log above that is shorter than it was.
-    for _ in 0..5 {
-        let beyond = Some(serde_json::json!(999));
-        let beyond = desk.here().save_checkpoint("uplink:cursor:desk", beyond);
-        beyond.await.unwrap();
-        desk.caught_up().await;
-    }
-    let now = folded(work.here(), &work.committee, task.seq).await;
+    assert_eq!(task.seq, Seq(1));
+    let now = read_anew().await;
     assert_ne!(now.state, StatusState::Archived);
     assert!(now.escalation.is_some());
+    // Closed for good, it is so for the reason it was closed last.
+    set(StatusState::Archived, "done").await;
+    let now = read_anew().await;
+    assert_eq!(now.state, StatusState::Archived);
+    assert_eq!(now.reason.as_deref(), Some("done"));
     machine.shutdown().await;
     above.shutdown().await.unwrap();
 }
