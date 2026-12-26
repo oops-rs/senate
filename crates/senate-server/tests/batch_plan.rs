@@ -152,6 +152,17 @@ async fn a_person_cannot_grant_in_someone_elses_name() {
     assert!(text.contains("authorized_by"), "{text}");
 }
 
+/// Only its owner can let a plan run on an agent.
+#[tokio::test]
+async fn a_person_cannot_grant_a_plan_on_someone_elses_agent() {
+    let (server, root) = seated().await;
+    let mut p = plan(root, "bob");
+    let (status, why) = refused(&server, BOB, &grant(person_addr("bob"), &p)).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{why}");
+    p.authorized_by = name("alice");
+    ok(&server, ALICE, &grant(person_addr("alice"), &p)).await;
+}
+
 #[tokio::test]
 async fn a_plan_must_be_exact() {
     let (server, root) = seated().await;

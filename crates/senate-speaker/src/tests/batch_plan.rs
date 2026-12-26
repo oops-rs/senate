@@ -25,6 +25,7 @@ async fn hub_with_eval() -> (Arc<MemoryHub>, Seq) {
     hub.append(bind_event(&refund(), GROUP))
         .await
         .expect("bind");
+    hub.connect(&refund(), &path("claude"));
     hub.connect(&refund(), &path("copilot"));
     let root = hub
         .append(NewEvent::new(
@@ -47,7 +48,7 @@ fn plan(root: Seq) -> BatchPlan {
         evaluation_id: Some("office#483".into()),
         repo: "oops-rs/office".into(),
         base_sha: SHA.into(),
-        authorized_by: name("alice"),
+        authorized_by: name("bob"),
         authorized_caller: path("claude"),
         execution_seat: path("copilot"),
         allowed_batches: vec!["case-1".into(), "case-2".into()],
@@ -100,7 +101,7 @@ fn parked(events: &[Event], root: Seq) -> Vec<StatusPayload> {
 async fn an_in_scope_dispatch_is_granted_by_rule_once_across_retries_and_restarts() {
     let (hub, root) = hub_with_eval().await;
     let p = plan(root);
-    hub.append(grant(user("alice"), &p)).await.unwrap();
+    hub.append(grant(user("bob"), &p)).await.unwrap();
     let rig = Rig::start(hub.clone()).await;
     let sent = rig.append(dispatch(&p, "case-1")).await;
     rig.settle().await;
@@ -117,7 +118,7 @@ async fn an_in_scope_dispatch_is_granted_by_rule_once_across_retries_and_restart
         .unwrap();
     for part in [
         p.plan_id.to_string().as_str(),
-        "alice",
+        "bob",
         "case-1",
         "test",
         "[senator::copilot]",
@@ -163,7 +164,7 @@ fn assert_refused(events: &[Event], sent: Seq, why: &str) {
 async fn a_batch_outside_the_allowlist_goes_to_a_person() {
     let (hub, root) = hub_with_eval().await;
     let p = plan(root);
-    hub.append(grant(user("alice"), &p)).await.unwrap();
+    hub.append(grant(user("bob"), &p)).await.unwrap();
     let rig = Rig::start(hub).await;
     let sent = rig.append(dispatch(&p, "case-9")).await;
     rig.settle().await;
@@ -175,7 +176,7 @@ async fn a_batch_outside_the_allowlist_goes_to_a_person() {
 async fn a_revoked_plan_grants_nothing() {
     let (hub, root) = hub_with_eval().await;
     let p = plan(root);
-    hub.append(grant(user("alice"), &p)).await.unwrap();
+    hub.append(grant(user("bob"), &p)).await.unwrap();
     hub.append(
         NewEvent::new(refund(), Kind::Note, user("alice"), "revoke")
             .in_thread(root)
@@ -202,7 +203,7 @@ async fn an_expired_plan_grants_nothing() {
     let (hub, root) = hub_with_eval().await;
     let mut p = plan(root);
     p.expires_at = Utc::now() - Duration::seconds(1);
-    hub.append(grant(user("alice"), &p)).await.unwrap();
+    hub.append(grant(user("bob"), &p)).await.unwrap();
     let rig = Rig::start(hub).await;
     let sent = rig.append(dispatch(&p, "case-1")).await;
     rig.settle().await;
@@ -213,7 +214,7 @@ async fn an_expired_plan_grants_nothing() {
 async fn a_replaced_execution_seat_does_not_inherit_the_plan() {
     let (hub, root) = hub_with_eval().await;
     let p = plan(root);
-    hub.append(grant(user("alice"), &p)).await.unwrap();
+    hub.append(grant(user("bob"), &p)).await.unwrap();
     // copilot was replaced: unseated, its successor seated under a new name.
     let mut r = roster();
     r.unseat(&path("copilot"));
@@ -248,7 +249,7 @@ async fn an_agents_self_granted_plan_is_no_plan() {
 async fn an_ordinary_agent_request_still_goes_to_the_person() {
     let (hub, root) = hub_with_eval().await;
     let p = plan(root);
-    hub.append(grant(user("alice"), &p)).await.unwrap();
+    hub.append(grant(user("bob"), &p)).await.unwrap();
     let rig = Rig::start(hub).await;
     // No dispatch payload: the body's claim of a plan is no grant.
     let sent = rig
@@ -274,7 +275,7 @@ async fn an_ordinary_agent_request_still_goes_to_the_person() {
 async fn a_request_posted_inside_a_granted_thread_gets_no_verdict_of_its_own() {
     let (hub, root) = hub_with_eval().await;
     let p = plan(root);
-    hub.append(grant(user("alice"), &p)).await.unwrap();
+    hub.append(grant(user("bob"), &p)).await.unwrap();
     let rig = Rig::start(hub).await;
     let sent = rig.append(dispatch(&p, "case-1")).await;
     rig.settle().await;

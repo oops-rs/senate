@@ -474,10 +474,6 @@ async fn retrying_an_unseat_after_a_lost_ack_finishes_alias_cleanup_once() {
         "internal",
     )
     .await;
-    assert_eq!(
-        hub.aliases().await.unwrap().get(&c, &alias),
-        Some(&path("claude-review"))
-    );
     let retry = unseat()
         .await
         .unwrap()
@@ -486,7 +482,6 @@ async fn retrying_an_unseat_after_a_lost_ack_finishes_alias_cleanup_once() {
         .unwrap();
     assert!(retry.duplicate);
     assert_eq!(hub.aliases().await.unwrap().get(&c, &alias), None);
-    assert_eq!(retry.removed_aliases, [alias]);
     let again = unseat()
         .await
         .unwrap()

@@ -144,44 +144,35 @@ impl Engine {
         if !self.judges(&event.committee) {
             return Ok(RootVerdict::Skip);
         }
-        let plan_thread = if senate_core::is_dispatch(event) {
-            match senate_core::BatchDispatch::of(event) {
-                Some(dispatch) => {
-                    self.hub
-                        .thread(&event.committee, dispatch.parent_root)
-                        .await?
-                }
-                None => Vec::new(),
-            }
+        // Whether a plan covers a dispatch is for the server alone: it knows
+        // every agent that was not removed from the committee, and writes the
+        // verdict and the wait for a person itself.
+        if senate_core::is_dispatch(event) {
+            return Ok(match self.hub.triage_deterministic_root(event).await? {
+                Some(triage) => RootVerdict::Logged {
+                    triage,
+                    already_parked: true,
+                },
+                None => RootVerdict::Skip,
+            });
+        }
+        let (seat_grants, seated) = if event.kind == Kind::Request {
+            (
+                self.hub.seat_grants(&event.committee).await?,
+                self.hub.committee_agents(&event.committee).await?,
+            )
         } else {
-            Vec::new()
+            (Default::default(), Vec::new())
         };
-        let (seat_grants, seated) =
-            if event.kind == Kind::Request && !senate_core::is_dispatch(event) {
-                (
-                    self.hub.seat_grants(&event.committee).await?,
-                    self.hub.committee_agents(&event.committee).await?,
-                )
-            } else {
-                (Default::default(), Vec::new())
-            };
         if let Some(deterministic) = senate_core::deterministic_root_triage(
             event,
             &self.roster,
-            &plan_thread,
+            &[],
             &seat_grants,
             &seated,
             l,
             chrono::Utc::now(),
         ) {
-            if senate_core::is_dispatch(event) && deterministic.verdict != TriageVerdict::Agent {
-                tracing::info!(
-                    committee = %event.committee,
-                    seq = %event.seq,
-                    reason = ?deterministic.reason,
-                    "batch dispatch refused by the scope check"
-                );
-            }
             return Ok(RootVerdict::Write(deterministic));
         }
         match self.desk_turn(&event.committee).await {

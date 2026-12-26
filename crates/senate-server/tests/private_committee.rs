@@ -135,7 +135,8 @@ async fn private_committee_acl_anti_enumeration_and_agent_isolation() {
         .json()
         .await
         .unwrap();
-    assert!(matches!(resolved, Resolved::Unknown { .. }));
+    // The answer for a committee that does not exist.
+    assert!(matches!(resolved, Resolved::Elsewhere));
 
     // 3. Carol (Speaker, not in members) does NOT see Alice's private committee in
     //    her normal /v1/me or /v1/directory, but CAN explicitly inspect /visibility.

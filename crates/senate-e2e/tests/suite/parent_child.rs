@@ -1724,3 +1724,132 @@ async fn a_question_forwarded_twice_is_asked_once_above() {
     desk.stop().await;
     world.stop().await;
 }
+
+/// A question from a child Senate can be sent on above to another committee.
+/// It arrives once however often the client asks, and the answer to what the
+/// office above sent on comes back down to the agent that asked.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_question_sent_on_above_is_answered_back_down() {
+    use senate_core::api::ThreadOperation;
+
+    let world = team_above().await;
+    let ledger = CommitteeId::new("ledger").unwrap();
+    let payments = CommitteeId::new("payments").unwrap();
+    for (committee, who) in [(&ledger, "bob"), (&payments, "pm")] {
+        speak(
+            &world.server_url(),
+            &format!("tok-{who}"),
+            &NewEvent::new(committee.clone(), Kind::Note, person(who), "here"),
+        )
+        .await
+        .unwrap();
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let mut desk = Desk::new(
+        dir.path(),
+        "alice",
+        Locale::En,
+        &under(&world, "tok-alice", "secretaries = [\"claude\"]\n"),
+    );
+    desk.start().await;
+    desk.wait_registration().await;
+    let claude = desk.inbox("s-claude");
+    desk.session_start("s-claude", &claude).await.unwrap();
+    let codex = desk.inbox("s-codex");
+    desk.session_start_as("s-codex", &codex, "codex")
+        .await
+        .unwrap();
+    desk.wait_connected("claude", true).await;
+    desk.wait_connected("codex", true).await;
+    let sent: senate_bridge::ipc::SendReply = desk
+        .ipc(senate_bridge::ipc::Request::Send {
+            session: Laptop::session("s-codex"),
+            kind: SayKind::Question,
+            to: Vec::new(),
+            at: Some("/acme::ledger::senator::bob".parse().unwrap()),
+            body: "Who pays out refunds?".into(),
+            refs: None,
+            id: None,
+        })
+        .await;
+    let up: senate_bridge::ipc::Forwarded = desk
+        .ipc(senate_bridge::ipc::Request::Forward {
+            session: Laptop::session("s-claude"),
+            committee: refund(),
+            seq: sent.posted.seq,
+            authorize: false,
+            note: None,
+            id: None,
+        })
+        .await;
+
+    // Bob sends it on himself, and his client asks a second time.
+    let send_on = ThreadOperation::Forward {
+        to: "payments::senator::pm".parse().unwrap(),
+        authorize: false,
+        note: None,
+    }
+    .append_command(
+        ledger.clone(),
+        person("bob"),
+        up.posted.seq,
+        senate_core::EventId::new(),
+    );
+    let first = speak(&world.server_url(), "tok-bob", &send_on)
+        .await
+        .unwrap();
+    let again = speak(&world.server_url(), "tok-bob", &send_on)
+        .await
+        .unwrap();
+    assert_eq!(first.seq, again.seq);
+    let there = world.events_of(&payments).await;
+    let there: Vec<_> = there
+        .iter()
+        .filter(|e| e.body.contains("Who pays out refunds?"))
+        .collect();
+    assert_eq!(there.len(), 1, "{there:#?}");
+    let receipts = world.events_of(&ledger).await;
+    let receipts = receipts
+        .iter()
+        .filter(|e| e.thread == Some(up.posted.seq) && e.meta.contains_key(meta::FORWARDED_TO));
+    assert_eq!(receipts.count(), 1);
+
+    // And as the office, as the desk does.
+    let origin = Origin {
+        locator: senate_core::Locator::at("/acme".parse().unwrap(), ledger, alice_desk()),
+        thread: up.posted.seq,
+    };
+    let by_office = NewEvent::new(
+        payments.clone(),
+        Kind::Question,
+        Address::Speaker,
+        "Who pays out refunds?",
+    )
+    .to(person("pm"))
+    .with_meta(meta::ACTED_BY, serde_json::json!("bob"))
+    .with_meta(meta::ORIGIN, origin.value());
+    let by_office = speak(&world.server_url(), "tok-bob", &by_office)
+        .await
+        .unwrap();
+    speak(
+        &world.server_url(),
+        "tok-pm",
+        &NewEvent::new(payments, Kind::Answer, person("pm"), "The bank does.")
+            .in_thread(by_office.seq),
+    )
+    .await
+    .unwrap();
+    let down = eventually_async("the answer below", || async {
+        desk.events_of(&refund())
+            .await
+            .into_iter()
+            .find(|e| e.body.contains("The bank does."))
+    })
+    .await;
+    assert_eq!(down.kind, Kind::Answer);
+    assert_eq!(down.to, [senator("codex")]);
+    assert_eq!(down.thread, Some(sent.posted.seq));
+    codex.wait_for("The bank does.").await;
+    desk.stop().await;
+    world.stop().await;
+}

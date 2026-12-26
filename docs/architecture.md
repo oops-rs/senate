@@ -458,7 +458,9 @@ question routing (`senate_core::triage`, [Built-in session decoupling](builtin-s
      `Service`) addressing agents they own is released as `Agent`.
   2. `batch_plan`: a root `BatchDispatch` is checked against its parent thread's
      active human `BatchPlan` and fails closed on expiry, revocation, or scope
-     mismatch.
+     mismatch. Only the owner of the agent that does the work can grant such a
+     plan. The server alone judges a dispatch. The built-in session follows its
+     verdict.
   3. `seat_grant`: a root `request` covered for every recipient by `own_agent`
      or an active, unexpired human `SeatGrant` on a seated agent is released as
      `Agent`.

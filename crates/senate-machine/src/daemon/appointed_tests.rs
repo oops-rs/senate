@@ -1433,8 +1433,11 @@ async fn chair_answers_the_claude_request_its_notice_was_opened_for() -> anyhow:
     signal(ClaudeApprovalSignal::Pending).await;
     let seq = post().await;
     let typed = async {
-        let (mut stream, _) = terminal.accept().await.unwrap();
+        let (stream, _) = terminal.accept().await.unwrap();
+        let mut stream = tokio::io::BufReader::new(stream);
+        ipc::read_line(&mut stream).await.unwrap().unwrap();
         stream
+            .get_mut()
             .write_u8(crate::host::control::ANSWERED)
             .await
             .unwrap();

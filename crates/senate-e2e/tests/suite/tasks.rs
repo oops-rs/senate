@@ -358,3 +358,91 @@ async fn people_are_invited_to_the_agent_group_by_mention() {
     );
     world.stop().await;
 }
+
+/// A plan covers an agent that has not been on the committee yet: its owner
+/// approved it, and nobody removed it. The server and the Speaker both judge
+/// a dispatch, whichever sees it first, and must agree.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_plan_covers_an_agent_that_never_joined_the_committee() {
+    use senate_core::{
+        BatchAction, BatchDispatch, BatchPlan, EventId, NewEvent, RULE_BATCH_PLAN, SeatedAgent,
+        TriagePayload,
+    };
+
+    let world = Setup::new()
+        .server(|c| {
+            for (agent, owner) in [("planner", "alice"), ("runner", "bob")] {
+                c.roster
+                    .agents
+                    .push(SeatedAgent::new(path(agent), name(owner)));
+            }
+        })
+        .start()
+        .await;
+    let url = world.server_url();
+    let root = speak(
+        &url,
+        "tok-alice",
+        &NewEvent::new(committee(), Kind::Note, person("alice"), "evaluation"),
+    )
+    .await
+    .unwrap()
+    .seq;
+    let batches: Vec<String> = (0..20).map(|n| format!("case-{n}")).collect();
+    let plan = BatchPlan {
+        plan_id: EventId::new(),
+        committee: committee(),
+        parent_root: root,
+        evaluation_id: None,
+        repo: "oops-rs/office".into(),
+        base_sha: "0a6e8a10c0ffee0a6e8a10c0ffee0a6e8a10c0ff".into(),
+        authorized_by: name("bob"),
+        authorized_caller: path("planner"),
+        execution_seat: path("runner"),
+        allowed_batches: batches.clone(),
+        allowed_actions: vec![BatchAction::Test],
+        expires_at: chrono::Utc::now() + chrono::Duration::hours(1),
+    };
+    let grant = NewEvent::new(committee(), Kind::Note, person("bob"), "batch plan")
+        .in_thread(root)
+        .with_meta(meta::BATCH_PLAN, plan.value())
+        .with_id(plan.plan_id.clone());
+    speak(&url, "tok-bob", &grant).await.unwrap();
+    for batch in batches {
+        let dispatch = BatchDispatch {
+            plan_id: plan.plan_id.clone(),
+            parent_root: root,
+            batch_id: batch.clone(),
+            action: BatchAction::Test,
+            repo: plan.repo.clone(),
+            base_sha: plan.base_sha.clone(),
+        };
+        let request = NewEvent::new(committee(), Kind::Request, senator("planner"), "run it")
+            .to(senator("runner"))
+            .with_meta(meta::BATCH_DISPATCH, dispatch.value())
+            .with_id(dispatch.event_id());
+        let asked = speak(&url, "tok-alice", &request).await.unwrap().seq;
+        let verdict = eventually_async("the verdict", || async {
+            let events = world.events().await;
+            events
+                .iter()
+                .filter(|e| e.thread == Some(asked))
+                .find_map(TriagePayload::of)
+        })
+        .await;
+        assert_eq!(
+            verdict.verdict,
+            TriageVerdict::Agent,
+            "{batch}: {verdict:?}"
+        );
+        assert_eq!(verdict.rule.as_deref(), Some(RULE_BATCH_PLAN));
+    }
+    world.settle().await;
+    let events = world.events().await;
+    let parked: Vec<_> = events
+        .iter()
+        .filter(|e| StatusPayload::of(e).is_some())
+        .collect();
+    assert!(parked.is_empty(), "nothing waits for a person: {parked:#?}");
+    world.stop().await;
+}
