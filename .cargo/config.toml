@@ -1,0 +1,6 @@
+# Tests of the daemon run its deepest calls, server included, on one thread.
+# In a debug build that takes about the 2 MiB a thread gets by default.
+# `senated` gives its own threads 8 MiB (`WORKER_STACK`): with half of that,
+# a test still overflows long before the daemon would.
+[env]
+RUST_MIN_STACK = "4194304"
