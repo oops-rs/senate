@@ -175,8 +175,6 @@ const ENOUGH: u32 = 10;
 const UNCLEAR: u32 = 3;
 /// The most late threads [`UplinkHealth::late`] lists.
 const LATE_CAP: usize = 20;
-/// The most links [`Brought::linked`] keeps.
-const LINKED_CAP: usize = 50;
 /// Events read per page.
 const PAGE: usize = 200;
 /// The most events here [`UplinkHealth::pending_events`] counts.
@@ -358,17 +356,28 @@ struct Brought {
 /// A task here, and the seat that has it.
 type Task = (CommitteeId, Seq, Address);
 
-/// A task here that a thread above was handed to.
+/// What links a task here to a thread above: a question of its seat to a
+/// person there, or that it was handed on to that seat.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct Linked {
     task: Task,
-    /// The event here that asked a person above; `None` when the task was
-    /// only handed on.
+    /// The event here that asks; `None` when the task was handed on.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     asks: Option<Seq>,
-    /// Where that stands above, once it was read there.
+    /// Where the question stands above, once it was read there. For a task
+    /// that was handed on, how far that log was read by then.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     at: Option<Seq>,
+    /// Whom a question that stands there as a `note` asks: no wait is in
+    /// force there then, to say who ends it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    asked: Option<Name>,
+}
+
+impl Linked {
+    fn is_question_seen_in(&self, event: &Event) -> bool {
+        self.asks.is_some() && self.at.is_some_and(|at| can_have_seen(event, at))
+    }
 }
 
 impl Brought {
@@ -381,85 +390,66 @@ impl Brought {
         }
     }
 
-    /// With what an earlier version linked.
-    fn read(mut self) -> Self {
-        if self.linked.is_empty()
-            && let Some(task) = self.recipient.clone()
-        {
-            self.linked.push(Linked {
-                task,
-                asks: None,
-                at: None,
-            });
-        }
-        self
-    }
-
-    /// Link `task`. A question that is said again stands where it did.
-    fn link(&mut self, task: Task, asks: Option<Seq>) {
-        self.recipient = Some(task.clone());
-        let again = |l: &Linked| l.task == task && l.asks == asks;
-        if asks.is_some() && self.linked.iter().any(again) {
+    fn link(&mut self, link: Linked) {
+        let same = |l: &Linked| l.task == link.task && l.asks == link.asks;
+        // A question that is said again stands where it did.
+        if link.asks.is_some() && link.at.is_none() && self.linked.iter().any(same) {
             return;
         }
-        self.linked.retain(|l| !again(l));
-        self.linked.push(Linked {
-            task,
-            asks,
-            at: None,
-        });
-        let over = self.linked.len().saturating_sub(LINKED_CAP);
-        self.linked.drain(..over);
-    }
-
-    /// The question `asks` of `task` stands at `at` above, after all that
-    /// were read there before it.
-    fn stands(&mut self, task: Task, asks: Seq, at: Seq) {
-        let link = Linked {
-            task,
-            asks: Some(asks),
-            at: Some(at),
-        };
-        let same = |l: &Linked| l.task == link.task && l.asks.is_none_or(|a| a == asks);
-        let was = self.linked.iter().position(same);
         self.linked.retain(|l| !same(l));
-        let read = self.linked.iter().rposition(|l| l.at.is_some());
-        let to = read.map_or(0, |read| read + 1);
-        let to = to.max(was.unwrap_or(0)).min(self.linked.len());
-        self.linked.insert(to, link);
+        self.recipient = Some(link.task.clone());
+        self.linked.push(link);
     }
 
-    /// The tasks linked, each once, the last one last.
+    /// The tasks linked, each once.
     fn tasks(&self) -> Vec<&Task> {
         let mut tasks: Vec<&Task> = Vec::new();
         for link in &self.linked {
-            tasks.retain(|task| *task != &link.task);
-            tasks.push(&link.task);
+            if !tasks.contains(&&link.task) {
+                tasks.push(&link.task);
+            }
         }
         tasks
     }
 
-    /// The task that `event` above, a word in the thread, is for: with
-    /// several, the last one whose question its author can have seen. None
-    /// when that is no one's: a yes is not given to who asked something else.
-    fn task_for(&self, event: &Event) -> Option<&Task> {
-        if let [only] = self.tasks().as_slice() {
-            return Some(only);
-        }
-        let says = seen_by_author(event).is_some();
-        let seen = |link: &&Linked| match link.at {
-            Some(at) => can_have_seen(event, at),
-            // Handed on last, it goes on there, unless they say what they saw.
-            None => link.asks.is_none() && !says,
-        };
-        self.linked.iter().rev().find(seen).map(|link| &link.task)
+    /// The last question that the author of `event` above can have seen, of
+    /// `task` or of any.
+    fn question(&self, event: &Event, task: Option<&Task>) -> Option<&Linked> {
+        let of = |l: &&Linked| task.is_none_or(|task| &l.task == task);
+        let seen = |l: &&Linked| l.is_question_seen_in(event);
+        self.linked
+            .iter()
+            .filter(of)
+            .filter(seen)
+            .max_by_key(|l| l.at)
     }
 
-    /// Where the last question stands above that the author of `event` can
-    /// have seen.
-    fn last_seen(&self, event: &Event) -> Option<Seq> {
-        let stand = self.linked.iter().filter_map(|link| link.at);
-        stand.filter(|at| can_have_seen(event, *at)).max()
+    /// The task that `event` above, a word in the thread, is for: the one
+    /// that asked last of what its author can have seen, or one the thread
+    /// was handed on to later, unless they say what they saw. None when it
+    /// is no one's: a yes is not given to who asked something else.
+    fn task_for(&self, event: &Event) -> Option<&Task> {
+        let handed = self.linked.iter().filter(|l| l.asks.is_none());
+        let handed = handed
+            .filter(|l| l.at.is_none_or(|at| event.seq > at))
+            .max_by_key(|l| l.at);
+        let link = match (self.question(event, None), handed) {
+            (Some(question), Some(handed))
+                if handed.at >= question.at && seen_by_author(event).is_none() =>
+            {
+                handed
+            }
+            (Some(question), _) => question,
+            (None, Some(handed)) => {
+                let asks = |l: &Linked| l.task == handed.task && l.asks.is_some();
+                if self.linked.iter().any(asks) {
+                    return None;
+                }
+                handed
+            }
+            (None, None) => return None,
+        };
+        Some(&link.task)
     }
 }
 
@@ -525,6 +515,13 @@ impl Above {
 
     fn is_person(&self, name: &Name) -> bool {
         self.people.handles().any(|h| h == name)
+    }
+
+    /// [`Self::word_of`], of what a seat that waits on a person takes for
+    /// their word.
+    fn says_word(&self, event: &Event) -> Option<Address> {
+        self.word_of(event)
+            .filter(|_| matches!(event.kind, Kind::Answer | Kind::Note))
     }
 
     /// The person above whose own word `event` there is, if it is one's:
@@ -990,11 +987,60 @@ impl Worker {
             .checkpoints(prefix)
             .await
             .map_err(|e| Pass::Failed(format!("reading {prefix}*: {e}")))?;
-        let read = |(key, value)| match serde_json::from_value::<Brought>(value) {
-            Ok(brought) => Ok((key, brought.read())),
-            Err(e) => Err(Pass::Failed(format!("reading {key}: {e}"))),
+        let mut read = Vec::new();
+        for (key, value) in found {
+            let mut brought: Brought = serde_json::from_value(value)
+                .map_err(|e| Pass::Failed(format!("reading {key}: {e}")))?;
+            if brought.linked.is_empty() && brought.recipient.is_some() {
+                self.recover_links(&key, &mut brought).await?;
+            }
+            read.push((key, brought));
+        }
+        Ok(read)
+    }
+
+    /// Link what an entry of an earlier version, `brought` under `key`,
+    /// does not name: it has only the task linked last. The questions still
+    /// in force above say where they stand.
+    async fn recover_links(&self, key: &str, brought: &mut Brought) -> Result<(), Pass> {
+        let Some(last) = brought.recipient.clone() else {
+            return Ok(());
         };
-        found.into_iter().map(read).collect()
+        brought.link(Linked {
+            task: last.clone(),
+            asks: None,
+            at: None,
+            asked: None,
+        });
+        let waits = self.hub.checkpoints(ESCALATED).await;
+        for (at, value) in waits.map_err(|e| Pass::Failed(format!("reading {ESCALATED}*: {e}")))? {
+            let Ok(pending) = serde_json::from_value::<Escalated>(value) else {
+                continue;
+            };
+            let place = at.strip_prefix(ESCALATED).and_then(|p| p.rsplit_once(':'));
+            let Some((committee, thread)) =
+                place.and_then(|(c, t)| Some((CommitteeId::new(c).ok()?, Seq(t.parse().ok()?))))
+            else {
+                continue;
+            };
+            if *key != format!("{DOWN}{}:{}", pending.above, pending.thread)
+                || pending.desk != brought.committee
+            {
+                continue;
+            }
+            let wait = self.hub.get(&committee, pending.seq).await;
+            let wait = wait.map_err(|e| Pass::Failed(format!("reading {at}: {e}")))?;
+            if let Some(wait) = wait {
+                brought.link(Linked {
+                    task: (committee, thread, wait.from),
+                    asks: Some(pending.seq),
+                    at: Some(pending.at),
+                    asked: None,
+                });
+            }
+        }
+        brought.recipient = Some(last);
+        Ok(())
     }
 
     /// Where the thread `thread` on `above` was brought to: one entry per
@@ -1703,10 +1749,10 @@ impl Worker {
             }
             if self.private_here(&committee).await? {
                 // Whoever waits for an answer is told there is none, once
-                // each, and so is a person whose answer reaches nobody.
-                let answers =
-                    event.kind == Kind::Answer && above.people.is_person_address(&event.from);
-                if !answers && !matches!(event.kind, Kind::Question | Kind::Request) {
+                // each, and so is a person whose word in a thread reaches
+                // nobody. Not another Senate: that could go on for ever.
+                let word = event.thread.is_some() && above.says_word(event).is_some();
+                if !word && !matches!(event.kind, Kind::Question | Kind::Request) {
                     return Ok(());
                 }
                 let body = format!(
@@ -1844,11 +1890,9 @@ impl Worker {
         };
         let intended = senate_core::locator::intended(event)
             .unwrap_or_else(|| Locator::at(self.here(), committee.clone(), Address::Speaker));
-        let (down_key, brought) = self
-            .brought_to(&event.committee, thread, &committee)
-            .await?;
-        let brought = brought.as_ref();
         let entries = self.brought(&event.committee, thread).await?;
+        let brought = entries.iter().find(|(_, b)| b.committee == committee);
+        let brought = brought.map(|(_, brought)| brought);
         // A new thread for a committee archived here: said above, in its
         // thread, and passed over (the committee takes no new threads). It
         // is new here also when the thread there was brought to another.
@@ -1918,26 +1962,21 @@ impl Worker {
         }
         // A person's own word above, when it is one: it answers the seat
         // here that waits on a person, whoever carried it.
-        let word = above
-            .word_of(event)
-            .filter(|_| matches!(event.kind, Kind::Answer | Kind::Note));
+        let word = above.says_word(event);
         let mut answered = None;
         if let Some(b) = brought {
             here = here.in_thread(b.seq);
             let relayed = event.from == Address::Speaker && event.source.is_some();
-            // It may be about what another committee asked there later.
-            let clear = entries
-                .iter()
-                .all(|(_, other)| other.last_seen(event) <= b.last_seen(event));
             if (relayed || word.is_some())
-                && clear
-                && let Some((committee, seq, recipient)) = b.task_for(event)
-                && !self.private_here(committee).await?
+                && let Some(task) = self.task_of_word(event, b, &entries).await?
+                && !self.private_here(&task.0).await?
             {
+                let (committee, seq, recipient) = &task;
                 here.committee = committee.clone();
                 here.thread = Some(*seq);
                 here.to = vec![recipient.clone()];
-                answered = word.map(|person| (committee.clone(), *seq, person));
+                let question = b.question(event, Some(&task)).cloned();
+                answered = word.map(|person| (task, question, person));
             }
         }
         let Some(stored) = self.store_here(here, event).await? else {
@@ -1955,17 +1994,59 @@ impl Worker {
         {
             tracing::warn!(%error, "deterministic triage on uplinked event failed");
         }
-        if let Some((committee, seq, person)) = answered {
-            self.resume_below(parent, event, &committee, seq, &person)
+        if let Some((task, question, person)) = answered {
+            self.resume_below(parent, event, &task, question.as_ref(), &person)
                 .await?;
         }
         if brought.is_none() {
             // Read again after a reset, it is stored already, and where it
             // was put then is where its thread stays.
+            let (key, _) = self
+                .brought_to(&event.committee, thread, &committee)
+                .await?;
             let b = Brought::new(committee, stored.thread.unwrap_or(stored.seq));
-            self.put(&down_key, &b).await?;
+            self.put(&key, &b).await?;
         }
         Ok(())
+    }
+
+    /// The task that `event` above, a word to the committee of `b` here, is
+    /// for; `entries` are all that is kept of its thread. None: the desk's.
+    async fn task_of_word(
+        &self,
+        event: &Event,
+        b: &Brought,
+        entries: &[(String, Brought)],
+    ) -> Result<Option<Task>, Pass> {
+        // Read again, it stays where it was put then.
+        let ids = [derived(event, "uplink:down")];
+        if self.has_any(&b.committee, b.seq, &ids).await? {
+            return Ok(None);
+        }
+        for task in b.tasks() {
+            if self.has_any(&task.0, task.1, &ids).await? {
+                return Ok(Some(task.clone()));
+            }
+        }
+        // It may be about what another committee asked there later.
+        let last = |b: &Brought| b.question(event, None).and_then(|q| q.at);
+        if entries.iter().any(|(_, other)| last(other) > last(b)) {
+            return Ok(None);
+        }
+        Ok(b.task_for(event).cloned())
+    }
+
+    /// Whether the thread `thread` here has an event with one of `ids`.
+    async fn has_any(
+        &self,
+        committee: &CommitteeId,
+        thread: Seq,
+        ids: &[EventId],
+    ) -> Result<bool, Pass> {
+        let events = self.hub.thread(committee, thread).await;
+        let events =
+            events.map_err(|e| Pass::Failed(format!("reading the thread {thread} here: {e}")))?;
+        Ok(events.iter().any(|event| ids.contains(&event.id)))
     }
 
     /// Append `here`, what `event` above becomes in this log, and what is
@@ -2083,7 +2164,13 @@ impl Worker {
         let Some((task, wait)) = wait else {
             return Ok(());
         };
-        brought.stands(task, wait.seq, event.seq);
+        let note = (event.kind == Kind::Note).then(|| event.meta.get(meta::RELAY_ASKED_PERSON));
+        brought.link(Linked {
+            task,
+            asks: Some(wait.seq),
+            at: Some(event.seq),
+            asked: note.flatten().and_then(|name| name.as_str()?.parse().ok()),
+        });
         self.put(&key, &brought).await?;
         let Some(asked) = asked else {
             return Ok(());
@@ -2210,29 +2297,41 @@ impl Worker {
     /// above is not the one named here); that it is over is then said
     /// above like any other end. Somebody else's word, one said before the
     /// escalation got there, or one about an earlier wait than the thread
-    /// is parked by now, is delivered and changes nothing.
+    /// is parked by now, is delivered and changes nothing. A wait that got
+    /// there as a note only is known by its `question`.
     async fn resume_below(
         &self,
         parent: &SenatePath,
         event: &Event,
-        committee: &CommitteeId,
-        seq: Seq,
+        (committee, seq, _): &Task,
+        question: Option<&Linked>,
         person: &Address,
     ) -> Result<(), Pass> {
         let key = format!("{ESCALATED}{committee}:{seq}");
-        let Some(pending) = self.get::<Escalated>(&key).await? else {
-            return Ok(());
+        let pending = self.get::<Escalated>(&key).await?;
+        let pending = pending.filter(|pending| pending.is_answered_by(event));
+        let (asked, wait) = match (&pending, question) {
+            (Some(pending), _) => (Some(&pending.asked), Some(pending.seq)),
+            (None, Some(question)) => (question.asked.as_ref(), question.asks),
+            (None, None) => return Ok(()),
         };
-        if !pending.is_answered_by(event)
-            || person.as_senator().map(SenatorName::name) != Some(&pending.asked)
-            || self.waits_here(committee, seq, Seq(u64::MAX)).await? != Some(pending.seq)
+        if asked.is_none()
+            || person.as_senator().map(SenatorName::name) != asked
+            || self.waits_here(committee, *seq, Seq(u64::MAX)).await? != wait
         {
             return Ok(());
         }
         let mut status = StatusPayload::new(StatusState::Processing);
         status.withdraw = true;
-        self.status_below(parent, event, committee, seq, &status, "uplink:down-resume")
-            .await
+        self.status_below(
+            parent,
+            event,
+            committee,
+            *seq,
+            &status,
+            "uplink:down-resume",
+        )
+        .await
     }
 
     /// A `status` here in the thread `seq` on `committee`, written for the
@@ -2301,49 +2400,71 @@ impl Worker {
         let Some(person) = above.word_of(event) else {
             return Ok(());
         };
-        let archived = status.state == StatusState::Archived;
-        let mut tasks: Vec<(CommitteeId, Seq, Option<Escalated>)> = Vec::new();
-        for (_, brought) in self.brought(&event.committee, thread).await? {
-            for (committee, seq, _) in brought.tasks() {
-                if self.private_here(committee).await? {
-                    continue;
-                }
-                // What was passed up after this status is not what it speaks of.
-                let key = format!("{ESCALATED}{committee}:{seq}");
-                let pending = self.get::<Escalated>(&key).await?;
-                let pending = pending.filter(|p| p.is_answered_by(event));
-                tasks.push((committee.clone(), *seq, pending));
+        let entries = self.brought(&event.committee, thread).await?;
+        let mut here = StatusPayload::new(status.state);
+        here.reason = status.reason;
+        if status.state == StatusState::Archived {
+            for task in entries.iter().flat_map(|(_, brought)| brought.tasks()) {
+                self.close_below(parent, event, task, &here).await?;
             }
+            return Ok(());
         }
-        if !archived {
-            // It resumes what they were asked last.
-            let asked =
-                |p: &Escalated| person.as_senator().map(SenatorName::name) == Some(&p.asked);
-            tasks.retain(|(.., pending)| pending.as_ref().is_some_and(asked));
-            tasks.sort_by_key(|(.., pending)| pending.as_ref().map(|p| p.at));
-            tasks.drain(..tasks.len().saturating_sub(1));
+        // It resumes what they were asked last, whether or not that still
+        // waits: read again, it is about the same.
+        let questions = entries.iter().filter_map(|(_, b)| b.question(event, None));
+        let Some(question) = questions.max_by_key(|question| question.at) else {
+            return Ok(());
+        };
+        let (committee, seq, _) = &question.task;
+        if self.private_here(committee).await? {
+            return Ok(());
         }
-        let last = tasks.len().saturating_sub(1);
-        for (n, (committee, seq, pending)) in tasks.into_iter().enumerate() {
-            // One resumed above ends the wait it was about, not a later one.
-            let waits = self.waits_here(&committee, seq, Seq(u64::MAX)).await?;
-            if archived || waits.is_none() || waits == pending.as_ref().map(|p| p.seq) {
-                let mut here = StatusPayload::new(status.state);
-                here.withdraw = !archived;
-                here.reason = status.reason.clone();
-                // Two tasks can be on one committee.
-                let what = match n == last {
-                    true => "uplink:down".to_owned(),
-                    false => format!("uplink:down:{seq}"),
-                };
-                self.status_below(parent, event, &committee, seq, &here, &what)
-                    .await?;
-            }
-            if pending.is_some() {
-                // Over above by the status itself: nothing to say back.
-                self.drop_key(&format!("{ESCALATED}{committee}:{seq}"))
-                    .await?;
-            }
+        let key = format!("{ESCALATED}{committee}:{seq}");
+        let pending = self.get::<Escalated>(&key).await?;
+        let pending = pending.filter(|pending| Some(pending.at) == question.at);
+        let asked = pending.as_ref().map(|p| &p.asked);
+        let asked = asked.or(question.asked.as_ref());
+        if asked.is_none() || person.as_senator().map(SenatorName::name) != asked {
+            return Ok(());
+        }
+        // It ends the wait it was about, not a later one.
+        let waits = self.waits_here(committee, *seq, Seq(u64::MAX)).await?;
+        if waits.is_none() || waits == question.asks {
+            here.withdraw = true;
+            self.status_below(parent, event, committee, *seq, &here, "uplink:down")
+                .await?;
+        }
+        if pending.is_some() {
+            // Over above by the status itself: nothing to say back.
+            self.drop_key(&key).await?;
+        }
+        Ok(())
+    }
+
+    /// `event`, a person's closing of its thread above, closes `task` here.
+    async fn close_below(
+        &self,
+        parent: &SenatePath,
+        event: &Event,
+        (committee, seq, _): &Task,
+        closed: &StatusPayload,
+    ) -> Result<(), Pass> {
+        if self.private_here(committee).await? {
+            return Ok(());
+        }
+        // Several tasks can be on one committee, and an earlier version
+        // closed the one it knew under an id of its own.
+        let what = format!("uplink:down:{seq}");
+        let ids = [derived(event, &what), derived(event, "uplink:down")];
+        if !self.has_any(committee, *seq, &ids).await? {
+            self.status_below(parent, event, committee, *seq, closed, &what)
+                .await?;
+        }
+        let key = format!("{ESCALATED}{committee}:{seq}");
+        let pending = self.get::<Escalated>(&key).await?;
+        if pending.is_some_and(|pending| pending.is_answered_by(event)) {
+            // Over above by the status itself: nothing to say back.
+            self.drop_key(&key).await?;
         }
         Ok(())
     }
@@ -2816,7 +2937,16 @@ impl Worker {
             _ => return Ok(()),
         };
         let task = (event.committee.clone(), seq, seat.clone());
-        brought.link(task, asks.then_some(event.seq));
+        let read = match asks {
+            true => None,
+            false => self.get(&format!("{CURSOR}{above}")).await?,
+        };
+        brought.link(Linked {
+            task,
+            asks: asks.then_some(event.seq),
+            at: read,
+            asked: None,
+        });
         self.put(&key, &brought).await
     }
 
@@ -3317,51 +3447,6 @@ fn derived(event: &Event, what: &str) -> EventId {
 mod attribution_tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
-
-    /// With several tasks in one thread above, a word goes to the one that
-    /// asked last of what its author had seen; an entry of an earlier
-    /// version is read, and written so that one can read it.
-    #[test]
-    fn a_word_goes_to_the_task_whose_question_was_seen() {
-        let desk = CommitteeId::new("desk").unwrap();
-        let task = |seq: u64| (desk.clone(), Seq(seq), Address::Speaker);
-        let word = |seq: u64, seen: Option<u64>| {
-            let mut word = NewEvent::new(desk.clone(), Kind::Answer, Address::Speaker, "yes");
-            if let Some(seen) = seen {
-                word = word.with_meta(meta::SEEN, serde_json::json!(seen));
-            }
-            word.into_event(Seq(seq), chrono::Utc::now())
-        };
-        let old = serde_json::json!({
-            "committee": "desk", "seq": 1, "recipient": ["desk", 10, "speaker"]
-        });
-        let mut brought = serde_json::from_value::<Brought>(old).unwrap().read();
-        assert_eq!(brought.task_for(&word(9, Some(1))), Some(&task(10)));
-
-        // What the first one asks is found once it is read above again.
-        brought.stands(task(10), Seq(11), Seq(2));
-        brought.link(task(20), Some(Seq(21)));
-        assert_eq!(brought.task_for(&word(9, None)), Some(&task(10)));
-        brought.stands(task(20), Seq(21), Seq(3));
-        // Said again, it stands where it did.
-        brought.link(task(20), Some(Seq(21)));
-        brought.link(task(10), Some(Seq(12)));
-        brought.stands(task(10), Seq(12), Seq(5));
-        for (seen, wanted) in [(1, None), (2, Some(10)), (3, Some(20)), (5, Some(10))] {
-            let wanted = wanted.map(task);
-            assert_eq!(brought.task_for(&word(9, Some(seen))), wanted.as_ref());
-        }
-        assert_eq!(brought.task_for(&word(4, None)), Some(&task(20)));
-
-        // Handed on to a third: only who says what they saw is not taken there.
-        brought.link(task(30), None);
-        assert_eq!(brought.task_for(&word(9, None)), Some(&task(30)));
-        assert_eq!(brought.task_for(&word(9, Some(3))), Some(&task(20)));
-        let written = serde_json::to_value(&brought).unwrap();
-        assert_eq!(written["recipient"][1], 30);
-        let read: Brought = serde_json::from_value(written).unwrap();
-        assert_eq!(read.read().linked, brought.linked);
-    }
 
     #[test]
     fn desk_forwarded_answer_keeps_the_original_local_seat() {

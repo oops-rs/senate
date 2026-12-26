@@ -3471,14 +3471,20 @@ async fn a_private_desk_passes_nothing_up_for_another_committee() {
     work.told_undelivered(&late).await;
     assert_eq!(desk.above_thread(after.seq).await.escalation, None);
 
-    desk.told(before.seq, "alice", "use main").await;
-    let told = eventually("alice is told", || async {
-        let told = desk.said_above(before.seq, Kind::Note).await;
-        (!told.is_empty()).then_some(told)
-    })
-    .await;
-    assert_eq!(told[0].to, [person("alice")]);
-    assert!(told[0].body.contains("not delivered"), "{}", told[0].body);
+    // An answer, and what an approval on a chat platform is written as.
+    for (n, kind) in [Kind::Answer, Kind::Note].into_iter().enumerate() {
+        let word = NewEvent::new(desk.committee.clone(), kind, person("alice"), "use main")
+            .in_thread(before.seq)
+            .to(desk.address());
+        desk.says("tok-alice", word).await;
+        eventually("alice is told", || async {
+            let mut told = desk.said_above(before.seq, Kind::Note).await;
+            told.retain(|note| note.from == desk.address() && note.to == [person("alice")]);
+            let all = told.iter().all(|note| note.body.contains("not delivered"));
+            (told.len() == n + 1 && all).then_some(())
+        })
+        .await;
+    }
     assert!(!desk.holds("use main").await && !work.holds("use main").await);
     machine.shutdown().await;
     above.shutdown().await.unwrap();
@@ -3580,6 +3586,115 @@ async fn an_answer_goes_to_the_task_whose_question_was_seen() {
     above.shutdown().await.unwrap();
 }
 
+/// A yes of someone who says they had not seen what the only task asks goes
+/// to the desk: that seat would take it for its answer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_yes_to_what_was_not_seen_stays_with_the_desk() {
+    let above = acme().await;
+    let dir = tempfile::tempdir().unwrap();
+    let machine = machine_under(&above, &Paths::new(dir.path().join("h"))).await;
+    let desk = Desk::on(&above, &machine, "desk");
+    let work = Desk::on(&above, &machine, "work");
+    let root = desk.asked_by("bob", "review it").await;
+    let incoming = arrives(desk.here(), &desk.committee, "review it").await;
+    let task = desk.handed_on(&incoming, &work).await;
+    work.parks(task.seq, "alice", "delete the old one?").await;
+    desk.passed_up(root.seq, "delete the old one?").await;
+    let word = NewEvent::new(desk.committee.clone(), Kind::Answer, person("alice"), "yes")
+        .in_thread(root.seq)
+        .to(desk.address())
+        .with_meta(meta::SEEN, serde_json::json!(root.seq));
+    desk.says("tok-alice", word).await;
+    let word = arrives(desk.here(), &desk.committee, "yes").await;
+    assert_eq!(word.thread, Some(incoming.seq));
+    assert!(!work.holds("yes").await, "it went to the task");
+    let waits = folded(work.here(), &work.committee, task.seq).await;
+    assert!(waits.escalation.is_some(), "the wait is over");
+    machine.shutdown().await;
+    above.shutdown().await.unwrap();
+}
+
+/// A person's resume above ends the wait they were asked about last, and
+/// that one alone when it is read a second time.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_resume_above_read_again_ends_no_other_wait() {
+    let above = acme().await;
+    let dir = tempfile::tempdir().unwrap();
+    let machine = machine_under(&above, &Paths::new(dir.path().join("h"))).await;
+    let desk = Desk::on(&above, &machine, "desk");
+    let (one, two) = (
+        Desk::on(&above, &machine, "one"),
+        Desk::on(&above, &machine, "two"),
+    );
+    let root = desk.asked_by("bob", "review it").await;
+    let incoming = arrives(desk.here(), &desk.committee, "review it").await;
+    let first = desk.handed_on(&incoming, &one).await;
+    let second = desk.handed_on(&incoming, &two).await;
+    one.parks(first.seq, "alice", "which branch?").await;
+    desk.passed_up(root.seq, "which branch?").await;
+    two.parks(second.seq, "alice", "delete the table?").await;
+    desk.passed_up(root.seq, "delete the table?").await;
+    desk.noted(2).await;
+    let mut resumed = StatusPayload::new(StatusState::Processing);
+    resumed.withdraw = true;
+    let resume = NewEvent::new(desk.committee.clone(), Kind::Status, person("alice"), "")
+        .in_thread(root.seq)
+        .with_meta(meta::STATUS, resumed.value());
+    let resume = desk.says("tok-alice", resume).await;
+    two.resumed(second.seq).await;
+    desk.noted(1).await;
+    desk.caught_up().await;
+    // As if it had stopped before the cursor was kept.
+    let cursor = Some(serde_json::json!(resume.seq.0 - 1));
+    let cursor = desk.here().save_checkpoint("uplink:cursor:desk", cursor);
+    cursor.await.unwrap();
+    desk.caught_up().await;
+    let waits = folded(one.here(), &one.committee, first.seq).await;
+    assert!(waits.escalation.is_some(), "one resume ended two waits");
+    machine.shutdown().await;
+    above.shutdown().await.unwrap();
+}
+
+/// An entry of a version that kept only the task linked last: the questions
+/// in force above say what the others asked.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_answer_finds_its_task_after_an_upgrade() {
+    let above = acme().await;
+    let dir = tempfile::tempdir().unwrap();
+    let machine = machine_under(&above, &Paths::new(dir.path().join("h"))).await;
+    let desk = Desk::on(&above, &machine, "desk");
+    let (one, two) = (
+        Desk::on(&above, &machine, "one"),
+        Desk::on(&above, &machine, "two"),
+    );
+    let root = desk.asked_by("bob", "review it").await;
+    let incoming = arrives(desk.here(), &desk.committee, "review it").await;
+    let first = desk.handed_on(&incoming, &one).await;
+    let second = desk.handed_on(&incoming, &two).await;
+    one.parks(first.seq, "alice", "which branch?").await;
+    let (seen, _) = desk.passed_up(root.seq, "which branch?").await;
+    two.parks(second.seq, "alice", "delete the table?").await;
+    desk.passed_up(root.seq, "delete the table?").await;
+    desk.noted(2).await;
+    let key = format!("uplink:down:desk:{}", root.seq);
+    let mut old = desk.here().checkpoint(&key).await.unwrap().unwrap();
+    old.as_object_mut().unwrap().remove("linked").unwrap();
+    assert_eq!(old["recipient"][0], "two");
+    let old = desk.here().save_checkpoint(&key, Some(old));
+    old.await.unwrap();
+    let word = NewEvent::new(desk.committee.clone(), Kind::Answer, person("alice"), "yes")
+        .in_thread(root.seq)
+        .to(desk.address())
+        .with_meta(meta::SEEN, serde_json::json!(seen.seq));
+    desk.says("tok-alice", word).await;
+    let word = arrives(one.here(), &one.committee, "yes").await;
+    assert_eq!(word.thread, Some(first.seq));
+    one.resumed(first.seq).await;
+    assert!(!two.holds("yes").await, "it went to the other task");
+    machine.shutdown().await;
+    above.shutdown().await.unwrap();
+}
+
 /// A thread above that was put to two committees here is known on both: what
 /// the second asks a person gets there, and it gets the answer.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -3635,6 +3750,7 @@ async fn a_thread_above_put_to_two_committees_is_linked_to_both() {
     let word = arrives(ledger.here(), &ledger.committee, "main").await;
     assert_eq!(word.thread, Some(task.seq));
     assert_eq!(word.to, [Desk::claude()]);
+    ledger.resumed(task.seq).await;
     assert!(!desk.holds("main").await);
     machine.shutdown().await;
     above.shutdown().await.unwrap();
@@ -3656,6 +3772,9 @@ async fn a_wait_outlasts_a_log_above_that_was_set_back() {
         let work = Desk::on(&above, &machine, "work");
         let done = desk.asked_by("bob", "clean up").await;
         let incoming = arrives(desk.here(), &desk.committee, "clean up").await;
+        // The desk's own: said before the thread was handed on.
+        desk.told(done.seq, "alice", "yes, all of it").await;
+        arrives(desk.here(), &desk.committee, "yes, all of it").await;
         let task = desk.handed_on(&incoming, &work).await;
         work.parks(task.seq, "alice", "delete main?").await;
         desk.passed_up(done.seq, "delete main?").await;
@@ -3669,12 +3788,47 @@ async fn a_wait_outlasts_a_log_above_that_was_set_back() {
         desk.passed_up(root.seq, "which branch?").await;
         desk.noted(1).await;
 
+        let plain = desk.asked_by("bob", "tidy up").await;
+        let incoming = arrives(desk.here(), &desk.committee, "tidy up").await;
+
         let above = backup.taken(above, &gate).await;
         let desk = Desk::on(&above, &machine, "desk");
         for body in ["lost?", "lost too?"] {
             desk.asked_by("bob", body).await;
             arrives(desk.here(), &desk.committee, body).await;
         }
+        // Handed on, as from a chat platform, when that log was longer than
+        // it will be.
+        let origin = senate_core::Origin {
+            locator: "/acme/alice-desk::desk::committee".parse().unwrap(),
+            thread: incoming.seq,
+        };
+        let source = senate_core::Source {
+            platform: "test".into(),
+            group_id: "team".into(),
+            group_name: None,
+            simulated: false,
+            sender_is_bot: false,
+            sender_bot_id: None,
+            simulated_by: None,
+        };
+        let work = Desk::on(&above, &machine, "work");
+        let tidy = NewEvent::new(
+            work.committee.clone(),
+            Kind::Request,
+            Address::Speaker,
+            "tidy up",
+        )
+        .with_meta(meta::ORIGIN, origin.value())
+        .with_source(source)
+        .to(Desk::claude());
+        let tidy = work.here().append(tidy).await.unwrap().event;
+        eventually("it is linked", || async {
+            let key = format!("uplink:down:desk:{}", plain.seq);
+            let kept = desk.here().checkpoint(&key).await.unwrap()?;
+            kept.get("linked").map(|_| ())
+        })
+        .await;
         let above = backup.restored(above).await;
         let desk = Desk::on(&above, &machine, "desk");
         let work = Desk::on(&above, &machine, "work");
@@ -3692,12 +3846,17 @@ async fn a_wait_outlasts_a_log_above_that_was_set_back() {
             (at.unwrap()?.as_u64()? == end.0).then_some(())
         })
         .await;
+        desk.told(plain.seq, "alice", "only the docs").await;
         desk.told(root.seq, "alice", "use main").await;
         let word = arrives(work.here(), &work.committee, "use main").await;
         assert_eq!(word.thread, Some(task.seq));
         work.resumed(task.seq).await;
         desk.caught_up().await;
+        let word = arrives(work.here(), &work.committee, "only the docs").await;
+        assert_eq!(word.thread, Some(tidy.seq));
         assert!(!desk.holds("delete main").await, "it came down again");
+        let early = work.holds("yes, all of it").await;
+        assert!(!early, "it came down to a task that asked later");
         machine.shutdown().await;
         above.shutdown().await.unwrap();
     }

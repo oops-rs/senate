@@ -668,7 +668,8 @@ is no log synchronisation between levels.**
   declared above, nothing goes up or is brought to it, its desk forwards
   nothing up and its agents read no `parent_context`. A question or a
   request from above gets a note that it was not delivered, and so does a
-  person's answer.
+  person's answer. Only the answer to what its desk had forwarded up before
+  still comes down to whoever asked.
 - When a thread from above was handed to several tasks in the child, a
   person's answer goes to the task that asked last, of what that person had
   seen. When that is not clear it stays with the desk it was sent to.
