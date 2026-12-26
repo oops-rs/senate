@@ -3291,6 +3291,78 @@ impl Desk<'_> {
         task.unwrap().event
     }
 
+    /// The same, for a request that came from a chat platform.
+    async fn handed_in_chat(&self, incoming: &Event, work: &Desk<'_>) -> Event {
+        let origin = senate_core::Origin {
+            locator: format!("/acme/alice-desk::{}::committee", self.committee)
+                .parse()
+                .unwrap(),
+            thread: incoming.seq,
+        };
+        let source = senate_core::Source {
+            platform: "test".into(),
+            group_id: "team".into(),
+            group_name: None,
+            simulated: false,
+            sender_is_bot: false,
+            sender_bot_id: None,
+            simulated_by: None,
+        };
+        let task = NewEvent::new(
+            work.committee.clone(),
+            Kind::Request,
+            Address::Speaker,
+            &incoming.body,
+        )
+        .with_meta(meta::ORIGIN, origin.value())
+        .with_source(source)
+        .to(Desk::claude());
+        let task = work.here().append(task).await.unwrap().event;
+        eventually("it is linked", || async {
+            let kept = self.here().checkpoints("uplink:down:").await.unwrap();
+            let to = serde_json::json!([work.committee, task.seq, Desk::claude()]);
+            kept.iter()
+                .any(|(_, brought)| brought["recipient"] == to)
+                .then_some(())
+        })
+        .await;
+        task
+    }
+
+    /// What is kept about the thread `root` above, as a version left it
+    /// that knew of the task linked last and no other.
+    async fn as_before_links(&self, root: Seq) {
+        let key = format!("uplink:down:{}:{root}", self.committee);
+        let mut kept = self.here().checkpoint(&key).await.unwrap().unwrap();
+        kept.as_object_mut().unwrap().remove("linked").unwrap();
+        assert!(kept["recipient"].is_array());
+        let kept = self.here().save_checkpoint(&key, Some(kept));
+        kept.await.unwrap();
+    }
+
+    /// Read `event` above, and what follows it, a second time, as if it
+    /// had stopped before the cursor was kept. A pass that runs just then
+    /// keeps its own cursor over this one: more than once.
+    async fn read_again(&self, event: &Event) {
+        self.caught_up().await;
+        let key = format!("uplink:cursor:{}", self.committee);
+        for _ in 0..5 {
+            let cursor = Some(serde_json::json!(event.seq.0 - 1));
+            let cursor = self.here().save_checkpoint(&key, cursor);
+            cursor.await.unwrap();
+            self.caught_up().await;
+        }
+    }
+
+    /// What `handle` answers above, having seen all up to `seen`.
+    async fn told_having_seen(&self, root: Seq, handle: &str, body: &str, seen: Seq) -> Event {
+        let word = NewEvent::new(self.committee.clone(), Kind::Answer, person(handle), body)
+            .in_thread(root)
+            .to(self.address())
+            .with_meta(meta::SEEN, serde_json::json!(seen));
+        self.says(&format!("tok-{handle}"), word).await
+    }
+
     /// Wait until all that was said above by now was brought here: a later
     /// request, put to this committee, was.
     async fn caught_up(&self) {
@@ -3587,9 +3659,135 @@ async fn an_answer_goes_to_the_task_whose_question_was_seen() {
 }
 
 /// A yes of someone who says they had not seen what the only task asks goes
-/// to the desk: that seat would take it for its answer.
+/// to the desk: that seat would take it for its answer. So it is when what
+/// is kept is an earlier version's, and when nothing waits any more.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_yes_to_what_was_not_seen_stays_with_the_desk() {
+    let above = acme().await;
+    let dir = tempfile::tempdir().unwrap();
+    let machine = machine_under(&above, &Paths::new(dir.path().join("h"))).await;
+    let desk = Desk::on(&above, &machine, "desk");
+    let work = Desk::on(&above, &machine, "work");
+    let question = |thread, body: &str| {
+        NewEvent::new(work.committee.clone(), Kind::Question, Desk::claude(), body)
+            .in_thread(thread)
+            .to(person("alice"))
+    };
+    let cases = [
+        "waits",
+        "waited",
+        "waits, upgraded",
+        "waited, upgraded",
+        "asked, upgraded",
+    ];
+    for case in cases {
+        let root = desk.asked_by("bob", case).await;
+        let incoming = arrives(desk.here(), &desk.committee, case).await;
+        let task = desk.handed_on(&incoming, &work).await;
+        let what = format!("delete it? {case}");
+        if case.starts_with("asked") {
+            work.here().append(question(task.seq, &what)).await.unwrap();
+            let note = format!("[senator::alice]: {what}");
+            arrives(above.admin.as_ref(), &desk.committee, &note).await;
+        } else {
+            work.parks(task.seq, "alice", &what).await;
+            desk.passed_up(root.seq, &what).await;
+        }
+        if case.starts_with("waited") {
+            desk.told(root.seq, "alice", "no").await;
+            work.resumed(task.seq).await;
+        }
+        desk.caught_up().await;
+        if case.ends_with("upgraded") {
+            desk.as_before_links(root.seq).await;
+        }
+        let yes = format!("yes {case}");
+        desk.told_having_seen(root.seq, "alice", &yes, root.seq)
+            .await;
+        let word = arrives(desk.here(), &desk.committee, &yes).await;
+        assert_eq!(word.thread, Some(incoming.seq), "{case}");
+        assert!(!work.holds(&yes).await, "{case}: it went to the task");
+        let waits = folded(work.here(), &work.committee, task.seq).await;
+        assert_eq!(waits.escalation.is_some(), case.starts_with("waits"));
+    }
+    machine.shutdown().await;
+    above.shutdown().await.unwrap();
+}
+
+/// A task the thread was handed on to last gets a yes that was said when
+/// its own question had not got above: that is not what it is for. It gets
+/// what is said again once it takes back what was refused there.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_yes_does_not_go_to_a_question_that_is_not_there() {
+    let dir = tempfile::tempdir().unwrap();
+    let (above, gate, machine) = gated(&dir).await;
+    let desk = Desk::on(&above, &machine, "desk");
+    let work = Desk::on(&above, &machine, "work");
+    let root = desk.asked_by("bob", "review it").await;
+    let incoming = arrives(desk.here(), &desk.committee, "review it").await;
+    let first = desk.handed_on(&incoming, &work).await;
+    work.parks(first.seq, "alice", "which branch?").await;
+    desk.passed_up(root.seq, "which branch?").await;
+    desk.noted(1).await;
+    let second = desk.handed_in_chat(&incoming, &work).await;
+    desk.told(root.seq, "bob", "be quick").await;
+    let word = arrives(work.here(), &work.committee, "be quick").await;
+    assert_eq!(word.thread, Some(second.seq));
+
+    // Still on its way.
+    gate.fails("delete everything?", 503, OWN_WORDS);
+    work.parks(second.seq, "alice", "delete everything?").await;
+    gate.failed("delete everything?", 1).await;
+    desk.told(root.seq, "alice", "yes, main").await;
+    let word = arrives(work.here(), &work.committee, "yes, main").await;
+    assert_eq!(word.thread, Some(first.seq));
+    work.resumed(first.seq).await;
+    // Refused for good, and it still waits here.
+    gate.heals();
+    gate.fails("delete everything?", 400, OWN_WORDS);
+    let waits = folded(work.here(), &work.committee, second.seq).await;
+    let waits = waits.escalation.unwrap();
+    let asked = work.here().get(&work.committee, waits.seq).await;
+    work.told_undelivered(&asked.unwrap().unwrap()).await;
+    desk.told(root.seq, "alice", "yes, do").await;
+    let word = arrives(work.here(), &work.committee, "yes, do").await;
+    assert_eq!(word.thread, Some(first.seq));
+    work.takes_back(second.seq).await;
+    desk.told(root.seq, "alice", "thanks").await;
+    let word = arrives(work.here(), &work.committee, "thanks").await;
+    assert_eq!(word.thread, Some(second.seq));
+    machine.shutdown().await;
+    above.shutdown().await.unwrap();
+}
+
+/// A second question that the Senate above takes as a note only is answered
+/// like any other, while the first is still known as a wait there.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_answer_ends_the_wait_that_got_there_as_a_note() {
+    let dir = tempfile::tempdir().unwrap();
+    let (above, gate, machine) = gated(&dir).await;
+    let desk = Desk::on(&above, &machine, "desk");
+    let root = desk.asked_by("bob", "review the parser").await;
+    let (_, task) = desk.handed(&root).await;
+    desk.parks(task.seq, "alice", "which branch?").await;
+    desk.passed_up(root.seq, "which branch?").await;
+    desk.noted(1).await;
+    gate.fails("escalated_to", 400, OWN_WORDS);
+    desk.parks(task.seq, "alice", "and which tag?").await;
+    let note = "[senator::alice]: and which tag?";
+    arrives(above.admin.as_ref(), &desk.committee, note).await;
+    desk.told(root.seq, "alice", "v2").await;
+    let word = arrives(desk.here(), &desk.committee, "v2").await;
+    assert_eq!(word.thread, Some(task.seq));
+    desk.resumed(task.seq).await;
+    machine.shutdown().await;
+    above.shutdown().await.unwrap();
+}
+
+/// What a task got before its committee was private is not given to the desk
+/// when it is read again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_word_read_again_stays_with_a_task_that_is_private_now() {
     let above = acme().await;
     let dir = tempfile::tempdir().unwrap();
     let machine = machine_under(&above, &Paths::new(dir.path().join("h"))).await;
@@ -3598,18 +3796,14 @@ async fn a_yes_to_what_was_not_seen_stays_with_the_desk() {
     let root = desk.asked_by("bob", "review it").await;
     let incoming = arrives(desk.here(), &desk.committee, "review it").await;
     let task = desk.handed_on(&incoming, &work).await;
-    work.parks(task.seq, "alice", "delete the old one?").await;
-    desk.passed_up(root.seq, "delete the old one?").await;
-    let word = NewEvent::new(desk.committee.clone(), Kind::Answer, person("alice"), "yes")
-        .in_thread(root.seq)
-        .to(desk.address())
-        .with_meta(meta::SEEN, serde_json::json!(root.seq));
-    desk.says("tok-alice", word).await;
-    let word = arrives(desk.here(), &desk.committee, "yes").await;
-    assert_eq!(word.thread, Some(incoming.seq));
-    assert!(!work.holds("yes").await, "it went to the task");
-    let waits = folded(work.here(), &work.committee, task.seq).await;
-    assert!(waits.escalation.is_some(), "the wait is over");
+    work.parks(task.seq, "alice", "which branch?").await;
+    desk.passed_up(root.seq, "which branch?").await;
+    let word = desk.told(root.seq, "bob", "ask alice").await;
+    arrives(work.here(), &work.committee, "ask alice").await;
+    work.private(true, "private").await;
+    desk.taken_back(root.seq, 1).await;
+    desk.read_again(&word).await;
+    assert!(!desk.holds("ask alice").await, "the desk got it too");
     machine.shutdown().await;
     above.shutdown().await.unwrap();
 }
@@ -3626,31 +3820,31 @@ async fn a_resume_above_read_again_ends_no_other_wait() {
         Desk::on(&above, &machine, "one"),
         Desk::on(&above, &machine, "two"),
     );
-    let root = desk.asked_by("bob", "review it").await;
-    let incoming = arrives(desk.here(), &desk.committee, "review it").await;
-    let first = desk.handed_on(&incoming, &one).await;
-    let second = desk.handed_on(&incoming, &two).await;
-    one.parks(first.seq, "alice", "which branch?").await;
-    desk.passed_up(root.seq, "which branch?").await;
-    two.parks(second.seq, "alice", "delete the table?").await;
-    desk.passed_up(root.seq, "delete the table?").await;
-    desk.noted(2).await;
-    let mut resumed = StatusPayload::new(StatusState::Processing);
-    resumed.withdraw = true;
-    let resume = NewEvent::new(desk.committee.clone(), Kind::Status, person("alice"), "")
-        .in_thread(root.seq)
-        .with_meta(meta::STATUS, resumed.value());
-    let resume = desk.says("tok-alice", resume).await;
-    two.resumed(second.seq).await;
-    desk.noted(1).await;
-    desk.caught_up().await;
-    // As if it had stopped before the cursor was kept.
-    let cursor = Some(serde_json::json!(resume.seq.0 - 1));
-    let cursor = desk.here().save_checkpoint("uplink:cursor:desk", cursor);
-    cursor.await.unwrap();
-    desk.caught_up().await;
-    let waits = folded(one.here(), &one.committee, first.seq).await;
-    assert!(waits.escalation.is_some(), "one resume ended two waits");
+    for upgraded in [false, true] {
+        let body = format!("review it, upgraded: {upgraded}");
+        let root = desk.asked_by("bob", &body).await;
+        let incoming = arrives(desk.here(), &desk.committee, &body).await;
+        let first = desk.handed_on(&incoming, &one).await;
+        let second = desk.handed_on(&incoming, &two).await;
+        one.parks(first.seq, "alice", "which branch?").await;
+        desk.passed_up(root.seq, "which branch?").await;
+        two.parks(second.seq, "alice", "delete the table?").await;
+        desk.passed_up(root.seq, "delete the table?").await;
+        desk.caught_up().await;
+        if upgraded {
+            desk.as_before_links(root.seq).await;
+        }
+        let mut resumed = StatusPayload::new(StatusState::Processing);
+        resumed.withdraw = true;
+        let resume = NewEvent::new(desk.committee.clone(), Kind::Status, person("alice"), "")
+            .in_thread(root.seq)
+            .with_meta(meta::STATUS, resumed.value());
+        let resume = desk.says("tok-alice", resume).await;
+        two.resumed(second.seq).await;
+        desk.read_again(&resume).await;
+        let waits = folded(one.here(), &one.committee, first.seq).await;
+        assert!(waits.escalation.is_some(), "one resume ended two waits");
+    }
     machine.shutdown().await;
     above.shutdown().await.unwrap();
 }
@@ -3676,21 +3870,17 @@ async fn an_answer_finds_its_task_after_an_upgrade() {
     two.parks(second.seq, "alice", "delete the table?").await;
     desk.passed_up(root.seq, "delete the table?").await;
     desk.noted(2).await;
-    let key = format!("uplink:down:desk:{}", root.seq);
-    let mut old = desk.here().checkpoint(&key).await.unwrap().unwrap();
-    old.as_object_mut().unwrap().remove("linked").unwrap();
-    assert_eq!(old["recipient"][0], "two");
-    let old = desk.here().save_checkpoint(&key, Some(old));
-    old.await.unwrap();
-    let word = NewEvent::new(desk.committee.clone(), Kind::Answer, person("alice"), "yes")
-        .in_thread(root.seq)
-        .to(desk.address())
-        .with_meta(meta::SEEN, serde_json::json!(seen.seq));
-    desk.says("tok-alice", word).await;
+    desk.as_before_links(root.seq).await;
+    let yes = desk.told_having_seen(root.seq, "alice", "yes", seen.seq);
+    let yes = yes.await;
     let word = arrives(one.here(), &one.committee, "yes").await;
     assert_eq!(word.thread, Some(first.seq));
     one.resumed(first.seq).await;
     assert!(!two.holds("yes").await, "it went to the other task");
+    // Known from then on, also when the first one waits no more.
+    desk.noted(1).await;
+    desk.read_again(&yes).await;
+    assert!(!desk.holds("yes").await, "the desk got it too");
     machine.shutdown().await;
     above.shutdown().await.unwrap();
 }
@@ -3799,36 +3989,8 @@ async fn a_wait_outlasts_a_log_above_that_was_set_back() {
         }
         // Handed on, as from a chat platform, when that log was longer than
         // it will be.
-        let origin = senate_core::Origin {
-            locator: "/acme/alice-desk::desk::committee".parse().unwrap(),
-            thread: incoming.seq,
-        };
-        let source = senate_core::Source {
-            platform: "test".into(),
-            group_id: "team".into(),
-            group_name: None,
-            simulated: false,
-            sender_is_bot: false,
-            sender_bot_id: None,
-            simulated_by: None,
-        };
         let work = Desk::on(&above, &machine, "work");
-        let tidy = NewEvent::new(
-            work.committee.clone(),
-            Kind::Request,
-            Address::Speaker,
-            "tidy up",
-        )
-        .with_meta(meta::ORIGIN, origin.value())
-        .with_source(source)
-        .to(Desk::claude());
-        let tidy = work.here().append(tidy).await.unwrap().event;
-        eventually("it is linked", || async {
-            let key = format!("uplink:down:desk:{}", plain.seq);
-            let kept = desk.here().checkpoint(&key).await.unwrap()?;
-            kept.get("linked").map(|_| ())
-        })
-        .await;
+        let tidy = desk.handed_in_chat(&incoming, &work).await;
         let above = backup.restored(above).await;
         let desk = Desk::on(&above, &machine, "desk");
         let work = Desk::on(&above, &machine, "work");
