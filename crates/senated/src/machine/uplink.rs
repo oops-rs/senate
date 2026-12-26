@@ -436,7 +436,7 @@ impl Brought {
     /// The last task that the thread was handed on to before `event` above.
     fn handed(&self, event: &Event) -> Option<&Linked> {
         let handed = self.linked.iter().filter(|l| l.asks.is_none());
-        let before = |l: &&Linked| l.at.is_none_or(|at| said_at(event) > at);
+        let before = |l: &&Linked| l.at.is_none_or(|at| event.seq > at);
         handed.filter(before).max_by_key(|l| l.at)
     }
 }
@@ -2162,10 +2162,17 @@ impl Worker {
         if entries.iter().any(|(_, other)| later(other)) {
             return Ok(None);
         }
-        let on = b.handed(event).filter(|handed| match question {
-            Some(question) => handed.at >= question.at && seen_by_author(event).is_none(),
-            None => true,
-        });
+        let mut on = b.handed(event);
+        if let (Some(handed), Some(question)) = (on, question) {
+            let later = handed.at >= question.at && seen_by_author(event).is_none();
+            // When it was handed on is known by when that was seen here: it
+            // can have been before a chat that seems older. Then what is
+            // still asked goes first.
+            let since = handed.at.is_none_or(|at| said_at(event) > at);
+            if !later || !since && self.is_open(question).await? {
+                on = None;
+            }
+        }
         let task = match on {
             Some(on)
                 if !self
@@ -2177,6 +2184,15 @@ impl Worker {
             _ => question,
         };
         Ok(task.map(|link| (link.task.clone(), false)))
+    }
+
+    /// Whether `question` is not known to be over: a plain one has no end.
+    async fn is_open(&self, question: &Linked) -> Result<bool, Pass> {
+        let (committee, seq, _) = &question.task;
+        let asked = self.asked_as(question).await?;
+        let plain = asked.is_some_and(|asked| asked.kind == Kind::Question);
+        let waits = self.waits_here(committee, *seq, Seq(u64::MAX)).await?;
+        Ok(plain || waits == question.asks)
     }
 
     /// Whether the seat that has `task` asks a person something that the
@@ -2235,12 +2251,12 @@ impl Worker {
         committee: &CommitteeId,
         thread: Seq,
     ) -> Result<Seq, Pass> {
-        let unseen = self.unseen(event, b, committee, thread, b.unplaced).await?;
-        if let Some(first) = unseen.first() {
-            return Ok(Seq(first.seq.0 - 1));
-        }
+        // Read first: what is asked meanwhile is not in it.
         let events = self.thread_here(committee, thread).await?;
-        Ok(events.last().map_or(thread, |last| last.seq))
+        let last = events.last().map_or(thread, |last| last.seq);
+        let unseen = self.unseen(event, b, committee, thread, b.unplaced).await?;
+        let first = unseen.first().map(|first| Seq(first.seq.0 - 1));
+        Ok(first.map_or(last, |before| before.min(last)))
     }
 
     /// Which events of the thread `thread` here are still to go up.

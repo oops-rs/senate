@@ -3318,6 +3318,25 @@ impl Desk<'_> {
         self.above.admin.append(word).await.unwrap();
     }
 
+    /// What `handle` writes above on a chat platform.
+    async fn chats(&self, root: Seq, handle: &str, body: &str) -> Event {
+        let chat = NewEvent::new(self.committee.clone(), Kind::Chat, person(handle), body);
+        let chat = chat.in_thread(root).with_source(Self::chat());
+        self.above.admin.append(chat).await.unwrap().event
+    }
+
+    /// The office above passes `chat` on, by now.
+    async fn passed_on(&self, chat: &Event) {
+        let office = Address::Speaker;
+        let word = NewEvent::new(self.committee.clone(), Kind::Answer, office, &chat.body)
+            .on_behalf_of(chat.from.clone())
+            .with_source(Self::chat())
+            .to(self.address())
+            .in_thread(chat.thread.unwrap())
+            .with_meta(meta::RELAYED_FROM, serde_json::json!(chat.seq));
+        self.above.admin.append(word).await.unwrap();
+    }
+
     /// The same, for a request that came from a chat platform.
     async fn handed_in_chat(&self, incoming: &Event, work: &Desk<'_>) -> Event {
         let origin = senate_core::Origin {
@@ -3960,30 +3979,62 @@ async fn an_answer_in_a_chat_is_as_old_as_the_chat() {
     let second = desk.handed_on(&incoming, &two).await;
     one.parks(first.seq, "alice", "use main?").await;
     desk.passed_up(root.seq, "use main?").await;
-    let chat = NewEvent::new(
-        desk.committee.clone(),
-        Kind::Chat,
-        person("alice"),
-        "yes, main",
-    );
-    let chat = chat.in_thread(root.seq).with_source(Desk::chat());
-    let chat = above.admin.append(chat).await.unwrap().event;
+    let chat = desk.chats(root.seq, "alice", "yes, main").await;
     two.parks(second.seq, "alice", "delete everything?").await;
     desk.passed_up(root.seq, "delete everything?").await;
-    let office = Address::Speaker;
-    let word = NewEvent::new(desk.committee.clone(), Kind::Answer, office, "yes, main")
-        .on_behalf_of(person("alice"))
-        .with_source(Desk::chat())
-        .to(desk.address())
-        .in_thread(root.seq)
-        .with_meta(meta::RELAYED_FROM, serde_json::json!(chat.seq));
-    above.admin.append(word).await.unwrap();
+    desk.passed_on(&chat).await;
     let word = arrives(one.here(), &one.committee, "yes, main").await;
     assert_eq!(word.thread, Some(first.seq));
     one.resumed(first.seq).await;
     assert!(!two.holds("yes, main").await);
     let waits = folded(two.here(), &two.committee, second.seq).await;
     assert!(waits.escalation.is_some(), "the second wait is over");
+    machine.shutdown().await;
+    above.shutdown().await.unwrap();
+}
+
+/// A chat written just after the thread was handed on goes to that task,
+/// though the hand-over was seen here only later. A question that is still
+/// open goes first then.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_chat_goes_to_the_task_the_thread_was_just_handed_to() {
+    let dir = tempfile::tempdir().unwrap();
+    let (above, gate, machine) = gated(&dir).await;
+    let desk = Desk::on(&above, &machine, "desk");
+    let (one, two) = (
+        Desk::on(&above, &machine, "one"),
+        Desk::on(&above, &machine, "two"),
+    );
+    for case in ["nothing asked", "answered", "still asked"] {
+        let root = desk.asked_by("bob", case).await;
+        let incoming = arrives(desk.here(), &desk.committee, case).await;
+        let first = desk.handed_on(&incoming, &one).await;
+        if case != "nothing asked" {
+            one.parks(first.seq, "alice", "which branch?").await;
+            desk.passed_up(root.seq, "which branch?").await;
+        }
+        if case == "answered" {
+            desk.told(root.seq, "alice", "main").await;
+            one.resumed(first.seq).await;
+        }
+        desk.caught_up().await;
+        // Nothing is read above until both are there.
+        gate.fails("GET /v1/me", 503, OWN_WORDS);
+        let tried = gate.times("GET /v1/me");
+        gate.failed("GET /v1/me", tried + 2).await;
+        let (_, chat) = tokio::join!(desk.handed_in_chat(&incoming, &two), async {
+            arrives(two.here(), &two.committee, case).await;
+            let more = format!("more: {case}");
+            let chat = desk.chats(root.seq, "alice", &more).await;
+            gate.heals();
+            chat
+        });
+        desk.passed_on(&chat).await;
+        desk.caught_up().await;
+        let open = case == "still asked";
+        assert_eq!(one.holds(&chat.body).await, open, "{case}");
+        assert_eq!(two.holds(&chat.body).await, !open, "{case}");
+    }
     machine.shutdown().await;
     above.shutdown().await.unwrap();
 }
