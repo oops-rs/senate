@@ -1045,7 +1045,7 @@ impl Worker {
 
     /// [`Self::brought`], with where each question stands. That is read
     /// again above for what an earlier version kept. While it cannot be, a
-    /// word is late; in the end it is brought down without.
+    /// word is late; in the end it is brought down without, to the desk.
     async fn placed(
         &self,
         above: &CommitteeId,
@@ -2076,7 +2076,8 @@ impl Worker {
             } else if answers
                 && let [seat @ Address::Senator(_)] = here.to.as_slice()
                 && let own = (b.committee.clone(), b.seq, seat.clone())
-                && self.asks_unseen(event, b, &own, true).await?
+                && (entries.iter().any(|(_, entry)| entry.unplaced)
+                    || self.asks_unseen(event, b, &own, true).await?)
             {
                 here.to = vec![Address::Speaker];
             }
@@ -2132,6 +2133,10 @@ impl Worker {
             if self.has_any(&task.0, task.1, &ids).await? {
                 return Ok(Some((task.clone(), true)));
             }
+        }
+        // Who asked last is not known.
+        if entries.iter().any(|(_, entry)| entry.unplaced) {
+            return Ok(None);
         }
         // It may be about what another committee asked there later.
         let question = b.question(event);
@@ -4089,8 +4094,12 @@ mod health_tests {
         }
         let done = worker.attempt(&key, Some(late), &word, Some(&with)).await;
         assert!(done.ok().unwrap());
+        // It is the desk's: what it is an answer to is not known.
         let thread = hub.thread(&desk, task.seq).await.unwrap();
-        assert_eq!(thread.last().unwrap().body, "like this");
+        assert!(!thread.iter().any(|event| event.body == "like this"));
+        let thread = hub.thread(&desk, root.seq).await.unwrap();
+        let word = thread.iter().find(|event| event.body == "like this");
+        assert_eq!(word.unwrap().to, [Address::Speaker]);
         worker.tries.remove(&key);
         worker.drop_key(&down).await.ok().unwrap();
 
