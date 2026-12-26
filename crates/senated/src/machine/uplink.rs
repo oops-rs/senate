@@ -63,9 +63,10 @@
 //!   what they say after the escalation got there counts; anybody else's
 //!   word reaches the seat and ends nothing, and what a senator presiding
 //!   as Speaker says on a person's behalf is nobody's word. When a thread
-//!   was handed to several tasks here, a word goes to the one that asked
-//!   last of what its author had seen, else to the desk. A
-//!   thread archived above by a person is archived here, in each of its
+//!   was handed to several tasks here, an answer goes to the one that
+//!   still asks its author something they had seen. Any other word goes to
+//!   the one that asked last of that, or that the thread was handed to
+//!   since, else to the desk. A thread archived above by a person is archived here, in each of its
 //!   tasks, and nothing is said back.
 //!
 //! A committee that is private here takes no part in any of this, whether
@@ -2068,7 +2069,7 @@ impl Worker {
         if let Some(b) = brought {
             here = here.in_thread(b.seq);
             let mut task = match answers {
-                true => self.task_of_word(event, b, &entries).await?,
+                true => self.task_of_word(event, word.as_ref(), b, &entries).await?,
                 false => None,
             };
             if let Some(((committee, ..), again)) = &task
@@ -2131,13 +2132,15 @@ impl Worker {
 
     /// The task that `event` above, a word to the committee of `b` here, is
     /// for, and whether it has it already; `entries` are all that is kept
-    /// of its thread. It is the one that asked last of what its author can
-    /// have seen, or one the thread was handed on to later, unless they say
-    /// what they saw. None: the desk's. A yes is not given to who asked
+    /// of its thread. An answer of `person` is for the one that asks them
+    /// something still. Else it is the one that asked last of what its author
+    /// can have seen, or one the thread was handed on to later, unless they
+    /// say what they saw. None: the desk's. A yes is not given to who asked
     /// something else.
     async fn task_of_word(
         &self,
         event: &Event,
+        person: Option<&Address>,
         b: &Brought,
         entries: &[(String, Brought)],
     ) -> Result<Option<(Task, bool)>, Pass> {
@@ -2162,17 +2165,16 @@ impl Worker {
         if entries.iter().any(|(_, other)| later(other)) {
             return Ok(None);
         }
-        let mut on = b.handed(event);
-        if let (Some(handed), Some(question)) = (on, question) {
-            let later = handed.at >= question.at && seen_by_author(event).is_none();
-            // When it was handed on is known by when that was seen here: it
-            // can have been before a chat that seems older. Then what is
-            // still asked goes first.
-            let since = handed.at.is_none_or(|at| said_at(event) > at);
-            if !later || !since && self.is_open(question).await? {
-                on = None;
-            }
+        if event.kind == Kind::Answer
+            && let Some(person) = person
+            && let Some(open) = self.open_question(event, person, b).await?
+        {
+            return Ok(Some((open.task.clone(), false)));
         }
+        let on = b.handed(event).filter(|handed| match question {
+            Some(question) => handed.at >= question.at && seen_by_author(event).is_none(),
+            None => true,
+        });
         let task = match on {
             Some(on)
                 if !self
@@ -2186,13 +2188,58 @@ impl Worker {
         Ok(task.map(|link| (link.task.clone(), false)))
     }
 
-    /// Whether `question` is not known to be over: a plain one has no end.
-    async fn is_open(&self, question: &Linked) -> Result<bool, Pass> {
-        let (committee, seq, _) = &question.task;
-        let asked = self.asked_as(question).await?;
-        let plain = asked.is_some_and(|asked| asked.kind == Kind::Question);
-        let waits = self.waits_here(committee, *seq, Seq(u64::MAX)).await?;
-        Ok(plain || waits == question.asks)
+    /// The last question to `person`, whose answer `event` is above, that
+    /// they can have seen and that has no answer yet.
+    async fn open_question<'b>(
+        &self,
+        event: &Event,
+        person: &Address,
+        b: &'b Brought,
+    ) -> Result<Option<&'b Linked>, Pass> {
+        let mut seen: Vec<&Linked> = b.linked.iter().collect();
+        seen.retain(|link| link.is_question_seen_in(event));
+        seen.sort_by_key(|link| std::cmp::Reverse(link.at));
+        for link in seen {
+            if self.is_open(link, person).await? {
+                return Ok(Some(link));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Whether `question` asks `person`, who has not answered it.
+    async fn is_open(&self, question: &Linked, person: &Address) -> Result<bool, Pass> {
+        let (Some(asks), Some(name)) = (question.asks, person.as_senator()) else {
+            return Ok(false);
+        };
+        let (committee, thread, _) = &question.task;
+        let events = self.thread_here(committee, *thread).await?;
+        let mut board = TaskBoard::new(self.hub.roster_now().people());
+        for event in &events {
+            board.observe(event);
+        }
+        let Some(task) = board.get(*thread) else {
+            return Ok(false);
+        };
+        let waits = task.escalation.as_ref();
+        if waits.is_some_and(|wait| wait.seq == asks && wait.to == *name.name()) {
+            return Ok(true);
+        }
+        let mut directed = task.directed.iter().filter(|asked| !asked.escalated);
+        // What they said above in an app is not stored here as theirs, and
+        // leaves the question on the board.
+        let answers = |e: &Event| {
+            let from = Origin::of(e).map(|origin| origin.locator.address().clone());
+            e.seq > asks
+                && matches!(e.kind, Kind::Answer | Kind::Note)
+                && from.is_some_and(|from| {
+                    from == *person || (from == Address::Speaker && e.on_behalf_of.is_none())
+                })
+        };
+        Ok(
+            directed.any(|asked| asked.seq == asks && asked.person == *name.name())
+                && !events.iter().any(answers),
+        )
     }
 
     /// Whether the seat that has `task` asks a person something that the

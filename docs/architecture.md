@@ -671,7 +671,8 @@ is no log synchronisation between levels.**
   person's answer. Only the answer to what its desk had forwarded up before
   still comes down to whoever asked.
 - When a thread from above was handed to several tasks in the child, a
-  person's answer goes to the task that asked last, of what that person had
+  person's answer goes to the task that still asks them something they had
+  seen, else to the one that asked last, of what that person had
   seen. When that is not clear it stays with the desk it was sent to.
 - What one says to the other gets there, or its author is told. When the
   Senate above gives no clear answer, only that thread waits. It is tried

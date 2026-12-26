@@ -4039,6 +4039,66 @@ async fn a_chat_goes_to_the_task_the_thread_was_just_handed_to() {
     above.shutdown().await.unwrap();
 }
 
+/// An answer goes to the task that still asks its author something, also
+/// when the thread was handed on since; else to the one it was handed to.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_answer_goes_to_the_task_that_still_asks_its_author() {
+    let above = acme().await;
+    let dir = tempfile::tempdir().unwrap();
+    let machine = machine_under(&above, &Paths::new(dir.path().join("h"))).await;
+    let desk = Desk::on(&above, &machine, "desk");
+    let (one, two) = (
+        Desk::on(&above, &machine, "one"),
+        Desk::on(&above, &machine, "two"),
+    );
+    // Whom the first task asks, whether plainly, whether they answered it
+    // before the thread was handed on, and whether what alice says then is
+    // for the first.
+    for (asked, plainly, answered, first) in [
+        ("alice", false, false, true),
+        ("alice", true, false, true),
+        ("alice", false, true, false),
+        ("alice", true, true, false),
+        ("bob", false, false, false),
+    ] {
+        for chat in [true, false] {
+            let case = format!("{asked}, plainly {plainly}, answered {answered}, chat {chat}");
+            let root = desk.asked_by("bob", &case).await;
+            let incoming = arrives(desk.here(), &desk.committee, &case).await;
+            let task = desk.handed_on(&incoming, &one).await;
+            let question = format!("which branch? {case}");
+            if plainly {
+                one.asks_plainly(task.seq, asked, &question, &desk).await;
+            } else {
+                one.parks(task.seq, asked, &question).await;
+                desk.passed_up(root.seq, &question).await;
+            }
+            desk.caught_up().await;
+            let says = async |body: &str| {
+                if chat {
+                    let chat = desk.chats(root.seq, "alice", body).await;
+                    desk.passed_on(&chat).await;
+                } else {
+                    desk.told(root.seq, "alice", body).await;
+                }
+                desk.caught_up().await;
+            };
+            if answered {
+                let body = format!("main: {case}");
+                says(&body).await;
+                assert!(one.holds(&body).await, "{case}");
+            }
+            desk.handed_in_chat(&incoming, &two).await;
+            let body = format!("yes: {case}");
+            says(&body).await;
+            assert_eq!(one.holds(&body).await, first, "{case}");
+            assert_eq!(two.holds(&body).await, !first, "{case}");
+        }
+    }
+    machine.shutdown().await;
+    above.shutdown().await.unwrap();
+}
+
 /// A thread that was closed above and opened again closes no task that it
 /// was handed to since, when all is read there again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
