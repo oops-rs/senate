@@ -4099,6 +4099,108 @@ async fn an_answer_goes_to_the_task_that_still_asks_its_author() {
     above.shutdown().await.unwrap();
 }
 
+/// Only a word of theirs that can have been about a question answers it: not
+/// one from before they had seen it, nor a simulated one of somebody else.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_question_is_still_asked_after_a_word_that_is_not_about_it() {
+    let above = acme().await;
+    let dir = tempfile::tempdir().unwrap();
+    let machine = machine_under(&above, &Paths::new(dir.path().join("h"))).await;
+    let desk = Desk::on(&above, &machine, "desk");
+    let (one, two) = (
+        Desk::on(&above, &machine, "one"),
+        Desk::on(&above, &machine, "two"),
+    );
+    for case in ["unseen", "simulated"] {
+        let root = desk.asked_by("bob", case).await;
+        let incoming = arrives(desk.here(), &desk.committee, case).await;
+        let first = desk.handed_on(&incoming, &one).await;
+        let second = desk.handed_on(&incoming, &two).await;
+        let (delete, branch) = (format!("delete it? {case}"), format!("which one? {case}"));
+        let docs = format!("review the docs? {case}");
+        one.parks(first.seq, "alice", &delete).await;
+        desk.passed_up(root.seq, &delete).await;
+        two.parks(second.seq, "alice", &branch).await;
+        let (branch, _) = desk.passed_up(root.seq, &branch).await;
+        let docs = two.asks_plainly(second.seq, "alice", &docs, &desk).await;
+        let aside = format!("aside: {case}");
+        if case == "unseen" {
+            desk.told_having_seen(root.seq, "alice", &aside, branch.seq)
+                .await;
+        } else {
+            let mut source = Desk::chat();
+            source.simulated = true;
+            let office = Address::Speaker;
+            let note = NewEvent::new(desk.committee.clone(), Kind::Note, office, &aside)
+                .on_behalf_of(person("bob"))
+                .with_source(source)
+                .to(desk.address())
+                .in_thread(root.seq);
+            above.admin.append(note).await.unwrap();
+        }
+        arrives(two.here(), &two.committee, &aside).await;
+        let yes = format!("yes, the docs: {case}");
+        desk.told_having_seen(root.seq, "alice", &yes, docs.seq)
+            .await;
+        arrives(two.here(), &two.committee, &yes).await;
+        desk.caught_up().await;
+        assert!(!one.holds(&yes).await, "{case}");
+        let waits = folded(one.here(), &one.committee, first.seq).await;
+        assert!(waits.escalation.is_some(), "{case}: the wait is over");
+    }
+    machine.shutdown().await;
+    above.shutdown().await.unwrap();
+}
+
+/// A plain question that was answered in an app is so also in what a version
+/// from before kept, and when all is read above again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_plain_question_that_was_answered_stays_so() {
+    let above = acme().await;
+    let dir = tempfile::tempdir().unwrap();
+    let machine = machine_under(&above, &Paths::new(dir.path().join("h"))).await;
+    let desk = Desk::on(&above, &machine, "desk");
+    let (one, two) = (
+        Desk::on(&above, &machine, "one"),
+        Desk::on(&above, &machine, "two"),
+    );
+    for upgraded in [true, false] {
+        for answered in [true, false] {
+            let case = format!("upgraded {upgraded}, answered {answered}");
+            let root = desk.asked_by("bob", &case).await;
+            let incoming = arrives(desk.here(), &desk.committee, &case).await;
+            let task = desk.handed_on(&incoming, &one).await;
+            let question = format!("which branch? {case}");
+            one.asks_plainly(task.seq, "alice", &question, &desk).await;
+            desk.caught_up().await;
+            if answered {
+                let body = format!("main: {case}");
+                desk.told(root.seq, "alice", &body).await;
+                arrives(one.here(), &one.committee, &body).await;
+            }
+            desk.caught_up().await;
+            if upgraded {
+                desk.as_before_links(root.seq).await;
+            } else {
+                for _ in 0..5 {
+                    let beyond = Some(serde_json::json!(999));
+                    let beyond = desk.here().save_checkpoint("uplink:cursor:desk", beyond);
+                    beyond.await.unwrap();
+                    desk.caught_up().await;
+                }
+            }
+            desk.handed_in_chat(&incoming, &two).await;
+            let yes = format!("yes: {case}");
+            desk.told(root.seq, "alice", &yes).await;
+            desk.caught_up().await;
+            assert_eq!(one.holds(&yes).await, !answered, "{case}");
+            assert_eq!(two.holds(&yes).await, answered, "{case}");
+        }
+    }
+    machine.shutdown().await;
+    above.shutdown().await.unwrap();
+}
+
 /// A thread that was closed above and opened again closes no task that it
 /// was handed to since, when all is read there again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
