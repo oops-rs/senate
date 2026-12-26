@@ -2081,6 +2081,11 @@ impl Worker {
             {
                 here.to = vec![Address::Speaker];
             }
+            if here.on_behalf_of.is_some() {
+                let thread = here.thread.unwrap_or(b.seq);
+                let seen = self.seen_here(event, b, &here.committee, thread).await?;
+                here = here.with_meta(meta::SEEN, serde_json::json!(seen));
+            }
         }
         let Some(stored) = self.store_here(here, event).await? else {
             if !matches!(event.kind, Kind::Question | Kind::Request) {
@@ -2193,6 +2198,33 @@ impl Worker {
                 }
             }
         }))
+    }
+
+    /// How much of the thread `thread` here the person above can have seen
+    /// whose word `event` is: as theirs, from a chat platform, it ends a wait
+    /// on them in that thread, so not one of a seat that they do not know of.
+    async fn seen_here(
+        &self,
+        event: &Event,
+        b: &Brought,
+        committee: &CommitteeId,
+        thread: Seq,
+    ) -> Result<Seq, Pass> {
+        let events = self.thread_here(committee, thread).await?;
+        let last = events.last().map_or(thread, |last| last.seq);
+        let Some(wait) = self.waits_here(committee, thread, last).await? else {
+            return Ok(last);
+        };
+        let of = |l: &&Linked| l.task.0 == *committee && l.asks == Some(wait);
+        let known = b.linked.iter().find(of);
+        let known = known.is_some_and(|link| link.is_question_seen_in(event));
+        // The office here parks a thread on a person too: that is no question
+        // that goes up.
+        let office = |e: &Event| e.seq == wait && e.from == Address::Speaker;
+        Ok(match known || events.iter().any(office) {
+            true => last,
+            false => Seq(wait.0 - 1),
+        })
     }
 
     /// Which events of the thread `thread` here are still to go up.
@@ -2567,6 +2599,13 @@ impl Worker {
         let mut here = StatusPayload::new(status.state);
         here.reason = status.reason;
         if status.state == StatusState::Archived {
+            // Read again after a reset, it can have been opened since, and
+            // handed to a task that was not there yet.
+            match self.closed_above(&event.committee, thread).await {
+                Ok(false) => return Ok(()),
+                Err(unread) if !self.gives_up(&unread) => return Err(unread),
+                _ => {}
+            }
             for task in entries.iter().flat_map(|(_, brought)| brought.tasks()) {
                 self.close_below(parent, event, task, &here).await?;
             }

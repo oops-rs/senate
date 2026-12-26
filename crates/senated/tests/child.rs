@@ -3291,6 +3291,33 @@ impl Desk<'_> {
         task.unwrap().event
     }
 
+    fn chat() -> senate_core::Source {
+        senate_core::Source {
+            platform: "test".into(),
+            group_id: "team".into(),
+            group_name: None,
+            simulated: false,
+            sender_is_bot: false,
+            sender_bot_id: None,
+            simulated_by: None,
+        }
+    }
+
+    /// What `handle` answers above on a chat platform, having seen all up to
+    /// `seen` when that is known: the office there says it for them.
+    async fn told_in_chat(&self, root: Seq, handle: &str, body: &str, seen: Option<Seq>) {
+        let desk = Address::Speaker;
+        let mut word = NewEvent::new(self.committee.clone(), Kind::Answer, desk, body)
+            .on_behalf_of(person(handle))
+            .with_source(Self::chat())
+            .to(self.address())
+            .in_thread(root);
+        if let Some(seen) = seen {
+            word = word.with_meta(meta::SEEN, serde_json::json!(seen));
+        }
+        self.above.admin.append(word).await.unwrap();
+    }
+
     /// The same, for a request that came from a chat platform.
     async fn handed_in_chat(&self, incoming: &Event, work: &Desk<'_>) -> Event {
         let origin = senate_core::Origin {
@@ -3299,15 +3326,6 @@ impl Desk<'_> {
                 .unwrap(),
             thread: incoming.seq,
         };
-        let source = senate_core::Source {
-            platform: "test".into(),
-            group_id: "team".into(),
-            group_name: None,
-            simulated: false,
-            sender_is_bot: false,
-            sender_bot_id: None,
-            simulated_by: None,
-        };
         let task = NewEvent::new(
             work.committee.clone(),
             Kind::Request,
@@ -3315,7 +3333,7 @@ impl Desk<'_> {
             &incoming.body,
         )
         .with_meta(meta::ORIGIN, origin.value())
-        .with_source(source)
+        .with_source(Self::chat())
         .to(Desk::claude());
         let task = work.here().append(task).await.unwrap().event;
         eventually("it is linked", || async {
@@ -3839,6 +3857,83 @@ async fn an_answer_ends_a_wait_that_was_asked_about_again() {
     above.shutdown().await.unwrap();
 }
 
+/// An answer from a chat platform is stored here as that person's own, and
+/// ends a wait on them by that alone: not one that they had not seen, or
+/// that had not got there.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_answer_in_a_chat_ends_no_wait_its_author_had_not_seen() {
+    let dir = tempfile::tempdir().unwrap();
+    let (above, gate, machine) = gated(&dir).await;
+    let desk = Desk::on(&above, &machine, "desk");
+    let root = desk.asked_by("bob", "review it").await;
+    let (_, task) = desk.handed(&root).await;
+    desk.parks(task.seq, "alice", "which branch?").await;
+    let (first, _) = desk.passed_up(root.seq, "which branch?").await;
+    gate.fails("delete the old one?", 503, OWN_WORDS);
+    desk.parks(task.seq, "alice", "delete the old one?").await;
+    gate.failed("delete the old one?", 1).await;
+    let waits = async || {
+        desk.caught_up().await;
+        let task = folded(desk.here(), &desk.committee, task.seq).await;
+        task.escalation.is_some()
+    };
+    desk.told_in_chat(root.seq, "alice", "yes, main", None)
+        .await;
+    let word = arrives(desk.here(), &desk.committee, "yes, main").await;
+    assert_eq!(word.thread, Some(task.seq));
+    assert!(waits().await, "it had not got there");
+    gate.heals();
+    desk.passed_up(root.seq, "delete the old one?").await;
+    desk.told_in_chat(root.seq, "alice", "yes, that one", Some(first.seq))
+        .await;
+    arrives(desk.here(), &desk.committee, "yes, that one").await;
+    assert!(waits().await, "she had not seen it");
+    desk.told_in_chat(root.seq, "alice", "yes, delete it", None)
+        .await;
+    let word = arrives(desk.here(), &desk.committee, "yes, delete it").await;
+    assert_eq!(word.thread, Some(task.seq));
+    desk.resumed(task.seq).await;
+    machine.shutdown().await;
+    above.shutdown().await.unwrap();
+}
+
+/// A thread that was closed above and opened again closes no task that it
+/// was handed to since, when all is read there again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_thread_opened_again_closes_nothing_when_read_again() {
+    let above = acme().await;
+    let dir = tempfile::tempdir().unwrap();
+    let machine = machine_under(&above, &Paths::new(dir.path().join("h"))).await;
+    let desk = Desk::on(&above, &machine, "desk");
+    let work = Desk::on(&above, &machine, "work");
+    let root = desk.asked_by("bob", "clean up").await;
+    let incoming = arrives(desk.here(), &desk.committee, "clean up").await;
+    for state in [StatusState::Archived, StatusState::Processing] {
+        let status = StatusPayload::new(state);
+        let status = NewEvent::new(desk.committee.clone(), Kind::Status, person("bob"), "")
+            .in_thread(root.seq)
+            .with_meta(meta::STATUS, status.value());
+        desk.says("tok-bob", status).await;
+        desk.caught_up().await;
+    }
+    let task = desk.handed_on(&incoming, &work).await;
+    work.parks(task.seq, "alice", "which branch?").await;
+    desk.passed_up(root.seq, "which branch?").await;
+    desk.noted(1).await;
+    // As after a log above that is shorter than it was.
+    for _ in 0..5 {
+        let beyond = Some(serde_json::json!(999));
+        let beyond = desk.here().save_checkpoint("uplink:cursor:desk", beyond);
+        beyond.await.unwrap();
+        desk.caught_up().await;
+    }
+    let now = folded(work.here(), &work.committee, task.seq).await;
+    assert_ne!(now.state, StatusState::Archived);
+    assert!(now.escalation.is_some());
+    machine.shutdown().await;
+    above.shutdown().await.unwrap();
+}
+
 /// A yes to what was not seen is not addressed to the seat that asks, also
 /// when the thread was put to that seat itself.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -3889,6 +3984,12 @@ async fn a_yes_to_what_was_not_seen_is_not_put_to_the_seat_named_above() {
     desk.taken_back(root.seq, 1).await;
     desk.parks(task.seq, "alice", "delete everything?").await;
     let (asked, _) = desk.passed_up(root.seq, "delete everything?").await;
+    desk.told_in_chat(root.seq, "alice", "yes, go", Some(root.seq))
+        .await;
+    let word = arrives(desk.here(), &desk.committee, "yes, go").await;
+    assert_eq!(word.to, [Address::Speaker]);
+    let waits = folded(desk.here(), &desk.committee, task.seq).await;
+    assert!(waits.escalation.is_some(), "the wait is over");
     for (yes, seen, to) in [
         ("yes", root.seq, Address::Speaker),
         ("yes, main", other.seq, Address::Speaker),
