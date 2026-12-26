@@ -64,8 +64,9 @@
 //!   word reaches the seat and ends nothing, and what a senator presiding
 //!   as Speaker says on a person's behalf is nobody's word. When a thread
 //!   was handed to several tasks here, a word goes to the one that asked
-//!   last of what its author had seen. The desk gets an answer when the
-//!   thread was handed on since, and what is not clear otherwise. A
+//!   last of what its author had seen. When the thread was handed on
+//!   since, or it is not clear otherwise, the word stays in the thread it
+//!   came down to and ends nothing, and the desk is asked to pass it on. A
 //!   thread archived above by a person is archived here, in each of its
 //!   tasks, and nothing is said back.
 //!
@@ -393,6 +394,16 @@ impl Linked {
     fn is_question_seen_in(&self, event: &Event) -> bool {
         self.asks.is_some() && self.at.is_some_and(|at| can_have_seen(event, at))
     }
+}
+
+/// Whose a word from above is, in the thread here that it came down to.
+enum Whose {
+    /// That task's; whether it has it already.
+    Task(Task, bool),
+    /// It is not known which task's.
+    Unclear,
+    /// Nobody else's: no task is linked, or it is in that thread already.
+    Desk,
 }
 
 impl Brought {
@@ -2076,35 +2087,47 @@ impl Worker {
         let mut answered = None;
         if let Some(b) = brought {
             here = here.in_thread(b.seq);
-            let mut task = match answers {
-                true => self.task_of_word(event, b, &entries).await?,
-                false => None,
+            let mut whose = match answers {
+                true => self.whose_word(event, b, &entries).await?,
+                false => Whose::Desk,
             };
-            if let Some(((committee, ..), again)) = &task
+            if let Whose::Task((committee, ..), again) = &whose
                 && self.private_here(committee).await?
             {
                 if *again {
                     return Ok(());
                 }
-                task = None;
+                whose = Whose::Unclear;
+            } else if matches!(whose, Whose::Desk)
+                && answers
+                && let [seat @ Address::Senator(_)] = here.to.as_slice()
+                && let own = (b.committee.clone(), b.seq, seat.clone())
+                && !self.has_any(&own.0, own.1, &[here.id.clone()]).await?
+                && self.asks_unseen(event, b, &own, true).await?
+            {
+                whose = Whose::Unclear;
             }
-            if let Some((task, _)) = task {
+            let unclear = matches!(whose, Whose::Unclear);
+            if let Whose::Task(task, _) = whose {
                 let (committee, seq, recipient) = &task;
                 here.committee = committee.clone();
                 here.thread = Some(*seq);
                 here.to = vec![recipient.clone()];
                 answered = word.map(|person| (task, b, person));
-            } else if answers
-                && let [seat @ Address::Senator(_)] = here.to.as_slice()
-                && let own = (b.committee.clone(), b.seq, seat.clone())
-                && (entries.iter().any(|(_, entry)| entry.unplaced)
-                    || self.asks_unseen(event, b, &own, true).await?)
-            {
-                here.to = vec![Address::Speaker];
+            } else if unclear {
+                // First: once the word is in its thread, it is not asked
+                // again whose it is.
+                self.ask_whose(event, b).await?;
+                here.kind = Kind::Note;
+                here.to = vec![Address::Committee];
+                here.meta.remove(meta::ANSWERED_BY);
             }
             if here.on_behalf_of.is_some() {
                 let thread = here.thread.unwrap_or(b.seq);
-                let seen = self.seen_here(event, b, &here.committee, thread).await?;
+                let seen = match unclear {
+                    true => b.seq,
+                    false => self.seen_here(event, b, &here.committee, thread).await?,
+                };
                 here = here.with_meta(meta::SEEN, serde_json::json!(seen));
             }
         }
@@ -2138,46 +2161,74 @@ impl Worker {
         Ok(())
     }
 
-    /// The task that `event` above, a word to the committee of `b` here, is
-    /// for, and whether it has it already; `entries` are all that is kept
-    /// of its thread. It is the one that asked last of what its author can
-    /// have seen. When the thread was handed on to another later, an answer
-    /// is the desk's (None); any other word is for that one, unless its
-    /// author says what they saw. A yes is not given to who asked something
-    /// else.
-    async fn task_of_word(
+    /// Ask the desk here to pass `event` above on, a word that stays in the
+    /// thread of `b`: it is on its docket then, and its person is told.
+    async fn ask_whose(&self, event: &Event, b: &Brought) -> Result<(), Pass> {
+        let mut tasks = Vec::new();
+        for (committee, seq, _) in b.tasks() {
+            if !self.private_here(committee).await? {
+                tasks.push(format!("{committee} #{seq}"));
+            }
+        }
+        let (tasks, seq, body) = (tasks.join(", "), b.seq, &event.body);
+        let by = event.on_behalf_of.as_ref().unwrap_or(&event.from);
+        let ask = match self.config.locale {
+            Locale::Zh => format!(
+                "无法确定 {by} 在上级 Senate 说的这句话是给哪个任务的，它留在线程 #{seq}，\
+                 请转给对应的任务。该线程曾交给：{tasks}\n\n{body}"
+            ),
+            Locale::En => format!(
+                "It is not clear which task this word of {by} from the Senate above is for. \
+                 It stays in thread #{seq}: please pass it on. That thread was handed to: \
+                 {tasks}\n\n{body}"
+            ),
+        };
+        let from = Address::Committee;
+        let ask = NewEvent::new(b.committee.clone(), Kind::Note, from, ask)
+            .to(Address::Speaker)
+            .with_id(derived(event, "uplink:whose"));
+        self.store_here(ask, event).await.map(drop)
+    }
+
+    /// Whose `event` above is, a word to the committee of `b` here;
+    /// `entries` are all that is kept of its thread. It is for the task
+    /// that asked last of what its author can have seen. When the thread
+    /// was handed on to another later, it is not clear whose an answer is;
+    /// any other word is for that one, unless its author says what they
+    /// saw. A yes is not given to who asked something else.
+    async fn whose_word(
         &self,
         event: &Event,
         b: &Brought,
         entries: &[(String, Brought)],
-    ) -> Result<Option<(Task, bool)>, Pass> {
+    ) -> Result<Whose, Pass> {
         // Read again, it stays where it was put then.
         let ids = [derived(event, "uplink:down")];
         if self.has_any(&b.committee, b.seq, &ids).await? {
-            return Ok(None);
+            return Ok(Whose::Desk);
         }
         for task in b.tasks() {
             if self.has_any(&task.0, task.1, &ids).await? {
-                return Ok(Some((task.clone(), true)));
+                return Ok(Whose::Task(task.clone(), true));
             }
         }
         // Who asked last is not known.
         if entries.iter().any(|(_, entry)| entry.unplaced) {
-            return Ok(None);
+            return Ok(Whose::Unclear);
         }
         // It may be about what another committee asked there later.
         let question = b.question(event);
         let last = question.and_then(|q| q.at);
         let later = |other: &Brought| other.question(event).and_then(|q| q.at) > last;
         if entries.iter().any(|(_, other)| later(other)) {
-            return Ok(None);
+            return Ok(Whose::Unclear);
         }
         // Nor is it known whether an answer is for who asked, or for whom
         // the thread was handed to since.
         if event.kind == Kind::Answer
             && question.is_some_and(|question| b.handed_since(question, event))
         {
-            return Ok(None);
+            return Ok(Whose::Unclear);
         }
         let on = b.handed(event).filter(|handed| match question {
             Some(question) => handed.at >= question.at && seen_by_author(event).is_none(),
@@ -2193,7 +2244,7 @@ impl Worker {
             }
             _ => question,
         };
-        Ok(task.map(|link| (link.task.clone(), false)))
+        Ok(task.map_or(Whose::Desk, |link| Whose::Task(link.task.clone(), false)))
     }
 
     /// Whether the seat that has `task` asks a person something that the
@@ -2489,9 +2540,14 @@ impl Worker {
         by: &Locator,
         reason: Option<String>,
     ) -> Result<(), Pass> {
-        let closed = self.closed_above(&pending.above, pending.thread).await?;
-        if closed.is_some() {
-            return Ok(());
+        let board = self.board_above(&pending.above, pending.thread).await?;
+        if let Some(there) = board.get(pending.thread) {
+            // It would end the wait of another task on that thread, asked
+            // for in the name of the same desk since.
+            let other = there.escalation.as_ref();
+            if there.state == StatusState::Archived || other.is_some_and(|e| e.seq != pending.at) {
+                return Ok(());
+            }
         }
         let mut status = StatusPayload::new(StatusState::Processing);
         status.withdraw = true;
@@ -2757,6 +2813,14 @@ impl Worker {
         committee: &CommitteeId,
         thread: Seq,
     ) -> Result<Option<Seq>, Pass> {
+        let board = self.board_above(committee, thread).await?;
+        let closed = board.get(thread);
+        let closed = closed.filter(|t| t.state == StatusState::Archived);
+        Ok(closed.map(|t| t.since))
+    }
+
+    /// The thread `thread` above, as it is now.
+    async fn board_above(&self, committee: &CommitteeId, thread: Seq) -> Result<TaskBoard, Pass> {
         let people = self.known.as_ref().map(|above| above.people.clone());
         let mut board = TaskBoard::new(people.unwrap_or_default());
         let fold = |event: &Event| {
@@ -2764,9 +2828,7 @@ impl Worker {
             false
         };
         self.find_above(committee, thread, PAGE, fold).await?;
-        let closed = board.get(thread);
-        let closed = closed.filter(|t| t.state == StatusState::Archived);
-        Ok(closed.map(|t| t.since))
+        Ok(board)
     }
 
     /// The root of the thread `thread` above, when `root` here came from
@@ -4063,7 +4125,9 @@ mod health_tests {
         };
         let notes = async || {
             let thread = hub.thread(&desk, root.seq).await.unwrap().into_iter();
-            thread.filter(|e| e.kind == Kind::Note).collect::<Vec<_>>()
+            // Not a word from above that is kept there.
+            let told = |e: &Event| e.kind == Kind::Note && e.to != [Address::Committee];
+            thread.filter(told).collect::<Vec<_>>()
         };
         let key = format!("{LATE_HERE}desk:{}", root.seq);
         let hours_ago = async |worker: &Worker, hours| {
@@ -4177,7 +4241,10 @@ mod health_tests {
         assert!(!thread.iter().any(|event| event.body == "like this"));
         let thread = hub.thread(&desk, root.seq).await.unwrap();
         let word = thread.iter().find(|event| event.body == "like this");
-        assert_eq!(word.unwrap().to, [Address::Speaker]);
+        assert_eq!(word.unwrap().to, [Address::Committee]);
+        let asked = hub.docket(&desk).await.unwrap().items;
+        let asked = asked.iter().filter(|i| i.event.body.ends_with("like this"));
+        assert_eq!(asked.count(), 1);
         worker.tries.remove(&key);
         worker.drop_key(&down).await.ok().unwrap();
 

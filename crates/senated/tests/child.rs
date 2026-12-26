@@ -3391,6 +3391,49 @@ impl Desk<'_> {
         }
     }
 
+    /// `bob` asks the seat itself for `body`, which has a session here for as
+    /// long as the first of what this returns is kept: (that, the request
+    /// above, the task here).
+    async fn asked_directly(&self, body: &str) -> (impl Sized + use<>, Event, Event) {
+        let api = self.top.local_api().unwrap();
+        let agent = Self::claude().as_senator().unwrap().clone();
+        let stream = api.open_stream(&self.committee, Seq::ZERO, &agent);
+        let online = stream.await.unwrap();
+        let beat = senate_core::api::Heartbeat {
+            dir: None,
+            branch: None,
+            hosted: None,
+            paused: false,
+            agent,
+            sessions: 1,
+            cursor: Seq::ZERO,
+            left: false,
+        };
+        api.heartbeat(&self.committee, &beat).await.unwrap();
+        let root = NewEvent::new(self.committee.clone(), Kind::Request, person("bob"), body)
+            .to(self.address())
+            .with_meta(
+                meta::INTENDED,
+                serde_json::json!("/acme/alice-desk::desk::senator::claude"),
+            );
+        let root = self.above.admin.append(root).await.unwrap().event;
+        let task = arrives(self.here(), &self.committee, body).await;
+        assert_eq!(task.to, [Self::claude()]);
+        (online, root, task)
+    }
+
+    /// How often the desk here is asked to pass `body` on: on its docket.
+    async fn asked_to_pass_on(&self, body: &str) -> usize {
+        let api = self.top.local_api().unwrap();
+        let items = api.docket(&self.committee).await.unwrap().items;
+        let asks = |item: &senate_core::DocketItem| {
+            item.event.to == [Address::Speaker]
+                && item.event.body != body
+                && item.event.body.ends_with(body)
+        };
+        items.iter().filter(|item| asks(item)).count()
+    }
+
     /// What `handle` says above that is no answer.
     async fn remarks(&self, root: Seq, handle: &str, body: &str) -> Event {
         let word = NewEvent::new(self.committee.clone(), Kind::Note, person(handle), body)
@@ -4118,6 +4161,7 @@ async fn an_answer_after_a_hand_over_stays_with_the_desk() {
         let body = format!("yes: {case}");
         says(&body, asks.seq).await;
         assert!(desk.holds(&body).await, "{case}");
+        assert_eq!(desk.asked_to_pass_on(&body).await, 1, "{case}");
         assert!(!one.holds(&body).await, "{case}");
         assert!(!two.holds(&body).await, "{case}");
         let first = folded(one.here(), &one.committee, task.seq).await;
@@ -4305,35 +4349,7 @@ async fn a_yes_to_what_was_not_seen_is_not_put_to_the_seat_named_above() {
     let dir = tempfile::tempdir().unwrap();
     let machine = machine_under(&above, &Paths::new(dir.path().join("h"))).await;
     let desk = Desk::on(&above, &machine, "desk");
-    let api = desk.top.local_api().unwrap();
-    let agent = Desk::claude().as_senator().unwrap().clone();
-    let stream = api.open_stream(&desk.committee, Seq::ZERO, &agent);
-    let _stream = stream.await.unwrap();
-    let beat = senate_core::api::Heartbeat {
-        dir: None,
-        branch: None,
-        hosted: None,
-        paused: false,
-        agent,
-        sessions: 1,
-        cursor: Seq::ZERO,
-        left: false,
-    };
-    api.heartbeat(&desk.committee, &beat).await.unwrap();
-    let root = NewEvent::new(
-        desk.committee.clone(),
-        Kind::Request,
-        person("bob"),
-        "clean up",
-    )
-    .to(desk.address())
-    .with_meta(
-        meta::INTENDED,
-        serde_json::json!("/acme/alice-desk::desk::senator::claude"),
-    );
-    let root = above.admin.append(root).await.unwrap().event;
-    let task = arrives(desk.here(), &desk.committee, "clean up").await;
-    assert_eq!(task.to, [Desk::claude()]);
+    let (_online, root, task) = desk.asked_directly("clean up").await;
     desk.told(root.seq, "alice", "all of it").await;
     let word = arrives(desk.here(), &desk.committee, "all of it").await;
     assert_eq!(word.to, [Desk::claude()]);
@@ -4350,12 +4366,13 @@ async fn a_yes_to_what_was_not_seen_is_not_put_to_the_seat_named_above() {
     desk.told_in_chat(root.seq, "alice", "yes, go", Some(root.seq))
         .await;
     let word = arrives(desk.here(), &desk.committee, "yes, go").await;
-    assert_eq!(word.to, [Address::Speaker]);
+    assert_eq!(word.to, [Address::Committee]);
+    assert_eq!(desk.asked_to_pass_on("yes, go").await, 1);
     let waits = folded(desk.here(), &desk.committee, task.seq).await;
     assert!(waits.escalation.is_some(), "the wait is over");
     for (yes, seen, to) in [
-        ("yes", root.seq, Address::Speaker),
-        ("yes, main", other.seq, Address::Speaker),
+        ("yes", root.seq, Address::Committee),
+        ("yes, main", other.seq, Address::Committee),
         ("yes, do", asked.seq, Desk::claude()),
     ] {
         desk.told_having_seen(root.seq, "alice", yes, seen).await;
@@ -4363,6 +4380,94 @@ async fn a_yes_to_what_was_not_seen_is_not_put_to_the_seat_named_above() {
         assert_eq!((word.thread, word.to), (Some(task.seq), vec![to]));
     }
     desk.resumed(task.seq).await;
+    // Nor does the desk read there what the private one is called.
+    let here = all(desk.here(), &desk.committee).await;
+    let mut asked = here.iter().filter(|e| e.to == [Address::Speaker]);
+    assert!(asked.all(|e| !e.body.contains("work #")));
+    machine.shutdown().await;
+    above.shutdown().await.unwrap();
+}
+
+/// A yes that stays in its thread, as it is not clear whose it is, ends no
+/// wait of a seat that works in that thread itself.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_unclear_answer_ends_no_wait_in_the_thread_it_stays_in() {
+    let above = acme().await;
+    let dir = tempfile::tempdir().unwrap();
+    let machine = machine_under(&above, &Paths::new(dir.path().join("h"))).await;
+    let desk = Desk::on(&above, &machine, "desk");
+    let (one, two) = (
+        Desk::on(&above, &machine, "one"),
+        Desk::on(&above, &machine, "two"),
+    );
+    let (_online, root, task) = desk.asked_directly("clean up").await;
+    desk.parks(task.seq, "alice", "delete it?").await;
+    desk.passed_up(root.seq, "delete it?").await;
+    desk.caught_up().await;
+    let other = desk.handed_on(&task, &one).await;
+    one.parks(other.seq, "alice", "review the docs?").await;
+    desk.passed_up(root.seq, "review the docs?").await;
+    desk.caught_up().await;
+    desk.handed_in_chat(&task, &two).await;
+    let chat = desk.chats(root.seq, "alice", "yes, the docs").await;
+    desk.passed_on(&chat).await;
+    arrives(desk.here(), &desk.committee, "yes, the docs").await;
+    desk.caught_up().await;
+    for (at, thread) in [(&desk, task.seq), (&one, other.seq)] {
+        let waits = folded(at.here(), &at.committee, thread).await;
+        assert!(waits.escalation.is_some(), "a wait on {}", at.committee);
+    }
+    assert_eq!(desk.asked_to_pass_on("yes, the docs").await, 1);
+    machine.shutdown().await;
+    above.shutdown().await.unwrap();
+}
+
+/// The end of a wait here takes back above what was asked for it, and not
+/// what another task on that thread asked since in the name of the same
+/// desk.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_end_of_a_wait_leaves_a_later_question_above() {
+    let above = acme().await;
+    let dir = tempfile::tempdir().unwrap();
+    let machine = machine_under(&above, &Paths::new(dir.path().join("h"))).await;
+    let desk = Desk::on(&above, &machine, "desk");
+    let (one, two) = (
+        Desk::on(&above, &machine, "one"),
+        Desk::on(&above, &machine, "two"),
+    );
+    for answered in [true, false] {
+        let case = format!("answered {answered}");
+        let root = desk.asked_by("bob", &case).await;
+        let incoming = arrives(desk.here(), &desk.committee, &case).await;
+        let first = desk.handed_on(&incoming, &one).await;
+        let second = desk.handed_on(&incoming, &two).await;
+        let (branch, delete) = (format!("which one? {case}"), format!("delete it? {case}"));
+        one.parks(first.seq, "alice", &branch).await;
+        let (seen, _) = desk.passed_up(root.seq, &branch).await;
+        two.parks(second.seq, "alice", &delete).await;
+        let (later, _) = desk.passed_up(root.seq, &delete).await;
+        desk.caught_up().await;
+        if answered {
+            let body = format!("main: {case}");
+            desk.told_having_seen(root.seq, "alice", &body, seen.seq)
+                .await;
+            one.resumed(first.seq).await;
+        } else {
+            one.takes_back(first.seq).await;
+        }
+        for _ in 0..2 {
+            desk.caught_up().await;
+        }
+        let there = folded(above.admin.as_ref(), &desk.committee, root.seq).await;
+        assert_eq!(there.escalation.map(|e| e.seq), Some(later.seq), "{case}");
+        // Its own end takes that one back too.
+        two.takes_back(second.seq).await;
+        eventually("it is taken back above", || async {
+            let there = folded(above.admin.as_ref(), &desk.committee, root.seq).await;
+            there.escalation.is_none().then_some(())
+        })
+        .await;
+    }
     machine.shutdown().await;
     above.shutdown().await.unwrap();
 }

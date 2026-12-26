@@ -673,7 +673,8 @@ is no log synchronisation between levels.**
 - When a thread from above was handed to several tasks in the child, a
   person's answer goes to the task that asked last, of what that person had
   seen. When that is not clear, or the thread was handed to another task
-  since, it stays with the desk it was sent to, which passes it on.
+  since, it stays with the desk it was sent to and ends no wait. The desk
+  gets a note that asks it to pass the answer on.
 - What one says to the other gets there, or its author is told. When the
   Senate above gives no clear answer, only that thread waits. It is tried
   again, and each time whether it may go up is asked again. What the Senate
