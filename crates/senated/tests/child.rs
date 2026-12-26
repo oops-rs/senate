@@ -3756,6 +3756,19 @@ async fn a_yes_does_not_go_to_a_question_that_is_not_there() {
     desk.told(root.seq, "alice", "thanks").await;
     let word = arrives(work.here(), &work.committee, "thanks").await;
     assert_eq!(word.thread, Some(second.seq));
+    // A plain question that was refused is not taken back.
+    let plain = NewEvent::new(
+        work.committee.clone(),
+        Kind::Question,
+        Desk::claude(),
+        "delete everything?",
+    );
+    let plain = plain.in_thread(second.seq).to(person("alice"));
+    let plain = work.here().append(plain).await.unwrap().event;
+    work.told_undelivered(&plain).await;
+    desk.told(root.seq, "alice", "yes, v2").await;
+    let word = arrives(work.here(), &work.committee, "yes, v2").await;
+    assert_eq!(word.thread, Some(first.seq));
     machine.shutdown().await;
     above.shutdown().await.unwrap();
 }
@@ -3779,6 +3792,102 @@ async fn an_answer_ends_the_wait_that_got_there_as_a_note() {
     desk.told(root.seq, "alice", "v2").await;
     let word = arrives(desk.here(), &desk.committee, "v2").await;
     assert_eq!(word.thread, Some(task.seq));
+    desk.resumed(task.seq).await;
+    machine.shutdown().await;
+    above.shutdown().await.unwrap();
+}
+
+/// An answer ends the wait of a task that asked about it once more in a
+/// plain question, which is no wait.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_answer_ends_a_wait_that_was_asked_about_again() {
+    let above = acme().await;
+    let dir = tempfile::tempdir().unwrap();
+    let machine = machine_under(&above, &Paths::new(dir.path().join("h"))).await;
+    let desk = Desk::on(&above, &machine, "desk");
+    for by_status in [false, true] {
+        let body = format!("review it, by status: {by_status}");
+        let root = desk.asked_by("bob", &body).await;
+        let (_, task) = desk.handed(&root).await;
+        desk.parks(task.seq, "alice", "which branch?").await;
+        desk.passed_up(root.seq, "which branch?").await;
+        let again = format!("the branch, please? {by_status}");
+        let ask = NewEvent::new(
+            desk.committee.clone(),
+            Kind::Question,
+            Desk::claude(),
+            &again,
+        );
+        let ask = ask.in_thread(task.seq).to(person("alice"));
+        desk.here().append(ask).await.unwrap();
+        let note = format!("[senator::alice]: {again}");
+        arrives(above.admin.as_ref(), &desk.committee, &note).await;
+        if by_status {
+            let mut resumed = StatusPayload::new(StatusState::Processing);
+            resumed.withdraw = true;
+            let resume = NewEvent::new(desk.committee.clone(), Kind::Status, person("alice"), "")
+                .in_thread(root.seq)
+                .with_meta(meta::STATUS, resumed.value());
+            desk.says("tok-alice", resume).await;
+        } else {
+            desk.told(root.seq, "alice", "main").await;
+        }
+        desk.resumed(task.seq).await;
+    }
+    machine.shutdown().await;
+    above.shutdown().await.unwrap();
+}
+
+/// A yes to what was not seen is not addressed to the seat that asks, also
+/// when the thread was put to that seat itself.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_yes_to_what_was_not_seen_is_not_put_to_the_seat_named_above() {
+    let above = acme().await;
+    let dir = tempfile::tempdir().unwrap();
+    let machine = machine_under(&above, &Paths::new(dir.path().join("h"))).await;
+    let desk = Desk::on(&above, &machine, "desk");
+    let api = desk.top.local_api().unwrap();
+    let agent = Desk::claude().as_senator().unwrap().clone();
+    let stream = api.open_stream(&desk.committee, Seq::ZERO, &agent);
+    let _stream = stream.await.unwrap();
+    let beat = senate_core::api::Heartbeat {
+        dir: None,
+        branch: None,
+        hosted: None,
+        paused: false,
+        agent,
+        sessions: 1,
+        cursor: Seq::ZERO,
+        left: false,
+    };
+    api.heartbeat(&desk.committee, &beat).await.unwrap();
+    let root = NewEvent::new(
+        desk.committee.clone(),
+        Kind::Request,
+        person("bob"),
+        "clean up",
+    )
+    .to(desk.address())
+    .with_meta(
+        meta::INTENDED,
+        serde_json::json!("/acme/alice-desk::desk::senator::claude"),
+    );
+    let root = above.admin.append(root).await.unwrap().event;
+    let task = arrives(desk.here(), &desk.committee, "clean up").await;
+    assert_eq!(task.to, [Desk::claude()]);
+    desk.told(root.seq, "alice", "all of it").await;
+    let word = arrives(desk.here(), &desk.committee, "all of it").await;
+    assert_eq!(word.to, [Desk::claude()]);
+    desk.parks(task.seq, "alice", "delete everything?").await;
+    let (asked, _) = desk.passed_up(root.seq, "delete everything?").await;
+    for (yes, seen, to) in [
+        ("yes", root.seq, Address::Speaker),
+        ("yes, do", asked.seq, Desk::claude()),
+    ] {
+        desk.told_having_seen(root.seq, "alice", yes, seen).await;
+        let word = arrives(desk.here(), &desk.committee, yes).await;
+        assert_eq!((word.thread, word.to), (Some(task.seq), vec![to]));
+    }
     desk.resumed(task.seq).await;
     machine.shutdown().await;
     above.shutdown().await.unwrap();
