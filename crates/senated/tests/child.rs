@@ -3363,6 +3363,16 @@ impl Desk<'_> {
         self.says(&format!("tok-{handle}"), word).await
     }
 
+    /// The seat asks `handle` in a plain question, which goes up as a note:
+    /// that note.
+    async fn asks_plainly(&self, thread: Seq, handle: &str, body: &str, at: &Desk<'_>) -> Event {
+        let ask = NewEvent::new(self.committee.clone(), Kind::Question, Desk::claude(), body);
+        let ask = ask.in_thread(thread).to(person(handle));
+        self.here().append(ask).await.unwrap();
+        let note = format!("[senator::{handle}]: {body}");
+        arrives(self.above.admin.as_ref(), &at.committee, &note).await
+    }
+
     /// Wait until all that was said above by now was brought here: a later
     /// request, put to this committee, was.
     async fn caught_up(&self) {
@@ -3812,16 +3822,7 @@ async fn an_answer_ends_a_wait_that_was_asked_about_again() {
         desk.parks(task.seq, "alice", "which branch?").await;
         desk.passed_up(root.seq, "which branch?").await;
         let again = format!("the branch, please? {by_status}");
-        let ask = NewEvent::new(
-            desk.committee.clone(),
-            Kind::Question,
-            Desk::claude(),
-            &again,
-        );
-        let ask = ask.in_thread(task.seq).to(person("alice"));
-        desk.here().append(ask).await.unwrap();
-        let note = format!("[senator::alice]: {again}");
-        arrives(above.admin.as_ref(), &desk.committee, &note).await;
+        desk.asks_plainly(task.seq, "alice", &again, &desk).await;
         if by_status {
             let mut resumed = StatusPayload::new(StatusState::Processing);
             resumed.withdraw = true;
@@ -3878,10 +3879,19 @@ async fn a_yes_to_what_was_not_seen_is_not_put_to_the_seat_named_above() {
     desk.told(root.seq, "alice", "all of it").await;
     let word = arrives(desk.here(), &desk.committee, "all of it").await;
     assert_eq!(word.to, [Desk::claude()]);
+    // Asked by a task that will be private: the answer finds nobody there.
+    let work = Desk::on(&above, &machine, "work");
+    let other = desk.handed_on(&task, &work).await;
+    work.parks(other.seq, "alice", "use main?").await;
+    let (other, _) = desk.passed_up(root.seq, "use main?").await;
+    desk.noted(1).await;
+    work.private(true, "private").await;
+    desk.taken_back(root.seq, 1).await;
     desk.parks(task.seq, "alice", "delete everything?").await;
     let (asked, _) = desk.passed_up(root.seq, "delete everything?").await;
     for (yes, seen, to) in [
         ("yes", root.seq, Address::Speaker),
+        ("yes, main", other.seq, Address::Speaker),
         ("yes, do", asked.seq, Desk::claude()),
     ] {
         desk.told_having_seen(root.seq, "alice", yes, seen).await;
@@ -3990,6 +4000,73 @@ async fn an_answer_finds_its_task_after_an_upgrade() {
     desk.noted(1).await;
     desk.read_again(&yes).await;
     assert!(!desk.holds("yes").await, "the desk got it too");
+    machine.shutdown().await;
+    above.shutdown().await.unwrap();
+}
+
+/// Of what an earlier version kept, the thread above says where each
+/// question stands: which one was last, which one was seen, and one that
+/// got there as a note. A word waits until that can be read.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn after_an_upgrade_the_thread_above_says_what_was_asked_when() {
+    let dir = tempfile::tempdir().unwrap();
+    let (above, gate, machine) = gated(&dir).await;
+    let desk = Desk::on(&above, &machine, "desk");
+    let (one, two) = (
+        Desk::on(&above, &machine, "one"),
+        Desk::on(&above, &machine, "two"),
+    );
+    let root = desk.asked_by("bob", "review it").await;
+    let incoming = arrives(desk.here(), &desk.committee, "review it").await;
+    let first = desk.handed_on(&incoming, &one).await;
+    let second = desk.handed_on(&incoming, &two).await;
+    one.asks_plainly(first.seq, "alice", "are you there?", &desk)
+        .await;
+    one.parks(first.seq, "alice", "drop the database?").await;
+    desk.passed_up(root.seq, "drop the database?").await;
+    two.parks(second.seq, "alice", "use main?").await;
+    desk.passed_up(root.seq, "use main?").await;
+    desk.noted(2).await;
+    desk.caught_up().await;
+    desk.as_before_links(root.seq).await;
+    // That log from its first event on: the root.
+    assert_eq!(root.seq, Seq(1));
+    gate.fails("after=0&limit=200", 503, OWN_WORDS);
+    desk.told(root.seq, "alice", "yes, main").await;
+    gate.failed("after=0&limit=200", 1).await;
+    // Only that thread waits.
+    desk.caught_up().await;
+    assert!(!one.holds("yes, main").await && !two.holds("yes, main").await);
+    gate.heals();
+    let word = arrives(two.here(), &two.committee, "yes, main").await;
+    assert_eq!(word.thread, Some(second.seq));
+    two.resumed(second.seq).await;
+    assert!(!one.holds("yes, main").await);
+
+    let root = desk.asked_by("bob", "test it").await;
+    let (_, task) = desk.handed(&root).await;
+    let asked = desk
+        .asks_plainly(task.seq, "alice", "which tests?", &desk)
+        .await;
+    desk.caught_up().await;
+    desk.as_before_links(root.seq).await;
+    desk.told_having_seen(root.seq, "alice", "all", asked.seq)
+        .await;
+    let word = arrives(desk.here(), &desk.committee, "all").await;
+    assert_eq!(word.thread, Some(task.seq));
+
+    let root = desk.asked_by("bob", "tag it").await;
+    let (_, task) = desk.handed(&root).await;
+    gate.fails("escalated_to", 400, OWN_WORDS);
+    desk.parks(task.seq, "alice", "which tag?").await;
+    let note = "[senator::alice]: which tag?";
+    arrives(above.admin.as_ref(), &desk.committee, note).await;
+    desk.caught_up().await;
+    desk.as_before_links(root.seq).await;
+    desk.told(root.seq, "alice", "v2").await;
+    let word = arrives(desk.here(), &desk.committee, "v2").await;
+    assert_eq!(word.thread, Some(task.seq));
+    desk.resumed(task.seq).await;
     machine.shutdown().await;
     above.shutdown().await.unwrap();
 }

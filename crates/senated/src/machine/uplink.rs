@@ -351,6 +351,10 @@ struct Brought {
     /// What was linked to the thread, the last one last.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     linked: Vec<Linked>,
+    /// Of some of its questions, from an earlier version, it is still to be
+    /// read where they stand above.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    unplaced: bool,
 }
 
 /// A task here, and the seat that has it.
@@ -368,8 +372,8 @@ struct Linked {
     /// that was handed on, how far that log was read by then.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     at: Option<Seq>,
-    /// Whom a question asks that stands there as a `note`, or waits there
-    /// no more: there is no wait in force to say it.
+    /// Whom a question that stands there as a `note` asks: no wait is in
+    /// force there then, to say who ends it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     asked: Option<Name>,
 }
@@ -397,6 +401,7 @@ impl Brought {
             seq,
             recipient: None,
             linked: Vec::new(),
+            unplaced: false,
         }
     }
 
@@ -984,17 +989,10 @@ impl Worker {
         found.into_iter().map(read).collect()
     }
 
-    /// Link what an entry of an earlier version, `brought` under `key` for a
-    /// thread on `above`, does not name: it has only the task linked last.
-    /// What waits above names others, and their threads here what they asked.
-    /// Of what went up and waits no more, it is known that it stands before
-    /// what was read there last.
-    async fn recover_links(
-        &self,
-        above: &CommitteeId,
-        key: &str,
-        brought: &mut Brought,
-    ) -> Result<(), Pass> {
+    /// Link what an entry of an earlier version, `brought` under `key`,
+    /// does not name: it has only the task linked last. What waits above
+    /// names others, and their threads here what they asked.
+    async fn recover_links(&self, key: &str, brought: &mut Brought) -> Result<(), Pass> {
         let Some(last) = brought.recipient.clone() else {
             return Ok(());
         };
@@ -1020,36 +1018,74 @@ impl Worker {
         {
             threads.push((last.0.clone(), last.1, None));
         }
-        let read: Option<Seq> = self.get(&format!("{CURSOR}{above}")).await?;
         for (committee, seq, pending) in threads {
-            let to_go = self.to_go(&committee, seq).await?;
-            let waits = self.waits_here(&committee, seq, Seq(u64::MAX)).await?;
             for event in self.thread_here(&committee, seq).await? {
-                let Some((person, _)) =
-                    self.asks(&event).filter(|_| event.from != Address::Speaker)
-                else {
+                if event.from == Address::Speaker || self.asks(&event).is_none() {
                     continue;
-                };
-                let (at, asked) = match &pending {
-                    Some(pending) if pending.seq == event.seq => (Some(pending.at), None),
-                    // Whether it got there is not known.
-                    _ if waits == Some(event.seq) || to_go(event.seq) => (None, None),
-                    _ => (read, Some(person)),
-                };
+                }
+                let waits = pending.as_ref().filter(|p| p.seq == event.seq);
                 brought.link(Linked {
                     task: (committee.clone(), seq, event.from),
                     asks: Some(event.seq),
-                    at,
-                    asked,
+                    at: waits.map(|pending| pending.at),
+                    asked: None,
                 });
             }
         }
+        let mut asks = brought.linked.iter().filter(|link| link.asks.is_some());
+        brought.unplaced = asks.any(|link| link.at.is_none());
         brought.link(Linked {
             task: last,
             asks: None,
             at: None,
             asked: None,
         });
+        Ok(())
+    }
+
+    /// [`Self::brought`], with where each question stands. That is read
+    /// again above for what an earlier version kept. While it cannot be, a
+    /// word is late; in the end it is brought down without.
+    async fn placed(
+        &self,
+        above: &CommitteeId,
+        thread: Seq,
+    ) -> Result<Vec<(String, Brought)>, Pass> {
+        let mut found = self.brought(above, thread).await?;
+        for (key, brought) in found.iter_mut().filter(|(_, brought)| brought.unplaced) {
+            match self.place_links(above, thread, brought).await {
+                Err(unread) if self.gives_up(&unread) => continue,
+                placed => placed?,
+            }
+            brought.unplaced = false;
+            self.put(key, brought).await?;
+        }
+        Ok(found)
+    }
+
+    /// Note where the questions of `brought` stand in the thread `thread`
+    /// on `above`.
+    async fn place_links(
+        &self,
+        above: &CommitteeId,
+        thread: Seq,
+        brought: &mut Brought,
+    ) -> Result<(), Pass> {
+        let mut asked = Vec::new();
+        for link in &brought.linked {
+            let event = self.asked_as(link).await?;
+            asked.extend(event.map(|event| (link.clone(), event)));
+        }
+        let mut found = Vec::new();
+        let look = |there: &Event| {
+            let ours = asked.iter().find(|(_, event)| is_sent_as(event, there));
+            found.extend(ours.map(|(link, _)| link.standing_as(there)));
+            false
+        };
+        self.find_above(above, thread, PAGE, look).await?;
+        let last = brought.recipient.take();
+        found.into_iter().for_each(|link| brought.link(link));
+        brought.recipient = last;
         Ok(())
     }
 
@@ -1075,7 +1111,7 @@ impl Worker {
         found.retain(|(key, _)| *key == first || key.starts_with(&further));
         for (key, brought) in &mut found {
             if brought.linked.is_empty() && brought.recipient.is_some() {
-                self.recover_links(above, key, brought).await?;
+                self.recover_links(key, brought).await?;
                 self.put(key, brought).await?;
             }
         }
@@ -1173,9 +1209,10 @@ impl Worker {
         // questions stand is read again.
         for (key, mut brought) in self.brought_of(&format!("{DOWN}{committee}:")).await? {
             if brought.linked.is_empty() {
-                self.recover_links(committee, &key, &mut brought).await?;
+                self.recover_links(&key, &mut brought).await?;
             }
             brought.linked.iter_mut().for_each(|link| link.at = None);
+            brought.unplaced = false;
             self.put(&key, &brought).await?;
         }
         let mut dropped = self.forget(&format!("{UP}{committee}:")).await?;
@@ -1937,7 +1974,15 @@ impl Worker {
         };
         let intended = senate_core::locator::intended(event)
             .unwrap_or_else(|| Locator::at(self.here(), committee.clone(), Address::Speaker));
-        let entries = self.brought(&event.committee, thread).await?;
+        // A person's own word above, when it is one: it answers the seat
+        // here that waits on a person, whoever carried it.
+        let word = above.says_word(event);
+        let relayed = event.from == Address::Speaker && event.source.is_some();
+        let answers = relayed || word.is_some();
+        let entries = match answers {
+            true => self.placed(&event.committee, thread).await?,
+            false => self.brought(&event.committee, thread).await?,
+        };
         let brought = entries.iter().find(|(_, b)| b.committee == committee);
         let brought = brought.map(|(_, brought)| brought);
         // A new thread for a committee archived here: said above, in its
@@ -2007,28 +2052,28 @@ impl Worker {
                     .cloned();
             }
         }
-        // A person's own word above, when it is one: it answers the seat
-        // here that waits on a person, whoever carried it.
-        let word = above.says_word(event);
         let mut answered = None;
         if let Some(b) = brought {
             here = here.in_thread(b.seq);
-            let relayed = event.from == Address::Speaker && event.source.is_some();
-            let task = match relayed || word.is_some() {
+            let mut task = match answers {
                 true => self.task_of_word(event, b, &entries).await?,
                 false => None,
             };
-            if let Some((task, again)) = task {
-                if !self.private_here(&task.0).await? {
-                    let (committee, seq, recipient) = &task;
-                    here.committee = committee.clone();
-                    here.thread = Some(*seq);
-                    here.to = vec![recipient.clone()];
-                    answered = word.map(|person| (task, b, person));
-                } else if again {
+            if let Some(((committee, ..), again)) = &task
+                && self.private_here(committee).await?
+            {
+                if *again {
                     return Ok(());
                 }
-            } else if (relayed || word.is_some())
+                task = None;
+            }
+            if let Some((task, _)) = task {
+                let (committee, seq, recipient) = &task;
+                here.committee = committee.clone();
+                here.thread = Some(*seq);
+                here.to = vec![recipient.clone()];
+                answered = word.map(|person| (task, b, person));
+            } else if answers
                 && let [seat @ Address::Senator(_)] = here.to.as_slice()
                 && let own = (b.committee.clone(), b.seq, seat.clone())
                 && self.asks_unseen(event, b, &own, true).await?
@@ -2513,7 +2558,7 @@ impl Worker {
         let Some(person) = above.word_of(event) else {
             return Ok(());
         };
-        let entries = self.brought(&event.committee, thread).await?;
+        let entries = self.placed(&event.committee, thread).await?;
         let mut here = StatusPayload::new(status.state);
         here.reason = status.reason;
         if status.state == StatusState::Archived {
@@ -4007,6 +4052,48 @@ mod health_tests {
             person: "alice".parse().unwrap(),
             archived: Vec::new(),
         };
+        // A word is not lost when it cannot be read there, however long,
+        // what its task had asked, of which an earlier version kept nothing.
+        let claude: Address = "senator::claude".parse().unwrap();
+        let task = NewEvent::new(desk.clone(), Kind::Request, Address::Speaker, "do it");
+        let task = hub.append(task.to(claude.clone())).await.unwrap().event;
+        let ask = NewEvent::new(desk.clone(), Kind::Question, claude.clone(), "how?");
+        let ask = ask
+            .in_thread(task.seq)
+            .to("senator::alice".parse().unwrap());
+        hub.append(ask).await.unwrap();
+        worker.scan().await.ok().unwrap();
+        let kept = serde_json::json!({
+            "committee": desk, "seq": root.seq, "recipient": (&desk, task.seq, &claude),
+        });
+        let down = format!("{DOWN}stuck:1");
+        worker.put(&down, &kept).await.ok().unwrap();
+        let word = NewEvent::new(
+            CommitteeId::new("stuck").unwrap(),
+            Kind::Answer,
+            "senator::alice".parse().unwrap(),
+            "like this",
+        );
+        let office = Address::child("studio".parse().unwrap(), desk.clone());
+        let word = word.in_thread(Seq(1)).to(office);
+        let word = word.into_event(Seq(3), Utc::now());
+        let with = Context::new("/acme".parse().unwrap(), above.clone());
+        let late = Late {
+            from: word.seq,
+            since: Utc::now() - chrono::Duration::hours(25),
+        };
+        let key = format!("{LATE_ABOVE}stuck:1");
+        for _ in 0..ENOUGH {
+            let done = worker.attempt(&key, Some(late), &word, Some(&with)).await;
+            assert!(!done.ok().unwrap());
+        }
+        let done = worker.attempt(&key, Some(late), &word, Some(&with)).await;
+        assert!(done.ok().unwrap());
+        let thread = hub.thread(&desk, task.seq).await.unwrap();
+        assert_eq!(thread.last().unwrap().body, "like this");
+        worker.tries.remove(&key);
+        worker.drop_key(&down).await.ok().unwrap();
+
         worker.known = Some(above.clone());
         worker.shared = ["cut", "desk", "stuck"]
             .map(|id| CommitteeId::new(id).unwrap())
