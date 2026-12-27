@@ -529,16 +529,16 @@ fn clear(tx: &Transaction<'_>, id: &str) -> anyhow::Result<bool> {
 /// Forget how far `id` was read, to read it again from zero. Its rows stay
 /// until [`write_rows`] has compared them: taking a row out of the search
 /// terms leaves no trace of it, which costs far more than reading it again.
-/// Returns whether anything was indexed, and where the rebuild starts.
-fn restart(tx: &Transaction<'_>, id: &str) -> anyhow::Result<(bool, Option<u64>)> {
+/// Returns where the rebuild starts, if there are rows to compare.
+fn restart(tx: &Transaction<'_>, id: &str) -> anyhow::Result<Option<u64>> {
     let rows: bool = tx.query_row(
         "SELECT EXISTS(SELECT 1 FROM documents WHERE session_id=?1)",
         [id],
         |row| row.get(0),
     )?;
-    let source = tx.execute("DELETE FROM sources WHERE session_id=?1", [id])?;
+    tx.execute("DELETE FROM sources WHERE session_id=?1", [id])?;
     stats::invalidate_source(tx, id)?;
-    Ok((rows || source != 0, rows.then_some(0)))
+    Ok(rows.then_some(0))
 }
 
 /// What the index keeps of an item: kind, time and body.
@@ -659,7 +659,8 @@ fn index_source(
                 let Ok(watch) = agy::Watch::open(stamp.path.clone(), 0) else {
                     return Ok((clear(tx, id)?, false));
                 };
-                (reset, rebuilding) = restart(tx, id)?;
+                reset = true;
+                rebuilding = restart(tx, id)?;
                 scan = stats::Scan::default();
                 watch
             }
@@ -672,13 +673,12 @@ fn index_source(
                 Ok(batch) => batch,
                 Err(agy::Error::Reset) if retry_reset => {
                     retry_reset = false;
-                    let (indexed, from) = restart(tx, id)?;
-                    reset |= indexed;
-                    rebuilding = from;
+                    reset = true;
+                    rebuilding = restart(tx, id)?;
                     rows.clear();
                     scan = stats::Scan::default();
                     let Ok(new) = agy::Watch::open(stamp.path.clone(), 0) else {
-                        return Ok((reset, false));
+                        return Ok((clear(tx, id)?, false));
                     };
                     watch = new;
                     continue;
@@ -732,35 +732,22 @@ fn index_source(
         if transcript.content_driven() {
             return Ok((clear(tx, id)?, false));
         }
-        let saved = prior.filter(|(old, _)| old.same_file(stamp));
-        let resumed = match saved.and_then(|(old, checkpoint)| {
-            let checkpoint = serde_json::from_slice::<SearchCheckpoint>(checkpoint).ok()?;
-            Some((old, checkpoint))
-        }) {
-            // Claude Code gives an idle session's file a new time every hour
-            // and writes nothing. The bytes at the bookmark vouch for the
-            // file, as they do when it has grown.
-            Some((old, checkpoint)) if old.size == stamp.size && !old.incomplete => {
-                let same = transcript.resume_search(checkpoint).unwrap_or(false);
-                if same {
-                    tx.execute(
-                        "UPDATE sources SET stamp=?2 WHERE session_id=?1",
-                        params![id, serde_json::to_vec(stamp)?],
-                    )?;
-                    return Ok((false, false));
-                }
-                false
-            }
-            Some((old, checkpoint))
-                if old.size < stamp.size
-                    || (old.size == stamp.size && old.modified == stamp.modified) =>
-            {
-                transcript.resume_search(checkpoint).unwrap_or(false)
-            }
-            _ => false,
-        };
-        if !resumed {
-            (reset, rebuilding) = restart(tx, id)?;
+        // A new time at the same size can be an edit anywhere in the file, so
+        // it is read again from zero. Claude Code also gives an idle session's
+        // file a new time every hour; then no row differs.
+        let cursor = prior
+            .filter(|(old, _)| {
+                old.same_file(stamp)
+                    && (old.size < stamp.size
+                        || (old.incomplete
+                            && old.size == stamp.size
+                            && old.modified == stamp.modified))
+            })
+            .and_then(|(_, checkpoint)| {
+                serde_json::from_slice::<SearchCheckpoint>(checkpoint).ok()
+            });
+        if cursor.is_none_or(|cursor| !transcript.resume_search(cursor).unwrap_or(false)) {
+            rebuilding = restart(tx, id)?;
             scan = stats::Scan::default();
         }
         transcript.with_usage();
@@ -783,15 +770,14 @@ fn index_source(
                             return Ok((clear(tx, id)?, false));
                         }
                         restart(tx, id)?;
-                        let (_, more) = index_source(
+                        return index_source(
                             tx,
                             session,
                             stamp,
                             #[cfg(feature = "transcript-content")]
                             content,
                             false,
-                        )?;
-                        return Ok((true, more));
+                        );
                     }
                     Err(error) => return Err(error.into()),
                 };
@@ -823,7 +809,7 @@ fn index_source(
         "INSERT INTO stat_scans VALUES (?1,?2) ON CONFLICT(id) DO UPDATE SET state=excluded.state WHERE state IS NOT excluded.state",
         params![id, serde_json::to_vec(&scan)?],
     )?;
-    Ok((changed || reset, more))
+    Ok((changed, more))
 }
 
 pub(super) fn text(kind: &TimelineKind) -> Option<(u8, String)> {
@@ -1064,8 +1050,8 @@ mod tests {
             "UPDATE sources SET stamp = ?1 WHERE session_id = 'archive'",
             [serde_json::to_vec(&legacy)?],
         )?;
-        assert_eq!(writer.refresh_one(&session)?, (true, true));
-        // The same rows came back, so the rest of the scan writes none.
+        // The same rows come back, so the scan writes none.
+        assert_eq!(writer.refresh_one(&session)?, (false, true));
         assert_eq!(writer.refresh_one(&session)?, (false, false));
         assert_eq!(rows(&writer)?.len(), 2);
         Ok(())
@@ -1124,11 +1110,11 @@ mod tests {
     }
 
     /// Claude Code gives an idle session's file a new time every hour. The
-    /// index took out all its rows and read it again from zero, which kept a
-    /// core busy for 14 minutes on a 146 MB transcript.
+    /// index took out all its rows and put them back, which kept a core busy
+    /// for 14 minutes on a 146 MB transcript.
     #[cfg(feature = "transcript-content")]
     #[test]
-    fn a_new_file_time_alone_does_not_start_a_source_over() -> anyhow::Result<()> {
+    fn a_new_file_time_alone_writes_no_row() -> anyhow::Result<()> {
         use std::io::Write;
         let home = tempfile::tempdir()?;
         let file = home.path().join("source.jsonl");
@@ -1142,7 +1128,6 @@ mod tests {
         touch(&file)?;
         assert_eq!(index.refresh_one(&session)?, (false, false));
         assert_eq!(rows(&index)?, before);
-        // The new time is noted: what is appended next is read from there.
         fs::OpenOptions::new()
             .append(true)
             .open(&file)?
@@ -1152,16 +1137,17 @@ mod tests {
         assert_eq!(after[..2], before);
         assert_eq!(after.len(), 3);
 
-        // Other bytes at the bookmark are another file.
+        // An edit that keeps the size replaces the one row it changed.
         fs::write(
             &file,
-            said("first prompt") + &said("second prompt") + &said("other prompt"),
+            said("first prompt") + &said("SECOND prompt") + &said("third prompt"),
         )?;
         touch(&file)?;
         assert_eq!(index.refresh_one(&session)?, (true, false));
-        let rewritten = rows(&index)?;
-        assert_eq!(rewritten[..2], before);
-        assert_eq!(rewritten[2].1, "other prompt");
+        let edited = rows(&index)?;
+        assert_eq!(edited[0], after[0]);
+        assert_eq!(edited[1], (after[1].0, "SECOND prompt".into()));
+        assert_eq!(edited[2], after[2]);
         Ok(())
     }
 
