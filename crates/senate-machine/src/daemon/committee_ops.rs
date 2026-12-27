@@ -24,11 +24,30 @@ pub(super) struct SayMessage {
 // Preserve the caller's choice of role even when the log needs a concrete recipient.
 pub(super) const CHAIR_TARGET: &str = "senate_chair_target";
 
+/// Whether the server filed `event` in a discussion with the chair of another
+/// committee. Unlike [`Event::is_chair_discussion`] this includes one whose
+/// text calls `@secretary`: the server adds the secretary to its recipients
+/// here, and sends it on all the same.
+fn filed_across(event: &Event) -> bool {
+    let calls_secretary = || {
+        let filed = match event.meta.get(meta::CHAIR_DISCUSSION) {
+            Some(serde_json::Value::String(_)) => event.thread.is_none(),
+            Some(serde_json::Value::Bool(true)) => event.thread.is_some(),
+            _ => false,
+        };
+        filed
+            && event.from.as_senator().is_some()
+            && event.to.iter().all(|to| to.as_senator().is_some())
+            && senate_core::locator::intended(event)
+                .is_some_and(|to| to.committee().is_some_and(|c| c != &event.committee))
+    };
+    event.is_chair_discussion() || calls_secretary()
+}
+
 fn work_difference(a: &NewEvent, b: &Event, l: Locale) -> Option<&'static str> {
     if a.kind != b.kind || a.from != b.from || a.committee != b.committee || a.id != b.id {
         Some(l.pick("操作", "operation"))
-    } else if (a.to != b.to
-        && !(a.to == [Address::Speaker] && b.to.is_empty() && b.is_chair_discussion()))
+    } else if (a.to != b.to && !(a.to == [Address::Speaker] && filed_across(b)))
         || a.meta.get(meta::INTENDED) != b.meta.get(meta::INTENDED)
         || a.meta.get(CHAIR_TARGET) != b.meta.get(CHAIR_TARGET)
     {
@@ -418,8 +437,7 @@ impl Shared {
         // was pinned to; a reply in one, the seat it went to. Anything
         // else meant for a seat elsewhere is on the Speaker's desk, not
         // waiting on that seat.
-        let peer = event
-            .is_chair_discussion()
+        let peer = filed_across(event)
             .then(|| {
                 event
                     .meta
@@ -715,7 +733,7 @@ impl Shared {
             ));
         }
         let from = self.speaker_for(session.as_ref(), &committee, &acting)?;
-        let across_committees = root.is_chair_discussion();
+        let across_committees = filed_across(&root);
         // A discussion opened here with another committee's chair stays
         // with whoever chaired it then: which committee that is.
         let opened_with_chair_of = (across_committees && root.from == from)

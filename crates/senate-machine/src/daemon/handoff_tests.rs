@@ -964,6 +964,51 @@ async fn work_awaiting_acceptance_is_answered_across_committees() {
     assert_eq!(answers, [("implemented", lead.clone()), ("released", lead)]);
 }
 
+/// A question to another committee's chair may call the secretary too. It is
+/// the same discussion: a retry finds it, and so does the asker's reply.
+#[tokio::test]
+async fn a_question_that_calls_the_secretary_crosses_and_can_be_repeated() {
+    let dir = tempfile::tempdir().unwrap();
+    let (server, front) = rig(dir.path(), Arc::new(senate_log::MemoryStore::new())).await;
+    chairs(&front, dir.path()).await;
+    let s = front.primary();
+    let clerk = "claude-clerk";
+    join(s, clerk, &here(), dir.path());
+    s.on_set_alias(clerk.parse().unwrap(), seat("secretary"), Some(here()))
+        .await
+        .unwrap();
+    let question = || super::roles::SendMessage {
+        kind: ipc::SayKind::Question,
+        body: "shall we, @secretary?".into(),
+        ..ask("both")
+    };
+    let sent = s.on_send(&caller("lead"), question()).await.unwrap().posted;
+    assert_eq!(sent.to, [Address::senator(&seat(clerk))]);
+    let again = s.on_send(&caller("lead"), question()).await.unwrap().posted;
+    assert!(again.duplicate);
+    assert_eq!(again.seq, sent.seq);
+    s.on_answer(
+        &caller("lead"),
+        sent.seq,
+        "never mind".into(),
+        None,
+        Acting::default(),
+    )
+    .await
+    .unwrap();
+    let there = s.api.events(&there(), Seq::ZERO, None).await.unwrap();
+    let bodies: Vec<_> = there
+        .events
+        .into_iter()
+        .filter_map(|value| match client::decode_event(value) {
+            Decoded::Event(e) if e.is_chair_discussion() => Some(e.body),
+            _ => None,
+        })
+        .collect();
+    server.shutdown().await.unwrap();
+    assert_eq!(bodies, ["shall we, @secretary?", "never mind"]);
+}
+
 #[tokio::test]
 async fn handoff_local_retry_after_chair_change() {
     let dir = tempfile::tempdir().unwrap();

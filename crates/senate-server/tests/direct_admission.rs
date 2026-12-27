@@ -141,13 +141,18 @@ async fn stale_cursor_put_cannot_advance_a_person_or_agent_cursor() {
 #[tokio::test]
 async fn stale_convene_cannot_create_a_room_or_send_an_invite() {
     let f = Fixture::start().await;
+    // A seat needs a committee that exists.
+    let opens = common::note("hello");
+    let opens = f.server.post_event(ALICE, &opens).await;
+    assert_eq!(opens.status(), StatusCode::OK);
+    let before = f.store.head(&committee()).await.unwrap();
     let create = f
         .server
         .request(Method::POST, conferences_path(), EXPIRING)
         .json(&json!({"topic":"Review", "seats":[{"target":"refund-v2::senator::bob"}]}));
     let denied = f.send(&create, 1).await;
     assert!(f.store.registry("conference:").await.unwrap().is_empty());
-    assert_eq!(f.store.head(&committee()).await.unwrap(), Seq::ZERO);
+    assert_eq!(f.store.head(&committee()).await.unwrap(), before);
     assert_eq!(denied.status(), StatusCode::UNAUTHORIZED);
     let room: ConferenceSummary = f
         .send(&create, 2)
@@ -161,7 +166,7 @@ async fn stale_convene_cannot_create_a_room_or_send_an_invite() {
         f.store.head(&room.id.as_committee_id()).await.unwrap(),
         Seq(1)
     );
-    assert_eq!(f.store.head(&committee()).await.unwrap(), Seq(1));
+    assert_eq!(f.store.head(&committee()).await.unwrap(), Seq(before.0 + 1));
     f.server.running.shutdown().await.unwrap();
 }
 

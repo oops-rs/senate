@@ -220,8 +220,9 @@ async fn conference_private_seat_refuses_the_whole_creation() {
             .unwrap()
             .error_for_status()
             .unwrap();
+        // As for a committee that does not exist: which it is, is not said.
         let response = create(&server, keyed, "private").send().await.unwrap();
-        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
         let actual = counts(&server, store.as_ref()).await;
         println!("keyed={keyed} private={actual:?}");
         assert_eq!(actual, [0; 4]);

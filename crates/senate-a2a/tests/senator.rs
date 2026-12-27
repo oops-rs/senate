@@ -357,7 +357,9 @@ async fn senate_with(owners: Vec<Name>) -> Running {
     ];
     let mut config = ServerConfig::new(roster, tokens);
     config.owners = owners;
-    let running = Server::start(config, Arc::new(MemoryStore::new()))
+    let running = Server::builder(config, Arc::new(MemoryStore::new()))
+        .with_administration(senate_server::Administration::ServicesAndGovernance)
+        .start()
         .await
         .unwrap();
     // The committee exists once something is said on it.
@@ -1182,6 +1184,86 @@ async fn restart_between_input_required_and_undirected_reply_continues_task() {
         shutdown.cancel();
         task.await.unwrap().unwrap();
     }
+}
+
+/// A chair of another committee gets what the agent says, and a restart still
+/// finds the agent's own conversation.
+#[tokio::test]
+async fn the_chair_of_another_committee_gets_its_prompts_and_answers() {
+    let s = seat(false).await;
+    let admin = s.running.admin().unwrap();
+    admin
+        .set_chair(&committee(), senator("a2a-echo"))
+        .await
+        .unwrap();
+    let ledger = CommitteeId::new("ledger").unwrap();
+    let codex: Address = "senator::codex".parse().unwrap();
+    let says = |kind, body| NewEvent::new(ledger.clone(), kind, codex.clone(), body);
+    let intended = format!("{}::chair", committee());
+    let asked = post_as(
+        &s.running,
+        BOB,
+        says(Kind::Question, "ask me later")
+            .with_meta(senate_core::meta::INTENDED, json!(intended)),
+    )
+    .await;
+    let told = async |kind: Kind| {
+        for _ in 0..500 {
+            let there = admin.thread(&ledger, asked.seq).await.unwrap();
+            if let Some(event) = there.into_iter().find(|e| {
+                e.from == Address::Committee && e.on_behalf_of == Some(agent()) && e.kind == kind
+            }) {
+                return event;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("no {kind:?} reached the other committee");
+    };
+    told(Kind::Question).await;
+    let prompt = wait_for(&s.running, "the prompt", |e| {
+        e.kind == Kind::Question && e.from == agent()
+    })
+    .await;
+    let root = prompt.thread.unwrap();
+    // Once it says that it waits, its state is stored.
+    wait_for(&s.running, "that it waits", |e| {
+        e.thread == Some(root)
+            && StatusPayload::of(e)
+                .is_some_and(|status| status.phase.as_deref() == Some("waiting for input"))
+    })
+    .await;
+    s.shutdown.cancel();
+    s.task.await.unwrap().unwrap();
+
+    let client = A2aClient::connect(
+        Target::Endpoint {
+            url: format!("{}/rpc", s.mock_url).parse().unwrap(),
+            streaming: false,
+        },
+        Arc::new(StaticHeaders::new()),
+    )
+    .await
+    .unwrap();
+    let api = HttpSenate::new(&s.running.base_url(), ALICE).unwrap();
+    let mut config = SeatConfig::new(senator("a2a-echo"), vec![committee()]);
+    config.duty = Some("echoes".into());
+    config.poll_interval = Duration::from_millis(20);
+    let shutdown = CancellationToken::new();
+    let again = A2aSenator::new(Arc::new(api), client, config);
+    let task = tokio::spawn(again.run(shutdown.clone()));
+    post_as(
+        &s.running,
+        BOB,
+        says(Kind::Answer, "Grace").in_thread(asked.seq),
+    )
+    .await;
+    assert_eq!(told(Kind::Answer).await.body, "Hello, Grace");
+    let sends = s.mock.sends();
+    assert_eq!(sends.len(), 2);
+    assert_eq!(sends[1].message["contextId"], "srv-ctx-1");
+    assert_eq!(sends[1].message["taskId"], "task-1");
+    shutdown.cancel();
+    task.await.unwrap().unwrap();
 }
 
 #[tokio::test]

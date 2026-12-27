@@ -167,16 +167,20 @@ pub struct A2aThread {
     pub asker: Address,
     /// A person took it over, or it was archived: nothing more is sent.
     pub closed: bool,
+    /// The chair of another committee asked: what is said to it takes no
+    /// metadata, so the A2A state goes on the statuses, which stay here.
+    across: bool,
 }
 
 impl A2aThread {
-    fn new(asker: Address) -> Self {
+    fn new(root: &Event) -> Self {
         Self {
             context_id: None,
             task_id: None,
             last_task_id: None,
-            asker,
+            asker: author(root).clone(),
             closed: false,
+            across: root.is_chair_discussion(),
         }
     }
 
@@ -570,7 +574,7 @@ impl Inner {
         if !(matches!(root.kind, Kind::Question | Kind::Request) && root.is_directed_to(&self.me)) {
             return None;
         }
-        let mut thread = A2aThread::new(author(root).clone());
+        let mut thread = A2aThread::new(root);
         for event in &events {
             if event.kind == Kind::Status
                 && StatusPayload::of(event)
@@ -616,7 +620,7 @@ impl Inner {
         if event.thread.is_none() {
             lock(&self.threads.0)
                 .entry(key.clone())
-                .or_insert_with(|| A2aThread::new(author(&event).clone()));
+                .or_insert_with(|| A2aThread::new(&event));
         }
         let mut workers = lock(&self.workers);
         let job = Job { event };
@@ -1097,8 +1101,8 @@ impl Inner {
                 )
                 .to(asker.clone())
                 .in_thread(key.root);
-                if let Some(current) = self.threads.get(key) {
-                    question = question.with_meta(A2A_META_KEY, json!(current.persisted()));
+                if let Some(state) = self.state_to_keep(key, false) {
+                    question = question.with_meta(A2A_META_KEY, state);
                 }
                 self.post(question).await;
                 let people = self.people();
@@ -1210,16 +1214,24 @@ impl Inner {
         )
         .to(asker.clone())
         .in_thread(key.root);
-        if matches!(self.agent, Agent::Remote(_))
-            && let Some(current) = self.threads.get(key)
-        {
-            answer = answer.with_meta(A2A_META_KEY, json!(current.persisted()));
+        if let Some(state) = self.state_to_keep(key, false) {
+            answer = answer.with_meta(A2A_META_KEY, state);
         }
         self.post(answer).await;
     }
 
+    /// The A2A state to store with a status (`on_status`), or with what is
+    /// said to the asker: see [`A2aThread::across`].
+    fn state_to_keep(&self, key: &ThreadKey, on_status: bool) -> Option<serde_json::Value> {
+        if !matches!(self.agent, Agent::Remote(_)) {
+            return None;
+        }
+        let thread = self.threads.get(key)?;
+        (thread.across == on_status).then(|| json!(thread.persisted()))
+    }
+
     async fn status(&self, key: &ThreadKey, status: StatusPayload) -> Option<senate_core::EventId> {
-        let event = NewEvent::new(
+        let mut event = NewEvent::new(
             key.committee.clone(),
             Kind::Status,
             self.me.clone(),
@@ -1227,6 +1239,9 @@ impl Inner {
         )
         .in_thread(key.root)
         .with_meta(StatusPayload::META_KEY, json!(status));
+        if let Some(state) = self.state_to_keep(key, true) {
+            event = event.with_meta(A2A_META_KEY, state);
+        }
         match self.api.append(&event).await {
             Ok(stored) if stored.id == event.id => Some(stored.id),
             Ok(_) => None,
@@ -2214,7 +2229,7 @@ mod tests {
             committee: event.committee.clone(),
             root: event.seq,
         };
-        lock(&inner.threads.0).insert(key.clone(), A2aThread::new(event.from.clone()));
+        lock(&inner.threads.0).insert(key.clone(), A2aThread::new(&event));
         let (tx, mut rx) = mpsc::unbounded_channel();
         *lock(&api.processing) = Some(tx);
         let cancel = CancellationToken::new();

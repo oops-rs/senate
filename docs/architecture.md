@@ -150,6 +150,10 @@ For a direct chair discussion, the sender stays on the originating committee.
 Senate resolves the chair when the discussion starts. Both participants use their
 own local thread number. The two committee logs record the original author and
 the link between the threads. A later chair assignment applies to new discussions.
+Only text, kind and references go to the other committee. The server refuses a
+participant's reply with metadata it does not pass on, so that nothing looks
+delivered which is not. An external A2A agent therefore stores its conversation
+state there with its statuses, which stay on its own committee.
 Using the chair’s personal senator address follows the ordinary cross-committee rule.
 
 "A person" is a principal of kind person; a team or service principal and

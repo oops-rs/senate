@@ -2560,28 +2560,29 @@ impl Worker {
         by: &Locator,
         reason: Option<String>,
     ) -> Result<(), Pass> {
+        let me = Address::child(self.config.name.clone(), pending.desk.clone());
         let board = self.board_above(&pending.above, pending.thread).await?;
         if let Some(there) = board.get(pending.thread) {
-            // It would end the wait of another task on that thread, asked
-            // for in the name of the same desk since.
-            let other = there.escalation.as_ref();
-            if there.state == StatusState::Archived || other.is_some_and(|e| e.seq != pending.at) {
+            let over = match &there.escalation {
+                // It would end the wait of another task on that thread, asked
+                // for in the name of the same desk since.
+                Some(wait) => wait.seq != pending.at,
+                // The person has spoken. That the work goes on is news only
+                // from a desk whose task it is, and only until it is done.
+                None => !there.to.contains(&me) || there.awaiting_acceptance,
+            };
+            if there.state == StatusState::Archived || over {
                 return Ok(());
             }
         }
         let mut status = StatusPayload::new(StatusState::Processing);
         status.withdraw = true;
         status.reason = reason;
-        let up = NewEvent::new(
-            pending.above.clone(),
-            Kind::Status,
-            Address::child(self.config.name.clone(), pending.desk.clone()),
-            "",
-        )
-        .in_thread(pending.thread)
-        .with_id(pending.resolve.clone())
-        .with_meta(meta::STATUS, status.value())
-        .with_meta(meta::ANSWERED_BY, serde_json::Value::String(by.to_string()));
+        let up = NewEvent::new(pending.above.clone(), Kind::Status, me, "")
+            .in_thread(pending.thread)
+            .with_id(pending.resolve.clone())
+            .with_meta(meta::STATUS, status.value())
+            .with_meta(meta::ANSWERED_BY, serde_json::Value::String(by.to_string()));
         if self.send_up(&up).await? == Err(Why::Refused) {
             // Not a status then (a child that changed its name may write
             // none in its old threads): whoever was asked can read it.

@@ -1374,8 +1374,11 @@ async fn a_chair_discussion_validates_reply_metadata_before_relaying() {
         &NewEvent::new(ledger(), Kind::Note, person_addr("alice"), "unrelated"),
     )
     .await;
+    // What cannot go to the other side is refused, not kept here unsaid.
+    let before = hub.thread(&ledger(), root.seq).await.unwrap();
     for event in [
         answer().with_meta(meta::RELAYED_FROM, json!(1)),
+        answer().with_meta("awaiting_acceptance_by", json!("senator::codex")),
         answer()
             .with_meta(meta::SEEN, json!(root.seq.0))
             .with_meta(meta::CHAIR, json!({"senator": "alice"})),
@@ -1386,10 +1389,10 @@ async fn a_chair_discussion_validates_reply_metadata_before_relaying() {
         answer().with_meta(meta::SEEN, json!(unrelated.seq.0)),
         answer().with_meta(meta::SEEN, json!(unrelated.seq.0 + 100)),
     ] {
-        let local = stored(&server, ALICE, &event).await;
-        assert!(!local.is_chair_discussion(), "{event:?}");
-        assert_eq!(local.to, [Address::Committee]);
+        let refused = server.post_event(ALICE, &event).await;
+        assert_eq!(refused.status(), StatusCode::BAD_REQUEST, "{event:?}");
     }
+    assert_eq!(hub.thread(&ledger(), root.seq).await.unwrap(), before);
     assert_eq!(
         hub.thread(&committee(), source.seq).await.unwrap(),
         mirrored

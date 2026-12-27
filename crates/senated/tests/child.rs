@@ -2926,6 +2926,48 @@ async fn a_wait_that_stands_above_unknown_to_us_is_ended_there() {
     above.shutdown().await.unwrap();
 }
 
+/// A desk that was asked later in a thread above puts a question to a person
+/// there like any other. Once they have answered it has nothing more to say:
+/// the thread is somebody else's, and may be finished.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_desk_asked_later_adds_nothing_once_the_person_has_answered() {
+    let dir = tempfile::tempdir().unwrap();
+    let (above, _gate, machine) = gated(&dir).await;
+    let desk = Desk::on(&above, &machine, "desk");
+    let says =
+        |kind, to, body| NewEvent::new(desk.committee.clone(), kind, person("bob"), body).to(to);
+    let other = Desk::on(&above, &machine, "work").address();
+    let root = says(Kind::Request, other, "review the parser");
+    let root = desk.says("tok-bob", root).await;
+    let later = says(Kind::Question, desk.address(), "and the lexer?").in_thread(root.seq);
+    let later = desk.says("tok-bob", later).await;
+    let (_, task) = desk.handed(&later).await;
+    desk.parks(task.seq, "alice", "which branch?").await;
+    let (parked, _) = desk.passed_up(root.seq, "which branch?").await;
+    let waits = desk.above_thread(root.seq).await.escalation;
+    assert_eq!(waits.map(|wait| wait.seq), Some(parked.seq));
+    desk.told_having_seen(root.seq, "alice", "main", parked.seq)
+        .await;
+    desk.resumed(task.seq).await;
+    // What is said here after that is there: so is all from before.
+    desk.asked_by("bob", "one more?").await;
+    let incoming = arrives(desk.here(), &desk.committee, "one more?").await;
+    desk.answers(&incoming, "no more").await;
+    arrives(above.admin.as_ref(), &desk.committee, "no more").await;
+    let after: Vec<_> = above
+        .admin
+        .thread(&desk.committee, root.seq)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|event| event.seq > parked.seq)
+        .map(|event| event.body)
+        .collect();
+    assert_eq!(after, ["main"]);
+    machine.shutdown().await;
+    above.shutdown().await.unwrap();
+}
+
 /// Where the Senate above takes no `status` that a wait is over, a note
 /// says so.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
