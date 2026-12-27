@@ -864,11 +864,8 @@ async fn history_calls(size: usize) -> anyhow::Result<usize> {
     let roles = failed.roles.unwrap();
     let chair = roles.chairs.iter().find(|c| c.committee == here()).unwrap();
     assert!(chair.handoffs_unavailable);
-    assert!(
-        chair
-            .handoff_lines(senate_core::Locale::En)
-            .contains("Could not read handoffs")
-    );
+    let one = roles.handoff_error(senate_core::Locale::En).unwrap();
+    assert_eq!(one, format!("{} · Could not read handoffs", here()));
     stop.send(true)?;
     task.await?;
     Ok(calls)

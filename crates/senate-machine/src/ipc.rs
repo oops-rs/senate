@@ -3574,21 +3574,37 @@ pub fn handoff_label(info: &senate_core::api::HandoffView, l: Locale) -> String 
     )
 }
 
-impl ChairStatus {
+impl RolesReply {
+    /// Why `senate status` lacks handoffs, in one line however many
+    /// committees there are.
     pub fn handoff_error(&self, l: Locale) -> Option<String> {
-        self.handoffs_unavailable.then(|| {
-            format!(
+        if self.handoffs_person_only {
+            return Some(
+                l.pick(
+                    "跨委员会请求只在本人的终端显示",
+                    "Handoffs are shown only in the person's own terminal",
+                )
+                .into(),
+            );
+        }
+        let mut failed = self.chairs.iter().filter(|c| c.handoffs_unavailable);
+        let first = failed.next()?;
+        Some(match failed.count() {
+            0 => format!(
                 "{} · {}",
-                self.committee,
+                first.committee,
                 l.pick("无法读取跨委员会请求", "Could not read handoffs")
-            )
+            ),
+            more => l.pick(
+                format!("无法读取 {} 个委员会的跨委员会请求", more + 1),
+                format!("Could not read handoffs on {} committees", more + 1),
+            ),
         })
     }
+}
 
+impl ChairStatus {
     pub fn handoff_lines(&self, l: Locale) -> String {
-        if let Some(error) = self.handoff_error(l) {
-            return format!("\n  {error}");
-        }
         self.handoffs
             .iter()
             .map(|(root, info)| {
@@ -3968,6 +3984,10 @@ pub struct RolesReply {
     /// Each committee's chair.
     #[serde(default)]
     pub chairs: Vec<ChairStatus>,
+    /// `senate status` ran inside an agent, which may not read the person's
+    /// handoffs.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub handoffs_person_only: bool,
     #[serde(default)]
     pub children: Vec<senate_core::api::ChildSenate>,
     /// The Senate above, when this machine's Senate is a child of it: its

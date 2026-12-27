@@ -267,9 +267,14 @@ pub async fn collect_for(
         for chair in &mut roles.chairs {
             chair.handoffs_unavailable = chair.appointed_authority;
         }
+        let refused = std::sync::atomic::AtomicBool::new(false);
         let reads = stream::iter(roles.chairs.iter_mut().filter(|c| c.appointed_authority))
-            .for_each_concurrent(4, |chair| async move {
-                if let Ok(handoffs) = ipc::request(
+            .for_each_concurrent(4, |chair| async {
+                // The daemon refuses an agent on every committee alike.
+                if refused.load(std::sync::atomic::Ordering::Relaxed) {
+                    return;
+                }
+                match ipc::request(
                     &paths.socket(),
                     &Request::HandoffStatus {
                         committee: chair.committee.clone(),
@@ -279,11 +284,25 @@ pub async fn collect_for(
                 )
                 .await
                 {
-                    chair.handoffs = handoffs;
-                    chair.handoffs_unavailable = false;
+                    Ok(handoffs) => {
+                        chair.handoffs = handoffs;
+                        chair.handoffs_unavailable = false;
+                    }
+                    Err(ipc::ClientError::Remote(error))
+                        if error.code == ipc::codes::NOT_A_PERSON =>
+                    {
+                        refused.store(true, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    Err(_) => {}
                 }
             });
         let _ = tokio::time::timeout(Duration::from_secs(2), reads).await;
+        if refused.into_inner() {
+            roles.handoffs_person_only = true;
+            for chair in &mut roles.chairs {
+                chair.handoffs_unavailable = false;
+            }
+        }
     }
     Ok(view)
 }
@@ -1057,14 +1076,22 @@ fn parent_line(uplink: &UplinkStatus, l: Locale) -> String {
     }
 }
 
+fn render_chairs(roles: &RolesReply, l: Locale, out: &mut String) {
+    if roles.chairs.is_empty() {
+        return;
+    }
+    let _ = writeln!(out, "{}", chairs_line(&roles.chairs, l));
+    if let Some(error) = roles.handoff_error(l) {
+        let _ = writeln!(out, "  {error}");
+    }
+}
+
 /// The roles: the office, its desk, the chairs, the children, the parent.
 fn render_roles(roles: &RolesReply, l: Locale, out: &mut String) {
     if let Some(office) = &roles.office {
         let _ = writeln!(out, "{}", desk_line(office, &roles.present, l));
     }
-    if !roles.chairs.is_empty() {
-        let _ = writeln!(out, "{}", chairs_line(&roles.chairs, l));
-    }
+    render_chairs(roles, l, out);
     if !roles.children.is_empty() {
         let _ = writeln!(out, "{}", children_line(&roles.children, l));
     }
@@ -1108,8 +1135,8 @@ fn render_senate(
     if let Some(roles) = &view.roles {
         if scope.is_none() {
             render_roles(roles, l, out);
-        } else if !roles.chairs.is_empty() {
-            let _ = writeln!(out, "{}", chairs_line(&roles.chairs, l));
+        } else {
+            render_chairs(roles, l, out);
         }
     }
 
@@ -1474,6 +1501,47 @@ mod tests {
         );
     }
 
+    /// An agent's `senate status` printed one line for each committee.
+    #[test]
+    fn unread_handoffs_take_one_line_however_many_committees() {
+        let mut status = view(Locale::En);
+        status.roles = Some(RolesReply {
+            chairs: ["api", "docs", "web"]
+                .map(|c| crate::ipc::ChairStatus {
+                    handoffs_unavailable: true,
+                    handoffs: Vec::new(),
+                    committee: CommitteeId::new(c).unwrap(),
+                    chair: None,
+                    appointed_authority: true,
+                    appointment: None,
+                })
+                .into(),
+            ..RolesReply::default()
+        });
+        let all = |status: &StatusView| {
+            [
+                render(status, Utc::now()),
+                render_terminal(status, Utc::now(), false, None, Terminal::new(160, true)),
+                render_brief(status, Utc::now(), false, None, Terminal::new(160, true)),
+            ]
+        };
+        for text in all(&status) {
+            let said = "Could not read handoffs on 3 committees";
+            assert_eq!(text.matches(said).count(), 1, "{text}");
+            assert_eq!(text.matches("andoffs").count(), 1, "{text}");
+        }
+        let roles = status.roles.as_mut().unwrap();
+        roles.handoffs_person_only = true;
+        for chair in &mut roles.chairs {
+            chair.handoffs_unavailable = false;
+        }
+        for text in all(&status) {
+            let said = "Handoffs are shown only in the person's own terminal";
+            assert_eq!(text.matches(said).count(), 1, "{text}");
+            assert_eq!(text.matches("andoffs").count(), 1, "{text}");
+        }
+    }
+
     #[test]
     fn renders_offline_view() {
         let now = Utc::now();
@@ -1490,6 +1558,7 @@ mod tests {
     fn child_roles(registration: Registration, present: &[&str]) -> RolesReply {
         let name = |s: &str| s.parse::<SenatorName>().unwrap();
         RolesReply {
+            handoffs_person_only: false,
             senate: Some("/acme/alice-desk".parse().unwrap()),
             office: Some(senate_core::Office {
                 speaker: "/acme::senator::alice".parse().unwrap(),

@@ -2292,6 +2292,7 @@ impl Shared {
                     cache.snapshot(c, self.machines.require_appointed.load(Ordering::SeqCst))
                 })
                 .collect(),
+            handoffs_person_only: false,
             children: lock(&self.children).clone(),
             uplink: self.uplink_status(),
         }

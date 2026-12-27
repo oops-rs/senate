@@ -128,6 +128,7 @@ pub fn roles() -> senate_machine::ipc::RolesReply {
             }))
             .expect("valid fixture"),
         ],
+        handoffs_person_only: false,
         children: vec![ChildSenate {
             seats: vec![ChildSeat {
                 dir: None,

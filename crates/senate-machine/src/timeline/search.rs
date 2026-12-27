@@ -2,7 +2,7 @@
 //! This database is local, separate from bridge state and server traffic.
 
 use crate::fsmode::DirBuilderExt;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -63,6 +63,11 @@ struct Stamp {
     incomplete: bool,
     #[serde(default)]
     parser_revision: u32,
+    /// While the source is read again from zero over the rows of an earlier
+    /// reading: the first `seq` this reading has not reached. Rows below it
+    /// are its own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    rebuilding: Option<u64>,
 }
 
 impl Stamp {
@@ -84,6 +89,7 @@ impl Stamp {
             inode,
             incomplete: false,
             parser_revision: parser_revision(runtime),
+            rebuilding: None,
         })
     }
 
@@ -520,6 +526,63 @@ fn clear(tx: &Transaction<'_>, id: &str) -> anyhow::Result<bool> {
     Ok(deleted != 0 || source != 0)
 }
 
+/// Forget how far `id` was read, to read it again from zero. Its rows stay
+/// until [`write_rows`] has compared them: taking a row out of the search
+/// terms leaves no trace of it, which costs far more than reading it again.
+/// Returns whether anything was indexed, and where the rebuild starts.
+fn restart(tx: &Transaction<'_>, id: &str) -> anyhow::Result<(bool, Option<u64>)> {
+    let rows: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM documents WHERE session_id=?1)",
+        [id],
+        |row| row.get(0),
+    )?;
+    let source = tx.execute("DELETE FROM sources WHERE session_id=?1", [id])?;
+    stats::invalidate_source(tx, id)?;
+    Ok((rows || source != 0, rows.then_some(0)))
+}
+
+/// What the index keeps of an item: kind, time and body.
+type Row = (u8, Option<i64>, String);
+
+/// Write what a pass read, by `seq`. `None` is an item without a row. In a
+/// rebuild, also remove the earlier rows this reading does not have. It is
+/// over once the source is `done`.
+fn write_rows(
+    tx: &Transaction<'_>,
+    id: &str,
+    rows: BTreeMap<u64, Option<Row>>,
+    rebuilding: &mut Option<u64>,
+    done: bool,
+) -> anyhow::Result<bool> {
+    let mut insert = tx.prepare_cached(
+        "INSERT INTO documents(session_id,seq,kind,ts,body) VALUES (?1,?2,?3,?4,?5)
+        ON CONFLICT(session_id,seq) DO UPDATE SET body=excluded.body, ts=excluded.ts, kind=excluded.kind
+        WHERE body IS NOT excluded.body OR ts IS NOT excluded.ts OR kind IS NOT excluded.kind",
+    )?;
+    let mut remove =
+        tx.prepare_cached("DELETE FROM documents WHERE session_id=?1 AND seq>=?2 AND seq<?3")?;
+    let mut changed = false;
+    for (seq, row) in rows {
+        if let Some(next) = rebuilding
+            && seq >= *next
+        {
+            let end = if row.is_some() { seq } else { seq + 1 };
+            if *next < end {
+                changed |=
+                    remove.execute(params![id, i64::try_from(*next)?, i64::try_from(end)?])? != 0;
+            }
+            *next = seq + 1;
+        }
+        if let Some((kind, ts, body)) = row {
+            changed |= insert.execute(params![id, i64::try_from(seq)?, kind, ts, body])? != 0;
+        }
+    }
+    if done && let Some(next) = rebuilding.take() {
+        changed |= remove.execute(params![id, i64::try_from(next)?, i64::MAX])? != 0;
+    }
+    Ok(changed)
+}
+
 fn remember(
     tx: &Transaction<'_>,
     id: &str,
@@ -560,22 +623,16 @@ fn index_source(
     if stamp.runtime != Runtime::Agy && prior.as_ref().is_some_and(|(old, _)| old == stamp) {
         return Ok((false, false));
     }
-    let mut insert = tx.prepare_cached("INSERT INTO documents(session_id,seq,kind,ts,body) VALUES (?1,?2,?3,?4,?5)
-        ON CONFLICT(session_id,seq) DO UPDATE SET body=excluded.body, ts=excluded.ts, kind=excluded.kind
-        WHERE body IS NOT excluded.body OR ts IS NOT excluded.ts OR kind IS NOT excluded.kind")?;
-    let mut changed = false;
-    let mut put = |item: TimelineItem| -> anyhow::Result<()> {
-        if let Some((kind, body)) = text(&item.kind) {
-            changed |= insert.execute(params![
-                id,
-                i64::try_from(item.seq)?,
-                kind,
-                item.ts.map(|t| t.timestamp_millis()),
-                body
-            ])? != 0;
-        }
-        Ok(())
+    let mut rebuilding = prior.as_ref().and_then(|(old, _)| old.rebuilding);
+    // The last state of each item in this pass: a tool call and its result
+    // write one row once.
+    let mut rows = BTreeMap::new();
+    let put = |rows: &mut BTreeMap<u64, Option<Row>>, item: &TimelineItem| {
+        let row = text(&item.kind)
+            .map(|(kind, body)| (kind, item.ts.map(|t| t.timestamp_millis()), body));
+        rows.insert(item.seq, row);
     };
+    let changed;
     let state: Option<Vec<u8>> = tx
         .query_row("SELECT state FROM stat_scans WHERE id=?1", [id], |row| {
             row.get(0)
@@ -602,19 +659,23 @@ fn index_source(
                 let Ok(watch) = agy::Watch::open(stamp.path.clone(), 0) else {
                     return Ok((clear(tx, id)?, false));
                 };
-                reset = clear(tx, id)?;
+                (reset, rebuilding) = restart(tx, id)?;
                 scan = stats::Scan::default();
                 watch
             }
         };
         let mut retry_reset = true;
+        let mut busy = false;
         let mut batches = 0;
         loop {
             let (items, continuing) = match watch.index_batch(&stamp.path) {
                 Ok(batch) => batch,
                 Err(agy::Error::Reset) if retry_reset => {
                     retry_reset = false;
-                    reset |= clear(tx, id)?;
+                    let (indexed, from) = restart(tx, id)?;
+                    reset |= indexed;
+                    rebuilding = from;
+                    rows.clear();
                     scan = stats::Scan::default();
                     let Ok(new) = agy::Watch::open(stamp.path.clone(), 0) else {
                         return Ok((reset, false));
@@ -622,12 +683,15 @@ fn index_source(
                     watch = new;
                     continue;
                 }
-                Err(agy::Error::Busy) => break,
+                Err(agy::Error::Busy) => {
+                    busy = true;
+                    break;
+                }
                 Err(_) => return Ok((clear(tx, id)?, false)),
             };
             for item in items {
                 scan.timeline(tx, id, &item)?;
-                put(item)?;
+                put(&mut rows, &item);
             }
             more = continuing;
             // Like the JSONL chunks, publish about a thousand rows a pass.
@@ -637,8 +701,14 @@ fn index_source(
                 break;
             }
         }
+        let before = rebuilding;
+        changed = write_rows(tx, id, rows, &mut rebuilding, !more && !busy)?;
+        stamp.rebuilding = rebuilding;
         let checkpoint = serde_json::to_vec(&watch)?;
-        if reset || previous.as_ref().is_none_or(|(_, old)| *old != checkpoint) {
+        if reset
+            || rebuilding != before
+            || previous.as_ref().is_none_or(|(_, old)| *old != checkpoint)
+        {
             if let Ok(usage) = agy::usage(&stamp.path, &mut scan.agy_usage) {
                 for usage in usage {
                     scan.usage(tx, id, usage)?;
@@ -662,19 +732,35 @@ fn index_source(
         if transcript.content_driven() {
             return Ok((clear(tx, id)?, false));
         }
-        let cursor = prior
-            .filter(|(old, _)| {
-                old.same_file(stamp)
-                    && (old.size < stamp.size
-                        || (old.incomplete
-                            && old.size == stamp.size
-                            && old.modified == stamp.modified))
-            })
-            .and_then(|(_, checkpoint)| {
-                serde_json::from_slice::<SearchCheckpoint>(checkpoint).ok()
-            });
-        if cursor.is_none_or(|cursor| !transcript.resume_search(cursor).unwrap_or(false)) {
-            reset = clear(tx, id)?;
+        let saved = prior.filter(|(old, _)| old.same_file(stamp));
+        let resumed = match saved.and_then(|(old, checkpoint)| {
+            let checkpoint = serde_json::from_slice::<SearchCheckpoint>(checkpoint).ok()?;
+            Some((old, checkpoint))
+        }) {
+            // Claude Code gives an idle session's file a new time every hour
+            // and writes nothing. The bytes at the bookmark vouch for the
+            // file, as they do when it has grown.
+            Some((old, checkpoint)) if old.size == stamp.size && !old.incomplete => {
+                let same = transcript.resume_search(checkpoint).unwrap_or(false);
+                if same {
+                    tx.execute(
+                        "UPDATE sources SET stamp=?2 WHERE session_id=?1",
+                        params![id, serde_json::to_vec(stamp)?],
+                    )?;
+                    return Ok((false, false));
+                }
+                false
+            }
+            Some((old, checkpoint))
+                if old.size < stamp.size
+                    || (old.size == stamp.size && old.modified == stamp.modified) =>
+            {
+                transcript.resume_search(checkpoint).unwrap_or(false)
+            }
+            _ => false,
+        };
+        if !resumed {
+            (reset, rebuilding) = restart(tx, id)?;
             scan = stats::Scan::default();
         }
         transcript.with_usage();
@@ -689,14 +775,14 @@ fn index_source(
                 let change = match transcript.next(end) {
                     Ok(Some(change)) => change,
                     Ok(None) => break,
-                    // The source changed under its cursor: drop what came from it and
-                    // rebuild once from zero, bounded like any pass. Empty is not
+                    // The source changed under its cursor: forget how far it was read
+                    // and rebuild once from zero, bounded like any pass. Empty is not
                     // exhausted; a second failure leaves the source unavailable.
                     Err(_) if transcript.content_driven() => {
-                        let cleared = clear(tx, id)?;
                         if !rebuild {
-                            return Ok((cleared, false));
+                            return Ok((clear(tx, id)?, false));
                         }
+                        restart(tx, id)?;
                         let (_, more) = index_source(
                             tx,
                             session,
@@ -710,7 +796,7 @@ fn index_source(
                     Err(error) => return Err(error.into()),
                 };
                 scan.timeline(tx, id, &change.item)?;
-                put(change.item)?;
+                put(&mut rows, &change.item);
             }
             if let Some(usage) = transcript.usage.as_mut() {
                 for usage in usage.drain(..) {
@@ -728,7 +814,9 @@ fn index_source(
         } else {
             end < length
         };
+        changed = write_rows(tx, id, rows, &mut rebuilding, !more)?;
         stamp.incomplete = more;
+        stamp.rebuilding = rebuilding;
         remember(tx, id, stamp, &transcript.search_checkpoint()?)?;
     }
     tx.execute(
@@ -934,27 +1022,7 @@ mod tests {
             "{}",
             serde_json::json!({"type":"assistant","message":{"content":[{"type":"text","text":"last indexed reply"}]}})
         )?;
-        let session = Session {
-            incarnation: 1,
-            session_id: "archive".into(),
-            runtime: Runtime::Claude,
-            agent: "operator".parse()?,
-            agent_source: crate::agent::AgentSource::Session,
-            cwd: home.path().into(),
-            git_root: None,
-            branch: None,
-            inferred_committee: None,
-            committee_source: None,
-            joined_committee: None,
-            socket: None,
-            token: None,
-            claude_pid: None,
-            transcript_path: Some(file.to_string_lossy().into_owned()),
-            state: crate::session::SessionState::Ended,
-            started_at: Utc::now(),
-            last_seen: Utc::now(),
-            socket_ok: None,
-        };
+        let session = claude_session(home.path(), &file)?;
         let mut writer = Index::open(home.path())?;
         assert_eq!(writer.refresh_one(&session)?, (true, true));
         let reader = Index::open_read(home.path())?;
@@ -997,7 +1065,161 @@ mod tests {
             [serde_json::to_vec(&legacy)?],
         )?;
         assert_eq!(writer.refresh_one(&session)?, (true, true));
-        assert_eq!(writer.refresh_one(&session)?, (true, false));
+        // The same rows came back, so the rest of the scan writes none.
+        assert_eq!(writer.refresh_one(&session)?, (false, false));
+        assert_eq!(rows(&writer)?.len(), 2);
+        Ok(())
+    }
+
+    #[cfg(feature = "transcript-content")]
+    fn claude_session(home: &Path, file: &Path) -> anyhow::Result<Session> {
+        Ok(Session {
+            incarnation: 1,
+            session_id: "archive".into(),
+            runtime: Runtime::Claude,
+            agent: "operator".parse()?,
+            agent_source: crate::agent::AgentSource::Session,
+            cwd: home.into(),
+            git_root: None,
+            branch: None,
+            inferred_committee: None,
+            committee_source: None,
+            joined_committee: None,
+            socket: None,
+            token: None,
+            claude_pid: None,
+            transcript_path: Some(file.to_string_lossy().into_owned()),
+            state: crate::session::SessionState::Ended,
+            started_at: Utc::now(),
+            last_seen: Utc::now(),
+            socket_ok: None,
+        })
+    }
+
+    #[cfg(feature = "transcript-content")]
+    fn said(text: &str) -> String {
+        format!(
+            "{}\n",
+            serde_json::json!({"type":"user","message":{"content":text}})
+        )
+    }
+
+    /// Each row's id and body. A row that was taken out and put back has
+    /// another id.
+    #[cfg(feature = "transcript-content")]
+    fn rows(index: &Index) -> anyhow::Result<Vec<(i64, String)>> {
+        Ok(index
+            .0
+            .prepare("SELECT id, body FROM documents ORDER BY seq")?
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Give `file` another time and leave its bytes.
+    #[cfg(feature = "transcript-content")]
+    fn touch(file: &Path) -> anyhow::Result<()> {
+        let file = fs::OpenOptions::new().append(true).open(file)?;
+        file.set_modified(SystemTime::now() + std::time::Duration::from_secs(5))?;
+        Ok(())
+    }
+
+    /// Claude Code gives an idle session's file a new time every hour. The
+    /// index took out all its rows and read it again from zero, which kept a
+    /// core busy for 14 minutes on a 146 MB transcript.
+    #[cfg(feature = "transcript-content")]
+    #[test]
+    fn a_new_file_time_alone_does_not_start_a_source_over() -> anyhow::Result<()> {
+        use std::io::Write;
+        let home = tempfile::tempdir()?;
+        let file = home.path().join("source.jsonl");
+        fs::write(&file, said("first prompt") + &said("second prompt"))?;
+        let session = claude_session(home.path(), &file)?;
+        let mut index = Index::open(home.path())?;
+        assert_eq!(index.refresh_one(&session)?, (true, false));
+        let before = rows(&index)?;
+        assert_eq!(before.len(), 2);
+
+        touch(&file)?;
+        assert_eq!(index.refresh_one(&session)?, (false, false));
+        assert_eq!(rows(&index)?, before);
+        // The new time is noted: what is appended next is read from there.
+        fs::OpenOptions::new()
+            .append(true)
+            .open(&file)?
+            .write_all(said("third prompt").as_bytes())?;
+        assert_eq!(index.refresh_one(&session)?, (true, false));
+        let after = rows(&index)?;
+        assert_eq!(after[..2], before);
+        assert_eq!(after.len(), 3);
+
+        // Other bytes at the bookmark are another file.
+        fs::write(
+            &file,
+            said("first prompt") + &said("second prompt") + &said("other prompt"),
+        )?;
+        touch(&file)?;
+        assert_eq!(index.refresh_one(&session)?, (true, false));
+        let rewritten = rows(&index)?;
+        assert_eq!(rewritten[..2], before);
+        assert_eq!(rewritten[2].1, "other prompt");
+        Ok(())
+    }
+
+    /// A transcript read again from zero, over several passes, keeps the rows
+    /// that did not change and loses those it no longer has.
+    #[cfg(feature = "transcript-content")]
+    #[test]
+    fn a_rebuild_writes_only_what_differs() -> anyhow::Result<()> {
+        let home = tempfile::tempdir()?;
+        let file = home.path().join("source.jsonl");
+        let ignored = serde_json::json!({"type":"user","isMeta":true,"message":{"content":"x".repeat(128 * 1024)}}).to_string() + "\n";
+        // More than one pass.
+        let filler = ignored.repeat(72);
+        fs::write(
+            &file,
+            said("kept early")
+                + &said("changed words")
+                + &filler
+                + &said("kept late")
+                + &said("removed words")
+                + &said("removed as well"),
+        )?;
+        let session = claude_session(home.path(), &file)?;
+        let mut index = Index::open(home.path())?;
+        while index.refresh_one(&session)?.1 {}
+        let before = rows(&index)?;
+        assert_eq!(before.len(), 5);
+
+        fs::write(
+            &file,
+            said("kept early") + &said("replaced words") + &filler + &said("kept late"),
+        )?;
+        // Until the rebuild gets there, a later row can still be found.
+        assert_eq!(index.refresh_one(&session)?, (true, true));
+        assert_eq!(rows(&index)?.len(), 5);
+        while index.refresh_one(&session)?.1 {}
+        let after = rows(&index)?;
+        assert_eq!(after.len(), 3);
+        assert_eq!(after[0], before[0]);
+        assert_eq!(after[1], (before[1].0, "replaced words".into()));
+        assert_eq!(after[2], before[2]);
+        assert_eq!(index.refresh_one(&session)?, (false, false));
+
+        // The search terms went with their rows.
+        index.0.execute(
+            "INSERT INTO terms(terms, rank) VALUES ('integrity-check', 1)",
+            [],
+        )?;
+        let visible = HashMap::from([("archive", false)]);
+        for (query, hits) in [("changed", 0), ("removed", 0), ("replaced", 1), ("kept", 2)] {
+            let found = index.search(query, None, None, 5, &visible)?.hits.len();
+            assert_eq!(found, hits, "{query}");
+        }
+
+        // A source that is gone takes all its rows with it.
+        fs::remove_file(&file)?;
+        assert_eq!(index.refresh_one(&session)?, (true, false));
+        assert!(rows(&index)?.is_empty());
         Ok(())
     }
 

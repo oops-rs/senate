@@ -69,6 +69,9 @@ pub fn render_terminal(
             );
         }
     }
+    if let Some(error) = roles.and_then(|r| r.handoff_error(l)) {
+        field(terminal, &mut out, l.pick("请求", "Request"), &error, 0);
+    }
     let daemon = match view.daemon {
         Some(pid) => l.pick(
             format!("运行中 · pid {pid}"),
@@ -161,11 +164,10 @@ pub fn render_brief(
             );
         rows.push((l.pick("主席", "Chair"), chair));
     }
+    if let Some(error) = roles.and_then(|r| r.handoff_error(l)) {
+        rows.push((l.pick("请求", "Request"), error));
+    }
     for chair in roles.into_iter().flat_map(|r| &r.chairs) {
-        if let Some(error) = chair.handoff_error(l) {
-            rows.push((l.pick("请求", "Request"), error));
-            continue;
-        }
         for (seq, info) in &chair.handoffs {
             rows.push((
                 l.pick("请求", "Request"),
