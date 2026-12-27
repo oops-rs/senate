@@ -924,6 +924,46 @@ async fn handoff_comment_then_normal_close_is_not_a_refusal() {
     assert!(a.refusal.is_none());
 }
 
+/// Once a chair had handed over its work for acceptance, none of its answers
+/// reached the chair who asked.
+#[tokio::test]
+async fn work_awaiting_acceptance_is_answered_across_committees() {
+    let dir = tempfile::tempdir().unwrap();
+    let (server, front) = rig(dir.path(), Arc::new(senate_log::MemoryStore::new())).await;
+    chairs(&front, dir.path()).await;
+    cover(&server, vec![here(), there()]).await;
+    let s = front.primary();
+    let sent = s
+        .on_send(&caller("lead"), ask("work"))
+        .await
+        .unwrap()
+        .posted;
+    let root = received(s).await;
+    let mut done = senate_core::StatusPayload::new(senate_core::StatusState::Active);
+    done.awaiting_acceptance = true;
+    s.on_task(&caller("next"), root, done, None, Acting::default(), None)
+        .await
+        .unwrap();
+    for body in ["implemented", "released"] {
+        s.on_answer(&caller("next"), root, body.into(), None, Acting::default())
+            .await
+            .unwrap();
+    }
+    let asked = s
+        .on_thread(&caller("lead"), None, sent.seq, false)
+        .await
+        .unwrap();
+    server.shutdown().await.unwrap();
+    let answers: Vec<_> = asked
+        .events
+        .iter()
+        .filter(|e| e.kind == Kind::Answer)
+        .map(|e| (e.body.as_str(), e.to.clone()))
+        .collect();
+    let lead = vec![Address::senator(&seat("lead"))];
+    assert_eq!(answers, [("implemented", lead.clone()), ("released", lead)]);
+}
+
 #[tokio::test]
 async fn handoff_local_retry_after_chair_change() {
     let dir = tempfile::tempdir().unwrap();

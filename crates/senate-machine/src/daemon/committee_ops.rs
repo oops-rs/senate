@@ -715,9 +715,10 @@ impl Shared {
             ));
         }
         let from = self.speaker_for(session.as_ref(), &committee, &acting)?;
+        let across_committees = root.is_chair_discussion();
         // A discussion opened here with another committee's chair stays
         // with whoever chaired it then: which committee that is.
-        let opened_with_chair_of = (root.is_chair_discussion() && root.from == from)
+        let opened_with_chair_of = (across_committees && root.from == from)
             .then(|| senate_core::locator::intended(&root))
             .flatten()
             .filter(|target| target.address() == &Address::Chair)
@@ -737,7 +738,7 @@ impl Shared {
                 to.push(by);
             }
             to
-        } else if root.is_chair_discussion() && root.from == from {
+        } else if across_committees && root.from == from {
             // A discussion started here has a server-pinned peer on the
             // other committee and no local recipient.
             Vec::new()
@@ -783,8 +784,13 @@ impl Shared {
             (false, from) => (from, None),
         };
         // Delivered work handed over for acceptance says so to its owner
-        // ([`format::ACCEPTANCE_META`]).
-        let acceptance = match session.as_ref().filter(|_| !acting.as_person && !companion) {
+        // ([`format::ACCEPTANCE_META`]). Not across committees: the server
+        // keeps an answer with a mark it does not pass on, and the owner is
+        // no senator here.
+        let acceptance = match session
+            .as_ref()
+            .filter(|_| !acting.as_person && !companion && !across_committees)
+        {
             Some(s) => {
                 self.awaiting_acceptance_by(&committee, thread, &s.agent, &to)
                     .await
