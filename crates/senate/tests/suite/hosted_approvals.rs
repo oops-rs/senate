@@ -315,6 +315,31 @@ async fn next_notice(h: &Harness, count: usize) -> Event {
     .await
 }
 
+/// The notices that name a permission request. A fake dialog is painted
+/// independently of its hooks, so on a slow machine the notice of a choice
+/// on the screen can come before the one of the request.
+fn permission_notices(h: &Harness) -> Vec<Event> {
+    let mut named = notices(h);
+    named.retain(|notice| notice.body.contains("has a permission prompt waiting"));
+    named
+}
+
+async fn next_permission_notice(h: &Harness, count: usize) -> Event {
+    eventually("only the expected permission notices", WAIT, || {
+        let observed = permission_notices(h);
+        assert!(observed.len() <= count, "{observed:?}");
+        (observed.len() == count).then(|| observed[count - 1].clone())
+    })
+    .await
+}
+
+/// The refusal of an answer when no permission request is known. It has
+/// other words once a choice has stayed on the screen for a while.
+fn no_request_known(error: &str) -> bool {
+    error.contains("has no permission prompt waiting")
+        || error.contains("neither a permission prompt nor a folder trust dialog")
+}
+
 fn archived(h: &Harness, seq: Seq) -> Option<Event> {
     h.server.events("refund-v2").into_iter().find(|e| {
         e.thread == Some(seq)
@@ -1416,6 +1441,23 @@ async fn session_prompt(h: &Harness, session_id: &str) -> Option<ipc::HostedProm
         .and_then(|r| r.prompt)
 }
 
+/// The permission request a session's row shows. The notice of a choice on
+/// the screen stands there until the daemon's next look at the terminal.
+async fn shown_permission(h: &Harness, session_id: &str) -> ipc::HostedPrompt {
+    let deadline = tokio::time::Instant::now() + WAIT;
+    loop {
+        let shown = session_prompt(h, session_id).await;
+        if let Some(prompt) = shown.filter(|prompt| !prompt.screen) {
+            return prompt;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for the permission request on the session's row"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_waiting_prompt_shows_on_its_session_row_and_watchers_hear_it_open_and_close() {
     let (mut h, project) = fixture(true, Locale::En).await;
@@ -2285,8 +2327,8 @@ async fn session_approve_never_answers_another_claude_request() {
     hook("PermissionRequest", "echo first").await;
     hook("PermissionRequest", "echo approve-fixture").await;
     notify().await;
-    next_notice(&h, 1).await;
-    let shown = session_prompt(&h, &launch.session_id).await.unwrap();
+    next_permission_notice(&h, 1).await;
+    let shown = shown_permission(&h, &launch.session_id).await;
     for decision in [Decision::Allow, Decision::AllowForSession, Decision::Deny] {
         for notice in [None, shown.notice_id.clone()] {
             let error = approve_prompt(&h, &launch, decision, notice)
@@ -2311,12 +2353,12 @@ async fn session_approve_never_answers_another_claude_request() {
     // A new request took the place of the one the person saw.
     hook("PermissionRequest", "echo next").await;
     notify().await;
-    next_notice(&h, 2).await;
+    next_permission_notice(&h, 2).await;
     let error = approve_prompt(&h, &launch, Decision::Allow, shown.notice_id)
         .await
         .unwrap_err();
     assert!(error.to_string().contains("Nothing was typed"), "{error}");
-    let next = session_prompt(&h, &launch.session_id).await.unwrap();
+    let next = shown_permission(&h, &launch.session_id).await;
     approve_prompt(&h, &launch, Decision::Deny, next.notice_id.clone())
         .await
         .unwrap();
@@ -2327,10 +2369,8 @@ async fn session_approve_never_answers_another_claude_request() {
     let error = approve_prompt(&h, &launch, Decision::Allow, next.notice_id)
         .await
         .unwrap_err();
-    assert!(
-        error.to_string().contains("no permission prompt"),
-        "{error}"
-    );
+    assert!(no_request_known(&error.to_string()), "{error}");
+    assert_eq!(keys(), "13");
 
     // A request saved before Senate kept all that are open. It may still be
     // the one on the screen when the next one comes.
@@ -2369,12 +2409,7 @@ async fn session_approve_chooses_the_option_of_a_hosted_claude_dialog() {
     let nothing = approve_session(&h, &launch, Decision::Allow)
         .await
         .unwrap_err();
-    assert!(
-        nothing
-            .to_string()
-            .contains("has no permission prompt waiting"),
-        "{nothing}"
-    );
+    assert!(no_request_known(&nothing.to_string()), "{nothing}");
     let root = h.server.append_silently(
         senate_core::NewEvent::new(
             committee(),
@@ -2412,7 +2447,7 @@ async fn session_approve_chooses_the_option_of_a_hosted_claude_dialog() {
         claude_hook(h.dir.path(), &h, terminal.host_id(), json!({
             "hook_event_name":"Notification", "session_id":launch.session_id, "notification_type":"permission_prompt"
         })).await;
-        let notice = next_notice(&h, n + 1).await;
+        let notice = next_permission_notice(&h, n + 1).await;
         assert_eq!(notice.thread, Some(root.seq));
         let reply = approve_session(&h, &launch, decision).await.unwrap();
         assert_eq!(reply.tool.as_deref(), Some("echo approve-fixture"));
@@ -2448,12 +2483,8 @@ async fn session_approve_chooses_the_option_of_a_hosted_claude_dialog() {
         );
         // Answered: a denial brings no result hook, and none is needed.
         let again = approve_session(&h, &launch, decision).await.unwrap_err();
-        assert!(
-            again
-                .to_string()
-                .contains("has no permission prompt waiting"),
-            "{again}"
-        );
+        assert!(no_request_known(&again.to_string()), "{again}");
+        assert_eq!(keys(), typed);
     }
     assert_eq!(keys(), "123");
     terminal.stop();
@@ -2866,14 +2897,6 @@ async fn a_late_claude_notice_closes_when_the_turn_ends_not_on_another_tools_res
         "notification_type": "permission_prompt",
     });
     let send = |input| claude_hook(h.dir.path(), &h, terminal.host_id(), input);
-    // The fixture paints independently of its hooks, so under load a
-    // screen-only notice can precede the native permission notice.
-    let permission_notices = || {
-        notices(&h)
-            .into_iter()
-            .filter(|notice| notice.body.contains("has a permission prompt waiting"))
-    };
-
     let stop_hook = || async {
         let mut cmd = tokio::process::Command::new(BIN);
         testenv::isolate_async(&mut cmd, h.dir.path());
@@ -2914,7 +2937,7 @@ async fn a_late_claude_notice_closes_when_the_turn_ends_not_on_another_tools_res
     send(signal("PermissionRequest", "python3 - <<'EOF'")).await;
     send(notify.clone()).await;
     let named = eventually("the first native Claude notice", WAIT, || {
-        permission_notices().next()
+        permission_notices(&h).into_iter().next()
     })
     .await;
     assert!(named.body.contains("python3"), "{}", named.body);
@@ -2972,7 +2995,9 @@ async fn a_late_claude_notice_closes_when_the_turn_ends_not_on_another_tools_res
     send_input(&terminal).await;
     send(notify.clone()).await;
     let late = eventually("the second native Claude notice", WAIT, || {
-        permission_notices().find(|notice| notice.seq > named.seq)
+        permission_notices(&h)
+            .into_iter()
+            .find(|notice| notice.seq > named.seq)
     })
     .await;
     send(signal("PostToolUse", "ls")).await;
