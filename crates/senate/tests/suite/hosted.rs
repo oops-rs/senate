@@ -3789,24 +3789,78 @@ async fn a_read_only_attach_shows_the_screen_and_types_nothing() {
     attach(&h, &alias, b"\x1d").await;
 }
 
+/// Read what a command writes to its terminal until `marker` is in it.
+/// A quiet session's status is looked at every five seconds.
+async fn until(output: &mut pty_process::OwnedReadPty, seen: &mut Vec<u8>, marker: &str) {
+    let read = async {
+        let mut buf = [0; 4096];
+        while !seen.windows(marker.len()).any(|w| w == marker.as_bytes()) {
+            let n = output.read(&mut buf).await.unwrap();
+            assert_ne!(n, 0, "closed before {marker:?}");
+            seen.extend_from_slice(&buf[..n]);
+        }
+    };
+    let found = tokio::time::timeout(TIMEOUT.max(Duration::from_secs(20)), read).await;
+    let seen = String::from_utf8_lossy(seen);
+    assert!(found.is_ok(), "no {marker:?} in {seen:?}");
+}
+
+/// A terminal drops a "done" at the person's next key, and with it the name
+/// of the program inside. The session still runs, so it is named again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_terminal_hears_of_the_program_again_once_its_completion_is_seen() {
+    let (mut h, project, _) = fixture_home(1, std::path::Path::new("/tmp")).await;
+    std::fs::write(
+        h.dir.path().join("fixture-claude"),
+        "#!/bin/sh\n\
+         while IFS= read -r line; do case \"$line\" in\n\
+         work) printf '\\033]7501;state=working\\007'\n\
+         \x20 while [ ! -e finish ]; do sleep 0.02; done\n\
+         \x20 printf '\\033]7501;state=done\\007' ;;\n\
+         esac; done\n",
+    )
+    .unwrap();
+    start(&mut h).await;
+    spawn_watched(&h, &project, &["watched"]).await;
+    let mut cmd = tokio::process::Command::new(BIN);
+    testenv::isolate_async(&mut cmd, h.dir.path());
+    cmd.args(["attach", "watched"])
+        .current_dir(h.dir.path())
+        .env("SENATE_HOME", h.paths.home())
+        .kill_on_drop(true);
+    let (pty, pts) = pty_process::open().unwrap();
+    pty.resize(pty_process::Size::new(30, 120)).unwrap();
+    let mut child = pty_process::Command::from(cmd).spawn(pts).unwrap();
+    let (mut output, mut input) = pty.into_split();
+    let mut seen = Vec::new();
+    until(&mut output, &mut seen, "\x1b]7501;?\x1b\\\x1b[c").await;
+    input
+        .write_all(b"\x1b]7501;?:states=idle,working,done,blocked\x1b\\\x1b[?62;22c")
+        .await
+        .unwrap();
+    until(&mut output, &mut seen, "\x1b]2;watched").await;
+    input.write_all(b"work\r").await.unwrap();
+    let says = |state: &str| format!("\x1b]7501;state={state}:app=claude-code:");
+    until(&mut output, &mut seen, &says("working")).await;
+    seen.clear();
+    std::fs::write(project.join("finish"), "").unwrap();
+    until(&mut output, &mut seen, &says("done")).await;
+    assert!(!String::from_utf8_lossy(&seen).contains(&says("idle")));
+    seen.clear();
+    input.write_all(b"x").await.unwrap();
+    until(&mut output, &mut seen, &says("idle")).await;
+    input.write_all(b"\x1d").await.unwrap();
+    until(&mut output, &mut seen, "\x1b]7501;state=clear\x1b\\").await;
+    let ended = tokio::time::timeout(TIMEOUT, child.wait()).await.unwrap();
+    assert!(ended.unwrap().success());
+    h.stop().await;
+}
+
 /// The person's terminal learns the session's folder while it is attached
 /// and gets their own back; around `senate watch` it learns the title and,
 /// having said it takes one, the status, both taken back at the end.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_terminal_learns_the_folder_and_what_the_grid_shows() {
-    async fn until(output: &mut pty_process::OwnedReadPty, seen: &mut Vec<u8>, marker: &str) {
-        let read = async {
-            let mut buf = [0; 4096];
-            while !seen.windows(marker.len()).any(|w| w == marker.as_bytes()) {
-                let n = output.read(&mut buf).await.unwrap();
-                assert_ne!(n, 0, "closed before {marker:?}");
-                seen.extend_from_slice(&buf[..n]);
-            }
-        };
-        let found = tokio::time::timeout(TIMEOUT, read).await;
-        let seen = String::from_utf8_lossy(seen);
-        assert!(found.is_ok(), "no {marker:?} in {seen:?}");
-    }
     let (h, alias, _) = watched_session().await;
     let open = |args: &[&str]| {
         let mut cmd = tokio::process::Command::new(BIN);

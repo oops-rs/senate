@@ -9,7 +9,7 @@ use std::{
     path::{Path, PathBuf},
     time::Duration,
 };
-use tokio::sync::{oneshot, watch};
+use tokio::sync::{Notify, oneshot, watch};
 
 const PREFIX: &[u8] = b"\x1b]7501;?";
 /// Ask the terminal whether it takes reports.
@@ -223,10 +223,13 @@ impl Source<'_> {
         })
     }
 
+    /// Say what the session does, on `tx`, whenever that changes. `input`
+    /// tells of anything the terminal sent.
     pub async fn follow(
         &self,
         support: oneshot::Receiver<String>,
         tx: watch::Sender<Option<String>>,
+        input: &Notify,
         label: &str,
     ) {
         let Ok(caps) = support.await else {
@@ -260,7 +263,18 @@ impl Source<'_> {
                     std::future::pending().await
                 }
             };
-            let _ = tokio::time::timeout(Duration::from_secs(period), wake).await;
+            let seen = async {
+                loop {
+                    input.notified().await;
+                    if let Some(sample) = sample.filter(|_| state.seen()) {
+                        tx.send_replace(state.report(sample, &caps, label));
+                    }
+                }
+            };
+            tokio::select! {
+                _ = tokio::time::timeout(Duration::from_secs(period), wake) => {}
+                () = seen => {}
+            }
         }
     }
 }
@@ -269,21 +283,38 @@ impl Source<'_> {
 struct State {
     working: bool,
     done: Option<i64>,
+    /// The last report was "done", which a terminal keeps until it is seen.
+    shows_done: bool,
+    /// The person has seen that completion.
+    seen: bool,
 }
 
 impl State {
+    /// The terminal sent something, so the person is there. A terminal then
+    /// drops a "done" and the program's name with it, while the program
+    /// still runs. Whether there is something new to report.
+    fn seen(&mut self) -> bool {
+        let seen = std::mem::take(&mut self.shows_done);
+        self.seen |= seen;
+        seen
+    }
+
     fn report(&mut self, s: Sample, caps: &str, label: &str) -> Option<String> {
         let state = match s.tier {
             _ if s.kind.is_some() || s.tier == Tier::NeedsYou => "blocked",
             Tier::Working => {
                 self.working = true;
                 self.done = None;
+                self.seen = false;
                 "working"
             }
             Tier::DoneUnread => {
                 self.working = false;
-                self.done = s.since;
-                "done"
+                if self.done != s.since {
+                    self.done = s.since;
+                    self.seen = false;
+                }
+                if self.seen { "idle" } else { "done" }
             }
             // A viewer can mark a completion read before the first listing
             // after a turn. Untimed Idle is unverifiable (History::project).
@@ -292,10 +323,15 @@ impl State {
                     self.done = s.since;
                     self.working = false;
                 }
-                if self.done == s.since { "done" } else { "idle" }
+                if self.done == s.since && !self.seen {
+                    "done"
+                } else {
+                    "idle"
+                }
             }
             _ => return None,
         };
+        self.shows_done = state == "done";
         let app = if s.app == "claude" {
             "claude-code"
         } else {
@@ -435,6 +471,37 @@ mod tests {
             .unwrap()
             .contains("state=idle:")
         );
+    }
+
+    /// A terminal drops a "done" once the person has seen it. The program
+    /// must be named again, or the terminal shows `senate` in its place.
+    #[test]
+    fn a_seen_completion_is_followed_by_idle_until_the_next_one() {
+        for finished in [Tier::DoneUnread, Tier::Idle] {
+            let mut state = State::default();
+            let says = |state: &mut State, s| state.report(s, "", "").unwrap();
+            assert!(!state.seen(), "nothing reported yet");
+            assert!(says(&mut state, sample(Tier::Working)).contains("state=working:"));
+            // Typing during a turn does not hide its completion.
+            assert!(!state.seen());
+            assert!(says(&mut state, sample(finished)).contains("state=done:"));
+            assert!(state.seen());
+            assert!(!state.seen(), "reported once");
+            for tier in [Tier::DoneUnread, Tier::Idle] {
+                let idle = says(&mut state, sample(tier));
+                assert!(idle.contains("state=idle:app=claude-code:"), "{idle}");
+            }
+            // The next turn's completion is new, also when no listing
+            // showed the session working.
+            let next = Sample {
+                since: Some(2),
+                ..sample(Tier::DoneUnread)
+            };
+            assert!(says(&mut state, next).contains("state=done:"));
+            assert!(state.seen());
+            says(&mut state, sample(Tier::Working));
+            assert!(says(&mut state, sample(finished)).contains("state=done:"));
+        }
     }
 
     #[test]

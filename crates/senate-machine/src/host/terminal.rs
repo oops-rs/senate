@@ -892,6 +892,7 @@ where
     let (updates, mut reports) = tokio::sync::watch::channel::<Option<String>>(None);
     let (controls, mut control) = tokio::sync::mpsc::channel::<Vec<u8>>(4);
     let mut record = status::Record::default();
+    let heard = tokio::sync::Notify::new();
     let moved = std::sync::atomic::AtomicBool::new(false);
     let folder = async {
         if let Some(dir) = source.folder().await {
@@ -1007,6 +1008,9 @@ where
                 return Ok("tty_closed");
             }
             let input = replies.feed(&input[..n]);
+            if !input.is_empty() {
+                heard.notify_one();
+            }
             let mut typed_drop = Vec::new();
             let read = if probe.osc72_dnd {
                 let fed = dnd.feed(&input, drops).await;
@@ -1124,7 +1128,7 @@ where
         }
     };
     let result = tokio::select! {
-        () = source.follow(detected, updates, label) => unreachable!(),
+        () = source.follow(detected, updates, &heard, label) => unreachable!(),
         () = folder => unreachable!(),
         result = to_host => result,
         result = to_screen => result,
