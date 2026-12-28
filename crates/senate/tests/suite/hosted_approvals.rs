@@ -2329,6 +2329,7 @@ async fn session_approve_never_answers_another_claude_request() {
     notify().await;
     next_permission_notice(&h, 1).await;
     let shown = shown_permission(&h, &launch.session_id).await;
+    assert_eq!(shown.kind, Some(ipc::PromptKind::Command));
     for decision in [Decision::Allow, Decision::AllowForSession, Decision::Deny] {
         for notice in [None, shown.notice_id.clone()] {
             let error = approve_prompt(&h, &launch, decision, notice)

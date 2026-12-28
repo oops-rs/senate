@@ -1106,6 +1106,30 @@ impl HostHealth {
     }
 }
 
+/// What a permission prompt asks for, without its details.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PromptKind {
+    /// Run a command.
+    Command,
+    /// Change files.
+    Edit,
+    /// Use another tool, or something a newer daemon knows of.
+    #[serde(other)]
+    Tool,
+}
+
+impl From<crate::approvals::ApprovalKind> for PromptKind {
+    fn from(kind: crate::approvals::ApprovalKind) -> Self {
+        use crate::approvals::ApprovalKind as K;
+        match kind {
+            K::Command | K::Exec => Self::Command,
+            K::FileChange | K::Patch => Self::Edit,
+            K::Tool => Self::Tool,
+        }
+    }
+}
+
 /// A permission prompt waiting in a hosted terminal ([`SessionRow::prompt`]).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HostedPrompt {
@@ -1115,6 +1139,9 @@ pub struct HostedPrompt {
     /// The tool or command it asks about, when the runtime said.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool: Option<String>,
+    /// What it asks for, when the runtime said.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<PromptKind>,
     pub since: DateTime<Utc>,
     /// A choice the host saw waiting on the screen, which no runtime
     /// signal told of (a "hooks need review" at startup, say), rather than

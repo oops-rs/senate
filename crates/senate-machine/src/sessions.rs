@@ -918,6 +918,7 @@ pub(crate) mod tests {
         waiting.prompt = Some(crate::ipc::HostedPrompt {
             notice_id: None,
             tool: None,
+            kind: None,
             since: now,
             screen: true,
         });
@@ -925,6 +926,7 @@ pub(crate) mod tests {
         asking.prompt = Some(crate::ipc::HostedPrompt {
             notice_id: None,
             tool: Some("Bash".into()),
+            kind: None,
             since: now,
             screen: false,
         });
@@ -951,6 +953,7 @@ pub(crate) mod tests {
         asking.prompt = Some(crate::ipc::HostedPrompt {
             notice_id: None,
             tool: Some(heredoc),
+            kind: None,
             since: now,
             screen: false,
         });

@@ -627,6 +627,7 @@ fn session(label: &str, running: bool, prompt: bool) -> SessionRow {
         prompt: prompt.then(|| HostedPrompt {
             notice_id: None,
             tool: Some("Bash".into()),
+            kind: None,
             since: chrono::Utc::now(),
             screen: false,
         }),

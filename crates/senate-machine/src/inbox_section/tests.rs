@@ -395,6 +395,7 @@ fn a_hosted_prompt_is_listed_until_it_resolves() {
     row.prompt = Some(HostedPrompt {
         notice_id: None,
         tool: Some("Bash(cargo test)".into()),
+        kind: None,
         since: Utc::now(),
         screen: false,
     });

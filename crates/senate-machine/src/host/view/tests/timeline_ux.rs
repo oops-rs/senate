@@ -171,6 +171,7 @@ async fn screen_only_actions_are_terminal_only_even_with_a_notice_id() {
         notice_id: Some(senate_core::EventId::new()),
         tool: None,
         screen: true,
+        kind: None,
         since: chrono::Utc::now() - chrono::Duration::minutes(3),
     }));
     let rows = lines(&v);

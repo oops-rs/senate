@@ -14,6 +14,7 @@ pub(crate) struct CodexPrompt {
     pub request_id: String,
     pub at: u64,
     pub tool: String,
+    pub kind: crate::ipc::PromptKind,
 }
 
 /// Native request arrivals and resolutions, in observation order.
@@ -103,6 +104,20 @@ pub(crate) struct ClaudeCandidate {
     pub at: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub confirmation_label: Option<String>,
+}
+
+impl ClaudeCandidate {
+    /// What it asks for. `tool` is the command itself where there is one;
+    /// the label then begins with the tool's name.
+    pub fn kind(&self) -> Option<crate::ipc::PromptKind> {
+        use crate::ipc::PromptKind as K;
+        let label = self.confirmation_label.as_deref()?;
+        Some(match label {
+            "Edit" | "Write" | "MultiEdit" | "NotebookEdit" => K::Edit,
+            _ if label != self.tool => K::Command,
+            _ => K::Tool,
+        })
+    }
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -199,6 +214,8 @@ pub(crate) struct ApprovalNotice {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub request_at: Option<u64>,
     pub tool: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<crate::ipc::PromptKind>,
     pub runtime: crate::session::Runtime,
     pub agent: SenatorName,
     pub committee: CommitteeId,

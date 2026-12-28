@@ -38,7 +38,16 @@ When an agent connects or takes office, its committee stream can trigger an in-p
 
 ## Terminal status during attach
 
-When your terminal answers the OSC 7501 query, interactive attach follows session changes through the daemon or requests session listings over the selected machine’s existing connection. Status reports go only to the local terminal. They contain the state, an optional reason category, the runtime identifier and the attach label. The terminal may store or sync them. Senate includes no commands, questions, approval details or transcript text. `senate watch` sends one status for all listed sessions with a count of what waits for you.
+When your terminal answers the OSC 7501 query, interactive attach follows session changes through the daemon or requests session listings over the selected machine’s existing connection. Status reports go only to the local terminal. They contain the state, an optional reason category, the runtime identifier and the attach label. While a session waits for you, they also contain a general message such as “Wants to run a command”. `senate watch` sends a status for each listed session with its committee and name, and one for itself with a count of what waits for you. The terminal may store or sync all of this.
+
+By default, Senate includes no commands, questions, approval details or transcript text. To have the message name the command or tool a session asks about, set this in `senate.toml`:
+
+```toml
+[ui]
+status_commands = true
+```
+
+Commands can contain passwords or tokens. The terminal then receives them too. The setting applies to the machine on which you run `senate attach` or `senate watch`.
 
 Interactive attach to a session on this machine also sends your terminal the session's folder and this machine's name (`OSC 7`), and your own folder on detach.
 

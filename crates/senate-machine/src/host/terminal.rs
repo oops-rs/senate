@@ -893,6 +893,9 @@ where
     let (controls, mut control) = tokio::sync::mpsc::channel::<Vec<u8>>(4);
     let mut record = status::Record::default();
     let heard = tokio::sync::Notify::new();
+    let wording = crate::Paths::from_env()
+        .map(|paths| status::Wording::load(&paths.config()))
+        .unwrap_or_default();
     let moved = std::sync::atomic::AtomicBool::new(false);
     let folder = async {
         if let Some(dir) = source.folder().await {
@@ -1128,7 +1131,7 @@ where
         }
     };
     let result = tokio::select! {
-        () = source.follow(detected, updates, &heard, label) => unreachable!(),
+        () = source.follow(detected, updates, &heard, label, wording) => unreachable!(),
         () = folder => unreachable!(),
         result = to_host => result,
         result = to_screen => result,

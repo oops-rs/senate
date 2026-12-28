@@ -1124,7 +1124,8 @@ async fn exercise_prompt(
                 &worker,
                 123,
                 format!("{sid}:acp-1-{seq}"),
-                Some("Edit".into())
+                Some("Edit".into()),
+                None,
             ));
             state.notices[0].seq = Some(if seq == 3 { notice } else { Seq(seq + 100) });
             true

@@ -3,8 +3,9 @@ use crate::host::{
     dnd::{DropTo, LocalDrop, RemoteDrop},
     view::relist::Events,
 };
-use crate::ipc::{self, AttentionTier as Tier, Request};
+use crate::ipc::{self, AttentionTier as Tier, PromptKind, Request};
 use base64::{Engine, engine::general_purpose::STANDARD};
+use senate_core::Locale;
 use std::{
     path::{Path, PathBuf},
     time::Duration,
@@ -24,28 +25,101 @@ fn supports(caps: &str, key: &str, value: &str) -> bool {
         .is_none_or(|(_, list)| list.split(',').any(|v| v == value))
 }
 
-/// The report of `state` for a terminal that answered `caps`; `None` when
-/// it does not take that state.
-pub(in crate::host) fn report(
-    caps: &str,
-    state: &str,
-    kind: Option<&str>,
-    app: &str,
-    title: &str,
-) -> Option<String> {
-    if !supports(caps, "states", state) {
-        return None;
+/// One record of the protocol.
+#[derive(Default)]
+pub(in crate::host) struct Report<'a> {
+    /// Which record; none is the terminal's own.
+    pub id: Option<&'a str>,
+    pub state: &'a str,
+    pub kind: Option<&'a str>,
+    pub app: Option<&'a str>,
+    pub message: Option<&'a str>,
+    pub title: &'a str,
+}
+
+impl Report<'_> {
+    /// For a terminal that answered `caps`; `None` when it does not take
+    /// that state.
+    pub fn encode(&self, caps: &str) -> Option<String> {
+        if !supports(caps, "states", self.state) {
+            return None;
+        }
+        // A control character would make the terminal drop the whole report.
+        let text = |key: &str, text: &str| {
+            let text: String = text.chars().filter(|c| !c.is_control()).collect();
+            let text = text[..text.floor_char_boundary(192)].trim();
+            if text.is_empty() {
+                String::new()
+            } else {
+                format!(":{key}={}", STANDARD.encode(text))
+            }
+        };
+        let plain = |key: &str, value: Option<&str>| {
+            value.map_or_else(String::new, |value| format!(":{key}={value}"))
+        };
+        Some(format!(
+            "\x1b]7501;state={}{}{}{}{}{}\x1b\\",
+            self.state,
+            plain("id", self.id),
+            plain(
+                "kind",
+                self.kind.filter(|kind| supports(caps, "kinds", kind))
+            ),
+            plain("app", self.app),
+            text("msg", self.message.unwrap_or_default()),
+            text("title", self.title),
+        ))
     }
-    let kind = kind
-        .filter(|kind| supports(caps, "kinds", kind))
-        .map(|kind| format!(":kind={kind}"))
-        .unwrap_or_default();
-    // A control character would make the terminal drop the whole report.
-    let title: String = title.chars().filter(|c| !c.is_control()).collect();
-    let title = STANDARD.encode(&title[..title.floor_char_boundary(192)]);
-    Some(format!(
-        "\x1b]7501;state={state}{kind}:app={app}:title={title}\x1b\\"
-    ))
+}
+
+/// How a report words what a session waits for.
+#[derive(Clone, Copy, Default)]
+pub(in crate::host) struct Wording {
+    pub locale: Locale,
+    /// `[ui] status_commands`: name the command or tool too.
+    pub commands: bool,
+}
+
+impl Wording {
+    pub fn load(config: &Path) -> Self {
+        Self {
+            locale: crate::config::BridgeConfig::locale_at(config),
+            commands: crate::config::load_ui_config(config).status_commands,
+        }
+    }
+
+    /// One line for a session at `prompt`. A terminal may keep it or send it
+    /// on, so `asked` is in it only where the person chose that.
+    pub fn permission(self, kind: Option<PromptKind>, asked: Option<&str>) -> String {
+        let l = self.locale;
+        let general = match kind {
+            Some(PromptKind::Command) => l.pick("请求运行命令", "Wants to run a command"),
+            Some(PromptKind::Edit) => l.pick("请求修改文件", "Wants to change files"),
+            Some(PromptKind::Tool) => l.pick("请求使用工具", "Wants to use a tool"),
+            None => l.pick("请求许可", "Asks for permission"),
+        };
+        match asked.filter(|asked| self.commands && !asked.trim().is_empty()) {
+            Some(asked) => {
+                let asked = crate::host_approval::tool_label(asked);
+                l.pick(format!("{general}：{asked}"), format!("{general}: {asked}"))
+            }
+            None => general.to_owned(),
+        }
+    }
+
+    pub fn question(self) -> String {
+        self.locale
+            .pick("终端里有一个问题等待回答", "Has a question in its terminal")
+            .to_owned()
+    }
+
+    pub fn prompt(self, prompt: &ipc::HostedPrompt) -> String {
+        if prompt.screen {
+            self.question()
+        } else {
+            self.permission(prompt.kind, prompt.tool.as_deref())
+        }
+    }
 }
 
 #[derive(Default)]
@@ -117,12 +191,13 @@ pub(super) enum Source<'a> {
     Scratch(PathBuf),
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 struct Sample {
     app: &'static str,
     tier: Tier,
     since: Option<i64>,
     kind: Option<&'static str>,
+    message: Option<String>,
 }
 
 const LIMIT: Duration = Duration::from_secs(3);
@@ -157,7 +232,7 @@ impl Source<'_> {
         }
     }
 
-    async fn sample(&self) -> Option<Sample> {
+    async fn sample(&self, wording: Wording) -> Option<Sample> {
         if let Self::Remote(RemoteDrop {
             to: DropTo::Paired(client),
             session_id,
@@ -174,6 +249,7 @@ impl Source<'_> {
                 tier: row.attention_tier?,
                 since: row.attention_since,
                 kind: None,
+                message: None,
             });
         }
         let socket = self.socket()?;
@@ -192,6 +268,7 @@ impl Source<'_> {
                     Self::Scratch(_) => false,
                 }
         })?;
+        let mut message = row.prompt.as_ref().map(|prompt| wording.prompt(prompt));
         let mut kind = row
             .prompt
             .map(|p| if p.screen { "question" } else { "permission" });
@@ -203,23 +280,24 @@ impl Source<'_> {
                 ipc::request(socket, &Request::Approvals, LIMIT, LIMIT)
                     .await
                     .ok()?;
-            kind = Some(
-                if approvals
-                    .approvals
-                    .iter()
-                    .any(|a| a.session_id == row.session_id)
-                {
-                    "permission"
-                } else {
-                    "question"
-                },
-            );
+            let asked = approvals
+                .approvals
+                .iter()
+                .find(|a| a.session_id == row.session_id);
+            (kind, message) = match asked {
+                Some(asked) => (
+                    Some("permission"),
+                    Some(wording.permission(Some(asked.kind.into()), Some(&asked.summary))),
+                ),
+                None => (Some("question"), Some(wording.question())),
+            };
         }
         Some(Sample {
             app: row.runtime.as_str(),
             tier: row.attention_tier,
             since: row.attention_since,
             kind,
+            message,
         })
     }
 
@@ -231,6 +309,7 @@ impl Source<'_> {
         tx: watch::Sender<Option<String>>,
         input: &Notify,
         label: &str,
+        wording: Wording,
     ) {
         let Ok(caps) = support.await else {
             return std::future::pending().await;
@@ -241,19 +320,20 @@ impl Source<'_> {
         let events = self.socket().map(|path| Events::follow(path.to_owned()));
         let mut state = State::default();
         loop {
-            let sample = tokio::time::timeout(LIMIT, self.sample())
+            let sample = tokio::time::timeout(LIMIT, self.sample(wording))
                 .await
                 .ok()
                 .flatten();
             // Replace even a pending report if the state becomes unknown
             // while the screen is partway through a control string.
-            tx.send_replace(sample.and_then(|s| state.report(s, &caps, label)));
+            tx.send_replace(sample.as_ref().and_then(|s| state.report(s, &caps, label)));
             // Activity inferred from recent output can expire without a push.
-            let period = if events.is_some() && sample.is_some_and(|s| s.tier != Tier::Working) {
-                5
-            } else {
-                2
-            };
+            let period =
+                if events.is_some() && sample.as_ref().is_some_and(|s| s.tier != Tier::Working) {
+                    5
+                } else {
+                    2
+                };
             let earliest = tokio::time::Instant::now() + Duration::from_secs(1);
             let wake = async {
                 if let Some(events) = &events {
@@ -266,7 +346,7 @@ impl Source<'_> {
             let seen = async {
                 loop {
                     input.notified().await;
-                    if let Some(sample) = sample.filter(|_| state.seen()) {
+                    if let Some(sample) = sample.as_ref().filter(|_| state.seen()) {
                         tx.send_replace(state.report(sample, &caps, label));
                     }
                 }
@@ -299,7 +379,7 @@ impl State {
         seen
     }
 
-    fn report(&mut self, s: Sample, caps: &str, label: &str) -> Option<String> {
+    fn report(&mut self, s: &Sample, caps: &str, label: &str) -> Option<String> {
         let state = match s.tier {
             _ if s.kind.is_some() || s.tier == Tier::NeedsYou => "blocked",
             Tier::Working => {
@@ -337,7 +417,16 @@ impl State {
         } else {
             s.app
         };
-        report(caps, state, s.kind, app, label)
+        Report {
+            state,
+            kind: s.kind,
+            app: Some(app),
+            // What was asked is over once it is not waited for.
+            message: s.message.as_deref().filter(|_| state == "blocked"),
+            title: label,
+            ..Report::default()
+        }
+        .encode(caps)
     }
 }
 
@@ -435,6 +524,7 @@ mod tests {
             app: "claude",
             since: Some(1),
             kind: None,
+            message: None,
         }
     }
 
@@ -444,7 +534,7 @@ mod tests {
         let mut record = Record::default();
         let mut send = |s| {
             record
-                .update(state.report(s, "", "a:\u{85}b\n"))
+                .update(state.report(&s, "", "a:\u{85}b\n"))
                 .map(|b| String::from_utf8_lossy(b).into_owned())
         };
         assert_eq!(
@@ -473,13 +563,58 @@ mod tests {
         );
     }
 
+    /// The terminal may keep what it is told, so a command is in it only
+    /// where the person asked for that.
+    #[test]
+    fn the_message_names_a_command_only_when_that_is_switched_on() {
+        let prompt = |kind, tool: &str, screen| ipc::HostedPrompt {
+            notice_id: None,
+            tool: Some(tool.into()),
+            kind,
+            since: chrono::Utc::now(),
+            screen,
+        };
+        let secret = "curl -H 'Authorization: token'";
+        let asks = [
+            (Some(PromptKind::Command), "Wants to run a command"),
+            (Some(PromptKind::Edit), "Wants to change files"),
+            (Some(PromptKind::Tool), "Wants to use a tool"),
+            (None, "Asks for permission"),
+        ];
+        for (kind, words) in asks {
+            let mut wording = Wording {
+                locale: Locale::En,
+                commands: false,
+            };
+            assert_eq!(wording.prompt(&prompt(kind, secret, false)), words);
+            wording.commands = true;
+            assert_eq!(
+                wording.prompt(&prompt(kind, secret, false)),
+                format!("{words}: {secret}")
+            );
+            assert!(!wording.prompt(&prompt(kind, secret, true)).contains(secret));
+        }
+
+        let mut s = Sample {
+            kind: Some("permission"),
+            message: Some("Wants to run a command".into()),
+            ..sample(Tier::NeedsYou)
+        };
+        let message = format!(":msg={}", STANDARD.encode("Wants to run a command"));
+        let mut state = State::default();
+        assert!(state.report(&s, "", "").unwrap().contains(&message));
+        s.kind = None;
+        s.tier = Tier::Working;
+        assert!(!state.report(&s, "", "").unwrap().contains(":msg="));
+    }
+
     /// A terminal drops a "done" once the person has seen it. The program
     /// must be named again, or the terminal shows `senate` in its place.
     #[test]
     fn a_seen_completion_is_followed_by_idle_until_the_next_one() {
         for finished in [Tier::DoneUnread, Tier::Idle] {
             let mut state = State::default();
-            let says = |state: &mut State, s| state.report(s, "", "").unwrap();
+            let says = |state: &mut State, s| state.report(&s, "", "").unwrap();
             assert!(!state.seen(), "nothing reported yet");
             assert!(says(&mut state, sample(Tier::Working)).contains("state=working:"));
             // Typing during a turn does not hide its completion.
@@ -489,7 +624,7 @@ mod tests {
             assert!(!state.seen(), "reported once");
             for tier in [Tier::DoneUnread, Tier::Idle] {
                 let idle = says(&mut state, sample(tier));
-                assert!(idle.contains("state=idle:app=claude-code:"), "{idle}");
+                assert!(idle.contains("state=idle:app=claude-code"), "{idle}");
             }
             // The next turn's completion is new, also when no listing
             // showed the session working.
@@ -512,23 +647,23 @@ mod tests {
                 kind: Some("permission"),
                 ..sample(tier)
             };
-            assert!(state.report(s, ":states=idle,working", "").is_none());
+            assert!(state.report(&s, ":states=idle,working", "").is_none());
             assert!(
                 state
-                    .report(s, ":states=blocked:kinds=question", "")
+                    .report(&s, ":states=blocked:kinds=question", "")
                     .unwrap()
                     .contains("state=blocked:app=")
             );
             assert!(
                 state
-                    .report(s, "", "")
+                    .report(&s, "", "")
                     .unwrap()
                     .contains("state=blocked:kind=permission:")
             );
             s.kind = Some("question");
             assert!(
                 state
-                    .report(s, "", "")
+                    .report(&s, "", "")
                     .unwrap()
                     .contains("state=blocked:kind=question:")
             );

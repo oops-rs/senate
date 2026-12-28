@@ -1,18 +1,37 @@
 //! What the grid says to the terminal around it, which shows it even in a
 //! background tab: a title with how many things wait on the person, and the
-//! program status (`OSC 7501`) of the sessions together, where the terminal
-//! asks for that.
+//! program status (`OSC 7501`), where the terminal takes that. Each session
+//! has a record of its own. The grid's says whether anything works, and
+//! whether something other than a session waits on the person.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
+use std::hash::{DefaultHasher, Hash as _, Hasher as _};
 
 use super::brief::Need;
-use super::{Mode, State, Viewer};
+use super::{Approval, Mode, Session, State, Viewer};
 use crate::host::terminal::status;
 use crate::host::title;
 use crate::ipc::AttentionTier;
 
+/// How many sessions are reported. A terminal keeps a limited number.
+const SESSIONS: usize = 64;
+
+/// What was last said of a session.
+struct Said {
+    report: String,
+    /// The completion that "done" stood for.
+    done: Option<Option<i64>>,
+}
+
 #[derive(Default)]
 pub(super) struct Outer {
+    wording: status::Wording,
+    /// By record ID.
+    sessions: BTreeMap<String, Said>,
+    /// Completions the person has seen, and those from before the first
+    /// report: they are no news.
+    seen: BTreeMap<String, Option<i64>>,
+    listed: bool,
     /// Holds what the terminal answered to [`status::ASK`], if it did.
     replies: status::Replies,
     /// The start of an answer that may be a key instead, passed on as one.
@@ -22,6 +41,13 @@ pub(super) struct Outer {
 }
 
 impl Outer {
+    pub(super) fn new(wording: status::Wording) -> Self {
+        Self {
+            wording,
+            ..Self::default()
+        }
+    }
+
     /// Sent before anything else is asked, so that its answer comes first.
     pub(super) const ASK: &[u8] = status::ASK;
 
@@ -42,6 +68,19 @@ impl Outer {
         keys
     }
 
+    /// The person typed. A terminal then drops every "done", so those
+    /// sessions have to be reported again. Whether there are any.
+    pub(super) fn attended(&mut self) -> bool {
+        let mut any = false;
+        for (id, said) in &mut self.sessions {
+            if let Some(since) = said.done.take() {
+                self.seen.insert(id.clone(), since);
+                any = true;
+            }
+        }
+        any
+    }
+
     /// Save the terminal's title before the first [`Self::changes`].
     pub(super) fn open(&mut self, viewer: &Viewer) -> Vec<u8> {
         self.title = viewer.outer_title(viewer.waiting());
@@ -57,15 +96,103 @@ impl Outer {
             out.push_str(&title::change(&title));
             self.title = title;
         }
-        if let Some(caps) = &self.replies.caps
-            && let Some(state) = viewer.outer_state(waiting)
-            && let Some(report) = status::report(caps, state, None, "senate", &self.title)
+        let Some(caps) = self.replies.caps.clone() else {
+            return out;
+        };
+        if let Some(state) = viewer.outer_state()
+            && let Some(report) = (status::Report {
+                state,
+                app: Some("senate"),
+                title: &self.title,
+                ..status::Report::default()
+            })
+            .encode(&caps)
             && self.report.as_ref() != Some(&report)
         {
             out.push_str(&report);
             self.report = Some(report);
         }
+        if viewer.mode != Mode::One {
+            self.sessions(viewer, &caps, &mut out);
+        }
         out
+    }
+
+    fn sessions(&mut self, viewer: &Viewer, caps: &str, out: &mut String) {
+        let mut wording = self.wording;
+        wording.locale = viewer.locale;
+        let mut listed = BTreeSet::new();
+        for session in viewer.reported_sessions() {
+            let id = record_id(session);
+            let since = session.attention_since;
+            let (state, kind, message) = match session.approval.as_ref() {
+                Some(Approval::Request { summary, .. }) => (
+                    "blocked",
+                    Some("permission"),
+                    Some(wording.permission(None, Some(summary))),
+                ),
+                Some(Approval::Hosted(prompt)) => (
+                    "blocked",
+                    Some(if prompt.screen {
+                        "question"
+                    } else {
+                        "permission"
+                    }),
+                    Some(wording.prompt(prompt)),
+                ),
+                None => match session.attention_tier {
+                    AttentionTier::NeedsYou => {
+                        ("blocked", Some("question"), Some(wording.question()))
+                    }
+                    _ if session.works() => ("working", None, None),
+                    AttentionTier::DoneUnread => {
+                        if !self.listed {
+                            self.seen.insert(id.clone(), since);
+                        }
+                        if self.seen.get(&id) == Some(&since) {
+                            ("idle", None, None)
+                        } else {
+                            ("done", None, None)
+                        }
+                    }
+                    _ => ("idle", None, None),
+                },
+            };
+            if state == "working" {
+                self.seen.remove(&id);
+            }
+            // No `app`: a terminal may show the first it finds as the tab's.
+            let report = status::Report {
+                id: Some(&id),
+                state,
+                kind,
+                message: message.as_deref(),
+                title: &format!("{}::{}", session.committee, session.alias),
+                ..status::Report::default()
+            };
+            let Some(report) = report.encode(caps) else {
+                continue;
+            };
+            let done = (state == "done").then_some(since);
+            if self
+                .sessions
+                .get(&id)
+                .is_none_or(|said| said.report != report)
+            {
+                out.push_str(&report);
+                self.sessions.insert(id.clone(), Said { report, done });
+            }
+            listed.insert(id);
+        }
+        self.listed = true;
+        self.sessions.retain(|id, _| {
+            let stays = listed.contains(id);
+            if !stays {
+                out.push_str(&format!("\x1b]7501;state=clear:id={id}\x1b\\"));
+            }
+            stays
+        });
+        self.seen.retain(|id, _| listed.contains(id));
     }
 
     /// A paint may have been lost: say all of it again.
@@ -73,6 +200,9 @@ impl Outer {
         self.title.clear();
         if let Some(report) = &mut self.report {
             report.clear();
+        }
+        for said in self.sessions.values_mut() {
+            said.report.clear();
         }
     }
 
@@ -85,10 +215,43 @@ impl Outer {
     }
 }
 
+/// A record ID takes few characters, and a session's key has others.
+fn record_id(session: &Session) -> String {
+    let mut hasher = DefaultHasher::new();
+    session.key.hash(&mut hasher);
+    format!("session/{:016x}", hasher.finish())
+}
+
+impl Session {
+    fn works(&self) -> bool {
+        self.state == State::Working || self.attention_tier == AttentionTier::Working
+    }
+}
+
 impl Viewer {
+    /// The sessions the terminal is told of one by one.
+    fn reported_sessions(&self) -> impl Iterator<Item = &Session> {
+        self.tiles
+            .iter()
+            .map(|tile| &tile.session)
+            .filter(|s| {
+                s.state != State::Stopped
+                    && s.attention_tier != AttentionTier::Inactive
+                    && self.sidebar.includes(s)
+                    && !self.conferences.ephemeral(s)
+            })
+            .take(SESSIONS)
+    }
+
     /// How many things wait on the person: sessions at a prompt, and what
     /// the Inbox lists for them to decide or accept. News is not counted.
     fn waiting(&self) -> usize {
+        let (sessions, others) = self.waits();
+        sessions + others
+    }
+
+    /// Sessions, and other things, that wait on the person.
+    fn waits(&self) -> (usize, usize) {
         let sessions: BTreeSet<usize> = self
             .tiles
             .iter()
@@ -107,7 +270,7 @@ impl Viewer {
             .filter(|item| !matches!(item.need, Need::Prompt | Need::Unread))
             .filter(|item| item.tile.is_none_or(|tile| !sessions.contains(&tile)))
             .count();
-        sessions.len() + others
+        (sessions.len(), others)
     }
 
     fn outer_title(&self, waiting: usize) -> String {
@@ -129,24 +292,21 @@ impl Viewer {
         }
     }
 
-    /// The sessions' state together. One session alone is not listed again
-    /// while it is watched, so its state is not known.
-    fn outer_state(&self, waiting: usize) -> Option<&'static str> {
+    /// The grid's own state: what the records of the sessions do not say.
+    /// One session alone is not listed again while it is watched, so its
+    /// state is not known.
+    fn outer_state(&self) -> Option<&'static str> {
         if self.mode == Mode::One {
             return None;
         }
-        let any = |test: &dyn Fn(&super::Session) -> bool| {
-            self.tiles
-                .iter()
-                .any(|t| self.sidebar.includes(&t.session) && test(&t.session))
-        };
-        Some(if waiting > 0 {
+        Some(if self.waits().1 > 0 {
             "blocked"
-        } else if any(&|s| s.state == State::Working || s.attention_tier == AttentionTier::Working)
+        } else if self
+            .tiles
+            .iter()
+            .any(|t| self.sidebar.includes(&t.session) && t.session.works())
         {
             "working"
-        } else if any(&|s| s.attention_tier == AttentionTier::DoneUnread) {
-            "done"
         } else {
             "idle"
         })
@@ -183,26 +343,128 @@ mod tests {
             b"\x1b[22;0t\x1b]2;senate watch\x07",
             "the terminal's own title is saved first"
         );
-        assert_eq!(outer.changes(&viewer), said("idle", "senate watch"));
-        assert_eq!(outer.changes(&viewer), "", "said once");
+        let mut changes = |viewer: &Viewer| own(&outer.changes(viewer));
+        assert_eq!(changes(&viewer), said("idle", "senate watch"));
+        assert_eq!(changes(&viewer), "", "said once");
 
-        viewer.tiles[0].session.attention_tier = AttentionTier::DoneUnread;
-        assert_eq!(outer.changes(&viewer), said("done", "senate watch"));
         viewer.tiles[1].session.attention_tier = AttentionTier::Working;
-        assert_eq!(outer.changes(&viewer), said("working", "senate watch"));
+        assert_eq!(changes(&viewer), said("working", "senate watch"));
+        // The session's own record says that it waits.
         viewer.tiles[0].session.attention_tier = AttentionTier::NeedsYou;
         let one = "1 needs you · senate watch";
-        assert_eq!(
-            outer.changes(&viewer),
-            format!("\x1b]2;{one}\x07{}", said("blocked", one))
-        );
-        viewer.tiles[1].session.attention_tier = AttentionTier::NeedsYou;
-        let two = "2 need you · senate watch";
-        let both = format!("\x1b]2;{two}\x07{}", said("blocked", two));
-        assert_eq!(outer.changes(&viewer), both);
+        let first = format!("\x1b]2;{one}\x07{}", said("working", one));
+        assert_eq!(changes(&viewer), first);
         outer.forget();
-        assert_eq!(outer.changes(&viewer), both);
+        assert_eq!(own(&outer.changes(&viewer)), first);
         assert_eq!(outer.close(), b"\x1b[23;0t\x1b]7501;state=clear\x1b\\");
+    }
+
+    /// `changes` without the records of the sessions.
+    fn own(changes: &str) -> String {
+        let records = changes.split_inclusive("\x1b\\");
+        records.filter(|r| !r.contains(":id=")).collect()
+    }
+
+    /// The records of the sessions in `changes`: state, kind, message, title.
+    fn records(changes: &str) -> Vec<String> {
+        let records = changes.split_inclusive("\x1b\\");
+        records
+            .filter(|r| r.contains(":id=session/"))
+            .map(|r| {
+                let body = r
+                    .trim_start_matches("\x1b]7501;")
+                    .trim_end_matches("\x1b\\");
+                assert!(!body.contains("app="), "{body}");
+                let words = body.split(':').filter_map(|pair| {
+                    let (key, value) = pair.split_once('=')?;
+                    match key {
+                        "id" => None,
+                        "msg" | "title" => {
+                            Some(String::from_utf8(STANDARD.decode(value).unwrap()).unwrap())
+                        }
+                        _ => Some(value.to_owned()),
+                    }
+                });
+                words.collect::<Vec<_>>().join(" | ")
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn each_session_has_its_own_record() {
+        let mut viewer = Viewer::new(Mode::Grid, None);
+        viewer.locale = senate_core::Locale::En;
+        let session = |alias: &str, tier| Session {
+            committee: "refund".into(),
+            attention_tier: tier,
+            attention_since: Some(1),
+            ..viewer_session(alias)
+        };
+        let done = AttentionTier::DoneUnread;
+        viewer.list(vec![
+            session("north", AttentionTier::Working),
+            session("south", done),
+        ]);
+        let mut outer = Outer::default();
+        outer.answered(b"\x1b]7501;?\x07");
+        outer.open(&viewer);
+        // What was done before the grid opened is no news.
+        assert_eq!(
+            records(&outer.changes(&viewer)),
+            ["working | refund::north", "idle | refund::south"]
+        );
+        assert!(outer.changes(&viewer).is_empty(), "said once");
+
+        viewer.tiles[0].session.attention_tier = done;
+        assert_eq!(
+            records(&outer.changes(&viewer)),
+            ["done | refund::north"],
+            "only what changed"
+        );
+        // The terminal drops a "done" at the next key.
+        assert!(outer.attended());
+        assert!(!outer.attended());
+        assert_eq!(records(&outer.changes(&viewer)), ["idle | refund::north"]);
+        viewer.tiles[0].session.attention_since = Some(2);
+        assert_eq!(records(&outer.changes(&viewer)), ["done | refund::north"]);
+        assert!(outer.attended(), "the next completion is news again");
+
+        // No command unless it is switched on.
+        let command = "curl -H 'Authorization: token'";
+        viewer.tiles[0].session.approval = Some(Approval::Hosted(crate::ipc::HostedPrompt {
+            notice_id: None,
+            tool: Some(command.into()),
+            kind: Some(crate::ipc::PromptKind::Command),
+            since: chrono::Utc::now(),
+            screen: false,
+        }));
+        viewer.tiles[1].session.approval = Some(Approval::Request {
+            id: "1".into(),
+            summary: command.into(),
+        });
+        let asks = "blocked | permission |";
+        assert_eq!(
+            records(&outer.changes(&viewer)),
+            [
+                format!("{asks} Wants to run a command | refund::north"),
+                format!("{asks} Asks for permission | refund::south"),
+            ]
+        );
+        outer.wording.commands = true;
+        assert_eq!(
+            records(&outer.changes(&viewer)),
+            [
+                format!("{asks} Wants to run a command: {command} | refund::north"),
+                format!("{asks} Asks for permission: {command} | refund::south"),
+            ]
+        );
+
+        // One that is gone is taken back, and no other.
+        viewer.list(vec![session("north", AttentionTier::Idle)]);
+        assert_eq!(
+            records(&outer.changes(&viewer)),
+            ["idle | refund::north", "clear"]
+        );
     }
 
     #[test]

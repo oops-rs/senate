@@ -1902,6 +1902,7 @@ pub fn hosted_sessions() -> SessionsReply {
     lead.prompt = Some(HostedPrompt {
         notice_id: None,
         tool: Some("cargo publish".into()),
+        kind: None,
         since: Utc::now() - chrono::Duration::minutes(3),
         screen: false,
     });

@@ -7,7 +7,7 @@ use crate::host_approval::{
     ApprovalNotice, ClaudeCandidate, CloseCause, CodexApprovalOutcome, CodexApprovalSignal,
     HostApprovalState, OpenClaude, PromptDecision, observed_at, tool_label,
 };
-use crate::ipc::{ClaudeApprovalSignal, HostedPrompt};
+use crate::ipc::{ClaudeApprovalSignal, HostedPrompt, PromptKind};
 use senate_core::StatusState;
 use tokio::sync::mpsc;
 
@@ -151,6 +151,7 @@ impl Shared {
                             .sole_claude()
                             .filter(|c| c.at <= at)
                             .map(|pending| pending.at);
+                        let kind = candidate.and_then(ClaudeCandidate::kind);
                         let (prompt, tool) = candidate.map_or_else(
                             || ("claude:unspecified".into(), None),
                             |candidate| {
@@ -159,7 +160,7 @@ impl Shared {
                         );
                         let opened = from_current_turn
                             && at > input_at
-                            && open_notice(state, &session, at, prompt, tool);
+                            && open_notice(state, &session, at, prompt, tool, kind);
                         if opened && let Some(notice) = state.notices.last_mut() {
                             notice.request_at = request_at;
                         }
@@ -394,6 +395,7 @@ impl Shared {
                     HostedPrompt {
                         notice_id: Some(notice.id.clone()),
                         tool: notice.tool.as_deref().map(tool_label),
+                        kind: notice.kind,
                         since: now - chrono::Duration::from_std(ago).unwrap_or_default(),
                         screen: notice.screen,
                     },
@@ -484,7 +486,14 @@ impl Shared {
             let at = prompt.at.max(unattended_since);
             if at > viewer.input_at {
                 self.edit_approvals(&id, |state| {
-                    open_notice(state, &session, at, prompt.request_id, Some(prompt.tool))
+                    open_notice(
+                        state,
+                        &session,
+                        at,
+                        prompt.request_id,
+                        Some(prompt.tool),
+                        Some(prompt.kind),
+                    )
                 })?;
             }
         }
@@ -551,7 +560,9 @@ impl Shared {
                 // Quiet since before someone last typed: they saw it, and
                 // what they typed may not have reached the screen yet.
                 let at = prompt.since.max(unattended);
-                if prompt.since > viewer.input_at && open_notice(state, &session, at, key, None) {
+                if prompt.since > viewer.input_at
+                    && open_notice(state, &session, at, key, None, None)
+                {
                     if let Some(notice) = state.notices.last_mut() {
                         notice.screen = true;
                     }
@@ -663,7 +674,14 @@ impl Shared {
             // or when a remote decision arrives between two snapshots.
             self.edit_approvals(&host, |state| {
                 let key = prompt.request_id;
-                open_notice(state, &session, prompt.at, key.clone(), Some(prompt.tool));
+                open_notice(
+                    state,
+                    &session,
+                    prompt.at,
+                    key.clone(),
+                    Some(prompt.tool),
+                    Some(prompt.kind),
+                );
                 if let Some(n) = state
                     .notices
                     .iter_mut()
@@ -1043,6 +1061,7 @@ fn typing_keeps_a_relayed_codex_wait_open_for_its_native_outcome() -> anyhow::Re
         at: 100,
         request_at: None,
         tool: None,
+        kind: None,
         runtime: Runtime::Codex,
         agent: "codex-test".parse()?,
         committee: CommitteeId::new("fixture")?,
@@ -1100,6 +1119,7 @@ pub(super) fn open_notice(
     at: u64,
     prompt: String,
     tool: Option<String>,
+    kind: Option<PromptKind>,
 ) -> bool {
     let Some(committee) = session.joined_committee.as_ref() else {
         return false;
@@ -1118,6 +1138,7 @@ pub(super) fn open_notice(
         at,
         request_at: None,
         tool,
+        kind,
         runtime: session.runtime,
         agent: session.agent.clone(),
         committee: committee.clone(),

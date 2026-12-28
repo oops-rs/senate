@@ -2803,6 +2803,7 @@ fn approve_without_a_name_takes_only_the_one_waiting_prompt_and_says_so() {
         row.prompt = Some(HostedPrompt {
             notice_id: Some(shown.clone()),
             tool: Some("Bash".into()),
+            kind: None,
             since: chrono::Utc::now(),
             screen,
         });

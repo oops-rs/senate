@@ -441,6 +441,12 @@ pub struct UiConfig {
     /// Hide private committees from the sidebar in both `senate watch` (TUI)
     /// and `Senate.app` (GUI). Off unless `hide_private = true`.
     pub hide_private: bool,
+    /// Let the status sent to the terminal around `senate attach` and
+    /// `senate watch` carry the command or tool a session asks about. The
+    /// terminal may keep it or send it to other devices. Off unless
+    /// `status_commands = true`: the status then says only what kind of
+    /// permission is asked for.
+    pub status_commands: bool,
 }
 
 impl Default for UiConfig {
@@ -449,6 +455,7 @@ impl Default for UiConfig {
             secretary_peek: true,
             overlay_position: OverlayPosition::default(),
             hide_private: false,
+            status_commands: false,
         }
     }
 }

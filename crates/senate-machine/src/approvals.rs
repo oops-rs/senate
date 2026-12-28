@@ -397,6 +397,7 @@ impl Relay {
             request_id: id.clone(),
             at: observed_at(),
             tool: summary,
+            kind: approval_kind.into(),
         };
         let mut pending = lock(&self.pending);
         if !(request.current)() {
@@ -762,6 +763,7 @@ impl Relay {
                         request_id: approval.id.clone(),
                         at: observed_at(),
                         tool: tool_label(&approval.summary),
+                        kind: approval.kind.into(),
                     })
             });
             tracing::info!(id = %approval.id, summary = %approval.summary, "a Codex approval is waiting");

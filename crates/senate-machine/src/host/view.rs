@@ -2454,7 +2454,10 @@ async fn stay(
 ) -> anyhow::Result<Left> {
     let terminal = RawTerminal::open(true).await?;
     terminal.draw(b"\x1b[?2004h").await?;
-    let mut outer = outer::Outer::default();
+    let wording = crate::Paths::from_env()
+        .map(|paths| super::terminal::status::Wording::load(&paths.config()))
+        .unwrap_or_default();
+    let mut outer = outer::Outer::new(wording);
     terminal.draw(outer::Outer::ASK).await?;
     let (widths, typed) = Widths::measure(&terminal).await;
     let typed = outer.answered(&typed);
@@ -2617,7 +2620,11 @@ async fn stay(
                 Ok((n > 0).then(|| input[..n].to_vec()))
             } => {
                 let Some(bytes) = n? else {break Left::Quit;};
-                pending.extend(outer.answered(&bytes));
+                let typed = outer.answered(&bytes);
+                if !typed.is_empty() && outer.attended() {
+                    dirty = true;
+                }
+                pending.extend(typed);
                 let (rows, cols) = terminal.window()?;
                 let previous_csi = viewer.unknown_csi;
                 let room_before = viewer.conferences.room.as_ref().map(|room| room.id.clone());

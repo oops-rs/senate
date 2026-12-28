@@ -113,6 +113,7 @@ fn fixture() -> Fixture {
     reviewer.prompt = Some(HostedPrompt {
         notice_id: None,
         tool: Some("Bash(cargo test)".into()),
+        kind: None,
         since: ts,
         screen: false,
     });
@@ -121,6 +122,7 @@ fn fixture() -> Fixture {
     trust.prompt = Some(HostedPrompt {
         notice_id: None,
         tool: Some("Trust this folder?".into()),
+        kind: None,
         since: ts,
         screen: true,
     });
