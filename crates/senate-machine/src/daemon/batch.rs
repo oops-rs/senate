@@ -29,6 +29,9 @@ pub(super) const RECONCILE_NEEDED: &str = "reconcile_needed";
 /// The queue's reason for an approved action dispatch whose TTL expired before handover.
 pub(super) const ACTION_DISPATCH_EXPIRED: &str = "action_dispatch_expired";
 /// The queue's reason for a collaborator request whose seat grant expired or was revoked.
+/// A request put to a chair was accepted, refused or lapsed before the chair
+/// was told of it.
+const HANDOFF_SETTLED: &str = "handoff_settled";
 pub(super) const SEAT_GRANT_REFUSED: &str = "seat_grant_revalidation_refused";
 /// The queue's reason for a secretary-proxy execution request whose proxy expired or was revoked.
 pub(super) const EXECUTION_PROXY_REVOKED: &str = "execution_proxy_revoked";
@@ -156,11 +159,14 @@ impl Shared {
 
     /// Whether `event` is a root `Kind::Request` that has no separate
     /// server-verified execution envelope and was not written by this
-    /// machine's own human person.
+    /// machine's own human person. One the server put to a committee's chair
+    /// ([`senate_core::Handoff`]) is not such a request: it authorizes
+    /// nothing, and the chair has to hear of it to accept or refuse.
     pub(super) fn is_non_own_person_seat_request(&self, event: &Event) -> bool {
         event.kind == Kind::Request
             && event.thread.is_none()
             && !senate_core::is_dispatch(event)
+            && senate_core::Handoff::of(event).is_none()
             && senate_core::ExecutionAuthPayload::of(event).is_none()
             && senate_core::standing_order::OrderRunPayload::of(event).is_none()
             && senate_core::ActionDispatchPayload::of(event).is_none()
@@ -215,6 +221,34 @@ impl Shared {
         Ok((kept, checks))
     }
 
+    /// Whether the chair still has to hear of a request put to it: only
+    /// while it waits for the chair. The notice carries no permission to
+    /// execute, so there is no permit to check yet.
+    async fn recheck_handoff(&self, item: &QueueItem) -> Result<Recheck, StoreError> {
+        let event = &item.event;
+        let found = match self.api.handoffs(&event.committee, &[event.seq]).await {
+            Ok(found) => found,
+            Err(error) => {
+                tracing::warn!(%error, committee = %event.committee, seq = %event.seq, "could not check whether a request still waits for the chair, holding delivery");
+                self.batch_recheck_due(Instant::now() + BATCH_RECHECK);
+                return Ok(Recheck::Unchecked);
+            }
+        };
+        if found.iter().any(|(root, view)| {
+            *root == event.seq
+                && view.chair == item.agent
+                && view.accepted.is_none()
+                && view.lapsed.is_none()
+        }) {
+            return Ok(Recheck::Deliver);
+        }
+        self.cancel_batch(
+            item,
+            HANDOFF_SETTLED,
+            "the request no longer waits for this chair",
+        )
+    }
+
     /// Re-verify non-batch execution authority right before handover (push or
     /// hook, including right after waking from hibernation).
     async fn recheck_delivery_authorization(
@@ -224,6 +258,9 @@ impl Shared {
     ) -> Result<Recheck, StoreError> {
         let event = &item.event;
 
+        if senate_core::Handoff::of(event).is_some() {
+            return self.recheck_handoff(item).await;
+        }
         if senate_core::delegation::grant_id(event).is_some() {
             // Subscribe before asking. A streamed revocation between this
             // lookup and the final push/hook claim invalidates that claim.

@@ -614,8 +614,9 @@ Joint can go directly to the receiving appointed chair. Other requests
 between committees go to the Speaker. An appointed secretary can ask a
 chair it manages directly. The request carries no permission to execute.
 
-Check `senate inbox`, `senate thread` or `senate status` for delivery and
-acceptance. Use the receiving committee's thread number to accept with
+The receiving chair's session is told of the request and wakes for it if
+hibernated. Check `senate inbox`, `senate thread` or `senate status` for
+delivery and acceptance. Use the receiving committee's thread number to accept with
 `chair(action="accept", seq=12)` or `senate chair accept 12`. To decline, use
 `chair(action="refuse", seq=12, reason="No capacity")` or
 `senate chair refuse 12 "No capacity"`. An ordinary answer keeps the

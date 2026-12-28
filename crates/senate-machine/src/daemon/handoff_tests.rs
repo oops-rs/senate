@@ -102,6 +102,64 @@ async fn received(s: &Shared) -> Seq {
     inbox.handoffs[0].0
 }
 
+/// The chair hears of a request put to it, with no permission to execute, and
+/// only while the request waits. Without the server's mark a request from an
+/// agent still needs a grant.
+#[tokio::test]
+async fn a_direct_request_is_announced_to_the_chair_while_it_waits() {
+    let dir = tempfile::tempdir().unwrap();
+    let (server, front) = rig(dir.path(), Arc::new(senate_log::MemoryStore::new())).await;
+    chairs(&front, dir.path()).await;
+    cover(&server, vec![here(), there()]).await;
+    let s = front.primary();
+    let chair = seat("next");
+    let session = s.store.session("next").unwrap().unwrap();
+    let hear = async |event: &Event| {
+        s.store.enqueue(&chair, event).unwrap();
+        let heard = s
+            .hook_context(&session, HookEvent::UserPromptSubmit, false, None, None, 0)
+            .await;
+        let item = s.store.item(&chair, &there(), event.seq).unwrap().unwrap();
+        (heard, item.status)
+    };
+
+    s.on_send(&caller("lead"), ask("first")).await.unwrap();
+    let root = received(s).await;
+    let first = s.fetch_event(&there(), root).await.unwrap();
+    let (heard, status) = hear(&first).await;
+    let (text, delivered) = heard.unwrap();
+    let text = text.unwrap();
+    assert_eq!(delivered, 1);
+    assert_eq!(status, ItemStatus::Delivered);
+    assert!(text.contains("please check"), "{text}");
+    assert!(text.contains("No permission to execute"), "{text}");
+    assert!(
+        text.contains(&format!("chair(action=\"accept\", seq={root})")),
+        "{text}"
+    );
+    s.on_chair_handoff(&caller("next"), root, None)
+        .await
+        .unwrap();
+
+    let mut unmarked = first.clone();
+    unmarked.meta.remove(senate_core::meta::HANDOFF);
+    assert!(s.is_non_own_person_seat_request(&unmarked));
+
+    // The secretary both rest on is gone before the chair hears of this one.
+    s.on_send(&caller("lead"), ask("second")).await.unwrap();
+    let root = received(s).await;
+    let second = s.fetch_event(&there(), root).await.unwrap();
+    cover(&server, vec![here()]).await;
+    let (heard, status) = hear(&second).await;
+    let text = heard.unwrap().0.unwrap_or_default();
+    assert!(!text.contains("please check"), "{text}");
+    assert_eq!(status, ItemStatus::Cancelled);
+    assert_eq!(
+        s.store.local_deliveries(&second).unwrap()[0].via.as_deref(),
+        Some("handoff_settled")
+    );
+}
+
 #[tokio::test]
 async fn handoff_restart_and_repeated_accept() {
     let dir = tempfile::tempdir().unwrap();
