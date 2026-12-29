@@ -214,7 +214,7 @@ impl Shared {
             .check_launch(restored.runtime)
             .map_err(IpcError::bad_request)?;
         if let Some(tree) = self.store.managed_worktree(sid).map_err(internal)? {
-            tree.verify(self.locale)
+            tree.verify_place(self.locale)
                 .map_err(|e| IpcError::bad_request(e.to_string()))?;
         }
         let needs_person = self

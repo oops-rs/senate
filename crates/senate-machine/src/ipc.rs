@@ -1088,11 +1088,17 @@ pub struct HostHealth {
     pub started_by: String,
     pub outdated: bool,
     pub daemon_unverified: bool,
+    /// Started in a macOS login that has ended: it lost DNS, launchd and its
+    /// place with Senate, and only a restart helps. `outdated` is set too.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub login_ended: bool,
 }
 
 impl HostHealth {
     pub fn notice(&self) -> String {
-        if self.outdated {
+        if self.login_ended {
+            "needs restart: the macOS login it started in has ended".to_owned()
+        } else if self.outdated {
             format!(
                 "needs restart to be protected (started by {})",
                 self.started_by

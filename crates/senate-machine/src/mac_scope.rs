@@ -278,6 +278,33 @@ fn coalition(pid: i32, version: Option<u32>) -> std::io::Result<u64> {
     Ok(ids[0])
 }
 
+/// The login (audit) session of this process. Every login gets a new one.
+pub(crate) fn login_session() -> Option<i32> {
+    /// `auditinfo_addr_t` of `bsm/audit.h`.
+    #[repr(C)]
+    struct AuditInfo {
+        user: u32,
+        mask: [u32; 2],
+        terminal: [u32; 6],
+        session: i32,
+        flags: u64,
+    }
+    unsafe extern "C" {
+        fn getaudit_addr(info: *mut AuditInfo, size: libc::c_int) -> libc::c_int;
+    }
+    let mut info = AuditInfo {
+        user: 0,
+        mask: [0; 2],
+        terminal: [0; 6],
+        session: 0,
+        flags: 0,
+    };
+    let size = libc::c_int::try_from(size_of::<AuditInfo>()).ok()?;
+    // SAFETY: `info` is a writable record of `size` bytes for the call.
+    let read = unsafe { getaudit_addr(&raw mut info, size) };
+    (read == 0 && info.session > 0).then_some(info.session)
+}
+
 fn bsd_info(pid: i32) -> std::io::Result<libc::proc_bsdinfo> {
     // Plain integers and byte arrays, valid when zeroed; the kernel fills in
     // at most the size it is given.

@@ -45,6 +45,8 @@ use chrono::Utc;
 /// How often a pause looks for the checkpoint it asked for.
 const PAUSE_POLL: Duration = Duration::from_millis(100);
 const NOTE_TIMEOUT: Duration = Duration::from_secs(4);
+/// How long an unforced restart lets the turn its own note started finish.
+const RESTART_SETTLE: Duration = Duration::from_secs(30);
 
 impl Shared {
     /// `senate session stop <senator>` ([`Request::Pause`]).
@@ -111,6 +113,11 @@ impl Shared {
             .session_for_host(&target.host_id)
             .map_err(internal)?
             .ok_or_else(|| IpcError::bad_request("The terminal host is no longer registered"))?;
+        // What would keep it from coming back is found before it is stopped.
+        if let Some(tree) = self.store.managed_worktree(&session_id).map_err(internal)? {
+            tree.verify_place(self.locale)
+                .map_err(|e| IpcError::bad_request(e.to_string()))?;
+        }
         if !force {
             self.check_restart_idle(&target).await?;
         }
@@ -214,12 +221,25 @@ impl Shared {
             None
         };
         let waited_secs = asked.elapsed().as_secs();
+        let checkpoint_missing = checkpoint.is_none();
         let snapshot = match checkpoint {
             Some(_) => None,
             None => self.stop_snapshot(primary).await,
         };
         let checkpoint = checkpoint.or(snapshot);
         if restart && !force {
+            // The note itself may have started a turn: let that one finish.
+            let settled = Instant::now() + RESTART_SETTLE;
+            while checkpoint_missing
+                && Instant::now() < settled
+                && self
+                    .store
+                    .session(&target.session_id)
+                    .map_err(internal)?
+                    .is_some_and(|session| self.session_working(&session))
+            {
+                tokio::time::sleep(PAUSE_POLL).await;
+            }
             self.check_restart_idle(target).await?;
         }
         // Recorded before the stop, so the bridge's leave says paused.

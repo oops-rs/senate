@@ -973,7 +973,16 @@ impl Shared {
         // Stopped on purpose: presence goes at once, not after the grace.
         self.depart_explicitly((target.senator.clone(), target.committee.clone()));
         drop(binding);
-        let recorded = host::control::wait_stopped(stop).await?;
+        let mut recorded = host::control::wait_stopped(stop).await?;
+        if !recorded {
+            // The host is gone but could not report its end, as after the
+            // login it started in ended. Record the end here instead.
+            recorded = self
+                .end_session(&session.session_id, Some(&target.host_id))
+                .await
+                .and_then(|_| self.store.session(&session.session_id).map_err(internal))
+                .is_ok_and(|s| s.is_some_and(|s| s.state == SessionState::Ended));
+        }
         Ok((session.session_id, recorded))
     }
 
@@ -1009,7 +1018,7 @@ impl Shared {
             .managed_worktree(&session.session_id)
             .map_err(internal)?;
         if let Some(tree) = &managed {
-            tree.verify(self.locale)
+            tree.verify_place(self.locale)
                 .map_err(|e| IpcError::bad_request(e.to_string()))?;
             session.cwd = tree.path.clone();
         }

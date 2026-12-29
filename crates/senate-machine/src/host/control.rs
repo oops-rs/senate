@@ -326,23 +326,11 @@ pub(super) async fn next_stop(
         }
         // Recheck in the host after the daemon's Codex round trip. A
         // viewer can have attached or typed since the original preflight.
-        if request.idle_only {
-            let busy = {
-                let v = Viewer::lock(viewer);
-                v.activity.attached || v.draft.pending() || v.activity.draft
-            };
-            if busy
-                || prompt_on_screen(tty)
-                || tty.screen.program().is_some_and(|p| {
-                    matches!(
-                        p.state,
-                        super::evidence::Program::Working | super::evidence::Program::Blocked
-                    )
-                })
-            {
-                let _ = stream.write_u8(ATTENDED).await;
-                continue;
-            }
+        if request.idle_only
+            && let Some(code) = idle_refusal(viewer, tty, observed_at())
+        {
+            let _ = stream.write_u8(code).await;
+            continue;
         }
         if let Err(error) =
             Store::accept_host_stop(&paths.state_db(), host, &request.unconfirmed_audit)
@@ -505,6 +493,27 @@ fn holds_the_line(draft: &input::Draft, activity: &ViewerActivity, now: u64) -> 
         && !activity.attended(now)
         && now.saturating_sub(activity.input_at) >= VIEWER_IDLE_NS;
     !abandoned
+}
+
+/// Why an unforced stop must leave this terminal alone, as its reply code.
+fn idle_refusal(viewer: &Mutex<Viewer>, tty: &Tty, now: u64) -> Option<u8> {
+    {
+        let v = Viewer::lock(viewer);
+        if v.activity.attached {
+            return Some(ATTENDED);
+        }
+        if holds_the_line(&v.draft, &v.activity, now) {
+            return Some(DRAFT_PENDING);
+        }
+    }
+    if prompt_on_screen(tty) {
+        return Some(PROMPT_SHOWN);
+    }
+    match tty.screen.program()?.state {
+        super::evidence::Program::Blocked => Some(PROMPT_SHOWN),
+        super::evidence::Program::Working => Some(TUI_BUSY),
+        _ => None,
+    }
 }
 
 async fn type_line_once(
@@ -987,6 +996,19 @@ pub(crate) async fn begin_stop(
     };
     match reply {
         Ok(ACCEPTED) => Ok(stream),
+        // A host from before the separate answers says this for all four.
+        Ok(ATTENDED) if idle_only => Err(IpcError::bad_request(
+            "a viewer is attached to this terminal, or it holds unsent text, a question or running work. Nothing was stopped. Look with senate attach, or use --force",
+        )),
+        Ok(DRAFT_PENDING) => Err(IpcError::bad_request(
+            "text typed into this terminal was never sent. Nothing was stopped. Use --force to stop it and lose that text",
+        )),
+        Ok(PROMPT_SHOWN) => Err(IpcError::bad_request(
+            "a question waits for an answer in this terminal. Nothing was stopped. Answer it with senate attach, or use --force",
+        )),
+        Ok(TUI_BUSY) => Err(IpcError::bad_request(
+            "the agent is working. Nothing was stopped. Try again when it is done, or use --force to interrupt it",
+        )),
         Ok(ATTENDED) => Err(IpcError::bad_request(
             "a viewer is attending this terminal. Ask them to detach or have the operator run senate session stop --force",
         )),
@@ -1358,6 +1380,43 @@ mod tests {
         assert_eq!(reply(&mut client).await?, (NUDGED, None));
         let mut buf = [0; 64];
         assert!(slave.read(&mut buf).unwrap_or(0) > 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn an_unforced_stop_says_what_keeps_the_terminal() -> anyhow::Result<()> {
+        let (pty, _pts) = pty_process::open()?;
+        let (_, write) = pty.into_split();
+        let tty = Tty::new(write, Scheme::Light, 24, 80);
+        let viewer = Mutex::new(Viewer {
+            path: PathBuf::new(),
+            activity: ViewerActivity::default(),
+            dirty: false,
+            draft: input::Draft::default(),
+            answered_at: 0,
+        });
+        let now = 100 * VIEWER_IDLE_NS;
+        assert_eq!(idle_refusal(&viewer, &tty, now), None);
+        Viewer::lock(&viewer).activity.attached = true;
+        assert_eq!(idle_refusal(&viewer, &tty, now), Some(ATTENDED));
+        Viewer::lock(&viewer).activity.attached = false;
+        let mut draft = input::Draft::default();
+        draft.observe(b"half a sentence");
+        Viewer::lock(&viewer).draft = draft;
+        assert_eq!(idle_refusal(&viewer, &tty, now), Some(DRAFT_PENDING));
+        // A trace of old keys at a terminal nobody sits at holds nothing.
+        let mut lost = input::Draft::default();
+        lost.observe(b"/he\t");
+        assert!(lost.uncertain());
+        Viewer::lock(&viewer).draft = lost;
+        assert_eq!(idle_refusal(&viewer, &tty, now), None);
+        tty.screen
+            .output(b"Allow this command?\r\n\xe2\x9d\xaf 1. Yes\r\n  2. No\r\n");
+        assert_eq!(idle_refusal(&viewer, &tty, now), Some(PROMPT_SHOWN));
+        tty.screen.output(b"\x1b[2J\x1b[H> ");
+        tty.screen
+            .report_program(Some(super::super::evidence::Program::Working));
+        assert_eq!(idle_refusal(&viewer, &tty, now), Some(TUI_BUSY));
         Ok(())
     }
 

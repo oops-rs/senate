@@ -2035,6 +2035,41 @@ async fn restoring_into_a_removed_directory_is_refused_with_the_way_on() {
     fixture.h.stop().await;
 }
 
+/// A host that lost its place with the daemon, as after a macOS logout,
+/// cannot report its end. The stop still counts and the session resumes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_host_the_daemon_no_longer_knows_stops_and_resumes() {
+    use senate_bridge::ipc::StopReply;
+
+    let mut fixture = HostedClaude::launch(false).await;
+    let h = &fixture.h;
+    // The daemon authenticates the host's last request by this record.
+    let owner = fixture.terminal.with_file_name("host-process");
+    std::fs::write(&owner, "{}").unwrap();
+    let stopped: StopReply = call(
+        h,
+        &Request::Stop {
+            session: Default::default(),
+            senator: fixture.seat.senator.clone().into(),
+            cleanup_worktree: false,
+            force: true,
+        },
+    )
+    .await;
+    assert_eq!(stopped.senator, fixture.seat.senator);
+    let resumed: SpawnReply = call(
+        h,
+        &Request::Restore {
+            session: Default::default(),
+            senator: fixture.seat.senator.clone().into(),
+            model: Default::default(),
+        },
+    )
+    .await;
+    assert_eq!(resumed.session_id, stopped.session_id);
+    fixture.h.stop().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_unconfirmed_forced_stop_audits_the_ended_host() {
     use senate_bridge::ipc::StopReply;

@@ -490,7 +490,28 @@ impl ManagedWorktree {
         result
     }
 
+    /// This is still the worktree Senate made, on the branch it made for it:
+    /// what removing the two needs.
     pub(crate) fn verify(&self, locale: Locale) -> Result<()> {
+        self.verify_place(locale)?;
+        ensure!(
+            read(&self.path, &["symbolic-ref", "HEAD"])
+                .is_ok_and(|head| head == format!("refs/heads/{}", self.branch)),
+            "{}",
+            locale.pick(
+                format!("工作树已不在分支 {} 上，已保留。", self.branch),
+                format!(
+                    "The worktree is no longer on branch {}. Preserved.",
+                    self.branch
+                ),
+            )
+        );
+        Ok(())
+    }
+
+    /// This is still the worktree Senate made, whatever it has checked out:
+    /// what running a session in it needs. An agent may switch branches there.
+    pub(crate) fn verify_place(&self, locale: Locale) -> Result<()> {
         let verify = || -> Result<bool> {
             Ok(canonical(&self.path)? == self.path
                 && common_dir(&self.path)? == self.common
@@ -499,16 +520,14 @@ impl ManagedWorktree {
                 && Directory::open(&self.admin)?.read(OWNER, 65)? == self.token.as_bytes()
                 && canonical(&self.admin.join(read_admin_link(&self.admin)?))?
                     == self.path.join(".git")
-                && registered(&self.common, &self.path)?
-                && read(&self.path, &["symbolic-ref", "HEAD"])?
-                    == format!("refs/heads/{}", self.branch))
+                && registered(&self.common, &self.path)?)
         };
         ensure!(
             verify().unwrap_or(false),
             "{}",
             locale.pick(
-                "工作树登记、路径或分支已更改，已保留。",
-                "Worktree registration, path or branch changed. Preserved."
+                "工作树登记或路径已更改，已保留。",
+                "Worktree registration or path changed. Preserved."
             )
         );
         Ok(())
@@ -726,6 +745,18 @@ mod tests {
         let tree = create("review")?;
         assert_eq!(tree.base, "refs/heads/main");
         assert!(tree.removable(false, Locale::En).is_ok());
+        // An agent may switch branches: the session still runs there, but
+        // Senate no longer removes the worktree and its branch, forced or not.
+        for switch in [
+            vec!["switch", "-c", "exp/other"],
+            vec!["switch", "--detach"],
+        ] {
+            git(&tree.path, &switch)?;
+            tree.verify_place(Locale::En)?;
+            let error = tree.removable(true, Locale::En).unwrap_err().to_string();
+            assert!(error.contains("no longer on branch feat/review"), "{error}");
+        }
+        git(&tree.path, &["switch", "feat/review"])?;
         std::fs::write(tree.path.join("draft"), "unfinished")?;
         assert!(tree.remove(false, Locale::En).is_err());
         assert_eq!(

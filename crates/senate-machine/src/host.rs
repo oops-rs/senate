@@ -592,15 +592,44 @@ pub(crate) fn protocol_version(paths: &Paths, id: &EventId) -> Option<u32> {
     read_protocol(paths, id).map(|protocol| protocol.version)
 }
 
+/// The login session this process runs in, where the system has such a thing.
+fn own_login() -> Option<i32> {
+    #[cfg(target_os = "macos")]
+    return crate::mac_scope::login_session();
+    #[cfg(not(target_os = "macos"))]
+    None
+}
+
+/// Whether host `id` was started in a login that has ended since. The daemon
+/// starts hosts in its own login and stops with it, so it notes that login
+/// beside a host the first time it sees the host.
+pub(crate) fn login_ended(paths: &Paths, id: &EventId) -> bool {
+    let Some(own) = own_login() else {
+        return false;
+    };
+    let file = directory(paths, id).join("login");
+    match read_metadata(file.clone()) {
+        Ok(noted) => noted.trim().parse::<i32>().is_ok_and(|login| login != own),
+        Err(_) => {
+            if let Err(error) = std::fs::write(&file, own.to_string()) {
+                tracing::debug!(%error, %id, "noting a terminal host's login");
+            }
+            false
+        }
+    }
+}
+
 pub(crate) fn health(paths: &Paths, id: &EventId) -> Option<ipc::HostHealth> {
     if let Some(protocol) = read_protocol(paths, id) {
-        let outdated = protocol.version < HOST_PROTOCOL;
+        let login_ended = login_ended(paths, id);
+        let outdated = protocol.version < HOST_PROTOCOL || login_ended;
         let daemon_unverified =
             protocol.daemon.pid != std::process::id() || !protocol.daemon.live();
         return (outdated || daemon_unverified).then_some(ipc::HostHealth {
             started_by: protocol.started_by,
             outdated,
             daemon_unverified,
+            login_ended,
         });
     }
     let dir = directory(paths, id);
@@ -609,6 +638,7 @@ pub(crate) fn health(paths: &Paths, id: &EventId) -> Option<ipc::HostHealth> {
             started_by: "an unrecorded host version".into(),
             outdated: true,
             daemon_unverified: false,
+            login_ended: false,
         }
     })
 }
@@ -2873,6 +2903,16 @@ mod tests {
         let owner = DaemonIdentity::capture(std::process::id())?;
         write_protocol(&paths, &id, &owner.process)?;
         assert!(health(&paths, &id).is_none());
+        // The login is noted at first sight; a later one says restart.
+        #[cfg(target_os = "macos")]
+        {
+            let own = std::fs::read_to_string(host.join("login"))?.parse::<i32>()?;
+            assert_eq!(Some(own), own_login());
+            std::fs::write(host.join("login"), (own + 1).to_string())?;
+            let stranded = health(&paths, &id).unwrap();
+            assert!(stranded.login_ended && stranded.outdated);
+            assert!(stranded.notice().contains("login"), "{}", stranded.notice());
+        }
         Ok(())
     }
 

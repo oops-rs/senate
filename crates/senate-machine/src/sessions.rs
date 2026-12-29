@@ -213,10 +213,14 @@ pub fn render_with_ids(
                 row.started_at
                     .map_or_else(|| "-".to_owned(), |at| uptime(at, now)),
                 viewer(row, locale),
-                row.delivery
-                    .activity
-                    .map_or("-", |activity| activity.label(locale))
-                    .to_owned(),
+                if row.is_running() && row.host_health.as_ref().is_some_and(|h| h.login_ended) {
+                    locale.pick("需要重启", "restart needed").to_owned()
+                } else {
+                    row.delivery
+                        .activity
+                        .map_or("-", |activity| activity.label(locale))
+                        .to_owned()
+                },
                 waiting(&row.delivery, now),
                 row.dir.display().to_string(),
             ]
@@ -663,6 +667,7 @@ pub(crate) mod tests {
                 started_by: "0.12.3".into(),
                 outdated: true,
                 daemon_unverified: false,
+                login_ended: false,
             }))
         };
         let mut rows = Vec::new();
@@ -828,8 +833,16 @@ pub(crate) mod tests {
         let mut idle = row("codex-1", Some("review"), HostState::Running);
         idle.delivery.activity = Some(SessionActivity::Idle);
         let stopped = row("codex-2", Some("old"), HostState::Stopped);
+        let mut stranded = row("agy-2", Some("cut-off"), HostState::Running);
+        stranded.delivery.activity = Some(SessionActivity::Idle);
+        stranded.host_health = Some(Box::new(crate::ipc::HostHealth {
+            started_by: "0.48.4".into(),
+            outdated: true,
+            daemon_unverified: false,
+            login_ended: true,
+        }));
         let reply = SessionsReply {
-            rows: vec![stuck, busy, idle, stopped],
+            rows: vec![stuck, busy, idle, stopped, stranded],
             local_rows: Vec::new(),
             orphans: Vec::new(),
             a2a_secretaries: Vec::new(),
@@ -862,6 +875,7 @@ pub(crate) mod tests {
         let line = |name: &str| *lines.iter().find(|l| l.starts_with(name)).unwrap();
         assert_eq!(cell(line("triage"), activity, waiting), "not responding");
         assert_eq!(cell(line("triage"), waiting, dir), "2 · 6m");
+        assert_eq!(cell(line("cut-off"), activity, waiting), "restart needed");
         assert_eq!(cell(line("builder"), activity, waiting), "active");
         assert_eq!(cell(line("builder"), waiting, dir), "1 · 20s");
         assert_eq!(cell(line("review"), activity, waiting), "idle");

@@ -1518,6 +1518,25 @@ impl Shared {
         session_id: &str,
         host_id: Option<&EventId>,
     ) -> Result<serde_json::Value, IpcError> {
+        // The hook waits for this reply. The checkpoint does not keep it.
+        if let Some(session) = self.end_session(session_id, host_id).await? {
+            let shared = self.clone();
+            tokio::spawn(async move {
+                shared
+                    .auto_checkpoint(&session, CheckpointTrigger::SessionEnd)
+                    .await;
+            });
+        }
+        Ok(serde_json::json!({}))
+    }
+
+    /// Record that a session ended. The session, when this call ended it and
+    /// its last state is worth a checkpoint.
+    pub(super) async fn end_session(
+        &self,
+        session_id: &str,
+        host_id: Option<&EventId>,
+    ) -> Result<Option<Session>, IpcError> {
         let began = Instant::now();
         let _binding = self.session_bindings.write().await;
         // The wire ID is only a hint. Even a fallback must still belong
@@ -1531,7 +1550,7 @@ impl Shared {
         if self.hosts.unpublished(session_id)
             || host_id.is_some_and(|id| registered.as_ref() != Some(id))
         {
-            return Ok(serde_json::json!({}));
+            return Ok(None);
         }
         let paths = Paths::new(&self.home);
         if let Some(id) = host_id
@@ -1542,7 +1561,7 @@ impl Shared {
                 .clear_session_host(session_id, id)
                 .map_err(internal)?;
             self.publish(WatchEvent::Sessions);
-            return Ok(serde_json::json!({}));
+            return Ok(None);
         }
         if host_id.is_none()
             && let Some(id) = &registered
@@ -1551,14 +1570,14 @@ impl Shared {
             crate::host::clear_shared_codex_thread(&paths, id).map_err(IpcError::internal)?;
             self.on_host_hook_processed(id, began);
             self.publish(WatchEvent::Sessions);
-            return Ok(serde_json::json!({}));
+            return Ok(None);
         }
         // set_session_state releases interrupted deliveries even on a
         // no-op UPDATE. Skip it entirely for a duplicate end.
         let Some(session) = self.store.session(session_id).map_err(internal)? else {
             // An unregistered session can still have a hook cached for join.
             lock(&self.unmanaged_hooks).forget(session_id);
-            return Ok(serde_json::json!({}));
+            return Ok(None);
         };
         if session.state == SessionState::Ended
             || (host_id.is_some() && !session.is_live())
@@ -1567,7 +1586,7 @@ impl Shared {
                 .set_session_state(session_id, SessionState::Ended)
                 .map_err(internal)?
         {
-            return Ok(serde_json::json!({}));
+            return Ok(None);
         }
         lock(&self.unmanaged_hooks).forget(session_id);
         if Runtime::Acp.native_id(session_id).is_some() {
@@ -1588,18 +1607,9 @@ impl Shared {
         }
         self.committees_changed.notify_one();
         self.work.notify_one();
-        // The hook waits for this reply. The checkpoint does not keep it.
-        if session.committee().is_some()
-            && (registered.is_none() || session.joined_committee.is_some())
-        {
-            let shared = self.clone();
-            tokio::spawn(async move {
-                shared
-                    .auto_checkpoint(&session, CheckpointTrigger::SessionEnd)
-                    .await;
-            });
-        }
-        Ok(serde_json::json!({}))
+        let checkpoint = session.committee().is_some()
+            && (registered.is_none() || session.joined_committee.is_some());
+        Ok(checkpoint.then_some(session))
     }
 
     // Approval to execute a personal request never includes Git handoff.
