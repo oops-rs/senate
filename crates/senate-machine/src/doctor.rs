@@ -265,7 +265,43 @@ pub fn security_checks(paths: &Paths, l: Locale) -> Vec<Check> {
             ),
         )
     };
+    #[cfg(target_os = "macos")]
+    if let Some(problem) = hosted_record_check(
+        crate::mac_scope::recorded_here(paths.home()),
+        crate::ipc::senate_agent_env(|name| std::env::var_os(name)),
+        l,
+    ) {
+        return vec![check, problem];
+    }
     vec![check]
+}
+
+/// What is wrong with the record of the coalitions agents run in, seen from
+/// where the doctor runs: `here` is whether it names this very place.
+#[cfg(target_os = "macos")]
+fn hosted_record_check(here: anyhow::Result<bool>, agent: bool, l: Locale) -> Option<Check> {
+    const ID: &str = "security.hosted_record";
+    match here {
+        Err(error) => Some(Check::fail(
+            ID,
+            l.pick(
+                format!("无法读取 agent 会话的记录，本人操作会被拒绝：{error}"),
+                format!(
+                    "the record of agent sessions cannot be read, so requests as the person are refused: {error}"
+                ),
+            ),
+            None::<String>,
+        )),
+        Ok(true) if !agent => Some(Check::warn(
+            ID,
+            l.pick(
+                "Senate 把这里当作 agent 会话，会拒绝本人操作。如果这是你自己的终端，请重启这台 Mac",
+                "Senate takes this place for an agent's session and refuses requests as the person here. If it is your own terminal, restart this Mac",
+            ),
+            None::<String>,
+        )),
+        Ok(_) => None,
+    }
 }
 
 // ---- the service -----------------------------------------------------------

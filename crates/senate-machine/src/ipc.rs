@@ -5535,7 +5535,7 @@ const SENATE_AGENT_ENV: [&str; 3] = [
 
 /// Whether `var` names one of [`SENATE_AGENT_ENV`] as set.
 #[cfg(any(target_os = "macos", test))]
-fn senate_agent_env(var: impl Fn(&str) -> Option<std::ffi::OsString>) -> bool {
+pub(crate) fn senate_agent_env(var: impl Fn(&str) -> Option<std::ffi::OsString>) -> bool {
     SENATE_AGENT_ENV
         .iter()
         .any(|name| var(name).is_some_and(|value| !value.is_empty()))
