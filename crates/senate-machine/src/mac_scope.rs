@@ -8,6 +8,7 @@ use std::ptr::NonNull;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use anyhow::Context as _;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -252,6 +253,108 @@ fn coalition(pid: i32, version: Option<u32>) -> std::io::Result<u64> {
     Ok(ids[0])
 }
 
+/// When `pid` started, in seconds and microseconds; an exec keeps it.
+fn started(pid: i32) -> std::io::Result<(u64, u64)> {
+    // Plain integers and byte arrays, valid when zeroed; the kernel fills in
+    // at most the size it is given.
+    let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+    let size = std::mem::size_of_val(&info) as i32;
+    let read =
+        unsafe { libc::proc_pidinfo(pid, libc::PROC_PIDTBSDINFO, 0, (&raw mut info).cast(), size) };
+    if read != size {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok((info.pbi_start_tvsec, info.pbi_start_tvusec))
+}
+
+fn all_pids() -> std::io::Result<Vec<i32>> {
+    let mut pids = vec![0_i32; 4096];
+    loop {
+        let size =
+            i32::try_from(std::mem::size_of_val(pids.as_slice())).map_err(std::io::Error::other)?;
+        // The kernel writes at most `size` bytes and returns how many PIDs.
+        let count = unsafe { libc::proc_listallpids(pids.as_mut_ptr().cast(), size) };
+        let count = usize::try_from(count)
+            .ok()
+            .filter(|count| *count > 0)
+            .ok_or_else(std::io::Error::last_os_error)?;
+        if count < pids.len() {
+            pids.truncate(count);
+            return Ok(pids);
+        }
+        pids.resize(pids.len() * 2, 0);
+    }
+}
+
+/// A process older than `pid` in its resource coalition. launchd gives every
+/// job a new coalition with the job's own process as its first member, so one
+/// older than it means that `pid` was started from something else: a terminal,
+/// an SSH login, another job. A member that cannot be read counts as older.
+fn elder(pid: i32) -> std::io::Result<Option<i32>> {
+    let own = coalition(pid, None)?;
+    let born = started(pid)?;
+    let shares = |other: i32| coalition(other, None).is_ok_and(|theirs| theirs == own);
+    Ok(all_pids()?.into_iter().find(|&other| {
+        other > 0
+            && other != pid
+            && shares(other)
+            && match started(other) {
+                Ok(theirs) => theirs < born,
+                // It may just have ended.
+                Err(_) => shares(other),
+            }
+    }))
+}
+
+/// Refuse unless launchd started this process as a job of its own: it is the
+/// first of its resource coalition, and only launchd makes coalitions. PID 1
+/// as the parent does not tell: whatever outlives its parent has it. Neither
+/// does the XPC listener, which is handed out for any name and only later told
+/// that the name is not this process's, nor `launch_activate_socket`, which
+/// answers `ESRCH` to a job without sockets as well.
+fn require_launchd_job() -> anyhow::Result<()> {
+    anyhow::ensure!(
+        std::os::unix::process::parent_id() == 1,
+        "the daemon must run as a launchd job"
+    );
+    if let Some(other) = elder(i32::try_from(std::process::id())?)? {
+        anyhow::bail!(
+            "the daemon was started outside launchd: it shares its resource coalition with an \
+             older process (pid {other}); stop it and run `senate setup service install`"
+        );
+    }
+    Ok(())
+}
+
+/// The coalitions this boot's daemons ran in, from the record at `path`.
+fn recorded(path: &Path, boot: &str) -> anyhow::Result<HashSet<u64>> {
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(HashSet::new()),
+        Err(error) => return Err(error.into()),
+    };
+    // Which sessions are agents' is not known without it: never start over.
+    let (prior, hosted): (String, HashSet<u64>) =
+        serde_json::from_slice(&bytes).with_context(|| {
+            format!(
+                "{} is damaged; restart this Mac, then delete that file and restart the service",
+                path.display()
+            )
+        })?;
+    Ok(if prior == boot {
+        hosted
+    } else {
+        HashSet::new()
+    })
+}
+
+/// Whether the record under `home` names the coalition this process runs in,
+/// or why it cannot be read. For the doctor: nothing is granted on it.
+pub(crate) fn recorded_here(home: &Path) -> anyhow::Result<bool> {
+    let own = coalition(i32::try_from(std::process::id())?, None)?;
+    Ok(recorded(&home.join("host-coalitions.json"), &boot_id()?)?.contains(&own))
+}
+
 /// Whether the sender of `audit` runs in a hosted session's resource
 /// coalition: this daemon's own, or one this boot's scope recorded. Fails
 /// closed: an unreadable coalition or record counts as hosted. A
@@ -310,33 +413,21 @@ impl Scope {
     }
 
     /// A launchd job has a separate kernel resource coalition. The managed
-    /// profile uses that coalition for its direct host processes.
+    /// profile uses that coalition for its direct host processes. It is
+    /// recorded only once it is known to be such a job's and the listener is
+    /// open, and before the caller can host an agent: on any error there is
+    /// no scope, and nothing is hosted without one.
     pub(crate) fn start(home: &Path) -> anyhow::Result<(Arc<Self>, macos::Listener)> {
         use std::io::Write;
-        anyhow::ensure!(
-            std::os::unix::process::parent_id() == 1,
-            "the daemon must run as a launchd job"
-        );
+        require_launchd_job()?;
         let boot = boot_id()?;
         let path = home.join("host-coalitions.json");
-        let mut hosted = match std::fs::read(&path) {
-            Ok(bytes) => {
-                let (prior_boot, prior): (String, HashSet<u64>) = serde_json::from_slice(&bytes)?;
-                if prior_boot == boot {
-                    prior
-                } else {
-                    HashSet::new()
-                }
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => HashSet::new(),
-            Err(error) => return Err(error.into()),
-        };
+        let mut hosted = recorded(&path, &boot)?;
         hosted.insert(coalition(i32::try_from(std::process::id())?, None)?);
         let mut pending = tempfile::NamedTempFile::new_in(home)?;
         serde_json::to_writer(&mut pending, &(boot, &hosted))?;
         pending.flush()?;
         pending.as_file().sync_all()?;
-        pending.persist(&path).map_err(|error| error.error)?;
 
         let name = CString::new(service(home))?;
         let scope = Arc::new(Self {
@@ -358,9 +449,13 @@ impl Scope {
             )
         };
         let listener = NonNull::new(listener)
+            .map(macos::Listener)
             .ok_or_else(|| anyhow::anyhow!("cannot open the person scope service"))?;
+        // Until this lands the listener already refuses this coalition, from
+        // memory. If it cannot, the listener is dropped with the error.
+        pending.persist(&path).map_err(|error| error.error)?;
         tracing::debug!(service = %service(home), "registered macOS scope listener");
-        Ok((scope, macos::Listener(listener)))
+        Ok((scope, listener))
     }
 
     fn issue(
@@ -783,6 +878,82 @@ mod tests {
                 "{identifier}: {judged:?}"
             );
         }
+    }
+
+    /// The body of the orphan the next test leaves behind; alone, nothing.
+    #[test]
+    fn orphan_starts_a_scope() {
+        let Some(home) = std::env::var_os("SENATE_TEST_ORPHAN_HOME").map(PathBuf::from) else {
+            return;
+        };
+        while std::os::unix::process::parent_id() != 1 {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let own = i32::try_from(std::process::id()).unwrap();
+        let shared = elder(own).map(|other| other.is_some());
+        let started = Scope::start(&home).map(drop);
+        std::fs::write(home.join("pending"), format!("{shared:?} {started:?}")).unwrap();
+        std::fs::rename(home.join("pending"), home.join("result")).unwrap();
+    }
+
+    /// A daemon whose parent has exited has PID 1 as its parent and still
+    /// runs in the coalition of the terminal it came from. Recording that
+    /// would refuse the person in their own terminal until the next boot.
+    #[test]
+    fn an_orphan_outside_launchd_gets_no_scope_and_records_nothing() {
+        let record = serde_json::to_vec(&(boot_id().unwrap(), [42_u64])).unwrap();
+        for before in [None, Some(record)] {
+            let home = tempfile::tempdir().unwrap();
+            let path = home.path().join("host-coalitions.json");
+            if let Some(record) = &before {
+                std::fs::write(&path, record).unwrap();
+            }
+            let left = std::process::Command::new("/bin/sh")
+                .args(["-c", "\"$0\" --exact \"$1\" >/dev/null 2>&1 &"])
+                .arg(std::env::current_exe().unwrap())
+                .arg("mac_scope::tests::orphan_starts_a_scope")
+                .env("SENATE_TEST_ORPHAN_HOME", home.path())
+                .status()
+                .unwrap();
+            assert!(left.success());
+            let deadline = Instant::now() + Duration::from_secs(30);
+            let result = loop {
+                if let Ok(result) = std::fs::read_to_string(home.path().join("result")) {
+                    break result;
+                }
+                assert!(Instant::now() < deadline, "the orphan did not report");
+                std::thread::sleep(Duration::from_millis(10));
+            };
+            assert!(result.starts_with("Ok(true) Err("), "{result}");
+            assert!(result.contains("senate setup service install"), "{result}");
+            assert_eq!(std::fs::read(&path).ok(), before);
+        }
+    }
+
+    #[test]
+    fn a_child_has_an_elder_in_its_coalition() {
+        let mut child = std::process::Command::new("/bin/sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        let found = elder(i32::try_from(child.id()).unwrap());
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert!(matches!(found, Ok(Some(_))), "{found:?}");
+    }
+
+    #[test]
+    fn a_damaged_coalition_record_is_never_replaced_and_says_what_to_do() {
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path().join("host-coalitions.json");
+        assert!(recorded(&path, "now").unwrap().is_empty());
+        std::fs::write(&path, r#"["now",[1,2]]"#).unwrap();
+        assert_eq!(recorded(&path, "now").unwrap(), HashSet::from([1, 2]));
+        assert!(recorded(&path, "next").unwrap().is_empty());
+        std::fs::write(&path, r#"["now",[1"#).unwrap();
+        let error = recorded(&path, "now").unwrap_err().to_string();
+        assert!(error.contains("damaged") && error.contains("restart this Mac"));
+        assert_eq!(std::fs::read(&path).unwrap(), br#"["now",[1"#);
     }
 
     #[test]

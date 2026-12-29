@@ -537,6 +537,24 @@ fn doctor_reports_the_daemons_advisory_person_guard() {
     assert_eq!(check.found, notice);
 }
 
+#[cfg(target_os = "macos")]
+#[test]
+fn doctor_names_a_terminal_taken_for_an_agents_and_a_damaged_record() {
+    assert_eq!(hosted_record_check(Ok(false), false, EN), None);
+    assert_eq!(hosted_record_check(Ok(true), true, EN), None);
+    let taken = hosted_record_check(Ok(true), false, EN).unwrap();
+    assert_eq!(taken.status, Status::Warn);
+    assert!(taken.found.contains("restart this Mac"), "{taken:?}");
+
+    let tmp = tempfile::tempdir().unwrap();
+    let paths = Paths::new(tmp.path());
+    std::fs::write(tmp.path().join("host-coalitions.json"), "[").unwrap();
+    let checks = security_checks(&paths, EN);
+    let damaged = by_id(&checks, "security.hosted_record");
+    assert_eq!(damaged.status, Status::Fail);
+    assert!(damaged.found.contains("is damaged"), "{damaged:?}");
+}
+
 #[test]
 fn doctor_security_checks_warn_when_user_presence_auth_disabled() {
     let tmp = tempfile::tempdir().unwrap();
