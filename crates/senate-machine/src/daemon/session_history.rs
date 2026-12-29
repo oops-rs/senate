@@ -68,7 +68,7 @@ fn sources<'a>(sessions: impl IntoIterator<Item = &'a Session>) -> Sources {
 }
 
 #[derive(Clone)]
-struct Snapshot {
+pub(super) struct Snapshot {
     sources: Arc<Sources>,
     index: Option<(u64, u64)>,
     pending: Option<SessionIndexProgress>,
@@ -109,6 +109,12 @@ fn facts(sessions: &[Session]) -> Facts {
 /// not be read last time though its file has not changed since.
 const FULL_PASS_EVERY: Duration = Duration::from_secs(300);
 
+/// A session's context record is brought up to date in the background at most
+/// this often. Every update replaces the whole record on disk, and a pass
+/// runs every few seconds while an agent works. Who asks for the context has
+/// it read to the end then, so the record only has to stay close behind.
+const CONTEXT_EVERY: Duration = Duration::from_secs(60);
+
 /// What the last completed pass left behind.
 struct Walked {
     /// When a pass last read every session.
@@ -123,6 +129,8 @@ struct Status {
     last_pass: Option<Snapshot>,
     active: Option<Snapshot>,
     walked: Option<Walked>,
+    /// When each session's context record was last brought up to date.
+    context_at: BTreeMap<String, Instant>,
 }
 
 pub(super) struct Background {
@@ -144,6 +152,7 @@ impl Default for Background {
                 last_pass: None,
                 active: None,
                 walked: None,
+                context_at: BTreeMap::new(),
             }),
             wake: tokio::sync::Notify::new(),
             ready: watch::channel(0).0,
@@ -153,6 +162,11 @@ impl Default for Background {
 }
 
 impl Background {
+    #[cfg(test)]
+    pub(super) fn context_is_due(&self, id: &str) {
+        lock(&self.status).context_at.remove(id);
+    }
+
     pub(super) fn progress(&self) -> Option<SessionIndexProgress> {
         lock(&self.status).progress()
     }
@@ -273,7 +287,10 @@ pub(super) fn retain_registered(shared: &Shared, index: &mut Index) -> anyhow::R
     index.retain(&current.iter().map(|s| s.session_id.as_str()).collect())
 }
 
-fn refresh_index(shared: &Shared, shutdown: &watch::Receiver<bool>) -> anyhow::Result<Snapshot> {
+pub(super) fn refresh_index(
+    shared: &Shared,
+    shutdown: &watch::Receiver<bool>,
+) -> anyhow::Result<Snapshot> {
     let mut sessions = shared.store.all_sessions()?;
     sessions.retain(|session| !shared.hosts.unpublished(&session.session_id));
     let mut snapshot = Snapshot {
@@ -318,6 +335,7 @@ fn refresh_index(shared: &Shared, shutdown: &watch::Receiver<bool>) -> anyhow::R
     let total = sessions.len();
     {
         let mut status = lock(&shared.history_background.status);
+        status.context_at.retain(|id, _| written.contains_key(id));
         status.progress = Some(SessionIndexProgress { indexed: 0, total });
         status.active = Some(snapshot.clone());
     }
@@ -335,7 +353,11 @@ fn refresh_index(shared: &Shared, shutdown: &watch::Receiver<bool>) -> anyhow::R
         if *shutdown.borrow() {
             break;
         }
-        let mut poll_context = shared.config.context.enabled;
+        let mut poll_context = shared.config.context.enabled
+            && lock(&shared.history_background.status)
+                .context_at
+                .get(&old.session_id)
+                .is_none_or(|at| at.elapsed() >= CONTEXT_EVERY);
         const MAX_SLICES: usize = 8;
         for slice in 1..=MAX_SLICES {
             if unchanged.contains(&old.session_id) {
@@ -386,8 +408,17 @@ fn refresh_index(shared: &Shared, shutdown: &watch::Receiver<bool>) -> anyhow::R
                             .unwrap_or(Progress::Deferred);
                             poll_context = progress == Progress::Advance;
                             more |= poll_context;
-                            if progress == Progress::Deferred {
-                                written.remove(&old.session_id);
+                            match progress {
+                                // Unfinished: the next slice or pass goes on.
+                                Progress::Advance => {}
+                                Progress::Deferred => {
+                                    written.remove(&old.session_id);
+                                }
+                                Progress::Idle => {
+                                    lock(&shared.history_background.status)
+                                        .context_at
+                                        .insert(session.session_id.clone(), Instant::now());
+                                }
                             }
                         }
                         (changed, more)

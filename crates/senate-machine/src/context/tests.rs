@@ -499,6 +499,44 @@ fn committed(db: &Connection, id: &str) -> Vec<u8> {
     .unwrap()
 }
 
+/// Claude Code gives an idle session's file a new time every hour, and the
+/// reader then starts over. The record is replaced once for that, not once
+/// for every batch, and the result is the same.
+#[test]
+fn a_reread_from_the_start_writes_the_record_once() {
+    let (home, s, path) = fixture(Runtime::Codex);
+    let home = home.path();
+    let mut rows = vec![meta()];
+    rows.extend((1..=2000).map(|i| count(i * 10, i, 10, 1)));
+    append(&path, &rows);
+    let mut index = Index::open_with_context(home, true).unwrap();
+    let mut settle = || {
+        let before = index.0.total_changes();
+        for _ in 0..20 {
+            let progress =
+                store::refresh_background_slice(home, &mut index.0, &s, Default::default(), || {
+                    false
+                });
+            if progress.unwrap() == store::Progress::Idle {
+                return index.0.total_changes() - before;
+            }
+        }
+        panic!("the background never caught up");
+    };
+    assert_eq!(settle(), 1);
+    assert_eq!(settle(), 0);
+    let first = report(home, &s);
+    assert_eq!(first.requests.observed_requests, 2000);
+
+    let file = fs::OpenOptions::new().write(true).open(&path).unwrap();
+    file.set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(3600))
+        .unwrap();
+    assert_eq!(settle(), 1);
+    let again = report(home, &s);
+    assert_eq!(again.quality.discontinuities, 1);
+    assert_eq!(again.requests, first.requests);
+}
+
 #[test]
 fn private_projections_exclude_content_keys_and_cursors() {
     for runtime in [Runtime::Codex, Runtime::Claude, Runtime::Agy] {
