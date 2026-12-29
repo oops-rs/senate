@@ -966,6 +966,82 @@ mod tests {
         Ok(())
     }
 
+    /// Every update of the record replaces it whole, so a pass every few
+    /// seconds leaves it alone. Who asks still gets the present state.
+    #[tokio::test]
+    async fn the_background_updates_a_record_once_a_minute_and_a_reader_at_once()
+    -> anyhow::Result<()> {
+        use std::io::Write;
+        let home = tempfile::tempdir()?;
+        let front = Arc::new(machines::tests::test_front_with(home.path(), "studio", None).await);
+        let shared = front.primary();
+        let path = home.path().join("sessions/busy.jsonl");
+        std::fs::create_dir_all(path.parent().unwrap())?;
+        let reg = registration(home.path(), "busy");
+        std::fs::write(
+            &path,
+            "{\"type\":\"session_meta\",\"payload\":{\"id\":\"busy\"}}\n",
+        )?;
+        shared.store.register_hosted_session(
+            &reg,
+            &EventId::new(),
+            &CommitteeId::new("team")?,
+            HostedRegistration {
+                cursor: None,
+                model: &ipc::HostedModel::default(),
+                review_mode: None,
+                private_codex: false,
+                project: Default::default(),
+            },
+        )?;
+        let compact = |window: &str| {
+            let mut file = std::fs::OpenOptions::new().append(true).open(&path)?;
+            let line = serde_json::json!({"type":"compacted","payload":{"window_id":window}});
+            writeln!(file, "{line}")
+        };
+        let pass = async || -> anyhow::Result<Vec<u8>> {
+            let build = shared.clone();
+            tokio::task::spawn_blocking(move || {
+                super::super::session_history::refresh_index(
+                    &build,
+                    &tokio::sync::watch::channel(false).1,
+                )
+                .map(drop)
+            })
+            .await??;
+            Ok(crate::timeline::Index::open_read(home.path())?
+                .0
+                .query_row(
+                    "SELECT committed FROM context_observations WHERE session_id='busy'",
+                    [],
+                    |row| row.get(0),
+                )?)
+        };
+        let first = pass().await?;
+        compact("one")?;
+        assert_eq!(pass().await?, first);
+        let asked = front
+            .session_context(
+                Some(std::process::id()),
+                None,
+                Default::default(),
+                Some("busy".into()),
+                true,
+                vec![],
+            )
+            .await
+            .unwrap();
+        assert_eq!(asked.compaction.semantic_compactions, 1);
+        let read = pass().await?;
+        assert_ne!(read, first);
+        compact("two")?;
+        assert_eq!(pass().await?, read);
+        shared.history_background.context_is_due("busy");
+        compact("three")?;
+        assert_ne!(pass().await?, read);
+        Ok(())
+    }
+
     #[tokio::test]
     async fn hibernated_inspection_preserves_registration_and_forget_fences_pending_read()
     -> anyhow::Result<()> {

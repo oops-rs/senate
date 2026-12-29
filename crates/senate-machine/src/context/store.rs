@@ -26,6 +26,11 @@ use crate::{
 
 pub const ON_DEMAND_MAX_BATCHES: usize = 4;
 const BACKGROUND_MAX_BATCHES: usize = 1;
+/// A background slice reads on until it has read this much, then writes once.
+/// A write replaces the whole record, some 250 KB, and a transcript that is
+/// read again from the start has hundreds of batches. As much as one batch of
+/// the default [`Limits`] may read, so a slice stays below twice that.
+const BACKGROUND_SLICE_BYTES: u64 = 16 << 20;
 
 const SCHEMA: &str = "
     CREATE TABLE IF NOT EXISTS context_observations (
@@ -233,6 +238,7 @@ pub fn observe_session(
         session,
         options,
         cancel,
+        0,
         &mut Progress::Idle,
     )
 }
@@ -276,6 +282,7 @@ fn observe_session_in(
     session: &Session,
     options: RefreshOptions<'_>,
     cancel: impl Fn() -> bool,
+    slice_bytes: u64,
     progress: &mut Progress,
 ) -> Result<SessionContextReport> {
     let id = &session.session_id;
@@ -376,15 +383,28 @@ fn observe_session_in(
         let fresh = ContextObservationState::new(session.runtime, options.config.fingerprints);
         let empty = Cursor::default();
         let (cursor, state) = start.map_or((&empty, &fresh), |p| (&p.cursor, &p.state));
-        poll_bounded(
-            src,
-            cursor,
-            state,
-            options.limits,
-            options.max_batches,
-            &cancel,
-            options.now,
-        )
+        let poll = |cursor: &Cursor, state: &ContextObservationState| {
+            poll_bounded(
+                src,
+                cursor,
+                state,
+                options.limits,
+                options.max_batches,
+                &cancel,
+                options.now,
+            )
+        };
+        let mut outcome = poll(cursor, state)?;
+        let mut read = outcome.bytes_read;
+        while outcome.more && read < slice_bytes && !cancel() {
+            // Keep what was read. The next slice starts at this error.
+            let Ok(next) = poll(&outcome.cursor, &outcome.state) else {
+                break;
+            };
+            read = read.saturating_add(next.bytes_read);
+            outcome = next;
+        }
+        Ok(outcome)
     };
     let mut result = poll(&auth, start);
     if matches!(result, Err(Error::Reset | Error::InvalidCursor)) && !cancel() {
@@ -498,6 +518,7 @@ pub(crate) fn refresh_background_slice(
             now: Utc::now(),
         },
         cancel,
+        BACKGROUND_SLICE_BYTES,
         &mut progress,
     )?;
     Ok(progress)

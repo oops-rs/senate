@@ -106,8 +106,13 @@ existing low-priority history worker coalesces file metadata changes on its
 five-second tick, including changes to the agy WAL. It skips context reads
 for inactive or sleeping sessions. On demand, two readers can enter the
 blocking work queue. Each slice uses Agentamer's default limits of 256 records
-and a 16 MiB byte budget per batch, with one background batch or up to four
-on demand. The reader may need a complete record and merge lookahead.
+and a 16 MiB byte budget per batch, with up to four batches on demand. A
+background slice reads on until it has read 16 MiB, then writes the record
+once, because every write replaces the whole record. Once a session's record
+is up to date, the background leaves it alone for a minute. It can lag up to
+five minutes behind a session that then goes quiet. A query reads the rest
+of the transcript at that moment. The reader may need a complete record and
+merge lookahead.
 The worker yields after eight consecutive slices for a session. A busy
 database waits for a later pass. A repeated reset on an unchanged source
 preserves the prior commit and stops the immediate rescan. Disconnect and
