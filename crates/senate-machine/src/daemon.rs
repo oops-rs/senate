@@ -807,6 +807,8 @@ pub(crate) struct Shared {
     history_titles: Mutex<crate::timeline::TitleCache>,
     history_index: Arc<tokio::sync::Mutex<()>>,
     history_background: session_history::Background,
+    /// Why the last sweep could not remove an ended host's directory.
+    prune_failure: Mutex<Option<String>>,
     stats: personal_stats::Background,
     /// Each agent's latest checkpoint it wrote itself (the tool, not an
     /// automatic one) this run: when, and its seq. graceful `session stop` waits
@@ -1826,6 +1828,7 @@ impl Shared {
             history_titles: Mutex::default(),
             history_index: Arc::default(),
             history_background: session_history::Background::default(),
+            prune_failure: Mutex::default(),
             stats: personal_stats::Background::default(),
             tool_checkpoints: Mutex::new(HashMap::new()),
             companion_config: common.companion_config.clone(),
@@ -2890,9 +2893,16 @@ impl Shared {
         if let Err(e) = self.store.prune_delivery(RETENTION) {
             tracing::warn!("pruning state failed: {e}");
         }
-        if let Err(error) = crate::host::prune_abandoned(&paths, Duration::from_secs(300)) {
+        let failed = crate::host::prune_abandoned(&paths, Duration::from_secs(300))
+            .err()
+            .map(|error| error.to_string());
+        // The next sweep meets the same obstacle: say it once.
+        let mut said = lock(&self.prune_failure);
+        if let Some(error) = failed.as_ref().filter(|_| *said != failed) {
             tracing::warn!(%error, "pruning abandoned terminal hosts");
         }
+        *said = failed;
+        drop(said);
         if let Err(error) = self.log_missing_host_viewers(&paths) {
             tracing::warn!(%error, "checking activity of hosted terminal viewers");
         }

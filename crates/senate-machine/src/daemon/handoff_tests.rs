@@ -138,6 +138,41 @@ async fn an_answer_with_a_lost_receipt_is_repeated_without_a_second_one() {
     assert_eq!(answers.map(|e| e.seq).collect::<Vec<_>>(), [found.seq]);
 }
 
+/// A worker reports back to its chair in the thread it has, by role: the
+/// follow-up goes to whoever chairs now, by name.
+#[tokio::test]
+async fn a_follow_up_to_the_chair_goes_to_whoever_chairs_now() {
+    let dir = tempfile::tempdir().unwrap();
+    let (server, front) = rig(dir.path(), Arc::new(senate_log::MemoryStore::new())).await;
+    chairs(&front, dir.path()).await;
+    let s = front.primary();
+    let put = |to: Vec<Address>, thread| super::committee_ops::AskMessage {
+        to,
+        body: "which one?".into(),
+        refs: None,
+        id: None,
+        request: false,
+        thread,
+    };
+    let lead = Address::senator(&seat("lead"));
+    let worker = caller("worker");
+    let root = s.on_ask(&worker, put(vec![lead.clone()], None)).await;
+    let root = Some(root.unwrap().seq);
+    for to in [vec![Address::Chair], vec![Address::Chair, lead.clone()]] {
+        let more = s.on_ask(&worker, put(to, root)).await.unwrap();
+        let event = s.fetch_event(&here(), more.seq).await.unwrap();
+        assert_eq!(event.to, std::slice::from_ref(&lead));
+        assert_eq!(event.thread, root);
+    }
+    // The chair itself has no one to ask by that name.
+    let own = s
+        .on_ask(&caller("lead"), put(vec![Address::Chair], root))
+        .await
+        .unwrap_err();
+    assert!(own.message.contains("own agent"), "{own}");
+    server.shutdown().await.unwrap();
+}
+
 /// The chair hears of a request put to it, with no permission to execute, and
 /// only while the request waits. Without the server's mark a request from an
 /// agent still needs a grant.

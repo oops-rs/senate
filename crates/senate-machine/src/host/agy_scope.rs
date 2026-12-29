@@ -278,6 +278,15 @@ pub(super) fn cleanup(private: &Path) -> io::Result<()> {
     missing_ok(remove(&root, &id))
 }
 
+/// Remove a directory of Senate's, or leave it for what the agent put there:
+/// that is its work, and no reason to try again.
+fn unlink_if_empty(parent: &Dir, name: &str) -> io::Result<()> {
+    match parent.unlink(name, true) {
+        Err(e) if e.kind() == io::ErrorKind::DirectoryNotEmpty => Ok(()),
+        result => result,
+    }
+}
+
 fn remove(root: &Path, id: &EventId) -> io::Result<()> {
     let senate = Dir::root(root)?.open(".senate")?;
     #[cfg(unix)]
@@ -291,9 +300,9 @@ fn remove(root: &Path, id: &EventId) -> io::Result<()> {
                 agents.unlink("hooks.json", false)?;
                 agents.unlink("mcp_config.json", false)?;
             }
-            host.unlink(".agents", true)?;
+            unlink_if_empty(&host, ".agents")?;
         }
-        agy.unlink(&name, true)?;
+        unlink_if_empty(&agy, &name)?;
     }
     // Other live hosts share the runtime root and its ignore file.
     match runtime.unlink("agy", true) {
@@ -424,13 +433,33 @@ mod tests {
         let private = tmp.path().join(id.to_string());
         fs::create_dir(&private)?;
         let scope = install(tmp.path(), &private, &id, plan())?;
-        let obstacle = scope.join(".agents/unknown");
-        fs::write(&obstacle, [])?;
+        let obstacle = scope.join(".agents/hooks.json");
+        fs::remove_file(&obstacle)?;
+        fs::create_dir(&obstacle)?;
         assert!(super::super::remove_if_ended(&private).is_err());
         assert!(private.join(MARKER).exists());
-        fs::remove_file(obstacle)?;
+        fs::remove_dir(obstacle)?;
         assert!(super::super::remove_if_ended(&private)?);
         assert!(!scope.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn what_an_agent_put_in_its_scope_stays_and_ends_the_cleanup() -> anyhow::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let id = EventId::new();
+        let private = tmp.path().join(id.to_string());
+        fs::create_dir(&private)?;
+        let scope = install(tmp.path(), &private, &id, plan())?;
+        let picture = scope.join("pictures/before.png");
+        fs::create_dir(scope.join("pictures"))?;
+        fs::write(&picture, "work")?;
+        assert!(super::super::remove_if_ended(&private)?);
+        assert!(!private.exists());
+        assert_eq!(fs::read(&picture)?, b"work");
+        // Nothing of Senate's is left beside it, and git still ignores it.
+        assert!(!scope.join(".agents").exists());
+        assert!(tmp.path().join(".senate/runtime/.gitignore").exists());
         Ok(())
     }
 

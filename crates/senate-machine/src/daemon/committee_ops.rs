@@ -516,6 +516,24 @@ impl Shared {
         } = ask;
         let session = self.resolve(selector)?;
         let committee = self.bound(&session)?;
+        let mut to = to;
+        // A follow-up goes to a seat: the one that chairs now. A new question
+        // to the chair is sent by role instead (`on_send`).
+        if thread.is_some() && to.contains(&Address::Chair) {
+            let Some(chair) = self.verified_chair_info(&committee).await?.chair else {
+                return Err(IpcError::bad_request(match self.locale {
+                    Locale::Zh => {
+                        format!("{committee} 现在没有主席（chair）；请写明要问的 agent。")
+                    }
+                    Locale::En => {
+                        format!("{committee} has no chair now; name the agent to ask.")
+                    }
+                }));
+            };
+            let chair = Address::senator(&chair);
+            to.retain(|a| *a != Address::Chair && *a != chair);
+            to.push(chair);
+        }
         routing::check_ask_recipients(&to, &self.people(), self.locale)
             .map_err(IpcError::bad_request)?;
         let me = Address::senator(&session.agent);
@@ -541,7 +559,6 @@ impl Shared {
         if body.trim().is_empty() {
             return Err(IpcError::bad_request("`body` is empty"));
         }
-        let mut to = to;
         self.check_senators(&mut to, &committee).await?;
         let mut refs = refs.unwrap_or_default();
         if refs.branch.is_none() && !matches!(id, Some(ipc::MessageId::Work { .. })) {

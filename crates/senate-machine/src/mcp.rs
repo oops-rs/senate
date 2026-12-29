@@ -1687,6 +1687,73 @@ pub fn parse_ask_recipients(to: &str, locale: Locale) -> Result<Vec<Address>, St
     Ok(to)
 }
 
+/// Cut the card's display text to what a card holds, and name the fields cut.
+/// Artifacts are identifiers: one that is too long is refused, never cut.
+fn shorten(status: &mut StatusPayload) -> Vec<&'static str> {
+    use senate_core::task::{MAX_LABEL_CHARS, MAX_PHASE_CHARS, MAX_TITLE_CHARS};
+    fn cut(text: &mut String, max: usize) -> bool {
+        let long = text.chars().count() > max;
+        if long {
+            *text = text
+                .chars()
+                .take(max - 1)
+                .collect::<String>()
+                .trim_end()
+                .to_owned()
+                + "…";
+        }
+        long
+    }
+    let mut fields = Vec::new();
+    if status
+        .title
+        .as_mut()
+        .is_some_and(|t| cut(t, MAX_TITLE_CHARS))
+    {
+        fields.push("title");
+    }
+    if status
+        .phase
+        .as_mut()
+        .is_some_and(|p| cut(p, MAX_PHASE_CHARS))
+    {
+        fields.push("phase");
+    }
+    // `filter`, not `any`: every label is cut.
+    let steps = status.steps.iter_mut().flatten();
+    if steps
+        .filter_map(|s| cut(&mut s.label, MAX_LABEL_CHARS).then_some(()))
+        .count()
+        > 0
+    {
+        fields.push("step labels");
+    }
+    let links = status.links.iter_mut().flatten();
+    if links
+        .filter_map(|l| cut(&mut l.label, MAX_LABEL_CHARS).then_some(()))
+        .count()
+        > 0
+    {
+        fields.push("link labels");
+    }
+    fields
+}
+
+/// Whom a follow-up in a thread may address: as [`parse_ask_recipients`],
+/// and the committee's chair, whom the daemon knows by name.
+fn parse_follow_up_recipients(to: &str, locale: Locale) -> Result<Vec<Address>, String> {
+    let to = parse_recipients(to)?;
+    let others: Vec<_> = to
+        .iter()
+        .filter(|a| **a != Address::Chair)
+        .cloned()
+        .collect();
+    if !others.is_empty() || to.is_empty() {
+        routing::check_ask_recipients(&others, &senate_core::People::default(), locale)?;
+    }
+    Ok(to)
+}
+
 /// One address as an agent may write it (module docs): the stored form
 /// (`senator::codex`), a bracketed mention (`[senator::codex]`), or a short
 /// name: `codex` (or `@codex`) is `senator::codex`, `*` is `senator::*`.
@@ -2650,7 +2717,11 @@ impl SenateMcp {
                 }
                 Targets::Here(_) => Request::Ask {
                     session,
-                    to: parse_ask_recipients(&p.to, l)?,
+                    to: if p.thread.is_some() {
+                        parse_follow_up_recipients(&p.to, l)?
+                    } else {
+                        parse_ask_recipients(&p.to, l)?
+                    },
                     body: p.body,
                     refs,
                     id,
@@ -2737,7 +2808,7 @@ impl SenateMcp {
                     )
                     .into());
             }
-            Targets::Here(_) => parse_ask_recipients(to, l)?,
+            Targets::Here(_) => parse_follow_up_recipients(to, l)?,
         };
         let posted = self
             .append(Request::Ask {
@@ -3514,6 +3585,7 @@ impl SenateMcp {
             .transpose()?;
         status.awaiting_acceptance = p.awaiting_acceptance;
         status.withdraw = p.withdraw_escalation;
+        let shortened = shorten(&mut status);
         status.check()?;
         let state = status.state;
         if p.batch_receipt.is_some() && p.action_receipt.is_some() {
@@ -3574,6 +3646,10 @@ impl SenateMcp {
         Ok(match l {
             Locale::Zh => format!("{c} 上的 thread {thread} 现在是 {state}（seq {seq}）{again}。"),
             Locale::En => format!("Thread {thread} on {c} is now {state} (seq {seq}){again}."),
+        } + &match (shortened.join(", "), l) {
+            (fields, _) if fields.is_empty() => String::new(),
+            (fields, Locale::Zh) => format!("过长的文字已截短：{fields}。"),
+            (fields, Locale::En) => format!(" Shortened, too long for the card: {fields}."),
         })
     }
 
@@ -6680,6 +6756,43 @@ mod tests {
             assert_eq!(parse_alias_name(raw).unwrap().to_string(), shown, "{raw}");
         }
         assert!(parse_alias_name("Not A Name").is_err());
+    }
+
+    #[test]
+    fn a_follow_up_may_name_the_chair_and_nobody_else_by_role() {
+        let parse = |to| parse_follow_up_recipients(to, Locale::En);
+        assert_eq!(parse("chair").unwrap(), [Address::Chair]);
+        assert_eq!(parse("chair, bob").unwrap().len(), 2);
+        assert!(parse("speaker").is_err());
+        assert!(parse("chair, speaker").is_err());
+        assert!(parse("").is_err());
+    }
+
+    #[test]
+    fn a_long_card_text_is_cut_and_named_but_an_artifact_is_not() {
+        let mut status = StatusPayload::new(StatusState::Processing);
+        status.phase = Some("验".repeat(41));
+        status.title = Some("t".repeat(80));
+        let step = |label: String| Step {
+            id: "s".into(),
+            label,
+            done: false,
+        };
+        status.steps = Some(vec![step("a".repeat(81)), step("b".repeat(200))]);
+        assert_eq!(shorten(&mut status), ["phase", "step labels"]);
+        let phase = status.phase.as_deref().unwrap();
+        assert_eq!(phase.chars().count(), 40);
+        assert!(phase.ends_with('…'));
+        assert_eq!(status.title.as_deref().unwrap().len(), 80);
+        status.check().unwrap();
+        assert!(shorten(&mut status).is_empty());
+
+        status.artifacts = vec![senate_core::ArtifactRef {
+            label: "commit".into(),
+            value: "f".repeat(81),
+        }];
+        assert!(shorten(&mut status).is_empty());
+        assert!(status.check().is_err());
     }
 
     #[test]
