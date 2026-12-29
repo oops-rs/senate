@@ -179,16 +179,41 @@ fn is_sshd(pid: u32) -> bool {
     })
 }
 
-/// Whether an SSH login stands behind `pid`: sshd among its own ancestors,
-/// as the first process above them (a root sshd ends the user's readable
-/// chain), or as the process macOS holds responsible for it. `None` when
-/// the chain cannot be read.
+/// Whether an SSH login stands behind `pid`. In a terminal, whether sshd
+/// opened that terminal: a service that opens terminals of its own may have
+/// been started over SSH, and outlives that login. Without a terminal, sshd
+/// among its own ancestors, as the first process above them (a root sshd
+/// ends the user's readable chain), or as the process macOS holds
+/// responsible for it. `None` when the chain cannot be read.
 pub(crate) fn behind_ssh(pid: u32) -> Option<bool> {
     let ancestry = kernel_process::ancestors(pid, 64).ok()?;
-    Some(ssh_in(pid, &ancestry, responsible_for(pid)))
+    Some(ssh_in(pid, &ancestry, responsible_for(pid), is_sshd))
 }
 
-fn ssh_in(pid: u32, ancestry: &[ProcessIdentity], responsible: Option<u32>) -> bool {
+/// The process that opened the terminal `pid` runs in: the parent of the
+/// first process there. `None` without a terminal, or when that process is
+/// gone or another user's, as the root `login` of a terminal app is.
+fn terminal_opener(pid: u32) -> Option<u32> {
+    // The device of a process without a terminal.
+    const NODEV: u32 = u32::MAX;
+    let raw = i32::try_from(pid).ok()?;
+    if bsd_info(raw).ok()?.e_tdev == NODEV {
+        return None;
+    }
+    let first = rustix::process::getsid(rustix::process::Pid::from_raw(raw)).ok()?;
+    let first = u32::try_from(first.as_raw_nonzero().get()).ok()?;
+    Some(kernel_process::inspect(first).ok()?.parent_pid)
+}
+
+fn ssh_in(
+    pid: u32,
+    ancestry: &[ProcessIdentity],
+    responsible: Option<u32>,
+    is_sshd: impl Fn(u32) -> bool,
+) -> bool {
+    if let Some(opener) = terminal_opener(pid) {
+        return is_sshd(opener);
+    }
     let top = ancestry.last().map_or(pid, |process| process.pid);
     let above = kernel_process::inspect(top)
         .ok()
@@ -219,7 +244,7 @@ fn origin(pid: u32) -> Result<ProofKind, Refusal> {
         kernel_process::ancestors(pid, 64).map_err(|error| Refusal::ProcessUnreadable {
             detail: format!("the requesting process's parents could not be read: {error}"),
         })?;
-    Ok(if ssh_in(pid, &ancestry, responsible_for(pid)) {
+    Ok(if ssh_in(pid, &ancestry, responsible_for(pid), is_sshd) {
         ProofKind::RemoteOperator
     } else {
         ProofKind::Operator
@@ -253,8 +278,7 @@ fn coalition(pid: i32, version: Option<u32>) -> std::io::Result<u64> {
     Ok(ids[0])
 }
 
-/// When `pid` started, in seconds and microseconds; an exec keeps it.
-fn started(pid: i32) -> std::io::Result<(u64, u64)> {
+fn bsd_info(pid: i32) -> std::io::Result<libc::proc_bsdinfo> {
     // Plain integers and byte arrays, valid when zeroed; the kernel fills in
     // at most the size it is given.
     let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
@@ -264,6 +288,12 @@ fn started(pid: i32) -> std::io::Result<(u64, u64)> {
     if read != size {
         return Err(std::io::Error::last_os_error());
     }
+    Ok(info)
+}
+
+/// When `pid` started, in seconds and microseconds; an exec keeps it.
+fn started(pid: i32) -> std::io::Result<(u64, u64)> {
+    let info = bsd_info(pid)?;
     Ok((info.pbi_start_tvsec, info.pbi_start_tvusec))
 }
 
@@ -1052,6 +1082,53 @@ mod tests {
         let chain = kernel_process::ancestors(shell, 64).expect("readable up to login");
         assert!(chain.is_empty(), "the chain stops at the root login");
         assert_eq!(behind_ssh(shell), Some(false));
+    }
+
+    /// A terminal service that someone's SSH connection started opens its
+    /// tabs under that connection. A tab is no SSH login for it. This process
+    /// stands for the service, and its parent for sshd.
+    #[test]
+    fn a_terminal_is_behind_ssh_only_when_ssh_opened_it() {
+        struct Ended(std::process::Child);
+        impl Drop for Ended {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+        let (_pty, pts) = pty_process::blocking::open().unwrap();
+        let tab = Ended(
+            pty_process::blocking::Command::new("/bin/sleep")
+                .arg("30")
+                .spawn(pts)
+                .unwrap(),
+        );
+        // In a session of its own, so without the terminal the tests run in.
+        let mut bare = std::process::Command::new("/bin/sleep");
+        bare.arg("30");
+        // setsid is safe to call between fork and exec.
+        unsafe {
+            std::os::unix::process::CommandExt::pre_exec(&mut bare, || {
+                rustix::process::setsid()?;
+                Ok(())
+            });
+        }
+        let bare = Ended(bare.spawn().unwrap());
+        let service = std::process::id();
+        let above = std::os::unix::process::parent_id();
+        let ssh = |pid: u32, sshd: u32| {
+            let ancestry = kernel_process::ancestors(pid, 64).unwrap();
+            assert!(ancestry.iter().any(|process| process.pid == above));
+            ssh_in(pid, &ancestry, Some(above), |other| other == sshd)
+        };
+        assert_eq!(terminal_opener(tab.0.id()), Some(service));
+        assert!(!ssh(tab.0.id(), above), "SSH only started the service");
+        assert!(ssh(tab.0.id(), service), "SSH opened this terminal");
+        assert_eq!(terminal_opener(bare.0.id()), None);
+        assert!(
+            ssh(bare.0.id(), above),
+            "a command SSH runs has no terminal"
+        );
     }
 
     #[test]

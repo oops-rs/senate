@@ -95,9 +95,10 @@ Connect compatible nodes and apps or revoke unused pairings. See
 
 ## Working over SSH
 
-After SSH login, run `senate attach` on the host to use its local bridge.
-You can leave the experimental listener disabled for this workflow. SSH
-and the paired-device listener are separate. The local bridge starts first
+After SSH login to a Mac, Senate serves reads and `senate watch`. `senate
+attach` is refused there unless the host sets `user_presence_auth = false`. See
+[the person guard](person-guard.md). You can leave the experimental listener
+disabled for this workflow. SSH and the paired-device listener are separate. The local bridge starts first
 and can stop even if the remote host key is unavailable.
 
 Installing or restarting the service does not read the listener's TLS

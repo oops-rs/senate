@@ -103,7 +103,14 @@ Existing shared Codex backends remain advisory until restored to dedicated mode.
 Terminal apps start shells under the root-owned `/usr/bin/login`, and SSH
 under a root sshd. macOS withholds their process details from the user
 (EPERM), so the user's verified chain ends below them, as it does at a
-reparenting. The SSH check also looks at the process just above that chain.
+reparenting. For a caller in a terminal, the SSH check asks only whether sshd
+opened that terminal, which is whether sshd is the parent of the terminal's
+first process. A terminal service may have been started over SSH, and its tabs
+are no SSH logins. Someone logged in over SSH can open another terminal there
+and pass, as with a detached tmux: the check directs routine commands to this
+Mac and is no boundary between processes of one user. Hosted agents are refused
+before it. For a caller without a terminal, the check looks at the whole chain,
+the process just above it and the process macOS holds responsible.
 
 When the daemon refuses a proof it answers with the stage (hosted agent,
 unreadable process) and logs it at WARN. The CLI names the stage (no signing
