@@ -907,6 +907,72 @@ fn agy_follow_replaces_revised_slots_once() {
     assert_eq!(hits(&index, &f.session.session_id, "corrected").len(), 1);
 }
 
+/// SQLite reuses a WAL without shrinking it, and Windows can give two writes
+/// one time: the files then look the same though a step changed.
+#[test]
+fn an_agy_change_that_leaves_size_and_time_is_noticed() {
+    let f = Fixture::new(Runtime::Agy);
+    for i in 0..4 {
+        f.prompt(i, "tick");
+    }
+    // The next commit starts at the front of the WAL again.
+    f.db.as_ref()
+        .unwrap()
+        .query_row("PRAGMA wal_checkpoint(RESTART)", [], |_| Ok(()))
+        .unwrap();
+    let mut watch = agy::Watch::open(f.path.clone(), 0).unwrap();
+    while !watch.updates(&f.path).unwrap().is_empty() {}
+    let mut index = indexed(&f);
+    let look = || {
+        [f.path.clone(), f.path.with_extension("db-wal")].map(|path| {
+            let meta = fs::metadata(path).unwrap();
+            (meta.len(), meta.modified().unwrap())
+        })
+    };
+    let before = look();
+    f.prompt(3, "tock");
+    OpenOptions::new()
+        .write(true)
+        .open(f.path.with_extension("db-wal"))
+        .unwrap()
+        .set_modified(before[1].1)
+        .unwrap();
+    assert_eq!(look(), before, "the files must look the same");
+    let changed = watch.updates(&f.path).unwrap();
+    assert_eq!(changed.len(), 1);
+    assert_eq!(changed[0].seq, 4 * agy::SLOTS);
+    assert!(watch.updates(&f.path).unwrap().is_empty());
+    assert!(index.refresh_one(&f.session).unwrap().0);
+    assert_eq!(hits(&index, &f.session.session_id, "tock").len(), 1);
+}
+
+/// Reading a conversation nobody writes to must not make it look changed, or
+/// the history worker would read it again on every pass.
+#[test]
+fn reading_an_idle_agy_conversation_leaves_its_mark() {
+    for left_open in [true, false] {
+        let mut f = Fixture::new(Runtime::Agy);
+        f.prompt(0, "done");
+        if left_open {
+            // As after a crash: a WAL with content, and no program using it.
+            let wal = f.path.with_extension("db-wal");
+            let (db, log) = (fs::read(&f.path).unwrap(), fs::read(&wal).unwrap());
+            f.db = None;
+            fs::write(&f.path, db).unwrap();
+            fs::write(&wal, log).unwrap();
+        } else {
+            f.db = None;
+        }
+        let mut index = indexed(&f);
+        let settled = agy::commit_mark(&f.path);
+        for _ in 0..3 {
+            index.refresh_one(&f.session).unwrap();
+            assert_eq!(agy::commit_mark(&f.path), settled, "{left_open}");
+        }
+        assert_eq!(hits(&index, &f.session.session_id, "done").len(), 1);
+    }
+}
+
 #[test]
 fn agy_irrelevant_metadata_and_equivalent_status_do_not_reset() {
     let f = Fixture::new(Runtime::Agy);

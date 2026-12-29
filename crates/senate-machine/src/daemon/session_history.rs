@@ -37,6 +37,7 @@ struct SourceVersion {
     runtime: Runtime,
     file: FileVersion,
     wal: Option<FileVersion>,
+    commit: Option<[u8; 32]>,
 }
 
 type Sources = BTreeMap<String, SourceVersion>;
@@ -47,9 +48,11 @@ fn sources<'a>(sessions: impl IntoIterator<Item = &'a Session>) -> Sources {
         .filter_map(|session| {
             let path = timeline::path(session)?;
             let file = FileVersion::read(&path)?;
-            let wal = (session.runtime == Runtime::Agy)
+            let agy = session.runtime == Runtime::Agy;
+            let wal = agy
                 .then(|| FileVersion::read(&path.with_extension("db-wal")))
                 .flatten();
+            let commit = agy.then(|| timeline::agy::commit_mark(&path)).flatten();
             Some((
                 session.session_id.clone(),
                 SourceVersion {
@@ -57,6 +60,7 @@ fn sources<'a>(sessions: impl IntoIterator<Item = &'a Session>) -> Sources {
                     runtime: session.runtime,
                     file,
                     wal,
+                    commit,
                 },
             ))
         })
@@ -818,5 +822,30 @@ impl Shared {
         })
         .await
         .map_err(IpcError::internal)?
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::context::{agy_fixture, transcript_fixture};
+
+    /// The WAL of a reused size and an equal time still names a new commit.
+    #[test]
+    fn an_agy_commit_alone_makes_a_source_new() {
+        let (_home, session, path) = transcript_fixture(Runtime::Agy);
+        let db = agy_fixture::create(&path);
+        agy_fixture::user(&db, 0, 4, "tick");
+        let before = sources([&session]);
+        assert!(sources([&session]) == before);
+        agy_fixture::user(&db, 0, 4, "tock");
+        let mut after = sources([&session]);
+        let id = &session.session_id;
+        let (old, new) = (&before[id], after.get_mut(id).unwrap());
+        // Make the files look the same, whatever this platform gave them.
+        new.file.modified = old.file.modified;
+        let (old_wal, new_wal) = (old.wal.as_ref().unwrap(), new.wal.as_mut().unwrap());
+        (new_wal.size, new_wal.modified) = (old_wal.size, old_wal.modified);
+        assert!(after != before);
     }
 }

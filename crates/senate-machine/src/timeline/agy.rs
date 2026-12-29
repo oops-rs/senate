@@ -5,6 +5,7 @@
 
 use std::collections::{BTreeMap, VecDeque};
 use std::fs;
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
@@ -112,11 +113,30 @@ impl FileStamp {
     }
 }
 
-/// The database and its WAL, to skip a read when neither changed.
+/// What SQLite writes anew with each commit to a WAL database: the change
+/// count, frame count, checksum and salts in the header of its `-shm` file.
+/// Times and sizes miss a commit. A reused WAL keeps its size, and Windows
+/// can give two writes one time. `None` when there is no such file.
+pub(crate) fn commit_mark(path: &Path) -> Option<[u8; 32]> {
+    let path = path.with_extension("db-shm");
+    if !fs::symlink_metadata(&path).ok()?.is_file() {
+        return None;
+    }
+    let mut file = fs::File::open(path).ok()?;
+    file.seek(SeekFrom::Start(8)).ok()?;
+    let mut mark = [0; 32];
+    file.read_exact(&mut mark).ok()?;
+    Some(mark)
+}
+
+/// The database, its WAL and its last commit, to skip a read when none
+/// changed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 struct Stamp {
     main: FileStamp,
     wal: Option<FileStamp>,
+    #[serde(default)]
+    commit: Option<[u8; 32]>,
 }
 
 impl Stamp {
@@ -127,7 +147,11 @@ impl Stamp {
             Err(Error::Missing) => None,
             Err(error) => return Err(error),
         };
-        Ok(Self { main, wal })
+        Ok(Self {
+            main,
+            wal,
+            commit: commit_mark(path),
+        })
     }
 
     fn modified(self) -> Option<DateTime<Utc>> {
