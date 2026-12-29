@@ -102,6 +102,42 @@ async fn received(s: &Shared) -> Seq {
     inbox.handoffs[0].0
 }
 
+/// The log took an answer and the link broke before its receipt came. The
+/// daemon says that it may be there, and the same event ID finds it.
+#[tokio::test]
+async fn an_answer_with_a_lost_receipt_is_repeated_without_a_second_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(senate_log::MemoryStore::new());
+    let (server, front) = rig(dir.path(), store).await;
+    chairs(&front, dir.path()).await;
+    cover(&server, vec![here(), there()]).await;
+    let s = front.primary();
+    s.on_send(&caller("lead"), ask("abc")).await.unwrap();
+    let root = received(s).await;
+    let (id, next) = (EventId::new(), caller("next"));
+    let answer = || {
+        s.on_answer(
+            &next,
+            root,
+            "lost-after-commit: done".into(),
+            Some(id.clone()),
+            Acting::default(),
+        )
+    };
+    let lost = answer().await.unwrap_err();
+    assert!(lost.may_be_recorded, "{lost:?}");
+    assert_eq!(lost.code, codes::SERVER);
+    assert!(lost.message.contains("Check before"), "{lost}");
+    let found = answer().await.unwrap();
+    assert!(found.duplicate);
+    let thread = s
+        .on_thread(&caller("next"), None, root, false)
+        .await
+        .unwrap();
+    let answers = thread.events.iter().filter(|e| e.kind == Kind::Answer);
+    assert_eq!(answers.map(|e| e.seq).collect::<Vec<_>>(), [found.seq]);
+}
+
 /// The chair hears of a request put to it, with no permission to execute, and
 /// only while the request waits. Without the server's mark a request from an
 /// agent still needs a grant.

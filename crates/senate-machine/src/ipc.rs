@@ -3536,6 +3536,17 @@ pub fn work_unknown(l: Locale) -> &'static str {
     )
 }
 
+/// The words for [`IpcError::may_be_recorded`]. Whoever writes them says
+/// what to do next.
+pub(crate) fn may_be_recorded(detail: impl std::fmt::Display, l: Locale) -> String {
+    l.pick(
+        format!("结果未知：没有收到确认，可能已记录。请先核对再重发。原因：{detail}"),
+        format!(
+            "Outcome unknown: nothing confirmed this and it may be recorded. Check before sending it again. Cause: {detail}"
+        ),
+    )
+}
+
 pub fn decided(posted: &Posted, seq: Seq, refused: bool, l: Locale) -> String {
     if refused {
         let c = &posted.committee;
@@ -5380,6 +5391,10 @@ pub struct IpcError {
     /// With [`codes::AMBIGUOUS_RECIPIENT`]: the agents to choose from.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub candidates: Vec<SenatorName>,
+    /// The write went out and nothing says whether the log took it. The same
+    /// event ID again finds out without recording it twice.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub may_be_recorded: bool,
 }
 
 impl IpcError {
@@ -5393,6 +5408,7 @@ impl IpcError {
             code: code.to_string(),
             message: message.into(),
             candidates: Vec::new(),
+            may_be_recorded: false,
         }
     }
 
@@ -5404,6 +5420,7 @@ impl IpcError {
             code: codes::AMBIGUOUS_RECIPIENT.to_string(),
             message: message.into(),
             candidates,
+            may_be_recorded: false,
         }
     }
 

@@ -28,7 +28,8 @@
 //! candidates, and the tool result lists them so the agent names one and
 //! asks again.
 //!
-//! It holds no state. Each tool call goes to the daemon over [`crate::ipc`]
+//! It holds no state but the writes whose outcome is unknown
+//! ([`Unsettled`]). Each tool call goes to the daemon over [`crate::ipc`]
 //! with a [`SessionSelector`] naming the calling session:
 //! `CLAUDE_CODE_SESSION_ID` when Claude exports it, otherwise the Claude pid
 //! (`CLAUDE_PID`, else this process's parent) as the fallback the daemon uses
@@ -40,13 +41,17 @@
 //!
 //! `ask`, `answer`, `post` and `propose_decision` mint the event's id here
 //! and send it with the request.
-//! When the daemon does not answer in time the shim sends the same request
-//! once more, same id, so a slow first attempt that did land is not posted
-//! twice: the server keeps one event per id.
+//! When nothing confirms a write (the daemon does not answer in time, or its
+//! link to the server breaks) the shim sends the same request again, same id,
+//! so a first attempt that did land is not posted twice: the server keeps one
+//! event per id. If that does not settle it either, it keeps the request, and
+//! the same call by the agent sends that one.
 
 use senate_core::BriefMarkdown as _;
+use std::collections::HashMap;
 use std::path::PathBuf;
-use std::time::Duration;
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
 
 use rmcp::handler::server::router::tool::ToolRouter;
 use rmcp::handler::server::wrapper::Parameters;
@@ -95,8 +100,14 @@ const CALL_TIMEOUT: Duration = Duration::from_secs(25);
 /// Bound on a call that may wait for the person's one-shot confirmation:
 /// the prompt's lifetime and a margin.
 const CONFIRMED_CALL_TIMEOUT: Duration = Duration::from_secs(75);
-/// Attempts of a post that times out (same event id each time).
-const POST_ATTEMPTS: u32 = 2;
+/// How long a write that nothing confirmed is sent again (same event id each
+/// time), one repeat at least: a server that restarts is back within it.
+const RESEND_FOR: Duration = Duration::from_secs(4);
+/// The first pause before such a repeat; each later one is longer by as much.
+const RESEND_PAUSE: Duration = Duration::from_millis(500);
+/// How long the same call by the agent still counts as a repeat of a write
+/// that nothing confirmed, and not as saying the same thing anew.
+const UNSETTLED_FOR: Duration = Duration::from_secs(3600);
 /// Scheme of the bridge's resources: `senate://<committee>/brief`.
 const BRIEF_SCHEME: &str = "senate://";
 const BRIEF_SUFFIX: &str = "/brief";
@@ -1607,6 +1618,18 @@ fn waited(elapsed: chrono::Duration, locale: Locale) -> String {
     }
 }
 
+/// The writes that nothing confirmed, by what they say, with the request as
+/// it was sent: under an event id that the log may already have.
+type Unsettled = Arc<Mutex<HashMap<String, (Instant, Request)>>>;
+
+/// What a write says, whatever its event id. `None` for a request that
+/// carries no id minted for this one call.
+fn write_key(request: &Request) -> Option<String> {
+    let mut said = serde_json::to_value(request).ok()?;
+    let id = said.as_object_mut()?.remove("id")?;
+    id.is_string().then(|| said.to_string())
+}
+
 #[derive(Clone)]
 pub struct SenateMcp {
     daemon_socket: PathBuf,
@@ -1615,6 +1638,7 @@ pub struct SenateMcp {
     locale: Locale,
     runtime: Runtime,
     legacy_discovery: bool,
+    unsettled: Unsettled,
     tool_router: ToolRouter<Self>,
 }
 
@@ -2219,13 +2243,28 @@ fn committee_arg(committee: Option<String>) -> Result<Option<CommitteeId>, Strin
         .transpose()
 }
 
-/// Whether a failed call may have reached the daemon, so resending (with
-/// the same event id) is the safe way to find out.
-fn worth_retrying(e: &ClientError) -> bool {
-    matches!(
-        e,
-        ClientError::Timeout | ClientError::Io(_) | ClientError::Protocol(_)
-    )
+/// Whether a failed write may be in the log, so resending (with the same
+/// event id) is the safe way to find out.
+fn may_be_recorded(e: &ClientError) -> bool {
+    match e {
+        ClientError::Timeout | ClientError::Io(_) | ClientError::Protocol(_) => true,
+        ClientError::Remote(e) => e.may_be_recorded,
+        ClientError::Connect { .. } => false,
+    }
+}
+
+/// Whether a repeat failed on the way, which says nothing of the write.
+fn on_the_way(e: &ClientError) -> bool {
+    match e {
+        // The daemon passes a refusal by the server on in these words
+        // (`ApiClientError::Api`).
+        ClientError::Remote(e) => {
+            e.may_be_recorded
+                || e.code == ipc::codes::SERVER
+                    && !e.message.starts_with("the Senate server answered 4")
+        }
+        _ => true,
+    }
 }
 
 fn already(posted: &Posted, locale: Locale) -> &'static str {
@@ -2249,6 +2288,7 @@ impl SenateMcp {
             locale: Locale::default(),
             runtime: Runtime::Claude,
             legacy_discovery: false,
+            unsettled: Unsettled::default(),
             tool_router: Self::tool_router(),
         }
     }
@@ -2351,25 +2391,67 @@ impl SenateMcp {
         .map_err(|e| describe(e, self.locale))
     }
 
+    fn unsettled(&self) -> MutexGuard<'_, HashMap<String, (Instant, Request)>> {
+        self.unsettled.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The write of this key that an earlier call left unsettled.
+    fn earlier(&self, key: Option<&String>) -> Option<Request> {
+        let mut unsettled = self.unsettled();
+        unsettled.retain(|_, (at, _)| at.elapsed() < UNSETTLED_FOR);
+        Some(unsettled.get(key?)?.1.clone())
+    }
+
+    /// Send a write until it is settled or [`RESEND_FOR`] has passed.
     async fn call_appending<T: DeserializeOwned>(&self, request: &Request) -> Result<T, String> {
-        let mut attempt = 1;
+        let key = write_key(request);
+        let earlier = self.earlier(key.as_ref());
+        let mut unknown = earlier.is_some();
+        let request = earlier.as_ref().unwrap_or(request);
+        let settled = || key.as_ref().map(|key| self.unsettled().remove(key));
+        let (began, mut pause, mut repeated) = (Instant::now(), RESEND_PAUSE, false);
         loop {
-            match self.call(request).await {
-                Ok(reply) => return Ok(reply),
-                Err(e) if attempt < POST_ATTEMPTS && worth_retrying(&e) => {
-                    tracing::warn!("daemon call failed ({e}); resending with the same event id");
-                    attempt += 1;
+            let e = match self.call(request).await {
+                Ok(reply) => {
+                    settled();
+                    return Ok(reply);
                 }
-                // This ends the repeat. It says nothing of the attempt before.
-                Err(e) if attempt > 1 => {
-                    let ended = describe(e, self.locale);
-                    return Err(self.locale.pick(
-                        format!("结果未知：首次发送没有收到答复，可能已记录。请先核对再重发。重试结果：{ended}"),
-                        format!("Outcome unknown: the first attempt got no reply and may be recorded. Check before sending it again. The repeat ended with: {ended}"),
-                    ));
+                Err(e) => e,
+            };
+            if may_be_recorded(&e) {
+                unknown = true;
+                if let Some(key) = &key {
+                    self.unsettled()
+                        .insert(key.clone(), (Instant::now(), request.clone()));
                 }
-                Err(e) => return Err(describe(e, self.locale)),
             }
+            if !unknown {
+                return Err(describe(e, self.locale));
+            }
+            if !on_the_way(&e) {
+                // This ends the repeat. It says nothing of the attempt before.
+                settled();
+                let ended = describe(e, self.locale);
+                return Err(self.locale.pick(
+                    format!("结果未知：之前的发送没有收到确认，可能已记录。请先核对再重发。重试结果：{ended}"),
+                    format!("Outcome unknown: an earlier attempt got no confirmation and may be recorded. Check before sending it again. The repeat ended with: {ended}"),
+                ));
+            }
+            if repeated && began.elapsed() + pause > RESEND_FOR {
+                let ended = describe(e, self.locale);
+                return Err(if key.is_some() {
+                    self.locale.pick(
+                        format!("结果未知：没有收到确认，可能已记录。稍后请原样重复这次调用，不要改动内容：只会记录一次。最后一次尝试：{ended}"),
+                        format!("Outcome unknown: nothing confirmed this and it may be recorded. Repeat this call later with exactly the same content: it is then recorded only once. The last attempt ended with: {ended}"),
+                    )
+                } else {
+                    ipc::may_be_recorded(ended, self.locale)
+                });
+            }
+            tracing::warn!("a write was not confirmed ({e}); resending with the same event id");
+            tokio::time::sleep(pause).await;
+            pause += RESEND_PAUSE;
+            repeated = true;
         }
     }
 
@@ -2688,7 +2770,17 @@ impl SenateMcp {
         let p = params.0;
         let l = self.locale;
         let committee = committee_arg(p.committee)?;
-        if p.awaiting_acceptance {
+        let answer = Request::Answer {
+            session: self.selector.clone(),
+            thread: Seq(p.thread),
+            body: p.body,
+            id: Some(EventId::new()),
+            committee: committee.clone(),
+            agent: None,
+            as_person: false,
+        };
+        // An answer that is being repeated had its status written before.
+        if p.awaiting_acceptance && self.earlier(write_key(&answer).as_ref()).is_none() {
             // The status first: the answer is then written while the thread
             // awaits acceptance, and says so to its owner.
             let mut status = senate_core::StatusPayload::new(senate_core::StatusState::Active);
@@ -2698,23 +2790,13 @@ impl SenateMcp {
                 thread: Seq(p.thread),
                 status,
                 id: Some(EventId::new()),
-                committee: committee.clone(),
-                agent: None,
-                as_person: false,
-            })
-            .await?;
-        }
-        let posted = self
-            .append(Request::Answer {
-                session: self.selector.clone(),
-                thread: Seq(p.thread),
-                body: p.body,
-                id: Some(EventId::new()),
                 committee,
                 agent: None,
                 as_person: false,
             })
             .await?;
+        }
+        let posted = self.append(answer).await?;
         let thread = posted.thread.unwrap_or(Seq(p.thread));
         let chat = self.has_chat(&posted.committee).await;
         let receipt = answered(
@@ -6747,6 +6829,139 @@ mod tests {
         assert_eq!(seen[0]["op"], "ask");
         assert!(seen[0]["id"].is_string());
         assert_eq!(seen[0]["id"], seen[1]["id"], "a retry keeps the event id");
+    }
+
+    fn answer_of(body: &str, awaiting_acceptance: bool) -> Parameters<AnswerParams> {
+        Parameters(AnswerParams {
+            thread: 7,
+            body: body.into(),
+            committee: None,
+            awaiting_acceptance,
+        })
+    }
+
+    fn unconfirmed() -> serde_json::Value {
+        serde_json::json!({"ok": false, "error": {
+            "code": "server", "message": "the link broke", "may_be_recorded": true
+        }})
+    }
+
+    fn answer_posted(duplicate: bool) -> serde_json::Value {
+        serde_json::json!({"ok": true, "result": {
+            "committee": "web", "seq": 9, "thread": 7, "to": ["senator::claude"], "duplicate": duplicate
+        }})
+    }
+
+    fn ids(seen: &std::sync::Mutex<Vec<serde_json::Value>>, op: &str) -> Vec<String> {
+        let seen = seen.lock().unwrap();
+        seen.iter()
+            .filter(|r| r["op"] == op)
+            .map(|r| r["id"].as_str().unwrap().to_owned())
+            .collect()
+    }
+
+    /// The daemon's link to the server breaks and comes back: one call by the
+    /// agent, one event id, although a repeat may not get through at first.
+    #[tokio::test]
+    async fn an_unconfirmed_answer_is_resent_with_the_same_id() {
+        if crate::testenv::code_identity() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let (path, seen) = scripted_daemon(dir.path(), |request, n| match n {
+            _ if request["op"] != "answer" => {
+                serde_json::json!({"ok": false, "error": {"code": "internal", "message": "x"}})
+            }
+            1 => unconfirmed(),
+            2 => {
+                serde_json::json!({"ok": false, "error": {"code": "server", "message": "could not reach the Senate server"}})
+            }
+            _ => answer_posted(true),
+        });
+        let text = chair_mcp(path)
+            .answer(answer_of("done", false))
+            .await
+            .unwrap();
+        assert!(text.contains("not posted twice"), "{text}");
+        let ids = ids(&seen, "answer");
+        assert_eq!(ids.len(), 3);
+        assert!(ids.iter().all(|id| *id == ids[0]), "{ids:?}");
+    }
+
+    /// Nothing confirms an answer: the agent is told to repeat the call as it
+    /// is, and that call is no new answer. Another text is, and so is the
+    /// same one once the first is settled.
+    #[tokio::test]
+    async fn the_agents_repeat_of_an_unconfirmed_answer_is_no_new_answer() {
+        if crate::testenv::code_identity() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let down = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let link = down.clone();
+        let (path, seen) = scripted_daemon(dir.path(), move |request, _| {
+            if request["op"] == "answer" && link.load(std::sync::atomic::Ordering::SeqCst) {
+                unconfirmed()
+            } else {
+                answer_posted(false)
+            }
+        });
+        let server = chair_mcp(path);
+        // A client may serve each call from a clone.
+        let error = server
+            .clone()
+            .answer(answer_of("done", true))
+            .await
+            .unwrap_err();
+        assert!(error.contains("exactly the same content"), "{error}");
+        assert!(error.contains("the link broke"), "{error}");
+        let first = ids(&seen, "answer");
+        assert!(first.len() > 1 && first.iter().all(|id| *id == first[0]));
+
+        down.store(false, std::sync::atomic::Ordering::SeqCst);
+        for body in ["other", "done", "done"] {
+            server
+                .answer(answer_of(body, body == "done"))
+                .await
+                .unwrap();
+        }
+        let later = ids(&seen, "answer").split_off(first.len());
+        assert_ne!(later[0], first[0], "another text is another answer");
+        assert_eq!(later[1], first[0], "the repeat keeps the event id");
+        assert_ne!(later[2], first[0], "the first was settled by then");
+        // The status goes with the first call and the last, not the repeat.
+        assert_eq!(ids(&seen, "task").len(), 2);
+    }
+
+    /// The server ends the repeat with a refusal: whether the first attempt
+    /// landed is for the agent to look up, and what it sends then is new.
+    #[tokio::test]
+    async fn a_refused_repeat_is_not_kept() {
+        if crate::testenv::code_identity() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let refusal = crate::client::ApiClientError::Api {
+            status: 409,
+            code: "conflict".into(),
+            message: "event id already used for a different operation".into(),
+            epoch: None,
+            candidates: Vec::new(),
+        }
+        .to_string();
+        let (path, seen) = scripted_daemon(dir.path(), move |_, n| match n {
+            1 => unconfirmed(),
+            2 => serde_json::json!({"ok": false, "error": {"code": "server",
+                "message": refusal}}),
+            _ => answer_posted(false),
+        });
+        let server = chair_mcp(path);
+        let error = server.answer(answer_of("done", false)).await.unwrap_err();
+        assert!(error.contains("Check before sending it again"), "{error}");
+        server.answer(answer_of("done", false)).await.unwrap();
+        let ids = ids(&seen, "answer");
+        assert_eq!(ids[0], ids[1]);
+        assert_ne!(ids[1], ids[2]);
     }
 
     /// A daemon that answers every request with the same posted event, and

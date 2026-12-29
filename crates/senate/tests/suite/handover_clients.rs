@@ -241,7 +241,7 @@ async fn a_refused_repeat_never_hides_a_secretary_write_that_may_be_recorded() {
             let call = Some(("secretary_work", args.clone()));
             let (_, text) = client(&[], call, "en", replies).await;
             assert!(
-                text.contains("Outcome unknown: the first attempt"),
+                text.contains("Outcome unknown: ") && text.contains("may be recorded"),
                 "{args}: {text}"
             );
         }

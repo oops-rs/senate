@@ -58,6 +58,15 @@ Upgrade a daemon that refuses the key. If the connection repeatedly closes
 without a readable reply, check daemon support and the original thread before
 retrying again. Never drop the key to recover from an error.
 
+Answers, notes, status changes and questions without a key need none. If
+nothing confirms one sent through MCP, for example because the link between
+two machines broke, Senate sends it again for a few seconds under the same
+event ID, which the log keeps only once. If that does not settle it, the tool
+says that it may be recorded. Repeat the call later with exactly the same
+content: within an hour, in the same session, it counts as the same message.
+Changed content is a new message. The CLI mints a new ID for each command, so
+read the thread before you run it again.
+
 If the sending session ended or lost permission, do not retry as another
 identity. From a person terminal with read access, run
 `senate inbox --all --committee refund` and match the original sender,

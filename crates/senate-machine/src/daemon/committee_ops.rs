@@ -63,6 +63,20 @@ fn work_difference(a: &NewEvent, b: &Event, l: Locale) -> Option<&'static str> {
     }
 }
 
+/// Why an append failed, and whether the log may have it all the same. No
+/// connection means that the event never left; a refusal by the server is
+/// final.
+fn append_error(e: ApiClientError, l: Locale) -> IpcError {
+    let unsent = matches!(&e, ApiClientError::Http(e) if e.is_connect());
+    if unsent || e.definitive_rejection() {
+        return server_error(e);
+    }
+    let mut error = server_error(e);
+    error.message = ipc::may_be_recorded(&error.message, l);
+    error.may_be_recorded = true;
+    error
+}
+
 impl Shared {
     pub(super) async fn post_message(
         &self,
@@ -334,7 +348,7 @@ impl Shared {
                         candidates.to_vec(),
                     ));
                 }
-                return Err(server_error(e));
+                return Err(append_error(e, self.locale));
             }
         };
         let joint = senate_core::joint::JointProvenance::of(&r.event);
