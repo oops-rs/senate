@@ -27,16 +27,20 @@ pub(super) const CHAIR_TARGET: &str = "senate_chair_target";
 /// Whether the server filed `event` in a discussion with the chair of another
 /// committee. Unlike [`Event::is_chair_discussion`] this includes one whose
 /// text calls `@secretary`: the server adds the secretary to its recipients
-/// here, and sends it on all the same.
-fn filed_across(event: &Event) -> bool {
+/// here, and sends it on all the same. It also includes the reply of a
+/// participant who is that secretary, signed as the office.
+pub(super) fn filed_across(event: &Event) -> bool {
     let calls_secretary = || {
         let filed = match event.meta.get(meta::CHAIR_DISCUSSION) {
             Some(serde_json::Value::String(_)) => event.thread.is_none(),
             Some(serde_json::Value::Bool(true)) => event.thread.is_some(),
             _ => false,
         };
+        let signed = event.thread.is_some()
+            && event.from == Address::Speaker
+            && event.meta.contains_key(meta::ACTED_BY);
         filed
-            && event.from.as_senator().is_some()
+            && (signed || event.from.as_senator().is_some())
             && event.to.iter().all(|to| to.as_senator().is_some())
             && senate_core::locator::intended(event)
                 .is_some_and(|to| to.committee().is_some_and(|c| c != &event.committee))

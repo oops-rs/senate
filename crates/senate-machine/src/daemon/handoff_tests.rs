@@ -1138,6 +1138,100 @@ async fn a_question_that_calls_the_secretary_crosses_and_can_be_repeated() {
     assert_eq!(bodies, ["shall we, @secretary?", "never mind"]);
 }
 
+/// A chair can be the secretary of the Speaker's office too. Once a thread has
+/// called the secretary, its replies there are signed as the office. One it
+/// sends again is still the same message, whichever way it was signed.
+#[tokio::test]
+async fn a_reply_signed_as_the_office_can_be_repeated() {
+    let dir = tempfile::tempdir().unwrap();
+    let (server, front) = rig(dir.path(), Arc::new(senate_log::MemoryStore::new())).await;
+    chairs(&front, dir.path()).await;
+    let s = front.primary();
+    let office = CommitteeId::new(senate_core::api::OFFICE_COMMITTEE).unwrap();
+    // An alias stands for a coding session, whose name says its runtime.
+    let chair = "claude-lead";
+    join(s, chair, &here(), dir.path());
+    for committee in [&here(), &office] {
+        s.api
+            .heartbeat(
+                committee,
+                &senate_core::api::Heartbeat {
+                    dir: None,
+                    branch: None,
+                    hosted: None,
+                    paused: false,
+                    agent: seat(chair),
+                    sessions: 1,
+                    cursor: Seq::ZERO,
+                    left: false,
+                },
+            )
+            .await
+            .unwrap();
+    }
+    s.appoint_current(
+        &here(),
+        &seat(chair),
+        ChairDecision::Person { verified: true },
+    )
+    .await
+    .unwrap();
+    // Whoever works at the person's desk works in their office.
+    let person: SenatorName = s.config.person.as_str().parse().unwrap();
+    s.api
+        .set_secretaries(&person, vec![seat(chair)], None)
+        .await
+        .unwrap();
+    s.on_set_alias(seat(chair).into(), seat("secretary"), Some(office))
+        .await
+        .unwrap();
+    let sent = s
+        .on_send(
+            &caller(chair),
+            super::roles::SendMessage {
+                kind: ipc::SayKind::Question,
+                ..ask("signed")
+            },
+        )
+        .await
+        .unwrap()
+        .posted;
+    let answer = async |who: &str, body: &str, id: &EventId| {
+        s.on_answer(
+            &caller(who),
+            sent.seq,
+            body.into(),
+            Some(id.clone()),
+            Acting::default(),
+        )
+        .await
+        .unwrap()
+    };
+    let (early, late) = (EventId::new(), EventId::new());
+    let before = answer(chair, "early", &early).await;
+    answer("worker", "a word, @secretary", &EventId::new()).await;
+    let after = answer(chair, "late", &late).await;
+    for (body, id, first) in [("early", &early, &before), ("late", &late, &after)] {
+        let again = answer(chair, body, id).await;
+        assert!(again.duplicate, "{body}");
+        assert_eq!(again.seq, first.seq, "{body}");
+    }
+    let signed = s.fetch_event(&here(), after.seq).await.unwrap();
+    assert_eq!(signed.from, Address::Speaker);
+    assert!(super::committee_ops::filed_across(&signed));
+    let there = s.api.events(&there(), Seq::ZERO, None).await.unwrap();
+    let bodies: Vec<_> = there
+        .events
+        .into_iter()
+        .filter_map(|value| match client::decode_event(value) {
+            Decoded::Event(e) if e.kind == Kind::Answer => Some(e.body),
+            _ => None,
+        })
+        .collect();
+    server.shutdown().await.unwrap();
+    assert_eq!(bodies, ["early", "late"]);
+}
+
 #[tokio::test]
 async fn handoff_local_retry_after_chair_change() {
     let dir = tempfile::tempdir().unwrap();
