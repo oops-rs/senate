@@ -64,6 +64,19 @@ fn conference_target(event: &Event, agent: &SenatorName) -> bool {
         })
 }
 
+/// How far [`Shared::hear_office`] has told the person.
+pub(super) struct OfficeNews {
+    /// What is older was there before this daemon started.
+    from: chrono::DateTime<chrono::Utc>,
+    up_to: Option<Seq>,
+}
+
+impl OfficeNews {
+    pub(super) fn since(from: chrono::DateTime<chrono::Utc>) -> Self {
+        Self { from, up_to: None }
+    }
+}
+
 async fn workspace_hints(cwd: &std::path::Path) -> (Option<String>, Option<String>) {
     let dir = cwd
         .file_name()
@@ -972,6 +985,49 @@ impl Shared {
             || event.meta.contains_key(meta::CONFERENCE_REPORT)
         {
             self.publish(WatchEvent::ConferencesChanged);
+        }
+    }
+
+    /// Tell the person what the server wrote to them on `office`. While the command
+    /// chain is on it says there that their Speaker, an agent, is away. No session
+    /// of theirs need be there to carry it.
+    pub(super) async fn hear_office(&self, told: &mut OfficeNews) {
+        let is_agent = |office: senate_core::Office| office.kind == senate_core::SenatorKind::Agent;
+        if !self.command_chain() || !self.office().is_some_and(is_agent) {
+            return;
+        }
+        if let Err(error) = self.hear_office_since(told).await {
+            tracing::debug!(%error, "reading what the server says on `office`");
+        }
+    }
+
+    async fn hear_office_since(&self, told: &mut OfficeNews) -> Result<(), ApiClientError> {
+        let office = default_secretary::committee();
+        let mut up_to = match told.up_to {
+            Some(up_to) => up_to,
+            // A page back, for what it wrote since this daemon started.
+            None => {
+                let page = self.api.pending(&office, &Default::default()).await?;
+                Seq(page.head.0.saturating_sub(api::MAX_PAGE as u64))
+            }
+        };
+        loop {
+            let page = self.api.events(&office, up_to, Some(api::MAX_PAGE));
+            let events = page.await?.events;
+            up_to = (events.iter().filter_map(client::seq_of)).fold(up_to, Seq::max);
+            told.up_to = Some(up_to);
+            if events.is_empty() {
+                return Ok(());
+            }
+            for value in events {
+                if let Decoded::Event(event) = client::decode_event(value)
+                    && event.ts >= told.from
+                    && event.from == Address::Committee
+                    && event.to.contains(&self.person())
+                {
+                    self.announce_to_person(&event).await;
+                }
+            }
         }
     }
 

@@ -1283,7 +1283,7 @@ impl Shared {
     /// Authors and addressees other than the speaker. A person's implicit
     /// reply includes addressees of earlier replies. An agent following up
     /// its own root includes only root addressees and authors.
-    fn thread_participants(
+    pub(super) fn thread_participants(
         &self,
         events: &[Event],
         speaker: &Address,

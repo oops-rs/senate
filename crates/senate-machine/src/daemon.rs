@@ -3207,6 +3207,7 @@ async fn checkpointer(shared: Arc<Shared>, mut shutdown: watch::Receiver<bool>) 
 }
 
 async fn sweeper(shared: Arc<Shared>, mut shutdown: watch::Receiver<bool>, control_plane: bool) {
+    let mut office_news = intake::OfficeNews::since(chrono::Utc::now());
     let mut tick = tokio::time::interval(shared.timing.sweep);
     tick.tick().await;
     loop {
@@ -3229,6 +3230,9 @@ async fn sweeper(shared: Arc<Shared>, mut shutdown: watch::Receiver<bool>, contr
                 }
                 if control_plane && let Err(error) = shared.end_task_joints(chrono::Utc::now()).await {
                     tracing::warn!(code = %error.code, "ending task mandates");
+                }
+                if control_plane {
+                    shared.hear_office(&mut office_news).await;
                 }
                 shared.auto_hibernate().await;
                 shared.reconcile_approvals();

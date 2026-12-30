@@ -490,7 +490,10 @@ impl Shared {
         let items: BTreeSet<(CommitteeId, Seq)> = docket
             .iter()
             .flat_map(|d| &d.pages)
-            .flat_map(|p| p.items.iter().map(|i| (p.committee.clone(), i.event.seq)))
+            .flat_map(|p| {
+                let seqs = p.items.iter().map(crate::preside::desk_seq);
+                seqs.map(|seq| (p.committee.clone(), seq))
+            })
             .collect();
         let new = {
             let mut announced = lock(&self.announced);

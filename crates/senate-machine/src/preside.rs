@@ -241,18 +241,36 @@ pub fn desk_seq(item: &DocketItem) -> Seq {
     asked_inside(item, &Address::Speaker).map_or(item.event.seq, |asked| asked.seq)
 }
 
-/// A question inside a task that waits for this office, and the tools for it.
+/// A question inside a task that waits for this office, or the watchdog's report
+/// that somebody does not act on the task, and the tools for it.
 fn render_asked(asked: &Waiting, event: &Event, who: format::Decides, locale: Locale) -> String {
     let (c, root, seq) = (&event.committee, event.seq, asked.seq);
-    let by = format::mention(&asked.by);
-    let how = tools(format::how_to_decide(c, root, who, locale));
+    let (what, how) = if asked.by == Address::Committee {
+        (
+            locale.pick(
+                format!("这个任务没有人处理（seq {seq}）"),
+                format!("nobody acts on this task (seq {seq})"),
+            ),
+            format::how_to_go_on(c, root, who, locale),
+        )
+    } else {
+        let by = format::mention(&asked.by);
+        (
+            locale.pick(
+                format!("{by} 在任务里提问（seq {seq}）"),
+                format!("{by} asks inside this task (seq {seq})"),
+            ),
+            format::how_to_decide(c, root, who, locale),
+        )
+    };
+    let how = tools(how);
     let (question, _) = format::truncate_chars(asked.reason.as_deref().unwrap_or(""), ITEM_CHARS);
     let (task, _) = format::truncate_chars(&event.body, ASKED_IN_CHARS);
     let fenced = |text: &str| format::fence(text).replace('\n', "\n  ");
     let (question, task) = (fenced(&question), fenced(&task));
     locale.pick(
-        format!("- `{c}` thread {root} · {by} 在任务里提问（seq {seq}）。{how}\n  {question}\n  任务：\n  {task}\n"),
-        format!("- `{c}` thread {root} · {by} asks inside this task (seq {seq}). {how}\n  {question}\n  The task:\n  {task}\n"),
+        format!("- `{c}` thread {root} · {what}。{how}\n  {question}\n  任务：\n  {task}\n"),
+        format!("- `{c}` thread {root} · {what}. {how}\n  {question}\n  The task:\n  {task}\n"),
     )
 }
 

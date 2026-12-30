@@ -1405,6 +1405,25 @@ pub fn how_to_decide(committee: &CommitteeId, root: Seq, who: Decides, locale: L
     }
 }
 
+/// What `who` can do when somebody does not act on the task at `root`. Unlike a
+/// question, the report of that leaves nothing to answer, so an answer would be
+/// the task's own.
+pub fn how_to_go_on(committee: &CommitteeId, root: Seq, who: Decides, locale: Locale) -> String {
+    let c = one_line(committee.as_str());
+    match who {
+        Decides::Member => locale.pick(
+            format!("先用 mcp__senate__thread(seq={root}) 看前后经过。里面还有没回答的提问，就用 mcp__senate__answer(thread={root}) 回答。没有的话，answer 会结束任务，请改用 mcp__senate__ask(to=…, thread={root}) 告诉负责的成员怎么继续。不该由你决定的，用 mcp__senate__escalate(thread={root}, reason=…) 往上交一级。"),
+            format!("Read it with mcp__senate__thread(seq={root}). If a question in it is still open, answer it with mcp__senate__answer(thread={root}). If none is, an answer would end the task: tell whoever has it how to go on with mcp__senate__ask(to=…, thread={root}). If it is not yours to decide, pass it one step up with mcp__senate__escalate(thread={root}, reason=…)."),
+        ),
+        Decides::Speaker => locale.pick(
+            format!("先用 mcp__senate__thread(seq={root}, committee=\"{c}\") 看前后经过。里面还有没回答的提问，就用 mcp__senate__answer(thread={root}, committee=\"{c}\") 回答。没有的话，answer 会结束任务，请改用 mcp__senate__ask(to=\"{c}::chair\") 找那里的主席，或另行任命主席。只有本人能决定的，用 mcp__senate__speaker(action=\"escalate\", committee=\"{c}\", seq={root}, reason=…) 交给本人。"),
+            format!("Read it with mcp__senate__thread(seq={root}, committee=\"{c}\"). If a question in it is still open, answer it with mcp__senate__answer(thread={root}, committee=\"{c}\"). If none is, an answer would end the task: write to the chair there with mcp__senate__ask(to=\"{c}::chair\"), or appoint another one. What only the person can decide, put to them with mcp__senate__speaker(action=\"escalate\", committee=\"{c}\", seq={root}, reason=…)."),
+        ),
+        // A reply of the person's is a note, which ends no task.
+        Decides::Desk | Decides::Person => how_to_decide(committee, root, who, locale),
+    }
+}
+
 /// What to do about a proposal that `who` has to put forward before a person
 /// sees it: `event` is the proposal or a revision of it. `None` when it is none.
 pub fn how_to_put_forward(event: &Event, who: Decides, locale: Locale) -> Option<String> {
@@ -1456,7 +1475,8 @@ pub fn how_to_put_forward(event: &Event, who: Decides, locale: Locale) -> Option
 }
 
 /// Under what waits for the reader to decide or to put forward: a question that
-/// somebody asked inside a task, or a proposal.
+/// somebody asked inside a task, word that somebody does not act on it, or a
+/// proposal.
 fn decision_footer(event: &Event, me: &Reader, locale: Locale) -> Option<String> {
     let office = Decides::by_mark(event, me);
     if let Some(how) = office.and_then(|who| how_to_put_forward(event, who, locale)) {
@@ -1469,6 +1489,10 @@ fn decision_footer(event: &Event, me: &Reader, locale: Locale) -> Option<String>
             _ => return None,
         },
         Kind::Question => office?,
+        Kind::Note if senate_core::task::WatchdogPayload::of(event).is_some() => {
+            let how = how_to_go_on(&event.committee, event.thread?, office?, locale);
+            return Some(format!("↳ {how}"));
+        }
         _ => return None,
     };
     let how = how_to_decide(&event.committee, event.thread?, who, locale);
@@ -3753,6 +3777,58 @@ mod tests {
         let me = alice().with_chair(committee(), "claude".parse().unwrap());
         let push = render_push(&[chair], &me, 4_000, 0, EN).text;
         assert!(push.contains("│ May I drop a slow test?"), "{push}");
+    }
+
+    /// An answer to it would be the answer to the task.
+    #[test]
+    fn a_report_that_nobody_acts_says_how_the_task_goes_on() {
+        let report = |mark: Option<&str>| {
+            let about = serde_json::json!({
+                "root": 5,
+                "recipient": "senator::codex",
+                "phase": "silent_request",
+                "age_secs": 1800,
+            });
+            let mut event = NewEvent::new(committee(), Kind::Note, Address::Committee, "Left.")
+                .in_thread(Seq(5))
+                .to(Address::Chair)
+                .with_meta(meta::WATCHDOG, about)
+                .into_event(Seq(6), Utc::now());
+            if let Some(mark) = mark {
+                event.meta.insert(mark.into(), "refund-v2".into());
+            }
+            event
+        };
+        let speaker = alice().with_presides(true);
+        for (mark, me, up, on) in [
+            (
+                CHAIR_META,
+                &alice(),
+                "mcp__senate__escalate(thread=5, reason=…)",
+                "mcp__senate__ask(to=…, thread=5)",
+            ),
+            (
+                SPEAKER_META,
+                &speaker,
+                "mcp__senate__speaker(action=\"escalate\", committee=\"refund-v2\", seq=5, reason=…)",
+                "mcp__senate__ask(to=\"refund-v2::chair\")",
+            ),
+        ] {
+            for (locale, warns) in [
+                (EN, "If none is, an answer would end the task:"),
+                (ZH, "没有的话，answer 会结束任务"),
+            ] {
+                let how = footer(&report(Some(mark)), me, locale).unwrap();
+                for needle in [warns, up, on] {
+                    assert!(how.contains(needle), "{needle} in {how}");
+                }
+            }
+        }
+        assert_eq!(
+            footer(&report(None), &speaker, EN),
+            None,
+            "it is not for them"
+        );
     }
 
     #[test]

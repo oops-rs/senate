@@ -13,8 +13,8 @@ use senate_bridge::ipc::{
 use senate_bridge::{mcp, preside};
 use senate_core::personal::PersonalDesk;
 use senate_core::{
-    Address, CommitteeSeatAction, EventId, Handoff, Locale, PendingReason, Seq, StatusPayload,
-    StatusState,
+    Address, CommitteeSeatAction, EventId, Handoff, Kind, Locale, NewEvent, PendingReason, Seq,
+    StatusPayload, StatusState,
     api::{AppointChair, CommitteeSeatInfo, PendingPage, PendingQuery, SetCommitteeSeat},
 };
 
@@ -142,6 +142,37 @@ impl Chain {
         let task = reply.threads.iter().find(|thread| thread.root == root);
         let section = task.and_then(|thread| reply.section_of(thread));
         (reply, section)
+    }
+
+    /// The server looks for what nobody dealt with, as it will in `minutes`.
+    async fn watchdog(&self, minutes: i64) {
+        let then = chrono::Utc::now() + chrono::Duration::minutes(minutes);
+        let admin = &self.desk.senate().daemon.admin;
+        let config = senate_server::WatchdogConfig::default();
+        admin.run_watchdog(&config, then).await.unwrap();
+    }
+
+    /// The person answers what their desk lists for the task at `root`.
+    async fn says_at_the_desk(&self, root: Seq, body: &str) -> senate_core::Event {
+        let request = Request::DeskItem {
+            committee: committee(),
+            seq: root,
+        };
+        let detail: DeskItemDetail = self.desk.ipc(request).await;
+        assert_eq!(detail.actions, [DeskAction::Answer]);
+        let id = EventId::new();
+        let decide = Request::DeskDecide {
+            committee: committee(),
+            seq: detail.item.seq,
+            item_id: detail.item.id,
+            id: id.clone(),
+            decision: DeskDecision::Answer { body: body.into() },
+        };
+        let said: DeskOutcome = self.desk.ipc(decide.clone()).await;
+        let again: DeskOutcome = self.desk.ipc(decide).await;
+        assert_eq!(again, said, "the same decision again");
+        let events = self.desk.events_of(&committee()).await;
+        events.into_iter().find(|event| event.id == id).unwrap()
     }
 
     async fn watch(&self) -> WatchStream {
@@ -515,6 +546,122 @@ async fn the_person_as_speaker_answers_a_question_inside_a_task_at_the_desk() {
         .ipc(decide(asked.seq, &asked.id, reply(answer)))
         .await;
     assert_eq!(again, said);
+}
+
+/// Nothing passes to the next office by itself. The one above is told instead.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_speaker_hears_that_the_chair_leaves_a_question() {
+    let question = "May I drop a slow test?";
+    let left = "waits for the chair [senator::copilot], who did not deal with it";
+    for who in ["alice", "claude"] {
+        let w = chain(who).await;
+        let mut watch = w.watch().await;
+        let given = w.assign("Find the slowest refund tests.").await;
+        w.escalate("s-codex", given, Some("alice"), question).await;
+        w.chair.wait_for(question).await;
+        w.watchdog(31).await;
+        let answer = "Yes, drop it.";
+        if w.agent_presides {
+            let heard = w.speaker.wait_for(left).await;
+            let how = "answer it with mcp__senate__answer(thread=";
+            assert!(heard.contains(how), "{heard}");
+            let request = Request::Answer {
+                session: Laptop::session("s-claude"),
+                committee: None,
+                thread: given,
+                body: answer.into(),
+                agent: None,
+                as_person: false,
+                id: None,
+            };
+            let _: Posted = w.desk.ipc(request).await;
+        } else {
+            let (text, _) = told(&mut watch).await;
+            assert!(text.contains(left), "{text}");
+            let (inbox, section) = w.my_inbox(given).await;
+            assert_eq!(section, Some(InboxSection::Authorization), "{inbox:?}");
+            let said = w.says_at_the_desk(given, answer).await;
+            assert!(!said.to.contains(&Address::Committee), "{said:?}");
+        }
+        w.worker.wait_for(answer).await;
+        for name in [who, "copilot"] {
+            assert_eq!(w.pending(name).await, [], "{name}");
+        }
+        let work = (given, PendingReason::Answer, None);
+        assert_eq!(w.pending("codex").await, [work], "still its task");
+    }
+}
+
+/// What the office above says about work that an agent leaves is not its answer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn work_that_an_agent_leaves_goes_on_with_a_word_from_above() {
+    let w = chain("alice").await;
+    let mut watch = w.watch().await;
+    let given = [
+        w.assign("Find the slowest refund tests.").await,
+        w.assign("Profile the ledger.").await,
+    ];
+    w.watchdog(31).await;
+    for root in &given {
+        let how = format!("mcp__senate__ask(to=…, thread={root})");
+        w.chair.wait_for(&how).await;
+    }
+    // The chair sees to one of them.
+    let word = "Start with the ones that open a socket.";
+    let request = Request::Ask {
+        session: Laptop::session("s-copilot"),
+        to: vec![senator("codex")],
+        body: word.into(),
+        refs: None,
+        id: None,
+        request: false,
+        thread: Some(given[0]),
+    };
+    let _: Posted = w.desk.ipc(request).await;
+    w.worker.wait_for(word).await;
+    let rows = w.pending("copilot").await;
+    assert_eq!(rows.iter().map(|row| row.0).collect::<Vec<_>>(), [given[1]]);
+
+    w.watchdog(65).await;
+    let left = "\"Profile the ledger.\" waits for the chair [senator::copilot], who did not deal";
+    let (text, _) = told(&mut watch).await;
+    assert!(text.contains(left), "{text}");
+    assert!(w.docket().await.contains("nobody acts on this task"));
+    let word = "Leave the old entries out.";
+    let said = w.says_at_the_desk(given[1], word).await;
+    assert_eq!(said.kind, Kind::Note);
+    assert_eq!(said.to, [senator("copilot"), senator("codex")]);
+    w.worker.wait_for(word).await;
+    assert_eq!(w.pending("alice").await, []);
+    // Both are still its tasks.
+    let rows = w.pending("codex").await;
+    for root in given {
+        assert!(
+            rows.contains(&(root, PendingReason::Answer, None)),
+            "{rows:?}"
+        );
+    }
+}
+
+/// Such as that their Speaker is away. The server says it on `office`, where no
+/// session of theirs need be.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_person_hears_what_the_server_tells_them_on_office() {
+    let w = chain("claude").await;
+    let mut watch = w.watch().await;
+    for text in ["The Speaker is away.", "The Speaker is away again."] {
+        let office = senate_core::api::OFFICE_COMMITTEE.parse().unwrap();
+        let note = NewEvent::new(office, Kind::Note, Address::Committee, text);
+        let about = serde_json::json!({
+            "root": 0,
+            "recipient": "senator::claude",
+            "phase": "orphaned_recipient",
+            "age_secs": 120,
+        });
+        let note = note.to(senator("alice")).with_meta("watchdog", about);
+        w.desk.senate().daemon.admin.append(note).await.unwrap();
+        assert_eq!(told(&mut watch).await, (text.to_owned(), false));
+    }
 }
 
 /// What waits for the office of the chair passes to whoever chairs next.

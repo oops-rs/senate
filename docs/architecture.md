@@ -549,6 +549,18 @@ threads and never takes one over).
   Speaker's desk it is an item of its own, named by its own number, which a
   person who is Speaker can answer but not forward or close. The answer covers
   the question that was shown, not one asked in the meantime.
+- While the command chain is on, nothing moves up by itself. The server's
+  watchdog writes a note in the thread for the office above instead: to the chair
+  about an agent that does not act, and to the Speaker about a chair that is away
+  for two minutes or leaves something for half an hour. The note is on that
+  office's docket. A person who is Speaker also has it in their inbox and is told
+  of it. What they write there from the app is a note to whoever takes part, so
+  the task goes on. An agent has to follow up with `ask` in the thread for that,
+  because its `answer` would end the task.
+- An agent that is Speaker can be away, too. The server then says so once on the
+  committee `office`, to the person who runs it. The daemon of that person's
+  control plane reads `office` for such notes every half minute and tells them,
+  because no session of theirs need be there.
 - It is withdrawn explicitly by whoever made it: a `status` from the same
   author with `withdraw` (the `status` tool's `withdraw_escalation`), naming
   the state the thread goes back to. Anyone else's withdrawal is ignored.

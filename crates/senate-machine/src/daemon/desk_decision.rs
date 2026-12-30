@@ -327,7 +327,7 @@ impl Shared {
                 .meta
                 .get(meta::DESK_OUTCOME)
                 .and_then(|value| serde_json::from_value::<DeskOutcome>(value.clone()).ok());
-            if inside && existing.kind == Kind::Answer {
+            if inside && matches!(existing.kind, Kind::Answer | Kind::Note) {
                 recorded = Some(DeskOutcome::Answered {
                     committee: committee.clone(),
                     seq: existing.seq,
@@ -407,7 +407,10 @@ impl Shared {
         if crate::preside::desk_seq(&on_desk) != item.seq {
             return Err(changed());
         }
-        let asker = item.on_behalf_of.clone().unwrap_or(item.from.clone());
+        // The watchdog asks nothing itself: it says that somebody does not act.
+        let report = inside && item.from == Address::Committee;
+        let asks = if report { &events[0] } else { &item };
+        let asker = asks.on_behalf_of.clone().unwrap_or(asks.from.clone());
         let office = |event: NewEvent| {
             let event = event.with_meta(meta::ACTED_BY, serde_json::json!(actor));
             if worker.is_none() {
@@ -461,7 +464,14 @@ impl Shared {
                         self.locale.pick("回答不能为空。", "The answer is empty."),
                     ));
                 }
-                let answer = source(Kind::Answer, body.to_owned());
+                let mut answer = source(Kind::Answer, body.to_owned());
+                // What an agent has to do goes on with a word to it, which also
+                // answers a question that it asked. An answer would end it.
+                let is_office = |to: &Address| matches!(to, Address::Chair | Address::Speaker);
+                if report && !asks.to.iter().any(is_office) {
+                    answer.kind = Kind::Note;
+                    answer.to = self.thread_participants(&events, &Address::Speaker, false);
+                }
                 let answer = if inside {
                     // The task goes on with an answer to this very question. A
                     // desk receipt would not count as one.

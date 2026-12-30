@@ -454,18 +454,16 @@ impl Shared {
 
     /// Something addressed to the person by a role they hold: the chair of
     /// its committee, or the Speaker's desk when they are the Speaker.
-    /// Roots, and while the command chain is on what a thread puts to the
-    /// office: a question, or a proposal that is passed on. Not their own words.
+    /// Roots, and while the command chain is on also inside a thread: a question
+    /// of a task, a proposal that is passed on, or word that somebody does not
+    /// act. Not their own words.
     pub(crate) fn role_attention(&self, event: &Event) -> Option<senate_core::Attention> {
         let person = Address::senior(&self.config.person);
         let asks = match event.kind {
-            _ if event.thread.is_none() => {
-                matches!(event.kind, Kind::Question | Kind::Request | Kind::Note)
-            }
-            _ if !self.command_chain() => false,
-            Kind::Question => true,
+            _ if event.thread.is_some() && !self.command_chain() => false,
+            Kind::Question | Kind::Request | Kind::Note => true,
             Kind::Status => StatusPayload::of(event).is_some_and(|s| s.waiting_on.is_some()),
-            _ => senate_core::ProposalPayload::of(event).is_some(),
+            _ => false,
         };
         if event.from == person || !asks {
             return None;
@@ -1482,17 +1480,18 @@ impl Shared {
         let (session, committee) = self.chairing(selector).await?;
         let item = self.chair_item(&committee, seq).await?;
         let root = item.event;
-        let asker = match item.waiting {
-            Some(asked) => {
-                if let Some(up) = self.one_step_up(&committee, &root, &session.agent).await? {
-                    return self
-                        .pass_on(&session, committee, root.seq, up, Some(reason), id)
-                        .await;
-                }
-                asked.by
-            }
-            None => root.on_behalf_of.clone().unwrap_or(root.from.clone()),
-        };
+        let asked = item.waiting.map(|asked| asked.by);
+        if asked.is_some()
+            && let Some(up) = self.one_step_up(&committee, &root, &session.agent).await?
+        {
+            return self
+                .pass_on(&session, committee, root.seq, up, Some(reason), id)
+                .await;
+        }
+        // The watchdog reports, and asks nothing.
+        let asker = asked
+            .filter(|by| *by != Address::Committee)
+            .unwrap_or_else(|| root.on_behalf_of.clone().unwrap_or(root.from.clone()));
         let origin = Origin {
             locator: self.locator_of(&committee, asker),
             thread: root.seq,
