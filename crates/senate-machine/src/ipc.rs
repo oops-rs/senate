@@ -1863,8 +1863,6 @@ impl ChairReview {
 pub enum PersonalRequest {
     Chairs,
     EnableChairs { reviewed: ChairReview },
-    View,
-    Revoke { grant: EventId },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

@@ -712,37 +712,33 @@ mod tests {
             )
             .unwrap();
 
-        for action in [
-            crate::ipc::PersonalRequest::View,
-            crate::ipc::PersonalRequest::Revoke {
-                grant: senate_core::EventId::new(),
-            },
-        ] {
-            let request = Request::Personal(action);
-            let guidance = approval_guard::person_only(&request).unwrap();
-            assert!(refusal(&request).is_some());
-            assert!(
-                front
-                    .node_up_call("node", request.clone(), true, false)
-                    .await
-                    .is_err()
-            );
-            assert!(!front.dispatch_authorized(request.clone()).await.ok);
-            let denied = front
-                .guarded_dispatch(Some(child_pid), guidance, request.clone())
-                .await;
-            let error = denied.error.unwrap();
-            assert_eq!(error.code, crate::ipc::codes::NOT_A_PERSON);
-            assert_eq!(
-                error.reason,
-                Some(crate::ipc::IdentityReason::PermissionDenied)
-            );
-            assert!(!error.message.contains("local-helper"));
-            let local = front
-                .guarded_dispatch(Some(std::process::id()), guidance, request)
-                .await;
-            assert!(local.error.unwrap().message.contains("No personal desk"));
-        }
+        let request = Request::Personal(crate::ipc::PersonalRequest::Chairs);
+        let guidance = approval_guard::person_only(&request).unwrap();
+        assert!(refusal(&request).is_some());
+        assert!(
+            front
+                .node_up_call("node", request.clone(), true, false)
+                .await
+                .is_err()
+        );
+        assert!(!front.dispatch_authorized(request.clone()).await.ok);
+        let denied = front
+            .guarded_dispatch(Some(child_pid), guidance, request.clone())
+            .await;
+        let error = denied.error.unwrap();
+        assert_eq!(error.code, crate::ipc::codes::NOT_A_PERSON);
+        assert_eq!(
+            error.reason,
+            Some(crate::ipc::IdentityReason::PermissionDenied)
+        );
+        assert!(!error.message.contains("local-helper"));
+        let local = front
+            .guarded_dispatch(Some(std::process::id()), guidance, request)
+            .await;
+        assert_ne!(
+            local.error.map(|error| error.code).as_deref(),
+            Some(crate::ipc::codes::NOT_A_PERSON)
+        );
 
         let decide = Request::RecordDecision {
             committee: "ops".parse().unwrap(),

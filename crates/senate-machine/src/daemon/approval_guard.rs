@@ -194,11 +194,6 @@ pub(crate) fn request_effect(request: &Request) -> RequestEffect {
         } => {
             if session != &SessionSelector::default() {
                 SessionOrRead
-            } else if matches!(
-                operation,
-                senate_core::api::ThreadOperation::RevokeDelegation
-            ) {
-                Operator
             } else if operation.requires_execution_authority() {
                 Presence
             } else {
@@ -624,10 +619,6 @@ pub(crate) fn refused_behind_ssh(request: &Request) -> bool {
         | Request::SetCard { .. }
         | Request::ObserveAdmin { .. }
         | Request::DeskWorker { .. }
-        | Request::ThreadMutate {
-            operation: senate_core::api::ThreadOperation::RevokeDelegation,
-            ..
-        }
         | Request::Personal(_)
         | Request::Secretaries { .. }
         | Request::OrderRunNow { .. }
@@ -663,10 +654,6 @@ fn routine_operator_action(request: &Request) -> bool {
             | Request::RemoveAlias { .. }
             | Request::SetCommitteeSeat { .. }
             | Request::SetCommitteeSeatPolicy { .. }
-            | Request::ThreadMutate {
-                operation: senate_core::api::ThreadOperation::RevokeDelegation,
-                ..
-            }
             | Request::Personal(_)
             | Request::SetReviewMode { .. }
     ) {
@@ -756,7 +743,10 @@ pub(super) fn person_only_in(request: &Request, locale: Locale) -> Option<&'stat
                 "Only the human Speaker can open or dissolve a joint mandate.",
             )
         }
-        Request::Personal(_) => locale.pick("请本人在控制面本机管理个人授权。","Manage personal grants from your own terminal on the control plane."),
+        Request::Personal(_) => locale.pick(
+            "请本人在控制面本机的终端查看并确认主席任命。",
+            "Review and confirm chair appointments from your own terminal on the control plane.",
+        ),
         Request::RecordDecision { .. } => locale.pick(
             "决定由本人记录：请用 propose_decision 提议，或请本人在自己的终端或 Senate app 中记录",
             "Only the person records a decision: propose one with `propose_decision`, or ask the person to record it from their own terminal or the Senate app",
@@ -951,11 +941,7 @@ pub(crate) fn person_confirmed_for_agent(request: &Request) -> bool {
 #[cfg(any(target_os = "macos", test))]
 pub(crate) fn always_requires_touch(request: &Request) -> bool {
     if let Request::ThreadMutate { operation, .. } = request {
-        return operation.requires_execution_authority()
-            && !matches!(
-                operation,
-                senate_core::api::ThreadOperation::RevokeDelegation
-            );
+        return operation.requires_execution_authority();
     }
     matches!(
         request,
@@ -1171,10 +1157,9 @@ impl Front {
                         .await,
                     )
                 }
-                Request::Personal(ipc::PersonalRequest::View) => {
-                    wrap(self.personal(ipc::PersonalRequest::View).await)
+                Request::Personal(ipc::PersonalRequest::EnableChairs { .. }) => {
+                    Reply::err(IpcError::bad_request("Chair confirmation required"))
                 }
-                Request::Personal(action) => wrap(self.personal(action).await),
                 _ => self.dispatch(request).await,
             },
             Err(_)
@@ -3474,17 +3459,6 @@ mod tests {
             },
         };
 
-        let revoke = Request::ThreadMutate {
-            reviewed: None,
-            session: SessionSelector::default(),
-            committee: CommitteeId::new("office").unwrap(),
-            thread: Seq(1),
-            id: EventId::new(),
-            operation: ThreadOperation::RevokeDelegation,
-        };
-        assert_eq!(request_effect(&revoke), RequestEffect::Operator);
-        assert!(!always_requires_touch(&revoke));
-        assert!(!crate::app_confirmation::required(&revoke));
         let discussion = forward(SessionSelector::default(), false);
         assert_eq!(request_effect(&discussion), RequestEffect::PersonWrite);
         assert!(!always_requires_touch(&discussion));

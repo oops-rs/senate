@@ -21,8 +21,9 @@ pub(super) const UNVERIFIED_REQUEST: &str = "unverified_request";
 /// The queue's reason for a request put to a chair that was accepted, refused
 /// or lapsed before the chair was told of it.
 const HANDOFF_SETTLED: &str = "handoff_settled";
-/// The queue's reason for a request that an execution proxy authorized.
-pub(super) const EXECUTION_PROXY_REVOKED: &str = "execution_proxy_revoked";
+/// The queue's reason for a request whose authorization ended, or is of a
+/// kind that counts no more.
+const DELEGATION_REVOKED: &str = "delegation_revoked";
 
 /// What became of one item at its delivery-time check.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -35,20 +36,20 @@ pub(super) enum Recheck {
     Unchecked,
 }
 
-/// Changes observed between a server lookup and the final local handoff.
-/// Parent and chair changes require a fresh lookup for affected children.
+/// Changes observed between a server lookup and the final local handoff. An
+/// item with a permit that one of them concerns is looked up again.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum GrantChange {
-    Revoked(EventId),
-    Parent(Seq),
+    /// The thread was taken over, held or closed.
+    Thread(Seq),
     Seats,
 }
 
 /// What an item with a permit rests on.
 #[derive(Clone)]
 struct Basis {
-    /// The thread the permit comes from: one whose change ends it.
-    parent: Seq,
+    /// The thread of the item: a change to it can end the permit.
+    thread: Seq,
     grant: EventId,
     expires_at: Option<chrono::DateTime<chrono::Utc>>,
 }
@@ -91,8 +92,7 @@ impl SeatChecks {
                 let changed = |change| seen.contains(&(key.1.clone(), change));
                 !lagged
                     && basis.expires_at.is_none_or(|end| end > now)
-                    && !changed(GrantChange::Revoked(basis.grant.clone()))
-                    && !changed(GrantChange::Parent(basis.parent))
+                    && !changed(GrantChange::Thread(basis.thread))
                     && !changed(GrantChange::Seats)
             })
         });
@@ -105,7 +105,7 @@ impl SeatChecks {
             if let Some(basis) = self.permits.get(key) {
                 shared
                     .store
-                    .remember_handoff(&key.0, &key.1, basis.parent, &basis.grant)?;
+                    .remember_handoff(&key.0, &key.1, basis.thread, &basis.grant)?;
             }
         }
         claim(&keys)
@@ -113,15 +113,6 @@ impl SeatChecks {
 }
 
 impl Shared {
-    /// After a successful personal revoke, invalidate local permits before
-    /// acknowledging it. Claims already committed under this lock are in flight.
-    pub(crate) fn revoke_personal_roots(&self, committee: &CommitteeId, roots: &[EventId]) {
-        let changes = lock(&self.seat_revocations);
-        for root in roots {
-            let _ = changes.send((committee.clone(), GrantChange::Revoked(root.clone())));
-        }
-    }
-
     pub(super) fn is_own_person_direct(&self, event: &Event) -> bool {
         if !lock(&self.person_kind).is_person()
             || event.is_simulated()
@@ -249,8 +240,20 @@ impl Shared {
         if senate_core::Handoff::of(event).is_some() {
             return self.recheck_handoff(item).await;
         }
+        // Nobody gives an execution proxy, a child budget or a personal grant
+        // any more. What one authorized before and was never handed over
+        // starts nothing.
+        if senate_core::ExecutionAuthPayload::of(event)
+            .is_some_and(|auth| format::is_retired(&auth.mode))
+        {
+            return self.cancel_batch(
+                item,
+                DELEGATION_REVOKED,
+                "this kind of authorization counts no more",
+            );
+        }
         if senate_core::delegation::grant_id(event).is_some() {
-            // Subscribe before asking. A streamed revocation between this
+            // Subscribe before asking. A streamed change between this
             // lookup and the final push/hook claim invalidates that claim.
             checks
                 .changes
@@ -268,18 +271,14 @@ impl Shared {
             else {
                 return self.cancel_batch(
                     item,
-                    "delegation_revoked",
-                    "parent delegation no longer valid",
+                    DELEGATION_REVOKED,
+                    "the authorization no longer holds",
                 );
-            };
-            let parent = match senate_core::ExecutionAuthPayload::of(event).map(|a| a.mode) {
-                Some(senate_core::ExecutionAuthMode::Delegated { parent, .. }) => parent,
-                _ => event.thread.unwrap_or(event.seq),
             };
             checks.permits.insert(
                 item.key(),
                 Basis {
-                    parent,
+                    thread: event.thread.unwrap_or(event.seq),
                     grant: permit.grant_id,
                     expires_at: permit.expires_at,
                 },
@@ -300,21 +299,6 @@ impl Shared {
             return self.cancel_batch(item, UNVERIFIED_REQUEST, "nothing authorizes this request");
         }
 
-        // c) No secretary holds an execution proxy any more. What one
-        // authorized before and was never handed over starts nothing.
-        if senate_core::ExecutionAuthPayload::of(event).is_some_and(|auth| {
-            matches!(
-                auth.mode,
-                senate_core::ExecutionAuthMode::SecretaryProxy { .. }
-            )
-        }) {
-            return self.cancel_batch(
-                item,
-                EXECUTION_PROXY_REVOKED,
-                "an execution proxy authorizes nothing any more",
-            );
-        }
-
         Ok(Recheck::Deliver)
     }
 
@@ -329,7 +313,7 @@ impl Shared {
             Some(&item.agent),
             &event.committee,
             event.seq,
-            matches!(reason, UNVERIFIED_REQUEST | "delegation_revoked"),
+            matches!(reason, UNVERIFIED_REQUEST | DELEGATION_REVOKED),
             reason,
         )?;
         tracing::info!(

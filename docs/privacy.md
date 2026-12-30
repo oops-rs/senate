@@ -88,15 +88,11 @@ bridge or A2A seat checks `GET /v1/committees/{committee}/delegation?seq={seq}`
 on the configured Senate server. The check sends the committee and event
 number with normal authentication. It returns only the current owner's
 event and grant IDs, seat, owner and optional expiry, or no permit.
-There is no separate budget preview or additional service.
+There is no additional service.
 
-For a personal secretary request and its delegated children, only the
-control plane’s in-process link for the person can receive a permit.
-HTTP clients, managed seats and compute nodes receive no permit, even
-if a session moves after dispatch. The control plane replaces any
-`X-Senate-Node-Relay` values on a forwarded node request with `1` before
-sending it to the configured Senate server. This marker carries no
-identity. Ordinary direct approvals remain available on those routes.
+The control plane replaces any `X-Senate-Node-Relay` values on a forwarded
+node request with `1` before sending it to the configured Senate server.
+This marker carries no identity.
 
 ## Local session context
 

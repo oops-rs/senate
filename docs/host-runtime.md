@@ -105,9 +105,10 @@ independently re-verifies execution authority right before push or hook handover
 - **Work a chair answers for (`ExecutionAuthMode::Appointed`):** the server is
   asked for its permit, and without one the item is cancelled
   (`delegation_revoked`).
-- **Execution proxies (`ExecutionAuthMode::SecretaryProxy`):** cancelled
-  (`execution_proxy_revoked`). Nobody can give one any more; old logs hold what
-  they authorized.
+- **Work that an execution proxy, a child budget or a personal grant
+  authorized (`ExecutionAuthMode::{SecretaryProxy, Delegated,
+  PersonalSecretary}`):** cancelled (`delegation_revoked`). Nobody can give one
+  any more; old logs hold what they authorized.
 - **Speaker-desk revocation (`"desk-revoked"`):** desk-only (`SPEAKER_META`)
   items not directly addressed to `senator::<agent>` are cancelled both before
   triggering a hibernation wake and right before `deliver_to` if the session's

@@ -49,7 +49,6 @@ pub(crate) struct AppState {
     pub(crate) invitations: invitations::Invitations,
     pub(crate) store: Arc<dyn sins::storage::LogStore>,
     pub(crate) ops: Context,
-    pub(crate) dispatched: crate::personal::Known,
     pub(crate) cards: Option<Arc<senate_observe::Registry>>,
 
     pub(crate) bound: std::net::SocketAddr,
@@ -388,60 +387,23 @@ async fn remove_alias(
     Ok(StatusCode::NO_CONTENT)
 }
 
-/// The person's own in-process link, with the desk that settles dispatches.
-#[derive(Clone)]
-pub(crate) struct PersonalLink(pub(crate) crate::Personal);
-
 async fn delegation(
-    local: Option<axum::Extension<PersonalLink>>,
     State(state): State<AppState>,
     person: Person,
     caller: CallerCommittee,
     path: Result<Path<String>, PathRejection>,
     params: Result<Query<DelegationQuery>, QueryRejection>,
 ) -> Result<Json<Option<sins::DelegationPermit>>, ApiFailure> {
-    let path = decode_path(path)?;
-    let value = crate::ops::common::delegation(
+    crate::ops::common::delegation(
         state.ops,
         person,
         caller.0,
-        Ok(path.clone()),
+        decode_path(path),
         query(params).map_err(Into::into),
     )
-    .await?;
-    if let Some(axum::Extension(PersonalLink(desk))) = &local
-        && let Some(permit) = &value
-        && !desk
-            .settled(&committee_id(&path)?, &permit.grant_id)
-            .await
-            .unwrap_or(false)
-    {
-        // An error, not a missing permit: the caller must hold and ask again.
-        return Err(ApiFailure::new(
-            503u16,
-            "unavailable",
-            "this personal request is not settled yet",
-        ));
-    }
-    if local.is_none()
-        && let Some(permit) = &value
-        && state.dispatched.may_be_personal(&committee_id(&path)?)
-    {
-        // The kernel binds both a child and its parent permit to the
-        // stored decision. For a personal grant that decision IS the root.
-        // Only an ordinary Direct decision may leave this daemon.
-        let committee = committee_id(&path)?;
-        let Ok(Some(grant)) = state.store.get_by_id(&committee, &permit.grant_id).await else {
-            return Ok(Json(None));
-        };
-        if !matches!(
-            sins::ExecutionAuthPayload::of(&grant).map(|auth| auth.mode),
-            Some(sins::ExecutionAuthMode::Direct)
-        ) {
-            return Ok(Json(None));
-        }
-    }
-    Ok(Json(value))
+    .await
+    .map(Json)
+    .map_err(Into::into)
 }
 
 /// `/v1/me`: [`Me`], whose body omits a person's kind as older readers

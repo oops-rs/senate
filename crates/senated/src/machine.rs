@@ -1285,13 +1285,9 @@ mod tests {
 
     #[tokio::test]
     async fn old_personal_settings_load_without_exposing_a_route() -> anyhow::Result<()> {
-        use senate_core::personal::PersonalDesk as _;
-        for (config, _) in [
-            ("person = \"alice\"\n", false),
-            (
-                "person = \"alice\"\n[personal_dispatch]\nenabled = true\n[delegation]\nlimit = 8\n",
-                true,
-            ),
+        for config in [
+            "person = \"alice\"\n",
+            "person = \"alice\"\n[personal_dispatch]\nenabled = true\n[delegation]\nlimit = 8\n",
         ] {
             let dir = tempfile::tempdir()?;
             let machine = Machine::start_with(
@@ -1308,10 +1304,7 @@ mod tests {
                 .daemon
                 .local_bridge()
                 .ok_or_else(|| anyhow::anyhow!("missing local router"))?;
-            let desk = link
-                .personal()
-                .ok_or_else(|| anyhow::anyhow!("missing personal desk"))?;
-            assert!(desk.receipts().await?.is_empty());
+            assert!(link.personal().is_some());
             let http = reqwest::Client::builder().no_proxy().build()?;
             for path in [
                 "/v1/personal",

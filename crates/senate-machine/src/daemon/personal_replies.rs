@@ -134,34 +134,3 @@ pub(super) async fn acknowledge(delivery: Box<dyn ReplyDelivery>) {
         tracing::warn!(%e,"personal reminder accepted, retrying acknowledgement on next poll");
     }
 }
-
-impl Shared {
-    // SINS writes one unaddressed note. Only the original request's named
-    // chair gets it, through ordinary committee ingest and its cursor.
-    pub(super) async fn personal_revocation_for(
-        &self,
-        agent: &SenatorName,
-        event: &Event,
-    ) -> Result<bool, Intake> {
-        let (Some(seq), Some(id)) = (event.thread, event.meta.get(meta::DELEGATION_REVOKED)) else {
-            return Ok(false);
-        };
-        if event.kind != Kind::Note || !event.to.is_empty() {
-            return Ok(false);
-        }
-        let root = self
-            .fetch_event(&event.committee, seq)
-            .await
-            .map_err(|e| Intake::Failed(anyhow::anyhow!("{}", e.message)))?;
-        Ok(root.kind == Kind::Request
-            && root.thread.is_none()
-            && root.to == [Address::senator(agent)]
-            && *id == serde_json::json!(root.id)
-            && senate_core::ExecutionAuthPayload::of(&root).is_some_and(|auth| {
-                matches!(
-                    auth.mode,
-                    senate_core::ExecutionAuthMode::PersonalSecretary { .. }
-                ) && event.from == Address::senior(&auth.authorized_by)
-            }))
-    }
-}

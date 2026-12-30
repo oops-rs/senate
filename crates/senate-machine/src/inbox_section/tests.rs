@@ -301,7 +301,7 @@ fn a_revoked_or_expired_grant_is_never_shown_as_authorized_or_reauthorized_by_li
     let revoke = log
         .event(Kind::Status, "senator::alice", "")
         .in_thread(Seq(1))
-        .with_meta(meta::DELEGATION_REVOKED, serde_json::json!(EventId::new()));
+        .with_meta("delegation_revoked", serde_json::json!(EventId::new()));
     log.put(revoke);
     let t = log.thread(child);
     assert!(t.is_authorized());

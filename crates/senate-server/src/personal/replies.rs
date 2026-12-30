@@ -1,11 +1,106 @@
-//! Private projection of dispatched threads. Subscribe before replay.
-//! Notifications (including lag) are hints only. Log order decides.
+//! News of the requests that a secretary sent under a personal grant, for
+//! that secretary only. Subscribe before replay. Notifications (including
+//! lag) are hints only. Log order decides.
 use super::*;
 use senate_core::personal::ReplyChange;
 use senate_core::secretary_work::{SecretaryReminder, SecretaryWorkOp, SecretaryWorkRequest};
-use sins::{Kind, StatusPayload, StatusState, engine::host::Observation};
+use sins::{
+    ExecutionAuthMode, ExecutionAuthPayload, Kind, Name, StatusPayload, StatusState,
+    engine::host::Observation,
+};
 use std::collections::{BTreeMap, BTreeSet};
 use tokio::sync::{OwnedMutexGuard, broadcast};
+
+const PAGE: usize = 500;
+
+/// One request that a secretary sent, bound to a slot of its grant.
+#[derive(Deserialize)]
+struct Operation {
+    operation: EventId,
+    actor: SenatorName,
+    item: EventId,
+    grant: EventId,
+    slot: u32,
+}
+
+/// Where a grant is recorded. Its terms are in the batch.
+#[derive(Deserialize)]
+struct Line {
+    batch: EventId,
+    /// Where the log stood when the person confirmed the grant.
+    since: Seq,
+}
+
+#[derive(Deserialize)]
+struct Batch {
+    lines: Vec<Grant>,
+}
+
+#[derive(Deserialize)]
+struct Grant {
+    id: EventId,
+    principal: Name,
+    secretary: SenatorName,
+    committee: CommitteeId,
+}
+
+/// Where the request of a slot stands.
+#[derive(Deserialize)]
+struct Root {
+    seq: Seq,
+}
+
+impl Personal {
+    async fn grant(&self, id: &EventId) -> Result<(Grant, Seq), PersonalError> {
+        let unknown = || PersonalError::Refused("no such personal grant".into());
+        let line: Line = self
+            .record(&format!("line:{id}"))
+            .await?
+            .ok_or_else(unknown)?;
+        let batch: Option<Batch> = self.record(&format!("batch:{}", line.batch)).await?;
+        let grant = batch
+            .and_then(|batch| batch.lines.into_iter().find(|g| &g.id == id))
+            .ok_or_else(unknown)?;
+        Ok((grant, line.since))
+    }
+
+    /// The request that spent `slot`. Its place is looked for in the log if
+    /// the sender stopped before it recorded it.
+    async fn root(
+        &self,
+        grant: &Grant,
+        slot: u32,
+        since: Seq,
+    ) -> Result<Option<Seq>, PersonalError> {
+        let recorded: Option<Root> = self.record(&format!("root:{}:{slot}", grant.id)).await?;
+        if let Some(root) = recorded {
+            return Ok(Some(root.seq));
+        }
+        let mut after = since;
+        loop {
+            let page = self
+                .store
+                .read(&grant.committee, after, PAGE)
+                .await
+                .map_err(stored)?;
+            let Some(last) = page.last() else {
+                return Ok(None);
+            };
+            after = last.seq;
+            let found = page.iter().find(|event| {
+                event.thread.is_none()
+                    && ExecutionAuthPayload::of(event).is_some_and(|auth| {
+                        matches!(auth.mode, ExecutionAuthMode::PersonalSecretary {
+                            ref grant_id, slot: spent, ..
+                        } if grant_id == &grant.id && spent == slot)
+                    })
+            });
+            if let Some(event) = found {
+                return Ok(Some(event.seq));
+            }
+        }
+    }
+}
 
 pub(super) struct Replies {
     observer: Arc<Observation>,
@@ -69,26 +164,26 @@ fn key(reply: &PersonalReply) -> String {
 impl Index {
     async fn load(desk: &Personal, observer: &Observation) -> Result<Self, PersonalError> {
         let mut index = Index::default();
-        let principal = SenatorName::new(desk.person()?.into_name())
-            .map_err(|e| PersonalError::Invalid(e.to_string()))?;
-        for record in desk.dispatched().await? {
-            let (grant, line) = desk.grant(&record.grant).await?;
-            if grant.principal != desk.person()?.into_name() || grant.secretary != record.actor {
+        let person = desk.person()?.into_name();
+        let principal =
+            SenatorName::new(person.clone()).map_err(|e| PersonalError::Invalid(e.to_string()))?;
+        let operations = desk
+            .store
+            .registry(&format!("{PREFIX}operation:"))
+            .await
+            .map_err(stored)?;
+        for (_, value) in operations {
+            let sent: Operation = decode(value)?;
+            let (grant, since) = desk.grant(&sent.grant).await?;
+            if grant.principal != person || grant.secretary != sent.actor {
                 continue;
             }
-            let root = match record.root {
-                Some(root) => root,
-                None => {
-                    // Lost dispatch response, possibly even before record_root.
-                    let Some(event) = desk.find_root(&grant, record.slot, line.since).await? else {
-                        continue;
-                    };
-                    event.seq
-                }
+            let Some(root) = desk.root(&grant, sent.slot, since).await? else {
+                continue;
             };
             index
                 .projects
-                .entry(record.committee)
+                .entry(grant.committee)
                 .or_default()
                 .roots
                 .insert(
@@ -96,9 +191,9 @@ impl Index {
                     RootState {
                         reminder: SecretaryReminder {
                             principal: principal.clone(),
-                            to: record.actor,
-                            item: record.item,
-                            id: record.operation,
+                            to: sent.actor,
+                            item: sent.item,
+                            id: sent.operation,
                         },
                         last: None,
                     },

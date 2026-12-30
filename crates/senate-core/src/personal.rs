@@ -1,59 +1,11 @@
-//! The kernel's [`SecretaryGrant`] is the only authority. A receipt here is
-//! history: it never shows that a grant is still in force.
+//! What only the local person's desk can do, and the private news of requests
+//! that a secretary sent under a personal grant. No such grant counts any more.
 
 use async_trait::async_trait;
-use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
-use crate::secretary_work::{SecretaryGrant, SecretaryReminder};
-use crate::{CommitteeId, EventId, SenatorName, Seq};
-
-/// How far one line got. Lines take effect one by one.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "state", rename_all = "snake_case")]
-pub enum LineState {
-    /// An earlier line failed, so this one was not attempted.
-    NotTried,
-    /// An attempt started and its result is not known.
-    Unknown,
-    Issued,
-    /// The kernel refused it.
-    Refused {
-        reason: String,
-    },
-    /// A revocation started. Nothing is dispatched under the grant.
-    Revoking,
-    Revoked {
-        at: DateTime<Utc>,
-    },
-}
-
-/// Why a grant can no longer be used, as far as the host can tell.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "standing", rename_all = "snake_case")]
-pub enum Standing {
-    /// Never issued, or not known to be.
-    NotIssued,
-    Revoked,
-    Expired,
-    /// The committee's chair changed after the grant was confirmed.
-    ChairChanged,
-    /// Nothing recorded here ended it. The kernel may still have retired
-    /// it: it alone decides, at each dispatch.
-    Unverified,
-}
-
-/// One line's receipt.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct GrantReceipt {
-    pub grant: SecretaryGrant,
-    pub line: LineState,
-    pub standing: Standing,
-    /// Known request ids for invalidating outstanding delivery permits.
-    /// Older receipts lack this history. Never use it as authorization.
-    #[serde(default)]
-    pub root_events: Vec<EventId>,
-}
+use crate::secretary_work::SecretaryReminder;
+use crate::{CommitteeId, SenatorName, Seq};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]
 #[serde(tag = "code", content = "message", rename_all = "snake_case")]
@@ -145,8 +97,6 @@ pub trait PersonalDesk: Send + Sync {
         Some("unknown server readers")
     }
 
-    async fn receipts(&self) -> Result<Vec<GrantReceipt>, PersonalError>;
-    async fn revoke(&self, grant: &EventId) -> Result<GrantReceipt, PersonalError>;
     /// The next private reminder for each currently appointed session.
     async fn replies(&self, agents: &[SenatorName]) -> Result<Vec<PersonalReply>, PersonalError>;
     /// Recheck appointment and access immediately before the transport handoff.

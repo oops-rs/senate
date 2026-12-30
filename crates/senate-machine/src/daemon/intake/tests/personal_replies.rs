@@ -1,7 +1,7 @@
 use super::*;
 use crate::daemon::personal_replies::{acknowledge, hook_handoff};
 use senate_core::secretary_work::{
-    SecretaryGrant, SecretaryWorkOp, SecretaryWorkReply, SecretaryWorkRequest, SetSecretarySession,
+    SecretaryWorkOp, SecretaryWorkReply, SecretaryWorkRequest, SetSecretarySession,
 };
 use senate_core::{Principal, RosterConfig, SeatedAgent};
 #[path = "../../../../../senate-server/tests/support/legacy_work.rs"]
@@ -71,17 +71,7 @@ async fn legacy_private_replies_survive_restart_and_lost_ack() -> anyhow::Result
 
     let store = Arc::new(senate_log::MemoryStore::new());
     let item = EventId::new();
-    let grant = SecretaryGrant {
-        id: EventId::new(),
-        principal: alice.clone(),
-        secretary: actor.clone(),
-        committee: project.clone(),
-        chair: chair.clone(),
-        expires_at: chrono::Utc::now() + chrono::TimeDelta::hours(1),
-        max_requests: 1,
-        max_children: 1,
-    };
-
+    let grant = legacy_work::grant(&alice, &actor, &project, &chair);
     let root = legacy_work::seed(store.as_ref(), &grant, &item).await?;
     let server = Server::builder(
         ServerConfig::new(

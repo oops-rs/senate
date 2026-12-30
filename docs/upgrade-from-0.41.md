@@ -51,12 +51,12 @@ cannot verify. After enabling, older clients and nodes are refused.
   and wakes. Your direct starts bypass the queue and count toward the
   limit. Each machine's own limit still applies.
 - A chair can start a worker. Its first task waits for you. Approval
-  covers one task. Existing permits keep their terms. Unused grant and
-  delegation slots are lost. Old `[delegation]` settings are ignored.
-  You can only list or revoke old personal grants with `senate personal view`
-  and `senate personal revoke ID` on the control plane.
-- Proxies approve nothing. `senate handover` takes no new goals. For past
-  results use `senate handover-result --name NAME --key KEY` on the original machine.
+  covers one task. Old `[delegation]` settings are ignored.
+- Personal grants, delegation slots and proxies count no more. Work that one
+  of them authorized and that has not started will not start. Finish it before
+  the upgrade or ask for it again.
+- `senate handover` takes no new goals. For past results use
+  `senate handover-result --name NAME --key KEY` on the original machine.
 
 ## 4. Optional one-time confirmation
 
@@ -83,10 +83,10 @@ Removal or replacement ends the chair's authority and its term's permits.
 
 **Never enabled?** Finish or cancel queued starts and finish pending
 follow-ups. 0.41.0 cannot resume the queue and may revive proxies and
-unused grants. Revoke unwanted grants before stopping everything as above.
-Senate 0.48 is the last version that can remove a proxy: remove unwanted
-ones there with `senate desk secretary desk revoke-proxy NAME`, or restore
-the backups as below. Keep the current homes.
+unused grants. Senate 0.48 is the last version that can end them, with
+`senate personal revoke ID` and `senate desk secretary desk revoke-proxy NAME`.
+End the unwanted ones there before stopping everything as above, or restore
+the backups as below. Otherwise keep the current homes.
 
 **Ever enabled?** 0.41.0 can start without warning and treat authorized
 work as waiting for you. Stop everything. Restore each computer's own

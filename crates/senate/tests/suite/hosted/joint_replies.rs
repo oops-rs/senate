@@ -8,7 +8,7 @@ use senate_bridge::{
 };
 #[path = "../../../../senate-server/tests/support/legacy_work.rs"]
 mod legacy_work;
-use senate_core::secretary_work::{SecretaryGrant, SetSecretarySession};
+use senate_core::secretary_work::SetSecretarySession;
 use senate_core::{Address, EventId, Kind, NewEvent, Principal, RosterConfig, SeatedAgent};
 use senate_server::{Administration, Server, ServerConfig, TokenConfig};
 use std::sync::Arc;
@@ -125,17 +125,7 @@ async fn run() -> anyhow::Result<()> {
     let (sid, old, _) = f.sleep().await;
     f.h.stop().await;
     server.shutdown().await?;
-    let grant = SecretaryGrant {
-        id: EventId::new(),
-        principal: alice.clone(),
-        secretary: actor.clone(),
-        committee: target.clone(),
-        chair: chair.clone(),
-        expires_at: chrono::Utc::now() + chrono::TimeDelta::hours(1),
-        max_requests: 1,
-        max_children: 0,
-    };
-
+    let grant = legacy_work::grant(&alice, &actor, &target, &chair);
     let item = EventId::new();
     let root = legacy_work::seed(store.as_ref(), &grant, &item).await?;
     let server = start().await?;

@@ -1266,29 +1266,33 @@ impl Inner {
         } else {
             senate_core::ExecutionAuthPayload::of(event)
         };
+        // Nobody gives an execution proxy, a child budget or a personal grant
+        // any more. What one authorized before and never ran starts nothing.
+        if auth.as_ref().is_some_and(|auth| {
+            matches!(
+                auth.mode,
+                senate_core::ExecutionAuthMode::SecretaryProxy { .. }
+                    | senate_core::ExecutionAuthMode::Delegated { .. }
+                    | senate_core::ExecutionAuthMode::PersonalSecretary { .. }
+            )
+        }) {
+            tracing::info!(
+                committee = %event.committee,
+                seq = %event.seq,
+                "this kind of authorization counts no more; skipped"
+            );
+            return false;
+        }
         if senate_core::delegation::grant_id(event).is_some() {
             return matches!(self.api.delegation(&event.committee,event.seq).await,
                 Ok(Some(permit)) if permit.allows(event,self.senator(),&self.person,chrono::Utc::now()));
         }
-        if let Some(auth) = auth {
+        if auth.is_some() {
             // An agent cannot authorize what it writes.
             if event.thread.is_none()
                 && event.from != Address::Speaker
                 && !self.people().is_person_address(&event.from)
             {
-                return false;
-            }
-            // No secretary holds an execution proxy any more. What one
-            // authorized before and never ran starts nothing.
-            if matches!(
-                auth.mode,
-                senate_core::ExecutionAuthMode::SecretaryProxy { .. }
-            ) {
-                tracing::info!(
-                    committee = %event.committee,
-                    seq = %event.seq,
-                    "an execution proxy authorizes nothing any more; skipped"
-                );
                 return false;
             }
             return true;
@@ -2299,33 +2303,21 @@ mod tests {
         FinalRead,
     }
 
-    #[derive(Clone, Copy)]
-    enum Delivery {
-        Personal,
-        Delegated,
-    }
-
     #[tokio::test]
-    async fn delegation_during_processing_status() {
-        for case in [Delivery::Personal, Delivery::Delegated] {
-            check_status_race(case).await;
-            for moment in [Moment::Queued, Moment::FinalRead] {
-                tokio::time::timeout(Duration::from_secs(2), run_status_race(case, moment))
-                    .await
-                    .unwrap();
-            }
-        }
-    }
-
-    async fn check_status_race(case: Delivery) {
-        for moment in [Moment::Live, Moment::Processing] {
-            tokio::time::timeout(Duration::from_secs(2), run_status_race(case, moment))
+    async fn a_permit_that_ends_before_the_turn_starts_no_turn() {
+        for moment in [
+            Moment::Live,
+            Moment::Queued,
+            Moment::Processing,
+            Moment::FinalRead,
+        ] {
+            tokio::time::timeout(Duration::from_secs(2), run_status_race(moment))
                 .await
                 .unwrap();
         }
     }
 
-    async fn run_status_race(case: Delivery, moment: Moment) {
+    async fn run_status_race(moment: Moment) {
         let committee: CommitteeId = "refund-v2".parse().unwrap();
         let seat: SenatorName = "a2a-runner".parse().unwrap();
         let (api, tx) = MockSenate::new(false);
@@ -2341,52 +2333,28 @@ mod tests {
         let handle = tokio::spawn(
             A2aSenator::with_text_agent(api.clone(), agent.clone(), config).run(shutdown.clone()),
         );
-        let [command, marker] = delivery_events(&committee, &seat);
+        let [mut event, marker] = delivery_events(&committee, &seat);
         let send = |event| tx.send(StreamItem::Event(Box::new(event))).unwrap();
-        let event = match case {
-            Delivery::Personal | Delivery::Delegated => {
-                let mut event = command;
-                let personal = matches!(case, Delivery::Personal);
-                let grant_id = if personal {
-                    event.meta.insert(meta::DELEGATION_BUDGET.into(), json!({"limit":1,"expires_at":chrono::Utc::now()+chrono::Duration::hours(1)}));
-                    event.id.clone()
-                } else {
-                    senate_core::EventId::new()
-                };
-                let auth = senate_core::ExecutionAuthPayload {
-                    authorized_by: "alice".parse().unwrap(),
-                    target_event_id: None,
-                    note: None,
-                    mode: if personal {
-                        senate_core::ExecutionAuthMode::PersonalSecretary {
-                            secretary: "lead".parse().unwrap(),
-                            grant_id: senate_core::EventId::new(),
-                            slot: 0,
-                        }
-                    } else {
-                        senate_core::ExecutionAuthMode::Delegated {
-                            parent: Seq(1),
-                            grant_id: grant_id.clone(),
-                            command_id: senate_core::EventId::new(),
-                            slot: 0,
-                            worker: seat.clone(),
-                        }
-                    },
-                };
-                event.meta.insert(meta::EXECUTION_AUTH.into(), auth.value());
-                *lock(&api.delegation) = Some(
-                    serde_json::from_value::<senate_core::DelegationPermit>(serde_json::json!({
-                        "event_id": event.id.clone(),
-                        "grant_id": grant_id,
-                        "seat": seat.clone(),
-                        "owner": auth.authorized_by,
-                        "expires_at": chrono::Utc::now() + chrono::Duration::hours(1)
-                    }))
-                    .expect("valid fixture"),
-                );
-                event
-            }
+        let appointment = senate_core::EventId::new();
+        let auth = senate_core::ExecutionAuthPayload {
+            authorized_by: "alice".parse().unwrap(),
+            target_event_id: None,
+            note: None,
+            mode: senate_core::ExecutionAuthMode::Appointed {
+                chair: "lead".parse().unwrap(),
+                appointment: appointment.clone(),
+            },
         };
+        event.meta.insert(meta::EXECUTION_AUTH.into(), auth.value());
+        *lock(&api.delegation) = Some(
+            serde_json::from_value::<senate_core::DelegationPermit>(serde_json::json!({
+                "event_id": event.id.clone(),
+                "grant_id": appointment,
+                "seat": seat.clone(),
+                "owner": auth.authorized_by,
+            }))
+            .expect("valid fixture"),
+        );
         let root = event.thread.unwrap_or(event.seq);
         let expected = event.body.clone();
         if matches!(moment, Moment::Queued) {
@@ -2436,7 +2404,7 @@ mod tests {
 
     /// Old logs hold such work, and it may still wait to be delivered.
     #[tokio::test]
-    async fn what_an_execution_proxy_authorized_starts_no_turn() {
+    async fn what_a_retired_kind_of_grant_authorized_starts_no_turn() {
         let committee: CommitteeId = "refund-v2".parse().unwrap();
         let seat: SenatorName = "a2a-runner".parse().unwrap();
         let (api, tx) = MockSenate::new(false);
@@ -2468,7 +2436,7 @@ mod tests {
         request
             .meta
             .insert(meta::EXECUTION_AUTH.into(), auth.value());
-        // The other way it was written: a note in the request's thread.
+        // The other way a proxy wrote it: a note in the request's thread.
         let earlier = forwarded(4, "authorized later");
         auth.target_event_id = Some(earlier.id.clone());
         let note = NewEvent::new(
@@ -2482,8 +2450,38 @@ mod tests {
         .with_meta(meta::EXECUTION_AUTH, auth.value())
         .into_event(Seq(5), chrono::Utc::now());
         lock(&api.events).push(earlier);
-        let [_, marker] = delivery_events(&committee, &seat);
-        for event in [request, note, marker] {
+        auth.target_event_id = None;
+        let mut asked = |seq, from: &str, mode| {
+            auth.mode = mode;
+            let from = Address::senator(&from.parse().unwrap());
+            NewEvent::new(committee.clone(), Kind::Request, from, "asked by an agent")
+                .to(Address::senator(&seat))
+                .with_meta(meta::EXECUTION_AUTH, auth.value())
+                .into_event(Seq(seq), chrono::Utc::now())
+        };
+        let child = asked(
+            6,
+            "lead",
+            senate_core::ExecutionAuthMode::Delegated {
+                parent: Seq(3),
+                grant_id: senate_core::EventId::new(),
+                command_id: senate_core::EventId::new(),
+                slot: 0,
+                worker: seat.clone(),
+            },
+        );
+        let personal = asked(
+            7,
+            "secretary",
+            senate_core::ExecutionAuthMode::PersonalSecretary {
+                secretary: "secretary".parse().unwrap(),
+                grant_id: senate_core::EventId::new(),
+                slot: 0,
+            },
+        );
+        let [_, mut marker] = delivery_events(&committee, &seat);
+        marker.seq = Seq(8);
+        for event in [request, note, child, personal, marker] {
             tx.send(StreamItem::Event(Box::new(event))).unwrap();
         }
 

@@ -232,11 +232,9 @@ list, claim, submit, and fail delegated Senate intelligent tasks
 
 #### Older grants and outside goals
 
-Use **senate personal view** on the control plane to list earlier grants
-and **senate personal revoke ID** to end one. The local desk reads older
-registry entries, including interrupted decisions. It cannot issue or
-resume grants. Existing requests keep their original limits until they
-expire, lapse or are revoked. A worker already running continues.
+Nobody can give a personal grant any more, and none counts. A request that
+one authorized and that was never delivered is not delivered any more: ask
+for it again. A worker already running continues.
 
 New outside goals are refused. For an earlier submission, use
 **senate handover-result --name NAME --key KEY** on the original machine
@@ -483,20 +481,20 @@ question routing (`senate_core::triage`, [Built-in session decoupling](builtin-s
 **senate thread authorize SEQ --committee NAME** approves only the
 request shown. A person can also approve it in the app. The Mac binds
 its confirmation to the request and rechecks the log entry. The decision
-cannot create child permissions. Unused slots in older budgets lapse.
-The old settings tables for delegation and personal dispatch are ignored.
+cannot create child permissions. The old settings tables for delegation and
+personal dispatch are ignored.
 
 A chair can start workers before the switch is enabled. Each initial
 request waits for the person. Review the list with **senate desk chairs**
 and confirm with **senate desk chairs --enable** on the control plane.
 See [chair authority](chair-authority.md) for term and retry rules.
 
-Older assignments retain their original permit checks at wake and
-delivery. To withdraw a parent's authorization for pending work, use
-**senate thread authorize SEQ --committee NAME --revoke-delegation**.
 A secretary can ask the person to confirm one forward or approval. It
-cannot approve by itself: execution proxies are gone, and a request that one
-authorized and that was never delivered is not delivered any more.
+cannot approve by itself.
+
+Execution proxies, child budgets and personal grants are gone. A request that
+one of them authorized and that was never delivered is not delivered any
+more. The app still shows who authorized it and how.
 
 ## Escalation
 

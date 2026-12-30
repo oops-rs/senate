@@ -585,17 +585,8 @@ mod tests {
         ] {
             assert_eq!(admit(&request, &all(), true), Err(Refusal::NotRemote));
         }
-        for action in [
-            crate::ipc::PersonalRequest::View,
-            crate::ipc::PersonalRequest::Revoke {
-                grant: senate_core::EventId::new(),
-            },
-        ] {
-            assert_eq!(
-                admit(&Request::Personal(action), &all(), true),
-                Err(Refusal::NotRemote)
-            );
-        }
+        let chairs = Request::Personal(crate::ipc::PersonalRequest::Chairs);
+        assert_eq!(admit(&chairs, &all(), true), Err(Refusal::NotRemote));
     }
 
     #[test]

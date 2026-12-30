@@ -1922,7 +1922,7 @@ async fn appointed_startup_survives_unavailable_desk() -> anyhow::Result<()> {
 #[tokio::test]
 async fn appointed_personal_frame_marks_the_first_request() -> anyhow::Result<()> {
     let dir = tempfile::tempdir()?;
-    let req = Request::Personal(ipc::PersonalRequest::View);
+    let req = Request::Personal(ipc::PersonalRequest::Chairs);
     let frame = ipc::request_line(&dir.path().join("fixture"), &req).await?;
     let line = std::str::from_utf8(&frame)?
         .trim_end()

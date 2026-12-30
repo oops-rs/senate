@@ -1,10 +1,41 @@
 //! A persisted operation from 0.41.0, written before starting the new server.
 use senate_core::{
-    Address, Event, EventId, ExecutionAuthMode, ExecutionAuthPayload, Kind, NewEvent, meta,
-    secretary_work::SecretaryGrant,
+    Address, CommitteeId, Event, EventId, ExecutionAuthMode, ExecutionAuthPayload, Kind, Name,
+    NewEvent, SenatorName, meta,
 };
 use senate_log::{LogError, LogStore};
 use serde_json::json;
+
+/// A personal grant as 0.41.0 recorded it.
+#[derive(serde::Serialize)]
+pub struct SecretaryGrant {
+    id: EventId,
+    principal: Name,
+    secretary: SenatorName,
+    committee: CommitteeId,
+    chair: SenatorName,
+    expires_at: chrono::DateTime<chrono::Utc>,
+    max_requests: u8,
+    max_children: u8,
+}
+
+pub fn grant(
+    principal: &Name,
+    secretary: &SenatorName,
+    committee: &CommitteeId,
+    chair: &SenatorName,
+) -> SecretaryGrant {
+    SecretaryGrant {
+        id: EventId::new(),
+        principal: principal.clone(),
+        secretary: secretary.clone(),
+        committee: committee.clone(),
+        chair: chair.clone(),
+        expires_at: chrono::Utc::now() + chrono::TimeDelta::hours(1),
+        max_requests: 1,
+        max_children: 1,
+    }
+}
 
 pub async fn seed(
     store: &dyn LogStore,
@@ -34,7 +65,7 @@ pub async fn seed(
             .to(Address::senator(&grant.chair))
             .with_meta(meta::EXECUTION_AUTH, auth.value())
             .with_meta(
-                meta::DELEGATION_BUDGET,
+                "delegation_budget",
                 json!({"limit":grant.max_children,"expires_at":grant.expires_at}),
             ),
         )

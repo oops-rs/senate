@@ -205,7 +205,6 @@ pub(crate) mod managed_acp;
 mod model_catalog;
 pub(crate) mod node_mode;
 pub(crate) mod order_runner;
-mod personal;
 
 /// How long a session listing uses the aliases it last fetched
 /// ([`Shared::session_aliases`]).

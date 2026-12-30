@@ -498,7 +498,7 @@ impl Shared {
             )),
             // The front serves these: they span Senates.
             // Only the local socket after caller verification may reach the desk.
-            Request::Personal(_) => Reply::err(IpcError::bad_request("Personal grants require the local control plane terminal")),
+            Request::Personal(_) => Reply::err(IpcError::bad_request("Chair appointments require the control plane's own terminal")),
             Request::VerifyHostOperator => Reply::ok(&()),
             Request::Machines => Reply::err(IpcError::bad_request(
                 "the machine list is served by the daemon's front",

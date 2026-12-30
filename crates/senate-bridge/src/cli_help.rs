@@ -19,7 +19,6 @@ const RESOURCES: &[&str] = &[
     "context",
     "senator",
     "desk",
-    "personal",
     "app",
     "appointment",
 ];
@@ -159,7 +158,6 @@ fn command(terminal: Option<Terminal>) -> Command {
             ("context", "查看会话上下文、观测用量和压缩边界。"),
             ("senator", "管理参议员、别名和职责。"),
             ("desk", "处理议长待办事项并管理秘书和工作凭据。"),
-            ("personal", "在控制面查看或撤销旧授权。"),
             ("setup", "配置本机并检查运行状态。"),
             ("machines", "列出控制平面及其计算节点。"),
             ("update", "检查并安装 Senate 更新。"),

@@ -35,8 +35,6 @@ mod cli_observe;
 mod cli_open;
 #[path = "cli_order.rs"]
 mod cli_order;
-#[path = "cli_personal.rs"]
-mod cli_personal;
 #[path = "cli_proposal.rs"]
 mod cli_proposal;
 #[path = "cli_node.rs"]
@@ -317,11 +315,6 @@ enum Cmd {
     /// in person (or the owner of the agent serving as Speaker), from your
     /// own terminal.
     Desk(cli_desk::Desk),
-    /// List and revoke older grants on the control plane.
-    Personal {
-        #[command(subcommand)]
-        action: cli_personal::PersonalCmd,
-    },
     /// List this control plane and its compute nodes.
     ///
     /// Each machine's name, whether it is online, its role, OS and
@@ -1024,7 +1017,6 @@ fn run(command: Cmd, output: Output) -> anyhow::Result<()> {
         Cmd::Terminal(args) => cli_terminal::run(args),
         Cmd::Appointment(args) => cli_appointment::run(args),
         Cmd::Desk(args) => cli_desk::run(args),
-        Cmd::Personal { action } => cli_personal::run(action),
         Cmd::Update(args) => cli_update::run(args, cli_locale()),
         Cmd::Setup {
             command: Some(command),

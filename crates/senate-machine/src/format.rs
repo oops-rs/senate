@@ -902,14 +902,21 @@ fn verified_for(
     {
         return None;
     }
-    // No secretary holds an execution proxy any more.
-    if matches!(
-        auth.mode,
-        senate_core::ExecutionAuthMode::SecretaryProxy { .. }
-    ) {
+    if is_retired(&auth.mode) {
         return None;
     }
     Some(auth)
+}
+
+/// An execution proxy, a child budget or a personal grant: old logs name
+/// them, nobody can give one any more, and none authorizes anything.
+pub(crate) fn is_retired(mode: &senate_core::ExecutionAuthMode) -> bool {
+    matches!(
+        mode,
+        senate_core::ExecutionAuthMode::SecretaryProxy { .. }
+            | senate_core::ExecutionAuthMode::Delegated { .. }
+            | senate_core::ExecutionAuthMode::PersonalSecretary { .. }
+    )
 }
 
 /// Who authorized execution and how, and the authorization's note, as
@@ -1088,11 +1095,7 @@ pub fn footer(event: &Event, me: &Reader, locale: Locale) -> Option<String> {
         });
     }
     if let Some(auth) = verified_execution_auth(event, me)
-        && matches!(
-            auth.mode,
-            senate_core::ExecutionAuthMode::Delegated { .. }
-                | senate_core::ExecutionAuthMode::Appointed { .. }
-        )
+        && matches!(auth.mode, senate_core::ExecutionAuthMode::Appointed { .. })
     {
         let badge = auth.badge(locale);
         return Some(locale.pick(
@@ -1100,19 +1103,6 @@ pub fn footer(event: &Event, me: &Reader, locale: Locale) -> Option<String> {
             format!(
                 "↳ {badge}. Execute only this request. No further delegation. Report with {answer}."
             ),
-        ));
-    }
-    if let Some(auth) = verified_execution_auth(event, me)
-        && matches!(
-            auth.mode,
-            senate_core::ExecutionAuthMode::PersonalSecretary { .. }
-        )
-        && event.thread.is_none()
-    {
-        let badge = auth.badge(locale);
-        return Some(locale.pick(
-            format!("↳ {badge}。只执行本项任务。不能再次委派。合并、推送、发布、生产部署和扩大权限不在此授权内，需本人另行批准。完成后用 {answer} 回复。"),
-            format!("↳ {badge}. Execute only this request. No further delegation. Merging, pushing, releasing, deploying to production and widening permissions are not covered and need the person's own approval. Report with {answer}."),
         ));
     }
     if is_forwarded_request(event) && !unsure(event) {

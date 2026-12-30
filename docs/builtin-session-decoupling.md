@@ -322,7 +322,7 @@ Right before handing any batch to a live session (`Shared::deliver_to` -> `Share
 - **`ActionDispatchPayload` TTL:** Cancels with `action_dispatch_expired` if `dispatch.spec.expired(now)`.
 - **Requests without an authorization:** Cancels a root `Kind::Request` that carries none and was not written by the seat's own person with `unverified_request`, whatever an earlier verdict on it says.
 - **Work a chair answers for (`ExecutionAuthMode::Appointed`):** Asks the server for the permit; cancels with `delegation_revoked` if there is none, and holds the item if the server cannot say.
-- **Execution proxies (`ExecutionAuthMode::SecretaryProxy`):** Cancels with `execution_proxy_revoked`. Nobody can give one any more; old logs hold what they authorized.
+- **Work that an execution proxy, a child budget or a personal grant authorized (`ExecutionAuthMode::{SecretaryProxy, Delegated, PersonalSecretary}`):** Cancels with `delegation_revoked`. Nobody can give one any more; old logs hold what they authorized.
 - **Desk appointment revocation (`"desk-revoked"`):** Both before triggering a hibernation wake (`delivery.rs:446,501`) and inside `deliver_to` (`delivery.rs:659`), any queued desk-only item (`SPEAKER_META` and not directly addressed to `Address::senator(agent)`) is cancelled with `"desk-revoked"` if `!self.presided_by(&item.agent)`.
 
 ### Scoped `IntelligentTaskGrant` & `AgreementCheck` Boundaries

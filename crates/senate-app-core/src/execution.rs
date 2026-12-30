@@ -23,13 +23,17 @@ use std::time::SystemTime;
 
 use senate_core::api::ThreadOperation;
 use senate_core::{
-    CommitteeId, Event, ExecutionAuthPayload, Kind, Locale, Seq, StatusPayload, StatusState,
-    meta::{self, DELEGATION, DELEGATION_REVOKED},
+    CommitteeId, Event, ExecutionAuthPayload, Kind, Locale, Seq, StatusPayload, StatusState, meta,
 };
 use senate_machine::ipc::{Posted, Request, SessionSelector, ThreadReply};
 use serde::Deserialize;
 
 use crate::ffi::{AppCore, CoreError};
+
+/// Old logs: the parent of a request that was split from another, and the
+/// note that withdrew an authorization. Nothing writes either any more.
+const DELEGATION: &str = "delegation";
+const DELEGATION_REVOKED: &str = "delegation_revoked";
 
 /// Where a request stands on execution.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
