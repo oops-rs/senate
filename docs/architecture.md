@@ -722,6 +722,15 @@ is no log synchronisation between levels.**
   request from above gets a note that it was not delivered, and so does a
   person's answer. Only the answer to what its desk had forwarded up before
   still comes down to whoever asked.
+- A seat of the child whose thread waits on a person is waited for above
+  too. While the command chain is on there, the parent's Speaker gets the
+  question, and answers it or puts it to a person. Whoever decides, the
+  answer reaches the seat and its wait ends in both logs. If the wait ends
+  in the child first, the question is taken back above.
+- While the command chain is on above, a child that is new is not
+  registered: its token does not show that a person is there. `senate
+  status` says so. Switch the chain off there, let the child register and
+  switch it on again. A child that registered before is not affected.
 - When a thread from above was handed to several tasks in the child, a
   person's answer goes to the task that asked last, of what that person had
   seen. When that is not clear, or the thread was handed to another task

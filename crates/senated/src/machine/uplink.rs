@@ -47,9 +47,12 @@
 //!   whoever asked the thread there, else this Senate's owner there; the
 //!   Senate above refuses anyone else. One it cannot take as a `status` (a
 //!   Senate from before this answers 400) goes up as the `note` it always
-//!   was (`meta.relay_asked_person`). When the thread stops waiting here
-//!   (the person answered here, the seat took it back, it was closed),
-//!   that goes up too, as a `status` withdrawing it: one per escalation,
+//!   was (`meta.relay_asked_person`). While the command chain is on above,
+//!   the Speaker there gets the question instead (`meta.redirected` keeps
+//!   whom it was for), and may put it to a person: it is the same wait,
+//!   whoever has it. When the thread stops waiting here (the person
+//!   answered here, the seat took it back, it was closed), that goes up
+//!   too, as a `status` withdrawing it: one per escalation,
 //!   under one id whatever ended it, and never an `archived` (a thread
 //!   closed here stays whoever's it is to close above). A hosted
 //!   session's permission prompt (`meta.approval_wait`) is never passed
@@ -59,16 +62,18 @@
 //!   that thread (their own reply or status from an app or the CLI, an
 //!   approval or a refusal the Speaker's office there records as theirs,
 //!   a chat reply it relays for them) goes to the seat that waits on it,
-//!   in its thread here; the escalation is withdrawn here and above. Only
-//!   what they say after the escalation got there counts; anybody else's
-//!   word reaches the seat and ends nothing, and what a senator presiding
-//!   as Speaker says on a person's behalf is nobody's word. When a thread
+//!   in its thread here; the escalation is withdrawn here and above. So
+//!   does what the Speaker there, or whoever has the question by then,
+//!   says when that ends the wait above. Only what they say after the
+//!   escalation got there counts; anybody else's word reaches the seat and
+//!   ends nothing, and what a senator presiding as Speaker says on a
+//!   person's behalf is nobody's word. When a thread
 //!   was handed to several tasks here, a word goes to the one that asked
 //!   last of what its author had seen. When the thread was handed on
 //!   since, or it is not clear otherwise, the word stays in the thread it
 //!   came down to and ends nothing, and the desk is asked to pass it on. A
-//!   thread archived above by a person is archived here, in each of its
-//!   tasks, and nothing is said back.
+//!   thread archived above by a person, or by whoever it waits on there, is
+//!   archived here, in each of its tasks, and nothing is said back.
 //!
 //! A committee that is private here takes no part in any of this, whether
 //! or not the Senate above has one of that name: its seats are not
@@ -149,11 +154,12 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use senate_core::api::Me;
+use senate_core::api::{Me, code};
 use senate_core::{
     Address, ChildSeat, ChildSeats, CommitteeId, CommitteeVisibility, Event, EventId, HubError,
-    Kind, Locale, Locator, Name, NewEvent, Origin, People, PresenceState, SenatePath, SenatorId,
-    SenatorName, Seq, StatusPayload, StatusState, TaskBoard, is_provisional, meta, seen_by_author,
+    Kind, Locale, Locator, Name, NewEvent, Origin, People, PresenceState, Redirected, SenatePath,
+    SenatorId, SenatorName, Seq, StatusPayload, StatusState, TaskBoard, ThreadSummary,
+    is_provisional, meta, seen_by_author,
 };
 #[cfg(test)]
 use senate_log::LogStore;
@@ -503,7 +509,8 @@ struct Escalated {
     /// Where that status is stored above: only what is said there after
     /// it answers it.
     at: Seq,
-    /// The person above it was passed to: only their word withdraws it.
+    /// The person above it is for. Their word ends it, and so does that of
+    /// whoever the Senate above put it to instead ([`Asked`]).
     asked: Name,
     /// The id its withdrawal is appended above under, whatever ends it:
     /// one escalation is withdrawn there once, however often either log
@@ -515,6 +522,49 @@ impl Escalated {
     /// Whether what `event` says above can be about this wait.
     fn is_answered_by(&self, event: &Event) -> bool {
         can_have_seen(event, self.at)
+    }
+}
+
+/// What became above of a question of this Senate, as its thread there is
+/// read from the root on. While questions go up one level at a time there, one
+/// for a person is put to the Speaker, who decides or puts it to a person.
+#[derive(Debug, Default)]
+struct Asked {
+    /// The status there that it stands by: its own, or the one by which
+    /// whoever had it gave it to somebody else, or back. `None` before it
+    /// was read, and once it is over.
+    stands: Option<Seq>,
+    /// The event there that ended it.
+    over: Option<Seq>,
+}
+
+impl Asked {
+    /// The question stands above at `at`, and `event` left its thread as
+    /// `there`.
+    fn follow(&mut self, at: Seq, event: &Event, there: Option<&ThreadSummary>) {
+        if event.seq == at {
+            self.stands = Some(at);
+        }
+        if self.stands.is_none() {
+            return;
+        }
+        let waiting = there.and_then(|there| there.waiting.as_ref());
+        let put = there.and_then(|there| there.escalation.as_ref());
+        let first = put.and_then(|put| put.passed_on.as_deref());
+        let in_force = [
+            waiting.map(|w| w.seq),
+            put.map(|put| put.seq),
+            first.map(|w| w.seq),
+        ];
+        if in_force.contains(&self.stands) {
+            return;
+        }
+        // It keeps the name of whoever asked when somebody else hands it on.
+        let handed = waiting.filter(|w| w.seq == event.seq && w.by != event.from);
+        self.stands = handed.map(|w| w.seq);
+        if self.stands.is_none() {
+            self.over = Some(event.seq);
+        }
     }
 }
 
@@ -966,6 +1016,18 @@ impl Worker {
             Ok(Ok(_)) => {
                 self.registered = true;
                 self.note(Registration::Registered);
+            }
+            Ok(Err(e)) if e.code() == Some(code::IN_PERSON) => {
+                let reason = self.config.locale.pick(
+                    "那边开着命令链，这时只凭令牌不能登记新的下级 Senate。\
+                     请先在那边关闭命令链，等这边登记好，再重新打开",
+                    "the command chain is on there, and a token alone registers no new child \
+                     Senate while it is: switch it off there, let this one register, and \
+                     switch it on again",
+                );
+                self.note(Registration::Refused {
+                    reason: reason.into(),
+                });
             }
             Ok(Err(ApiClientError::Api { message, .. })) => {
                 self.note(Registration::Refused { reason: message });
@@ -2010,11 +2072,16 @@ impl Worker {
         // here that waits on a person, whoever carried it.
         let word = above.says_word(event);
         let relayed = event.from == Address::Speaker && event.source.is_some();
-        let answers = relayed || word.is_some();
-        let entries = match answers {
+        let entries = match relayed || word.is_some() {
             true => self.placed(&event.committee, thread).await?,
             false => self.brought(&event.committee, thread).await?,
         };
+        // So does the word of whoever that question was put to there.
+        let decides = !relayed
+            && word.is_none()
+            && matches!(event.kind, Kind::Answer | Kind::Note)
+            && self.decides(event, &entries).await?;
+        let answers = relayed || word.is_some() || decides;
         let brought = entries.iter().find(|(_, b)| b.committee == committee);
         let brought = brought.map(|(_, brought)| brought);
         // A new thread for a committee archived here: said above, in its
@@ -2113,7 +2180,7 @@ impl Worker {
                 here.committee = committee.clone();
                 here.thread = Some(*seq);
                 here.to = vec![recipient.clone()];
-                answered = word.map(|person| (task, b, person));
+                answered = (word.is_some() || decides).then_some((task, b));
             } else if unclear {
                 // First: once the word is in its thread, it is not asked
                 // again whose it is.
@@ -2146,8 +2213,9 @@ impl Worker {
         {
             tracing::warn!(%error, "deterministic triage on uplinked event failed");
         }
-        if let Some((task, b, person)) = answered {
-            self.resume_below(parent, event, &task, b, &person).await?;
+        if let Some((task, b)) = answered {
+            self.resume_below(parent, event, &task, b, word.as_ref())
+                .await?;
         }
         if brought.is_none() {
             // Read again after a reset, it is stored already, and where it
@@ -2441,11 +2509,16 @@ impl Worker {
 
     /// Our own `event` above in the thread `thread` there: when it asks a
     /// person something, note where that stands. One that parks the thread
-    /// on them is a wait in force there from then on. Noted when it is
-    /// read, so that a reply that was lost makes no difference; one that is
-    /// over here meanwhile is still to be ended there.
+    /// on them is a wait in force there from then on, also when that Senate
+    /// put it to its Speaker instead. Noted when it is read, so that a reply
+    /// that was lost makes no difference; one that is over here meanwhile is
+    /// still to be ended there.
     async fn note_question(&self, event: &Event, thread: Seq) -> Result<(), Pass> {
-        let asked = StatusPayload::of(event).and_then(|s| s.escalated_to);
+        let named = |status: StatusPayload| {
+            let first = || Redirected::of(event)?.escalated_to;
+            status.escalated_to.or_else(first)
+        };
+        let asked = StatusPayload::of(event).and_then(named);
         if asked.is_none() && !event.meta.contains_key(meta::RELAY_ASKED_PERSON) {
             return Ok(());
         }
@@ -2561,14 +2634,17 @@ impl Worker {
         reason: Option<String>,
     ) -> Result<(), Pass> {
         let me = Address::child(self.config.name.clone(), pending.desk.clone());
-        let board = self.board_above(&pending.above, pending.thread).await?;
+        let (board, asked) = self
+            .question_above(&pending.above, pending.thread, pending.at)
+            .await?;
         if let Some(there) = board.get(pending.thread) {
-            let over = match &there.escalation {
+            let over = match asked.stands {
+                Some(_) => false,
                 // It would end the wait of another task on that thread, asked
                 // for in the name of the same desk since.
-                Some(wait) => wait.seq != pending.at,
-                // The person has spoken. That the work goes on is news only
-                // from a desk whose task it is, and only until it is done.
+                None if there.escalation.is_some() || there.waiting.is_some() => true,
+                // It was answered. That the work goes on is news only from a
+                // desk whose task it is, and only until it is done.
                 None => !there.to.contains(&me) || there.awaiting_acceptance,
             };
             if there.state == StatusState::Archived || over {
@@ -2600,9 +2676,10 @@ impl Worker {
         Ok(())
     }
 
-    /// The person asked above has spoken (`event`, now delivered to the seat
-    /// in its thread `seq` on `committee` here): the wait they were asked
-    /// about is over. It is ended here when the person's word did not do
+    /// The person asked above has spoken, or whoever their question was put
+    /// to there (`event`, now delivered to the seat in its thread `seq` on
+    /// `committee` here; `person`, when it is one's own word): the wait they
+    /// were asked about is over. It is ended here when the word did not do
     /// that by itself (it carries no platform source, or the person asked
     /// above is not the one named here); that it is over is then said
     /// above like any other end. Somebody else's word, one said before the
@@ -2615,7 +2692,7 @@ impl Worker {
         event: &Event,
         (committee, seq, _): &Task,
         b: &Brought,
-        person: &Address,
+        person: Option<&Address>,
     ) -> Result<(), Pass> {
         let waits = self.waits_here(committee, *seq, Seq(u64::MAX)).await?;
         let of = |l: &&Linked| l.task.0 == *committee && l.asks == waits;
@@ -2623,8 +2700,7 @@ impl Worker {
         let Some(wait) = waits.find(|wait| wait.is_question_seen_in(event)) else {
             return Ok(());
         };
-        let (asked, _) = self.asked_in(wait).await?;
-        if asked.is_none() || person.as_senator().map(SenatorName::name) != asked.as_ref() {
+        if !self.ends(event, person, wait).await? {
             return Ok(());
         }
         let mut status = StatusPayload::new(StatusState::Processing);
@@ -2682,7 +2758,8 @@ impl Worker {
     /// A person's `status` above in a thread that was brought down and
     /// waits on a person here: archived there, it is archived here (their
     /// refusal, or their closing it); in progress again by the person who
-    /// was asked, the escalation here is withdrawn. Anything else a status
+    /// was asked, the escalation here is withdrawn. The same goes for
+    /// whoever the question was put to there instead. Anything else a status
     /// above says (progress, a takeover, somebody presiding) stays above.
     async fn bring_status_down(
         &self,
@@ -2703,9 +2780,13 @@ impl Worker {
         {
             return Ok(());
         }
-        let Some(person) = above.word_of(event) else {
-            return Ok(());
-        };
+        let person = above.word_of(event);
+        if person.is_none() {
+            let entries = self.brought(&event.committee, thread).await?;
+            if !self.decides(event, &entries).await? {
+                return Ok(());
+            }
+        }
         let entries = self.placed(&event.committee, thread).await?;
         let mut here = StatusPayload::new(status.state);
         here.reason = status.reason;
@@ -2733,8 +2814,8 @@ impl Worker {
         if self.private_here(committee).await? {
             return Ok(());
         }
-        let (asked, in_force) = self.asked_in(question).await?;
-        if asked.is_none() || person.as_senator().map(SenatorName::name) != asked.as_ref() {
+        let (_, in_force) = self.asked_in(question).await?;
+        if !self.ends(event, person.as_ref(), question).await? {
             return Ok(());
         }
         // It ends the wait it was about, not a later one.
@@ -2750,6 +2831,47 @@ impl Worker {
                 .await?;
         }
         Ok(())
+    }
+
+    /// Whether `event` above answers `question`: it is the word of the
+    /// person asked (`person`, when it is one's own), or it ended the wait
+    /// there, by whoever that Senate had put it to.
+    async fn ends(
+        &self,
+        event: &Event,
+        person: Option<&Address>,
+        question: &Linked,
+    ) -> Result<bool, Pass> {
+        let (Some(asked), in_force) = self.asked_in(question).await? else {
+            return Ok(false);
+        };
+        if person.and_then(Address::as_senator).map(SenatorName::name) == Some(&asked) {
+            return Ok(true);
+        }
+        let (Some(at), Some(thread), true) = (question.at, event.thread, in_force) else {
+            return Ok(false);
+        };
+        let (_, asked) = self.question_above(&event.committee, thread, at).await?;
+        Ok(asked.over == Some(event.seq))
+    }
+
+    /// Whether `event` above, which is nobody's own word, answers a question
+    /// of this Senate in its thread: `entries` are all that is kept of that.
+    /// Read again, it does when a task here has what became of it.
+    async fn decides(&self, event: &Event, entries: &[(String, Brought)]) -> Result<bool, Pass> {
+        for (committee, seq, _) in entries.iter().flat_map(|(_, entry)| entry.tasks()) {
+            let what = ["uplink:down", &format!("uplink:down:{seq}")];
+            let ids = what.map(|what| derived(event, what));
+            if self.has_any(committee, *seq, &ids).await? {
+                return Ok(true);
+            }
+        }
+        for question in entries.iter().flat_map(|(_, entry)| &entry.linked) {
+            if question.is_question_seen_in(event) && self.ends(event, None, question).await? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// Whom `question` asks, and whether that is a wait in force above. One
@@ -2834,22 +2956,30 @@ impl Worker {
         committee: &CommitteeId,
         thread: Seq,
     ) -> Result<Option<Seq>, Pass> {
-        let board = self.board_above(committee, thread).await?;
+        let (board, _) = self.question_above(committee, thread, Seq::ZERO).await?;
         let closed = board.get(thread);
         let closed = closed.filter(|t| t.state == StatusState::Archived);
         Ok(closed.map(|t| t.since))
     }
 
-    /// The thread `thread` above, as it is now.
-    async fn board_above(&self, committee: &CommitteeId, thread: Seq) -> Result<TaskBoard, Pass> {
+    /// The thread `thread` above, as it is now, and what became of the
+    /// question of this Senate that was asked there at `at`.
+    async fn question_above(
+        &self,
+        committee: &CommitteeId,
+        thread: Seq,
+        at: Seq,
+    ) -> Result<(TaskBoard, Asked), Pass> {
         let people = self.known.as_ref().map(|above| above.people.clone());
         let mut board = TaskBoard::new(people.unwrap_or_default());
+        let mut asked = Asked::default();
         let fold = |event: &Event| {
             board.observe(event);
+            asked.follow(at, event, board.get(thread));
             false
         };
         self.find_above(committee, thread, PAGE, fold).await?;
-        Ok(board)
+        Ok((board, asked))
     }
 
     /// The root of the thread `thread` above, when `root` here came from

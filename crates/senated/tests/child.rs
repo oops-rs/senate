@@ -4918,3 +4918,376 @@ async fn a_note_of_another_child_to_an_archived_committee_is_not_answered() {
     machine.shutdown().await;
     above.shutdown().await.unwrap();
 }
+
+/// acme with two agents of bob's, chief and scout, where questions go up one
+/// level at a time to `speaker`, and alice's Senate below it. That one
+/// registered before: a new one is refused by then.
+async fn in_a_chain(speaker: &str, paths: &Paths) -> (Senated, Machine) {
+    let above = Assembly::new(acme_led_by(speaker))
+        .without_speaker()
+        .start()
+        .await
+        .unwrap();
+    let machine = machine_under(&above, paths).await;
+    chained(&above).await;
+    (above, machine)
+}
+
+/// The Senate above of [`in_a_chain`].
+fn acme_led_by(speaker: &str) -> SenatedConfig {
+    SenatedConfig::from_toml_str(&format!(
+        r#"
+listen = "127.0.0.1:0"
+database_url = "memory:"
+name = "acme"
+
+[roster]
+speaker = "senator::{speaker}"
+
+[[roster.principals]]
+handle = "alice"
+
+[[roster.principals]]
+handle = "bob"
+
+[[roster.agents]]
+name = "chief"
+owner = "bob"
+
+[[roster.agents]]
+name = "scout"
+owner = "bob"
+
+[[tokens]]
+person = "alice"
+token = "tok-alice"
+
+[[tokens]]
+person = "bob"
+token = "tok-bob"
+"#
+    ))
+    .unwrap()
+}
+
+/// Let questions go up one level at a time in the Senate `above`.
+async fn chained(above: &Senated) {
+    above.admin.set_appointed_authority(true).await.unwrap();
+    above.admin.set_command_chain(true).await.unwrap();
+}
+
+impl Desk<'_> {
+    /// What the Speaker's office above, held by `speaker`, writes in the
+    /// thread `root` there: it names nobody it is for.
+    async fn office_writes(&self, root: Seq, speaker: &str, kind: Kind, body: &str) -> Event {
+        let word = NewEvent::new(self.committee.clone(), kind, Address::Speaker, body)
+            .in_thread(root)
+            .with_meta(meta::ACTED_BY, serde_json::json!(speaker));
+        self.says("tok-bob", word).await
+    }
+
+    /// The same, of a status there.
+    async fn office_reports(&self, root: Seq, speaker: &str, status: StatusPayload) -> Event {
+        let status = NewEvent::new(self.committee.clone(), Kind::Status, Address::Speaker, "")
+            .in_thread(root)
+            .with_meta(meta::ACTED_BY, serde_json::json!(speaker))
+            .with_meta(meta::STATUS, status.value());
+        self.says("tok-bob", status).await
+    }
+
+    /// The Speaker above puts what waits for it in the thread `root` to
+    /// `handle`.
+    async fn put_to(&self, root: Seq, handle: &str) -> Event {
+        let mut status = StatusPayload::new(StatusState::Suspended);
+        status.escalated_to = Some(name(handle));
+        self.office_reports(root, "chief", status).await
+    }
+
+    /// A task here from a request `body` of bob's above, parked on alice for
+    /// `reason`, once the Speaker there has that: (the root there, the task).
+    async fn asks_above(&self, body: &str, reason: &str) -> (Seq, Seq) {
+        let root = self.asked_by("bob", body).await;
+        let (_, task) = self.handed(&root).await;
+        self.waits_above(root.seq, task.seq, reason).await;
+        (root.seq, task.seq)
+    }
+
+    /// The task `task` here is parked on alice for `reason`, and the thread
+    /// `root` above waits on the Speaker for it. Where that stands there.
+    async fn waits_above(&self, root: Seq, task: Seq, reason: &str) -> Seq {
+        self.parks(task, "alice", reason).await;
+        let there = eventually(reason, || async {
+            let waiting = self.above_thread(root).await.waiting?;
+            (waiting.reason.as_deref() == Some(reason)).then_some(waiting)
+        })
+        .await;
+        assert_eq!(there.on, Address::Speaker);
+        assert_eq!(there.by, self.address());
+        there.seq
+    }
+
+    /// Once all that was said above until now is dealt with here, `task`
+    /// here still waits on alice.
+    async fn still_waits(&self, task: Seq) {
+        self.caught_up().await;
+        let task = folded(self.here(), &self.committee, task).await;
+        assert!(task.escalation.is_some(), "the wait is over: {task:?}");
+    }
+}
+
+/// While questions go up one level at a time above, what a seat here asks of
+/// a person is the Speaker's there. Whether that is a person or an agent, the
+/// word that decides reaches the seat, and the wait is over on both sides. So
+/// it is when the Speaker puts it to a person.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn whoever_decides_above_ends_the_wait_here() {
+    for speaker in ["bob", "chief"] {
+        let dir = tempfile::tempdir().unwrap();
+        let (above, machine) = in_a_chain(speaker, &Paths::new(dir.path().join("h"))).await;
+        let desk = Desk::on(&above, &machine, "desk");
+        let decided = async |body: &str, (root, task): (Seq, Seq), by: &str| {
+            let word = arrives(desk.here(), &desk.committee, body).await;
+            assert_eq!(word.thread, Some(task), "{speaker}: {body}");
+            assert_eq!(word.to, [Desk::claude()]);
+            assert_eq!(word.from, Address::Committee);
+            assert_eq!(word.meta[meta::ANSWERED_BY], format!("/acme::desk::{by}"));
+            assert_eq!(word.on_behalf_of, None);
+            assert_eq!(desk.resumed(task).await.state, StatusState::Processing);
+            desk.taken_back(root, 1).await;
+            let there = desk.above_thread(root).await;
+            assert_eq!((there.waiting, there.escalation), (None, None));
+            assert_eq!(there.state, StatusState::Processing);
+        };
+
+        // In their own name.
+        let asked = desk.asks_above("review the parser", "which branch?").await;
+        let word = NewEvent::new(
+            desk.committee.clone(),
+            Kind::Answer,
+            person(speaker),
+            "use main",
+        );
+        desk.says("tok-bob", word.in_thread(asked.0)).await;
+        decided("use main", asked, &format!("senator::{speaker}")).await;
+
+        // As the office.
+        let asked = desk.asks_above("port the lexer", "to which crate?").await;
+        desk.office_writes(asked.0, speaker, Kind::Answer, "to core")
+            .await;
+        decided("to core", asked, "speaker").await;
+
+        // By way of a person, who is not the one the seat asked.
+        if speaker == "chief" {
+            let asked = desk.asks_above("drop the shim", "is it used?").await;
+            desk.put_to(asked.0, "bob").await;
+            desk.still_waits(asked.1).await;
+            let word = NewEvent::new(desk.committee.clone(), Kind::Answer, person("bob"), "no");
+            desk.says("tok-bob", word.in_thread(asked.0)).await;
+            decided("no", asked, "senator::bob").await;
+        }
+
+        // The person the seat asked can still say it, though nobody asked
+        // them there.
+        let asked = desk.asks_above("sort the imports", "by name?").await;
+        desk.told(asked.0, "alice", "by crate").await;
+        decided("by crate", asked, "senator::alice").await;
+        machine.shutdown().await;
+        above.shutdown().await.unwrap();
+    }
+}
+
+/// What the Speaker above has not decided goes on waiting here, whoever else
+/// speaks in that thread and whomever the Speaker asks.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_is_not_decided_above_goes_on_waiting_here() {
+    let dir = tempfile::tempdir().unwrap();
+    let (above, machine) = in_a_chain("chief", &Paths::new(dir.path().join("h"))).await;
+    let desk = Desk::on(&above, &machine, "desk");
+    let (root, task) = desk.asks_above("review the parser", "which branch?").await;
+
+    // Another agent there, to whom it was not put.
+    let word = NewEvent::new(
+        desk.committee.clone(),
+        Kind::Note,
+        person("scout"),
+        "it is on main",
+    );
+    desk.says("tok-bob", word.in_thread(root).to(desk.address()))
+        .await;
+    let word = arrives(desk.here(), &desk.committee, "it is on main").await;
+    assert_eq!(word.to, [Address::Speaker]);
+    desk.still_waits(task).await;
+
+    // The person it was put to gives it back, and the Speaker has it again.
+    desk.put_to(root, "bob").await;
+    let mut back = StatusPayload::new(StatusState::Processing);
+    back.withdraw = true;
+    desk.office_reports(root, "chief", back).await;
+    let waiting = desk.above_thread(root).await.waiting.unwrap();
+    assert_eq!(
+        (&waiting.on, &waiting.by),
+        (&Address::Speaker, &desk.address())
+    );
+    desk.still_waits(task).await;
+
+    desk.office_writes(root, "chief", Kind::Answer, "main it is")
+        .await;
+    assert_eq!(desk.resumed(task).await.state, StatusState::Processing);
+
+    // It was answered: what the Speaker says after that is news for the desk.
+    let news = NewEvent::new(
+        desk.committee.clone(),
+        Kind::Note,
+        Address::Speaker,
+        "please",
+    )
+    .in_thread(root)
+    .with_meta(meta::ACTED_BY, serde_json::json!("chief"))
+    .to(desk.address());
+    desk.says("tok-bob", news).await;
+    let news = arrives(desk.here(), &desk.committee, "please").await;
+    assert_eq!(news.to, [Address::Speaker]);
+    assert_ne!(news.thread, Some(task));
+    machine.shutdown().await;
+    above.shutdown().await.unwrap();
+}
+
+/// A wait that ends here is taken back above from whoever has it there by
+/// then, and only that one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_wait_that_ends_here_is_taken_back_from_whoever_has_it_above() {
+    let dir = tempfile::tempdir().unwrap();
+    let (above, machine) = in_a_chain("chief", &Paths::new(dir.path().join("h"))).await;
+    let desk = Desk::on(&above, &machine, "desk");
+    for put in [0, 1, 2] {
+        let body = format!("review {put}");
+        let (root, task) = desk.asks_above(&body, "which branch?").await;
+        if put > 0 {
+            desk.put_to(root, "bob").await;
+        }
+        if put > 1 {
+            let mut back = StatusPayload::new(StatusState::Processing);
+            back.withdraw = true;
+            desk.office_reports(root, "chief", back).await;
+        }
+        desk.takes_back(task).await;
+        desk.taken_back(root, 1).await;
+        let there = desk.above_thread(root).await;
+        assert_eq!((there.waiting, there.escalation), (None, None), "{put}");
+        assert_eq!(there.state, StatusState::Processing);
+    }
+
+    // Two tasks on one thread there: the wait of the second replaced the
+    // first one's, whose end leaves it alone.
+    let root = desk.asked_by("bob", "port the lexer").await;
+    let (_, one) = desk.handed(&root).await;
+    let (_, two) = desk.handed(&root).await;
+    desk.waits_above(root.seq, one.seq, "to which crate?").await;
+    let at = desk
+        .waits_above(root.seq, two.seq, "keep the old one?")
+        .await;
+    desk.noted(2).await;
+    desk.takes_back(one.seq).await;
+    desk.noted(1).await;
+    let waiting = desk.above_thread(root.seq).await.waiting;
+    assert_eq!(waiting.map(|w| w.seq), Some(at));
+    machine.shutdown().await;
+    above.shutdown().await.unwrap();
+}
+
+/// The word of whoever decides above goes to the task that asked, on whichever
+/// committee here it is, and stays there when it is read a second time.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_was_decided_above_stays_with_its_task_when_read_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let (above, machine) = in_a_chain("chief", &Paths::new(dir.path().join("h"))).await;
+    let desk = Desk::on(&above, &machine, "desk");
+    let work = Desk::on(&above, &machine, "work");
+    let root = desk.asked_by("bob", "review it").await;
+    let incoming = arrives(desk.here(), &desk.committee, "review it").await;
+    let task = desk.handed_on(&incoming, &work).await;
+    work.parks(task.seq, "alice", "which branch?").await;
+    eventually("it waits on the Speaker", || async {
+        desk.above_thread(root.seq).await.waiting
+    })
+    .await;
+    let word = desk
+        .office_writes(root.seq, "chief", Kind::Answer, "use main")
+        .await;
+    work.resumed(task.seq).await;
+    desk.taken_back(root.seq, 1).await;
+    desk.read_again(&word).await;
+    assert!(work.holds("use main").await);
+    assert!(!desk.holds("use main").await, "the desk got it too");
+    machine.shutdown().await;
+    above.shutdown().await.unwrap();
+}
+
+/// The Speaker above that a question waits on closes its thread: the task here
+/// is closed, as by a person.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn whoever_decides_above_can_close_the_thread() {
+    for speaker in ["bob", "chief"] {
+        let dir = tempfile::tempdir().unwrap();
+        let (above, machine) = in_a_chain(speaker, &Paths::new(dir.path().join("h"))).await;
+        let desk = Desk::on(&above, &machine, "desk");
+        let (root, task) = desk.asks_above("review the parser", "which branch?").await;
+        let mut closed = StatusPayload::new(StatusState::Archived);
+        closed.reason = Some("not now".into());
+        desk.office_reports(root, speaker, closed).await;
+        let task = eventually("the task is closed", || async {
+            let task = folded(desk.here(), &desk.committee, task).await;
+            (task.state == StatusState::Archived).then_some(task)
+        })
+        .await;
+        assert_eq!(task.reason.as_deref(), Some("not now"));
+        assert_eq!(task.escalation, None);
+        desk.caught_up().await;
+        assert_eq!(desk.above_thread(root).await.state, StatusState::Archived);
+        machine.shutdown().await;
+        above.shutdown().await.unwrap();
+    }
+}
+
+/// Which machines take part is for the people of the Senate above, and one
+/// that is new cannot ask them. It says so, and what to do. One that was there
+/// before registers as ever.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_new_child_waits_until_the_chain_above_is_off() {
+    let above = acme().await;
+    chained(&above).await;
+    let dir = tempfile::tempdir().unwrap();
+    let paths = Paths::new(dir.path().join("h"));
+    let text = format!(
+        "person = \"alice\"\nserver_url = \"{}\"\ntoken = \"tok-alice\"\n[local]\n",
+        above.base_url()
+    );
+    let start = || {
+        let config: BridgeConfig = toml::from_str(&text).unwrap();
+        let hosted: Hosted = toml::from_str(&text).unwrap();
+        Machine::start_with(paths.clone(), config, hosted, quick())
+    };
+    let machine = start().await.unwrap();
+    let Registration::Refused { reason } = registration(&paths).await.registration else {
+        panic!("a new child was registered by its token alone");
+    };
+    assert!(reason.contains("command chain"), "{reason}");
+    assert!(reason.contains("switch"), "{reason}");
+
+    // Once: it stays known there.
+    above.admin.set_command_chain(false).await.unwrap();
+    eventually("it registers", || async {
+        let status = UplinkStatus::read(&paths.hosted("top"))?;
+        (status.registration == Registration::Registered).then_some(())
+    })
+    .await;
+    machine.shutdown().await;
+    above.admin.set_command_chain(true).await.unwrap();
+    let machine = start().await.unwrap();
+    assert_eq!(
+        registration(&paths).await.registration,
+        Registration::Registered
+    );
+    machine.shutdown().await;
+    above.shutdown().await.unwrap();
+}
