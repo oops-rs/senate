@@ -268,6 +268,7 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use crate::catch_up::CatchUpItem;
 use crate::hook::HookKind;
 pub use crate::host_approval::ClaudeApprovalSignal;
+use crate::inbox_section::{self, InboxSection};
 use crate::session::{Runtime, Session};
 use crate::state::QueueCounts;
 
@@ -4337,6 +4338,15 @@ pub struct DocketReply {
     pub senates: Vec<SenateDocket>,
 }
 
+impl DocketReply {
+    /// Whether an agent is the Speaker whose desk this is.
+    pub fn agent_presides(&self) -> bool {
+        let pages = self.senates.iter().flat_map(|senate| &senate.pages);
+        let mut offices = pages.filter_map(|page| page.office.as_ref());
+        offices.any(|office| office.kind == senate_core::SenatorKind::Agent)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ApprovalsReply {
     /// Oldest first.
@@ -4470,6 +4480,12 @@ pub struct InboxReply {
     /// on the Speaker's desk, oldest first. An agent's inbox only.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub at_desk: Vec<DeskParked>,
+    /// What waits for the person on the committee as the server lists it, also
+    /// by an office they hold. Only in the person's inbox, and only while the
+    /// command chain is on: a question or a proposal then goes up one level at
+    /// a time, and this says what has come to them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending: Option<Vec<senate_core::Pending>>,
 }
 
 /// A message an agent sent to a seat on another committee, put to the
@@ -4505,6 +4521,31 @@ impl InboxReply {
         thread: &'a ThreadSummary,
     ) -> Option<senate_core::PersonWait<'a>> {
         thread.waits_on_person(&self.person, self.seen_of(thread.root))
+    }
+
+    /// The section of the person's inbox that lists `thread`: by the rule for
+    /// what is said to them ([`inbox_section::thread_section`]), or by what the
+    /// server lists as theirs.
+    pub fn section_of(&self, thread: &ThreadSummary) -> Option<InboxSection> {
+        let said = inbox_section::thread_section(thread, &self.person, self.seen_of(thread.root));
+        (self.pending.iter().flatten())
+            .filter(|row| row.root == thread.root)
+            .map(|row| inbox_section::pending_section(row.reason))
+            .chain(said)
+            .min()
+    }
+
+    /// Whether the server lists something in the thread of `root` as the
+    /// person's.
+    pub fn lists(&self, root: Seq) -> bool {
+        let mut rows = self.pending.iter().flatten();
+        rows.any(|row| row.root == root)
+    }
+
+    /// Whether what is open in the thread of `root` has come to the person.
+    /// Without the server's list, everything open is for them.
+    pub fn is_put_to_person(&self, root: Seq) -> bool {
+        self.pending.is_none() || self.lists(root)
     }
 }
 
@@ -5234,6 +5275,9 @@ pub struct StatusReply {
     /// Local explicit opt-in receiver bypass for cross-committee execution auth.
     #[serde(default, skip_serializing_if = "is_false")]
     pub unsafe_ignore_execution_auth: bool,
+    /// Whether the command chain of that Senate is on, as `/v1/me` said.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub command_chain: bool,
     /// When this machine is a compute node (`[node]`): its control plane
     /// and whether it is connected.
     #[serde(default, skip_serializing_if = "Option::is_none")]

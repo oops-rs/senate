@@ -31,7 +31,7 @@
 
 use senate_core::{
     Address, Awaiting, CheckpointRecord, DocketItem, Event, Kind, Locale, Name, SeatFacts,
-    SenatePath, SenatorId, SenatorName, Waiting,
+    SenatePath, SenatorId, SenatorName, Seq, Waiting,
 };
 
 use crate::daemon::senate_words;
@@ -228,12 +228,17 @@ pub fn nudge(new: usize, senate: Option<&SenatePath>, locale: Locale) -> String 
     }
 }
 
-/// Whether `office` is only asked something inside the task that `item` shows,
-/// and the task itself is somebody else's.
-pub(crate) fn is_only_asked_inside(item: &DocketItem, office: &Address) -> bool {
-    item.waiting.is_some()
-        && matches!(item.awaiting, Awaiting::Addressed)
-        && !item.event.to.contains(office)
+/// The question which a task puts to `office`, when `item` is on its docket only
+/// for that and the task itself is somebody else's.
+pub fn asked_inside<'a>(item: &'a DocketItem, office: &Address) -> Option<&'a Waiting> {
+    let own = !matches!(item.awaiting, Awaiting::Addressed) || item.event.to.contains(office);
+    item.waiting.as_ref().filter(|_| !own)
+}
+
+/// The seq that names `item` on the Speaker's desk: the message's, or for
+/// [`asked_inside`] the question's.
+pub fn desk_seq(item: &DocketItem) -> Seq {
+    asked_inside(item, &Address::Speaker).map_or(item.event.seq, |asked| asked.seq)
 }
 
 /// A question inside a task that waits for this office, and the tools for it.
@@ -485,7 +490,7 @@ fn render_items(
             if let Some(asked) = &item.waiting {
                 out.push_str(&render_asked(asked, event, who, locale));
             }
-            if is_only_asked_inside(item, &office) {
+            if asked_inside(item, &office).is_some() {
                 continue;
             }
             let from = event

@@ -167,10 +167,20 @@ pub(crate) struct SendMessage {
 impl Shared {
     // ---- the office --------------------------------------------------------
 
-    /// Record the Speaker's office and the child Senates `/v1/me` named.
+    /// Record the Speaker's office, the child Senates `/v1/me` named and whether
+    /// the command chain is on, which decides what waits for the person.
     pub(crate) fn note_office(&self, me: &senate_core::api::Me) {
         self.set_office(me.office.clone());
         *lock(&self.children) = me.children.clone();
+        let was_on = self.command_chain.swap(me.command_chain, Ordering::SeqCst);
+        if was_on != me.command_chain {
+            self.publish(WatchEvent::Roles);
+        }
+    }
+
+    /// Whether the command chain is on, as `/v1/me` last said.
+    pub(crate) fn command_chain(&self) -> bool {
+        self.command_chain.load(Ordering::SeqCst)
     }
 
     /// Record the Speaker's office. Another one than before is told to
@@ -432,13 +442,20 @@ impl Shared {
 
     /// Something addressed to the person by a role they hold: the chair of
     /// its committee, or the Speaker's desk when they are the Speaker.
-    /// Roots only; not their own words.
+    /// Roots, and while the command chain is on what a thread puts to the
+    /// office: a question, or a proposal that is passed on. Not their own words.
     pub(crate) fn role_attention(&self, event: &Event) -> Option<senate_core::Attention> {
         let person = Address::senior(&self.config.person);
-        if event.thread.is_some()
-            || event.from == person
-            || !matches!(event.kind, Kind::Question | Kind::Request | Kind::Note)
-        {
+        let asks = match event.kind {
+            _ if event.thread.is_none() => {
+                matches!(event.kind, Kind::Question | Kind::Request | Kind::Note)
+            }
+            _ if !self.command_chain() => false,
+            Kind::Question => true,
+            Kind::Status => StatusPayload::of(event).is_some_and(|s| s.waiting_on.is_some()),
+            _ => senate_core::ProposalPayload::of(event).is_some(),
+        };
+        if event.from == person || !asks {
             return None;
         }
         let chair = event.to.contains(&Address::Chair)
@@ -450,7 +467,7 @@ impl Shared {
             && self.person_is_speaker();
         (chair || desk).then(|| senate_core::Attention {
             escalated: false,
-            text: event.body.clone(),
+            text: format::words(event).into_owned(),
         })
     }
 
@@ -930,7 +947,7 @@ impl Shared {
     ) -> Result<Posted, IpcError> {
         let (session, committee) = self.chairing(selector).await?;
         let item = self.chair_item(&committee, seq).await?;
-        if crate::preside::is_only_asked_inside(&item, &Address::Chair) {
+        if crate::preside::asked_inside(&item, &Address::Chair).is_some() {
             return Err(IpcError::bad_request(roles_text::asked_inside(
                 seq,
                 self.locale,
@@ -1660,6 +1677,10 @@ impl Shared {
         }
         let people = self.people();
         let root = match self.docket_item(&committee, seq).await {
+            Ok((item, _)) if crate::preside::asked_inside(&item, &Address::Speaker).is_some() => {
+                let why = roles_text::asked_inside(item.event.seq, self.locale);
+                return Err(IpcError::bad_request(why));
+            }
             Ok((item, _)) => item.event,
             Err(error) => self
                 .fetch_event(&committee, seq)
@@ -2496,11 +2517,11 @@ pub(crate) mod roles_text {
     pub(crate) fn asked_inside(root: Seq, locale: Locale) -> String {
         match locale {
             Locale::Zh => format!(
-                "这是任务 {root} 里的提问，不能转派。在它的 thread 里回答（answer），或往上交一级（escalate）。\
+                "这是任务 {root} 里的提问，不能转派或退回。在它的 thread 里回答（answer），或往上交一级（escalate）。\
                  需要别的 agent 提供情况时，用 ask 问它。"
             ),
             Locale::En => format!(
-                "This is a question inside task {root}: it is not routed. Answer it in its thread \
+                "This is a question inside task {root}: it is not routed or sent back. Answer it in its thread \
                  (answer), or pass it one step up (escalate). To hear from another agent first, ask it."
             ),
         }

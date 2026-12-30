@@ -17,6 +17,7 @@ use senate_core::{
 };
 use senate_machine::approvals::Approval;
 use senate_machine::ipc::{SenateDocket, SessionActivity, SessionRow, StatusReply, StreamState};
+use senate_machine::preside::asked_inside;
 use senate_machine::session::Runtime;
 use serde::Serialize;
 
@@ -694,6 +695,10 @@ pub struct InboxThread {
     /// answered ([`InboxSection::Authorization`]). An answer to a request
     /// they sent is not one.
     pub to_decide: bool,
+    /// The work is delivered and theirs to accept ([`InboxSection::Acceptance`]),
+    /// also by an office they hold.
+    #[uniffi(default = false)]
+    pub to_accept: bool,
     /// Something was said to the person in it that they have not seen:
     /// `news_*` describe the latest such event. It may be listed for this
     /// alone, with `state` `active` (answered).
@@ -999,6 +1004,7 @@ impl AppState {
                 .flat_map(|(c, open)| {
                     open.iter()
                         .filter(|p| p.state == senate_core::ProposalState::Open)
+                        .filter(|p| model.is_put_to_person(c, p.root_seq))
                         .map(|p| crate::governance::summary_view(c, p))
                 })
                 .collect()
@@ -1008,7 +1014,19 @@ impl AppState {
         open_proposals.sort_by(|a, b| {
             (a.opened_at, &a.committee, a.root_seq).cmp(&(b.opened_at, &b.committee, b.root_seq))
         });
-        let for_person = waiting.iter().filter(|w| w.for_person).count();
+        // A question inside a task is counted on the desk, not a second time here.
+        let asked_at_desk = |w: &Waiting| {
+            let mut desk = docket.iter().flat_map(|s| &s.committees);
+            let root = w.thread.root.0;
+            let mut asked = desk
+                .find(|c| c.committee == w.committee.as_str())
+                .into_iter()
+                .flat_map(|c| &c.items);
+            asked.any(|e| e.root_seq == Some(root) && e.seq != root)
+        };
+        let for_person = (waiting.iter())
+            .filter(|w| w.for_person && !asked_at_desk(w))
+            .count();
         let open_appointments = if model.online
             && !hide_private
             && model.status.as_ref().is_some_and(speaker_is_person)
@@ -1164,7 +1182,7 @@ fn menu(
         pending,
         lines,
         docket: model
-            .presiding()
+            .lists_desk()
             .then(|| text::docket_line(locale, docket_items)),
         prompts: (prompts > 0).then(|| text::prompts_line(locale, prompts)),
         badge: (total > 0).then(|| total.to_string()),
@@ -1547,6 +1565,7 @@ pub(crate) fn inbox_thread(w: &Waiting, locale: Locale) -> InboxThread {
         for_agents: w.for_agents.iter().map(ToString::to_string).collect(),
         escalated: w.escalated,
         to_decide: w.section == Some(senate_machine::inbox_section::InboxSection::Authorization),
+        to_accept: w.section == Some(senate_machine::inbox_section::InboxSection::Acceptance),
         unread: w.unread.is_some(),
         news_from: w.unread.as_ref().map(|d| {
             Mention::author(&d.from, d.on_behalf_of.as_ref())
@@ -1699,10 +1718,29 @@ fn docket_entry(
     let can_decide = can_decide
         && !matches!(item.awaiting, Awaiting::ChildOffline { .. })
         && !primary.is_some_and(|status| e.is_hosted_approval(&status.people));
+    let root = e.thread.unwrap_or(e.seq).0;
+    if let Some(asked) = asked_inside(item, &Address::Speaker) {
+        return DocketEntry {
+            committee: e.committee.to_string(),
+            seq: asked.seq.0,
+            root_seq: primary.map(|_| root),
+            can_decide,
+            can_forward: false,
+            kind_label: text::kind(locale, &Kind::Question),
+            by: asked.by.in_text(),
+            body: asked.reason.clone().unwrap_or_default(),
+            awaiting: awaiting.to_string(),
+            why: text::awaiting_asked_inside(locale, root),
+            agents,
+            target_committee: None,
+            target_senator: None,
+            since: asked.ts.into(),
+        };
+    }
     DocketEntry {
         committee: e.committee.to_string(),
         seq: e.seq.0,
-        root_seq: primary.map(|_| e.thread.unwrap_or(e.seq).0),
+        root_seq: primary.map(|_| root),
         can_decide,
         // Forwardable as the daemon's desk decides it (`desk_destination`):
         // a cross-committee request or question. Only a request can also
@@ -1945,6 +1983,7 @@ pub(crate) mod inbox_fixtures {
             for_agents: agents.iter().map(|a| (*a).to_string()).collect(),
             escalated: to_decide,
             to_decide,
+            to_accept: false,
             unread: true,
             news_from: None,
             news_kind: None,

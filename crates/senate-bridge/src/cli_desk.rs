@@ -9,7 +9,8 @@ use std::fmt::Write as _;
 
 use clap::{Args, Subcommand};
 use clap_complete::engine::{ArgValueCandidates, CompletionCandidate};
-use senate_core::{CommitteeId, EventId, Locale, Seq};
+use senate_core::{Address, CommitteeId, EventId, Locale, Seq};
+use senate_machine::preside::{asked_inside, desk_seq};
 
 use super::{BridgeConfig, daemon_call, message_text, print_json, runtime};
 use crate::Paths;
@@ -656,7 +657,7 @@ async fn detail(
     daemon_call(paths, &request).await
 }
 
-/// Every item on the desk: committee, seq, and a short line about it.
+/// Every item on the desk, with the committee it is on.
 fn open_items(docket: &DocketReply) -> Vec<(CommitteeId, &senate_core::DocketItem)> {
     docket
         .senates
@@ -687,7 +688,7 @@ async fn resolve(
     let docket = docket(paths, session).await?;
     let matching: Vec<CommitteeId> = open_items(&docket)
         .into_iter()
-        .filter(|(_, i)| i.event.seq == Seq(seq))
+        .filter(|(_, i)| [i.event.seq, desk_seq(i)].contains(&Seq(seq)))
         .map(|(c, _)| c)
         .collect();
     match matching.as_slice() {
@@ -715,7 +716,7 @@ pub(super) fn items() -> Vec<CompletionCandidate> {
     open_items(&docket)
         .into_iter()
         .map(|(committee, item)| {
-            CompletionCandidate::new(format!("{committee}#{}", item.event.seq.0))
+            CompletionCandidate::new(format!("{committee}#{}", desk_seq(item).0))
                 .help(Some(summary(item, 60).into()))
         })
         .collect()
@@ -736,6 +737,10 @@ fn first_line(text: &str, most: usize) -> String {
 }
 
 fn summary(item: &senate_core::DocketItem, most: usize) -> String {
+    if let Some(asked) = asked_inside(item, &Address::Speaker) {
+        let question = asked.reason.as_deref().unwrap_or("");
+        return format!("{}: {}", asked.by, first_line(question, most));
+    }
     format!(
         "{}: {}",
         item.event.on_behalf_of.as_ref().unwrap_or(&item.event.from),
@@ -745,6 +750,13 @@ fn summary(item: &senate_core::DocketItem, most: usize) -> String {
 
 fn why(item: &senate_core::DocketItem, locale: Locale) -> String {
     use senate_core::Awaiting;
+    if asked_inside(item, &Address::Speaker).is_some() {
+        let task = item.event.seq.0;
+        return locale.pick(
+            format!("在 thread {task} 里问 Speaker"),
+            format!("asks the Speaker in thread {task}"),
+        );
+    }
     match &item.awaiting {
         Awaiting::Addressed => match &item.intended {
             Some(to) => locale.pick(format!("给 {to}"), format!("for {to}")),
@@ -779,11 +791,11 @@ fn render_list(docket: &DocketReply, locale: Locale) -> String {
     let mut out = String::new();
     let width = items
         .iter()
-        .map(|(c, i)| format!("{c}#{}", i.event.seq.0).chars().count())
+        .map(|(c, i)| format!("{c}#{}", desk_seq(i).0).chars().count())
         .max()
         .unwrap_or(0);
     for (committee, item) in &items {
-        let name = format!("{committee}#{}", item.event.seq.0);
+        let name = format!("{committee}#{}", desk_seq(item).0);
         let _ = writeln!(
             out,
             "{name:<width$}  {}  ({})",
@@ -836,7 +848,7 @@ fn render_item(committee: &CommitteeId, detail: &DeskItemDetail, locale: Locale)
             event.from,
             event.kind.as_str()
         );
-        for line in event.body.lines() {
+        for line in senate_machine::format::words(event).lines() {
             let _ = writeln!(out, "  {line}");
         }
     }

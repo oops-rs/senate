@@ -8,7 +8,10 @@
 
 use std::collections::HashSet;
 
-use senate_core::{Address, CommissionBucket, Directed, Kind, Locale, Mention, Seq, ThreadSummary};
+use senate_core::{
+    Address, CommissionBucket, Directed, Kind, Locale, Mention, Pending, ProposalSummary, Seq,
+    ThreadSummary,
+};
 
 use crate::approvals::Approval;
 use crate::format;
@@ -129,7 +132,8 @@ pub fn did(kind: &Kind, escalated: bool, locale: Locale) -> &'static str {
     match kind {
         Kind::Answer => locale.pick("回答了", "answered"),
         Kind::Note => locale.pick("留了一条 note", "left a note"),
-        Kind::Question => locale.pick("问了你", "asked you"),
+        // A status that is no escalation asks an office that they hold.
+        Kind::Question | Kind::Status => locale.pick("问了你", "asked you"),
         Kind::Request => locale.pick("向你提了一个 request", "sent you a request"),
         Kind::Decision => locale.pick("记了一个决定", "recorded a decision"),
         _ => locale.pick("写了", "wrote"),
@@ -172,9 +176,42 @@ fn indented_lines(text: &str, max: usize, root: senate_core::Seq, locale: Locale
 }
 
 /// `thread 42`, which opens it.
-fn thread_link(reply: &InboxReply, t: &ThreadSummary, terminal: Option<Terminal>) -> String {
-    let route = format!("thread/{}/{}", reply.committee, t.root);
-    crate::terminal::link(terminal, &format!("thread {}", t.root), &route)
+fn thread_link(reply: &InboxReply, root: Seq, terminal: Option<Terminal>) -> String {
+    let route = format!("thread/{}/{root}", reply.committee);
+    crate::terminal::link(terminal, &format!("thread {root}"), &route)
+}
+
+/// What waits for the person and is no task thread: a proposal, or something
+/// for an office they hold.
+fn pending_line(
+    reply: &InboxReply,
+    row: &Pending,
+    is_proposal: bool,
+    locale: Locale,
+    display_byline: &impl Fn(String) -> String,
+    terminal: Option<Terminal>,
+) -> String {
+    let (c, root) = (&reply.committee, row.root);
+    let thread = thread_link(reply, root, terminal);
+    let title = format::one_line(&row.title);
+    let by = display_byline(byline(&row.from, None));
+    let mut out = format!("\n- {thread} · {title} · {by}");
+    if let Some(text) = &row.text {
+        out.push_str(&indented_lines(text, 24, root, locale));
+    }
+    out.push_str("\n    ");
+    out.push_str(&match (is_proposal, locale) {
+        (false, _) => commands(c, root, locale),
+        (true, Locale::Zh) => format!(
+            "议案，读：`senate proposal show {root} --committee {c}` · 批准：`senate proposal approve {root} \
+             --committee {c}` · 否决：`senate proposal reject {root} --committee {c}`"
+        ),
+        (true, Locale::En) => format!(
+            "a proposal, read: `senate proposal show {root} --committee {c}` · approve: `senate proposal approve \
+             {root} --committee {c}` · reject: `senate proposal reject {root} --committee {c}`"
+        ),
+    });
+    out
 }
 
 /// One thread that waits on the person: its title, what is new (who wrote
@@ -190,7 +227,7 @@ fn person_thread(
     let seen = reply.seen_of(t.root);
     let unread = t.unread_for(&reply.person, seen);
     let title = format::one_line(&t.title);
-    let thread = thread_link(reply, t, terminal);
+    let thread = thread_link(reply, t.root, terminal);
     let mut out = format!("\n- {thread} · {title}");
     if let Some((_, info)) = reply.handoffs.iter().find(|(seq, _)| *seq == t.root) {
         out.push_str(&format!(" · {}", crate::ipc::handoff_label(info, locale)));
@@ -220,6 +257,19 @@ fn person_thread(
             )
         ));
         out.push_str(&reason_lines(e.reason.as_deref(), t.root, locale));
+    }
+    // Asked of an office that they hold, so the thread does not name them.
+    let asked = (reply.pending.iter().flatten())
+        .filter(|row| row.root == t.root && escalation.is_none())
+        .filter(|row| inbox_section::pending_section(row.reason) == InboxSection::Authorization)
+        .filter(|row| !unread.iter().any(|d| d.seq == row.seq));
+    for row in asked {
+        if let Some(text) = &row.text {
+            let by = display_byline(byline(&row.from, None));
+            let verb = did(&Kind::Question, false, locale);
+            out.push_str(&format!("\n    {by} {verb}{}", locale.pick("：", ":")));
+            out.push_str(&indented_lines(text, 24, t.root, locale));
+        }
     }
     out.push_str("\n    ");
     out.push_str(&commands(&reply.committee, t.root, locale));
@@ -277,6 +327,8 @@ pub struct UnifiedInbox<'a> {
     pub prompts: &'a [SessionRow],
     pub docket: Option<&'a DocketReply>,
     pub docket_has_items: bool,
+    /// The committee's open proposals, when [`InboxReply::pending`] can name one.
+    pub proposals: &'a [ProposalSummary],
 }
 
 /// How [`render_unified_inbox`] shows it.
@@ -478,6 +530,7 @@ pub fn render_unified_inbox_with_appointments(
         prompts,
         docket,
         docket_has_items,
+        proposals,
     } = inbox;
     let InboxView {
         filter,
@@ -499,14 +552,26 @@ pub fn render_unified_inbox_with_appointments(
         .iter()
         .filter(|r| inbox_section::session_section(r).is_some())
         .collect();
+    // What the server lists as the person's is on the desk below, or here.
+    let on_desk: HashSet<Seq> = docket
+        .iter()
+        .filter(|_| reply.pending.is_some())
+        .flat_map(|desk| desk.senates.iter().flat_map(|senate| &senate.pages))
+        .filter(|page| page.committee == reply.committee)
+        .flat_map(|page| page.items.iter().map(|item| item.event.seq))
+        .collect();
     let mut sectioned: Vec<(InboxSection, &ThreadSummary)> = Vec::new();
     let mut rest: Vec<&ThreadSummary> = Vec::new();
-    for t in &reply.threads {
-        match inbox_section::thread_section(t, &reply.person, reply.seen_of(t.root)) {
+    for t in reply.threads.iter().filter(|t| !on_desk.contains(&t.root)) {
+        match reply.section_of(t) {
             Some(section) => sectioned.push((section, t)),
             None => rest.push(t),
         }
     }
+    let other: Vec<&Pending> = (reply.pending.iter().flatten())
+        .filter(|row| !on_desk.contains(&row.root))
+        .filter(|row| !reply.threads.iter().any(|t| t.root == row.root))
+        .collect();
     // News first within a section; the daemon's order otherwise.
     sectioned.sort_by_key(|(section, t)| {
         (
@@ -565,8 +630,10 @@ pub fn render_unified_inbox_with_appointments(
             continue;
         }
         let threads = of(section);
+        let mut other: Vec<&Pending> = other.clone();
+        other.retain(|row| inbox_section::pending_section(row.reason) == section);
         let mut body = String::new();
-        let mut n = threads.len();
+        let mut n = threads.len() + other.len();
         match section {
             InboxSection::HostedPrompt => {
                 n += waiting_prompts.len() + approvals.len();
@@ -625,6 +692,11 @@ pub fn render_unified_inbox_with_appointments(
             }
 
             InboxSection::Acceptance | InboxSection::Unread => {}
+        }
+        for row in other {
+            let is_proposal = proposals.iter().any(|p| p.root_seq == row.root);
+            let line = pending_line(reply, row, is_proposal, locale, &display_byline, terminal);
+            body.push_str(&line);
         }
         for t in &threads {
             let mut line = person_thread(reply, t, locale, &display_byline, terminal);
@@ -792,7 +864,7 @@ fn commission_line(
     let title = format::one_line(&t.title);
     let label = commission_bucket_label(bucket, locale);
     let c = &reply.committee;
-    let thread = thread_link(reply, t, terminal);
+    let thread = thread_link(reply, t.root, terminal);
     let mut out = format!("\n- [{label}] {thread} · {title}");
     if let Some(phase) = t.phase.as_deref() {
         out.push_str(&format!(" · {phase}"));
@@ -1305,6 +1377,7 @@ fn sponsored_commissions_render_sorted_and_mark_unread_completions() {
             seen: Seq(15),
         }],
         at_desk: Vec::new(),
+        pending: None,
     };
     let rendered = render_inbox(&reply, Locale::En, ShowAll::Flag);
     let commissions_section = rendered.split("\n\n").next().unwrap();

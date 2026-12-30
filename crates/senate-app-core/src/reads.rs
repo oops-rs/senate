@@ -312,7 +312,7 @@ pub(crate) fn desk_item_view(
     let me = person.map(Address::senior);
     DeskItemView {
         event_id: detail.item.id.to_string(),
-        item: thread_event(&detail.item, me.as_ref(), locale),
+        item: desk_message(&detail.item, me.as_ref(), locale),
         thread: thread_view(
             ThreadReply {
                 handoff: None,
@@ -341,6 +341,17 @@ pub(crate) fn desk_item_view(
             .collect(),
         waits_on: detail.waits_on,
     }
+}
+
+/// The message a desk item is about: a question inside a task is a status that
+/// says it as its reason.
+fn desk_message(e: &Event, me: Option<&Address>, locale: Locale) -> ThreadEvent {
+    let mut shown = thread_event(e, me, locale);
+    if e.kind == senate_core::Kind::Status {
+        shown.body = senate_machine::format::words(e).into_owned();
+        shown.kind_label = text::kind(locale, &senate_core::Kind::Question);
+    }
+    shown
 }
 
 pub(crate) fn thread_view(reply: ThreadReply, person: Option<&Name>, locale: Locale) -> ThreadView {
@@ -756,6 +767,29 @@ mod tests {
     use super::*;
     use chrono::Utc;
     use senate_core::{CommitteeId, EventId, Kind, SenatorName, Seq};
+
+    /// A question to an office is a status whose words are its reason.
+    #[test]
+    fn a_question_inside_a_task_is_shown_with_its_words() {
+        let mut asks = senate_core::StatusPayload::new(senate_core::StatusState::Suspended);
+        asks.waiting_on = Some(Address::Speaker);
+        asks.reason = Some("Spend 20 dollars?".into());
+        let item = senate_core::NewEvent::new(
+            "payments".parse().unwrap(),
+            Kind::Status,
+            "senator::claude".parse().unwrap(),
+            "",
+        )
+        .in_thread(Seq(3))
+        .with_meta(senate_core::meta::STATUS, asks.value())
+        .into_event(Seq(5), Utc::now());
+        for locale in [Locale::En, Locale::Zh] {
+            let shown = desk_message(&item, None, locale);
+            assert_eq!(shown.body, "Spend 20 dollars?");
+            let question = text::kind(locale, &Kind::Question);
+            assert_eq!(shown.kind_label, question);
+        }
+    }
 
     fn event(seq: u64, kind: Kind, from: Address, body: &str) -> Event {
         Event {

@@ -1,0 +1,42 @@
+待你授权或决定（5 项）——授权、拒绝或作出决定；你操作之前不会授予任何权限：
+- thread 20 · A test for each rule · claude
+    议案，读：`senate proposal show 20 --committee payments` · 批准：`senate proposal approve 20 --committee payments` · 否决：`senate proposal reject 20 --committee payments`
+- thread 21 · Who reviews the schema? · [chair]
+    读：`senate thread 21 --committee payments` · 回复：`senate reply 21 --committee payments <文字>` · 接管：`senate take 21 --committee payments`
+- thread 1 · Roll out v2 · 对你是新的
+    codex 把它转给了你：
+      Ship v2 to all regions, or EU first?
+    决定：`senate reply 1 --committee payments <文字>`
+    它也在等你验收：决定之后用 `senate inbox close 1 --committee payments` 验收
+    读：`senate thread 1 --committee payments` · 回复：`senate reply 1 --committee payments <文字>` · 接管：`senate take 1 --committee payments`
+- thread 4 · Rotate the signing keys · 对你是新的
+    [speaker] 把它转给了你：
+      A change request goes to the person first
+    授权：`senate thread authorize 4 --committee payments` · 拒绝：`senate thread authorize 4 --committee payments --refuse`
+    读：`senate thread 4 --committee payments` · 回复：`senate reply 4 --committee payments <文字>` · 接管：`senate take 4 --committee payments`
+- thread 11 · Profile the ledger
+    codex 问了你：
+      Spend 20 dollars on a faster machine?
+    决定：`senate reply 11 --committee payments <文字>`
+    读：`senate thread 11 --committee payments` · 回复：`senate reply 11 --committee payments <文字>` · 接管：`senate take 11 --committee payments`
+
+待你验收（1 项）——检查交付的工作，然后验收（归档）或追问：
+- thread 6 · Write the retry policy · 对你是新的
+    codex 回答了：Done: exponential backoff, 5 tries
+    验收：`senate inbox close 6 --committee payments`
+    读：`senate thread 6 --committee payments` · 回复：`senate reply 6 --committee payments <文字>` · 接管：`senate take 6 --committee payments`
+
+未读更新（2 项）——阅读即可，无需决定：
+- thread 22 · The mirror is back · copilot
+    读：`senate thread 22 --committee payments` · 回复：`senate reply 22 --committee payments <文字>` · 接管：`senate take 22 --committee payments`
+- thread 9 · Is CI green? · 对你是新的
+    copilot 回答了：Yes, all 412 tests pass
+    标为已读：`senate inbox --mark-read --committee payments`
+    读：`senate thread 9 --committee payments` · 回复：`senate reply 9 --committee payments <文字>` · 接管：`senate take 9 --committee payments`
+
+payments 上有 1 个等着 [senator::codex], [senator::copilot], [senator::alice] 的任务 thread，等得最久的在前：
+- thread 12 · processing 进行中 · Which schema version? · question，来自 [senator::bob] · 给 [senator::codex] · 尚未回答
+用 answer(thread=<n>) 回答；用 take(thread=<n>) 以你的用户的身份接管。
+已答复的 1 个 thread 未显示；用 all=true 列出。
+
+关闭已完成的 thread：`senate inbox close <seq> --committee payments`

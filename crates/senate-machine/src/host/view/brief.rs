@@ -78,6 +78,16 @@ pub(super) enum Need {
 }
 
 impl Need {
+    /// What something in `section` needs. A prompt belongs to a session.
+    fn of(section: InboxSection) -> Option<Self> {
+        match section {
+            InboxSection::Authorization => Some(Self::Decision),
+            InboxSection::HostedPrompt => None,
+            InboxSection::Acceptance => Some(Self::Acceptance),
+            InboxSection::Unread => Some(Self::Unread),
+        }
+    }
+
     pub(super) fn section(self) -> InboxSection {
         match self {
             Self::Escalation | Self::Decision | Self::Proposal => InboxSection::Authorization,
@@ -722,11 +732,16 @@ impl Viewer {
                 }
             })
             .collect();
-        // Open proposals: each waits on the person's vote. Its thread is
-        // listed once, as the proposal.
-        let mut listed = BTreeSet::new();
+        // In the order in which the background read takes them.
+        let replies = lock(&self.gov.replies);
+        let accepted = lock(&self.gov.accepted);
+        let open = lock(&self.gov.proposals);
         let resolved = lock(&self.gov.resolved);
-        for (committee, proposals) in lock(&self.gov.proposals).iter() {
+        // Open proposals: each waits on the person's vote once it has come to
+        // them. Its thread is listed once, as the proposal.
+        let mut listed = BTreeSet::new();
+        for (committee, proposals) in open.iter() {
+            let inbox = replies.get(committee);
             for p in proposals {
                 if p.legacy
                     || p.state != ProposalState::Open
@@ -735,6 +750,9 @@ impl Viewer {
                     continue;
                 }
                 listed.insert((committee.clone(), p.root_seq));
+                if inbox.is_some_and(|inbox| !inbox.is_put_to_person(p.root_seq)) {
+                    continue;
+                }
                 items.push(NeedsYou {
                     need: Need::Proposal,
                     committee: committee.clone(),
@@ -753,10 +771,28 @@ impl Viewer {
                 });
             }
         }
-        drop(resolved);
-        let accepted = lock(&self.gov.accepted);
-        for (committee, reply) in lock(&self.gov.replies).iter() {
+        for (committee, reply) in replies.iter() {
             let person = &reply.person;
+            // What waits for them and is no task: something for an office they hold.
+            for row in reply.pending.iter().flatten() {
+                let key = (committee.clone(), row.root);
+                let is_task = reply.threads.iter().any(|t| t.root == row.root);
+                if is_task || resolved.contains(&key) || !listed.insert(key) {
+                    continue;
+                }
+                let Some(need) = Need::of(inbox_section::pending_section(row.reason)) else {
+                    continue;
+                };
+                items.push(NeedsYou {
+                    need,
+                    committee: committee.clone(),
+                    root: Some(row.root),
+                    title: crate::format::one_line(row.text.as_ref().unwrap_or(&row.title)),
+                    tile: None,
+                    since: Some(row.since),
+                    proposal: None,
+                });
+            }
             for thread in &reply.threads {
                 if thread.state == StatusState::Archived
                     || accepted.contains(&(committee.clone(), thread.root))
@@ -764,19 +800,13 @@ impl Viewer {
                 {
                     continue;
                 }
-                let need =
-                    match inbox_section::thread_section(thread, person, reply.seen_of(thread.root))
-                    {
-                        Some(InboxSection::Authorization)
-                            if inbox_section::escalated_to(thread, person) =>
-                        {
-                            Need::Escalation
-                        }
-                        Some(InboxSection::Authorization) => Need::Decision,
-                        Some(InboxSection::Acceptance) => Need::Acceptance,
-                        Some(InboxSection::Unread) => Need::Unread,
-                        Some(InboxSection::HostedPrompt) | None => continue,
-                    };
+                let need = match reply.section_of(thread).and_then(Need::of) {
+                    Some(Need::Decision) if inbox_section::escalated_to(thread, person) => {
+                        Need::Escalation
+                    }
+                    Some(need) => need,
+                    None => continue,
+                };
                 let tile = self.tiles.iter().position(|t| {
                     &t.session.committee == committee
                         && self.sidebar.includes(&t.session)
@@ -1790,6 +1820,60 @@ mod tests {
         assert!(v.needs_you().iter().all(|i| i.need != Need::Proposal));
     }
 
+    #[tokio::test]
+    async fn an_open_proposal_waits_for_the_person_once_it_has_come_to_them() {
+        use crate::host::view::governance::tests::detail;
+        use crate::inbox_section::tests::listed;
+        let v = grid(vec![session("a", "senate")]);
+        let d = detail(senate_core::ProposalEffect::Decision, "");
+        lock(&v.gov.proposals).insert("senate".into(), vec![d.summary()]);
+        let mut reply: InboxReply = serde_json::from_value(serde_json::json!({
+            "committee": "senate",
+            "agents": ["claude-a"],
+            "person": "wendell",
+            "threads": [],
+        }))
+        .unwrap();
+        reply.threads = vec![
+            thread(7, "Brief pane landed", "senator::wendell", true),
+            thread(77, "Run the audit nightly", "senator::wendell", true),
+        ];
+        let mut needs = |rows: Option<Vec<senate_core::Pending>>| {
+            reply.pending = rows;
+            lock(&v.gov.replies).insert("senate".into(), reply.clone());
+            let items = v.needs_you().into_iter();
+            items
+                .map(|item| (item.need, item.root.unwrap().0, item.title))
+                .collect::<Vec<_>>()
+        };
+        let landed = || (Need::Acceptance, 7, "Brief pane landed".to_owned());
+        let vote = || {
+            let title = "decision · Run the audit nightly".to_owned();
+            (Need::Proposal, 77, title)
+        };
+        assert_eq!(needs(None), [vote(), landed()], "without a list");
+        // The chair or the Speaker has it, and its thread does not stand in for it.
+        assert_eq!(needs(Some(Vec::new())), [landed()]);
+        // Also what is asked of an office that the person holds.
+        let mut question = listed(80, "answer", "chair", "Split the importer");
+        question.text = Some("Who reviews\nthe schema?".into());
+        let rows = vec![
+            listed(77, "decision", "speaker", "Run the audit nightly"),
+            listed(81, "news", "chair", "The mirror is back"),
+            question,
+        ];
+        let title = |text: &str| text.to_owned();
+        assert_eq!(
+            needs(Some(rows)),
+            [
+                (Need::Decision, 80, title("Who reviews the schema?")),
+                vote(),
+                landed(),
+                (Need::Unread, 81, title("The mirror is back")),
+            ]
+        );
+    }
+
     /// The Inbox pane with one item of every section: a request the
     /// Speaker parked on the person, a request put to them mid-thread, an
     /// open proposal, a hosted prompt, delivered work, and an unread answer.
@@ -1858,6 +1942,7 @@ mod tests {
             settled: 0,
             seen: Vec::new(),
             at_desk: Vec::new(),
+            pending: None,
         };
         lock(&v.gov.replies).insert("senate".into(), reply);
         let d = detail(

@@ -17,7 +17,7 @@
 //! [`Action`] is what the window asks for; [`Action::request`] maps it to the
 //! bridge's own IPC [`Request`], so the wire format stays the bridge's.
 
-use senate_machine::inbox_section::{InboxSection, thread_section};
+use senate_machine::inbox_section::InboxSection;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::PathBuf;
 
@@ -240,8 +240,7 @@ pub struct Waiting {
     /// person's rule, parked on them, or a decision put to them.
     pub for_person: bool,
     /// The section of the person's inbox it is listed in
-    /// ([`senate_machine::inbox_section::thread_section`]), when it needs
-    /// something of them.
+    /// ([`InboxReply::section_of`]), when it needs something of them.
     pub section: Option<InboxSection>,
 }
 
@@ -318,7 +317,7 @@ impl Model {
                 self.inboxes.retain(|k, _| targets.contains(k));
                 let watched: BTreeSet<_> = self.governance_committees().into_iter().collect();
                 self.proposals.retain(|c, _| watched.contains(c));
-                if !self.presiding() {
+                if !self.lists_desk() {
                     self.docket = None;
                 }
                 // The first status, and every sweep (30 s), re-reads every
@@ -399,6 +398,17 @@ impl Model {
                     body,
                 });
                 fx.refresh.push(Refresh::AllInboxes);
+                // It may be a proposal that has come to them, or an item on their desk.
+                if news.kind == senate_core::Kind::Note
+                    && self.governance_committees().contains(&news.committee)
+                {
+                    fx.refresh.push(Refresh::Proposals {
+                        committee: Some(news.committee.clone()),
+                    });
+                }
+                if self.lists_desk() {
+                    fx.refresh.push(Refresh::Docket);
+                }
             }
             WatchEvent::Lagged { .. } => {
                 fx.refresh.push(Refresh::Sessions);
@@ -533,6 +543,27 @@ impl Model {
         self.senates().any(|s| presider_of(s).is_some())
     }
 
+    /// Whether what is on the Speaker's desk is listed for the person: when one
+    /// of their agents presides. While the command chain is on, such an agent
+    /// works through its desk itself, and it is theirs when they are the Speaker.
+    pub fn lists_desk(&self) -> bool {
+        self.senates().any(|s| {
+            if s.command_chain {
+                crate::state::speaker_is_person(s)
+            } else {
+                presider_of(s).is_some()
+            }
+        })
+    }
+
+    /// Whether an open proposal has come to the person. While the command chain
+    /// is on, the chair and the Speaker have it first.
+    pub fn is_put_to_person(&self, committee: &CommitteeId, root: Seq) -> bool {
+        let of_committee = |((_, c), _): &(&(SenatorName, CommitteeId), _)| c == committee;
+        let mut inboxes = self.inboxes.iter().filter(of_committee);
+        inboxes.all(|(_, reply)| reply.is_put_to_person(root))
+    }
+
     /// The threads waiting on the person, merged across the agents' inboxes
     /// and across committees, longest in their state first.
     ///
@@ -550,14 +581,17 @@ impl Model {
                 // The agents' rule, or the person's own: something said to
                 // them that they have not seen.
                 let wait = reply.waits_on_person(t);
-                if !is_waiting(t) && wait.is_none() {
+                let section = person.and_then(|_| reply.section_of(t));
+                if !is_waiting(t) && wait.is_none() && !reply.lists(t.root) {
                     continue;
                 }
                 let unread = wait.and_then(|w| w.unread).cloned();
-                let section = person.and_then(|p| thread_section(t, p, reply.seen_of(t.root)));
                 let for_person = wait.is_some()
                     || person.is_some_and(|p| parked_on(t, p))
-                    || section == Some(InboxSection::Authorization);
+                    || matches!(
+                        section,
+                        Some(InboxSection::Authorization | InboxSection::Acceptance)
+                    );
                 let entry = merged
                     .entry((committee.clone(), t.root))
                     .or_insert_with(|| Waiting {
@@ -1068,6 +1102,7 @@ pub(crate) mod tests {
             managed_worktrees: Default::default(),
             descriptors: None,
             appointment_review: false,
+            command_chain: false,
             person_guard_advisory: None,
             paused: Default::default(),
             auto_resume: Default::default(),
@@ -1177,6 +1212,7 @@ pub(crate) mod tests {
             settled: 0,
             seen: Vec::new(),
             at_desk: Vec::new(),
+            pending: None,
         }
     }
 
@@ -1732,6 +1768,59 @@ pub(crate) mod tests {
             .count(),
             1
         );
+    }
+
+    /// While the command chain is on, an agent that is Speaker works through its
+    /// desk itself. A person who is Speaker has nobody else to do it.
+    #[test]
+    fn the_command_chain_decides_whose_desk_is_listed_for_the_person() {
+        let lists = |speaker: &SpeakerSeat, command_chain| {
+            let mut s = status(&[]);
+            s.speaker = Some(speaker.clone());
+            s.command_chain = command_chain;
+            let status = Some(s);
+            let model = Model::default();
+            Model { status, ..model }.lists_desk()
+        };
+        let seat = |who: &str| SpeakerSeat::Senator(path(who));
+        for (speaker, off, on) in [
+            (seat("claude"), true, false),
+            (seat("alice"), false, true),
+            (seat("bob"), false, false),
+            (SpeakerSeat::BuiltIn, false, false),
+        ] {
+            let listed = (lists(&speaker, false), lists(&speaker, true));
+            assert_eq!(listed, (off, on), "{speaker:?}");
+        }
+    }
+
+    #[test]
+    fn what_comes_to_the_person_is_read_again_with_its_proposal_and_the_desk() {
+        let mut s = status(&[("claude", "a")]);
+        s.speaker = Some(SpeakerSeat::Senator(path("alice")));
+        s.command_chain = true;
+        let mut m = Model::default();
+        m.connected();
+        m.apply(WatchEvent::Status(Box::new(s)));
+        let chair = Address::Chair;
+        let note = senate_core::NewEvent::new(committee("a"), Kind::Note, chair, "Shall we?")
+            .to(Address::Speaker)
+            .in_thread(Seq(3))
+            .into_event(Seq(9), Utc::now());
+        let fx = m.apply(WatchEvent::ForPerson {
+            news: Box::new(note),
+            escalated: false,
+            text: "Shall we?".into(),
+            signal: None,
+        });
+        let committee = Some(committee("a"));
+        for read in [
+            Refresh::AllInboxes,
+            Refresh::Proposals { committee },
+            Refresh::Docket,
+        ] {
+            assert!(fx.refresh.contains(&read), "{read:?} in {:?}", fx.refresh);
+        }
     }
 
     #[test]

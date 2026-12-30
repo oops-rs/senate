@@ -105,6 +105,23 @@ pub(super) async fn inbox(
         },
     )
     .await?;
+    // While the command chain is on, an agent that is Speaker works through its
+    // desk itself and puts to the person what only they decide.
+    if threads.pending.is_some() && docket.agent_presides() {
+        docket.senates.clear();
+    }
+    let proposals = match &threads.pending {
+        Some(rows) if !rows.is_empty() => {
+            let open = Request::Proposals {
+                session: SessionSelector::default(),
+                committee: Some(committee.clone()),
+                state: senate_core::api::ProposalStateFilter::Open,
+            };
+            let page = daemon_call::<senate_core::api::ProposalsPage>(paths, &open).await;
+            page.map(|page| page.proposals).unwrap_or_default()
+        }
+        _ => Vec::new(),
+    };
     let awaiting: usize = docket
         .senates
         .iter()
@@ -142,6 +159,7 @@ pub(super) async fn inbox(
             prompts: &sessions_reply.rows,
             docket: Some(&docket),
             docket_has_items: awaiting > 0,
+            proposals: &proposals,
         },
         person::InboxView {
             filter,

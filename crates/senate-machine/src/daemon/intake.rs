@@ -853,8 +853,10 @@ impl Shared {
         let is_commission_candidate = event.thread.is_some()
             && ((event.kind == Kind::Answer && !senate_core::is_provisional(event))
                 || (event.kind == Kind::Status
-                    && StatusPayload::of(event)
-                        .is_some_and(|s| s.state == StatusState::Suspended)));
+                    // One that waits for an office or an agent is not theirs to unblock.
+                    && StatusPayload::of(event).is_some_and(|s| {
+                        s.state == StatusState::Suspended && s.waiting_on.is_none()
+                    })));
         let root = if let Some(root_seq) = event.thread.filter(|_| is_commission_candidate) {
             self.commission_root_for(&event.committee, root_seq).await
         } else {

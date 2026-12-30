@@ -18,8 +18,14 @@
 //! grants no authority and records nothing. Every grant still goes
 //! through its own command and its own consent check at the point of
 //! action.
+//!
+//! While the command chain is on, a question or a proposal goes up to the
+//! person one level at a time. The server's own list
+//! ([`InboxReply::pending`](crate::ipc::InboxReply::pending)) then says what has
+//! come to them, also by an office they hold. The chair or an agent that is
+//! Speaker still has the rest, and that agent has the whole desk.
 
-use senate_core::{Address, Kind, Name, Seq, StatusState, ThreadSummary};
+use senate_core::{Address, Kind, Name, PendingReason, Seq, StatusState, ThreadSummary};
 use serde::{Deserialize, Serialize};
 
 /// Which section of the person's inbox an item belongs to, most pressing
@@ -153,6 +159,17 @@ pub fn thread_section(t: &ThreadSummary, person: &Name, seen: Seq) -> Option<Inb
     }
 }
 
+/// The section of what the server lists as waiting for the person
+/// ([`crate::ipc::InboxReply::pending`]). What only they can end is for them to
+/// decide, whatever it is called there.
+pub fn pending_section(reason: PendingReason) -> InboxSection {
+    match reason {
+        PendingReason::Acceptance => InboxSection::Acceptance,
+        PendingReason::News => InboxSection::Unread,
+        _ => InboxSection::Authorization,
+    }
+}
+
 /// The section a hosted session's row is listed in: a prompt waiting in its
 /// terminal; nothing once it is answered.
 pub fn session_section(row: &crate::ipc::SessionRow) -> Option<InboxSection> {
@@ -160,4 +177,4 @@ pub fn session_section(row: &crate::ipc::SessionRow) -> Option<InboxSection> {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

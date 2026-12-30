@@ -7626,6 +7626,7 @@ mod tests {
             settled: 0,
             seen: Vec::new(),
             at_desk: Vec::new(),
+            pending: None,
         };
         let en = render_inbox(&reply, Locale::En, ShowAll::Flag);
         assert!(
@@ -7720,6 +7721,7 @@ mod tests {
             settled: 1,
             seen: Vec::new(),
             at_desk: Vec::new(),
+            pending: None,
         };
         let en = render_inbox(&base, Locale::En, ShowAll::Flag);
         assert!(en.contains("thread 3") && !en.contains("thread 1"), "{en}");
@@ -7812,6 +7814,7 @@ mod tests {
             settled: 0,
             seen: Vec::new(),
             at_desk: Vec::new(),
+            pending: None,
         };
         let en = render_inbox(&reply, Locale::En, ShowAll::Flag);
         assert!(
@@ -7871,6 +7874,7 @@ mod tests {
                 settled: 0,
                 seen: Vec::new(),
                 at_desk: Vec::new(),
+                pending: None,
             };
             for (locale, state) in [(Locale::En, en), (Locale::Zh, zh)] {
                 let inbox = render_inbox(&reply, locale, ShowAll::Flag);
@@ -7971,6 +7975,7 @@ mod tests {
                 settled: 0,
                 seen: Vec::new(),
                 at_desk: Vec::new(),
+                pending: None,
             };
             render_inbox(&reply, locale, ShowAll::Flag)
         };

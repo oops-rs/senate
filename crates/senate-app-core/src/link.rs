@@ -1434,7 +1434,7 @@ impl<S: Sink> Driver<S> {
             0
         };
         self.model().open_appointments = open;
-        if !self.model().presiding() {
+        if !self.model().lists_desk() {
             self.model().set_docket(None);
             return;
         }

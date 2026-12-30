@@ -862,6 +862,8 @@ pub(crate) struct Shared {
     office: Mutex<Option<senate_core::Office>>,
     /// The child Senates, as `/v1/me` last said.
     children: Mutex<Vec<senate_core::api::ChildSenate>>,
+    /// Whether the command chain is on, as `/v1/me` last said.
+    command_chain: AtomicBool,
     /// Each committee's chair ([`roles`]).
     chairs: Mutex<BTreeMap<CommitteeId, roles::ChairCache>>,
     /// Agents the companion is registered as a secretary of, this run.
@@ -1851,6 +1853,7 @@ impl Shared {
             announced: Mutex::new(HashMap::new()),
             office: Mutex::new(None),
             children: Mutex::new(Vec::new()),
+            command_chain: AtomicBool::new(false),
             chairs: Mutex::new(BTreeMap::new()),
             companion_registered: Mutex::new(BTreeSet::new()),
             cover_dirty: Mutex::new(BTreeSet::new()),

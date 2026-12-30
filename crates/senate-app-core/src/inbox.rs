@@ -349,7 +349,7 @@ impl ThreadSources<'_> {
             || current_sent.is_some_and(|t| t.awaiting_acceptance);
         let awaiting_my_acceptance = awaiting_acceptance
             && match next_owner {
-                Some(owner) => names_person(owner),
+                Some(owner) => names_person(owner) || current_waiting.is_some_and(|t| t.to_accept),
                 None => initiated_by_me || waiting.is_some_and(|t| t.for_person),
             };
         let unread_for_me = sent.is_some_and(|t| t.unread)

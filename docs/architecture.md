@@ -538,7 +538,10 @@ threads and never takes one over).
   in the thread answers the question, and the task stays with its agent. They
   can also pass it one step up in the same thread (`escalate` with `to`
   omitted). It stays the question of whoever asked first, who hears the answer.
-  Such a question cannot be routed to another agent.
+  Such a question cannot be routed to another agent or sent back. On the
+  Speaker's desk it is an item of its own, named by its own number, which a
+  person who is Speaker can answer but not forward or close. The answer covers
+  the question that was shown, not one asked in the meantime.
 - It is withdrawn explicitly by whoever made it: a `status` from the same
   author with `withdraw` (the `status` tool's `withdraw_escalation`), naming
   the state the thread goes back to. Anyone else's withdrawal is ignored.
@@ -593,6 +596,15 @@ reader of a person's inbox (`senate inbox`, the app core) uses it:
   authorization is the person's own act, checked where it is taken. The
   daemon's sessionless `inbox` carries `seen` so the reader can apply the
   rule.
+- While the command chain is on, the sessionless `inbox` also carries `pending`:
+  what the server lists as waiting for the person, by name or for an office they
+  hold (`PendingQuery.who`). A question or a proposal goes up one level at a
+  time, so one that still waits for the chair or for an agent that is Speaker is
+  not in the person's inbox. What the list names is in the section for its
+  reason, whatever the thread alone would say. The desk of an agent that is
+  Speaker is left out, and the desk of a person who is Speaker is listed.
+  Without `pending` (the chain is off, or the daemon is older) the rules above
+  decide alone, and the app lists every open proposal.
 
 ### Being told
 

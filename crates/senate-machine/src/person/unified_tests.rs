@@ -105,6 +105,7 @@ fn fixture() -> Fixture {
         settled: 1,
         seen: Vec::new(),
         at_desk: Vec::new(),
+        pending: None,
     };
 
     let mut reviewer =
@@ -161,6 +162,7 @@ fn render(
             prompts: &f.prompts,
             docket: None,
             docket_has_items: false,
+            proposals: &[],
         },
         InboxView {
             filter,
@@ -202,6 +204,102 @@ fn order(text: &str, needles: &[&str]) {
         })
         .collect();
     assert!(at.is_sorted(), "{needles:?} out of order:\n{text}");
+}
+
+/// The command chain is on and alice is the Speaker. The server lists a question
+/// inside one of her tasks, a proposal, and a question and a note to her office.
+#[test]
+fn what_the_server_lists_for_the_person_is_shown_once_with_its_command() {
+    use crate::host::view::governance::tests::detail;
+    use crate::inbox_section::tests::listed;
+    let mut f = fixture();
+    let mut question = listed(11, "decision", "senator::codex", "Profile the ledger");
+    question.text = Some("Spend 20 dollars on a faster machine?".into());
+    let proposal = listed(20, "decision", "senator::claude", "A test for each rule");
+    let to_office = listed(21, "answer", "chair", "Who reviews the schema?");
+    let note = listed(22, "news", "senator::copilot", "The mirror is back");
+    f.reply.pending = Some(vec![question, proposal, to_office, note]);
+    let mut open = detail(senate_core::ProposalEffect::Decision, "").summary();
+    open.root_seq = Seq(20);
+    let render = |docket: Option<&DocketReply>, locale| {
+        render_unified_inbox(
+            UnifiedInbox {
+                reply: &f.reply,
+                approvals: &[],
+                prompts: &[],
+                docket,
+                docket_has_items: docket.is_some(),
+                proposals: std::slice::from_ref(&open),
+            },
+            InboxView {
+                filter: InboxViewFilter::All,
+                all: false,
+                locale,
+                aliases: None,
+                verbose: false,
+                terminal: None,
+            },
+        )
+    };
+    snapshot("listed_en", &render(None, Locale::En));
+    snapshot("listed_zh", &render(None, Locale::Zh));
+
+    // What is on her desk is told there, with the desk's own commands.
+    let event = |root: u64, to: Address, body: &str| {
+        NewEvent::new(
+            f.reply.committee.clone(),
+            Kind::Question,
+            Address::Chair,
+            body,
+        )
+        .to(to)
+        .into_event(Seq(root), Utc::now())
+    };
+    let item = |event, waiting| senate_core::DocketItem {
+        event,
+        awaiting: senate_core::Awaiting::Addressed,
+        intended: None,
+        waiting,
+    };
+    let asked = senate_core::Waiting {
+        on: Address::Speaker,
+        by: addr("senator::codex"),
+        seq: Seq(12),
+        ts: Utc::now(),
+        reason: Some("Spend 20 dollars on a faster machine?".into()),
+    };
+    let task = event(11, addr("senator::codex"), "Profile the ledger");
+    let page = senate_core::DocketPage {
+        committee: f.reply.committee.clone(),
+        speaker: None,
+        office: None,
+        items: vec![
+            item(task, Some(asked)),
+            item(event(21, Address::Speaker, "Who reviews the schema?"), None),
+        ],
+        covered: Default::default(),
+        seats: Vec::new(),
+        head: Seq(30),
+    };
+    let desk = DocketReply {
+        speaker: None,
+        senates: vec![crate::ipc::SenateDocket {
+            senate: None,
+            pages: vec![page],
+            checkpoints: Vec::new(),
+        }],
+    };
+    let en = render(Some(&desk), Locale::En);
+    for once in [
+        "Spend 20 dollars",
+        "Who reviews the schema?",
+        "A test for each rule",
+        "The mirror is back",
+    ] {
+        assert_eq!(en.matches(once).count(), 1, "{once}:\n{en}");
+    }
+    let heading = "Needs your authorization (5)";
+    assert!(en.contains(heading), "{heading} in {en}");
 }
 
 #[test]
@@ -444,6 +542,7 @@ fn appointment_alone_counts_as_one_authorization() {
                     prompts: &[],
                     docket: None,
                     docket_has_items: false,
+                    proposals: &[],
                 },
                 InboxView {
                     filter,

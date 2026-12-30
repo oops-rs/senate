@@ -52,6 +52,20 @@ impl Log {
     }
 }
 
+/// A row of what the server lists as waiting for alice.
+pub(crate) fn listed(root: u64, reason: &str, from: &str, title: &str) -> senate_core::Pending {
+    serde_json::from_value(serde_json::json!({
+        "root": root,
+        "on": "senator::alice",
+        "reason": reason,
+        "seq": root,
+        "since": "2026-12-18T09:00:00Z",
+        "from": from,
+        "title": title,
+    }))
+    .unwrap()
+}
+
 fn name(handle: &str) -> Name {
     Name::new(handle).unwrap()
 }
@@ -338,6 +352,59 @@ fn a_revoked_or_expired_grant_is_never_shown_as_authorized_or_reauthorized_by_li
         section(&log, waiting, Seq::ZERO),
         Some(InboxSection::Authorization)
     );
+}
+
+/// While the command chain is on: the server knows who holds which office and
+/// how far a question or a proposal has come.
+#[test]
+fn what_the_server_lists_is_the_persons_whatever_the_thread_says() {
+    use InboxSection::*;
+    let mut log = Log::new();
+    let root = log.put(
+        log.event(Kind::Request, "chair", "migrate the ledger")
+            .to(addr("senator::copilot")),
+    );
+    let mut ask = StatusPayload::new(StatusState::Suspended);
+    ask.waiting_on = Some(Address::Speaker);
+    ask.reason = Some("which table?".into());
+    log.status(root, "chair", ask);
+    assert_eq!(section(&log, root, Seq::ZERO), None, "for an office");
+    let thread = log.thread(root);
+    let reply = |reasons: Option<&[&str]>| crate::ipc::InboxReply {
+        awaiting_chair: Vec::new(),
+        handoffs: Vec::new(),
+        committee: log.committee.clone(),
+        agents: Vec::new(),
+        person: alice(),
+        threads: vec![thread.clone()],
+        settled: 0,
+        seen: Vec::new(),
+        at_desk: Vec::new(),
+        pending: reasons.map(|reasons| {
+            let row = |reason: &&str| listed(root.0, reason, "chair", "migrate the ledger");
+            reasons.iter().map(row).collect()
+        }),
+    };
+    let cases: [(&[&str], _); 8] = [
+        (&[], None),
+        (&["decision"], Some(Authorization)),
+        (&["answer"], Some(Authorization)),
+        (&["handoff"], Some(Authorization)),
+        (&["a later reason"], Some(Authorization)),
+        (&["acceptance"], Some(Acceptance)),
+        (&["news"], Some(Unread)),
+        (&["news", "decision"], Some(Authorization)),
+    ];
+    for (reasons, section) in cases {
+        let reply = reply(Some(reasons));
+        assert_eq!(reply.section_of(&thread), section, "{reasons:?}");
+        assert_eq!(reply.lists(root), section.is_some(), "{reasons:?}");
+        assert_eq!(reply.is_put_to_person(root), section.is_some());
+    }
+    // Without a list, the thread alone says it, and all that is open is theirs.
+    let reply = reply(None);
+    assert_eq!(reply.section_of(&thread), None);
+    assert!(!reply.lists(root) && reply.is_put_to_person(root));
 }
 
 #[test]

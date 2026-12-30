@@ -53,6 +53,11 @@ fn desk_actor(me: &Me, worker: Option<&SenatorName>) -> Option<SenatorName> {
     }
 }
 
+/// Whether `item` is a question that somebody else's task puts to the Speaker.
+fn is_asked_inside(item: &senate_core::DocketItem) -> bool {
+    crate::preside::asked_inside(item, &Address::Speaker).is_some()
+}
+
 fn origin_name(item: &Event) -> Option<String> {
     Origin::of(item).map(|origin| format!("{} #{}", origin.locator, origin.thread))
 }
@@ -126,6 +131,9 @@ impl Shared {
         seq: Seq,
         worker: Option<&SenatorName>,
     ) -> Result<DeskItemDetail, IpcError> {
+        let docket = self.docket_item(&committee, seq).await;
+        // A question inside a task is decided itself, not the task it is in.
+        let seq = (docket.as_ref()).map_or(seq, |(on_desk, _)| crate::preside::desk_seq(on_desk));
         let item = self.fetch_event(&committee, seq).await?;
         let root = match item.thread {
             Some(root) => self.fetch_event(&committee, root).await?,
@@ -134,7 +142,6 @@ impl Shared {
         let (_, events) = self.thread_events(&committee, root).await?;
         let me = self.api.me().await.map_err(server_error)?;
         let destination = self.desk_destination(&item).await;
-        let docket = self.docket_item(&committee, seq).await;
         let actor = desk_actor(&me, worker);
         let blocked = if actor.is_none() {
             Some(self.desk_no_authority().message)
@@ -162,6 +169,7 @@ impl Shared {
             ),
             (Some(_), Ok((on_desk, _))) => match self.desk_answerable(on_desk) {
                 Err(why) => (Vec::new(), Some(why)),
+                Ok(()) if is_asked_inside(on_desk) => (vec![DeskAction::Answer], None),
                 Ok(()) => {
                     let mut actions = Vec::new();
                     if destination.is_ok() {
@@ -296,19 +304,35 @@ impl Shared {
         let _guard = self.desk_decisions.lock().await;
         let me = self.api.me().await.map_err(server_error)?;
         let actor = desk_actor(&me, worker).ok_or_else(|| self.desk_no_authority())?;
-        let item = self.fetch_event(&committee, seq).await?;
-        if item.id != item_id {
-            return Err(IpcError::bad_request(self.locale.pick(
+        let named = self.fetch_event(&committee, seq).await?;
+        let root = match named.thread {
+            Some(root) => self.fetch_event(&committee, root).await?,
+            None => named,
+        };
+        let thread = root.seq;
+        let (_, events) = self.thread_events(&committee, root).await?;
+        let changed = || {
+            IpcError::bad_request(self.locale.pick(
                 "此请求已更改。请重新打开后再处理。",
                 "This desk request has changed. Reopen it before deciding.",
-            )));
-        }
-        let (_, events) = self.thread_events(&committee, item.clone()).await?;
+            ))
+        };
+        // The one that was read: what `seq` names, or a question in its thread.
+        let read = events.iter().find(|event| event.id == item_id);
+        let item = read.filter(|e| e.seq == seq || seq == thread).cloned();
+        let item = item.ok_or_else(changed)?;
+        let inside = item.seq != thread;
         if let Some(existing) = events.iter().find(|event| event.id == id) {
             let mut recorded = existing
                 .meta
                 .get(meta::DESK_OUTCOME)
                 .and_then(|value| serde_json::from_value::<DeskOutcome>(value.clone()).ok());
+            if inside && existing.kind == Kind::Answer {
+                recorded = Some(DeskOutcome::Answered {
+                    committee: committee.clone(),
+                    seq: existing.seq,
+                });
+            }
             if let Some(
                 DeskOutcome::Refused { seq, .. }
                 | DeskOutcome::Answered { seq, .. }
@@ -348,7 +372,7 @@ impl Shared {
                 _ => false,
             };
             if existing.from == Address::Speaker
-                && existing.thread == Some(seq)
+                && existing.thread == Some(thread)
                 && existing
                     .meta
                     .get(meta::DESK_PERSON)
@@ -371,7 +395,7 @@ impl Shared {
             ));
         }
         // Not on the docket: whichever decision landed first settled it.
-        let (on_desk, _) = self.docket_item(&committee, seq).await.map_err(|error| {
+        let (on_desk, _) = self.docket_item(&committee, item.seq).await.map_err(|error| {
             if error.code != codes::BAD_REQUEST {
                 return error;
             }
@@ -380,6 +404,9 @@ impl Shared {
                 "It is no longer on the desk: it has been settled already (perhaps by a secretary working the desk).",
             ))
         })?;
+        if crate::preside::desk_seq(&on_desk) != item.seq {
+            return Err(changed());
+        }
         let asker = item.on_behalf_of.clone().unwrap_or(item.from.clone());
         let office = |event: NewEvent| {
             let event = event.with_meta(meta::ACTED_BY, serde_json::json!(actor));
@@ -393,7 +420,7 @@ impl Shared {
             office(
                 NewEvent::new(committee.clone(), kind, Address::Speaker, body)
                     .to(asker.clone())
-                    .in_thread(seq)
+                    .in_thread(thread)
                     .with_id(id.clone()),
             )
         };
@@ -434,12 +461,18 @@ impl Shared {
                         self.locale.pick("回答不能为空。", "The answer is empty."),
                     ));
                 }
-                let posted = self
-                    .post(source(Kind::Answer, body.to_owned()).with_meta(
+                let answer = source(Kind::Answer, body.to_owned());
+                let answer = if inside {
+                    // The task goes on with an answer to this very question. A
+                    // desk receipt would not count as one.
+                    answer.with_meta(meta::SEEN, serde_json::json!(item.seq))
+                } else {
+                    answer.with_meta(
                         meta::DESK_OUTCOME,
                         serde_json::json!({"kind": "answered", "by": worker.map_or(&me.person, SenatorName::name), "committee": committee, "seq": 0}),
-                    ))
-                    .await?;
+                    )
+                };
+                let posted = self.post(answer).await?;
                 Ok(DeskOutcome::Answered {
                     committee,
                     seq: posted.seq,
@@ -448,6 +481,12 @@ impl Shared {
             DeskDecision::Close { reason } => {
                 self.desk_answerable(&on_desk)
                     .map_err(IpcError::bad_request)?;
+                if is_asked_inside(&on_desk) {
+                    return Err(IpcError::bad_request(self.locale.pick(
+                        "这是别人任务里的提问，请回答它。关闭会结束整个任务。",
+                        "This is a question inside somebody else's task: answer it. Closing it would end the task.",
+                    )));
+                }
                 let reason = reason
                     .map(|r| r.trim().to_owned())
                     .filter(|r| !r.is_empty());
@@ -456,7 +495,7 @@ impl Shared {
                 status.reason = reason.clone();
                 let event = office(
                     NewEvent::new(committee.clone(), Kind::Status, Address::Speaker, "")
-                        .in_thread(seq)
+                        .in_thread(thread)
                         .with_id(id.clone())
                         .with_meta(meta::STATUS, status.value()),
                 )

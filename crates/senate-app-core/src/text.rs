@@ -173,6 +173,14 @@ pub fn awaiting_addressed(locale: Locale) -> String {
         .to_string()
 }
 
+/// A question that a task, somebody else's, puts to the Speaker.
+pub fn awaiting_asked_inside(locale: Locale, task: u64) -> String {
+    match locale {
+        Locale::Zh => format!("在任务 #{task} 里问 [speaker]，需要回答"),
+        Locale::En => format!("asked of [speaker] inside task #{task}: needs an answer"),
+    }
+}
+
 pub fn awaiting_away(locale: Locale, agents: &[String]) -> String {
     let who = list(locale, agents);
     match locale {

@@ -221,6 +221,21 @@ impl Shared {
             }
         };
         let person = &self.config.person;
+        let pending = if for_person && self.command_chain() {
+            let who = SenatorName::new(person.clone())
+                .map_err(|e| IpcError::bad_request(e.to_string()))?;
+            let query = senate_core::api::PendingQuery {
+                who: Some(who),
+                ..Default::default()
+            };
+            let page = api
+                .pending(&committee, &query)
+                .await
+                .map_err(server_error)?;
+            Some(page.items)
+        } else {
+            None
+        };
         let chairs = for_person
             && self
                 .chair_of(&committee)
@@ -246,6 +261,7 @@ impl Shared {
             settled: 0,
             seen,
             at_desk: Vec::new(),
+            pending,
         };
         use senate_core::api::HandoffDirection::{Received, Sent};
         let mut assigned = std::collections::BTreeSet::new();
@@ -285,6 +301,7 @@ impl Shared {
                     || for_person && t.directed_to(person).is_some()
                     || for_person && t.is_sponsored_by(person)
                     || chairs && t.to.contains(&Address::Chair)
+                    || reply.lists(t.root)
             })
             .collect();
         // What waits on no one is left out and counted, unless asked for.
@@ -297,6 +314,7 @@ impl Shared {
                 let waits = handed(t)
                     || t.waits().is_some()
                     || for_person && reply.waits_on_person(t).is_some()
+                    || reply.lists(t.root)
                     || (for_person
                         && t.is_sponsored_by(person)
                         && t.commission_bucket(reply.seen_of(t.root))

@@ -76,6 +76,7 @@ pub fn status(sessions: Vec<Session>) -> StatusReply {
         managed_worktrees: Default::default(),
         descriptors: None,
         appointment_review: false,
+        command_chain: false,
         person_guard_advisory: None,
         paused: Default::default(),
         auto_resume: Default::default(),
@@ -1058,6 +1059,7 @@ fn handle(world: &Mutex<World>, events: &broadcast::Sender<WatchEvent>, request:
                 settled: 0,
                 seen: Vec::new(),
                 at_desk: Vec::new(),
+                pending: None,
             })
         }
         Request::Answer {

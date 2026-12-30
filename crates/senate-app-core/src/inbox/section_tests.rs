@@ -77,6 +77,7 @@ fn reply() -> InboxReply {
         settled: 0,
         seen: Vec::new(),
         at_desk: Vec::new(),
+        pending: None,
     }
 }
 
@@ -146,6 +147,127 @@ fn each_item_carries_its_section_across_the_ffi() {
     // Escalated and delivered: the decision first.
     let rollout = thread("thread:a:1");
     assert!(rollout.needs_authorization && rollout.awaiting_acceptance);
+}
+
+/// The command chain is on and alice is the Speaker. The server's list says what
+/// has come to her, by name or for her office.
+#[test]
+fn what_the_server_lists_is_in_her_inbox_once() {
+    let mut r = reply();
+    let row = |root: u64, reason: &str| -> senate_core::Pending {
+        serde_json::from_value(serde_json::json!({
+            "root": root, "on": "speaker", "reason": reason, "seq": root,
+            "since": Utc::now(), "from": "senator::claude", "title": "?",
+        }))
+        .unwrap()
+    };
+    let c = r.committee.clone();
+    // Delivered to her office, and a question to it inside her request in progress.
+    let report = r.threads.iter_mut().find(|t| t.root == Seq(6)).unwrap();
+    report.next_owner = Some(Address::Speaker);
+    r.pending = Some(vec![
+        row(1, "decision"),
+        row(4, "decision"),
+        row(6, "acceptance"),
+        row(10, "decision"),
+        row(50, "decision"),
+    ]);
+    let asked = senate_core::DocketItem {
+        event: NewEvent::new(
+            c.clone(),
+            Kind::Request,
+            addr("senator::alice"),
+            "Profile the ledger",
+        )
+        .to(addr("senator::claude"))
+        .into_event(Seq(10), Utc::now()),
+        awaiting: senate_core::Awaiting::Addressed,
+        intended: None,
+        waiting: Some(senate_core::Waiting {
+            on: Address::Speaker,
+            by: addr("senator::claude"),
+            seq: Seq(12),
+            ts: Utc::now(),
+            reason: Some("Spend 20 dollars?".into()),
+        }),
+    };
+    let desk = senate_machine::ipc::DocketReply {
+        speaker: None,
+        senates: vec![senate_machine::ipc::SenateDocket {
+            senate: Some(Name::new("alice-desk").unwrap()),
+            pages: vec![senate_core::DocketPage {
+                committee: c.clone(),
+                speaker: None,
+                office: None,
+                items: vec![asked],
+                covered: Default::default(),
+                seats: Vec::new(),
+                head: Seq(60),
+            }],
+            checkpoints: Vec::new(),
+        }],
+    };
+    let proposal = |root: u64| -> senate_core::ProposalSummary {
+        serde_json::from_value(serde_json::json!({
+            "root_seq": root, "title": "A test for each rule", "effect": "decision",
+            "author": "senator::claude", "state": "open",
+            "revision": senate_core::EventId::new(), "revision_count": 1,
+            "opened_at": Utc::now(), "updated_at": Utc::now(),
+        }))
+        .unwrap()
+    };
+    let open = vec![proposal(50), proposal(51)];
+    let app = |reply: InboxReply| {
+        let mut status = crate::model::tests::status(&[("claude", "a")]);
+        status.command_chain = true;
+        status.speaker = Some(senate_core::SpeakerSeat::Senator("alice".parse().unwrap()));
+        let mut m = Model::default();
+        m.connected();
+        m.apply(WatchEvent::Status(Box::new(status)));
+        m.set_inbox(reply);
+        m.set_docket(Some(desk.clone()));
+        m.set_proposals(c.clone(), open.clone());
+        AppState::from_model(&m, Utc::now())
+    };
+    let s = app(r.clone());
+
+    // The desk item is the question, and the task it is in stays the thread.
+    let entry = &s.docket[0].committees[0].items[0];
+    assert_eq!((entry.seq, entry.root_seq), (12, Some(10)));
+    assert!(entry.can_decide && !entry.can_forward);
+    assert_eq!(entry.by, "[senator::claude]");
+    assert_eq!(entry.body, "Spend 20 dollars?");
+    assert_eq!(
+        entry.why,
+        "asked of [speaker] inside task #10: needs an answer"
+    );
+    use InboxSection::*;
+    let feed = project_inbox_feed(s.clone(), None, None);
+    assert_eq!(
+        sections(&feed),
+        [
+            ("proposal:a:50", Some(Authorization)),
+            ("thread:a:1", Some(Authorization)),
+            ("thread:a:4", Some(Authorization)),
+            ("thread:a:10", Some(Authorization)),
+            ("thread:a:6", Some(Acceptance)),
+            ("thread:a:8", Some(Unread)),
+        ]
+    );
+    // Five threads and one proposal. The question is counted at the desk.
+    let counts = &s.counts;
+    assert_eq!((counts.for_person, counts.docket), (4, 1));
+    assert_eq!((counts.proposals, counts.pending), (1, 6));
+    assert_eq!(s.menu.badge.as_deref(), Some("5"));
+
+    // Without the list (an older daemon), as before: every open proposal.
+    r.pending = None;
+    let feed = project_inbox_feed(app(r), None, None);
+    let ids: Vec<&str> = feed.items.iter().map(|item| item.id.as_str()).collect();
+    assert!(
+        ids.contains(&"proposal:a:50") && ids.contains(&"proposal:a:51"),
+        "{ids:?}"
+    );
 }
 
 #[test]

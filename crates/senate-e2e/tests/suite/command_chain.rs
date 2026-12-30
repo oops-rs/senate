@@ -5,11 +5,15 @@
 use crate::common;
 
 use common::*;
-use senate_bridge::ipc::{DocketReply, EscalateReply, EscalatedTo, InboxReply, Posted, Request};
+use senate_bridge::inbox_section::InboxSection;
+use senate_bridge::ipc::{
+    DeskAction, DeskDecision, DeskItemDetail, DeskOutcome, DocketReply, EscalateReply, EscalatedTo,
+    InboxReply, IpcClient, Posted, Request, StatusReply, WatchEvent, WatchStream,
+};
 use senate_bridge::{mcp, preside};
 use senate_core::personal::PersonalDesk;
 use senate_core::{
-    Address, EventId, Handoff, Locale, PendingReason, Seq,
+    Address, EventId, Handoff, Locale, PendingReason, Seq, StatusPayload, StatusState,
     api::{AppointChair, PendingPage, PendingQuery},
 };
 
@@ -58,6 +62,9 @@ async fn chain(who: &str) -> Chain {
     let person = daemon.personal_desk().unwrap();
     person.appoint_chair(change).await.unwrap();
     daemon.admin.set_command_chain(true).await.unwrap();
+    // The daemon reads the switch again whenever somebody looks at its status.
+    let status: StatusReply = desk.ipc(Request::Status).await;
+    assert!(status.command_chain);
     Chain {
         desk,
         agent_presides,
@@ -114,6 +121,27 @@ impl Chain {
         };
         let reply: InboxReply = self.desk.ipc(request).await;
         mcp::render_inbox(&reply, Locale::En, mcp::ShowAll::Param)
+    }
+
+    /// The person's own inbox, as the command line and the app read it, and the
+    /// section that it lists the task at `root` in.
+    async fn my_inbox(&self, root: Seq) -> (InboxReply, Option<InboxSection>) {
+        let request = Request::Inbox {
+            session: Default::default(),
+            committee: Some(committee()),
+            agent: None,
+            all: false,
+        };
+        let reply: InboxReply = self.desk.ipc(request).await;
+        let task = reply.threads.iter().find(|thread| thread.root == root);
+        let section = task.and_then(|thread| reply.section_of(thread));
+        (reply, section)
+    }
+
+    async fn watch(&self) -> WatchStream {
+        let wait = std::time::Duration::from_secs(5);
+        let client = IpcClient::connect(&self.desk.paths.socket(), wait).await;
+        client.unwrap().watch(false, wait).await.unwrap()
     }
 
     /// The Speaker's docket as whoever presides reads it.
@@ -354,6 +382,128 @@ async fn a_proposal_reaches_the_person_when_both_offices_passed_it_on() {
 
     let _: Posted = w.desk.ipc(submit("s-claude", Some(plan.seq))).await;
     waits_for("alice", plan.seq).await;
+}
+
+/// What the person is told next, and whether it was put to them by name.
+async fn told(watch: &mut WatchStream) -> (String, bool) {
+    let next = async {
+        loop {
+            if let WatchEvent::ForPerson {
+                text, escalated, ..
+            } = watch.next().await.unwrap().unwrap()
+            {
+                return (text, escalated);
+            }
+        }
+    };
+    let wait = std::time::Duration::from_secs(20);
+    tokio::time::timeout(wait, next).await.expect("a notice")
+}
+
+/// Also when the task is the person's own.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_person_hears_of_a_question_when_the_speaker_puts_it_to_them() {
+    let w = chain("claude").await;
+    let mut watch = w.watch().await;
+    let task = Request::Say {
+        session: Default::default(),
+        committee: Some(committee()),
+        kind: senate_bridge::ipc::SayKind::Request,
+        to: vec![senator("codex")],
+        at: None,
+        body: "Speed up the refund tests.".into(),
+        thread: None,
+        id: None,
+    };
+    let task: Posted = w.desk.ipc(task).await;
+    w.worker.wait_for("Speed up the refund tests.").await;
+    let mut asks = StatusPayload::new(StatusState::Suspended);
+    asks.waiting_on = Some(Address::Chair);
+    asks.reason = Some("May I drop a slow test?".into());
+    w.desk.status("s-codex", task.seq, asks).await;
+    let (inbox, section) = w.my_inbox(task.seq).await;
+    assert_eq!((inbox.lists(task.seq), section), (false, None));
+    let unsure = "It guards a rule that I do not know.";
+    w.escalate("s-copilot", task.seq, None, unsure).await;
+    let (inbox, section) = w.my_inbox(task.seq).await;
+    assert_eq!((inbox.lists(task.seq), section), (false, None));
+
+    let money = "Spend 20 dollars on faster machines?";
+    w.escalate("s-claude", task.seq, Some("alice"), money).await;
+    assert_eq!(told(&mut watch).await, (money.to_owned(), true));
+    let (inbox, section) = w.my_inbox(task.seq).await;
+    let waits = Some(InboxSection::Authorization);
+    assert_eq!((inbox.lists(task.seq), section), (true, waits));
+    w.person_answers(task.seq, "Yes.").await;
+    let (inbox, section) = w.my_inbox(task.seq).await;
+    assert_eq!((inbox.lists(task.seq), section), (false, None));
+}
+
+/// What a task asks the Speaker is an item of its own on the desk.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_person_as_speaker_answers_a_question_inside_a_task_at_the_desk() {
+    let w = chain("alice").await;
+    let mut watch = w.watch().await;
+    let given = w.assign("Find the slowest refund tests.").await;
+    let question = "May I drop a slow test?";
+    w.escalate("s-codex", given, Some("alice"), question).await;
+    let unsure = "It guards a rule that I do not know.";
+    let asked = w.escalate("s-copilot", given, None, unsure).await;
+    let asked = w.event(asked.posted.seq).await;
+    assert_eq!(told(&mut watch).await, (unsure.to_owned(), false));
+    let (inbox, section) = w.my_inbox(given).await;
+    assert_eq!(section, Some(InboxSection::Authorization), "{inbox:?}");
+
+    // Named by the task or by itself, it is the question that is decided.
+    for seq in [given, asked.seq] {
+        let request = Request::DeskItem {
+            committee: committee(),
+            seq,
+        };
+        let detail: DeskItemDetail = w.desk.ipc(request).await;
+        assert_eq!(detail.item.id, asked.id);
+        assert_eq!(detail.events[0].seq, given);
+        assert_eq!(
+            (detail.actions, detail.for_task),
+            (vec![DeskAction::Answer], false)
+        );
+    }
+    let id = EventId::new();
+    let decide = |seq, item_id: &EventId, decision| Request::DeskDecide {
+        committee: committee(),
+        seq,
+        item_id: item_id.clone(),
+        id: id.clone(),
+        decision,
+    };
+    let task = w.event(given).await;
+    let reply = |body: &str| DeskDecision::Answer { body: body.into() };
+    let answer = "Yes, drop it.";
+    for (item, decision, why) in [
+        (&task.id, reply(answer), "has changed"),
+        (&asked.id, DeskDecision::Close { reason: None }, "answer it"),
+        (&asked.id, DeskDecision::Forward, "another committee"),
+    ] {
+        let refused = w.desk.try_ipc::<DeskOutcome>(decide(given, item, decision));
+        let refused = refused.await.unwrap_err().to_string();
+        assert!(refused.contains(why), "{refused}");
+    }
+    let said: DeskOutcome = w
+        .desk
+        .ipc(decide(asked.seq, &asked.id, reply(answer)))
+        .await;
+    w.worker.wait_for(answer).await;
+    assert_eq!(w.pending("alice").await, []);
+    let (inbox, _) = w.my_inbox(given).await;
+    assert!(!inbox.lists(given), "{inbox:?}");
+    let work = (given, PendingReason::Answer, None);
+    assert!(w.pending("codex").await.contains(&work), "still its task");
+    // The same decision again is the same answer.
+    let again: DeskOutcome = w
+        .desk
+        .ipc(decide(asked.seq, &asked.id, reply(answer)))
+        .await;
+    assert_eq!(again, said);
 }
 
 /// What the Speaker gives the chair itself needs nobody's approval.

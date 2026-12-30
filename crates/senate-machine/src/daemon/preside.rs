@@ -90,7 +90,8 @@ impl Shared {
         })
     }
 
-    /// One item on the committee's docket, and the page it is on.
+    /// One item on the committee's docket, and the page it is on. A question
+    /// that a task puts to the Speaker is found by its own seq too.
     pub(crate) async fn docket_item(
         &self,
         committee: &CommitteeId,
@@ -100,7 +101,7 @@ impl Shared {
         let item = page
             .items
             .iter()
-            .find(|i| i.event.seq == seq)
+            .find(|i| i.event.seq == seq || crate::preside::desk_seq(i) == seq)
             .cloned()
             .ok_or_else(|| {
                 IpcError::bad_request(preside_text::not_on_docket(committee, seq, self.locale))
@@ -121,9 +122,9 @@ impl Shared {
         id: Option<EventId>,
     ) -> Result<Posted, IpcError> {
         let (item, _) = self.docket_item(&committee, seq).await?;
-        if crate::preside::is_only_asked_inside(&item, &Address::Speaker) {
+        if crate::preside::asked_inside(&item, &Address::Speaker).is_some() {
             return Err(IpcError::bad_request(roles::roles_text::asked_inside(
-                seq,
+                item.event.seq,
                 self.locale,
             )));
         }
