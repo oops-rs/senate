@@ -78,7 +78,7 @@ Presiding tools are consolidated: one tool per office, with the operation in `ac
 
 - `speaker(action="docket")`: Inspect picks, committee crossings, and unattended agent questions.
 - `speaker(action="route" | "cover" | "hold" | "escalate")`: Re-route queries, provide checkpoint answers for absent agents, hold an item pending context, or escalate to human principals. The Speaker decides a question asked inside a task with `answer`.
-- Use **speaker(action="forward" | "refuse")** to route or refuse a crossing. A secretary who requests an authorizing forward needs confirmation from the person.
+- Use **speaker(action="forward" | "refuse")** to route or refuse a crossing. A secretary who requests an authorizing forward needs confirmation from the person. While the command chain is on, the chair of the other committee accepts or refuses a forwarded request, unless the Speaker's own word already starts the work.
 - `speaker(action="authorize")`: Authorize a request already forwarded without authorization, in its existing thread, without delivering it again. The person's CLI equivalent is `senate desk authorize <committee#seq>`.
 - `speaker(action="chair" | "alias" | "unseat")`: At the person's request, appoint a committee chair, give a senator an alias on a committee, or remove its seat there.
 - `open_committee`: At the person's request, open a committee for a project directory and start its chair there in one step.

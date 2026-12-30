@@ -1465,12 +1465,17 @@ fn render_tasks(reply: &InboxReply, locale: Locale, how: ShowAll) -> String {
                 t.root, t.kind
             ),
         });
-        if let Some((_, info)) = reply.handoffs.iter().find(|(seq, _)| *seq == t.root) {
+        let handoff = reply.handoffs.iter().find(|(seq, _)| *seq == t.root);
+        if let Some((_, info)) = handoff {
             out.push_str(&format!(" · {}", ipc::handoff_label(info, locale)));
         } else if reply.awaiting_chair.contains(&t.root) {
             out.push_str(locale.pick(" · 主席尚未接手", " · chair has not accepted yet"));
         }
-        if let Some(state) = t.forwarded_request_state() {
+        // No person has to authorize what the chair takes on.
+        let waits = senate_core::ForwardedRequestState::AwaitingAuthorization;
+        if let Some(state) = t.forwarded_request_state()
+            && (handoff.is_none() || state != waits)
+        {
             out.push_str(&format!(" · {}", state.label(locale)));
         }
         if t.agents().count() > 0 && reply.agents.len() > 1 {
@@ -3935,7 +3940,10 @@ impl SenateMcp {
                 receipt.push_str(already(&reply.posted, l));
                 if let Some(authorized) = reply.execution_authorized {
                     receipt.push(' ');
-                    receipt.push_str(&format::forwarded_request_status(c, seq, authorized, l));
+                    let chair = reply.posted.waits_for_chair();
+                    receipt.push_str(&format::forwarded_request_status(
+                        c, seq, authorized, chair, l,
+                    ));
                 }
                 Ok(receipt)
             }
@@ -4970,12 +4978,23 @@ pub fn render_sent(reply: &SendReply, kind: SayKind, locale: Locale) -> String {
             .unwrap_or_else(|| "[speaker]".into());
         let senate = crate::daemon::senate_words(reply.senate.as_ref(), locale);
         if kind == SayKind::Request {
+            let next = if reply.speaker_decides {
+                locale.pick(
+                    "由 Speaker 决定是否转交",
+                    "The Speaker decides whether to pass it on",
+                )
+            } else {
+                locale.pick(
+                    "等待人员授权。请 Speaker 在办公桌选择转发并授权",
+                    "Awaiting person authorization. The Speaker can choose Forward & Authorize on the desk",
+                )
+            };
             return match locale {
                 Locale::Zh => format!(
-                    "请求已提交至 {senate} 的 Speaker {speaker} 办公桌（{c}#{seq}）{again}，目标为 {to}，等待人员授权。请 Speaker 在办公桌选择转发并授权。答复将返回同一 thread。"
+                    "请求已提交至 {senate} 的 Speaker {speaker} 办公桌（{c}#{seq}）{again}，目标为 {to}，{next}。答复将返回同一 thread。"
                 ),
                 Locale::En => format!(
-                    "Request routed to {speaker}'s desk in {senate} ({c}#{seq}){again} for {to}. Awaiting person authorization. The Speaker can choose Forward & Authorize on the desk. Replies return to the same thread."
+                    "Request routed to {speaker}'s desk in {senate} ({c}#{seq}){again} for {to}. {next}. Replies return to the same thread."
                 ),
             };
         }

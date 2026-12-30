@@ -1178,6 +1178,7 @@ fn handle(world: &Mutex<World>, events: &broadcast::Sender<WatchEvent>, request:
                     destination: "payments::senator::ledger".into(),
                     committee: CommitteeId::new("payments").unwrap(),
                     seq: Seq(75),
+                    chair: None,
                 },
                 DeskDecision::Refuse { reason } if !reason.trim().is_empty() => {
                     DeskOutcome::Refused {

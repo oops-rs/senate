@@ -1587,7 +1587,7 @@ impl Shared {
         } else if let Some(id) = id {
             forwarded = forwarded.with_id(id);
         }
-        let posted = match &above {
+        let (posted, stored) = match &above {
             Some((_, client)) => {
                 let (event, duplicate) = match client.append(&forwarded).await {
                     Ok(stored) => (stored.event, stored.duplicate),
@@ -1602,7 +1602,7 @@ impl Shared {
                     }
                     Err(e) => return Err(self.refusal(e)),
                 };
-                Posted {
+                let posted = Posted {
                     handoff: None,
                     intended: None,
                     notes: Vec::new(),
@@ -1612,12 +1612,14 @@ impl Shared {
                     thread: event.thread,
                     duplicate,
                     unseen_escalation: None,
-                }
+                };
+                (posted, None)
             }
-            None => self.post(forwarded).await?,
+            None => {
+                let (posted, stored) = self.post_stored(forwarded).await?;
+                (posted, (root.kind == Kind::Request).then_some(stored))
+            }
         };
-        let execution_authorized =
-            (above.is_none() && root.kind == Kind::Request).then_some(authorize);
         let mut note = NewEvent::new(
             committee,
             Kind::Note,
@@ -1628,31 +1630,40 @@ impl Shared {
         .in_thread(root.seq)
         .with_meta(meta::FORWARDED_TO, serde_json::json!(intended.to_string()))
         .with_meta(meta::ACTED_BY, acted);
-        if let Some(authorized) = execution_authorized {
-            if posted.duplicate {
-                let stored = self.fetch_event(&posted.committee, posted.seq).await?;
-                if stored.from != Address::Speaker
+        let mut execution_authorized = None;
+        if let Some(stored) = stored {
+            let auth = senate_core::ExecutionAuthPayload::of(&stored);
+            // The server lets the Speaker's own word start work while the command
+            // chain is on. Nobody else authorizes with this action.
+            let by_others = auth.as_ref().is_some_and(|auth| {
+                !matches!(auth.mode, senate_core::ExecutionAuthMode::Speaker { .. })
+            });
+            if posted.duplicate
+                && (stored.from != Address::Speaker
                     || stored.kind != Kind::Request
                     || stored.thread.is_some()
                     || Origin::of(&stored).as_ref() != Some(&origin)
-                    || senate_core::ExecutionAuthPayload::of(&stored).is_some() != authorized
-                {
-                    return Err(IpcError::bad_request(
-                        "This forward ID already belongs to a different request or authorization",
-                    ));
-                }
+                    || by_others)
+            {
+                return Err(IpcError::bad_request(
+                    "This forward ID already belongs to a different request or authorization",
+                ));
             }
+            let chair = posted.waits_for_chair();
             note.body.push(' ');
             note.body.push_str(&format::forwarded_request_status(
                 &posted.committee,
                 posted.seq,
-                authorized,
+                auth.is_some(),
+                chair,
                 self.locale,
             ));
+            execution_authorized = Some(auth.is_some());
             let outcome = crate::ipc::DeskOutcome::Delivered {
                 destination: intended.to_string(),
                 committee: posted.committee.clone(),
                 seq: posted.seq,
+                chair: chair.cloned(),
             };
             note = note.with_meta(meta::DESK_OUTCOME, serde_json::json!(outcome));
         }
@@ -2157,6 +2168,7 @@ impl Shared {
             joint,
             speaker: desk.then(|| self.office().map(|o| o.speaker)).flatten(),
             senate: desk.then(|| self.senate_path()).flatten(),
+            speaker_decides: desk && self.command_chain(),
             posted,
             intended,
         })

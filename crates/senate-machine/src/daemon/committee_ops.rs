@@ -343,6 +343,13 @@ impl Shared {
         &self,
         event: NewEvent,
     ) -> Result<(Posted, Option<senate_core::joint::JointProvenance>), IpcError> {
+        let (posted, stored) = self.post_stored(event).await?;
+        Ok((posted, senate_core::joint::JointProvenance::of(&stored)))
+    }
+
+    /// Append as [`Self::post`] does, and tell also what the server made of the
+    /// event or, when it had it already, what it holds.
+    pub(super) async fn post_stored(&self, event: NewEvent) -> Result<(Posted, Event), IpcError> {
         let r = match self.append_raw(event).await? {
             Ok(r) => r,
             Err(e) => {
@@ -355,8 +362,8 @@ impl Shared {
                 return Err(append_error(e, self.locale));
             }
         };
-        let joint = senate_core::joint::JointProvenance::of(&r.event);
-        Ok((self.posted(r).await, joint))
+        let stored = r.event.clone();
+        Ok((self.posted(r).await, stored))
     }
 
     /// Append as [`Self::post`] does, keeping the server's own refusal: the

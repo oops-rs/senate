@@ -257,6 +257,7 @@ impl DeskOutcomeView {
                 destination,
                 committee,
                 seq,
+                ..
             } => (
                 DeskOutcomeKind::Delivered,
                 destination,

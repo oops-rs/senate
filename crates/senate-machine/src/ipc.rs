@@ -3702,10 +3702,23 @@ pub struct SendReply {
     /// The Senate whose desk it is.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub senate: Option<senate_core::SenatePath>,
+    /// Whether that Speaker decides on a request, so that no person has to
+    /// authorize it as well: while the command chain is on.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub speaker_decides: bool,
 }
 
 mod appointment;
 pub use appointment::*;
+
+impl Posted {
+    /// The chair that has yet to take the request on.
+    pub fn waits_for_chair(&self) -> Option<&SenatorName> {
+        let handoff = self.handoff.as_ref()?;
+        let open = handoff.accepted.is_none() && handoff.refusal.is_none();
+        open.then_some(&handoff.chair)
+    }
+}
 
 impl SendReply {
     /// Put to the Speaker's desk rather than delivered.
@@ -3809,6 +3822,9 @@ pub enum DeskOutcome {
         destination: String,
         committee: CommitteeId,
         seq: Seq,
+        /// The chair there, when it is up to them to take the request on.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        chair: Option<SenatorName>,
     },
     Refused {
         destination: String,

@@ -372,6 +372,7 @@ pub(super) fn run(args: Desk) -> anyhow::Result<()> {
         }
         let local_request =
             detail.item.kind == senate_core::Kind::Request && detail.destination.is_some();
+        let mut authorized = wanted == DeskAction::ForwardAndAuthorize || for_task;
         let id = EventId::new();
         let outcome = if session != SessionSelector::default() {
             match decision {
@@ -394,8 +395,10 @@ pub(super) fn run(args: Desk) -> anyhow::Result<()> {
                         },
                     )
                     .await?;
+                    authorized |= forwarded.execution_authorized == Some(true);
                     DeskOutcome::Delivered {
                         destination: forwarded.to.to_string(),
+                        chair: forwarded.posted.waits_for_chair().cloned(),
                         committee: forwarded.posted.committee,
                         seq: forwarded.posted.seq,
                     }
@@ -454,12 +457,20 @@ pub(super) fn run(args: Desk) -> anyhow::Result<()> {
             .await?
         };
         let mut receipt = render_outcome(&committee, seq, &outcome, locale);
-        if local_request && let DeskOutcome::Delivered { committee, seq, .. } = &outcome {
+        if local_request
+            && let DeskOutcome::Delivered {
+                committee,
+                seq,
+                chair,
+                ..
+            } = &outcome
+        {
             receipt.push(' ');
             receipt.push_str(&senate_machine::format::forwarded_request_status(
                 committee,
                 *seq,
-                wanted == DeskAction::ForwardAndAuthorize || for_task,
+                authorized,
+                chair.as_ref(),
                 locale,
             ));
         }
@@ -954,6 +965,7 @@ mod tests {
                     destination: "ledger::senator::alice".into(),
                     committee: CommitteeId::new("ledger").expect("id"),
                     seq: Seq(40),
+                    chair: None,
                 }),
             },
             BatchLine {

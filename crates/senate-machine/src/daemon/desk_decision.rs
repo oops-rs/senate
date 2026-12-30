@@ -658,16 +658,11 @@ impl Shared {
         if let Some(refs) = item.refs.clone() {
             outbound = outbound.with_refs(refs);
         }
-        let delivered = self.post(outbound).await?;
-        if delivered.duplicate {
-            let stored = self
-                .fetch_event(&delivered.committee, delivered.seq)
-                .await?;
-            if senate_core::ExecutionAuthPayload::of(&stored).as_ref() != auth.as_ref() {
-                return Err(IpcError::bad_request(
-                    "This forward ID already belongs to a different authorization",
-                ));
-            }
+        let (delivered, stored) = self.post_stored(outbound).await?;
+        if delivered.duplicate && senate_core::ExecutionAuthPayload::of(&stored) != auth {
+            return Err(IpcError::bad_request(
+                "This forward ID already belongs to a different authorization",
+            ));
         }
         let destination = delivered
             .to
@@ -676,10 +671,12 @@ impl Shared {
             .ok_or_else(|| {
                 IpcError::internal("the Senate returned a receipt without a destination")
             })?;
+        let chair = delivered.waits_for_chair().cloned();
         let outcome = DeskOutcome::Delivered {
             destination: destination.clone(),
             committee: delivered.committee.clone(),
             seq: delivered.seq,
+            chair: chair.clone(),
         };
         let mut body = if auth.is_some() {
             self.locale.pick(
@@ -710,6 +707,7 @@ impl Shared {
                 &delivered.committee,
                 delivered.seq,
                 false,
+                chair.as_ref(),
                 self.locale,
             ));
         }

@@ -1,4 +1,4 @@
-use super::appointed_tests::{enable, rig, rig_under};
+use super::appointed_tests::{enable, rig, rig_counted, rig_under};
 use super::*;
 use senate_core::{HandoffBasis, HandoffLapse};
 use senate_server::Running;
@@ -59,27 +59,26 @@ async fn set_scope(server: &Running, secretary: &str, committees: Vec<CommitteeI
         .await
         .unwrap();
 }
+/// `name` has a session on `c`, as the server knows it.
+async fn sits(s: &Shared, name: &str, c: &CommitteeId) {
+    let alive = senate_core::api::Heartbeat {
+        dir: None,
+        branch: None,
+        hosted: None,
+        paused: false,
+        agent: seat(name),
+        sessions: 1,
+        cursor: Seq::ZERO,
+        left: false,
+    };
+    s.api.heartbeat(c, &alive).await.unwrap();
+}
 async fn chairs(front: &Front, home: &std::path::Path) {
     enable(front).await;
     let s = front.primary();
     for (name, c) in [("lead", here()), ("next", there())] {
         join(s, name, &c, home);
-        s.api
-            .heartbeat(
-                &c,
-                &senate_core::api::Heartbeat {
-                    dir: None,
-                    branch: None,
-                    hosted: None,
-                    paused: false,
-                    agent: seat(name),
-                    sessions: 1,
-                    cursor: Seq::ZERO,
-                    left: false,
-                },
-            )
-            .await
-            .unwrap();
+        sits(s, name, &c).await;
         s.appoint_current(&c, &seat(name), ChairDecision::Person { verified: true })
             .await
             .unwrap();
@@ -283,6 +282,37 @@ async fn what_waits_for_the_chair_goes_where_the_chair_goes() {
     s.on_chair_handoff(&caller("lead"), root, Some("Not now"))
         .await
         .unwrap();
+    server.shutdown().await.unwrap();
+}
+
+/// What the Speaker passes on starts work by itself while the command chain is
+/// on. The log took it and the link broke before its receipt came.
+#[tokio::test]
+async fn a_forward_with_a_lost_receipt_is_repeated_without_a_second_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(senate_log::MemoryStore::new());
+    let (server, front) = rig_counted(dir.path(), store, Arc::default(), "worker", false).await;
+    let admin = server.admin().unwrap();
+    admin.set_appointed_authority(true).await.unwrap();
+    admin.set_command_chain(true).await.unwrap();
+    let s = front.primary();
+    s.refresh_me().await;
+    sits(s, "next", &there()).await;
+    let lead = Address::senator(&seat("lead"));
+    let asked = NewEvent::new(here(), Kind::Request, lead, "lost-after-commit: check it")
+        .to(Address::Speaker)
+        .with_meta(meta::INTENDED, serde_json::json!("web::senator::next"));
+    let asked = admin.append(asked).await.unwrap().event;
+    let (speaker, id) = (seat("worker"), EventId::new());
+    let forward = || s.on_forward(&speaker, here(), asked.seq, false, None, Some(id.clone()));
+    let lost = forward().await.unwrap_err();
+    assert!(lost.may_be_recorded, "{lost:?}");
+    let done = forward().await.unwrap();
+    assert!(done.posted.duplicate);
+    assert_eq!(done.execution_authorized, Some(true));
+    let note = s.fetch_event(&here(), done.note.seq).await.unwrap();
+    assert_eq!(note.thread, Some(asked.seq));
+    assert!(note.body.ends_with("Execution authorized."), "{note:?}");
     server.shutdown().await.unwrap();
 }
 
@@ -990,8 +1020,7 @@ async fn history_calls(size: usize) -> anyhow::Result<usize> {
             .await?;
     }
     let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let (server, front) =
-        super::appointed_tests::rig_counted(dir.path(), store, reads.clone(), "alice", false).await;
+    let (server, front) = rig_counted(dir.path(), store, reads.clone(), "alice", false).await;
     let front = Arc::new(front);
     let s = front.primary();
     s.verified_chair_info(&here()).await?;
@@ -1207,22 +1236,7 @@ async fn a_reply_signed_as_the_office_can_be_repeated() {
     let chair = "claude-lead";
     join(s, chair, &here(), dir.path());
     for committee in [&here(), &office] {
-        s.api
-            .heartbeat(
-                committee,
-                &senate_core::api::Heartbeat {
-                    dir: None,
-                    branch: None,
-                    hosted: None,
-                    paused: false,
-                    agent: seat(chair),
-                    sessions: 1,
-                    cursor: Seq::ZERO,
-                    left: false,
-                },
-            )
-            .await
-            .unwrap();
+        sits(s, chair, committee).await;
     }
     s.appoint_current(
         &here(),
@@ -1553,22 +1567,7 @@ async fn a_standing_mandate_carries_work_and_notes_under_a_parent() {
     .await;
     chairs(&front, dir.path()).await;
     let s = front.primary();
-    s.api
-        .heartbeat(
-            &here(),
-            &senate_core::api::Heartbeat {
-                dir: None,
-                branch: None,
-                hosted: None,
-                paused: false,
-                agent: seat("worker"),
-                sessions: 1,
-                cursor: Seq::ZERO,
-                left: false,
-            },
-        )
-        .await
-        .unwrap();
+    sits(s, "worker", &here()).await;
     let desk = async || {
         let page = s.api.docket(&here()).await.unwrap();
         page.items.len()
@@ -1847,22 +1846,7 @@ async fn a_chair_asks_for_a_task_mandate_and_a_held_note_is_forwarded() {
     assert!(!propose("worker", vec![here(), there()]).await.ok);
 
     // A note to the other chair goes straight there. One to a member waits.
-    s.api
-        .heartbeat(
-            &there(),
-            &senate_core::api::Heartbeat {
-                dir: None,
-                branch: None,
-                hosted: None,
-                paused: false,
-                agent: seat("worker"),
-                sessions: 1,
-                cursor: Seq::ZERO,
-                left: false,
-            },
-        )
-        .await
-        .unwrap();
+    sits(s, "worker", &there()).await;
     let mut note = ask("note");
     note.kind = ipc::SayKind::Note;
     note.id = None;

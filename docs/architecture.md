@@ -163,6 +163,15 @@ its origin (`meta.origin`: the asker's qualified name and thread); its
 answer is relayed back into the asker's own thread (`meta.answered_by`),
 so the asker never has to watch another committee.
 
+A forwarded request also needs an authorization before work starts. While the
+command chain is off, only a person gives it. While it is on, the forward of an
+agent that is Speaker is enough for whoever is right below it there: the appointed
+chair or, where nobody chairs, the agent itself. What anybody else forwards, and
+what is meant for a member there, is for the chair of that committee to accept or
+refuse, and a refusal comes back with its reason. The receipt says which it is.
+A member's own request for another committee goes to its chair first, who accepts
+it and then puts it to the others itself.
+
 For a person's own paired device, an explicitly enabled remote machine listener
 adds a separate direct connection to the target daemon. Its versioned typed
 API shares no Senate or agent token. The private user profile records

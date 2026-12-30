@@ -1005,16 +1005,25 @@ fn reads_as_chair(event: &Event, me: &Reader) -> bool {
 }
 
 /// Receipt text for a local cross-committee request the desk has forwarded.
+/// `chair`: the one there that has yet to take it on.
 pub fn forwarded_request_status(
     committee: &CommitteeId,
     root: Seq,
     authorized: bool,
+    chair: Option<&SenatorName>,
     locale: Locale,
 ) -> String {
     if authorized {
         return locale
             .pick("已获执行授权。", "Execution authorized.")
             .to_owned();
+    }
+    if let Some(chair) = chair {
+        let chair = Address::senator(chair).in_text();
+        return locale.pick(
+            format!("由那里的主席 {chair} 决定是否接手。"),
+            format!("{chair}, who chairs there, decides whether to take it on."),
+        );
     }
     locale.pick(
         format!("已转发，等待人员授权执行。请 Speaker 运行 `senate desk authorize {committee}#{root}`。"),
@@ -1086,9 +1095,18 @@ pub fn footer(event: &Event, me: &Reader, locale: Locale) -> Option<String> {
                 )
             })
             .unwrap_or_default();
+        let elsewhere = senate_core::locator::intended(event)
+            .map(|to| {
+                let ask = format!("mcp__senate__ask(to=\"{}\", request=true)", one_line(&to.to_string()));
+                locale.pick(
+                    format!("它要交给另一个委员会：接手后由你用 {ask} 提出。"),
+                    format!(" It is meant for another committee: once you accept, put it to them yourself with {ask}."),
+                )
+            })
+            .unwrap_or_default();
         return Some(locale.pick(
-            format!("↳ 此请求不含执行授权。获任主席可用 {accept} 接手，或用 chair(action=\"refuse\", seq={root}, reason=…) 拒绝。普通回复不代表决定。{asked_for}"),
-            format!("↳ No permission to execute. As appointed chair, accept with {accept} or chair(action=\"refuse\", seq={root}, reason=…). An answer leaves it waiting.{asked_for}")
+            format!("↳ 此请求不含执行授权。获任主席可用 {accept} 接手，或用 chair(action=\"refuse\", seq={root}, reason=…) 拒绝。普通回复不代表决定。{asked_for}{elsewhere}"),
+            format!("↳ No permission to execute. As appointed chair, accept with {accept} or chair(action=\"refuse\", seq={root}, reason=…). An answer leaves it waiting.{asked_for}{elsewhere}")
         ));
     }
     if event.meta.contains_key(CHAIR_META) && event.kind != Kind::Answer {
@@ -1198,7 +1216,7 @@ pub fn footer(event: &Event, me: &Reader, locale: Locale) -> Option<String> {
                 ),
             });
         }
-        let status = forwarded_request_status(&event.committee, root, false, locale);
+        let status = forwarded_request_status(&event.committee, root, false, None, locale);
         let nudge = if reads_as_chair(event, me) {
             joint_nudge(locale)
         } else {

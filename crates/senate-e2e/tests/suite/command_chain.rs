@@ -8,13 +8,14 @@ use common::*;
 use senate_bridge::inbox_section::InboxSection;
 use senate_bridge::ipc::{
     DeskAction, DeskDecision, DeskItemDetail, DeskOutcome, DocketReply, EscalateReply, EscalatedTo,
-    InboxReply, IpcClient, Posted, Request, StatusReply, WatchEvent, WatchStream,
+    Forwarded, InboxReply, IpcClient, Posted, Request, SayKind, SendReply, StatusReply, WatchEvent,
+    WatchStream,
 };
 use senate_bridge::{mcp, preside};
 use senate_core::personal::PersonalDesk;
 use senate_core::{
-    Address, CommitteeSeatAction, EventId, Handoff, Kind, Locale, NewEvent, PendingReason, Seq,
-    StatusPayload, StatusState,
+    Address, CommitteeId, CommitteeSeatAction, EventId, Handoff, Kind, Locale, Locator, NewEvent,
+    PendingReason, Seq, StatusPayload, StatusState,
     api::{AppointChair, CommitteeSeatInfo, PendingPage, PendingQuery, SetCommitteeSeat},
 };
 
@@ -69,9 +70,13 @@ async fn chain(who: &str) -> Chain {
 
 /// `by`, or else the person as Speaker, appoints `agent` chair.
 async fn appoint(desk: &Desk, agent: &str, by: Option<&str>) {
+    appoint_on(desk, committee(), agent, by).await;
+}
+
+async fn appoint_on(desk: &Desk, committee: CommitteeId, agent: &str, by: Option<&str>) {
     let change = AppointChair {
         id: EventId::new(),
-        committee: committee(),
+        committee,
         senator: path(agent),
         acted_by: by.map(path),
         expected: None,
@@ -79,6 +84,10 @@ async fn appoint(desk: &Desk, agent: &str, by: Option<&str>) {
     };
     let person = desk.senate().daemon.personal_desk().unwrap();
     person.appoint_chair(change).await.unwrap();
+}
+
+fn ledger() -> CommitteeId {
+    CommitteeId::new("ledger").unwrap()
 }
 
 impl Chain {
@@ -191,6 +200,70 @@ impl Chain {
         let request = Request::Docket { session, committee };
         let reply: DocketReply = self.desk.ipc(request).await;
         preside::render_docket(&reply, Locale::En)
+    }
+
+    /// Another committee, which `member` is on.
+    async fn open_ledger(&self, member: &str) {
+        let opens = NewEvent::new(ledger(), Kind::Note, person("alice"), "ledger opens");
+        let admin = &self.desk.senate().daemon.admin;
+        admin.append(opens).await.unwrap();
+        let seat = SetCommitteeSeat {
+            senator: path(member),
+            action: CommitteeSeatAction::Join,
+            id: EventId::new(),
+            acted_by: None,
+            duty: None,
+            keep_alias: false,
+        };
+        let seat = Request::SetCommitteeSeat {
+            committee: ledger(),
+            request: seat,
+        };
+        let _: CommitteeSeatInfo = self.desk.ipc(seat).await;
+    }
+
+    /// `codex` leaves for the other committee and chairs it.
+    async fn chair_ledger(&self) {
+        let join = Request::Join {
+            session: Laptop::session("s-codex"),
+            committee: ledger(),
+        };
+        let _: serde_json::Value = self.desk.ipc(join).await;
+        let by = self.agent_presides.then_some("claude");
+        appoint_on(&self.desk, ledger(), "codex", by).await;
+    }
+
+    /// A request of the agent in `session` for `at`, on another committee.
+    async fn send(&self, session: &str, at: &str, body: &str) -> SendReply {
+        let request = Request::Send {
+            session: Laptop::session(session),
+            kind: SayKind::Request,
+            to: Vec::new(),
+            at: Some(Locator::parse_short(at).unwrap()),
+            body: body.into(),
+            refs: None,
+            id: None,
+        };
+        self.desk.ipc(request).await
+    }
+
+    /// `claude`, who presides, passes a request on to the committee it is for.
+    async fn forward(&self, seq: Seq) -> Forwarded {
+        let request = Request::Forward {
+            session: Laptop::session("s-claude"),
+            committee: committee(),
+            seq,
+            authorize: false,
+            note: None,
+            id: None,
+        };
+        self.desk.ipc(request).await
+    }
+
+    async fn last_word(&self, thread: Seq) -> String {
+        let events = self.desk.events_of(&committee()).await;
+        let mut in_it = events.into_iter().filter(|e| e.thread == Some(thread));
+        in_it.next_back().unwrap().body
     }
 
     /// The chair takes what the Speaker asked and gives `codex` a part of it.
@@ -662,6 +735,95 @@ async fn the_person_hears_what_the_server_tells_them_on_office() {
         w.desk.senate().daemon.admin.append(note).await.unwrap();
         assert_eq!(told(&mut watch).await, (text.to_owned(), false));
     }
+}
+
+/// Nobody has to authorize there what the Speaker passes on: its own word starts
+/// the work of whoever is right below it, and else the chair there decides.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_request_for_another_committee_says_who_decides_on_it() {
+    for who in ["claude", "alice"] {
+        let w = chain(who).await;
+        w.open_ledger("copilot").await;
+        w.chair_ledger().await;
+        let body = "Drop the old entries.";
+        let sent = w.send("s-copilot", "ledger::copilot", body).await;
+        let told = mcp::render_sent(&sent, SayKind::Request, Locale::En);
+        let decides = "The Speaker decides whether to pass it on.";
+        assert!(told.contains(decides), "{told}");
+        let passed = if w.agent_presides {
+            let done = w.forward(sent.posted.seq).await;
+            assert_eq!(done.execution_authorized, Some(false));
+            assert_eq!(done.posted.waits_for_chair(), Some(&path("codex")));
+            done.posted.seq
+        } else {
+            let request = Request::DeskItem {
+                committee: committee(),
+                seq: sent.posted.seq,
+            };
+            let detail: DeskItemDetail = w.desk.ipc(request).await;
+            let decide = Request::DeskDecide {
+                committee: committee(),
+                seq: detail.item.seq,
+                item_id: detail.item.id,
+                id: EventId::new(),
+                decision: DeskDecision::Forward,
+            };
+            let done: DeskOutcome = w.desk.ipc(decide.clone()).await;
+            let DeskOutcome::Delivered { chair, seq, .. } = &done else {
+                panic!("{done:?}")
+            };
+            assert_eq!(chair.as_ref(), Some(&path("codex")));
+            assert_eq!(w.desk.ipc::<DeskOutcome>(decide).await, done);
+            *seq
+        };
+        let chairs = "[senator::codex], who chairs there, decides whether to take it on.";
+        assert!(w.last_word(sent.posted.seq).await.contains(chairs));
+        w.worker.wait_for(body).await;
+        let request = Request::ChairHandoff {
+            session: Laptop::session("s-codex"),
+            seq: passed,
+            refusal: Some("Not before the audit.".into()),
+        };
+        let _: Posted = w.desk.ipc(request).await;
+        w.chair.wait_for("Not before the audit.").await;
+
+        if w.agent_presides {
+            let body = "Then archive them.";
+            let sent = w.send("s-copilot", "ledger::codex", body).await;
+            let done = w.forward(sent.posted.seq).await;
+            assert_eq!(done.execution_authorized, Some(true));
+            let word = w.last_word(sent.posted.seq).await;
+            assert!(word.ends_with("Execution authorized."), "{word}");
+            let heard = w.worker.wait_for(body).await;
+            let by = "assigned by the Speaker, [senator::claude]";
+            assert!(heard.contains(by), "{heard}");
+        }
+    }
+}
+
+/// It goes one step up, like everything, and the chair is the one who asks there.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_member_asks_another_committee_through_its_chair() {
+    let w = chain("alice").await;
+    w.open_ledger("claude").await;
+    let body = "Drop the old entries.";
+    let sent = w.send("s-codex", "ledger::claude", body).await;
+    let told = mcp::render_sent(&sent, SayKind::Request, Locale::En);
+    assert!(told.contains("waiting for the chair"), "{told}");
+    let heard = w.chair.wait_for(body).await;
+    let there = "/alice-desk::ledger::senator::claude";
+    let how = format!("mcp__senate__ask(to=\"{there}\", request=true)");
+    assert!(heard.contains(&how), "{heard}");
+    let request = Request::ChairHandoff {
+        session: Laptop::session("s-copilot"),
+        seq: sent.posted.seq,
+        refusal: None,
+    };
+    let _: Posted = w.desk.ipc(request).await;
+    let body = "Please drop the old entries.";
+    let sent = w.send("s-copilot", there, body).await;
+    assert!(sent.on_the_desk(), "{sent:?}");
+    assert!(w.docket().await.contains(body));
 }
 
 /// What waits for the office of the chair passes to whoever chairs next.
