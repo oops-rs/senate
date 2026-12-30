@@ -1801,6 +1801,10 @@ pub struct ChairReview {
     #[serde(default)]
     pub pending: bool,
     pub enabled: bool,
+    /// Who was Speaker. A person appoints with their confirmation. An agent
+    /// appoints in its own session, so its person confirms no chair.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub office: Option<senate_core::Office>,
     pub chairs: Vec<senate_core::api::ChairInfo>,
     pub joints: Vec<senate_core::joint::JointInfo>,
 }
@@ -1813,6 +1817,20 @@ pub struct PlannedChair {
 }
 
 impl ChairReview {
+    /// The agent that is Speaker, if one is.
+    pub fn agent_speaker(&self) -> Option<&SenatorName> {
+        self.office
+            .as_ref()
+            .filter(|office| office.kind == senate_core::SenatorKind::Agent)
+            .map(|office| office.speaker.name())
+    }
+
+    /// Whether confirming this list appoints the chair of `info`: somebody chose
+    /// it, and the person who confirms is Speaker.
+    pub fn will_appoint(&self, info: &senate_core::api::ChairInfo) -> bool {
+        self.agent_speaker().is_none() && info.source == Some(senate_core::ChairSource::Set)
+    }
+
     pub fn chair_line(&self, info: &senate_core::api::ChairInfo, l: senate_core::Locale) -> String {
         let current = info
             .chair
@@ -1847,10 +1865,7 @@ impl ChairReview {
         }
         let state = if info.appointment().is_some() {
             l.pick("已任命", "appointed")
-        } else if !self.enabled
-            && !self.pending
-            && info.source == Some(senate_core::ChairSource::Set)
-        {
+        } else if !self.enabled && !self.pending && self.will_appoint(info) {
             l.pick("待确认", "will appoint")
         } else {
             l.pick("仅协调", "coordinates only")

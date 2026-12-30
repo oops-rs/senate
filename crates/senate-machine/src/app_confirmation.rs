@@ -592,11 +592,19 @@ pub(crate) fn request_reason(
             format!("开启委员会 {committee} 并启动其主席"),
             format!("Open committee {committee} and start its chair"),
         ),
+        Request::Personal(crate::ipc::PersonalRequest::EnableChairs { reviewed })
+            if let Some(speaker) = reviewed.agent_speaker() =>
+        {
+            locale.pick(
+                format!("启用主席权限，由议长 {speaker} 任命主席"),
+                format!("Enable chair authority. {speaker}, the Speaker, appoints the chairs"),
+            )
+        }
         Request::Personal(crate::ipc::PersonalRequest::EnableChairs { reviewed }) => {
             let names = reviewed
                 .chairs
                 .iter()
-                .filter(|c| c.source == Some(senate_core::chair::ChairSource::Set))
+                .filter(|c| reviewed.will_appoint(c))
                 .filter_map(|c| Some(format!("{} = {}", c.committee, c.chair.as_ref()?)))
                 .collect::<Vec<_>>()
                 .join(", ");

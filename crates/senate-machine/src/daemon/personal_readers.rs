@@ -94,13 +94,9 @@ impl Front {
                 format!("Chair authority unknown / 主席权限状态未知. {}", e.message),
             )
         })?;
-        if self.hub.is_some()
-            || !me.office.as_ref().is_some_and(|o| {
-                o.speaker.name().name() == &me.person && o.kind == senate_core::SenatorKind::Person
-            })
-        {
+        if self.hub.is_some() || !senate_core::personal::leads(&me) {
             return Err(IpcError::bad_request(
-                "Review and enable as Speaker on the control plane / 请由议长在控制面查看并启用",
+                "Review and enable on the control plane, as Speaker or as the person who runs it / 请由议长本人或议长 agent 的主人在控制面查看并启用",
             ));
         }
         let saved = shared.store.chair_rollout(&scope(&me)).map_err(internal)?;
@@ -143,6 +139,7 @@ impl Front {
             plan,
             pending,
             enabled: me.appointed_authority,
+            office: me.office,
             chairs: list,
             joints,
         })
@@ -226,6 +223,14 @@ impl Front {
             shared.store.remember_appointed_reader().map_err(internal)?;
             return shared.resume_chair_rollout(&scope).await;
         }
+        let speaker = |review: &ipc::ChairReview| review.office.as_ref().map(|o| o.speaker.clone());
+        if !current.pending
+            && speaker(reviewed).is_some_and(|before| Some(before) != speaker(&current))
+        {
+            return Err(IpcError::bad_request(
+                "The Speaker changed. Review again / 议长已更换，请重新确认",
+            ));
+        }
         let mut committees = me.committees;
         committees.sort();
         if (!current.pending && current.chairs.iter().map(|c| &c.committee).ne(&committees))
@@ -255,10 +260,10 @@ impl Front {
                     "Saved plan no longer available / 原清单不存在",
                 ));
             }
-            (None, ReviewDecision::Confirm { verified }) => reviewed
+            (None, ReviewDecision::Confirm { verified }) => current
                 .chairs
                 .iter()
-                .filter(|info| info.source == Some(senate_core::ChairSource::Set))
+                .filter(|info| current.will_appoint(info))
                 .filter_map(|info| {
                     Some(AppointChair {
                         id: EventId::new(),

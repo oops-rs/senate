@@ -5115,6 +5115,7 @@ async fn appointment_node_person_preserves_presence() {
         enable_fake(&person);
         let reviewed = ipc::ChairReview {
             plan: Default::default(),
+            office: None,
             enabled: false,
             pending: false,
             chairs: vec![],

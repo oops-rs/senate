@@ -91,12 +91,9 @@ impl PersonalDesk for Personal {
         let me = ops::me(&self.ops, &person, None)
             .await
             .map_err(|e| PersonalError::Refused(e.message().to_owned()))?;
-        if !me.office.is_some_and(|o| {
-            o.speaker.name().name() == &me.person && o.kind == sins::SenatorKind::Person
-        }) || self.reader_blocker.is_some()
-        {
+        if !senate_core::personal::leads(&me) || self.reader_blocker.is_some() {
             return Err(PersonalError::Refused(
-                "Only the local Speaker can enable appointments / 仅本机议长可启用任命".into(),
+                "Only the Speaker here, or whoever runs it, can enable appointments / 仅本机议长或议长 agent 的主人可启用任命".into(),
             ));
         }
         self.governance

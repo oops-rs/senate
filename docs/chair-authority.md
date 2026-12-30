@@ -17,7 +17,9 @@ A refused duty no longer blocks the first task.
    Senate does not block it because it cannot read this log.
 2. As the human Speaker, run `senate desk chairs --enable` on the control
    plane. Check every entry marked **will appoint**. Type `yes` only if you
-   approve all of them.
+   approve all of them. If one of your agents is Speaker, you enable it all
+   the same. That appoints nobody. Ask the agent to appoint the chairs
+   with `speaker(action="chair")`.
    The operator check applies even if the machine owner disabled OS presence
    checks. A changed committee list or Joint list needs a fresh review.
 3. Check any skipped committees. A first arrival or creator still coordinates.
@@ -81,6 +83,8 @@ Joint 协议。请先升级并重新连接配对应用和计算节点，关闭�
 
 在控制面运行 `senate desk chairs --enable`，核对所有标为「待确认」的主席。
 仅在同意全部任命时输入 `yes`。关闭系统现场验证也会检查操作者身份。
+议长是你的 agent 时，同样由你本人启用。这一步不任命任何人，之后让它用
+`speaker(action="chair")` 任命主席。
 启用后旧版读取方不能再连接。中断后，守护进程会按原清单和操作编号继续，
 跳过已变更的主席。若清单仍未完成，可再次运行带 `--enable` 的命令继续。
 需要单独任命时，也可从配对的计算节点使用

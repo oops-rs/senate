@@ -203,7 +203,17 @@ pub(super) fn run(args: Desk) -> anyhow::Result<()> {
             }
             if enable && (!reviewed.enabled || reviewed.pending) {
                 if !reviewed.pending {
-                    println!("{}",locale.pick("输入 yes 启用主席权限并确认清单中所有待任命主席。","Type yes to enable chair authority and confirm every chair marked will appoint."));
+                    let ask = match reviewed.agent_speaker() {
+                        Some(speaker) => locale.pick(
+                            format!("输入 yes 启用主席权限。这一步不任命任何人：议长是 {speaker}，由它在自己的会话里任命主席。"),
+                            format!("Type yes to enable chair authority. This appoints nobody: {speaker} is Speaker and appoints the chairs in its own session."),
+                        ),
+                        None => locale.pick(
+                            "输入 yes 启用主席权限并确认清单中所有待任命主席。",
+                            "Type yes to enable chair authority and confirm every chair marked will appoint.",
+                        ).into(),
+                    };
+                    println!("{ask}");
                     let mut answer = String::new();
                     std::io::stdin().read_line(&mut answer)?;
                     anyhow::ensure!(

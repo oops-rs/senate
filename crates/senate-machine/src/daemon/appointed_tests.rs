@@ -1515,7 +1515,6 @@ async fn appointed_speaker_agent_only_decides_in_its_own_session() -> anyhow::Re
         .await?;
     let shared = front.primary();
     shared.verified_me().await?;
-    assert!(front.chair_review().await.is_err());
     for name in ["worker", "next"] {
         shared.store.upsert_session(&crate::state::SessionUpsert {
             session_id: name.into(),
@@ -1563,6 +1562,96 @@ async fn appointed_speaker_agent_only_decides_in_its_own_session() -> anyhow::Re
             ));
         }
     }
+    server.shutdown().await?;
+    Ok(())
+}
+
+/// The person whose agent is Speaker switches the rule on. That appoints
+/// nobody: the chairs are for the agent to appoint, in its own session.
+#[tokio::test]
+async fn the_person_behind_an_agent_speaker_enables_chairs() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (server, front) =
+        rig_counted(dir.path(), Arc::default(), Arc::default(), "next", false).await;
+    let shared = front.primary();
+    let admin = server.admin().unwrap();
+    admin.set_chair(&project(), agent("lead")).await?;
+    let shown = async || -> anyhow::Result<String> {
+        let review = front.chair_review().await?;
+        Ok(review.chair_line(&review.chairs[0], Locale::En))
+    };
+    assert_eq!(shown().await?, "lead · coordinates only");
+    #[cfg(target_os = "macos")]
+    {
+        let reviewed = front.chair_review().await?;
+        let request = Request::Personal(ipc::PersonalRequest::EnableChairs { reviewed });
+        let sheet = crate::app_confirmation::request_reason(&request, "senate", Locale::En);
+        assert!(sheet.contains("next, the Speaker, appoints"), "{sheet}");
+    }
+    enable(&front).await;
+    assert!(front.requires_appointed_reader());
+    assert!(front.chair_review().await?.enabled);
+    assert_eq!(shown().await?, "lead · coordinates only");
+    let info = shared.verified_chair_info(&project()).await?;
+    assert_eq!(info.chair, Some(agent("lead")));
+    assert!(info.appointments.is_empty());
+
+    let person = ChairDecision::Person { verified: true };
+    let refused = shared
+        .appoint_current(&project(), &agent("lead"), person)
+        .await;
+    assert!(refused.is_err());
+    let speaker = ChairDecision::Session(agent("next"));
+    let info = shared
+        .appoint_current(&project(), &agent("lead"), speaker)
+        .await?;
+    assert_eq!(info.appointment().unwrap().by, agent("next"));
+    assert_eq!(shown().await?, "lead · appointed");
+    server.shutdown().await?;
+    Ok(())
+}
+
+/// What the person confirmed names no chair to appoint while an agent is
+/// Speaker, so it does not count once the person is Speaker, and the other way
+/// round.
+#[tokio::test]
+async fn a_list_reviewed_under_another_speaker_is_not_confirmed() -> anyhow::Result<()> {
+    for (before, now) in [("next", "alice"), ("alice", "next")] {
+        let dir = tempfile::tempdir()?;
+        let store = Arc::new(senate_log::MemoryStore::new());
+        let under = |speaker| {
+            let store = store.clone();
+            rig_counted(dir.path(), store, Arc::default(), speaker, false)
+        };
+        let (server, front) = under(before).await;
+        let admin = server.admin().unwrap();
+        admin.set_chair(&project(), agent("lead")).await?;
+        let reviewed = front.chair_review().await?;
+        drop(front);
+        server.shutdown().await?;
+        let (server, front) = under(now).await;
+        let request = Request::Personal(ipc::PersonalRequest::EnableChairs { reviewed });
+        let reply = front.confirmed_chair_action(true, &request).await.unwrap();
+        let refused = reply.error.expect("the list is out of date").message;
+        assert!(refused.contains("Speaker changed"), "{refused}");
+        assert!(!front.requires_appointed_reader());
+        assert!(!front.chair_review().await?.enabled);
+        server.shutdown().await?;
+    }
+    Ok(())
+}
+
+/// Somebody else's agent is Speaker: their person decides, not this one.
+#[tokio::test]
+async fn only_whoever_runs_the_speaker_enables_chairs() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (server, front) =
+        rig_counted(dir.path(), Arc::default(), Arc::default(), "foreign", true).await;
+    assert!(front.chair_review().await.is_err());
+    let desk = front.primary().personal.clone().unwrap();
+    assert!(desk.enable_appointed_authority().await.is_err());
+    let me = front.primary().verified_me().await?;
+    assert!(!me.appointed_authority);
     server.shutdown().await?;
     Ok(())
 }
