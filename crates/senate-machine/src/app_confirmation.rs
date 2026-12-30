@@ -613,6 +613,16 @@ pub(crate) fn request_reason(
                 format!("Enable chair authority and appoint [{names}]"),
             )
         }
+        Request::Personal(crate::ipc::PersonalRequest::EnableChain { speaker }) => {
+            let speaker = speaker.name();
+            locale.pick(
+                format!("打开命令链：agent 先问主席，主席问议长 {speaker}"),
+                format!("Switch on the command chain. Agents ask their chair, and chairs ask {speaker}, the Speaker"),
+            )
+        }
+        Request::Personal(crate::ipc::PersonalRequest::DisableChain) => locale
+            .pick("关闭命令链", "Switch off the command chain")
+            .into(),
         Request::SetChair {
             committee, senator, ..
         } => match committee {

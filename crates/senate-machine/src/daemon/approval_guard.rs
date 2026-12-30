@@ -239,8 +239,9 @@ pub(crate) fn request_effect(request: &Request) -> RequestEffect {
         Request::Personal(ipc::PersonalRequest::EnableChairs { reviewed }) if reviewed.pending => {
             Operator
         }
-        Request::Personal(ipc::PersonalRequest::EnableChairs { .. }) => Presence,
-        Request::Personal(_) => Operator,
+        Request::Personal(ipc::PersonalRequest::Chairs) => Operator,
+        // Off as well: it opens what only the person decides to a token.
+        Request::Personal(_) => Presence,
 
         // Tightening committee visibility (`MakePrivate`, `RemoveMember`) is
         // immediate person-only (`Operator`); widening (`MakePublic`,
@@ -772,8 +773,8 @@ pub(super) fn person_only_in(request: &Request, locale: Locale) -> Option<&'stat
             )
         }
         Request::Personal(_) => locale.pick(
-            "请本人在控制面本机的终端查看并确认主席任命。",
-            "Review and confirm chair appointments from your own terminal on the control plane.",
+            "请本人在控制面本机的终端查看并确认主席任命，或开关命令链。",
+            "Review and confirm chair appointments, or switch the command chain, from your own terminal on the control plane.",
         ),
         Request::RecordDecision { .. } => locale.pick(
             "决定由本人记录：请用 propose_decision 提议，或请本人在自己的终端或 Senate app 中记录",
@@ -1004,7 +1005,11 @@ pub(crate) fn always_requires_touch(request: &Request) -> bool {
                 ipc::DeskDecision::ForwardAndAuthorize { .. } | ipc::DeskDecision::ForwardForTask,
             ..
         } | Request::DeskApproveBatch { .. }
-            | Request::Personal(ipc::PersonalRequest::EnableChairs { .. })
+            | Request::Personal(
+                ipc::PersonalRequest::EnableChairs { .. }
+                    | ipc::PersonalRequest::EnableChain { .. }
+                    | ipc::PersonalRequest::DisableChain
+            )
             | Request::Authorize { .. }
             | Request::Joint(ipc::JointRequest::Open { .. } | ipc::JointRequest::Dissolve { .. })
             | Request::SetUnsafeMode { enabled: true }
@@ -1214,6 +1219,9 @@ impl Front {
                 Request::Personal(ipc::PersonalRequest::EnableChairs { .. }) => {
                     Reply::err(IpcError::bad_request("Chair confirmation required"))
                 }
+                Request::Personal(_) => Reply::err(IpcError::bad_request(
+                    "Confirm the command chain in person / 请本人确认开关命令链",
+                )),
                 _ => self.dispatch(request).await,
             },
             Err(_)

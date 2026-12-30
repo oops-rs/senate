@@ -3953,7 +3953,7 @@ async fn personal_reader_gate_rechecks_pairings_and_replaced_tunnels() {
     let (_stop, shutdown) = watch::channel(false);
     let serve = tokio::spawn(service.clone().serve(listener, front.clone(), shutdown));
     let shared = front.primary();
-    let check = || shared.personal_readers_ready();
+    let check = || shared.personal_readers_ready(Reads::Appointed);
     let reason = || check().unwrap_err().message;
     assert!(reason().contains("roster"));
     let roster = |people| {
@@ -4155,7 +4155,7 @@ async fn personal_reader_gate_blocks_a_configured_token() {
     assert!(
         front
             .primary()
-            .personal_readers_ready()
+            .personal_readers_ready(Reads::Appointed)
             .unwrap_err()
             .message
             .contains("bearer token")
@@ -5167,6 +5167,7 @@ async fn appointment_node_person_preserves_presence() {
             office: None,
             enabled: false,
             pending: false,
+            chain: false,
             chairs: vec![],
             joints: vec![],
         };
@@ -5188,6 +5189,17 @@ async fn appointment_node_person_preserves_presence() {
                 .await
                 .ok
         );
+        let speaker = "senator::alice".parse().unwrap();
+        for request in [
+            ipc::PersonalRequest::EnableChain { speaker },
+            ipc::PersonalRequest::DisableChain,
+        ] {
+            let request = Request::Personal(request);
+            let reply = person.confirmed_chair_action(checked, &request).await;
+            let refused = reply.unwrap().error.unwrap().message;
+            assert!(refused.contains("on the control plane"), "{refused}");
+            assert!(!link.call(&request, false).await.ok);
+        }
         let desk = |origin, decision| {
             approval_guard::VERIFIED_ORIGIN.scope(origin, person.appointment_desk(decision))
         };

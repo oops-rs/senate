@@ -469,7 +469,7 @@ The daily commands are `status` (also bare `senate`), `inbox`, `watch`, `ask`, `
 | [`senate context`](context.md) | `[session]` · `--history` · `--window N` · `--json` |
 | `senate terminal` | `open -- <command>` · `list` · `screen` · `type` · `key` · `wait` · `resize` · `close` · `attach` |
 | `senate senator` | `list` · `alias` · `unalias` · `chair` · `seat` · `unseat` · `duty` · `a2a` · `card` · `observe` |
-| `senate desk` | `list` · `show <item>` · `answer <item> <text>` · `authorize <item>` · `close <item> [--reason]` · `forward <item>` · `refuse <item> <reason>` · `secretary` · `worker` · `unsafe` |
+| `senate desk` | `list` · `show <item>` · `answer <item> <text>` · `authorize <item>` · `close <item> [--reason]` · `forward <item>` · `refuse <item> <reason>` · [`chairs`](chair-authority.md) · [`chain`](chair-authority.md#the-command-chain) · `secretary` · `worker` · `unsafe` |
 | `senate desk secretary` | `ask` · `list` · `appoint` · `dismiss` · `work list\|show\|create\|assign` · `desk` · `desk set` |
 | `senate senator observe` | `token create\|list\|revoke` · `line publish\|withdraw` · `record` · `replay` |
 | `senate senator card` | `set --file <path\|->` · `clear` |

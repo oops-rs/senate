@@ -156,6 +156,7 @@ impl Front {
             plan,
             pending,
             enabled: me.appointed_authority,
+            chain: me.command_chain,
             office: me.office,
             chairs: list,
             joints,
@@ -173,6 +174,12 @@ impl Front {
                 self.enable_chairs(reviewed, ReviewDecision::Confirm { verified })
                     .await,
             )),
+            Request::Personal(ipc::PersonalRequest::EnableChain { speaker }) => {
+                Some(wrap(self.switch_chain(Some(speaker), verified).await))
+            }
+            Request::Personal(ipc::PersonalRequest::DisableChain) => {
+                Some(wrap(self.switch_chain(None, verified).await))
+            }
             Request::SetChair {
                 session,
                 committee,
@@ -299,7 +306,7 @@ impl Front {
         if gate.swap(true, Ordering::SeqCst) && !current.pending {
             return Err(IpcError::bad_request("Already enabled / 已启用"));
         }
-        if let Err(e) = shared.personal_readers_ready() {
+        if let Err(e) = shared.personal_readers_ready(Reads::Appointed) {
             gate.store(false, Ordering::SeqCst);
             return Err(e);
         }
@@ -322,6 +329,63 @@ impl Front {
         }
         shared.remember_reader(Reads::Appointed)?;
         shared.resume_chair_rollout(&scope).await
+    }
+
+    /// Switch the command chain, which the person confirmed: on if they saw
+    /// `speaker` as the Speaker, else off.
+    async fn switch_chain(
+        &self,
+        speaker: Option<&senate_core::SenatorId>,
+        verified: bool,
+    ) -> Result<(), IpcError> {
+        let shared = self.primary();
+        let desk = shared.personal.as_ref().filter(|_| self.hub.is_none());
+        let desk = desk.ok_or_else(|| {
+            IpcError::bad_request(
+                "Switch the command chain on the control plane / 请在控制面开关命令链",
+            )
+        })?;
+        let _rollout = shared.chair_rollout.lock().await;
+        let on = speaker.is_some();
+        let gate = &shared.machines.require_chain;
+        let was = gate.load(Ordering::SeqCst);
+        if let Some(speaker) = speaker {
+            let current = self.chair_review().await?;
+            if !current.enabled || current.pending {
+                return Err(IpcError::bad_request(ipc::CHAIN_NEEDS_CHAIRS));
+            }
+            if current.office.is_none_or(|now| now.speaker != *speaker) {
+                return Err(IpcError::bad_request(
+                    "The Speaker changed. Review again / 议长已更换，请重新确认",
+                ));
+            }
+            // Close admission before inspecting who is connected, as above.
+            gate.store(true, Ordering::SeqCst);
+            if let Err(error) = shared.personal_readers_ready(Reads::Chain) {
+                gate.store(was, Ordering::SeqCst);
+                return Err(error);
+            }
+        }
+        if let Err(error) = desk.set_command_chain(on).await {
+            // The switch may have been stored all the same.
+            let now = shared.verified_me().await.map_err(|_| {
+                IpcError::new(
+                    codes::SERVER,
+                    "Unknown whether the command chain is on. Run senate desk chain again / 命令链状态未知，请重新运行 senate desk chain",
+                )
+            })?;
+            if now.command_chain != on {
+                gate.store(was, Ordering::SeqCst);
+                return Err(IpcError::bad_request(error.to_string()));
+            }
+        }
+        tracing::info!(on, verified, "the person switched the command chain");
+        // No event tells of it, and this machine has to act on it at once.
+        shared.refresh_me().await;
+        if on {
+            shared.remember_reader(Reads::Chain)?;
+        }
+        Ok(())
     }
 }
 
@@ -450,23 +514,37 @@ impl Shared {
 }
 
 impl Shared {
-    pub(crate) fn personal_readers_ready(&self) -> Result<(), IpcError> {
+    /// Whether everyone who reads this log can read what the person is about to
+    /// `switch` on.
+    pub(crate) fn personal_readers_ready(&self, switch: Reads) -> Result<(), IpcError> {
+        let l = self.locale;
+        let what = match switch {
+            Reads::Chain => l.pick("命令链仍然关闭", "The command chain stays off"),
+            _ => l.pick("主席权限仍然关闭", "Chair authority stays off"),
+        };
         let refused = |reason: &str, fix: &str| {
-            IpcError::new(
-                codes::BAD_REQUEST,
-                format!("Chair authority stays off: {reason}. {fix}"),
-            )
+            let message = l.pick(
+                format!("{what}：{reason}。{fix}"),
+                format!("{what}: {reason}. {fix}"),
+            );
+            IpcError::new(codes::BAD_REQUEST, message)
         };
         let blocked = |reason: &str| {
             refused(
                 reason,
-                "Remove this access to the log, then run the command again.",
+                l.pick(
+                    "请去掉这条读取日志的途径，再运行本命令。",
+                    "Remove this access to the log, then run the command again.",
+                ),
             )
         };
         let unpaired = |reason: &str| {
             refused(
                 reason,
-                "Update and connect that app or machine. If you no longer use a pairing, find its full ID with senate setup remote devices, run senate setup remote revoke <ID>, then run the sudo command it prints. Then run this command again.",
+                l.pick(
+                    "请升级并连接该应用或机器。若是不再使用的配对，用 senate setup remote devices 查出完整 ID，运行 senate setup remote revoke <ID>，再运行它给出的 sudo 命令。然后重新运行本命令。",
+                    "Update and connect that app or machine. If you no longer use a pairing, find its full ID with senate setup remote devices, run senate setup remote revoke <ID>, then run the sudo command it prints. Then run this command again.",
+                ),
             )
         };
         let needs = self.machines.needs();
@@ -476,16 +554,24 @@ impl Shared {
         {
             return Err(refused(
                 needs.missing(),
-                "Close older Senate clients, then run the command again.",
+                l.pick(
+                    "请关闭旧版 Senate 客户端，再运行本命令。",
+                    "Close older Senate clients, then run the command again.",
+                ),
             ));
         }
         if !self.config.token.is_empty() {
-            return Err(blocked("configured bearer token"));
+            return Err(blocked(
+                l.pick("配置了 bearer token", "configured bearer token"),
+            ));
         }
         let desk = self.personal.as_ref().ok_or_else(|| {
             refused(
-                "no local control plane",
-                "Run the command on the machine that hosts this Senate.",
+                l.pick("本机不是控制面", "no local control plane"),
+                l.pick(
+                    "请在运行这个 Senate 的机器上执行。",
+                    "Run the command on the machine that hosts this Senate.",
+                ),
             )
         })?;
         if let Some(reason) = desk.reader_blocker() {
@@ -497,20 +583,26 @@ impl Shared {
             .is_some_and(|registry| !registry.list().is_empty())
         {
             return Err(refused(
-                "active observer grants",
-                "List them with senate senator observe token list and remove each with senate senator observe token revoke <ID>. Then run this command again.",
+                l.pick("有生效的 Observe 授权", "active observer grants"),
+                l.pick(
+                    "用 senate senator observe token list 查看，用 senate senator observe token revoke <ID> 逐个撤销，再运行本命令。",
+                    "List them with senate senator observe token list and remove each with senate senator observe token revoke <ID>. Then run this command again.",
+                ),
             ));
         }
         // Not the uplink: a Senate above has no access to this log.
         if !lock(&self.children).is_empty() {
-            return Err(blocked("child Senate"));
+            return Err(blocked(l.pick("有下级 Senate", "child Senate")));
         }
         let people = lock(&self.senate);
         if !people
             .as_ref()
             .is_some_and(|(_, known)| known == &People::new([self.config.person.clone()]))
         {
-            return Err(blocked("unverified roster or other principals"));
+            return Err(blocked(l.pick(
+                "成员名单未核实，或有其他人",
+                "unverified roster or other principals",
+            )));
         }
         drop(people);
         if !self.config.a2a_secretaries.is_empty()
@@ -518,7 +610,9 @@ impl Shared {
             || !self.config.managed.acp_senators.is_empty()
             || !lock(&self.server_managed).is_empty()
         {
-            return Err(blocked("configured A2A or ACP seats"));
+            return Err(blocked(
+                l.pick("配置了 A2A 或 ACP 席位", "configured A2A or ACP seats"),
+            ));
         }
         let (devices, mut problems) = match self.remote.get() {
             Some(service) => service
@@ -529,12 +623,17 @@ impl Shared {
                 // while the administrator still has paired devices on record.
                 let profile = crate::remote::authority_for(&Paths::new(&self.home))
                     .and_then(|store| store.read())
-                    .map_err(|_| blocked("cannot verify remote pairings"))?;
+                    .map_err(|_| {
+                        blocked(l.pick("无法核实远程配对", "cannot verify remote pairings"))
+                    })?;
                 if !profile
                     .live_devices(chrono::Utc::now().timestamp())
                     .is_empty()
                 {
-                    return Err(unpaired("paired devices without an active listener"));
+                    return Err(unpaired(l.pick(
+                        "有配对的设备，但远程监听没有运行",
+                        "paired devices without an active listener",
+                    )));
                 }
                 (Vec::new(), Vec::new())
             }

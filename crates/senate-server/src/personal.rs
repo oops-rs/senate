@@ -73,6 +73,18 @@ impl Personal {
             .map_err(|e| PersonalError::Refused(e.message().to_owned()))
     }
 
+    /// What the server says of the person now.
+    async fn me(&self) -> Result<sins::api::Me, PersonalError> {
+        ops::me(&self.ops, &self.person()?, None)
+            .await
+            .map_err(|e| PersonalError::Refused(e.message().to_owned()))
+    }
+
+    /// The host's own handle on the server's switches.
+    fn host(&self) -> Result<&crate::Admin, PersonalError> {
+        self.governance.as_deref().ok_or(PersonalError::Disabled)
+    }
+
     /// What the registry holds under `key` of this desk.
     async fn record<T: DeserializeOwned>(&self, key: &str) -> Result<Option<T>, PersonalError> {
         self.store
@@ -87,19 +99,34 @@ impl Personal {
 #[async_trait]
 impl PersonalDesk for Personal {
     async fn enable_appointed_authority(&self) -> Result<(), PersonalError> {
-        let person = self.person()?;
-        let me = ops::me(&self.ops, &person, None)
-            .await
-            .map_err(|e| PersonalError::Refused(e.message().to_owned()))?;
+        let me = self.me().await?;
         if !senate_core::personal::leads(&me) || self.reader_blocker.is_some() {
             return Err(PersonalError::Refused(
                 "Only the Speaker here, or whoever runs it, can enable appointments / 仅本机议长或议长 agent 的主人可启用任命".into(),
             ));
         }
-        self.governance
-            .as_ref()
-            .ok_or(PersonalError::Disabled)?
+        self.host()?
             .set_appointed_authority(true)
+            .await
+            .map_err(|e| PersonalError::Refused(e.to_string()))
+    }
+
+    async fn set_command_chain(&self, on: bool) -> Result<(), PersonalError> {
+        use senate_core::personal::{leads, may_end_chain};
+
+        let me = self.me().await?;
+        let may = if on {
+            leads(&me) && self.reader_blocker.is_none()
+        } else {
+            may_end_chain(&me)
+        };
+        if !may {
+            return Err(PersonalError::Refused(
+                "Only the Speaker here, or whoever runs it, can switch the command chain / 仅本机议长或议长 agent 的主人可开关命令链".into(),
+            ));
+        }
+        self.host()?
+            .set_command_chain(on)
             .await
             .map_err(|e| PersonalError::Refused(e.to_string()))
     }

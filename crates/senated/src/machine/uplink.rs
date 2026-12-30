@@ -1020,10 +1020,9 @@ impl Worker {
             Ok(Err(e)) if e.code() == Some(code::IN_PERSON) => {
                 let reason = self.config.locale.pick(
                     "那边开着命令链，这时只凭令牌不能登记新的下级 Senate。\
-                     请先在那边关闭命令链，等这边登记好，再重新打开",
+                     请先在那边关闭命令链，直到这边登记好",
                     "the command chain is on there, and a token alone registers no new child \
-                     Senate while it is: switch it off there, let this one register, and \
-                     switch it on again",
+                     Senate while it is: switch it off there until this one is registered",
                 );
                 self.note(Registration::Refused {
                     reason: reason.into(),

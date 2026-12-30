@@ -70,6 +70,42 @@ is unknown, check `senate session list` before starting another worker.
 With authority enabled, a Joint request waits for the receiving appointed
 chair to accept it. The agreement itself grants no execution rights.
 
+## The command chain
+
+Appointed chairs decide on the work of their committee. The command chain also
+settles who asks whom. An agent asks the appointed chair of its committee, the
+chair asks the Speaker, and only the Speaker brings a question to a person. In
+a committee without an appointed chair, agents ask the Speaker. The chain
+starts off, including after an upgrade.
+
+While it is on:
+
+- A message that names somebody further up goes to the next one up instead.
+  The sender is told who got it, and the log keeps whom they named.
+- A question waits with the chair or the Speaker until they answer it or pass
+  it on. If the office changes hands, the next holder has it.
+- Only you, in person, approve or reject a proposal, set an agenda, authorize
+  or refuse a request, resume a standing order, run one at once or issue its
+  intake token. See [what the server hears about the person](person-guard.md#what-the-server-hears-about-the-person).
+
+To switch it on:
+
+1. Upgrade the control plane, every compute node and every paired app, and
+   close older clients. An older client cannot read what the chain writes. The
+   daemon refuses it from the moment the chain is on.
+2. Enable chair appointments and appoint the chairs, as described above.
+3. Run `senate desk chain` on the control plane. It shows who is Speaker and
+   which committees have an appointed chair.
+4. Run `senate desk chain --enable` and type `yes`. You can do so if you are
+   the Speaker or if one of your agents is. The daemon makes the same checks as
+   for the chairs. The chain therefore stays off in a Senate with other people,
+   other tokens or child Senates.
+
+Before you go back to an older version, run `senate desk chain --disable`. What
+already waits stays with whoever has it. Let that finish, then install the
+older version. Switching the chain off does not admit older clients again,
+because the log keeps what was written.
+
 ## 主席任命
 
 新装和升级后默认关闭。议长可用 `senate desk chairs` 查看各委员会主席和有效的
@@ -107,6 +143,31 @@ Joint 协议。请先升级并重新连接配对应用和计算节点，关闭�
 职责被拒绝会写入 `warnings`，首项任务仍会发送。启动结果未知时，先用
 `senate session list` 核对会话。启用后，Joint 请求须由接收方
 获任命主席接受，协议本身不授权执行。
+
+## 命令链
+
+获任命的主席决定本委员会的工作。命令链还规定谁向谁请示：agent 问本委员会获任命的主席，
+主席问议长，只有议长会把问题交给本人。委员会没有获任命的主席时，agent 直接问议长。
+新装和升级后默认关闭。
+
+打开后：
+
+- 越级点名的消息会先交给上一级。发送者会得知实际由谁收到，日志保留原来点的名字。
+- 问题留在主席或议长那里，直到对方回答或继续上报。换人后由继任者处理。
+- 批准或否决议案、设定议程、授权或拒绝请求、恢复或立即运行常设令、签发常设令的接入令牌，
+  都只能由你本人决定。见[服务器如何得知是本人](person-guard.md#what-the-server-hears-about-the-person)。
+
+打开步骤：
+
+1. 升级控制面、所有计算节点和配对应用，并关闭旧版客户端。旧版读不懂命令链写下的记录，
+   打开后守护进程会拒绝它们。
+2. 按上文启用主席任命，并任命各委员会的主席。
+3. 在控制面运行 `senate desk chain`，查看议长是谁、哪些委员会有获任命的主席。
+4. 运行 `senate desk chain --enable` 并输入 `yes`。议长是你本人或你的 agent 时都可以。
+   检查条件与启用主席任命相同，因此有其他成员、其他令牌或下级 Senate 时不能打开。
+
+要退回旧版本，先运行 `senate desk chain --disable`。已在等待的事项仍由原来的人处理，
+等它们处理完再安装旧版。关闭命令链后，旧版客户端仍会被拒绝，因为日志里还有当时的记录。
 
 ## Execution authorization audit
 

@@ -221,7 +221,8 @@ async fn chairs_are_enabled_under_a_parent_but_not_over_a_child() {
     assert!(shared.uplink.is_some());
     let child = senate_core::ChildSenate::new("below".parse().unwrap(), agent("alice"));
     lock(&shared.children).push(child);
-    let refused = shared.personal_readers_ready().unwrap_err().message;
+    let refused = shared.personal_readers_ready(Reads::Appointed);
+    let refused = refused.unwrap_err().message;
     assert!(refused.contains("child Senate"), "{refused}");
     assert!(!refused.contains("Upgrade"), "{refused}");
     lock(&shared.children).clear();
@@ -1652,6 +1653,96 @@ async fn only_whoever_runs_the_speaker_enables_chairs() -> anyhow::Result<()> {
     assert!(desk.enable_appointed_authority().await.is_err());
     let me = front.primary().verified_me().await?;
     assert!(!me.appointed_authority);
+    server.shutdown().await?;
+    Ok(())
+}
+
+/// The person who runs the Speaker switches the command chain on and off. No
+/// event tells of it, so the machine they do it on has to know at once.
+#[tokio::test]
+async fn the_person_switches_the_command_chain() -> anyhow::Result<()> {
+    use ipc::PersonalRequest as P;
+
+    for speaker in ["alice", "next"] {
+        let dir = tempfile::tempdir()?;
+        let (server, front) =
+            rig_counted(dir.path(), Arc::default(), Arc::default(), speaker, false).await;
+        let shared = front.primary();
+        let on = |speaker: &str| P::EnableChain {
+            speaker: format!("senator::{speaker}").parse().unwrap(),
+        };
+        let switch = async |request| {
+            let request = Request::Personal(request);
+            let reply = front.confirmed_chair_action(true, &request).await.unwrap();
+            reply.error.map(|error| error.message)
+        };
+        let refused = switch(on(speaker)).await.unwrap();
+        assert!(refused.contains("desk chairs --enable first"), "{refused}");
+        enable(&front).await;
+        let refused = switch(on("worker")).await.unwrap();
+        assert!(refused.contains("Speaker changed"), "{refused}");
+        let older = front.local_reader(Reads::Appointed);
+        let refused = switch(on(speaker)).await.unwrap();
+        let why = format!("The command chain stays off: {}", ipc::OLD_CHAIN_READER);
+        assert!(refused.contains(&why), "{refused}");
+        assert_eq!(front.refuses(Reads::Appointed), None);
+        assert!(!front.chair_review().await?.chain);
+        drop(older);
+
+        #[cfg(target_os = "macos")]
+        {
+            let request = Request::Personal(on(speaker));
+            let sheet = crate::app_confirmation::request_reason(&request, "senate", Locale::En);
+            let asked = format!("chairs ask {speaker}, the Speaker");
+            assert!(sheet.contains(&asked), "{sheet}");
+        }
+        for _ in 0..2 {
+            assert_eq!(switch(on(speaker)).await, None);
+            assert!(shared.command_chain());
+            assert!(front.chair_review().await?.chain);
+        }
+        for _ in 0..2 {
+            assert_eq!(switch(P::DisableChain).await, None);
+            assert!(!shared.command_chain());
+            assert!(!front.chair_review().await?.chain);
+        }
+        // What was written while it was on stays in the log.
+        assert!(front.refuses(Reads::Appointed).is_some());
+        assert_eq!(shared.store.reader_state()?, (Reads::Chain, false));
+        server.shutdown().await?;
+    }
+    Ok(())
+}
+
+/// Nobody switches it without the person's confirmation, or where somebody else
+/// leads.
+#[tokio::test]
+async fn only_whoever_runs_the_speaker_switches_the_command_chain() -> anyhow::Result<()> {
+    use ipc::PersonalRequest as P;
+
+    let dir = tempfile::tempdir()?;
+    let (server, front) =
+        rig_counted(dir.path(), Arc::default(), Arc::default(), "foreign", true).await;
+    let front = Arc::new(front);
+    let shared = front.primary();
+    let admin = server.admin().unwrap();
+    admin.set_appointed_authority(true).await?;
+    let speaker = "senator::foreign".parse()?;
+    for (is_on, request) in [(false, P::EnableChain { speaker }), (true, P::DisableChain)] {
+        admin.set_command_chain(is_on).await?;
+        let desk = shared.personal.clone().unwrap();
+        assert!(desk.set_command_chain(!is_on).await.is_err());
+        let request = Request::Personal(request);
+        assert!(crate::app_confirmation::required(&request));
+        assert!(approval_guard::always_requires_touch(&request));
+        let unconfirmed = front
+            .guarded_dispatch(Some(std::process::id()), "", request.clone())
+            .await;
+        assert!(unconfirmed.error.unwrap().message.contains("in person"));
+        let reply = front.confirmed_chair_action(true, &request).await.unwrap();
+        assert!(!reply.ok, "{request:?}");
+        assert_eq!(shared.verified_me().await?.command_chain, is_on);
+    }
     server.shutdown().await?;
     Ok(())
 }

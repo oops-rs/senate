@@ -32,6 +32,13 @@ enum Action {
         #[arg(long, help = super::cli_help::locale().pick("确认列出的显式指定主席并启用任命权限。","Confirm explicitly chosen chairs and enable appointments."))]
         enable: bool,
     },
+    #[command(about = super::cli_help::locale().pick("查看或开关命令链：agent 问主席，主席问议长。", "Show or switch the command chain: agents ask their chair, chairs ask the Speaker."))]
+    Chain {
+        #[arg(long, conflicts_with = "disable", help = super::cli_help::locale().pick("打开命令链。请先升级所有机器和客户端。", "Switch the command chain on. Upgrade every machine and client first."))]
+        enable: bool,
+        #[arg(long, help = super::cli_help::locale().pick("关闭命令链。", "Switch the command chain off."))]
+        disable: bool,
+    },
     /// Issue or revoke scoped desk-worker credentials on this machine.
     Worker {
         #[command(subcommand)]
@@ -144,6 +151,80 @@ enum Action {
     },
 }
 
+/// Show the person what they are about to confirm, and have them type `yes`.
+fn type_yes(question: &str, locale: Locale) -> anyhow::Result<()> {
+    println!("{question}");
+    let mut answer = String::new();
+    std::io::stdin().read_line(&mut answer)?;
+    anyhow::ensure!(
+        answer.trim() == "yes",
+        "{}",
+        locale.pick("已取消", "Cancelled")
+    );
+    Ok(())
+}
+
+fn chain_state(on: bool, locale: Locale) -> &'static str {
+    match on {
+        true => locale.pick("命令链已打开", "The command chain is on"),
+        false => locale.pick("命令链未打开", "The command chain is off"),
+    }
+}
+
+/// Who decides on each committee while the command chain is on: its appointed
+/// chair, or the Speaker where it has none.
+fn render_chain(reviewed: &crate::ipc::ChairReview, locale: Locale) -> String {
+    let mut out = String::new();
+    if let Some(office) = &reviewed.office {
+        let speaker = office.speaker.name();
+        out += &locale.pick(
+            format!("议长：{speaker}\n"),
+            format!("Speaker: {speaker}\n"),
+        );
+    }
+    let (chaired, rest): (Vec<_>, Vec<_>) = reviewed
+        .chairs
+        .iter()
+        .partition(|info| info.appointment().is_some());
+    let names = |chairs: &[&senate_core::api::ChairInfo]| {
+        let names: Vec<_> = chairs.iter().map(|c| c.committee.to_string()).collect();
+        names.join(locale.pick("、", ", "))
+    };
+    if !chaired.is_empty() {
+        let (count, names) = (chaired.len(), names(&chaired));
+        out += &locale.pick(
+            format!("由获任命的主席决定（{count}）：{names}\n"),
+            format!("Its appointed chair decides ({count}): {names}\n"),
+        );
+    }
+    if !rest.is_empty() {
+        let (count, names) = (rest.len(), names(&rest));
+        out += &locale.pick(
+            format!("没有获任命的主席，由议长决定（{count}）：{names}\n"),
+            format!("No appointed chair, so the Speaker decides ({count}): {names}\n"),
+        );
+    }
+    out
+}
+
+/// What the person confirms when they switch the command chain on.
+fn chain_question(reviewed: &crate::ipc::ChairReview, locale: Locale) -> String {
+    let way = match reviewed.agent_speaker() {
+        Some(speaker) => locale.pick(
+            format!("agent 有事先问主席，主席问 {speaker}，只有 {speaker} 会来问你"),
+            format!("Agents then ask their chair, chairs ask {speaker}, and only {speaker} brings a question to you"),
+        ),
+        None => locale.pick(
+            "agent 有事先问主席，主席再来问你".into(),
+            "Agents then ask their chair, and chairs ask you".into(),
+        ),
+    };
+    locale.pick(
+        format!("输入 yes 打开命令链。之后{way}。批准议案、授权请求、设定议程和恢复常设令只能由你本人决定。旧版客户端从此会被拒绝，关闭命令链后也一样。"),
+        format!("Type yes to switch it on. {way}. You alone approve proposals, authorize requests, set agendas and resume standing orders. Older clients are refused from then on, also after you switch it off."),
+    )
+}
+
 pub(super) fn run(args: Desk) -> anyhow::Result<()> {
     let paths = Paths::from_env()?;
     let locale = BridgeConfig::locale_at(&paths.config());
@@ -213,14 +294,7 @@ pub(super) fn run(args: Desk) -> anyhow::Result<()> {
                             "Type yes to enable chair authority and confirm every chair marked will appoint.",
                         ).into(),
                     };
-                    println!("{ask}");
-                    let mut answer = String::new();
-                    std::io::stdin().read_line(&mut answer)?;
-                    anyhow::ensure!(
-                        answer.trim() == "yes",
-                        "{}",
-                        locale.pick("已取消", "Cancelled")
-                    );
+                    type_yes(&ask, locale)?;
                 }
                 let skipped: Vec<CommitteeId> = rt.block_on(daemon_call(
                     &paths,
@@ -239,6 +313,46 @@ pub(super) fn run(args: Desk) -> anyhow::Result<()> {
                     "{}",
                     locale.pick("已启用主席权限", "Chair authority enabled")
                 );
+            }
+            return Ok(());
+        }
+        Action::Chain { enable, disable } => {
+            use crate::ipc::PersonalRequest;
+            let ask = |request| rt.block_on(daemon_call(&paths, &Request::Personal(request)));
+            let status: crate::ipc::StatusReply =
+                rt.block_on(daemon_call(&paths, &Request::Status))?;
+            println!("{}", chain_state(status.command_chain, locale));
+            if disable {
+                if status.command_chain {
+                    type_yes(
+                        locale.pick(
+                            "输入 yes 关闭命令链。已在等待的事项仍由原来的人处理。要退回旧版本，请先等它们处理完。",
+                            "Type yes to switch it off. What already waits stays with whoever has it. Let that finish before you go back to an older version.",
+                        ),
+                        locale,
+                    )?;
+                    let () = ask(PersonalRequest::DisableChain)?;
+                    println!("{}", chain_state(false, locale));
+                }
+                return Ok(());
+            }
+            let reviewed: crate::ipc::ChairReview = rt.block_on(daemon_call(
+                &paths,
+                &Request::Personal(PersonalRequest::Chairs),
+            ))?;
+            print!("{}", render_chain(&reviewed, locale));
+            if enable
+                && !reviewed.chain
+                && let Some(office) = &reviewed.office
+            {
+                anyhow::ensure!(
+                    reviewed.enabled && !reviewed.pending,
+                    crate::ipc::CHAIN_NEEDS_CHAIRS
+                );
+                type_yes(&chain_question(&reviewed, locale), locale)?;
+                let speaker = office.speaker.clone();
+                let () = ask(PersonalRequest::EnableChain { speaker })?;
+                println!("{}", chain_state(true, locale));
             }
             return Ok(());
         }
@@ -962,6 +1076,49 @@ mod tests {
         assert_eq!(items, ["billing#12", "ledger#7", "web#3"]);
         assert_eq!(note.as_deref(), Some("v2 only"));
         assert!(Probe::try_parse_from(["desk", "approve"]).is_err());
+    }
+
+    /// The person reads who will decide where, and what they confirm.
+    #[test]
+    fn the_command_chain_is_shown_before_it_is_switched() {
+        let on = Probe::try_parse_from(["desk", "chain", "--enable"]).expect("chain");
+        assert!(matches!(
+            on.action,
+            Action::Chain {
+                enable: true,
+                disable: false
+            }
+        ));
+        assert!(Probe::try_parse_from(["desk", "chain", "--enable", "--disable"]).is_err());
+
+        let reviewed = |kind: &str, speaker: &str| -> crate::ipc::ChairReview {
+            serde_json::from_value(serde_json::json!({
+                "enabled": true, "joints": [],
+                "office": {"kind": kind, "speaker": speaker},
+                "chairs": [
+                    {"committee": "studio", "chair": "copilot", "source": "set", "appointments": [
+                        {"id": "01JZ0000000000000000000000", "chair": "copilot", "by": "claude",
+                         "since": 7, "basis": {"kind": "speaker", "speaker": speaker}},
+                    ]},
+                    {"committee": "infra", "chair": "codex", "source": "first_agent"},
+                    {"committee": "web"},
+                ],
+            }))
+            .expect("a review")
+        };
+        let agent = reviewed("agent", "senator::claude");
+        assert_eq!(
+            render_chain(&agent, Locale::En),
+            "Speaker: claude\n\
+             Its appointed chair decides (1): studio\n\
+             No appointed chair, so the Speaker decides (2): infra, web\n"
+        );
+        let question = chain_question(&agent, Locale::En);
+        assert!(question.contains("only claude brings a question to you"));
+        assert!(question.contains("Older clients are refused"));
+        let person = reviewed("person", "senator::alice");
+        assert!(chain_question(&person, Locale::En).contains("chairs ask you."));
+        assert!(chain_question(&person, Locale::Zh).contains("主席再来问你。"));
     }
 
     #[test]

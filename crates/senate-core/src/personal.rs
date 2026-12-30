@@ -24,6 +24,17 @@ pub fn leads(me: &Me) -> bool {
     }
 }
 
+/// Whether the person `me` is about may switch the command chain off. Who
+/// [`leads`] may. So may anybody at the host when no person and no agent is
+/// Speaker: then nobody decides what the chain brings up.
+pub fn may_end_chain(me: &Me) -> bool {
+    let led = me
+        .office
+        .as_ref()
+        .is_some_and(|office| matches!(office.kind, SenatorKind::Person | SenatorKind::Agent));
+    !led || leads(me)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]
 #[serde(tag = "code", content = "message", rename_all = "snake_case")]
 pub enum PersonalError {
@@ -77,6 +88,13 @@ pub trait PersonalDesk: Send + Sync {
     /// Let appointed chairs give work. Local control plane only, after whoever
     /// [leads](leads) the Senate confirmed it and every reader was admitted.
     async fn enable_appointed_authority(&self) -> Result<(), PersonalError> {
+        Err(PersonalError::Disabled)
+    }
+    /// Let work go down and questions go up one level at a time, or stop that.
+    /// Local control plane only, after the person confirmed it. On is for who
+    /// [leads](leads) the Senate, once every reader was admitted. Off is for who
+    /// [may end it](may_end_chain).
+    async fn set_command_chain(&self, _on: bool) -> Result<(), PersonalError> {
         Err(PersonalError::Disabled)
     }
     /// The host must distinguish the person from sessions sharing their identity.
@@ -150,5 +168,24 @@ mod tests {
         assert!(!leads("service", "senator::alice"));
         let nobody = json!({"person": "alice", "agents": ["lead"]});
         assert!(!super::leads(&serde_json::from_value(nobody).unwrap()));
+    }
+
+    #[test]
+    fn the_chain_ends_by_who_leads_or_where_nobody_does() {
+        let may = |kind: &str, speaker: &str| {
+            let me = json!({
+                "person": "alice", "agents": ["lead"],
+                "office": {"kind": kind, "speaker": speaker},
+            });
+            may_end_chain(&serde_json::from_value(me).unwrap())
+        };
+        assert!(may("person", "senator::alice"));
+        assert!(may("agent", "senator::lead"));
+        assert!(!may("person", "senator::bob"));
+        assert!(!may("agent", "senator::foreign"));
+        assert!(may("built_in", "senator::foreign"));
+        assert!(may("service", "senator::ops"));
+        let nobody = json!({"person": "alice", "agents": []});
+        assert!(may_end_chain(&serde_json::from_value(nobody).unwrap()));
     }
 }

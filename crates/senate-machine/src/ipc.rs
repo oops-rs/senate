@@ -1801,6 +1801,9 @@ pub struct ChairReview {
     #[serde(default)]
     pub pending: bool,
     pub enabled: bool,
+    /// Whether the command chain, which rests on the appointed chairs, is on.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub chain: bool,
     /// Who was Speaker. A person appoints with their confirmation. An agent
     /// appoints in its own session, so its person confirms no chair.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1874,11 +1877,22 @@ impl ChairReview {
     }
 }
 
+/// Why the command chain is not switched on before appointed chairs count.
+pub const CHAIN_NEEDS_CHAIRS: &str = "The command chain rests on appointed chairs. Run senate desk chairs --enable first / 命令链以获任命的主席为基础，请先运行 senate desk chairs --enable";
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub enum PersonalRequest {
     Chairs,
-    EnableChairs { reviewed: ChairReview },
+    EnableChairs {
+        reviewed: ChairReview,
+    },
+    /// Switch the command chain on. `speaker` is who the person saw as Speaker,
+    /// since that is who decides what the chairs bring up.
+    EnableChain {
+        speaker: senate_core::SenatorId,
+    },
+    DisableChain,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

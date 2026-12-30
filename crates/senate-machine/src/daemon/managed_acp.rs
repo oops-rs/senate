@@ -731,6 +731,11 @@ mod tests {
             Some(crate::ipc::IdentityReason::PermissionDenied)
         );
         assert!(!error.message.contains("local-helper"));
+        let chain = Request::Personal(crate::ipc::PersonalRequest::DisableChain);
+        let denied = front
+            .guarded_dispatch(Some(child_pid), guidance, chain)
+            .await;
+        assert_eq!(denied.error.unwrap().code, crate::ipc::codes::NOT_A_PERSON);
         let local = front
             .guarded_dispatch(Some(std::process::id()), guidance, request)
             .await;

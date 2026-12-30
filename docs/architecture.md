@@ -373,7 +373,8 @@ thread. While nobody chairs, all of it is on the Speaker's desk.
 - **Cover** for a message to an absent senator: its own secretaries →
   its committee's chair → the Speaker's desk.
 
-The server enforces the first two only while the command chain is on. It then
+The server enforces the first two only while the
+[command chain](chair-authority.md#the-command-chain) is on. It then
 gives a message to whoever is one step above or below its sender, and the log
 keeps whom the sender named (`meta.redirected`). Each reader sees that name as
 "meant for".
@@ -729,8 +730,10 @@ is no log synchronisation between levels.**
   in the child first, the question is taken back above.
 - While the command chain is on above, a child that is new is not
   registered: its token does not show that a person is there. `senate
-  status` says so. Switch the chain off there, let the child register and
-  switch it on again. A child that registered before is not affected.
+  status` says so. Whoever hosts the Senate above has to switch the chain
+  off until the child is registered. `senate desk chain` never switches it on
+  in a Senate that has children. A child that registered before is not
+  affected.
 - When a thread from above was handed to several tasks in the child, a
   person's answer goes to the task that asked last, of what that person had
   seen. When that is not clear, or the thread was handed to another task
