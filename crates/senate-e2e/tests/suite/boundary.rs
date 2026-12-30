@@ -2503,16 +2503,18 @@ async fn a_secretary_forwards_with_the_persons_one_shot_confirmation() {
     // as who asked.
     let item = desk_request(&desk, "Fix the diagnostic logging").await;
     app.pending();
-    let (forwarded, reason) = tokio::join!(
+    let (forwarded, asked) = tokio::join!(
         desk.try_ipc::<Forwarded>(secretary_forward(item, true, Some("logging only"))),
         app.answer_next(true),
     );
     let forwarded = forwarded.unwrap();
-    let reason = reason.expect("a prompt for the person");
+    let asked = asked.expect("a prompt for the person");
     assert_eq!(
-        reason,
+        asked.reason,
         format!("forward and authorize ledger #{item} for refund-v2::copilot once")
     );
+    // However recently they authenticated in the app, it asks them for this.
+    assert!(!asked.from_app);
     let root = hub
         .get(&committee(), forwarded.posted.seq)
         .await
@@ -2640,9 +2642,9 @@ async fn a_secretary_forwards_with_the_persons_one_shot_confirmation() {
         Box::pin(desk.try_ipc::<Forwarded>(secretary_forward(to_chair.posted.seq, true, None)));
     until_asked(&mut call, &app).await;
     let _: senate_core::api::ChairInfo = desk.ipc(set_chair("claude")).await;
-    let (result, reason) = tokio::join!(call, app.answer_next(true));
+    let (result, asked) = tokio::join!(call, app.answer_next(true));
     assert!(
-        reason.is_some_and(|r| r.contains("refund-v2::copilot")),
+        asked.is_some_and(|asked| asked.reason.contains("refund-v2::copilot")),
         "the person was shown the seat it resolved to then"
     );
     let error = result.unwrap_err().to_string();
@@ -2720,16 +2722,17 @@ async fn an_already_forwarded_request_pushes_a_grant_in_its_existing_thread() {
         Some(ForwardedRequestState::AwaitingAuthorization)
     );
     app.pending();
-    let (granted, reason) = tokio::join!(
+    let (granted, asked) = tokio::join!(
         desk.try_ipc::<Authorized>(secretary_authorize(ledger(), item)),
         app.answer_next(true),
     );
     let granted = granted.unwrap();
-    let reason = reason.expect("a prompt for the person");
+    let asked = asked.expect("a prompt for the person");
     assert_eq!(
-        reason,
+        asked.reason,
         format!("authorize already-forwarded refund-v2 #{root_seq} for refund-v2::copilot once")
     );
+    assert!(!asked.from_app);
     assert_eq!(granted.root, root_seq);
     assert_eq!(granted.posted.committee, committee());
     assert_eq!(granted.posted.thread, Some(root_seq));

@@ -16,6 +16,9 @@ pub struct Prompt {
     pub display: String,
     pub reason: String,
     pub age_seconds: u64,
+    /// The person did this in the signed app itself. An earlier daemon does not say.
+    #[serde(default)]
+    pub from_app: bool,
 }
 
 #[cfg(target_os = "macos")]
@@ -43,7 +46,9 @@ mod queue {
 
     #[derive(Default)]
     struct State {
-        last_app_poll: Option<Instant>,
+        /// When the app last asked, and whether it asks the person anew for
+        /// what they did not do in it.
+        last_app_poll: Option<(Instant, bool)>,
         waiting: BTreeMap<EventId, Pending>,
     }
 
@@ -59,6 +64,7 @@ mod queue {
         request: Request,
         display: String,
         reason: String,
+        from_app: bool,
         created: Instant,
         result: oneshot::Sender<Option<ConfirmedRequest>>,
     }
@@ -106,14 +112,17 @@ mod queue {
             request: Request,
             reason: &str,
         ) -> Result<Ticket, EnqueueError> {
-            self.enqueue_with_detail(request, reason, None)
+            self.enqueue_with_detail(request, reason, None, false)
         }
 
+        /// `from_app`: the person did this in the signed app. The app asks anew
+        /// for whatever else is queued, however recently it asked.
         pub(crate) fn enqueue_with_detail(
             self: &Arc<Self>,
             request: Request,
             reason: &str,
             detail: Option<&str>,
+            from_app: bool,
         ) -> Result<Ticket, EnqueueError> {
             let value =
                 serde_json::to_value(&request).map_err(|_| EnqueueError::RequestTooLarge)?;
@@ -157,10 +166,11 @@ mod queue {
             let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
             let now = Instant::now();
             state.expire(now);
-            if !state
-                .last_app_poll
-                .is_some_and(|last| now.duration_since(last) < APP_RECENCY)
-            {
+            // An app that does not ask anew never gets what it has to ask for.
+            let app = state.last_app_poll.is_some_and(|(last, asks_anew)| {
+                (asks_anew || from_app) && now.duration_since(last) < APP_RECENCY
+            });
+            if !app {
                 return Err(EnqueueError::AppUnavailable);
             }
             if state.waiting.len() >= CAPACITY {
@@ -174,6 +184,7 @@ mod queue {
                     request,
                     display,
                     reason: reason.to_owned(),
+                    from_app,
                     created: now,
                     result,
                 },
@@ -190,28 +201,31 @@ mod queue {
             self.answer_fixture(true).map(|(answered, _)| answered)
         }
 
-        /// Answer the oldest prompt as the app would, with its reason.
+        /// Answer the oldest prompt as the app would, and say which it was.
         #[cfg(debug_assertions)]
-        pub(crate) fn answer_fixture(&self, approved: bool) -> Option<(bool, String)> {
-            self.poll()
-                .first()
-                .map(|prompt| (self.respond(&prompt.id, approved), prompt.reason.clone()))
+        pub(crate) fn answer_fixture(&self, approved: bool) -> Option<(bool, Prompt)> {
+            let prompt = self.poll(true).into_iter().next()?;
+            Some((self.respond(&prompt.id, approved), prompt))
         }
 
         /// The prompts waiting, counted as the app polls them (which also
         /// makes the app present for the next five seconds).
         #[cfg(debug_assertions)]
         pub(crate) fn pending_fixture(&self) -> usize {
-            self.poll().len()
+            self.poll(true).len()
         }
 
         // Only messages from the code-authenticated app reach these methods.
-        pub(super) fn poll(&self) -> Vec<Prompt> {
+        pub(super) fn poll(&self, asks_anew: bool) -> Vec<Prompt> {
             let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
             let now = Instant::now();
-            state.last_app_poll = Some(now);
+            state.last_app_poll = Some((now, asks_anew));
             state.expire(now);
-            let mut waiting: Vec<_> = state.waiting.iter().collect();
+            let mut waiting: Vec<_> = state
+                .waiting
+                .iter()
+                .filter(|(_, item)| asks_anew || item.from_app)
+                .collect();
             waiting.sort_by_key(|(_, pending)| pending.created);
             waiting
                 .into_iter()
@@ -220,6 +234,7 @@ mod queue {
                     display: item.display.clone(),
                     reason: item.reason.clone(),
                     age_seconds: now.duration_since(item.created).as_secs(),
+                    from_app: item.from_app,
                 })
                 .collect()
         }
@@ -259,7 +274,7 @@ mod queue {
                 queue.enqueue(Request::Ping, "test terminal"),
                 Err(EnqueueError::AppUnavailable)
             ));
-            assert!(queue.poll().is_empty());
+            assert!(queue.poll(true).is_empty());
             let mut first = queue.enqueue(Request::Ping, "test terminal").unwrap();
             let mut second = queue.enqueue(Request::Status, "test terminal").unwrap();
             assert_ne!(first.id, second.id);
@@ -275,9 +290,55 @@ mod queue {
         }
 
         #[test]
+        fn a_prompt_says_whether_the_person_acted_in_the_app() {
+            let queue = Arc::new(Queue::default());
+            queue.poll(true);
+            let mut waiting = Vec::new();
+            for from_app in [true, false] {
+                let asked = queue.enqueue_with_detail(Request::Ping, "test", None, from_app);
+                waiting.push(asked.unwrap());
+                let prompt = queue.poll(true).pop().unwrap();
+                assert_eq!(prompt.from_app, from_app);
+                // The app reads the same.
+                let sent = serde_json::to_value(prompt).unwrap();
+                assert_eq!(sent["from_app"], from_app);
+            }
+            // An earlier daemon does not say: the app asks each time.
+            let earlier =
+                r#"{"id":"01HZX3T1D3K0Q9V6T5R4S3P2N1","display":"","reason":"","age_seconds":0}"#;
+            let prompt: Prompt = serde_json::from_str(earlier).unwrap();
+            assert!(!prompt.from_app);
+        }
+
+        /// An app from before 0.49 approves whatever it gets for 30 seconds
+        /// after it last asked.
+        #[test]
+        fn an_older_app_gets_only_what_the_person_did_in_it() {
+            let asks_anew = |sent: &str| match serde_json::from_str(sent).unwrap() {
+                AppCommand::Poll { asks_anew } => asks_anew,
+                _ => panic!("{sent}"),
+            };
+            assert!(!asks_anew(r#"{"kind":"poll"}"#));
+            assert!(asks_anew(&serde_json::to_string(&POLL).unwrap()));
+
+            let queue = Arc::new(Queue::default());
+            let ask = |from_app| queue.enqueue_with_detail(Request::Ping, "test", None, from_app);
+            queue.poll(false);
+            // The daemon's own helper asks for it instead.
+            assert!(matches!(ask(false), Err(EnqueueError::AppUnavailable)));
+            let _in_app = ask(true).unwrap();
+            assert_eq!(queue.poll(false).len(), 1);
+            // It was queued for the newer app.
+            queue.poll(true);
+            let _elsewhere = ask(false).unwrap();
+            assert!(queue.poll(false).iter().all(|prompt| prompt.from_app));
+            assert_eq!(queue.poll(true).len(), 2);
+        }
+
+        #[test]
         fn dropped_or_expired_requests_cannot_be_approved() {
             let queue = Arc::new(Queue::default());
-            queue.poll();
+            queue.poll(true);
             let dropped = queue.enqueue(Request::Ping, "test terminal").unwrap();
             let id = dropped.id.clone();
             drop(dropped);
@@ -298,7 +359,7 @@ mod queue {
         fn a_request_too_large_to_show_is_shown_by_its_reason() {
             // A whole Senate's cleanup plan runs to about 100 KB.
             let queue = Arc::new(Queue::default());
-            queue.poll();
+            queue.poll(true);
             let big = Request::SetCard {
                 session: Default::default(),
                 target: crate::ipc::CardTarget::Own,
@@ -307,7 +368,7 @@ mod queue {
             let mut ticket = queue
                 .enqueue(big, "Senate cleanup: unseat 110")
                 .expect("a large request is still put to the app");
-            let prompt = queue.poll().pop().expect("the app sees it");
+            let prompt = queue.poll(true).pop().expect("the app sees it");
             assert!(
                 prompt.display.len() <= DISPLAY_LIMIT,
                 "{}",
@@ -325,13 +386,13 @@ mod queue {
         #[test]
         fn enqueue_with_detail_keeps_reason_short_and_preserves_detail_in_display() {
             let queue = Arc::new(Queue::default());
-            queue.poll();
+            queue.poll(true);
             let reason = "forward and authorize office #272 for lama-ludo-ios::main once";
             let detail = "Secretary: [senator::codex-01a216b1]\nSummary: https://example.com/pr/23";
             let mut ticket = queue
-                .enqueue_with_detail(Request::Ping, reason, Some(detail))
+                .enqueue_with_detail(Request::Ping, reason, Some(detail), false)
                 .expect("prompt queued");
-            let prompt = queue.poll().pop().expect("the app sees it");
+            let prompt = queue.poll(true).pop().expect("the app sees it");
             assert_eq!(prompt.reason, reason);
             assert!(!prompt.reason.contains("https://"));
             assert!(prompt.display.starts_with(reason));
@@ -755,10 +816,22 @@ struct AppMessage {
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 enum AppCommand {
-    Poll,
-    Respond { id: EventId, approved: bool },
-    ApprovalTouch { required: bool },
+    Poll {
+        /// The app has the person authenticate for each prompt that is not
+        /// [`Prompt::from_app`]. An older one does not say so.
+        #[serde(default)]
+        asks_anew: bool,
+    },
+    Respond {
+        id: EventId,
+        approved: bool,
+    },
+    ApprovalTouch {
+        required: bool,
+    },
 }
+
+const POLL: AppCommand = AppCommand::Poll { asks_anew: true };
 
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -970,7 +1043,7 @@ pub(crate) fn strict_identity() -> bool {
 /// Poll the trusted local daemon for CLI approvals. A mismatched daemon, an
 /// absent signed service, and an unavailable platform all yield no prompts.
 pub fn pending(paths: &Paths) -> Vec<Prompt> {
-    match call(paths, AppCommand::Poll) {
+    match call(paths, POLL) {
         Some(AppReply::Prompts { prompts }) => prompts,
         _ => Vec::new(),
     }
@@ -1032,7 +1105,7 @@ fn daemon_refused(paths: &Paths) -> bool {
     };
     let Ok(message) = serde_json::to_vec(&AppMessage {
         home: home.clone(),
-        command: AppCommand::Poll,
+        command: POLL,
     }) else {
         return false;
     };
@@ -2048,8 +2121,8 @@ pub mod macos {
             AppReply::WrongHome
         } else {
             match message.command {
-                AppCommand::Poll => AppReply::Prompts {
-                    prompts: context.queue.poll(),
+                AppCommand::Poll { asks_anew } => AppReply::Prompts {
+                    prompts: context.queue.poll(asks_anew),
                 },
                 AppCommand::Respond { id, approved } => AppReply::Recorded {
                     recorded: context.queue.respond(&id, approved),

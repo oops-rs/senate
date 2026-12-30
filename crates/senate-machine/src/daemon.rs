@@ -1042,13 +1042,13 @@ pub struct AppConfirmationFixture {
 #[cfg(all(target_os = "macos", debug_assertions))]
 impl AppConfirmationFixture {
     /// Answer the next prompt (waiting up to five seconds for one), as the
-    /// person would in the app: its reason, or `None` when none came.
-    pub async fn answer_next(&self, approved: bool) -> Option<String> {
+    /// person would in the app: which it was, or `None` when none came.
+    pub async fn answer_next(&self, approved: bool) -> Option<crate::app_confirmation::Prompt> {
         let queue = &self.front.app_confirmations;
         tokio::time::timeout(Duration::from_secs(5), async {
             loop {
-                if let Some((true, reason)) = queue.answer_fixture(approved) {
-                    return reason;
+                if let Some((true, prompt)) = queue.answer_fixture(approved) {
+                    return prompt;
                 }
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }

@@ -1289,7 +1289,8 @@ impl Front {
             || self.chair_confirmation_needed(&request)
             // The control plane takes it only if somebody checked here.
             || (decided_in_person(&request) && self.hub_decides().await.unwrap_or(false));
-        if peer.signed_app && !session_action && pin_change.is_none() && !require_touch {
+        let from_app = peer.signed_app && !session_action;
+        if from_app && pin_change.is_none() && !require_touch {
             return self
                 .dispatch_app_confirmation(
                     self.app_confirmations.accept_signed_app(request),
@@ -1513,6 +1514,7 @@ impl Front {
                 request.clone(),
                 &reason,
                 grant_detail.as_deref(),
+                from_app,
             ) {
                 Ok(mut ticket) => Ok((&mut ticket.reply).await.ok().flatten()),
                 Err(EnqueueError::AppUnavailable) => Ok(self
@@ -1804,6 +1806,7 @@ impl Front {
                 request.clone(),
                 &reason,
                 Some(&detail),
+                false,
             ) {
                 Ok(mut ticket) => match (&mut ticket.reply).await {
                     Ok(Some(_)) => Outcome::Approved,
@@ -3791,6 +3794,44 @@ mod tests {
         }
         server.shutdown().await?;
         Ok(())
+    }
+
+    /// Only what the person does in the app may share one authentication there.
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn a_command_from_a_terminal_is_not_marked_as_done_in_the_app() {
+        let dir = tempfile::tempdir().unwrap();
+        let front = test_front(dir.path(), Some(true), Locale::En).await;
+        let person = ReparentedChild::spawn().await;
+        for signed_app in [true, false] {
+            let peer = PresencePeer {
+                operator: Some(person.0),
+                session: None,
+                signed_app,
+                remote_operator: false,
+            };
+            let unsafe_mode = Request::SetUnsafeMode { enabled: true };
+            assert!(always_requires_touch(&unsafe_mode));
+            let (_client, connection) = tokio::io::duplex(1);
+            let mut reader = tokio::io::BufReader::new(connection);
+            let (_running, shutdown) = watch::channel(false);
+            assert_eq!(front.app_confirmations.pending_fixture(), 0);
+            let served = front.app_confirmed_dispatch(peer, unsafe_mode, &mut reader, shutdown);
+            let mut served = Box::pin(served);
+            let prompt = loop {
+                tokio::select! {
+                    biased;
+                    reply = &mut served => panic!("answered without the person: {:?}", reply.error),
+                    () = tokio::task::yield_now() => {
+                        if let Some((true, prompt)) = front.app_confirmations.answer_fixture(false) {
+                            break prompt;
+                        }
+                    }
+                }
+            };
+            assert_eq!(prompt.from_app, signed_app);
+            assert_eq!(served.await.error.unwrap().code, codes::NOT_A_PERSON);
+        }
     }
 
     /// The control plane would not take the person's confirmation for an agent of

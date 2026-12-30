@@ -315,9 +315,19 @@ launches its own pinned executable in a dedicated helper mode and sends the
 details over a private pipe. The helper verifies device-owner presence and
 reports success only to its parent. The queue binds consent to one immutable
 request and the same live IPC connection. Disconnect, timeout, cancellation
-and authentication failure abort the request. App buttons that initiate a
-Speaker-level action use the app's pinned identity and require no additional
-authentication prompt. Client confirmation flags carry no authority.
+and authentication failure abort the request. Client confirmation flags carry
+no authority.
+
+App buttons that initiate a Speaker-level action use the app's pinned identity.
+Most need no authentication. The app asks for it where the action authorizes
+execution, approves a proposal, changes who holds authority or installs an
+update, and for permission prompts if Settings says so. One authentication then
+also covers what else the person does in the app in the next 30 seconds, until
+the screen locks. The daemon marks these requests by the app's pinned identity.
+A command from a terminal and an agent's request are never covered: the app shows
+each one and asks for its own authentication, also right after another. An app
+from before 0.49 did cover them, so the daemon does not show it those and asks
+in a window of its own.
 
 The system mediates biometric and password authentication. An ordinary
 Accessibility click carries no biometric evidence and transfers no OS consent

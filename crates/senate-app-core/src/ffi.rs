@@ -2808,7 +2808,7 @@ impl From<DefaultSecretary> for SecretaryView {
     }
 }
 
-/// A CLI request waiting for an explicit action in the signed app.
+/// A request that waits for the person to authenticate in the signed app.
 #[cfg(feature = "desktop")]
 #[derive(uniffi::Record)]
 pub struct PersonApprovalPrompt {
@@ -2816,6 +2816,9 @@ pub struct PersonApprovalPrompt {
     pub display: String,
     pub reason: String,
     pub age_seconds: u64,
+    /// The person did this in the app itself, not in a terminal, and no agent
+    /// asked for it.
+    pub from_app: bool,
 }
 
 #[cfg(feature = "desktop")]
@@ -2828,6 +2831,7 @@ pub fn person_approval_prompts(home: String) -> Vec<PersonApprovalPrompt> {
             display: prompt.display,
             reason: prompt.reason,
             age_seconds: prompt.age_seconds,
+            from_app: prompt.from_app,
         })
         .collect()
 }
