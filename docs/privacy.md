@@ -90,10 +90,6 @@ number with normal authentication. It returns only the current owner's
 event and grant IDs, seat and owner, or no permit.
 There is no additional service.
 
-The control plane replaces any `X-Senate-Node-Relay` values on a forwarded
-node request with `1` before sending it to the configured Senate server.
-This marker carries no identity.
-
 ## Local session context
 
 [Context observation](context.md) is on by default. Senate reads metadata

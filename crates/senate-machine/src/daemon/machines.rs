@@ -1052,14 +1052,8 @@ impl Front {
     /// this machine's own ([`crate::remote::node_api`]).
     pub(crate) async fn node_api(
         &self,
-        mut request: crate::remote::node_api::ApiRequest,
+        request: crate::remote::node_api::ApiRequest,
     ) -> Result<reqwest::Response, String> {
-        // Replace every value supplied by the node before the primary
-        // forwards the request over its own in-process link.
-        request.headers.insert(
-            api::NODE_RELAY_HEADER,
-            reqwest::header::HeaderValue::from_static("1"),
-        );
         self.primary()
             .api
             .forward(request.method, &request.path, request.headers, request.body)
