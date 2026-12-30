@@ -1881,9 +1881,12 @@ mod host_end_tests {
     #[tokio::test]
     async fn host_end_follows_naming_and_switches_but_never_a_restored_host() -> anyhow::Result<()>
     {
-        for (runtime, wire, named) in [
-            (Runtime::Agy, "agy:", "agy:named"),
-            (Runtime::Claude, "A", "B"),
+        // `gone`: a check of the live sessions finds the host gone before the
+        // daemon has its end.
+        for (runtime, wire, named, gone) in [
+            (Runtime::Agy, "agy:", "agy:named", false),
+            (Runtime::Claude, "A", "B", false),
+            (Runtime::Claude, "A", "B", true),
         ] {
             let home = tempfile::tempdir()?;
             let front = machines::tests::test_front_with(home.path(), "studio", None).await;
@@ -1951,6 +1954,9 @@ mod host_end_tests {
                 session_id: wire.into(),
             };
             shared.verify_host_end(&host, Some(pid), false).unwrap();
+            if gone {
+                assert!(shared.store.mark_host_gone(named, &host)?);
+            }
             assert!(shared.dispatch(end(wire)).await.ok);
             assert_eq!(
                 shared.store.session(named)?.unwrap().state,

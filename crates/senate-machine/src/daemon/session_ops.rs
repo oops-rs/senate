@@ -1575,14 +1575,15 @@ impl Shared {
             return Ok(None);
         }
         // set_session_state releases interrupted deliveries even on a
-        // no-op UPDATE. Skip it entirely for a duplicate end.
+        // no-op UPDATE. Skip it entirely for a duplicate end. A check of the
+        // live sessions can find the host gone first and call its session
+        // stale; it ends here all the same.
         let Some(session) = self.store.session(session_id).map_err(internal)? else {
             // An unregistered session can still have a hook cached for join.
             lock(&self.unmanaged_hooks).forget(session_id);
             return Ok(None);
         };
         if session.state == SessionState::Ended
-            || (host_id.is_some() && !session.is_live())
             || !self
                 .store
                 .set_session_state(session_id, SessionState::Ended)
