@@ -77,12 +77,6 @@ pub fn delegation_path(committee: &CommitteeId, seq: Seq) -> String {
     format!("/v1/committees/{committee}/delegation?seq={seq}")
 }
 
-/// `GET .../seat-grants`: folded seat grants on a committee
-/// ([`crate::seat_grant::SeatGrantsPage`]).
-pub fn seat_grants_path(committee: &CommitteeId) -> String {
-    format!("/v1/committees/{committee}/seat-grants")
-}
-
 pub fn presence_path(committee: &CommitteeId) -> String {
     format!("/v1/committees/{committee}/presence")
 }
@@ -182,7 +176,6 @@ fn routes_preserve_the_wire_paths() -> Result<(), Box<dyn std::error::Error>> {
         (brief_path(&c), "brief"),
         (threads_path(&c), "threads"),
         (delegation_path(&c, Seq(9)), "delegation?seq=9"),
-        (seat_grants_path(&c), "seat-grants"),
         (presence_path(&c), "presence"),
         (latest_checkpoint_path(&c), "checkpoints/latest"),
         (docket_path(&c), "docket"),

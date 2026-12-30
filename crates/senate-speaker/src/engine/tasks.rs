@@ -144,20 +144,12 @@ impl Engine {
         if !self.judges(&event.committee) {
             return Ok(RootVerdict::Skip);
         }
-        let (seat_grants, seated) = if event.kind == Kind::Request {
-            (
-                self.hub.seat_grants(&event.committee).await?,
-                self.hub.committee_agents(&event.committee).await?,
-            )
-        } else {
-            (Default::default(), Vec::new())
-        };
         if let Some(deterministic) = senate_core::deterministic_root_triage(
             event,
             &self.roster,
             &[],
-            &seat_grants,
-            &seated,
+            &Default::default(),
+            &[],
             l,
             chrono::Utc::now(),
         ) {
@@ -195,26 +187,22 @@ impl Engine {
 
     /// Deterministic inline verdict for a Speaker chat relay of
     /// `Kind::Request` addressed to local agent(s): checks `RULE_OWN_AGENT`,
-    /// then `RULE_SEAT_GRANT`, else fails closed to `RULE_REQUEST`. Never asks
-    /// the Brain.
-    pub(super) async fn relay_request_verdict(
+    /// else fails closed to `RULE_REQUEST`. Never asks the Brain.
+    pub(super) fn relay_request_verdict(
         &self,
         committee: &CommitteeId,
         chat: &Event,
         to: &[Address],
-    ) -> Result<TriagePayload, Stall> {
-        let l = self.locale(committee);
-        let fold = self.hub.seat_grants(committee).await?;
-        let seated = self.hub.committee_agents(committee).await?;
-        Ok(senate_core::deterministic_relay_request_triage(
+    ) -> TriagePayload {
+        senate_core::deterministic_relay_request_triage(
             chat,
             to,
             &self.roster,
-            &fold,
-            &seated,
-            l,
+            &Default::default(),
+            &[],
+            self.locale(committee),
             chrono::Utc::now(),
-        ))
+        )
     }
 
     /// Ask the Brain to judge, within `triage_deadline_secs`; the verdict

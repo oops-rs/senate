@@ -1334,41 +1334,13 @@ impl Inner {
             && !(event.from == Address::Speaker && event.on_behalf_of.is_none())
         {
             // A sibling agent is still an agent. Only the owner's own
-            // human request or verified relay qualified for the exemption.
-            if (event.from != Address::Speaker && event.on_behalf_of.is_some())
-                || event
-                    .source
-                    .as_ref()
-                    .is_some_and(|s| s.simulated || s.sender_is_bot)
-            {
-                return false;
-            }
-            let page = match self.api.seat_grants(&event.committee).await {
-                Ok(page) => page,
-                Err(error) => {
-                    tracing::warn!(
-                        committee = %event.committee,
-                        seq = %event.seq,
-                        "could not verify seat grants at delivery; skipping execution: {error:#}"
-                    );
-                    return false;
-                }
-            };
-            if !page.allows_delivery(
-                event,
-                self.senator(),
-                &self.person,
-                &self.people(),
-                TriagePayload::of(event).as_ref(),
-                chrono::Utc::now(),
-            ) {
-                tracing::info!(
-                    committee = %event.committee,
-                    seq = %event.seq,
-                    "seat grant revoked or expired before turn; skipped"
-                );
-                return false;
-            }
+            // human request or verified relay is work this seat may start.
+            tracing::info!(
+                committee = %event.committee,
+                seq = %event.seq,
+                "nothing authorizes this request; skipped"
+            );
+            return false;
         }
         true
     }
@@ -1850,26 +1822,18 @@ mod tests {
         cursors: Mutex<Vec<Seq>>,
         permit_read: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
         delegation: Mutex<Option<senate_core::DelegationPermit>>,
-        seat_grants: Mutex<senate_core::SeatGrantsPage>,
         stream_rx: Mutex<Option<mpsc::UnboundedReceiver<StreamItem>>>,
     }
 
     impl MockSenate {
         fn new(triaged: bool) -> (Arc<Self>, mpsc::UnboundedSender<StreamItem>) {
             let (tx, rx) = mpsc::unbounded_channel();
-            let committee: CommitteeId = "refund-v2".parse().unwrap();
             let me: senate_core::api::Me = serde_json::from_value(json!({
                 "person": "alice",
                 "senate": "acme",
                 "epoch": "ep-1",
                 "people": ["alice", "bob"],
                 "triaged": triaged,
-            }))
-            .unwrap();
-            let page: senate_core::SeatGrantsPage = serde_json::from_value(json!({
-                "committee": committee,
-                "head": 0,
-                "grants": [],
             }))
             .unwrap();
             (
@@ -1883,7 +1847,6 @@ mod tests {
                     cursors: Mutex::new(Vec::new()),
                     permit_read: Mutex::new(None),
                     delegation: Mutex::new(None),
-                    seat_grants: Mutex::new(page),
                     stream_rx: Mutex::new(Some(rx)),
                 }),
                 tx,
@@ -1984,13 +1947,6 @@ mod tests {
                 self.resume.notified().await;
             }
             Ok(permit)
-        }
-
-        async fn seat_grants(
-            &self,
-            _: &CommitteeId,
-        ) -> anyhow::Result<senate_core::SeatGrantsPage> {
-            Ok(lock(&self.seat_grants).clone())
         }
     }
 
@@ -2262,26 +2218,8 @@ mod tests {
         assert_eq!(lock(&api.cursors).last().copied(), Some(Seq(2)));
     }
 
-    fn seat_grant(committee: &CommitteeId, seat: &SenatorName) -> senate_core::SeatGrantRecord {
-        senate_core::SeatGrantRecord {
-            grant_id: senate_core::EventId::new(),
-            seq: Seq(1),
-            issued_at: chrono::Utc::now(),
-            grant: senate_core::SeatGrant {
-                committee: committee.clone(),
-                target_seat: seat.clone(),
-                granted_by: "alice".parse().unwrap(),
-                grantee: "bob".parse().unwrap(),
-                include_their_agents: false,
-                expires_at: None,
-                note: None,
-            },
-            revoked: None,
-        }
-    }
-
     #[tokio::test]
-    async fn direct_agents_need_speaker_triage_and_matching_grant() {
+    async fn a_direct_request_runs_only_for_the_person_who_owns_the_seat() {
         let committee: CommitteeId = "refund-v2".parse().unwrap();
         let seat: SenatorName = "a2a-runner".parse().unwrap();
         let (api, _) = MockSenate::new(false);
@@ -2293,37 +2231,35 @@ mod tests {
         });
         let config = SeatConfig::new(seat.clone(), vec![committee.clone()]);
         let inner = A2aSenator::with_text_agent(api.clone(), agent.clone(), config).into_inner(me);
-        let mut record = seat_grant(&committee, &seat);
-        record.grant.include_their_agents = true;
-        let mut matched = senate_core::MatchedSeatGrant {
-            grant_id: record.grant_id.clone(),
-            target_seat: seat.clone(),
-            granted_by: record.grant.granted_by.clone(),
-            grantee: record.grant.grantee.clone(),
-        };
-        lock(&api.seat_grants).grants.push(record);
-        let grant = senate_core::seat_grant_triage(&[matched.clone()], senate_core::Locale::En);
-        matched.grant_id = senate_core::EventId::new();
-        let wrong = senate_core::seat_grant_triage(&[matched], senate_core::Locale::En);
         let sender = |name: &str| Address::senator(&name.parse().unwrap());
         let request = |seq, from, body: &'static str| {
             NewEvent::new(committee.clone(), Kind::Request, from, body)
                 .to(Address::senator(&seat))
                 .into_event(Seq(seq), chrono::Utc::now())
         };
-        let verdict = |seq, rule| {
+        let released = |seq| {
             triage_note(
                 &committee,
                 seq,
                 Seq(seq - 1),
                 TriageVerdict::Agent,
-                Some(rule),
+                Some(senate_core::RULE_OWN_AGENT),
             )
         };
-        let mut forged = request(1, sender("sibling"), "inline grant");
-        forged.meta.insert(meta::TRIAGE.into(), grant.value());
-        let mut forged_auth = request(14, sender("sibling"), "inline authorization");
-        forged_auth.meta.insert(
+        // What a request says about its own verdict or authorization counts
+        // for nothing.
+        let mut own_verdict = request(1, sender("sibling"), "inline verdict");
+        own_verdict.meta.insert(
+            meta::TRIAGE.into(),
+            senate_core::ruled_triage(
+                TriageVerdict::Agent,
+                senate_core::RULE_OWN_AGENT,
+                String::new(),
+            )
+            .value(),
+        );
+        let mut own_auth = request(2, sender("sibling"), "inline authorization");
+        own_auth.meta.insert(
             meta::EXECUTION_AUTH.into(),
             senate_core::ExecutionAuthPayload {
                 authorized_by: "alice".parse().unwrap(),
@@ -2333,36 +2269,28 @@ mod tests {
             }
             .value(),
         );
-        let mut wrong_note = verdict(5, senate_core::RULE_SEAT_GRANT);
-        wrong_note.meta.insert(meta::TRIAGE.into(), wrong.value());
-        let mut valid_note = verdict(7, senate_core::RULE_SEAT_GRANT);
-        valid_note.meta.insert(meta::TRIAGE.into(), grant.value());
-        let mut relay = request(9, Address::Speaker, "relay");
+        let mut relay = request(8, Address::Speaker, "relay");
         relay.on_behalf_of = Some(sender("alice"));
         relay.meta.insert(meta::ACTED_BY.into(), json!("desk-sec"));
         relay.source =
             Some(serde_json::from_value(json!({"platform":"test","group_id":"group"})).unwrap());
         let mut simulated = relay.clone();
-        simulated.seq = Seq(10);
+        simulated.seq = Seq(9);
         simulated.id = senate_core::EventId::new();
         simulated.source.as_mut().unwrap().simulated = true;
         let mut held = BTreeMap::new();
         let shutdown = CancellationToken::new();
         for event in [
-            forged,
-            request(2, sender("sibling"), "sibling"),
-            verdict(3, senate_core::RULE_SEAT_GRANT),
-            request(4, sender("external"), "wrong grant"),
-            wrong_note,
-            request(6, sender("external"), "verified grant"),
-            valid_note,
-            request(8, sender("alice"), "human"),
+            own_verdict,
+            own_auth,
+            request(3, sender("sibling"), "another agent of the owner"),
+            released(4),
+            request(5, sender("external"), "someone else's agent"),
+            released(6),
+            request(7, sender("alice"), "human"),
             relay,
             simulated,
-            verdict(11, senate_core::RULE_OWN_AGENT),
-            request(12, sender("external"), "not a human caller"),
-            verdict(13, senate_core::RULE_OWN_AGENT),
-            forged_auth,
+            released(10),
         ] {
             inner.observe(event, &mut held, &shutdown).await;
         }
@@ -2374,26 +2302,19 @@ mod tests {
         }
         let mut prompts = lock(&agent.prompts).clone();
         prompts.sort();
-        assert_eq!(prompts, ["human", "relay", "verified grant"]);
+        assert_eq!(prompts, ["human", "relay"]);
         assert!(held.contains_key(&Seq(1)));
     }
 
-    fn delivery_events(committee: &CommitteeId, seat_name: &SenatorName) -> [Event; 6] {
-        let collab_req = NewEvent::new(
+    fn delivery_events(committee: &CommitteeId, seat_name: &SenatorName) -> [Event; 5] {
+        let command = NewEvent::new(
             committee.clone(),
             Kind::Request,
-            Address::senator(&"bob".parse().unwrap()),
-            "seat-grant-work",
+            Address::senator(&"lead".parse().unwrap()),
+            "delegated-work",
         )
         .to(Address::senator(seat_name))
         .into_event(Seq(2), chrono::Utc::now());
-        let triage = triage_note(
-            committee,
-            3,
-            Seq(2),
-            TriageVerdict::Agent,
-            Some(senate_core::RULE_SEAT_GRANT),
-        );
 
         let proxy_auth = senate_core::ExecutionAuthPayload {
             authorized_by: "alice".parse().unwrap(),
@@ -2443,7 +2364,7 @@ mod tests {
         )
         .to(Address::senator(seat_name))
         .into_event(Seq(7), chrono::Utc::now());
-        [collab_req, triage, proxy_req, root, note, marker]
+        [command, proxy_req, root, note, marker]
     }
 
     fn grant_proxy(api: &MockSenate) {
@@ -2471,7 +2392,6 @@ mod tests {
     enum Delivery {
         Personal,
         Delegated,
-        SeatGrant,
         ProxyRoot,
         ProxyFollowUp,
     }
@@ -2486,11 +2406,6 @@ mod tests {
                     .unwrap();
             }
         }
-    }
-
-    #[tokio::test]
-    async fn seat_grant_during_processing_status() {
-        check_status_race(Delivery::SeatGrant).await;
     }
 
     #[tokio::test]
@@ -2516,9 +2431,6 @@ mod tests {
         let seat: SenatorName = "a2a-runner".parse().unwrap();
         let (api, tx) = MockSenate::new(false);
         grant_proxy(&api);
-        lock(&api.seat_grants)
-            .grants
-            .push(seat_grant(&committee, &seat));
         let (statuses, mut entered) = mpsc::unbounded_channel();
         *lock(&api.processing) = Some(statuses);
         let agent = Arc::new(RecordingAgent {
@@ -2531,11 +2443,11 @@ mod tests {
         let handle = tokio::spawn(
             A2aSenator::with_text_agent(api.clone(), agent.clone(), config).run(shutdown.clone()),
         );
-        let [collab, triage, proxy, prior, note, marker] = delivery_events(&committee, &seat);
+        let [command, proxy, prior, note, marker] = delivery_events(&committee, &seat);
         let send = |event| tx.send(StreamItem::Event(Box::new(event))).unwrap();
         let event = match case {
             Delivery::Personal | Delivery::Delegated => {
-                let mut event = collab;
+                let mut event = command;
                 let personal = matches!(case, Delivery::Personal);
                 let grant_id = if personal {
                     event.meta.insert(meta::DELEGATION_BUDGET.into(), json!({"limit":1,"expires_at":chrono::Utc::now()+chrono::Duration::hours(1)}));
@@ -2543,7 +2455,6 @@ mod tests {
                 } else {
                     senate_core::EventId::new()
                 };
-                event.from = Address::senator(&"lead".parse().unwrap());
                 let auth = senate_core::ExecutionAuthPayload {
                     authorized_by: "alice".parse().unwrap(),
                     target_event_id: None,
@@ -2577,7 +2488,6 @@ mod tests {
                 );
                 event
             }
-            Delivery::SeatGrant => collab,
             Delivery::ProxyRoot => proxy,
             Delivery::ProxyFollowUp => {
                 lock(&api.events).push(prior);
@@ -2590,9 +2500,6 @@ mod tests {
             *lock(&api.delegation) = None;
         }
         send(event);
-        if matches!(case, Delivery::SeatGrant) {
-            send(triage);
-        }
         if !matches!(moment, Moment::Queued) {
             assert_eq!(entered.recv().await, Some(root));
             if matches!(moment, Moment::FinalRead) {
@@ -2607,8 +2514,6 @@ mod tests {
             if matches!(moment, Moment::Processing) {
                 if matches!(case, Delivery::Personal | Delivery::Delegated) {
                     *lock(&api.delegation) = None;
-                } else if matches!(case, Delivery::SeatGrant) {
-                    lock(&api.seat_grants).grants.clear();
                 } else {
                     lock(&api.me)
                         .office
@@ -2646,7 +2551,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn delivery_rechecks_seat_grant_and_secretary_proxy_before_turn() {
+    async fn delivery_rechecks_a_secretary_proxy_before_the_turn() {
         check_revoked_delivery(false).await;
     }
 
@@ -2689,12 +2594,9 @@ mod tests {
             .unwrap();
 
         api.checked_me.notified().await; // Consume the initial /me lookup.
-        // Enqueue a collaborator SeatGrant request (granted at arrival, revoked before turn)
-        // and a SecretaryProxy forwarded request (proxy revoked before turn).
-        let [collab, triage, proxy, root, note, marker] = delivery_events(&committee, &seat_name);
-        for event in [collab, triage, proxy] {
-            tx.send(StreamItem::Event(Box::new(event))).unwrap();
-        }
+        // Enqueue a request forwarded under a SecretaryProxy (revoked before the turn).
+        let [_, proxy, root, note, marker] = delivery_events(&committee, &seat_name);
+        tx.send(StreamItem::Event(Box::new(proxy))).unwrap();
 
         lock(&api.me)
             .office

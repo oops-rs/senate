@@ -219,13 +219,6 @@ pub(crate) fn request_effect(request: &Request) -> RequestEffect {
         Request::Personal(ipc::PersonalRequest::EnableChairs { .. }) => Presence,
         Request::Personal(_) => Operator,
 
-        // A person's seat grant lets a collaborator (and optionally their
-        // agents) send Kind::Request directly to one of the person's seats:
-        // requires the person's own local confirmation. Revoking takes
-        // authority away (local operator proof only).
-        Request::SeatGrant { .. } => Presence,
-        Request::SeatGrantRevoke { .. } => Operator,
-
         // Tightening committee visibility (`MakePrivate`, `RemoveMember`) is
         // immediate person-only (`Operator`); widening (`MakePublic`,
         // `AddMember`) requires local biometric/app confirmation (`Presence`).
@@ -595,7 +588,6 @@ pub(crate) fn request_effect(request: &Request) -> RequestEffect {
         | Request::HandoverResult { .. }
         | Request::SecretaryWork { .. }
         | Request::Approvals
-        | Request::SeatGrants { .. }
         | Request::ActionReceipt { .. }
         | Request::Checkpoint { .. } => SessionOrRead,
     }
@@ -637,7 +629,6 @@ pub(crate) fn refused_behind_ssh(request: &Request) -> bool {
             ..
         }
         | Request::Personal(_)
-        | Request::SeatGrantRevoke { .. }
         | Request::Secretaries { .. }
         | Request::OrderRunNow { .. }
         | Request::OrderStatePut { .. }
@@ -677,7 +668,6 @@ fn routine_operator_action(request: &Request) -> bool {
                 ..
             }
             | Request::Personal(_)
-            | Request::SeatGrantRevoke { .. }
             | Request::SetReviewMode { .. }
     ) {
         return false;
@@ -767,10 +757,6 @@ pub(super) fn person_only_in(request: &Request, locale: Locale) -> Option<&'stat
             )
         }
         Request::Personal(_) => locale.pick("请本人在控制面本机管理个人授权。","Manage personal grants from your own terminal on the control plane."),
-        Request::SeatGrant { .. } | Request::SeatGrantRevoke { .. } => locale.pick(
-            "席位授权只能由本人在自己的终端或 Senate app 中授予或撤销（`senate seat grant` / `senate seat revoke`）",
-            "Only the person grants or revokes seat collaborator access, from their own terminal or the Senate app (`senate seat grant` / `senate seat revoke`)",
-        ),
         Request::RecordDecision { .. } => locale.pick(
             "决定由本人记录：请用 propose_decision 提议，或请本人在自己的终端或 Senate app 中记录",
             "Only the person records a decision: propose one with `propose_decision`, or ask the person to record it from their own terminal or the Senate app",
@@ -985,7 +971,6 @@ pub(crate) fn always_requires_touch(request: &Request) -> bool {
             ..
         } | Request::DeskApproveBatch { .. }
             | Request::Personal(ipc::PersonalRequest::EnableChairs { .. })
-            | Request::SeatGrant { .. }
             | Request::Authorize { .. }
             | Request::Joint(ipc::JointRequest::Open { .. } | ipc::JointRequest::Dissolve { .. })
             | Request::Secretaries {

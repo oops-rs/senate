@@ -14,9 +14,8 @@ use reqwest::{Method, StatusCode};
 use senate_core::api::{AppendResponse, CALLER_COMMITTEE_HEADER, Me};
 use senate_core::task::WatchdogPhase;
 use senate_core::{
-    Address, Event, Kind, NewEvent, Principal, PrincipalKind, RULE_OWN_AGENT, RULE_REQUEST,
-    RULE_SEAT_GRANT, SeatGrant, SeatGrantRevocation, Seq, StatusPayload, StatusState,
-    TriagePayload, TriageVerdict, meta,
+    Address, Event, Kind, NewEvent, Principal, PrincipalKind, RULE_OWN_AGENT, RULE_REQUEST, Seq,
+    StatusPayload, StatusState, TriagePayload, TriageVerdict, meta,
 };
 use senate_log::{LogStore, MemoryStore};
 use senate_server::{Server, ServerConfig, TokenConfig, WatchdogConfig};
@@ -147,103 +146,6 @@ async fn zero_built_in_own_agent_and_team_principal_requests() {
     assert_eq!(parked.len(), 1, "{team_thread:#?}");
     assert_eq!(parked[0].state, StatusState::Suspended);
     assert_eq!(parked[0].escalated_to, Some(name("ops")));
-
-    server.running.shutdown().await.unwrap();
-}
-
-#[tokio::test]
-async fn zero_built_in_seat_grant_and_revocation() {
-    let server = start_server(Arc::new(MemoryStore::new()), None, |c| {
-        c.roster.speaker = Some("senator::alice".parse().unwrap());
-    })
-    .await;
-
-    // Seat codex on the committee under alice via heartbeat.
-    assert_eq!(
-        server.heartbeat(ALICE, "codex").await.status(),
-        StatusCode::NO_CONTENT
-    );
-
-    // Without a grant, collaborator bob's request to codex is parked on alice.
-    let before = post_ok(
-        &server,
-        BOB,
-        &NewEvent::new(committee(), Kind::Request, person_addr("bob"), "step 0")
-            .to(agent_addr("codex")),
-    )
-    .await;
-    let before_thread = thread_events(&server, before.seq).await;
-    assert_eq!(
-        speaker_verdicts(&before_thread, before.seq)[0].verdict,
-        TriageVerdict::NeedsHuman
-    );
-    assert_eq!(
-        speaker_statuses(&before_thread, before.seq)[0].escalated_to,
-        Some(name("alice"))
-    );
-
-    // Alice grants collaborator seat access on codex to bob.
-    let grant = SeatGrant {
-        committee: committee(),
-        target_seat: path("codex"),
-        granted_by: name("alice"),
-        grantee: name("bob"),
-        include_their_agents: false,
-        expires_at: Some(Utc::now() + Duration::days(7)),
-        note: Some("pair on refund-v2".into()),
-    };
-    let grant_event = post_ok(
-        &server,
-        ALICE,
-        &NewEvent::new(committee(), Kind::Note, person_addr("alice"), "grant")
-            .with_meta(meta::SEAT_GRANT, grant.value()),
-    )
-    .await;
-
-    // With active SeatGrant, bob's request gets immediate Agent verdict (rule: "seat_grant").
-    let during = post_ok(
-        &server,
-        BOB,
-        &NewEvent::new(committee(), Kind::Request, person_addr("bob"), "step 1")
-            .to(agent_addr("codex")),
-    )
-    .await;
-    let during_thread = thread_events(&server, during.seq).await;
-    let during_verdicts = speaker_verdicts(&during_thread, during.seq);
-    assert_eq!(during_verdicts.len(), 1, "{during_thread:#?}");
-    assert_eq!(during_verdicts[0].verdict, TriageVerdict::Agent);
-    assert_eq!(during_verdicts[0].rule.as_deref(), Some(RULE_SEAT_GRANT));
-    assert!(speaker_statuses(&during_thread, during.seq).is_empty());
-
-    // Alice revokes the SeatGrant; next request from bob is parked again.
-    let revoke = SeatGrantRevocation {
-        grant_id: grant_event.id,
-        reason: Some("finished".into()),
-    };
-    post_ok(
-        &server,
-        ALICE,
-        &NewEvent::new(committee(), Kind::Note, person_addr("alice"), "revoke")
-            .with_meta(meta::SEAT_GRANT_REVOKE, revoke.value()),
-    )
-    .await;
-
-    let after = post_ok(
-        &server,
-        BOB,
-        &NewEvent::new(committee(), Kind::Request, person_addr("bob"), "step 2")
-            .to(agent_addr("codex")),
-    )
-    .await;
-    let after_thread = thread_events(&server, after.seq).await;
-    let after_verdicts = speaker_verdicts(&after_thread, after.seq);
-    assert_eq!(after_verdicts.len(), 1);
-    assert_eq!(after_verdicts[0].verdict, TriageVerdict::NeedsHuman);
-    assert_eq!(after_verdicts[0].rule.as_deref(), Some(RULE_REQUEST));
-    let parked = speaker_statuses(&after_thread, after.seq);
-    assert_eq!(parked.len(), 1);
-    assert_eq!(parked[0].state, StatusState::Suspended);
-    assert_eq!(parked[0].escalated_to, Some(name("alice")));
 
     server.running.shutdown().await.unwrap();
 }

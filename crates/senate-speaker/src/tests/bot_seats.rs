@@ -310,7 +310,7 @@ async fn a_later_hops_request_waits_for_a_person_and_hop_one_is_unchanged() {
     assert_eq!(hops.len(), 2, "{hops:#?}");
     let second = &hops[1].0;
     assert_eq!(second.kind, Kind::Request);
-    // Hop 2: the Brain's words, not pm's: neither own_agent nor a grant.
+    // Hop 2: the Brain's words, not pm's, so own_agent does not hold.
     let verdict = TriagePayload::of(second).unwrap();
     assert_eq!(verdict.verdict, TriageVerdict::NeedsHuman);
     assert_eq!(verdict.rule.as_deref(), Some("request"));

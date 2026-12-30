@@ -118,7 +118,6 @@ pub(crate) fn required_scope(request: &Request) -> Option<AppScope> {
         | Request::Brief { .. }
         | Request::ChatThread { .. }
         | Request::Desk { set: None }
-        | Request::SeatGrants { .. }
         | Request::CommitteeVisibility { .. }
         | Request::CommitteeSeatPolicy { .. }
         | Request::Directory { .. }
@@ -215,8 +214,7 @@ pub(crate) fn required_scope(request: &Request) -> Option<AppScope> {
         | Request::Desk { set: Some(_) }
         | Request::Secretaries { .. }
         // Speaker-level here (archiving a committee) or acts on who holds
-        // authority: seat grants and their revocation, review modes, joint
-        // mandates, secretaries and seats.
+        // authority: review modes, joint mandates, secretaries and seats.
         | Request::ArchiveCommittee { .. }
         | Request::SetCommitteeVisibility {
             action:
@@ -224,8 +222,6 @@ pub(crate) fn required_scope(request: &Request) -> Option<AppScope> {
                 | crate::ipc::CommitteeVisibilityOp::AddMember { .. },
             ..
         }
-        | Request::SeatGrant { .. }
-        | Request::SeatGrantRevoke { .. }
         | Request::SetReviewMode { .. }
         | Request::Joint(
             crate::ipc::JointRequest::Open { .. } | crate::ipc::JointRequest::Dissolve { .. },
@@ -664,10 +660,6 @@ mod tests {
         };
         let cases = [
             (
-                serde_json::json!({"op": "seat_grants", "committee": "senate"}),
-                AppScope::Read,
-            ),
-            (
                 serde_json::json!({"op": "directory", "session": {}}),
                 AppScope::Read,
             ),
@@ -705,26 +697,6 @@ mod tests {
             ),
             (
                 serde_json::json!({"op": "archive_committee", "committee": "senate", "archived": true}),
-                AppScope::Speaker,
-            ),
-            (
-                serde_json::json!({
-                    "op": "seat_grant",
-                    "committee": "senate",
-                    "target_seat": "codex-01a2",
-                    "grantee": "bob",
-                    "expires_at": "2026-12-30T18:00:00Z",
-                    "id": "01JZ0000000000000000000000"
-                }),
-                AppScope::Speaker,
-            ),
-            (
-                serde_json::json!({
-                    "op": "seat_grant_revoke",
-                    "committee": "senate",
-                    "grant_id": "01JZ0000000000000000000000",
-                    "id": "01JZ0000000000000000000001"
-                }),
                 AppScope::Speaker,
             ),
             (
@@ -807,7 +779,7 @@ mod tests {
             }
             checked += 1;
         }
-        assert_eq!(checked, 19);
+        assert_eq!(checked, 16);
     }
 
     /// Whatever the signed app on this Mac must have the person confirm

@@ -1512,9 +1512,6 @@ macro_rules! request_selector {
             | Request::OutsideHandover { .. }
             | Request::HandoverResult { .. }
             | Request::Personal(_)
-            | Request::SeatGrant { .. }
-            | Request::SeatGrantRevoke { .. }
-            | Request::SeatGrants { .. }
             | Request::SetSecretarySession { .. }
             | Request::Desk { .. }
             | Request::SetUnsafeMode { .. }

@@ -228,7 +228,6 @@ mod replace;
 mod roles;
 mod roster;
 mod seat_duty;
-mod seat_grant;
 mod secretary_work;
 mod session_attention;
 mod session_context;
@@ -281,7 +280,7 @@ const RECIPIENT_NOTE_TIMEOUT: Duration = Duration::from_secs(2);
 /// Events a `watch` connection may fall behind by before it is told it
 /// lagged.
 const WATCH_CAPACITY: usize = 256;
-/// Revocations buffered during a seat-grant check before a full recheck.
+/// Changes buffered during a permit check before a full recheck.
 const SEAT_REVOCATION_CAPACITY: usize = 64;
 /// Events remembered as announced to the person.
 const ANNOUNCED_CAP: usize = 1024;
@@ -766,10 +765,10 @@ pub(crate) struct Shared {
     display_aliases: Mutex<Option<(Instant, senate_core::alias::KnownAliases)>>,
     host_notices_ready: Notify,
     active_stop_notices: Mutex<BTreeMap<EventId, SenatorName>>,
-    /// When a batch dispatch whose delivery-time check the server could
-    /// not answer is checked again ([`batch`]).
+    /// When an item whose delivery-time check the server could not answer
+    /// is checked again ([`batch`]).
     batch_recheck: Mutex<Option<Instant>>,
-    /// Revocations observed during outstanding grant checks. Serialize
+    /// Changes observed during outstanding permit checks. Serialize
     /// publication with the final synchronous queue claim, never an await.
     seat_revocations: Mutex<broadcast::Sender<(CommitteeId, batch::GrantChange)>>,
     /// The control plane's personal desk, when this daemon runs beside it.

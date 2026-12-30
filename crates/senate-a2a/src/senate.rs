@@ -83,14 +83,6 @@ pub trait SenateApi: Send + Sync {
     ) -> anyhow::Result<Option<senate_core::DelegationPermit>> {
         Err(anyhow!("delegation is not supported by this SenateApi"))
     }
-    /// `GET .../seat-grants`: folded seat grants on `committee`.
-    async fn seat_grants(
-        &self,
-        committee: &CommitteeId,
-    ) -> anyhow::Result<senate_core::SeatGrantsPage> {
-        let _ = committee;
-        Err(anyhow!("seat_grants is not supported by this SenateApi"))
-    }
 }
 
 /// The items of a committee's SSE stream: log events, office notices, and
@@ -379,17 +371,6 @@ impl SenateApi for HttpSenate {
             .await
             .context("checking delegation")?;
         Ok(checked(response, "delegation").await?.json().await?)
-    }
-    async fn seat_grants(
-        &self,
-        committee: &CommitteeId,
-    ) -> anyhow::Result<senate_core::SeatGrantsPage> {
-        let response = self
-            .authed(self.http.get(self.url(&api::seat_grants_path(committee))))
-            .send()
-            .await
-            .context("reading seat grants")?;
-        Ok(checked(response, "seat_grants").await?.json().await?)
     }
 }
 

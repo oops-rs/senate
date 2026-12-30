@@ -99,10 +99,9 @@ independently re-verifies execution authority right before push or hook handover
 - **`ActionDispatch` expiry:** approved v1 action dispatches whose
   `ActionSpec::expired(now)` TTL elapsed while waiting are cancelled
   (`action_dispatch_expired`).
-- **Collaborator `SeatGrant`s:** non-own-person root `request`s released under
-  `seat_grant` re-query `GET /v1/committees/{c}/seat-grants` before handover and
-  cancel (`seat_grant_revalidation_refused`) if the grant expired or was revoked
-  while queued or sleeping.
+- **Requests without an authorization:** a root `request` that carries none and
+  was not written by the seat's own person is cancelled (`unverified_request`),
+  whatever an earlier verdict on it says.
 - **Secretary execution proxies (`ExecutionAuthMode::SecretaryProxy`):**
   forwarded requests relying on a desk secretary's proxy re-query `/v1/me` to
   confirm `office.has_active_execution_proxy` (falling back to checking the
@@ -113,10 +112,9 @@ independently re-verifies execution authority right before push or hook handover
   triggering a hibernation wake and right before `deliver_to` if the session's
   agent no longer presides on `Office::desk`.
 
-Whenever the server cannot be reached to complete a required `SeatGrant` or
-`SecretaryProxy` recheck, the item stays held (`Recheck::Unchecked`,
-retried after `BATCH_RECHECK = 5s`) and is never injected unchecked into a
-hosted session.
+Whenever the server cannot be reached to complete a required `SecretaryProxy`
+recheck, the item stays held (`Recheck::Unchecked`, retried after
+`BATCH_RECHECK = 5s`) and is never injected unchecked into a hosted session.
 
 ## Process lifecycle and recovery
 

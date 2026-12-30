@@ -181,10 +181,6 @@ name = "seat_duty_policy"
 required-features = ["http"]
 
 [[test]]
-name = "seat_grant"
-required-features = ["http"]
-
-[[test]]
 name = "seat_policy"
 required-features = ["http"]
 

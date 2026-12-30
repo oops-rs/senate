@@ -177,7 +177,7 @@ async fn verify_deterministic_governance(
     assert_eq!(triage.verdict, TriageVerdict::Agent);
     assert_eq!(triage.rule.as_deref(), Some(RULE_OWN_AGENT));
 
-    // 2. Cross-owner request without SeatGrant -> deterministic NeedsHuman (RULE_REQUEST).
+    // 2. Cross-owner request -> deterministic NeedsHuman (RULE_REQUEST).
     let unauth = post_event_http(
         client,
         base_url,

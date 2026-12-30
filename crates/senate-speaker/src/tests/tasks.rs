@@ -231,7 +231,75 @@ async fn own_agent_holds_for_any_of_the_persons_agents_and_not_for_someone_elses
     let parked = statuses(&events, other.seq);
     assert_eq!(parked.len(), 1);
     assert_eq!(parked[0].1.escalated_to, Some(name("bob")));
+
+    // To both: one agent of someone else's is enough for the request rule.
+    let both = rig
+        .append(request(user("alice"), agent("alice"), "一起改 header").to(agent("bob")))
+        .await;
+    rig.settle().await;
+    let events = rig.hub.events(&refund());
+    assert_eq!(
+        verdicts(&events, both.seq)[0].rule.as_deref(),
+        Some("request")
+    );
+    assert_eq!(statuses(&events, both.seq).len(), 1);
     assert!(rig.brain.triage_inputs().is_empty());
+}
+
+/// An agent whose name ends in a session's UUID is called by its alias in
+/// the group, in a mirrored note and in an escalation it writes itself.
+#[tokio::test]
+async fn an_agent_with_an_alias_is_called_by_it_in_the_group() {
+    const CODEX_UUID: &str = "codex-01a24fff-cfbf-77c0-9b18-745fd0518cf6";
+    let hub = bound_hub().await;
+    hub.seat(&path(CODEX_UUID), "alice");
+    hub.connect(&refund(), &path(CODEX_UUID));
+    hub.set_alias(&refund(), "cloud-codex-agent", CODEX_UUID);
+    let rig = Rig::start(hub).await;
+
+    // Code keeps the name as it is.
+    rig.append(NewEvent::new(
+        refund(),
+        Kind::Note,
+        user("alice"),
+        format!("发布交给 [senator::{CODEX_UUID}]（`[senator::{CODEX_UUID}]`）"),
+    ))
+    .await;
+    rig.settle().await;
+    let posts = rig.surface.texts();
+    assert!(
+        posts.iter().any(|t| {
+            t.contains("发布交给 [senator::cloud-codex-agent]")
+                && t.contains(&format!("`[senator::{CODEX_UUID}]`"))
+        }),
+        "{posts:?}"
+    );
+
+    let asked = rig
+        .append(request(
+            user("bob"),
+            Address::senator(&path(CODEX_UUID)),
+            "deploy",
+        ))
+        .await;
+    rig.settle().await;
+    let mut waiting = StatusPayload::new(StatusState::Suspended);
+    waiting.escalated_to = Some(name("alice"));
+    waiting.reason = Some(format!("请确认 [senator::{CODEX_UUID}] 的发布计划"));
+    rig.append(status(
+        Address::senator(&path(CODEX_UUID)),
+        asked.seq,
+        &waiting,
+    ))
+    .await;
+    rig.settle().await;
+    let posts = rig.surface.texts();
+    assert!(
+        posts.iter().any(|t| {
+            t.contains("请确认 [senator::cloud-codex-agent] 的发布计划") && !t.contains(CODEX_UUID)
+        }),
+        "{posts:?}"
+    );
 }
 
 /// What an agent asks for inside a thread that already runs gets no verdict

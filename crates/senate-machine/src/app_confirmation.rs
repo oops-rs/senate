@@ -659,49 +659,6 @@ pub(crate) fn request_reason(
             format!("将 {senator} 从 {committee} 撤席"),
             format!("Unseat {senator} from {committee}"),
         ),
-        Request::SeatGrant {
-            committee,
-            target_seat,
-            grantee,
-            include_their_agents,
-            expires_at,
-            ..
-        } => {
-            let scope = if *include_their_agents {
-                locale.pick("及其名下 agent", " and their agents")
-            } else {
-                ""
-            };
-            match expires_at {
-                Some(ts) => {
-                    let at = ts.format("%Y-%m-%d %H:%M UTC");
-                    locale.pick(
-                        format!(
-                            "在 {committee} 将席位 {target_seat} 授权给 {grantee}{scope}，{at} 过期"
-                        ),
-                        format!(
-                            "Grant seat {target_seat} on {committee} to {grantee}{scope}, expires {at}"
-                        ),
-                    )
-                }
-                None => locale.pick(
-                    format!(
-                        "在 {committee} 将席位 {target_seat} 永久授权给 {grantee}{scope}（不过期）"
-                    ),
-                    format!(
-                        "Permanently grant seat {target_seat} on {committee} to {grantee}{scope} (never expires)"
-                    ),
-                ),
-            }
-        }
-        Request::SeatGrantRevoke {
-            committee,
-            grant_id,
-            ..
-        } => locale.pick(
-            format!("撤销 {committee} 上的席位授权 {grant_id}"),
-            format!("Revoke seat grant {grant_id} on {committee}"),
-        ),
         Request::Joint(crate::ipc::JointRequest::Open { mandate }) => locale.pick(
             format!("确认联席授权 {}", crate::joint::command(mandate)),
             format!("Confirm joint mandate {}", crate::joint::command(mandate)),
@@ -2799,75 +2756,6 @@ mod tests {
             (Locale::Zh, "仅授权执行 test #21"),
         ] {
             assert!(request_reason(&request, "operator", locale).contains(expected));
-        }
-    }
-
-    #[test]
-    fn a_seat_grant_needs_local_presence_touch_and_rejects_remote_paired_devices() {
-        use crate::daemon::approval_guard::{
-            RequestEffect, always_requires_touch, person_only, refused_behind_ssh, request_effect,
-        };
-        let expires = chrono::DateTime::parse_from_rfc3339("2026-12-30T18:00:00Z")
-            .unwrap()
-            .with_timezone(&chrono::Utc);
-        let grant_id = EventId::new();
-        let grant = Request::SeatGrant {
-            committee: "senate".parse().unwrap(),
-            target_seat: "codex-01a2".parse().unwrap(),
-            grantee: "bob".parse().unwrap(),
-            include_their_agents: true,
-            expires_at: Some(expires),
-            note: Some("pair debugging".into()),
-            id: grant_id.clone(),
-        };
-        let permanent = Request::SeatGrant {
-            committee: "senate".parse().unwrap(),
-            target_seat: "codex-01a2".parse().unwrap(),
-            grantee: "bob".parse().unwrap(),
-            include_their_agents: false,
-            expires_at: None,
-            note: None,
-            id: EventId::new(),
-        };
-        assert_eq!(request_effect(&permanent), RequestEffect::Presence);
-        assert!(required(&permanent) && always_requires_touch(&permanent));
-        let revoke = Request::SeatGrantRevoke {
-            committee: "senate".parse().unwrap(),
-            grant_id: grant_id.clone(),
-            reason: Some("done".into()),
-            id: EventId::new(),
-        };
-        assert_eq!(request_effect(&grant), RequestEffect::Presence);
-        assert!(required(&grant) && always_requires_touch(&grant));
-        assert_eq!(request_effect(&revoke), RequestEffect::Operator);
-        assert!(refused_behind_ssh(&revoke));
-        for r in [&grant, &revoke] {
-            assert!(person_only(r).is_some_and(|m| m.contains("senate seat")));
-        }
-        #[cfg(target_os = "macos")]
-        {
-            assert!(request_reason(&permanent, "alice", Locale::Zh).contains("永久"));
-            assert!(request_reason(&permanent, "alice", Locale::En).contains("never expires"));
-            let en = request_reason(&grant, "alice", Locale::En);
-            for part in [
-                "senate",
-                "codex-01a2",
-                "bob",
-                "and their agents",
-                "2026-12-30 18:00 UTC",
-            ] {
-                assert!(en.contains(part), "{part}: {en}");
-            }
-            let zh = request_reason(&grant, "alice", Locale::Zh);
-            assert!(
-                zh.contains("codex-01a2") && zh.contains("bob") && zh.contains("及其名下 agent"),
-                "{zh}"
-            );
-            let en_rev = request_reason(&revoke, "alice", Locale::En);
-            assert!(
-                en_rev.contains(&grant_id.to_string()) && en_rev.contains("senate"),
-                "{en_rev}"
-            );
         }
     }
 

@@ -1,14 +1,11 @@
 //! Deterministic exhaustive state-machine verification (zero sleeps, zero
 //! timing assumptions) across Senate's highest-risk decoupled state machines:
 //!
-//! 1. **Triage + Authorization Revocation (`SeatGrant` / `BatchPlan`) + Wake Re-check**:
-//!    Enumerates all `4! = 24` permutations of `{RootRequest, GrantIssued,
-//!    GrantRevoked, TriageOrWakeCheck}` and verifies that:
-//!    - An unauthorized or post-revocation request NEVER receives an `Agent`
-//!      delivery authorization at handover/wake time.
-//!    - A human `own_agent` request ALWAYS succeeds regardless of external
-//!      grant order, while a `Service` or `Team` principal NEVER bypasses
-//!      `RULE_REQUEST` via `RULE_OWN_AGENT`.
+//! 1. **Deterministic triage of root requests**: every pair of a sender and
+//!    the owner of the agent asked, for a person, their agent, a service and
+//!    its agent: only a person's request to an agent of their own is
+//!    released (`RULE_OWN_AGENT`); every other one waits for a person
+//!    (`RULE_REQUEST`).
 //!
 //! 2. **Unified Secretary Candidate Selection & Hibernation Failover**:
 //!    Exhaustively explores all `8 × 8 × 2 × 2 = 256` combinations of
@@ -34,7 +31,7 @@
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
-use chrono::{Duration as ChronoDuration, TimeZone, Utc};
+use chrono::{TimeZone, Utc};
 use senate_core::secretary_work::{
     IntelligentMemoryDraft, IntelligentTaskGrant, IntelligentTaskKind, IntelligentTaskState,
     IntelligentTaskSubmission, SecretaryWorkOp, SecretaryWorkReply, SecretaryWorkRequest,
@@ -42,10 +39,9 @@ use senate_core::secretary_work::{
 use senate_core::{
     Address, CommitteeId, DigestPoint, DispatchDecision, DispatchUrgency, Event, EventId, Kind,
     Locale, MemoryFold, MemoryPayload, Name, NewEvent, Principal, PrincipalKind, RULE_OWN_AGENT,
-    RULE_REQUEST, RULE_SEAT_GRANT, Roster, RosterConfig, SeatGrant, SeatGrantFold,
-    SeatGrantRevocation, SeatedAgent, SecretaryAvailability, SecretaryCandidate,
-    SecretaryCapability, SenatorName, Seq, TriageVerdict, authorize_seat_grant_request,
-    deterministic_root_triage, meta, select_secretary_candidate,
+    RULE_REQUEST, Roster, RosterConfig, SeatedAgent, SecretaryAvailability, SecretaryCandidate,
+    SecretaryCapability, SenatorName, Seq, TriageVerdict, deterministic_root_triage, meta,
+    select_secretary_candidate,
 };
 use senate_log::MemoryStore;
 use senate_server::{NewIntelligentTask, Server, ServerConfig, TokenConfig};
@@ -101,18 +97,14 @@ fn mk_event(
 }
 
 #[test]
-fn exhaustive_triage_and_revocation_permutations_preserve_authorization_invariants() {
+fn only_a_persons_request_to_an_agent_of_their_own_is_released() {
     let orchard = CommitteeId::new("orchard").unwrap();
-    let alice = Name::new("alice").unwrap();
-    let bob = Name::new("bob").unwrap();
-    let svc = Name::new("ci-bot").unwrap();
-    let target_agent: SenatorName = "alice-codex".parse().unwrap();
-    let caller_agent: SenatorName = "bob-codex".parse().unwrap();
-    let svc_agent: SenatorName = "ci-runner".parse().unwrap();
-
-    let mut service_principal = Principal::new(svc.clone());
+    let [alice, bob, service] = ["alice", "bob", "ci-bot"].map(|n| Name::new(n).unwrap());
+    let agents: [SenatorName; 3] =
+        ["alice-codex", "bob-codex", "ci-runner"].map(|n| n.parse().unwrap());
+    let owners = [&alice, &bob, &service];
+    let mut service_principal = Principal::new(service.clone());
     service_principal.kind = PrincipalKind::Service;
-
     let roster = Roster::try_from(RosterConfig {
         speaker: Some("senator::alice".parse().unwrap()),
         secretaries: Default::default(),
@@ -122,245 +114,53 @@ fn exhaustive_triage_and_revocation_permutations_preserve_authorization_invarian
             Principal::new(bob.clone()),
             service_principal,
         ],
-        agents: vec![
-            SeatedAgent::new(target_agent.clone(), alice.clone()),
-            SeatedAgent::new(caller_agent.clone(), bob.clone()),
-            SeatedAgent::new(svc_agent.clone(), svc.clone()),
-        ],
+        agents: agents
+            .iter()
+            .zip(owners)
+            .map(|(agent, owner)| SeatedAgent::new(agent.clone(), owner.clone()))
+            .collect(),
     })
     .unwrap();
-    let seated = vec![
-        target_agent.clone(),
-        caller_agent.clone(),
-        svc_agent.clone(),
-    ];
 
-    // Invariant A: A Service principal calling its own agent NEVER qualifies for RULE_OWN_AGENT!
-    let svc_req = mk_event(
-        1,
-        &orchard,
-        Kind::Request,
-        Address::Senator(SenatorName::new(svc).unwrap()),
-        vec![Address::senator(&svc_agent)],
-        "deploy service",
-        0,
-    );
-    let svc_triage = deterministic_root_triage(
-        &svc_req,
-        &roster,
-        &[],
-        &SeatGrantFold::new(roster.human_people()),
-        &seated,
-        Locale::En,
-        svc_req.ts,
-    )
-    .expect("deterministic request verdict");
-    assert_eq!(svc_triage.verdict, TriageVerdict::NeedsHuman);
-    assert_eq!(svc_triage.rule.as_deref(), Some(RULE_REQUEST));
-
-    // Invariant B: Enumerate all 4! = 24 permutations of:
-    //   0 = GrantIssued (alice grants bob's caller_agent -> target_agent, TTL 60s)
-    //   1 = RootRequest (bob's caller_agent sends Kind::Request -> target_agent)
-    //   2 = GrantRevoked (alice revokes the grant)
-    //   3 = WakeDeliveryCheck (target_agent wakes from hibernation and re-verifies authority)
-    // Plus test expiry at t + 120s.
-    let grant_id = EventId::new();
-    let perms = permutations(4);
-    assert_eq!(perms.len(), 24);
-
-    for order in perms {
-        let mut fold = SeatGrantFold::new(roster.human_people());
-        let mut next_seq = 1u64;
-        let mut triage_at_request = None;
-        let mut wake_authorized = None;
-        let mut request_event: Option<Event> = None;
-        let mut grant_issued_before_req = false;
-        let mut grant_revoked_before_req = false;
-        let mut grant_issued_before_wake = false;
-        let mut grant_revoked_before_wake = false;
-
-        for (step_idx, op) in order.iter().copied().enumerate() {
-            let step_ts = 10 * (step_idx as i64);
-            match op {
-                0 => {
-                    // Alice issues SeatGrant (grant note's Event::id IS grant_id)
-                    let mut ev = mk_event(
-                        next_seq,
-                        &orchard,
-                        Kind::Note,
-                        Address::Senator(SenatorName::new(alice.clone()).unwrap()),
-                        vec![],
-                        "grant seat access",
-                        step_ts,
-                    );
-                    ev.id = grant_id.clone();
-                    next_seq += 1;
-                    let grant = SeatGrant {
-                        committee: orchard.clone(),
-                        target_seat: target_agent.clone(),
-                        granted_by: alice.clone(),
-                        grantee: bob.clone(),
-                        include_their_agents: true,
-                        expires_at: Some(ev.ts + ChronoDuration::seconds(60)),
-                        note: Some("scoped delegation".into()),
-                    };
-                    ev.meta.insert(
-                        meta::SEAT_GRANT.into(),
-                        serde_json::to_value(grant).unwrap(),
-                    );
-                    fold.observe(&ev);
-                    if request_event.is_none() {
-                        grant_issued_before_req = true;
-                    }
-                    if wake_authorized.is_none() {
-                        grant_issued_before_wake = true;
-                    }
-                }
-                1 => {
-                    // Bob's agent posts Kind::Request -> target_agent
-                    let ev = mk_event(
-                        next_seq,
-                        &orchard,
-                        Kind::Request,
-                        Address::senator(&caller_agent),
-                        vec![Address::senator(&target_agent)],
-                        "run migration check",
-                        step_ts,
-                    );
-                    next_seq += 1;
-                    fold.observe(&ev);
-                    let verdict = deterministic_root_triage(
-                        &ev,
-                        &roster,
-                        &[],
-                        &fold,
-                        &seated,
-                        Locale::En,
-                        ev.ts,
-                    )
-                    .expect("request always gets deterministic triage");
-                    triage_at_request = Some(verdict);
-                    request_event = Some(ev);
-                }
-                2 => {
-                    // Alice revokes SeatGrant
-                    let mut ev = mk_event(
-                        next_seq,
-                        &orchard,
-                        Kind::Note,
-                        Address::Senator(SenatorName::new(alice.clone()).unwrap()),
-                        vec![],
-                        "revoke seat access",
-                        step_ts,
-                    );
-                    next_seq += 1;
-                    let revoke = SeatGrantRevocation {
-                        grant_id: grant_id.clone(),
-                        reason: Some("revoked".into()),
-                    };
-                    ev.meta.insert(
-                        meta::SEAT_GRANT_REVOKE.into(),
-                        serde_json::to_value(revoke).unwrap(),
-                    );
-                    fold.observe(&ev);
-                    if request_event.is_none() {
-                        grant_revoked_before_req = true;
-                    }
-                    if wake_authorized.is_none() {
-                        grant_revoked_before_wake = true;
-                    }
-                }
-                3 => {
-                    // Hibernation wake / handover time re-check at step_ts
-                    let now = Utc.timestamp_opt(1_750_000_000 + step_ts, 0).unwrap();
-                    let allowed = authorize_seat_grant_request(
-                        &orchard,
-                        &Kind::Request,
-                        &Address::senator(&caller_agent),
-                        None,
-                        None,
-                        &[Address::senator(&target_agent)],
-                        None,
-                        &fold,
-                        &roster,
-                        &seated,
-                        now,
-                    )
-                    .is_some();
-                    wake_authorized = Some(allowed);
-                }
-                _ => unreachable!(),
-            }
-        }
-
-        let triage = triage_at_request.unwrap();
-        let active_at_req = grant_issued_before_req && !grant_revoked_before_req;
-        if active_at_req {
-            assert_eq!(
-                triage.verdict,
-                TriageVerdict::Agent,
-                "order {order:?} should authorize active grant"
-            );
-            assert_eq!(triage.rule.as_deref(), Some(RULE_SEAT_GRANT));
-        } else {
-            assert_eq!(
-                triage.verdict,
-                TriageVerdict::NeedsHuman,
-                "order {order:?} must fail closed to NeedsHuman"
-            );
-            assert_eq!(triage.rule.as_deref(), Some(RULE_REQUEST));
-        }
-
-        let active_at_wake = grant_issued_before_wake && !grant_revoked_before_wake;
-        assert_eq!(
-            wake_authorized.unwrap(),
-            active_at_wake,
-            "order {order:?} wake re-check must reflect live revocation state"
-        );
-
-        // Post-expiry wake check (t + 120s) MUST always fail closed regardless of permutation!
-        let expired_now = Utc.timestamp_opt(1_750_000_120, 0).unwrap();
-        assert!(
-            authorize_seat_grant_request(
+    let principals = owners.map(|owner| Address::Senator(SenatorName::new(owner.clone()).unwrap()));
+    let senders = principals
+        .iter()
+        .enumerate()
+        .map(|(of, a)| (a.clone(), Some(of).filter(|of| *owners[*of] != service)))
+        .chain(agents.iter().map(|a| (Address::senator(a), None)));
+    for (from, person) in senders {
+        for (owner, agent) in agents.iter().enumerate() {
+            let asked = mk_event(
+                1,
                 &orchard,
-                &Kind::Request,
-                &Address::senator(&caller_agent),
-                None,
-                None,
-                &[Address::senator(&target_agent)],
-                None,
-                &fold,
+                Kind::Request,
+                from.clone(),
+                vec![Address::senator(agent)],
+                "deploy",
+                0,
+            );
+            let triage = deterministic_root_triage(
+                &asked,
                 &roster,
-                &seated,
-                expired_now,
+                &[],
+                &Default::default(),
+                &[],
+                Locale::En,
+                asked.ts,
             )
-            .is_none(),
-            "expired grant must never authorize delivery after wake in order {order:?}"
-        );
+            .expect("a request always gets a deterministic verdict");
+            let expected = if person == Some(owner) {
+                (TriageVerdict::Agent, RULE_OWN_AGENT)
+            } else {
+                (TriageVerdict::NeedsHuman, RULE_REQUEST)
+            };
+            assert_eq!(
+                (triage.verdict, triage.rule.as_deref().unwrap()),
+                expected,
+                "{from} -> {agent}"
+            );
+        }
     }
-
-    // Human own-agent invariant holds unconditionally.
-    let human_req = mk_event(
-        99,
-        &orchard,
-        Kind::Request,
-        Address::Senator(SenatorName::new(alice).unwrap()),
-        vec![Address::senator(&target_agent)],
-        "human owner request",
-        0,
-    );
-    let own_verdict = deterministic_root_triage(
-        &human_req,
-        &roster,
-        &[],
-        &SeatGrantFold::new(roster.human_people()),
-        &seated,
-        Locale::En,
-        human_req.ts,
-    )
-    .unwrap();
-    assert_eq!(own_verdict.verdict, TriageVerdict::Agent);
-    assert_eq!(own_verdict.rule.as_deref(), Some(RULE_OWN_AGENT));
 }
 
 #[test]

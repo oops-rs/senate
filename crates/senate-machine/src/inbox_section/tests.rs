@@ -320,22 +320,22 @@ fn a_revoked_or_expired_grant_is_never_shown_as_authorized_or_reauthorized_by_li
         Some(InboxSection::Authorization)
     );
 
-    // An expired seat grant: the request falls back to the request rule
-    // and the Speaker parks it on the seat's owner.
-    let expired = log.put(
+    // Another agent's request that nothing authorizes: the Speaker parks it
+    // on the seat's owner.
+    let waiting = log.put(
         log.event(Kind::Request, "senator::codex", "rotate the keys")
             .to(addr("senator::copilot")),
     );
-    assert_eq!(section(&log, expired, Seq::ZERO), None);
+    assert_eq!(section(&log, waiting, Seq::ZERO), None);
     log.status(
-        expired,
+        waiting,
         "speaker",
         escalate("alice", "A change request goes to the person first"),
     );
-    let t = log.thread(expired);
+    let t = log.thread(waiting);
     assert!(authorizable_request(&t, &alice()));
     assert_eq!(
-        section(&log, expired, Seq::ZERO),
+        section(&log, waiting, Seq::ZERO),
         Some(InboxSection::Authorization)
     );
 }

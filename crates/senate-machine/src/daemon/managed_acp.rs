@@ -435,9 +435,6 @@ pub(super) fn refusal(request: &Request) -> Option<IpcError> {
         | Request::Take { .. }
         | Request::RecordDecision { .. }
         | Request::Personal(_)
-        | Request::SeatGrant { .. }
-        | Request::SeatGrantRevoke { .. }
-        | Request::SeatGrants { .. }
         | Request::ChatSend { .. }
         | Request::SetCard { .. }
         | Request::RemoteControl { .. }

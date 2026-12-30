@@ -1032,21 +1032,6 @@ impl Shared {
             // The next fresh lookup sees the change directly.
             let _ = lock(&self.seat_revocations).send((event.committee.clone(), change));
         }
-        // A shared verdict can name several seats' grants. Only the
-        // authoritative per-seat delivery check can refuse this copy.
-        if let Some(revoke) = senate_core::SeatGrantRevocation::verified(event, &self.people()) {
-            let _ = lock(&self.seat_revocations).send((
-                event.committee.clone(),
-                batch::GrantChange::Revoked(revoke.grant_id),
-            ));
-            if self.store.waiting_for(agent)?.iter().any(|item| {
-                item.event.committee == event.committee
-                    && self.is_non_own_person_seat_request(&item.event)
-            }) {
-                self.batch_recheck_due(Instant::now());
-                changed = true;
-            }
-        }
         if let Some(root) = event.thread
             && (answered_for_me_in_takeover(event, agent)
                 || answered_for_me_by_a_secretary(event, agent, &self.companion_config.name))
@@ -1142,7 +1127,7 @@ impl Shared {
                         &event.committee,
                         event.seq,
                         false,
-                        "unverified_request",
+                        batch::UNVERIFIED_REQUEST,
                     )?;
                     return Ok(Route::Nowhere);
                 }
@@ -3014,11 +2999,12 @@ pub(super) mod tests {
 
     struct AuthMockState {
         preparation: Mutex<Option<Arc<Notify>>>,
-        permit_read: Mutex<Option<Arc<Notify>>>,
+        /// Withholds the answer on the permit of the event at this seq.
+        permit_read: Mutex<Option<(Seq, Arc<Notify>)>>,
         checking_proxy: Mutex<Option<Arc<Notify>>>,
         me: Mutex<serde_json::Value>,
-        delegation: Mutex<serde_json::Value>,
-        seat_grants: Mutex<serde_json::Value>,
+        /// The answer on the permit of the event at each seq.
+        permits: Mutex<BTreeMap<Seq, serde_json::Value>>,
         events: Mutex<Vec<Event>>,
     }
 
@@ -3037,12 +3023,7 @@ pub(super) mod tests {
                 "people": ["alice", "bob"],
                 "triaged": true,
             })),
-            delegation: Mutex::new(serde_json::Value::Null),
-            seat_grants: Mutex::new(serde_json::json!({
-                "committee": "project",
-                "head": 0,
-                "grants": [],
-            })),
+            permits: Mutex::new(BTreeMap::new()),
             events: Mutex::new(Vec::new()),
         });
         let codex = CodexAppServerAdapter {
@@ -3086,7 +3067,18 @@ pub(super) mod tests {
                         lock(&mock.me).to_string()
                     }
                     "/v1/committees/project/delegation" => {
-                        let snapshot = lock(&mock.delegation).to_string();
+                        let seq = request
+                            .url()
+                            .query_pairs()
+                            .find(|(k, _)| k == "seq")
+                            .and_then(|(_, v)| v.parse().ok())
+                            .map(Seq)
+                            .unwrap();
+                        let snapshot = lock(&mock.permits)
+                            .get(&seq)
+                            .cloned()
+                            .unwrap_or_default()
+                            .to_string();
                         if snapshot == "\"unsettled\"" {
                             let mut reply = axum::http::Response::new(
                                 r#"{"error":{"code":"unavailable","message":"unsettled"}}"#,
@@ -3094,13 +3086,12 @@ pub(super) mod tests {
                             *reply.status_mut() = axum::http::StatusCode::SERVICE_UNAVAILABLE;
                             return Ok(reply.into());
                         }
-                        let gate = lock(&mock.permit_read).take();
-                        if let Some(gate) = gate {
+                        let gate = lock(&mock.permit_read).take_if(|(at, _)| *at == seq);
+                        if let Some((_, gate)) = gate {
                             gate.notified().await;
                         }
                         snapshot
                     }
-                    "/v1/committees/project/seat-grants" => lock(&mock.seat_grants).to_string(),
                     "/v1/committees/project/events" => {
                         assert_eq!(
                             request.method(),
@@ -3273,8 +3264,9 @@ pub(super) mod tests {
                     let event = request.into_event(Seq(3), now);
                     let root = senate_core::delegation::grant_id(&event).unwrap();
                     shared.store.enqueue(&agent, &event)?;
-                    *lock(&mock.delegation) = serde_json::json!({"event_id":event.id,"grant_id":root,"seat":agent,
+                    let permit = serde_json::json!({"event_id":event.id,"grant_id":root,"seat":agent,
                         "owner":"alice","expires_at":if moment=="expired"{now}else{end}});
+                    lock(&mock.permits).insert(event.seq, permit);
                     let (session, _owner) = if moment == "after wake" {
                         // A live wake check cannot authorize later delivery.
                         let item = shared.store.item(&agent, &c, event.seq)?.unwrap();
@@ -3303,14 +3295,14 @@ pub(super) mod tests {
                         )
                     };
                     let revoke = || {
-                        *lock(&mock.delegation) = serde_json::Value::Null;
+                        lock(&mock.permits).remove(&event.seq);
                         shared.revoke_personal_roots(&c, std::slice::from_ref(&root));
                     };
                     if matches!(moment, "queued" | "after wake") {
                         revoke();
                     }
                     let gate = Arc::new(Notify::new());
-                    *lock(&mock.permit_read) = Some(gate.clone());
+                    *lock(&mock.permit_read) = Some((event.seq, gate.clone()));
                     let pass = async {
                         if hook {
                             shared
@@ -3336,7 +3328,9 @@ pub(super) mod tests {
                     match moment {
                         "permit read" => revoke(),
                         // Ablation / remote machine with a delayed log stream.
-                        "no local signal" => *lock(&mock.delegation) = serde_json::Value::Null,
+                        "no local signal" => {
+                            lock(&mock.permits).remove(&event.seq);
+                        }
                         "lag" => {
                             for _ in 0..=SEAT_REVOCATION_CAPACITY {
                                 shared.revoke_personal_roots(&c, &[EventId::new()]);
@@ -3416,12 +3410,11 @@ pub(super) mod tests {
         .into_event(Seq(3), now);
         shared.store.enqueue(&worker, &event)?;
         let item = shared.store.item(&worker, &project, event.seq)?.unwrap();
-        *lock(&mock.delegation) = serde_json::json!({"event_id":event.id,"grant_id":grant_id,"seat":worker,
+        let permit = serde_json::json!({"event_id":event.id,"grant_id":grant_id,"seat":worker,
             "owner":"alice","expires_at":now+chrono::Duration::hours(1)});
         // A dispatch that is not settled yet holds the request. Losing it
         // here would lose work the control plane is about to permit.
-        let permit = lock(&mock.delegation).clone();
-        *lock(&mock.delegation) = serde_json::json!("unsettled");
+        lock(&mock.permits).insert(event.seq, serde_json::json!("unsettled"));
         assert!(
             shared
                 .recheck_batches(vec![item.clone()])
@@ -3431,7 +3424,7 @@ pub(super) mod tests {
         );
         let held = shared.store.item(&worker, &project, event.seq)?.unwrap();
         assert_eq!(held.status, item.status);
-        *lock(&mock.delegation) = permit;
+        lock(&mock.permits).insert(event.seq, permit);
         // The stream can advance after a successful lookup, before the
         // synchronous handoff. A lookup alone cannot close this window.
         for change in [
@@ -3475,7 +3468,7 @@ pub(super) mod tests {
                 .claim(&shared, vec![item.key()], |keys| Ok(keys.to_vec()))?
                 .is_empty()
         );
-        *lock(&mock.delegation) = serde_json::Value::Null;
+        lock(&mock.permits).remove(&event.seq);
         assert!(shared.recheck_batches(vec![item]).await?.0.is_empty());
         assert_eq!(
             shared
@@ -3551,11 +3544,51 @@ pub(super) mod tests {
         Ok(())
     }
 
+    /// A command for `agent` under the thread at `parent`, and the permit the
+    /// server gives for it.
+    fn permitted(
+        mock: &AuthMockState,
+        project: &CommitteeId,
+        agent: &SenatorName,
+        (parent, seq): (Seq, Seq),
+        body: &str,
+    ) -> anyhow::Result<Event> {
+        let now = chrono::Utc::now();
+        let grant_id = EventId::new();
+        let auth = senate_core::ExecutionAuthPayload {
+            authorized_by: "alice".parse()?,
+            target_event_id: None,
+            note: None,
+            mode: senate_core::ExecutionAuthMode::Delegated {
+                parent,
+                grant_id: grant_id.clone(),
+                command_id: EventId::new(),
+                slot: 0,
+                worker: agent.clone(),
+            },
+        };
+        let event = NewEvent::new(
+            project.clone(),
+            Kind::Request,
+            Address::senator(&"lead".parse()?),
+            body,
+        )
+        .to(Address::senator(agent))
+        .with_meta(meta::EXECUTION_AUTH, auth.value())
+        .into_event(seq, now);
+        let permit = serde_json::json!({"event_id":event.id,"grant_id":grant_id,"seat":agent,
+            "owner":"alice","expires_at":now+chrono::Duration::hours(1)});
+        lock(&mock.permits).insert(seq, permit);
+        Ok(event)
+    }
+
+    /// The first request has passed its check; while a later item is still
+    /// checked, the thread the first one rests on is closed.
     #[tokio::test]
-    async fn seat_revocation_during_later_proxy_check_blocks_root_and_reply() -> anyhow::Result<()>
-    {
-        // An unrelated notice leaves the grant valid. Overflow must defer
-        // grant-backed work, then allow it on the next fresh check.
+    async fn a_change_during_a_later_items_check_blocks_a_request_and_its_reply()
+    -> anyhow::Result<()> {
+        // A change elsewhere leaves the permits valid. Overflow must defer
+        // what needs a permit, then allow it on the next fresh check.
         for (hook, related, overflow) in [
             (false, true, false),
             (true, true, false),
@@ -3577,187 +3610,88 @@ pub(super) mod tests {
                     .store
                     .upsert_session(&conference_session(home.path(), &agent, &project))?;
             let now = chrono::Utc::now();
-            let grant = senate_core::MatchedSeatGrant {
-                target_seat: agent.clone(),
-                grant_id: EventId::new(),
-                granted_by: "alice".parse()?,
-                grantee: "bob".parse()?,
-            };
-            *lock(&mock.seat_grants) = serde_json::json!({
-                "committee":project,"head":5,"grants":[{
-                    "grant_id":grant.grant_id,"seq":1,"issued_at":now,
-                    "grant":{"committee":project,"target_seat":agent,"granted_by":"alice",
-                             "grantee":"bob","include_their_agents":true}
-                }]
-            });
-            let caller = Address::senator(&"bob-agent".parse()?);
-            let root = NewEvent::new(project.clone(), Kind::Request, caller.clone(), "withdrawn")
-                .to(Address::senator(&agent))
-                .into_event(Seq(2), now);
-            let note = senate_core::triage_note_event(
-                &project,
-                root.seq,
-                &senate_core::seat_grant_triage(std::slice::from_ref(&grant), Locale::En),
-                None,
-                Locale::En,
+            let root = permitted(&mock, &project, &agent, (Seq(1), Seq(3)), "withdrawn")?;
+            let reply = NewEvent::new(
+                project.clone(),
+                Kind::Note,
+                root.from.clone(),
+                "also withdrawn",
             )
-            .into_event(Seq(3), now);
-            let reply = NewEvent::new(project.clone(), Kind::Note, caller, "also withdrawn")
-                .in_thread(root.seq)
-                .to(Address::senator(&agent))
-                .into_event(Seq(4), now);
-            let other = proxy_request(&mock, &project, &agent, Seq(5))?;
-            for e in [&root, &reply, &other] {
+            .in_thread(root.seq)
+            .to(Address::senator(&agent))
+            .into_event(Seq(4), now);
+            let other = permitted(&mock, &project, &agent, (Seq(2), Seq(5)), "other work")?;
+            let plain = NewEvent::new(
+                project.clone(),
+                Kind::Question,
+                shared.person(),
+                "a question of the owner",
+            )
+            .to(Address::senator(&agent))
+            .into_event(Seq(6), now);
+            for e in [&root, &reply, &other, &plain] {
                 shared.store.enqueue(&agent, e)?;
             }
-            shared.observe_task(&agent, &note)?;
-            lock(&mock.events).push(note);
-            if hook {
-                lock(&shared.triage_notes).clear();
-            }
             let gate = Arc::new(Notify::new());
-            *lock(&mock.checking_proxy) = Some(gate.clone());
+            *lock(&mock.permit_read) = Some((other.seq, gate.clone()));
             let pass = async {
                 if hook {
                     let (context, count) = shared
                         .hook_context(&session, HookEvent::UserPromptSubmit, false, None, None, 0)
                         .await
                         .unwrap();
-                    assert_eq!(count, 1);
+                    assert_eq!(count, 2);
                     let text = context.unwrap();
-                    assert!(text.contains("proxy-work") && !text.contains("withdrawn"));
+                    assert!(text.contains("other work") && !text.contains("withdrawn"));
                 } else {
                     shared.delivery_pass().await.unwrap();
                     assert_eq!(
                         seqs(&pushes),
-                        if related || overflow {
-                            vec![vec![5]]
+                        if related {
+                            vec![vec![5, 6]]
+                        } else if overflow {
+                            vec![vec![6]]
                         } else {
-                            vec![vec![2, 4, 5]]
+                            vec![vec![3, 4, 5, 6]]
                         }
                     );
                 }
             };
             tokio::pin!(pass);
             assert!(futures::poll!(&mut pass).is_pending());
-            assert!(lock(&mock.checking_proxy).is_none());
-            let revoke = NewEvent::new(project.clone(), Kind::Note, shared.person(), "withdraw")
+            assert!(lock(&mock.permit_read).is_none());
+            let closed = NewEvent::new(project.clone(), Kind::Status, shared.person(), "")
+                .in_thread(if related { Seq(1) } else { Seq(7) })
                 .with_meta(
-                    meta::SEAT_GRANT_REVOKE,
-                    senate_core::SeatGrantRevocation {
-                        grant_id: if related {
-                            grant.grant_id
-                        } else {
-                            EventId::new()
-                        },
-                        reason: None,
-                    }
-                    .value(),
+                    meta::STATUS,
+                    StatusPayload::new(StatusState::Archived).value(),
                 )
-                .into_event(Seq(6), now);
-            lock(&mock.seat_grants)["head"] = serde_json::json!(6);
+                .into_event(Seq(8), now);
             if related {
-                lock(&mock.seat_grants)["grants"][0]["revoked"] =
-                    serde_json::json!({"by":"alice","seq":6,"ts":now});
+                lock(&mock.permits).remove(&root.seq);
             }
-            shared.observe_task(&agent, &revoke)?;
+            shared.observe_task(&agent, &closed)?;
             if overflow {
                 for _ in 0..SEAT_REVOCATION_CAPACITY {
                     lock(&shared.seat_revocations)
-                        .send((project.clone(), batch::GrantChange::Revoked(EventId::new())))
+                        .send((project.clone(), batch::GrantChange::Parent(Seq(7))))
                         .unwrap();
                 }
             }
             gate.notify_one();
             pass.await;
             shared.delivery_pass().await?;
-            for e in [&root, &reply] {
+            for e in [&root, &reply, &other, &plain] {
                 assert_eq!(
                     shared.store.item(&agent, &project, e.seq)?.unwrap().status,
-                    if related {
+                    if related && e.seq < other.seq {
                         ItemStatus::Cancelled
                     } else {
                         ItemStatus::Delivered
-                    }
+                    },
+                    "hook={hook} related={related} overflow={overflow} {}",
+                    e.seq
                 );
-            }
-        }
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn multi_seat_revocation_only_refuses_the_affected_seat() -> anyhow::Result<()> {
-        let home = tempfile::tempdir()?;
-        let (shared, _, mock) = auth_recheck_fixture(home.path(), Timing::default());
-        let project: CommitteeId = "project".parse()?;
-        let now = chrono::Utc::now();
-        let seats: [SenatorName; 2] = ["worker".parse()?, "other".parse()?];
-        let grants = seats
-            .clone()
-            .map(|target_seat| senate_core::MatchedSeatGrant {
-                target_seat,
-                grant_id: EventId::new(),
-                granted_by: "alice".parse().unwrap(),
-                grantee: "bob".parse().unwrap(),
-            });
-        *lock(&mock.seat_grants) = serde_json::json!({
-            "committee":project,"head":20, "grants": grants.each_ref().map(|g| serde_json::json!({
-                "grant_id":g.grant_id, "seq":1, "issued_at":now,
-                "grant":{"committee":project,"target_seat":g.target_seat,"granted_by":"alice",
-                         "grantee":"bob","include_their_agents":true}
-            }))
-        });
-        lock(&mock.seat_grants)["grants"][0]["revoked"] =
-            serde_json::json!({"by":"alice","seq":20,"ts":now});
-        let revoke = NewEvent::new(project.clone(), Kind::Note, shared.person(), "revoke")
-            .with_meta(
-                meta::SEAT_GRANT_REVOKE,
-                senate_core::SeatGrantRevocation {
-                    grant_id: grants[0].grant_id.clone(),
-                    reason: None,
-                }
-                .value(),
-            )
-            .into_event(Seq(20), now);
-        let mut seq = 2;
-        for locale in Locale::ALL {
-            for cached in [true, false] {
-                let req = NewEvent::new(
-                    project.clone(),
-                    Kind::Request,
-                    Address::senator(&"bob-agent".parse()?),
-                    "work",
-                )
-                .to(Address::senator(&seats[0]))
-                .to(Address::senator(&seats[1]))
-                .into_event(Seq(seq), now);
-                let note = NewEvent::new(project.clone(), Kind::Note, Address::Speaker, "granted")
-                    .in_thread(req.seq)
-                    .with_meta(
-                        meta::TRIAGE,
-                        senate_core::seat_grant_triage(&grants, locale).value(),
-                    )
-                    .into_event(Seq(seq + 1), now);
-                lock(&mock.events).push(note.clone());
-                for seat in &seats {
-                    shared.store.enqueue(seat, &req)?;
-                    shared.observe_task(seat, &note)?;
-                    if !cached {
-                        lock(&shared.triage_notes).clear();
-                    }
-                    shared.observe_task(seat, &revoke)?;
-                }
-                let waiting = shared.store.waiting_on(&project)?;
-                let (kept, _) = shared.recheck_batches(waiting).await?;
-                assert_eq!(
-                    kept.iter().map(QueueItem::key).collect::<Vec<_>>(),
-                    vec![(seats[1].clone(), project.clone(), req.seq)],
-                    "{locale:?} cached={cached}"
-                );
-                shared
-                    .store
-                    .cancel(Some(&seats[1]), &project, req.seq, false, "test")?;
-                seq += 2;
             }
         }
         Ok(())
@@ -3864,13 +3798,14 @@ pub(super) mod tests {
         Ok(())
     }
 
+    /// Whatever an earlier version's verdict on it says, a request that
+    /// nothing authorizes is not handed over when the seat wakes.
     #[tokio::test]
-    async fn seat_grant_revoked_or_expired_while_hibernated_cancels_at_delivery()
-    -> anyhow::Result<()> {
+    async fn after_a_wake_only_the_owners_request_is_handed_over() -> anyhow::Result<()> {
         use crate::ipc::Hibernation::*;
 
         let home = tempfile::tempdir()?;
-        let (shared, pushes, mock) = auth_recheck_fixture(home.path(), Timing::default());
+        let (shared, pushes, _) = auth_recheck_fixture(home.path(), Timing::default());
         let agent: SenatorName = "worker".parse()?;
         let project: CommitteeId = "project".parse()?;
         let dirty = Notify::new();
@@ -3886,118 +3821,37 @@ pub(super) mod tests {
         let paused = shared.store.paused(&agent)?.unwrap();
         assert!(shared.store.transition_sleep(&paused, Some(Hibernated))?);
 
-        // While hibernated: collaborator bob sends two requests, both authorized by SeatGrant
-        // at intake time (TriageVerdict::Agent).
-        let bob = Address::senator(&"bob".parse::<SenatorName>()?);
-        let req_revoked = NewEvent::new(project.clone(), Kind::Request, bob.clone(), "do task 1")
-            .to(Address::senator(&agent))
-            .into_event(Seq(1), chrono::Utc::now());
-        let triage_1 = TriagePayload {
-            seat_grants: None,
-            verdict: TriageVerdict::Agent,
-            p_needs_human: 0.0,
-            p_agent: 1.0,
-            p_unsure: 0.0,
-            rule: Some(senate_core::RULE_SEAT_GRANT.into()),
-            reason: None,
+        // Meanwhile a person, an agent of theirs and the seat's owner each
+        // ask for work, and each request has a verdict that releases it.
+        let request = |seq, from| {
+            NewEvent::new(project.clone(), Kind::Request, from, "do it")
+                .to(Address::senator(&agent))
+                .into_event(Seq(seq), chrono::Utc::now())
         };
-        let triage_ev_1 = NewEvent::new(project.clone(), Kind::Note, Address::Speaker, "granted")
-            .in_thread(Seq(1))
-            .with_meta(meta::TRIAGE, triage_1.value())
-            .into_event(Seq(2), chrono::Utc::now());
-
-        let req_expired = NewEvent::new(project.clone(), Kind::Request, bob, "do task 2")
-            .to(Address::senator(&agent))
-            .into_event(Seq(3), chrono::Utc::now());
-        let triage_ev_2 = NewEvent::new(project.clone(), Kind::Note, Address::Speaker, "granted")
-            .in_thread(Seq(3))
-            .with_meta(meta::TRIAGE, triage_1.value())
-            .into_event(Seq(4), chrono::Utc::now());
-
-        // A request from the seat's human owner needs no SeatGrant.
-        let own_req = NewEvent::new(
-            project.clone(),
-            Kind::Request,
-            shared.person(),
-            "own-agent work",
-        )
-        .to(Address::senator(&agent))
-        .into_event(Seq(5), chrono::Utc::now());
-        let own_triage = TriagePayload {
-            seat_grants: None,
-            verdict: TriageVerdict::Agent,
-            p_needs_human: 0.0,
-            p_agent: 1.0,
-            p_unsure: 0.0,
-            rule: Some(senate_core::RULE_OWN_AGENT.into()),
-            reason: None,
-        };
-        let own_triage_ev = NewEvent::new(project.clone(), Kind::Note, Address::Speaker, "own")
-            .in_thread(Seq(5))
-            .with_meta(meta::TRIAGE, own_triage.value())
-            .into_event(Seq(6), chrono::Utc::now());
-
-        for ev in [
-            &req_revoked,
-            &triage_ev_1,
-            &req_expired,
-            &triage_ev_2,
-            &own_req,
-            &own_triage_ev,
+        let person = request(1, Address::senator(&"bob".parse::<SenatorName>()?));
+        let their_agent = request(3, Address::senator(&"bob-agent".parse::<SenatorName>()?));
+        let own = request(5, shared.person());
+        for (asked, rule) in [
+            (&person, "seat_grant"),
+            (&their_agent, "seat_grant"),
+            (&own, senate_core::RULE_OWN_AGENT),
         ] {
-            shared
-                .ingest_one(&agent, ev, &dirty)
-                .await
-                .map_err(intake_error)?;
+            let released = senate_core::triage_note_event(
+                &project,
+                asked.seq,
+                &senate_core::ruled_triage(TriageVerdict::Agent, rule, String::new()),
+                None,
+                Locale::En,
+            )
+            .into_event(Seq(asked.seq.0 + 1), chrono::Utc::now());
+            for event in [asked, &released] {
+                shared
+                    .ingest_one(&agent, event, &dirty)
+                    .await
+                    .map_err(intake_error)?;
+            }
         }
         assert!(seqs(&pushes).is_empty(), "hibernated seat receives no push");
-
-        // Before wake completes, bob's seat grants are revoked / expired on the server,
-        // and a SeatGrantRevocation note arrives on the stream.
-        let revoked_grant_id = EventId::new();
-        let revoke_note = NewEvent::new(
-            project.clone(),
-            Kind::Note,
-            Address::senator(&"alice".parse::<SenatorName>()?),
-            "revoke seat grant",
-        )
-        .with_meta(
-            meta::SEAT_GRANT_REVOKE,
-            senate_core::SeatGrantRevocation {
-                grant_id: revoked_grant_id,
-                reason: Some("done".into()),
-            }
-            .value(),
-        )
-        .into_event(Seq(7), chrono::Utc::now());
-        shared
-            .ingest_one(&agent, &revoke_note, &dirty)
-            .await
-            .map_err(intake_error)?;
-        assert!(shared.take_batch_recheck().is_some());
-
-        let past = chrono::Utc::now() - chrono::TimeDelta::minutes(5);
-        let issued_at = chrono::Utc::now() - chrono::TimeDelta::hours(1);
-        let page = senate_core::SeatGrantsPage {
-            committee: project.clone(),
-            head: Seq(8),
-            grants: vec![senate_core::SeatGrantRecord {
-                grant_id: EventId::new(),
-                seq: Seq(1),
-                issued_at,
-                grant: senate_core::SeatGrant {
-                    committee: project.clone(),
-                    target_seat: agent.clone(),
-                    granted_by: "alice".parse()?,
-                    grantee: "bob".parse()?,
-                    include_their_agents: false,
-                    expires_at: Some(past),
-                    note: None,
-                },
-                revoked: None,
-            }],
-        };
-        *lock(&mock.seat_grants) = serde_json::to_value(&page)?;
 
         // Wake the hibernated session and run delivery.
         let paused = shared.store.paused(&agent)?.unwrap();
@@ -4005,85 +3859,14 @@ pub(super) mod tests {
         let (_woken, _, _woken_owner) = hosted_session(home.path(), &shared, &agent, &project)?;
         shared.recover_hibernation()?;
         assert!(shared.store.paused(&agent)?.is_none());
-
         shared.delivery_pass().await?;
 
-        // Both collaborator requests were cancelled with seat_grant_revalidation_refused;
-        // only the own-agent request (Seq 5) was delivered!
         assert_eq!(seqs(&pushes), vec![vec![5]]);
-        for cancelled_ev in [&req_revoked, &req_expired] {
-            let deliveries = shared.store.local_deliveries(cancelled_ev)?;
+        for refused in [&person, &their_agent] {
+            let deliveries = shared.store.local_deliveries(refused)?;
             assert_eq!(deliveries.len(), 1);
             assert_eq!(deliveries[0].state, ItemStatus::Cancelled);
-            assert_eq!(
-                deliveries[0].via.as_deref(),
-                Some("seat_grant_revalidation_refused")
-            );
-        }
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn agent_seat_grant_reloads_speaker_evidence_after_cache_loss() -> anyhow::Result<()> {
-        let home = tempfile::tempdir()?;
-        let (shared, _, mock) = auth_recheck_fixture(home.path(), Timing::default());
-        let worker: SenatorName = "worker".parse()?;
-        let project = "project".parse::<CommitteeId>()?;
-        let now = chrono::Utc::now();
-        let grant = senate_core::MatchedSeatGrant {
-            grant_id: EventId::new(),
-            target_seat: worker.clone(),
-            granted_by: "alice".parse()?,
-            grantee: "bob".parse()?,
-        };
-        let triage = senate_core::seat_grant_triage(std::slice::from_ref(&grant), Locale::En);
-        let mut page = serde_json::json!({
-            "committee": project, "head": 10,
-            "grants": [{
-                "grant_id": grant.grant_id, "seq": 1, "issued_at": now,
-                "grant": {"committee": project, "target_seat": worker, "granted_by": "alice",
-                          "grantee": "bob", "include_their_agents": true}
-            }]
-        });
-        *lock(&mock.seat_grants) = page.clone();
-        for (seq, expected) in [(2, true), (4, false), (6, false)] {
-            let req = NewEvent::new(
-                project.clone(),
-                Kind::Request,
-                Address::senator(&"bob-agent".parse()?),
-                "agent work",
-            )
-            .to(Address::senator(&worker))
-            .into_event(Seq(seq), now);
-            shared.store.enqueue(&worker, &req)?;
-            shared
-                .store
-                .record_verdict(&project, req.seq, TriageVerdict::Agent)?;
-            let item = shared.store.item(&worker, &project, req.seq)?.unwrap();
-            // Only the first two roots have a Speaker verdict in the log.
-            if seq != 6 {
-                lock(&mock.events).push(
-                    NewEvent::new(project.clone(), Kind::Note, Address::Speaker, "grant")
-                        .in_thread(req.seq)
-                        .with_meta(meta::TRIAGE, triage.value())
-                        .into_event(Seq(seq + 1), now),
-                );
-            }
-            if seq == 4 {
-                // A different collaborator still has an active grant for the same seat.
-                let mut unrelated = page["grants"][0].clone();
-                unrelated["grant_id"] = serde_json::json!(EventId::new());
-                unrelated["grant"]["grantee"] = serde_json::json!("carol");
-                page["grants"][0]["revoked"] =
-                    serde_json::json!({"by":"alice", "seq": 9, "ts":now});
-                page["grants"].as_array_mut().unwrap().push(unrelated);
-                *lock(&mock.seat_grants) = page.clone();
-            }
-            assert_eq!(
-                shared.recheck_batches(vec![item]).await?.0.len(),
-                usize::from(expected),
-                "root {seq}"
-            );
+            assert_eq!(deliveries[0].via.as_deref(), Some("unverified_request"));
         }
         Ok(())
     }

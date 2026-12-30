@@ -5259,10 +5259,10 @@ mod tests {
         };
         let comm = committee();
 
-        // 1. SeatGrant note body: person -> display name, aliased UUID agent -> alias,
+        // 1. A note's body: person -> display name, aliased UUID agent -> alias,
         // unaliased owned UUID agent -> owner·runtime, backticks preserved verbatim.
         let note = format!(
-            "席位授权：允许 [senator::weidehong]（含其名下 agent）直接向 [senator::{CODEX_UUID}] 发起请求，\
+            "分工：允许 [senator::weidehong]（含其名下 agent）直接向 [senator::{CODEX_UUID}] 发起请求，\
              参考 [senator::{UNALIASED_UUID}]，原始 ID `[senator::{CODEX_UUID}]`：\n```\n[senator::{CODEX_UUID}]\n```"
         );
         let rendered = names.display(Some(&comm), &note);

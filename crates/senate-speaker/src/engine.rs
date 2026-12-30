@@ -4011,9 +4011,7 @@ impl Engine {
                     .iter()
                     .any(|a| self.roster.is_agent_address(a))
             {
-                let triage = self
-                    .relay_request_verdict(&committee, chat, &ordinary_relay.to)
-                    .await?;
+                let triage = self.relay_request_verdict(&committee, chat, &ordinary_relay.to);
                 ordinary_relay = ordinary_relay.with_meta(meta::TRIAGE, triage.value());
             }
             relays.push(ordinary_relay);

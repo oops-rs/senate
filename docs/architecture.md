@@ -460,15 +460,13 @@ question routing (`senate_core::triage`, [Built-in session decoupling](builtin-s
   dependency:
   1. `own_agent`: a human person (`PrincipalKind::Person`, never a `Team` or
      `Service`) addressing agents they own is released as `Agent`.
-  2. `seat_grant`: a root `request` covered for every recipient by `own_agent`
-     or an active, unexpired human `SeatGrant` on a seated agent is released as
-     `Agent`.
-  3. `request`: every remaining root `request` fails closed to `NeedsHuman` and
-     is parked on the seat's human owner (`Suspended`, `escalated_to`).
+  2. `request`: every remaining root `request` fails closed to `NeedsHuman` and
+     is parked on the seat's human owner (`Suspended`, `escalated_to`). Two
+     agents of one person are no exception.
   Receiving daemons (`senate-machine` and `senate-a2a`) re-verify
-  `ActionDispatch` expiry, `SeatGrant`, `SecretaryProxy`, and Speaker-desk
-  membership (`"desk-revoked"`) right before push or hook handover, including
-  after waking from hibernation.
+  `ActionDispatch` expiry, `SecretaryProxy`, and Speaker-desk membership
+  (`"desk-revoked"`) right before push or hook handover, including after
+  waking from hibernation, and drop a request that nothing authorizes.
 - **Optional semantic question triage (`Me.triaged`):** Cross-principal root
   `question`s require no execution authority. `GET /v1/me` reports dynamic
   `triaged` (`ServerHub::is_triaged`), walking `office.desk` in priority order

@@ -2055,7 +2055,8 @@ async fn the_asker_archives_its_own_thread_and_nothing_more() {
 
 #[tokio::test]
 async fn pending_acceptance_and_linked_downstream_mirror_lifecycle() {
-    use senate_core::{CommissionBucket, CommitteeId, RosterConfig};
+    use senate_core::api::ThreadOperation;
+    use senate_core::{CommissionBucket, CommitteeId, EventId, RosterConfig};
 
     let origin_c = CommitteeId::new("office").unwrap();
     let dst_c = CommitteeId::new("feishu-botd").unwrap();
@@ -2081,26 +2082,7 @@ async fn pending_acceptance_and_linked_downstream_mirror_lifecycle() {
     })
     .await;
 
-    // Alice is delegating to Bob's agent. Without Bob's grant the
-    // deterministic escalation correctly takes precedence over acceptance.
     beat(&server, BOB, "copilot", &dst_c).await;
-    let grant = senate_core::SeatGrant {
-        committee: dst_c.clone(),
-        target_seat: path("copilot"),
-        granted_by: name("bob"),
-        grantee: name("alice"),
-        include_their_agents: false,
-        expires_at: None,
-        note: None,
-    };
-    let granted = server
-        .post_event(
-            BOB,
-            &NewEvent::new(dst_c.clone(), Kind::Note, person_addr("bob"), "grant")
-                .with_meta(meta::SEAT_GRANT, grant.value()),
-        )
-        .await;
-    assert_eq!(granted.status(), StatusCode::OK);
 
     // 1. Downstream thread with awaiting_acceptance: true stays unsettled in PendingAcceptance.
     let dst_root = server
@@ -2120,6 +2102,19 @@ async fn pending_acceptance_and_linked_downstream_mirror_lifecycle() {
         .unwrap()
         .event
         .seq;
+    // Alice's request to Bob's agent waits for Bob, who approves it.
+    let approved = server
+        .post_event(
+            BOB,
+            &ThreadOperation::Authorize { refuse: false }.append_command(
+                dst_c.clone(),
+                person_addr("bob"),
+                dst_root,
+                EventId::new(),
+            ),
+        )
+        .await;
+    assert_eq!(approved.status(), StatusCode::OK);
     let ans = server
         .running
         .admin()

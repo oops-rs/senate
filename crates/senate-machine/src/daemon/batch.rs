@@ -16,11 +16,11 @@ pub(super) const BATCH_RECHECK: Duration = Duration::from_secs(5);
 
 /// The queue's reason for an approved action dispatch whose TTL expired before handover.
 pub(super) const ACTION_DISPATCH_EXPIRED: &str = "action_dispatch_expired";
-/// The queue's reason for a collaborator request whose seat grant expired or was revoked.
-/// A request put to a chair was accepted, refused or lapsed before the chair
-/// was told of it.
+/// The queue's reason for a request that nothing authorizes.
+pub(super) const UNVERIFIED_REQUEST: &str = "unverified_request";
+/// The queue's reason for a request put to a chair that was accepted, refused
+/// or lapsed before the chair was told of it.
 const HANDOFF_SETTLED: &str = "handoff_settled";
-pub(super) const SEAT_GRANT_REFUSED: &str = "seat_grant_revalidation_refused";
 /// The queue's reason for a secretary-proxy execution request whose proxy expired or was revoked.
 pub(super) const EXECUTION_PROXY_REVOKED: &str = "execution_proxy_revoked";
 
@@ -44,13 +44,21 @@ pub(super) enum GrantChange {
     Seats,
 }
 
-/// One bounded subscription per handover, only for grant-backed batches.
+/// What an item with a permit rests on.
+#[derive(Clone)]
+struct Basis {
+    /// The thread the permit comes from: one whose change ends it.
+    parent: Seq,
+    grant: EventId,
+    expires_at: Option<chrono::DateTime<chrono::Utc>>,
+}
+
+/// One bounded subscription per handover, only when an item needs a permit.
 /// A later item's network check can suspend after an earlier item passed.
 #[derive(Default)]
 pub(super) struct SeatChecks {
     changes: Option<broadcast::Receiver<(CommitteeId, GrantChange)>>,
-    parents: BTreeMap<ItemKey, Seq>,
-    grants: BTreeMap<ItemKey, (EventId, Option<chrono::DateTime<chrono::Utc>>)>,
+    permits: BTreeMap<ItemKey, Basis>,
 }
 
 impl SeatChecks {
@@ -64,31 +72,28 @@ impl SeatChecks {
             return claim(&keys);
         };
         let _guard = lock(&shared.seat_revocations);
-        let mut revoked = BTreeSet::new();
+        let mut seen = BTreeSet::new();
         let lagged = loop {
             match changes.try_recv() {
                 Ok(change) => {
-                    revoked.insert(change);
+                    seen.insert(change);
                 }
                 Err(broadcast::error::TryRecvError::Empty) => break false,
-                // On overflow recheck all grant-backed items. Other work can proceed.
+                // On overflow recheck every item with a permit. Other work
+                // can proceed.
                 Err(_) => break true,
             }
         };
         let now = chrono::Utc::now();
         let offered = keys.len();
         keys.retain(|key| {
-            self.grants.get(key).is_none_or(|(id, expiry)| {
+            self.permits.get(key).is_none_or(|basis| {
+                let changed = |change| seen.contains(&(key.1.clone(), change));
                 !lagged
-                    && expiry.is_none_or(|end| end > now)
-                    && (revoked.is_empty() || {
-                        let changed = |change| revoked.contains(&(key.1.clone(), change));
-                        !changed(GrantChange::Revoked(id.clone()))
-                            && self.parents.get(key).is_none_or(|parent| {
-                                !changed(GrantChange::Parent(*parent))
-                                    && !changed(GrantChange::Seats)
-                            })
-                    })
+                    && basis.expires_at.is_none_or(|end| end > now)
+                    && !changed(GrantChange::Revoked(basis.grant.clone()))
+                    && !changed(GrantChange::Parent(basis.parent))
+                    && !changed(GrantChange::Seats)
             })
         });
         if keys.len() != offered {
@@ -97,11 +102,10 @@ impl SeatChecks {
         // Commit provenance before the push, wake or hook can expose work.
         // A failed handover may leave a conservative restriction.
         for key in &keys {
-            if let Some(parent) = self.parents.get(key) {
-                let (grant, _) = &self.grants[key];
+            if let Some(basis) = self.permits.get(key) {
                 shared
                     .store
-                    .remember_handoff(&key.0, &key.1, *parent, grant)?;
+                    .remember_handoff(&key.0, &key.1, basis.parent, &basis.grant)?;
             }
         }
         claim(&keys)
@@ -147,7 +151,8 @@ impl Shared {
 
     /// Whether `event` is a root `Kind::Request` that has no separate
     /// server-verified execution envelope and was not written by this
-    /// machine's own human person. One the server put to a committee's chair
+    /// machine's own human person: nothing authorizes it, whatever an old
+    /// verdict on it says. One the server put to a committee's chair
     /// ([`senate_core::Handoff`]) is not such a request: it authorizes
     /// nothing, and the chair has to hear of it to accept or refuse.
     pub(super) fn is_non_own_person_seat_request(&self, event: &Event) -> bool {
@@ -162,9 +167,9 @@ impl Shared {
     }
 
     /// Keep of `items` only what may be handed over now: every item whose
-    /// delivery-time authorization check passes (action dispatch TTLs,
-    /// collaborator seat grants, and secretary execution proxies, including
-    /// after hibernation wake). Items refused or expired
+    /// delivery-time authorization check passes (permits, action dispatch
+    /// TTLs, and secretary execution proxies, including after hibernation
+    /// wake). Items refused or expired
     /// are cancelled; items the server could not check stay pending/held and
     /// are checked again within [`BATCH_RECHECK`].
     pub(super) async fn recheck_batches(
@@ -187,14 +192,14 @@ impl Shared {
             }
         }
         // A queued continuation cannot outrun its own waiting request.
-        if !held.is_empty() || !checks.grants.is_empty() {
+        if !held.is_empty() || !checks.permits.is_empty() {
             kept.retain(|item| {
                 let Some(seq) = item.event.thread else {
                     return true;
                 };
                 let root = (item.agent.clone(), item.event.committee.clone(), seq);
-                if let Some(grant) = checks.grants.get(&root).cloned() {
-                    checks.grants.insert(item.key(), grant);
+                if let Some(basis) = checks.permits.get(&root).cloned() {
+                    checks.permits.entry(item.key()).or_insert(basis);
                 }
                 !held.contains(&root)
             });
@@ -272,10 +277,14 @@ impl Shared {
                 Some(senate_core::ExecutionAuthMode::Delegated { parent, .. }) => parent,
                 _ => event.thread.unwrap_or(event.seq),
             };
-            checks.parents.insert(item.key(), parent);
-            checks
-                .grants
-                .insert(item.key(), (permit.grant_id, permit.expires_at));
+            checks.permits.insert(
+                item.key(),
+                Basis {
+                    parent,
+                    grant: permit.grant_id,
+                    expires_at: permit.expires_at,
+                },
+            );
             return Ok(Recheck::Deliver);
         }
 
@@ -286,70 +295,10 @@ impl Shared {
             return self.cancel_batch(item, ACTION_DISPATCH_EXPIRED, "action dispatch expired");
         }
 
-        // Sharing an owner does not let an agent act as that person, even
+        // b) Sharing an owner does not let an agent act as that person, even
         // if an old triage note says own_agent.
         if self.is_non_own_person_seat_request(event) {
-            // The persisted verdict outlives the bounded triage cache. Recover
-            // the Speaker note before fetching current grants after a restart.
-            let people = self.people();
-            let mut triage = lock(&self.triage_notes)
-                .get(&(event.committee.clone(), event.seq))
-                .cloned();
-            if triage.is_none()
-                && !people.is_person_address(event.on_behalf_of.as_ref().unwrap_or(&event.from))
-            {
-                triage = match self
-                    .find_thread_note(&event.committee, event.seq, |note| {
-                        if note.from == Address::Speaker {
-                            TriagePayload::of(note)
-                        } else {
-                            None
-                        }
-                    })
-                    .await
-                {
-                    Ok(note) => note,
-                    Err(error) => {
-                        tracing::warn!(committee = %event.committee, seq = %event.seq, %error, "could not reload seat grant triage before delivery");
-                        self.batch_recheck_due(Instant::now() + BATCH_RECHECK);
-                        return Ok(Recheck::Unchecked);
-                    }
-                };
-            }
-            checks
-                .changes
-                .get_or_insert_with(|| lock(&self.seat_revocations).subscribe());
-            let page = match self.api.seat_grants(&event.committee).await {
-                Ok(page) => page,
-                Err(error) => {
-                    tracing::warn!(
-                        committee = %event.committee,
-                        seq = %event.seq,
-                        %error,
-                        "could not re-check seat grants before delivery; item waits and is not delivered"
-                    );
-                    self.batch_recheck_due(Instant::now() + BATCH_RECHECK);
-                    return Ok(Recheck::Unchecked);
-                }
-            };
-            let Some(record) = page.delivery_grant(
-                event,
-                &item.agent,
-                &self.config.person,
-                &people,
-                triage.as_ref(),
-                chrono::Utc::now(),
-            ) else {
-                return self.cancel_batch(
-                    item,
-                    SEAT_GRANT_REFUSED,
-                    "seat grant expired or revoked before delivery",
-                );
-            };
-            checks.grants.insert(
-                item.key(),
-                (record.grant_id.clone(), record.grant.expires_at),
-            );
+            return self.cancel_batch(item, UNVERIFIED_REQUEST, "nothing authorizes this request");
         }
 
         // c) ExecutionAuthMode::SecretaryProxy revocation / expiry while waiting or hibernated.
@@ -475,7 +424,7 @@ impl Shared {
             Some(&item.agent),
             &event.committee,
             event.seq,
-            matches!(reason, SEAT_GRANT_REFUSED | "delegation_revoked"),
+            matches!(reason, UNVERIFIED_REQUEST | "delegation_revoked"),
             reason,
         )?;
         tracing::info!(

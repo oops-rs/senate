@@ -179,7 +179,6 @@ pub(crate) fn router(state: AppState) -> Router {
         )
         .route("/v1/committees/{committee}/threads", get(threads))
         .route("/v1/committees/{committee}/presence", get(presence))
-        .route("/v1/committees/{committee}/seat-grants", get(seat_grants))
         .route("/v1/committees/{committee}/delegation", get(delegation))
         .route(
             "/v1/committees/{committee}/checkpoints/latest",
@@ -442,18 +441,6 @@ async fn delegation(
             return Ok(Json(None));
         }
     }
-    Ok(Json(value))
-}
-
-/// `GET .../seat-grants`: folded seat grants on a committee.
-async fn seat_grants(
-    State(state): State<AppState>,
-    person: Person,
-    caller: CallerCommittee,
-    path: Result<Path<String>, PathRejection>,
-) -> Result<Json<sins::SeatGrantsPage>, ApiFailure> {
-    let value =
-        crate::ops::common::seat_grants(state.ops, person, caller.0, decode_path(path)).await?;
     Ok(Json(value))
 }
 

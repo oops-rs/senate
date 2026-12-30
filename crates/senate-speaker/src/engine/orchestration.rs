@@ -811,8 +811,8 @@ impl Engine {
                     .any(|a| self.roster.is_agent_address(a))
             {
                 // A later hop's request is the Brain's own words, never
-                // the person's: neither their own agent nor a seat grant
-                // releases it. A person approves it first.
+                // the person's, so owning the agent does not release it. A
+                // person approves it first.
                 let triage = super::tasks::ruled(
                     senate_core::TriageVerdict::NeedsHuman,
                     super::tasks::RULE_REQUEST,

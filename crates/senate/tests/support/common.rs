@@ -1243,26 +1243,6 @@ async fn brief(State(st): St, UrlPath(committee): UrlPath<String>, headers: Head
 
 /// `GET .../presence`: no live presence here, only each seat's duty
 /// folded from the committee's events.
-async fn seat_grants(
-    State(st): St,
-    UrlPath(committee): UrlPath<String>,
-    headers: HeaderMap,
-) -> Response {
-    if let Err(r) = auth(&st, &headers) {
-        return r;
-    }
-    let inner = st.inner.lock().unwrap();
-    let events = inner.events.get(&committee).cloned().unwrap_or_default();
-    let fold = senate_core::SeatGrantFold::fold(&events, inner.roster.people());
-    let id = CommitteeId::new(committee).unwrap();
-    Json(senate_core::SeatGrantsPage {
-        committee: id,
-        head: fold.head(),
-        grants: fold.records_with_roster(&inner.roster),
-    })
-    .into_response()
-}
-
 async fn presence(
     State(st): St,
     UrlPath(committee): UrlPath<String>,
@@ -1767,7 +1747,6 @@ impl FakeServer {
             .route("/v1/committees/{committee}/brief", get(brief))
             .route("/v1/committees/{committee}/memory", get(memory))
             .route("/v1/committees/{committee}/presence", get(presence))
-            .route("/v1/committees/{committee}/seat-grants", get(seat_grants))
             .route("/v1/committees/{committee}/threads", get(threads))
             .route(
                 "/v1/committees/{committee}/checkpoints/latest",

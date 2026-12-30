@@ -864,35 +864,6 @@ impl Shared {
                 id,
                 committee,
             } => wrap(on_heap(|| self.on_take(&session, thread, id, committee)).await),
-            Request::SeatGrant {
-                committee,
-                target_seat,
-                grantee,
-                include_their_agents,
-                expires_at,
-                note,
-                id,
-            } => {
-                let grant = senate_core::SeatGrant {
-                    committee,
-                    target_seat,
-                    granted_by: self.config.person.clone(),
-                    grantee,
-                    include_their_agents,
-                    expires_at,
-                    note,
-                };
-                wrap(on_heap(|| self.on_seat_grant(grant, id)).await)
-            }
-            Request::SeatGrantRevoke {
-                committee,
-                grant_id,
-                reason,
-                id,
-            } => wrap(on_heap(|| self.on_seat_grant_revoke(committee, grant_id, reason, id)).await),
-            Request::SeatGrants { committee } => {
-                wrap(on_heap(|| self.on_seat_grants(committee)).await)
-            }
             Request::RecordDecision {
                 committee,
                 thread,

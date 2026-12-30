@@ -45,8 +45,6 @@ mod node_cli;
 #[cfg(unix)]
 #[path = "cli_scene.rs"]
 mod cli_scene;
-#[path = "cli_seat.rs"]
-mod cli_seat;
 #[path = "cli_secretary.rs"]
 mod cli_secretary;
 #[path = "cli_terminal.rs"]
@@ -323,11 +321,6 @@ enum Cmd {
     Personal {
         #[command(subcommand)]
         action: cli_personal::PersonalCmd,
-    },
-    /// Grant, revoke or list collaborator access to your agent seats.
-    Seat {
-        #[command(subcommand)]
-        action: cli_seat::SeatCmd,
     },
     /// List this control plane and its compute nodes.
     ///
@@ -1032,7 +1025,6 @@ fn run(command: Cmd, output: Output) -> anyhow::Result<()> {
         Cmd::Appointment(args) => cli_appointment::run(args),
         Cmd::Desk(args) => cli_desk::run(args),
         Cmd::Personal { action } => cli_personal::run(action),
-        Cmd::Seat { action } => cli_seat::run(action),
         Cmd::Update(args) => cli_update::run(args, cli_locale()),
         Cmd::Setup {
             command: Some(command),
