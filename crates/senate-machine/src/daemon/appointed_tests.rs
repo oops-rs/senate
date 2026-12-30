@@ -1714,6 +1714,36 @@ async fn the_person_switches_the_command_chain() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// The answer to the switch may get lost, and what `/v1/me` says after it.
+/// Older clients stay out all the same, whether the machine hears of the chain
+/// later or the person switches it off first.
+#[tokio::test]
+async fn a_chain_whose_switch_was_not_answered_is_remembered() -> anyhow::Result<()> {
+    for heard in [true, false] {
+        let dir = tempfile::tempdir()?;
+        let (server, front) = rig(dir.path(), Arc::default()).await;
+        let shared = front.primary();
+        enable(&front).await;
+        // What the switch leaves behind when nothing answers it.
+        let gate = &shared.machines.require_chain;
+        gate.store(true, Ordering::SeqCst);
+        server.admin().unwrap().set_command_chain(true).await?;
+        assert_eq!(shared.store.reader_state()?.0, Reads::Appointed);
+        if heard {
+            shared.verified_me().await?;
+        } else {
+            let off = Request::Personal(ipc::PersonalRequest::DisableChain);
+            let reply = front.confirmed_chair_action(true, &off).await.unwrap();
+            assert!(reply.ok, "{:?}", reply.error);
+            assert!(!shared.command_chain());
+        }
+        assert_eq!(shared.store.reader_state()?.0, Reads::Chain);
+        assert!(front.refuses(Reads::Appointed).is_some());
+        server.shutdown().await?;
+    }
+    Ok(())
+}
+
 /// Nobody switches it without the person's confirmation, or where somebody else
 /// leads.
 #[tokio::test]

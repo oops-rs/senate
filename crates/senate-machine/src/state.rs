@@ -4337,6 +4337,9 @@ impl Store {
     /// Remember that every client of this Senate has to read `what` from now
     /// on, also after a restart and before the server answers.
     pub(crate) fn remember_reader(&self, what: crate::ipc::Reads) -> Result<(), StoreError> {
+        if self.reader_state()?.0 >= what {
+            return Ok(());
+        }
         let id = if what == crate::ipc::Reads::Chain {
             2
         } else {

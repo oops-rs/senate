@@ -2376,20 +2376,15 @@ impl Shared {
         confirmed: Option<senate_core::PrincipalKind>,
     ) {
         // For good: what was written while a switch was on stays in the log.
-        let machines = &self.machines;
-        for (on, required, reads) in [
-            (
-                me.appointed_authority,
-                &machines.require_appointed,
-                Reads::Appointed,
-            ),
-            (me.command_chain, &machines.require_chain, Reads::Chain),
-        ] {
-            if on
-                && !required.swap(true, Ordering::SeqCst)
-                && let Err(error) = self.store.remember_reader(reads)
-            {
-                tracing::error!(%error, ?reads, "could not remember what every client has to read");
+        let needs = Reads::said(false, me.appointed_authority, me.command_chain);
+        if needs >= Reads::Appointed {
+            let machines = &self.machines;
+            machines.require_appointed.store(true, Ordering::SeqCst);
+            if needs >= Reads::Chain {
+                machines.require_chain.store(true, Ordering::SeqCst);
+            }
+            if let Err(error) = self.store.remember_reader(needs) {
+                tracing::error!(%error, ?needs, "could not remember what every client has to read");
             }
         }
         self.note_seat_duty_policy(me.seat_duty_policy);

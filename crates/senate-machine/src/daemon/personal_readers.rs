@@ -365,6 +365,9 @@ impl Front {
                 gate.store(was, Ordering::SeqCst);
                 return Err(error);
             }
+        } else if shared.verified_me().await?.command_chain {
+            // What was written while it was on stays in the log.
+            shared.remember_reader(Reads::Chain)?;
         }
         if let Err(error) = desk.set_command_chain(on).await {
             // The switch may have been stored all the same.
