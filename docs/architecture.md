@@ -1060,6 +1060,7 @@ the public client and can opt into the HTTP adapter.
 | Roster source | `senate_core::Roster`, given to `Assembly::roster`; `Admin::set_principals` later | Which principals exist (people, teams, services) and their accounts on outside platforms. Default `[roster]`; agents are seated as they connect either way. |
 | Name resolution | `GET /v1/resolve` (`senate_core::api::Resolved`) | Whether a qualified name is in this Senate; a caller walks outward, nearest first. |
 | Child Senates | `PUT /v1/children/{name}` | A Senate below registering, authenticated as its Speaker. |
+| What waits | `POST /v1/committees/{committee}/pending` (`senate_core::api::PendingQuery`, `PendingPage`) | Everything that waits on a committee: for whom, why, since when and who asks. With `who`, what waits for one agent or person, also by an office they hold. |
 | Components | `senated::Component` (`component_fn`) | Anything else that runs on the Hub (an agent gateway's entry point, say), supervised with the Speaker. |
 | Assembly | `senated::Assembly` | The builder that takes all of the above and starts a daemon: at most one chat surface, any number of components. |
 | Machine | `senated::Machine` | A developer machine's daemon: its hosted Senates and its side of every Senate it serves. A layer embeds it to run that side within its own process. |

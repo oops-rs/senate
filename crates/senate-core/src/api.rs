@@ -83,6 +83,10 @@ pub fn latest_checkpoint_path(committee: &CommitteeId) -> String {
     format!("/v1/committees/{committee}/checkpoints/latest")
 }
 
+pub fn pending_path(committee: &CommitteeId) -> String {
+    format!("/v1/committees/{committee}/pending")
+}
+
 pub fn docket_path(committee: &CommitteeId) -> String {
     format!("/v1/committees/{committee}/docket")
 }

@@ -891,6 +891,19 @@ impl ApiClient {
         Ok(Some(checked(resp).await?.json().await?))
     }
 
+    /// `POST .../pending`: everything that waits on the committee, for whom and
+    /// why, or what waits for one agent or person.
+    pub async fn pending(
+        &self,
+        committee: &CommitteeId,
+        query: &api::PendingQuery,
+    ) -> Result<api::PendingPage, ApiClientError> {
+        let _permit = self.short_request().await;
+        let url = self.url(&api::pending_path(committee));
+        let resp = self.authed(self.http.post(url)).json(query).send().await?;
+        Ok(checked(resp).await?.json().await?)
+    }
+
     /// `GET .../docket`: what awaits the Speaker on the committee.
     pub async fn docket(
         &self,

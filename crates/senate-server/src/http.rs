@@ -176,6 +176,7 @@ pub(crate) fn router(state: AppState) -> Router {
             "/v1/committees/{committee}/handoffs/decide",
             post(decide_handoff),
         )
+        .route("/v1/committees/{committee}/pending", post(pending))
         .route("/v1/committees/{committee}/threads", get(threads))
         .route("/v1/committees/{committee}/presence", get(presence))
         .route("/v1/committees/{committee}/delegation", get(delegation))
@@ -804,6 +805,26 @@ async fn decide_handoff(
             root,
             chair,
         },
+    )
+    .await
+    .map(Json)
+    .map_err(Into::into)
+}
+
+/// Everything that waits on a committee, for whom and why.
+async fn pending(
+    State(state): State<AppState>,
+    person: Person,
+    caller: CallerCommittee,
+    path: Result<Path<String>, PathRejection>,
+    body: Result<Json<sins::api::PendingQuery>, JsonRejection>,
+) -> Result<Json<sins::api::PendingPage>, ApiFailure> {
+    let committee = committee_path(path)?;
+    procedure::invoke(
+        &state,
+        &person,
+        caller.0.as_ref(),
+        sins::engine::procedure::ReadPending(committee, json_body(body)?),
     )
     .await
     .map(Json)
