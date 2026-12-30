@@ -1271,56 +1271,25 @@ impl Inner {
                 Ok(Some(permit)) if permit.allows(event,self.senator(),&self.person,chrono::Utc::now()));
         }
         if let Some(auth) = auth {
-            // Agent-authored forwards may exercise only their own live proxy.
+            // An agent cannot authorize what it writes.
             if event.thread.is_none()
                 && event.from != Address::Speaker
                 && !self.people().is_person_address(&event.from)
-                && !matches!(&auth.mode, senate_core::ExecutionAuthMode::SecretaryProxy { secretary }
-                    if event.from.as_senator() == Some(secretary))
             {
                 return false;
             }
-            if let senate_core::ExecutionAuthMode::SecretaryProxy { ref secretary } = auth.mode {
-                let active = match self.api.me().await {
-                    Ok(me) => me.office.as_ref().is_some_and(|o| {
-                        o.has_active_execution_proxy(secretary, chrono::Utc::now())
-                    }),
-                    Err(error) => {
-                        tracing::warn!(
-                            committee = %event.committee,
-                            seq = %event.seq,
-                            "could not refresh /v1/me for secretary proxy recheck; skipping execution: {error:#}"
-                        );
-                        return false;
-                    }
-                };
-                if !active {
-                    let root = event.thread.unwrap_or(event.seq);
-                    let has_direct_grant = self
-                        .api
-                        .thread(&event.committee, root)
-                        .await
-                        .ok()
-                        .is_some_and(|events| {
-                            events.iter().any(|e| {
-                                e.thread == Some(root)
-                                    && senate_core::ExecutionAuthPayload::grant_of(e).is_some_and(
-                                        |g| {
-                                            matches!(g.mode, senate_core::ExecutionAuthMode::Direct)
-                                        },
-                                    )
-                            })
-                        });
-                    if !has_direct_grant {
-                        tracing::info!(
-                            committee = %event.committee,
-                            seq = %event.seq,
-                            %secretary,
-                            "secretary execution proxy revoked or expired before turn; skipped"
-                        );
-                        return false;
-                    }
-                }
+            // No secretary holds an execution proxy any more. What one
+            // authorized before and never ran starts nothing.
+            if matches!(
+                auth.mode,
+                senate_core::ExecutionAuthMode::SecretaryProxy { .. }
+            ) {
+                tracing::info!(
+                    committee = %event.committee,
+                    seq = %event.seq,
+                    "an execution proxy authorizes nothing any more; skipped"
+                );
+                return false;
             }
             return true;
         }
@@ -1814,8 +1783,6 @@ mod tests {
 
     struct MockSenate {
         me: Mutex<senate_core::api::Me>,
-        fail_me: Mutex<bool>,
-        checked_me: tokio::sync::Notify,
         processing: Mutex<Option<mpsc::UnboundedSender<Seq>>>,
         resume: tokio::sync::Notify,
         events: Mutex<Vec<Event>>,
@@ -1839,8 +1806,6 @@ mod tests {
             (
                 Arc::new(Self {
                     me: Mutex::new(me),
-                    fail_me: Mutex::new(false),
-                    checked_me: tokio::sync::Notify::new(),
                     processing: Mutex::new(None),
                     resume: tokio::sync::Notify::new(),
                     events: Mutex::new(Vec::new()),
@@ -1857,8 +1822,6 @@ mod tests {
     #[async_trait::async_trait]
     impl SenateApi for MockSenate {
         async fn me(&self) -> anyhow::Result<senate_core::api::Me> {
-            self.checked_me.notify_one();
-            anyhow::ensure!(!*lock(&self.fail_me), "office unavailable");
             Ok(lock(&self.me).clone())
         }
 
@@ -2306,7 +2269,8 @@ mod tests {
         assert!(held.contains_key(&Seq(1)));
     }
 
-    fn delivery_events(committee: &CommitteeId, seat_name: &SenatorName) -> [Event; 5] {
+    /// A chair's work for the seat, and a question that comes after it.
+    fn delivery_events(committee: &CommitteeId, seat_name: &SenatorName) -> [Event; 2] {
         let command = NewEvent::new(
             committee.clone(),
             Kind::Request,
@@ -2316,68 +2280,15 @@ mod tests {
         .to(Address::senator(seat_name))
         .into_event(Seq(2), chrono::Utc::now());
 
-        let proxy_auth = senate_core::ExecutionAuthPayload {
-            authorized_by: "alice".parse().unwrap(),
-            mode: senate_core::ExecutionAuthMode::SecretaryProxy {
-                secretary: "desk-sec".parse().unwrap(),
-            },
-            note: None,
-            target_event_id: None,
-        };
-        let proxy_req = NewEvent::new(
-            committee.clone(),
-            Kind::Request,
-            Address::Speaker,
-            "proxy-work",
-        )
-        .to(Address::senator(seat_name))
-        .with_meta(meta::EXECUTION_AUTH, proxy_auth.value())
-        .into_event(Seq(4), chrono::Utc::now());
-
-        let root = NewEvent::new(
-            committee.clone(),
-            Kind::Request,
-            Address::Speaker,
-            "forwarded",
-        )
-        .to(Address::senator(seat_name))
-        .into_event(Seq(5), chrono::Utc::now());
-        let grant = senate_core::ExecutionAuthPayload {
-            target_event_id: Some(root.id.clone()),
-            ..proxy_auth
-        };
-        let note = NewEvent::new(
-            committee.clone(),
-            Kind::Note,
-            Address::Speaker,
-            "proxy-grant",
-        )
-        .in_thread(root.seq)
-        .to(Address::senator(seat_name))
-        .with_meta(meta::EXECUTION_AUTH, grant.value())
-        .into_event(Seq(6), chrono::Utc::now());
         let marker = NewEvent::new(
             committee.clone(),
             Kind::Question,
             Address::senator(&"bob".parse().unwrap()),
-            "after-revocations",
+            "a-later-question",
         )
         .to(Address::senator(seat_name))
         .into_event(Seq(7), chrono::Utc::now());
-        [command, proxy_req, root, note, marker]
-    }
-
-    fn grant_proxy(api: &MockSenate) {
-        lock(&api.me).office = Some(senate_core::Office {
-            speaker: senate_core::SenatorId::here("alice".parse().unwrap()),
-            kind: senate_core::SenatorKind::Person,
-            desk: vec!["desk-sec".parse().unwrap()],
-            execution_proxies: vec![senate_core::ExecutionProxyGrant {
-                secretary: "desk-sec".parse().unwrap(),
-                expires_at: None,
-            }],
-            built_in: None,
-        });
+        [command, marker]
     }
 
     #[derive(Clone, Copy)]
@@ -2392,8 +2303,6 @@ mod tests {
     enum Delivery {
         Personal,
         Delegated,
-        ProxyRoot,
-        ProxyFollowUp,
     }
 
     #[tokio::test]
@@ -2408,16 +2317,6 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn proxy_root_during_processing_status() {
-        check_status_race(Delivery::ProxyRoot).await;
-    }
-
-    #[tokio::test]
-    async fn proxy_follow_up_during_processing_status() {
-        check_status_race(Delivery::ProxyFollowUp).await;
-    }
-
     async fn check_status_race(case: Delivery) {
         for moment in [Moment::Live, Moment::Processing] {
             tokio::time::timeout(Duration::from_secs(2), run_status_race(case, moment))
@@ -2430,7 +2329,6 @@ mod tests {
         let committee: CommitteeId = "refund-v2".parse().unwrap();
         let seat: SenatorName = "a2a-runner".parse().unwrap();
         let (api, tx) = MockSenate::new(false);
-        grant_proxy(&api);
         let (statuses, mut entered) = mpsc::unbounded_channel();
         *lock(&api.processing) = Some(statuses);
         let agent = Arc::new(RecordingAgent {
@@ -2443,7 +2341,7 @@ mod tests {
         let handle = tokio::spawn(
             A2aSenator::with_text_agent(api.clone(), agent.clone(), config).run(shutdown.clone()),
         );
-        let [command, proxy, prior, note, marker] = delivery_events(&committee, &seat);
+        let [command, marker] = delivery_events(&committee, &seat);
         let send = |event| tx.send(StreamItem::Event(Box::new(event))).unwrap();
         let event = match case {
             Delivery::Personal | Delivery::Delegated => {
@@ -2488,11 +2386,6 @@ mod tests {
                 );
                 event
             }
-            Delivery::ProxyRoot => proxy,
-            Delivery::ProxyFollowUp => {
-                lock(&api.events).push(prior);
-                note
-            }
         };
         let root = event.thread.unwrap_or(event.seq);
         let expected = event.body.clone();
@@ -2512,16 +2405,7 @@ mod tests {
                 *lock(&api.delegation) = None;
             }
             if matches!(moment, Moment::Processing) {
-                if matches!(case, Delivery::Personal | Delivery::Delegated) {
-                    *lock(&api.delegation) = None;
-                } else {
-                    lock(&api.me)
-                        .office
-                        .as_mut()
-                        .unwrap()
-                        .execution_proxies
-                        .clear();
-                }
+                *lock(&api.delegation) = None;
             }
             api.resume.notify_one();
         }
@@ -2550,93 +2434,67 @@ mod tests {
         }
     }
 
+    /// Old logs hold such work, and it may still wait to be delivered.
     #[tokio::test]
-    async fn delivery_rechecks_a_secretary_proxy_before_the_turn() {
-        check_revoked_delivery(false).await;
-    }
-
-    #[tokio::test]
-    async fn unavailable_office_cannot_reuse_cached_proxy() {
-        check_revoked_delivery(true).await;
-    }
-
-    async fn check_revoked_delivery(fail_me: bool) {
+    async fn what_an_execution_proxy_authorized_starts_no_turn() {
         let committee: CommitteeId = "refund-v2".parse().unwrap();
-        let seat_name: SenatorName = "a2a-runner".parse().unwrap();
+        let seat: SenatorName = "a2a-runner".parse().unwrap();
         let (api, tx) = MockSenate::new(false);
-        grant_proxy(&api);
-
-        let entered = Arc::new(tokio::sync::Notify::new());
-        let release = Arc::new(tokio::sync::Notify::new());
         let agent = Arc::new(RecordingAgent {
             prompts: Mutex::new(Vec::new()),
-            gate: Some((entered.clone(), release.clone())),
+            gate: None,
         });
-        let mut config = SeatConfig::new(seat_name.clone(), vec![committee.clone()]);
+        let mut config = SeatConfig::new(seat.clone(), vec![committee.clone()]);
         config.max_concurrent_turns = 1;
         let shutdown = CancellationToken::new();
         let handle = tokio::spawn(
             A2aSenator::with_text_agent(api.clone(), agent.clone(), config).run(shutdown.clone()),
         );
 
-        // Hold turn slot 1 busy.
-        let blocker = NewEvent::new(
+        let forwarded = |seq: u64, body: &str| {
+            NewEvent::new(committee.clone(), Kind::Request, Address::Speaker, body)
+                .to(Address::senator(&seat))
+                .into_event(Seq(seq), chrono::Utc::now())
+        };
+        let mut auth = senate_core::ExecutionAuthPayload {
+            authorized_by: "alice".parse().unwrap(),
+            mode: senate_core::ExecutionAuthMode::SecretaryProxy {
+                secretary: "desk-sec".parse().unwrap(),
+            },
+            note: None,
+            target_event_id: None,
+        };
+        let mut request = forwarded(3, "authorized with the request");
+        request
+            .meta
+            .insert(meta::EXECUTION_AUTH.into(), auth.value());
+        // The other way it was written: a note in the request's thread.
+        let earlier = forwarded(4, "authorized later");
+        auth.target_event_id = Some(earlier.id.clone());
+        let note = NewEvent::new(
             committee.clone(),
-            Kind::Question,
-            Address::senator(&"bob".parse().unwrap()),
-            "busy-turn",
+            Kind::Note,
+            Address::Speaker,
+            "authorized",
         )
-        .to(Address::senator(&seat_name))
-        .into_event(Seq(1), chrono::Utc::now());
-        tx.send(StreamItem::Event(Box::new(blocker))).unwrap();
-        tokio::time::timeout(Duration::from_secs(2), entered.notified())
-            .await
-            .unwrap();
+        .in_thread(earlier.seq)
+        .to(Address::senator(&seat))
+        .with_meta(meta::EXECUTION_AUTH, auth.value())
+        .into_event(Seq(5), chrono::Utc::now());
+        lock(&api.events).push(earlier);
+        let [_, marker] = delivery_events(&committee, &seat);
+        for event in [request, note, marker] {
+            tx.send(StreamItem::Event(Box::new(event))).unwrap();
+        }
 
-        api.checked_me.notified().await; // Consume the initial /me lookup.
-        // Enqueue a request forwarded under a SecretaryProxy (revoked before the turn).
-        let [_, proxy, root, note, marker] = delivery_events(&committee, &seat_name);
-        tx.send(StreamItem::Event(Box::new(proxy))).unwrap();
-
-        lock(&api.me)
-            .office
-            .as_mut()
-            .unwrap()
-            .execution_proxies
-            .clear();
-        *lock(&api.fail_me) = fail_me;
-        release.notify_one();
-        tokio::time::timeout(Duration::from_secs(2), api.checked_me.notified())
-            .await
-            .unwrap();
-
-        // Recover a pre-restart thread. A follow-up execution grant is
-        // another point of action, even though it arrives as a note.
-        lock(&api.events).push(root);
-        tx.send(StreamItem::Event(Box::new(note))).unwrap();
-        tokio::time::timeout(Duration::from_secs(2), api.checked_me.notified())
-            .await
-            .unwrap();
-
-        tx.send(StreamItem::Event(Box::new(marker))).unwrap();
-
+        // One turn at a time, in order: the question comes last.
         let deadline = Instant::now() + Duration::from_secs(2);
-        loop {
-            if lock(&agent.prompts)
-                .iter()
-                .any(|p| p == "after-revocations")
-            {
-                break;
-            }
-            assert!(Instant::now() < deadline, "timed out waiting for marker");
+        while lock(&agent.prompts).is_empty() {
+            assert!(Instant::now() < deadline, "no turn at all");
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        assert_eq!(
-            *lock(&agent.prompts),
-            vec!["busy-turn".to_owned(), "after-revocations".to_owned()]
-        );
-
         shutdown.cancel();
         handle.await.unwrap().unwrap();
+        assert_eq!(*lock(&agent.prompts), ["a-later-question"]);
     }
 }

@@ -13,8 +13,8 @@
 //!   ([`ExecutionAuthPayload::grant_of`]) pushed to the original assignees.
 //!
 //! What the person confirms is a [`PersonAuthPlan`]: it is shown to them and
-//! checked again, unchanged, before anything is posted. Nothing here grants a
-//! proxy or keeps any authority past the one act.
+//! checked again, unchanged, before anything is posted. No authority remains
+//! after the one act.
 use super::desk_decision::actor;
 use super::*;
 use crate::ipc::{Authorized, DeskOutcome, Forwarded};

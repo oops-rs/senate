@@ -3001,7 +3001,6 @@ pub(super) mod tests {
         preparation: Mutex<Option<Arc<Notify>>>,
         /// Withholds the answer on the permit of the event at this seq.
         permit_read: Mutex<Option<(Seq, Arc<Notify>)>>,
-        checking_proxy: Mutex<Option<Arc<Notify>>>,
         me: Mutex<serde_json::Value>,
         /// The answer on the permit of the event at each seq.
         permits: Mutex<BTreeMap<Seq, serde_json::Value>>,
@@ -3015,7 +3014,6 @@ pub(super) mod tests {
         let state = Arc::new(AuthMockState {
             preparation: Mutex::new(None),
             permit_read: Mutex::new(None),
-            checking_proxy: Mutex::new(None),
             me: Mutex::new(serde_json::json!({
                 "person": "alice",
                 "senate": "acme",
@@ -3059,13 +3057,7 @@ pub(super) mod tests {
                         r#"{"committee":"project","chair":"lead"}"#.to_owned()
                     }
                     "/v1/committee-aliases" => "{}".to_owned(),
-                    "/v1/me" => {
-                        let gate = lock(&mock.checking_proxy).take();
-                        if let Some(gate) = gate {
-                            gate.notified().await;
-                        }
-                        lock(&mock.me).to_string()
-                    }
+                    "/v1/me" => lock(&mock.me).to_string(),
                     "/v1/committees/project/delegation" => {
                         let seq = request
                             .url()
@@ -3481,37 +3473,9 @@ pub(super) mod tests {
         Ok(())
     }
 
-    fn proxy_request(
-        mock: &AuthMockState,
-        project: &CommitteeId,
-        agent: &SenatorName,
-        seq: Seq,
-    ) -> anyhow::Result<Event> {
-        lock(&mock.me)["office"] = serde_json::json!({
-            "speaker":"senator::alice", "kind":"person", "desk":["desk-sec"],
-            "execution_proxies":[{"secretary":"desk-sec"}]
-        });
-        let auth = senate_core::ExecutionAuthPayload {
-            authorized_by: "alice".parse()?,
-            mode: senate_core::ExecutionAuthMode::SecretaryProxy {
-                secretary: "desk-sec".parse()?,
-            },
-            note: None,
-            target_event_id: None,
-        };
-        Ok(NewEvent::new(
-            project.clone(),
-            Kind::Request,
-            Address::Speaker,
-            "proxy-work",
-        )
-        .to(Address::senator(agent))
-        .with_meta(meta::EXECUTION_AUTH, auth.value())
-        .into_event(seq, chrono::Utc::now()))
-    }
-
     #[tokio::test]
-    async fn proxy_revoked_during_hook_agenda_never_reaches_context() -> anyhow::Result<()> {
+    async fn a_permit_that_ends_while_a_hook_is_prepared_reaches_no_context() -> anyhow::Result<()>
+    {
         let home = tempfile::tempdir()?;
         let (shared, _, mock) = auth_recheck_fixture(home.path(), Timing::default());
         let agent = "worker".parse()?;
@@ -3520,7 +3484,7 @@ pub(super) mod tests {
             shared
                 .store
                 .upsert_session(&conference_session(home.path(), &agent, &project))?;
-        let req = proxy_request(&mock, &project, &agent, Seq(1))?;
+        let req = permitted(&mock, &project, &agent, (Seq(1), Seq(3)), "chairs-work")?;
         shared.store.enqueue(&agent, &req)?;
         let gate = Arc::new(Notify::new());
         *lock(&mock.preparation) = Some(gate.clone());
@@ -3528,11 +3492,11 @@ pub(super) mod tests {
         tokio::pin!(hook);
         assert!(futures::poll!(&mut hook).is_pending());
         assert!(lock(&mock.preparation).is_none());
-        lock(&mock.me)["office"]["execution_proxies"] = serde_json::json!([]);
+        lock(&mock.permits).clear();
         gate.notify_one();
         let (text, delivered) = hook.await.unwrap();
         assert_eq!(delivered, 0);
-        assert!(!text.unwrap_or_default().contains("proxy-work"));
+        assert!(!text.unwrap_or_default().contains("chairs-work"));
         assert_eq!(
             shared
                 .store
@@ -3871,11 +3835,11 @@ pub(super) mod tests {
         Ok(())
     }
 
+    /// Old logs hold such work, and it may still wait in the queue.
     #[tokio::test]
-    async fn secretary_proxy_revoked_cancels_at_delivery_unless_direct_grant_posted()
-    -> anyhow::Result<()> {
+    async fn what_an_execution_proxy_authorized_is_not_handed_over() -> anyhow::Result<()> {
         let home = tempfile::tempdir()?;
-        let (shared, pushes, mock) = auth_recheck_fixture(home.path(), Timing::default());
+        let (shared, pushes, _mock) = auth_recheck_fixture(home.path(), Timing::default());
         let agent: SenatorName = "worker".parse()?;
         let project: CommitteeId = "project".parse()?;
         let (_s, _, _owner) = hosted_session(home.path(), &shared, &agent, &project)?;
@@ -3883,8 +3847,16 @@ pub(super) mod tests {
             .store
             .seed_cursor(&agent, &project, Seq::ZERO, Seq::ZERO)?;
         let dirty = Notify::new();
-
-        let proxy_auth = senate_core::ExecutionAuthPayload {
+        let origin = senate_core::Origin {
+            locator: "other::senator::bob".parse()?,
+            thread: Seq(1),
+        };
+        let forwarded = |body: &str| {
+            NewEvent::new(project.clone(), Kind::Request, Address::Speaker, body)
+                .to(Address::senator(&agent))
+                .with_meta(meta::ORIGIN, origin.value())
+        };
+        let mut auth = senate_core::ExecutionAuthPayload {
             authorized_by: "alice".parse()?,
             mode: senate_core::ExecutionAuthMode::SecretaryProxy {
                 secretary: "desk-sec".parse()?,
@@ -3892,65 +3864,30 @@ pub(super) mod tests {
             note: None,
             target_event_id: None,
         };
-        let origin = senate_core::Origin {
-            locator: "other::senator::bob".parse()?,
-            thread: Seq(1),
-        };
-        let req1 = NewEvent::new(project.clone(), Kind::Request, Address::Speaker, "proxy 1")
-            .to(Address::senator(&agent))
-            .with_meta(meta::ORIGIN, origin.value())
-            .with_meta(meta::EXECUTION_AUTH, proxy_auth.value())
+        let request = forwarded("authorized with the request")
+            .with_meta(meta::EXECUTION_AUTH, auth.value())
             .into_event(Seq(1), chrono::Utc::now());
-        shared
-            .ingest_one(&agent, &req1, &dirty)
-            .await
-            .map_err(intake_error)?;
-
-        // Speaker revokes desk-sec's execution proxy before delivery_pass runs.
-        *lock(&mock.me) = serde_json::json!({
-            "person": "alice",
-            "senate": "acme",
-            "epoch": "ep-1",
-            "people": ["alice", "bob"],
-            "triaged": true,
-            "office": {
-                "speaker": "senator::alice",
-                "kind": "person",
-                "desk": ["desk-sec"],
-                "execution_proxies": [],
-            }
-        });
+        // The other way it was written: a note in the request's thread.
+        let earlier = forwarded("authorized later").into_event(Seq(2), chrono::Utc::now());
+        auth.target_event_id = Some(earlier.id.clone());
+        let note = NewEvent::new(project.clone(), Kind::Note, Address::Speaker, "authorized")
+            .to(Address::senator(&agent))
+            .in_thread(earlier.seq)
+            .with_meta(meta::EXECUTION_AUTH, auth.value())
+            .into_event(Seq(3), chrono::Utc::now());
+        for event in [&request, &note] {
+            shared
+                .ingest_one(&agent, event, &dirty)
+                .await
+                .map_err(intake_error)?;
+        }
         shared.delivery_pass().await?;
         assert!(seqs(&pushes).is_empty());
-        let d1 = shared.store.local_deliveries(&req1)?;
-        assert_eq!(d1[0].state, ItemStatus::Cancelled);
-        assert_eq!(d1[0].via.as_deref(), Some("execution_proxy_revoked"));
-
-        // A second proxy-forwarded request where the person posted a follow-up Direct grant
-        // in the thread still delivers even after the secretary proxy is revoked.
-        let req2 = NewEvent::new(project.clone(), Kind::Request, Address::Speaker, "proxy 2")
-            .to(Address::senator(&agent))
-            .with_meta(meta::ORIGIN, origin.value())
-            .with_meta(meta::EXECUTION_AUTH, proxy_auth.value())
-            .into_event(Seq(2), chrono::Utc::now());
-        let direct_grant = senate_core::ExecutionAuthPayload {
-            authorized_by: "alice".parse()?,
-            mode: senate_core::ExecutionAuthMode::Direct,
-            note: None,
-            target_event_id: Some(req2.id.clone()),
-        };
-        let grant_note = NewEvent::new(project.clone(), Kind::Note, Address::Speaker, "authorized")
-            .in_thread(Seq(2))
-            .with_id(senate_core::ExecutionAuthPayload::grant_id(&req2))
-            .with_meta(meta::EXECUTION_AUTH, direct_grant.value())
-            .into_event(Seq(3), chrono::Utc::now());
-        lock(&mock.events).push(grant_note);
-        shared
-            .ingest_one(&agent, &req2, &dirty)
-            .await
-            .map_err(intake_error)?;
-        shared.delivery_pass().await?;
-        assert_eq!(seqs(&pushes), vec![vec![2]]);
+        for event in [&request, &note] {
+            let delivery = &shared.store.local_deliveries(event)?[0];
+            assert_eq!(delivery.state, ItemStatus::Cancelled, "{}", event.body);
+            assert_eq!(delivery.via.as_deref(), Some("execution_proxy_revoked"));
+        }
         Ok(())
     }
 

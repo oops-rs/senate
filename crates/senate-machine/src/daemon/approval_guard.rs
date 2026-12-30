@@ -334,7 +334,7 @@ pub(crate) fn request_effect(request: &Request) -> RequestEffect {
         },
         Request::Secretaries { action, .. } => match action {
             ipc::SecretaryOp::List => SessionOrRead,
-            ipc::SecretaryOp::Add | ipc::SecretaryOp::RevokeProxy => Presence,
+            ipc::SecretaryOp::Add => Presence,
             // Removal only shrinks the list and never appoints a successor.
             ipc::SecretaryOp::Remove => Operator,
         },
@@ -792,12 +792,6 @@ pub(super) fn person_only_in(request: &Request, locale: Locale) -> Option<&'stat
         Request::CleanupPlan { .. } | Request::CleanupApply { .. } => {
             "Cleaning up the Senate is the person's to do: run `senate cleanup` from your own terminal"
         }
-        Request::Secretaries {
-            action: ipc::SecretaryOp::RevokeProxy,
-            ..
-        } => {
-            "Execution proxy grants must be managed in person from your own terminal or the Senate app"
-        }
         Request::SetUnsafeMode { .. } => {
             "Receiver unsafe mode must be toggled in person from your own terminal or the Senate app"
         }
@@ -950,7 +944,7 @@ pub(crate) fn person_confirmed_for_agent(request: &Request) -> bool {
     }
 }
 
-/// Whether `request` is a high-stakes execution authorization / proxy / unsafe
+/// Whether `request` is a high-stakes execution authorization / unsafe
 /// toggle that ALWAYS requires Touch ID / `app_confirmation` on macOS, even
 /// if `approvals_require_touch` is off or the caller is the signed app.
 // Only the macOS app's confirmation path asks this (and its tests).
@@ -973,10 +967,6 @@ pub(crate) fn always_requires_touch(request: &Request) -> bool {
             | Request::Personal(ipc::PersonalRequest::EnableChairs { .. })
             | Request::Authorize { .. }
             | Request::Joint(ipc::JointRequest::Open { .. } | ipc::JointRequest::Dissolve { .. })
-            | Request::Secretaries {
-                action: ipc::SecretaryOp::RevokeProxy,
-                ..
-            }
             | Request::SetUnsafeMode { enabled: true }
             // New code on this machine, or consent to install it unattended.
             | Request::UpdateApply { .. }
@@ -3287,13 +3277,6 @@ mod tests {
     #[test]
     fn phase_a_touch_and_guard_classification() {
         let committee = senate_core::CommitteeId::new("refund").unwrap();
-        let senator: senate_core::SenatorName = "claude".parse().unwrap();
-        let revoke_proxy = Request::Secretaries {
-            session: SessionSelector::default(),
-            action: ipc::SecretaryOp::RevokeProxy,
-            for_: None,
-            secretary: Some(senator),
-        };
         let enable_unsafe = Request::SetUnsafeMode { enabled: true };
         let disable_unsafe = Request::SetUnsafeMode { enabled: false };
         let forward_only = Request::DeskDecide {
@@ -3314,16 +3297,13 @@ mod tests {
         };
 
         assert!(always_requires_touch(&forward_authorize));
-        assert!(always_requires_touch(&revoke_proxy));
         assert!(always_requires_touch(&enable_unsafe));
         assert!(!always_requires_touch(&forward_only));
         assert!(!always_requires_touch(&disable_unsafe));
 
-        assert_eq!(request_effect(&revoke_proxy), RequestEffect::Presence);
         assert_eq!(request_effect(&enable_unsafe), RequestEffect::Presence);
         assert_eq!(request_effect(&disable_unsafe), RequestEffect::Operator);
 
-        assert!(person_only(&revoke_proxy).is_some());
         assert!(person_only(&enable_unsafe).is_some());
         assert!(person_only(&disable_unsafe).is_some());
     }

@@ -1308,7 +1308,7 @@ pub(super) async fn serve_connection(
                         (Reply::err(approval_guard::behind_ssh_refusal()), false)
                     }
                     // A desk worker asking for an execution authorization:
-                    // its proxy, or the person's one-shot confirmation.
+                    // the person's one-shot confirmation.
                     Ok(request) if approval_guard::person_confirmed_for_agent(&request) => {
                         let _confirming = shared.update.confirmation();
                         let reply = Box::pin(shared.agent_initiated_dispatch(

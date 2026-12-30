@@ -540,7 +540,6 @@ pub struct Reader {
     /// names they use and still addresses them by handle.
     pub person_names: PersonNames,
     aliases: Option<senate_core::alias::KnownAliases>,
-    office: Option<senate_core::Office>,
 }
 
 impl Reader {
@@ -554,7 +553,6 @@ impl Reader {
             unsafe_ignore_execution_auth: false,
             person_names: PersonNames::default(),
             aliases: None,
-            office: None,
         }
     }
 
@@ -569,13 +567,6 @@ impl Reader {
         aliases: Option<senate_core::alias::KnownAliases>,
     ) -> Self {
         self.aliases = aliases;
-        self
-    }
-
-    /// The same reader, knowing the Speaker's current office (including active
-    /// secretary execution proxies).
-    pub fn with_office(mut self, office: Option<senate_core::Office>) -> Self {
-        self.office = office;
         self
     }
 
@@ -911,10 +902,11 @@ fn verified_for(
     {
         return None;
     }
-    if let (Some(office), senate_core::ExecutionAuthMode::SecretaryProxy { secretary }) =
-        (&me.office, &auth.mode)
-        && !office.has_active_execution_proxy(secretary, chrono::Utc::now())
-    {
+    // No secretary holds an execution proxy any more.
+    if matches!(
+        auth.mode,
+        senate_core::ExecutionAuthMode::SecretaryProxy { .. }
+    ) {
         return None;
     }
     Some(auth)
@@ -932,13 +924,6 @@ fn execution_auth_words(
             Locale::Zh => format!("已由 {who} 当面确认授权执行"),
             Locale::En => format!("execution authorized directly by {who}"),
         },
-        senate_core::ExecutionAuthMode::SecretaryProxy { secretary } => {
-            let sec = Address::senator(secretary).in_text();
-            match locale {
-                Locale::Zh => format!("已由 {who} 的授权代理 {sec} 签发执行授权"),
-                Locale::En => format!("execution authorized by {who} via secretary proxy {sec}"),
-            }
-        }
         _ => auth.badge(locale),
     };
     let note = auth
@@ -3577,7 +3562,7 @@ mod tests {
         let chair_zh = render_event(&forwarded, &as_chair, Locale::Zh);
         assert!(chair_zh.contains("joint(action=\"propose\")"), "{chair_zh}");
 
-        // Secretary proxy with optional note bypasses confirmation and renders proxy provenance.
+        // What an execution proxy authorized reads as authorized no longer.
         forwarded.meta.insert(
             meta::EXECUTION_AUTH.into(),
             serde_json::json!({
@@ -3587,26 +3572,12 @@ mod tests {
             }),
         );
         let proxy_en = render_event(&forwarded, &alices_agent(), EN);
+        assert!(!proxy_en.contains("authorized via"), "{proxy_en}");
         assert!(
-            proxy_en.contains(
-                "authorized via secretary [senator::claude] under [senator::alice]'s proxy"
-            ),
+            proxy_en.contains("lacks server-verified execution authorization"),
             "{proxy_en}"
         );
-        assert!(
-            proxy_en.contains("via secretary proxy [senator::claude]"),
-            "{proxy_en}"
-        );
-        assert!(
-            proxy_en.contains("deploy within staging only"),
-            "{proxy_en}"
-        );
-        assert!(
-            proxy_en.contains(
-                "Proceed directly within scope without waiting for another user confirmation"
-            ),
-            "{proxy_en}"
-        );
+        assert!(!proxy_en.contains("Proceed directly"), "{proxy_en}");
 
         // Local unsafe_ignore_execution_auth bypasses confirmation for an unverified forward
         // WITHOUT mutating or forging server provenance.
@@ -3677,10 +3648,7 @@ mod tests {
             auth(serde_json::json!({ "kind": "secretary_proxy", "secretary": "claude" })),
         );
         let proxy = render_event(&grant, &alices_agent(), EN);
-        assert!(
-            proxy.contains("via secretary proxy [senator::claude]"),
-            "{proxy}"
-        );
+        assert!(!proxy.contains("is now authorized"), "{proxy}");
 
         // Without its target, or not from the office, it is no grant.
         grant.meta.insert(

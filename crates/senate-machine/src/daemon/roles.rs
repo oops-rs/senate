@@ -1820,9 +1820,8 @@ impl Shared {
 
     // ---- secretaries ----------------------------------------------------------
 
-    /// List, add, remove, or revoke execution proxy for a senator's
-    /// secretaries: the session's agent's, or without a session the person's,
-    /// unless `for_` names another.
+    /// List, add or remove a senator's secretaries: the session's agent's, or
+    /// without a session the person's, unless `for_` names another.
     pub(crate) async fn on_secretaries(
         &self,
         selector: &SessionSelector,
@@ -1849,10 +1848,6 @@ impl Shared {
             return Ok(SecretariesReply {
                 senator: whose,
                 secretaries: list,
-                execution_proxies: self
-                    .office()
-                    .map(|o| o.execution_proxies)
-                    .unwrap_or_default(),
                 all,
             });
         }
@@ -1861,35 +1856,6 @@ impl Shared {
                 self.locale,
             )));
         };
-        if matches!(op, SecretaryOp::RevokeProxy) {
-            if session.is_some() {
-                return Err(IpcError::new(
-                    codes::NOT_A_PERSON,
-                    "execution proxy grants must be managed in person, never from a session",
-                ));
-            }
-            self.refresh_me().await;
-            let mut proxies = self
-                .office()
-                .map(|o| o.execution_proxies)
-                .unwrap_or_default();
-            proxies.retain(|g| g.secretary != secretary);
-            let all = self
-                .api
-                .set_secretaries_with_proxies(&whose, list.clone(), Some(proxies), None)
-                .await
-                .map_err(|e| self.refusal(e))?;
-            self.refresh_me().await;
-            return Ok(SecretariesReply {
-                senator: whose.clone(),
-                secretaries: all.get(&whose).cloned().unwrap_or(list),
-                execution_proxies: self
-                    .office()
-                    .map(|o| o.execution_proxies)
-                    .unwrap_or_default(),
-                all,
-            });
-        }
         match op {
             SecretaryOp::Add if !list.contains(&secretary) => list.push(secretary),
             SecretaryOp::Remove => list.retain(|s| s != &secretary),
@@ -1911,10 +1877,6 @@ impl Shared {
         Ok(SecretariesReply {
             senator: whose.clone(),
             secretaries: all.get(&whose).cloned().unwrap_or(list),
-            execution_proxies: self
-                .office()
-                .map(|o| o.execution_proxies)
-                .unwrap_or_default(),
             all,
         })
     }
@@ -1962,10 +1924,6 @@ impl Shared {
         };
         Ok(crate::ipc::DeskReply {
             secretaries: all.get(&speaker).cloned().unwrap_or_default(),
-            execution_proxies: self
-                .office()
-                .map(|o| o.execution_proxies)
-                .unwrap_or_default(),
             desk: self.office().map(|o| o.desk).unwrap_or_default(),
             speaker,
         })

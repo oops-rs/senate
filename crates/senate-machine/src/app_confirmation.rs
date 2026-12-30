@@ -456,16 +456,10 @@ pub(crate) fn request_reason(
                 .as_ref()
                 .map(ToString::to_string)
                 .unwrap_or_else(|| locale.pick("该 secretary", "the secretary").into());
-            match action {
-                crate::ipc::SecretaryOp::RevokeProxy => locale.pick(
-                    format!("撤销 {secretary} 为 {principal} 持有的执行代理权限"),
-                    format!("Revoke execution proxy from {secretary} for {principal}"),
-                ),
-                _ => locale.pick(
-                    format!("为 {principal} 对 secretary {secretary} 执行 {action:?}"),
-                    format!("{action:?} {secretary} as a secretary for {principal}"),
-                ),
-            }
+            locale.pick(
+                format!("为 {principal} 对 secretary {secretary} 执行 {action:?}"),
+                format!("{action:?} {secretary} as a secretary for {principal}"),
+            )
         }
         Request::SetUnsafeMode { enabled: true } => locale
             .pick(

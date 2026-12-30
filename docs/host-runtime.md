@@ -102,19 +102,20 @@ independently re-verifies execution authority right before push or hook handover
 - **Requests without an authorization:** a root `request` that carries none and
   was not written by the seat's own person is cancelled (`unverified_request`),
   whatever an earlier verdict on it says.
-- **Secretary execution proxies (`ExecutionAuthMode::SecretaryProxy`):**
-  forwarded requests relying on a desk secretary's proxy re-query `/v1/me` to
-  confirm `office.has_active_execution_proxy` (falling back to checking the
-  thread for a direct human follow-up `ExecutionAuthPayload` grant) and cancel
-  (`execution_proxy_revoked`) if the proxy was revoked or expired.
+- **Work a chair answers for (`ExecutionAuthMode::Appointed`):** the server is
+  asked for its permit, and without one the item is cancelled
+  (`delegation_revoked`).
+- **Execution proxies (`ExecutionAuthMode::SecretaryProxy`):** cancelled
+  (`execution_proxy_revoked`). Nobody can give one any more; old logs hold what
+  they authorized.
 - **Speaker-desk revocation (`"desk-revoked"`):** desk-only (`SPEAKER_META`)
   items not directly addressed to `senator::<agent>` are cancelled both before
   triggering a hibernation wake and right before `deliver_to` if the session's
   agent no longer presides on `Office::desk`.
 
-Whenever the server cannot be reached to complete a required `SecretaryProxy`
-recheck, the item stays held (`Recheck::Unchecked`, retried after
-`BATCH_RECHECK = 5s`) and is never injected unchecked into a hosted session.
+Whenever the server cannot be reached for a permit, the item stays held
+(`Recheck::Unchecked`, retried after `BATCH_RECHECK = 5s`) and is never
+injected unchecked into a hosted session.
 
 ## Process lifecycle and recovery
 

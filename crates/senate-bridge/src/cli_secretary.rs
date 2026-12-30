@@ -2,8 +2,8 @@ use super::completion;
 use crate::{
     Paths,
     ipc::{
-        DefaultSecretary, DeskReply, EnsureAction, Posted, Request, SayKind, SecretariesReply,
-        SecretaryOp, SessionSelector, ThreadReply,
+        DefaultSecretary, DeskReply, EnsureAction, Posted, Request, SayKind, SessionSelector,
+        ThreadReply,
     },
 };
 use clap::{Args, Subcommand};
@@ -145,12 +145,6 @@ enum DeskCmd {
         #[arg(value_parser = parse_seat_name, add = ArgValueCandidates::new(completion::senators))]
         senators: Vec<SenatorName>,
     },
-    /// Revoke execution proxy authority from a desk secretary.
-    RevokeProxy {
-        /// Secretary senator name.
-        #[arg(value_parser = parse_seat_name, add = ArgValueCandidates::new(desk_workers))]
-        secretary: SenatorName,
-    },
 }
 
 #[derive(Subcommand)]
@@ -227,17 +221,6 @@ fn work_items() -> Vec<CompletionCandidate> {
         .collect()
 }
 
-fn desk_workers() -> Vec<CompletionCandidate> {
-    let Some(reply) = completion::request::<DeskReply>(&Request::Desk { set: None }) else {
-        return Vec::new();
-    };
-    reply
-        .secretaries
-        .into_iter()
-        .map(|m| CompletionCandidate::new(m.to_string()))
-        .collect()
-}
-
 pub(super) fn run(args: Secretary) -> anyhow::Result<()> {
     let paths = Paths::from_env()?;
     let principal = args.principal;
@@ -264,18 +247,6 @@ pub(super) fn run(args: Secretary) -> anyhow::Result<()> {
                         &paths,
                         &Request::Desk {
                             set: Some(senators),
-                        },
-                    )?;
-                    return print_json(&reply);
-                }
-                Some(DeskCmd::RevokeProxy { secretary }) => {
-                    let reply: SecretariesReply = rt_call(
-                        &paths,
-                        &Request::Secretaries {
-                            session: SessionSelector::default(),
-                            action: SecretaryOp::RevokeProxy,
-                            for_: None,
-                            secretary: Some(secretary),
                         },
                     )?;
                     return print_json(&reply);

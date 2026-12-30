@@ -21,7 +21,7 @@ pub(super) const UNVERIFIED_REQUEST: &str = "unverified_request";
 /// The queue's reason for a request put to a chair that was accepted, refused
 /// or lapsed before the chair was told of it.
 const HANDOFF_SETTLED: &str = "handoff_settled";
-/// The queue's reason for a secretary-proxy execution request whose proxy expired or was revoked.
+/// The queue's reason for a request that an execution proxy authorized.
 pub(super) const EXECUTION_PROXY_REVOKED: &str = "execution_proxy_revoked";
 
 /// What became of one item at its delivery-time check.
@@ -167,11 +167,10 @@ impl Shared {
     }
 
     /// Keep of `items` only what may be handed over now: every item whose
-    /// delivery-time authorization check passes (permits, action dispatch
-    /// TTLs, and secretary execution proxies, including after hibernation
-    /// wake). Items refused or expired
-    /// are cancelled; items the server could not check stay pending/held and
-    /// are checked again within [`BATCH_RECHECK`].
+    /// delivery-time authorization check passes (permits and action dispatch
+    /// TTLs, including after hibernation wake). Items refused or expired are
+    /// cancelled; items the server could not check stay pending/held and are
+    /// checked again within [`BATCH_RECHECK`].
     pub(super) async fn recheck_batches(
         &self,
         items: Vec<QueueItem>,
@@ -301,116 +300,22 @@ impl Shared {
             return self.cancel_batch(item, UNVERIFIED_REQUEST, "nothing authorizes this request");
         }
 
-        // c) ExecutionAuthMode::SecretaryProxy revocation / expiry while waiting or hibernated.
-        let proxy_auth = if event.kind == Kind::Request && event.thread.is_none() {
-            senate_core::ExecutionAuthPayload::of(event)
-        } else {
-            senate_core::ExecutionAuthPayload::grant_of(event)
-        };
-        if let Some(auth) = proxy_auth
-            && let senate_core::ExecutionAuthMode::SecretaryProxy { ref secretary } = auth.mode
-        {
-            let me = match self.api.me_stated().await {
-                Ok((me, confirmed)) => {
-                    self.note_triaged(me.triaged);
-                    self.note_senate(&me, confirmed);
-                    self.note_office(&me);
-                    self.note_speaker(me.speaker.clone());
-                    me
-                }
-                Err(error) => {
-                    tracing::warn!(
-                        committee = %event.committee,
-                        seq = %event.seq,
-                        %error,
-                        "could not re-check /v1/me for secretary execution proxy; item waits and is not delivered"
-                    );
-                    self.batch_recheck_due(Instant::now() + BATCH_RECHECK);
-                    return Ok(Recheck::Unchecked);
-                }
-            };
-            let proxy_active = me
-                .office
-                .as_ref()
-                .is_some_and(|o| o.has_active_execution_proxy(secretary, chrono::Utc::now()));
-            if !proxy_active {
-                let root_seq = event.thread.unwrap_or(event.seq);
-                match self
-                    .has_direct_execution_grant(&event.committee, root_seq)
-                    .await
-                {
-                    Ok(true) => {}
-                    Ok(false) => {
-                        return self.cancel_batch(
-                            item,
-                            EXECUTION_PROXY_REVOKED,
-                            "secretary execution proxy expired or revoked before delivery",
-                        );
-                    }
-                    Err(error) => {
-                        tracing::warn!(
-                            committee = %event.committee,
-                            seq = %event.seq,
-                            %error,
-                            "could not check thread for follow-up direct grant; item waits and is not delivered"
-                        );
-                        self.batch_recheck_due(Instant::now() + BATCH_RECHECK);
-                        return Ok(Recheck::Unchecked);
-                    }
-                }
-            }
+        // c) No secretary holds an execution proxy any more. What one
+        // authorized before and was never handed over starts nothing.
+        if senate_core::ExecutionAuthPayload::of(event).is_some_and(|auth| {
+            matches!(
+                auth.mode,
+                senate_core::ExecutionAuthMode::SecretaryProxy { .. }
+            )
+        }) {
+            return self.cancel_batch(
+                item,
+                EXECUTION_PROXY_REVOKED,
+                "an execution proxy authorizes nothing any more",
+            );
         }
 
         Ok(Recheck::Deliver)
-    }
-
-    async fn has_direct_execution_grant(
-        &self,
-        committee: &CommitteeId,
-        root_seq: Seq,
-    ) -> Result<bool, ApiClientError> {
-        Ok(self
-            .find_thread_note(committee, root_seq, |e| {
-                senate_core::ExecutionAuthPayload::grant_of(e)
-                    .filter(|g| matches!(g.mode, senate_core::ExecutionAuthMode::Direct))
-            })
-            .await?
-            .is_some())
-    }
-
-    async fn find_thread_note<T>(
-        &self,
-        committee: &CommitteeId,
-        root_seq: Seq,
-        select: impl Fn(&Event) -> Option<T>,
-    ) -> Result<Option<T>, ApiClientError> {
-        let mut after = root_seq;
-        loop {
-            let page = match self.api.events(committee, after, Some(api::MAX_PAGE)).await {
-                Ok(page) => page,
-                Err(e) if e.is_cursor_ahead() => return Ok(None),
-                Err(e) => return Err(e),
-            };
-            let Some(last) = page.events.iter().filter_map(client::seq_of).max() else {
-                return Ok(None);
-            };
-            for value in page.events {
-                let Decoded::Event(e) = client::decode_event(value) else {
-                    continue;
-                };
-                if e.thread == Some(root_seq)
-                    && e.kind == Kind::Note
-                    && e.committee == *committee
-                    && let Some(value) = select(&e)
-                {
-                    return Ok(Some(value));
-                }
-            }
-            if !page.has_more || last <= after {
-                return Ok(None);
-            }
-            after = last;
-        }
     }
 
     fn cancel_batch(

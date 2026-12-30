@@ -83,9 +83,10 @@ Removal or replacement ends the chair's authority and its term's permits.
 
 **Never enabled?** Finish or cancel queued starts and finish pending
 follow-ups. 0.41.0 cannot resume the queue and may revive proxies and
-unused grants. Revoke unwanted grants and remove unwanted proxies with
-`senate desk secretary desk revoke-proxy NAME` before stopping everything
-as above. Keep the current homes.
+unused grants. Revoke unwanted grants before stopping everything as above.
+Senate 0.48 is the last version that can remove a proxy: remove unwanted
+ones there with `senate desk secretary desk revoke-proxy NAME`, or restore
+the backups as below. Keep the current homes.
 
 **Ever enabled?** 0.41.0 can start without warning and treat authorized
 work as waiting for you. Stop everything. Restore each computer's own

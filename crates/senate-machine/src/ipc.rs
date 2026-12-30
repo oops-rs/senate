@@ -2939,7 +2939,7 @@ pub enum Request {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         id: Option<MessageId>,
     },
-    /// List, add, remove, or revoke execution proxy for a senator's secretaries.
+    /// List, add or remove a senator's secretaries.
     Secretaries {
         session: SessionSelector,
         action: SecretaryOp,
@@ -3636,7 +3636,6 @@ pub enum SecretaryOp {
     List,
     Add,
     Remove,
-    RevokeProxy,
 }
 
 /// Reply to [`Request::SetReviewMode`]: the key written and what it now holds.
@@ -3665,9 +3664,6 @@ pub struct SecretariesReply {
     pub senator: SenatorName,
     /// Its secretaries, in order.
     pub secretaries: Vec<SenatorName>,
-    /// Active / configured execution proxy grants held by the Speaker's secretaries.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub execution_proxies: Vec<senate_core::ExecutionProxyGrant>,
     /// Every secretary relation of the Senate.
     #[serde(default)]
     pub all: senate_core::api::Secretaries,
@@ -3680,9 +3676,6 @@ pub struct DeskReply {
     pub speaker: SenatorName,
     /// Its secretaries, in order: the desk workers set with `desk set`.
     pub secretaries: Vec<SenatorName>,
-    /// Execution proxy grants issued by the Speaker to desk secretaries.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub execution_proxies: Vec<senate_core::ExecutionProxyGrant>,
     /// Who works the desk as the server has it, in order: the Speaker
     /// itself first when it is an agent, then its secretaries (and the
     /// built-in session when it runs). The first present acts.
@@ -3878,7 +3871,7 @@ pub struct Authorized {
     pub posted: Posted,
     /// The forwarded root it authorizes, on `posted.committee`.
     pub root: Seq,
-    /// `direct` or `secretary_proxy`.
+    /// `direct`.
     pub mode: String,
 }
 

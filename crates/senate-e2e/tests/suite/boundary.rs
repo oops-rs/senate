@@ -1882,9 +1882,7 @@ async fn an_ask_for_a_committee_that_is_nowhere_is_refused_not_put_on_the_desk()
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn cross_committee_execution_auth_and_unsafe_mode_end_to_end() {
-    use senate_bridge::ipc::{
-        DeskDecision, DeskOutcome, SecretariesReply, SecretaryOp, SessionSelector, UnsafeModeReply,
-    };
+    use senate_bridge::ipc::{DeskDecision, DeskOutcome, UnsafeModeReply};
 
     let dir = tempfile::tempdir().unwrap();
     let (mut desk, _claude, copilot, _codex) = alices_machine(dir.path()).await;
@@ -1971,12 +1969,11 @@ async fn cross_committee_execution_auth_and_unsafe_mode_end_to_end() {
         "{push2}"
     );
 
-    // 3. SecretaryProxy: accepted while active, rejected once expired or
-    // revoked. Without a grant it waits for the person's one-shot
-    // confirmation instead (see
-    // a_secretary_without_a_proxy_forwards_with_the_persons_one_shot_confirmation),
-    // and with nobody to confirm it here, nothing is forwarded.
-    let req3 = send_req("Proxy without grant").await;
+    // 3. A secretary cannot authorize: its forward waits for the person's
+    // one-shot confirmation (see
+    // a_secretary_forwards_with_the_persons_one_shot_confirmation), and with
+    // nobody to confirm it here, nothing is forwarded.
+    let req3 = send_req("Nobody confirms this").await;
     on_the_desk(&desk, req3.posted.seq).await;
     assert!(
         desk.try_ipc::<Forwarded>(Request::Forward {
@@ -2005,17 +2002,6 @@ async fn cross_committee_execution_auth_and_unsafe_mode_end_to_end() {
         .await
         .is_err()
     );
-
-    // Revoke proxy.
-    let revoked: SecretariesReply = desk
-        .ipc(Request::Secretaries {
-            session: SessionSelector::default(),
-            action: SecretaryOp::RevokeProxy,
-            for_: None,
-            secretary: Some(path("claude")),
-        })
-        .await;
-    assert!(revoked.execution_proxies.is_empty());
 
     // 4. Local unsafe mode defaults false; toggling to true bypasses receiver gate WITHOUT mutating server events.
     assert!(!desk.machine_status().await.unsafe_ignore_execution_auth);
@@ -2479,16 +2465,13 @@ fn secretary_authorize(committee: CommitteeId, seq: senate_core::Seq) -> Request
     }
 }
 
-/// senate#273: a desk secretary without an execution proxy asks the person
-/// to confirm one authorizing forward in person; the root then carries the
-/// person's own direct authorization. Declined, expired, withdrawn or stale,
-/// nothing is posted.
+/// senate#273: a desk secretary asks the person to confirm one authorizing
+/// forward in person; the root then carries the person's own direct
+/// authorization. Declined, expired, withdrawn or stale, nothing is posted.
 #[cfg(all(target_os = "macos", debug_assertions))]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_secretary_without_a_proxy_forwards_with_the_persons_one_shot_confirmation() {
-    use senate_bridge::ipc::{
-        DeskDecision, DeskOutcome, SecretariesReply, SecretaryOp, SessionSelector,
-    };
+async fn a_secretary_forwards_with_the_persons_one_shot_confirmation() {
+    use senate_bridge::ipc::{DeskDecision, DeskOutcome};
     use senate_core::{ExecutionAuthMode, ExecutionAuthPayload};
     use std::time::Duration;
 
@@ -2500,8 +2483,8 @@ async fn a_secretary_without_a_proxy_forwards_with_the_persons_one_shot_confirma
         .app_confirmations()
         .expect("the bridge is running");
 
-    // Baseline: with nobody to confirm it (no app, no proxy), nothing is
-    // forwarded and the item stays on the desk.
+    // Baseline: with nobody to confirm it (no app), nothing is forwarded and
+    // the item stays on the desk.
     let unconfirmed = desk_request(&desk, "Nobody is there to confirm").await;
     let refused = desk
         .try_ipc::<Forwarded>(secretary_forward(unconfirmed, true, None))
@@ -2517,7 +2500,7 @@ async fn a_secretary_without_a_proxy_forwards_with_the_persons_one_shot_confirma
     );
 
     // Confirmed: the person's direct authorization, the secretary recorded
-    // as who asked, and no proxy granted.
+    // as who asked.
     let item = desk_request(&desk, "Fix the diagnostic logging").await;
     app.pending();
     let (forwarded, reason) = tokio::join!(
@@ -2555,15 +2538,6 @@ async fn a_secretary_without_a_proxy_forwards_with_the_persons_one_shot_confirma
         root.meta.get("verified_origin"),
         Some(&serde_json::json!("person-confirmed"))
     );
-    let secretaries: SecretariesReply = desk
-        .ipc(Request::Secretaries {
-            session: SessionSelector::default(),
-            action: SecretaryOp::List,
-            for_: None,
-            secretary: None,
-        })
-        .await;
-    assert!(secretaries.execution_proxies.is_empty());
     let push = copilot.wait_for("Fix the diagnostic logging").await;
     assert!(push.contains("authorized by [senator::alice]"), "{push}");
     assert!(push.contains("logging only"), "{push}");
@@ -2793,7 +2767,7 @@ async fn an_already_forwarded_request_pushes_a_grant_in_its_existing_thread() {
     assert!(again.posted.duplicate);
     assert_eq!(again.posted.seq, granted.posted.seq);
     assert_eq!(app.pending(), 0);
-    // Delivered once; one grant in its thread; no proxy granted.
+    // Delivered once; one grant in its thread.
     assert_eq!(
         delivered(&desk, "Fix the logging already forwarded")
             .await
@@ -2866,7 +2840,7 @@ async fn an_already_forwarded_request_is_authorized_by_the_person() {
         }
     };
 
-    // Baseline: no proxy and nobody to confirm it here: no grant.
+    // Baseline: nobody to confirm it here: no grant.
     let (_, unconfirmed_root) = forward_only("Unconfirmed retro authorization").await;
     assert!(
         desk.try_ipc::<Authorized>(secretary_authorize(committee(), unconfirmed_root))

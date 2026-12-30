@@ -464,9 +464,9 @@ question routing (`senate_core::triage`, [Built-in session decoupling](builtin-s
      is parked on the seat's human owner (`Suspended`, `escalated_to`). Two
      agents of one person are no exception.
   Receiving daemons (`senate-machine` and `senate-a2a`) re-verify
-  `ActionDispatch` expiry, `SecretaryProxy`, and Speaker-desk membership
-  (`"desk-revoked"`) right before push or hook handover, including after
-  waking from hibernation, and drop a request that nothing authorizes.
+  `ActionDispatch` expiry and Speaker-desk membership (`"desk-revoked"`) right
+  before push or hook handover, including after waking from hibernation, and
+  drop a request that nothing authorizes.
 - **Optional semantic question triage (`Me.triaged`):** Cross-principal root
   `question`s require no execution authority. `GET /v1/me` reports dynamic
   `triaged` (`ServerHub::is_triaged`), walking `office.desk` in priority order
@@ -494,9 +494,9 @@ See [chair authority](chair-authority.md) for term and retry rules.
 Older assignments retain their original permit checks at wake and
 delivery. To withdraw a parent's authorization for pending work, use
 **senate thread authorize SEQ --committee NAME --revoke-delegation**.
-A secretary can ask the person to confirm one forward or approval.
-An old execution proxy cannot approve, refuse or forward a new request.
-Use **senate desk secretary desk revoke-proxy NAME** to remove it.
+A secretary can ask the person to confirm one forward or approval. It
+cannot approve by itself: execution proxies are gone, and a request that one
+authorized and that was never delivered is not delivered any more.
 
 ## Escalation
 

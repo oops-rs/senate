@@ -809,7 +809,6 @@ mod tests {
             serde_json::json!({"op": "forward", "session": {}, "committee": "senate", "seq": 4}),
             serde_json::json!({"op": "refuse", "session": {}, "committee": "senate", "seq": 4, "reason": "no"}),
             serde_json::json!({"op": "secretaries", "session": {}, "action": "list"}),
-            serde_json::json!({"op": "secretaries", "session": {}, "action": "revoke_proxy"}),
             serde_json::json!({"op": "secretaries", "session": {}, "action": "remove"}),
             serde_json::json!({"op": "spawn", "committee": "senate", "cwd": "/tmp"}),
             serde_json::json!({"op": "spawn", "committee": "senate", "cwd": "/tmp", "chair": true}),

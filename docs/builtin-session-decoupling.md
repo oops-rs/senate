@@ -49,7 +49,7 @@ Intelligent Workers (Replaceable Runtimes)
 
 | Roster Entity | Kind | Authority Boundary |
 | :--- | :--- | :--- |
-| **Person** | `PrincipalKind::Person` | Human decision-maker. May confirm formal `Decision`s and v1 `Proposal`s, revoke legacy proxies and intelligent task grants, edit/delete memory (`/correct`, `/forget`), and invoke `RULE_OWN_AGENT` on agents they own. |
+| **Person** | `PrincipalKind::Person` | Human decision-maker. May confirm formal `Decision`s and v1 `Proposal`s, revoke intelligent task grants, edit/delete memory (`/correct`, `/forget`), and invoke `RULE_OWN_AGENT` on agents they own. |
 | **Team / Service** | `PrincipalKind::Team`, `PrincipalKind::Service` | Non-human principals that may authenticate tokens and own automated seats, but **never** satisfy `PrincipalKind::Person` checks (`Roster::human_people()`, `human_request_caller()`, `RULE_OWN_AGENT`, or `SetIntelligentGrant`). |
 | **Agent** | Seated `SenatorName` | Operated by an owning principal. Cannot self-authorize cross-principal `Kind::Request`s, approve human permission prompts, or override human memory corrections. |
 | **Guest** | `Address::Guest` | Unauthenticated or external platform user. May ask questions where admitted; never mutates governance state, bindings, or memory. |
@@ -61,7 +61,7 @@ Intelligent Workers (Replaceable Runtimes)
 | :--- | :--- | :--- |
 | **Speaker** (`Office::speaker`) | The single presiding senator of a Senate. | A human `Person` (e.g. `senator::alice`), a designated `Agent`, an upward parent principal, or (on an unattended root) the Built-in Session. |
 | **Chair** (`Address::Chair`) | The presiding senator of one committee, folded deterministically from the committee log (`ChairFold`). | Explicit `meta.chair` assignee, first seated agent, or committee creator. |
-| **Secretary** | A senator appointed to act on behalf of a principal or on the Speaker's desk (`Office::desk`, `Roster::secretaries_of`, or a person's private `secretary_work` team). | Desk secretary, personal away-cover secretary, companion fork, execution proxy holder, or scoped intelligent-task worker. |
+| **Secretary** | A senator appointed to act on behalf of a principal or on the Speaker's desk (`Office::desk`, `Roster::secretaries_of`, or a person's private `secretary_work` team). | Desk secretary, personal away-cover secretary, companion fork, or scoped intelligent-task worker. |
 | **Session** | A concrete runtime instance acting for an agent senator. Replaceable without changing the Senate's governance rules. | Hosted native session (`claude-<uuid>`, `codex-<id>`, `agy-<id>`), ACP session, A2A v1.0 endpoint, or the optional in-process Built-in Model Session (`senate-speaker`). |
 
 Crucially, **`Built-in Session enabled` is never synonymous with `Speaker exists`, `Triage active`, `Memory active`, or `Chat Gateway active`**.
@@ -321,7 +321,8 @@ Right before handing any batch to a live session (`Shared::deliver_to` -> `Share
 
 - **`ActionDispatchPayload` TTL:** Cancels with `action_dispatch_expired` if `dispatch.spec.expired(now)`.
 - **Requests without an authorization:** Cancels a root `Kind::Request` that carries none and was not written by the seat's own person with `unverified_request`, whatever an earlier verdict on it says.
-- **`ExecutionAuthMode::SecretaryProxy` liveness:** Re-queries `/v1/me` to confirm `office.has_active_execution_proxy(secretary, now)` (or an explicit direct human follow-up `ExecutionAuthPayload::grant_of` in the thread); cancels with `execution_proxy_revoked` if the proxy was revoked or expired.
+- **Work a chair answers for (`ExecutionAuthMode::Appointed`):** Asks the server for the permit; cancels with `delegation_revoked` if there is none, and holds the item if the server cannot say.
+- **Execution proxies (`ExecutionAuthMode::SecretaryProxy`):** Cancels with `execution_proxy_revoked`. Nobody can give one any more; old logs hold what they authorized.
 - **Desk appointment revocation (`"desk-revoked"`):** Both before triggering a hibernation wake (`delivery.rs:446,501`) and inside `deliver_to` (`delivery.rs:659`), any queued desk-only item (`SPEAKER_META` and not directly addressed to `Address::senator(agent)`) is cancelled with `"desk-revoked"` if `!self.presided_by(&item.agent)`.
 
 ### Scoped `IntelligentTaskGrant` & `AgreementCheck` Boundaries
@@ -461,7 +462,7 @@ Any Senate with a configured `roster.speaker` (such as a human Speaker or an age
 | **Crash mid-outbound chat mirroring** | `ChatCoordinator` resumes from durable `Hub::cursor(committee, "speaker")`. | Checks `Hub::mirrors_of_seq` first; if the crash occurred after `ChatSurface::post` but before `put_mirror`/`set_cursor`, the platform deduplicates by identical `senate:<epoch>:<committee>:<seq>:<target>` `operation_id`. |
 | **Crash mid-commit of `MemoryDigest` + `MemoryPoint`s** | Task remains `Claimed` until `lease_until` expires, then returns to `Pending` for retry (or same worker retries with same `op_id`). | `DigestPayload` uses `["digest", committee, through]` and each point uses `["memory", committee, through, i]`; re-submitting commits any missing points while already-stored events return `duplicate = true`. |
 | **External secretary crashes or disconnects while holding task claim** | `IntelligentTaskClaim::is_active(now)` becomes `false` once `now >= lease_until` (`120s` default). | Next `list_tasks` or `claim_task` transitions task back to `Pending` on expiry. The next successful claim increments the attempt, fencing out late submissions. |
-| **Grant / proxy revoked while recipient daemon was down or hibernated** | `Shared::recheck_batches` runs before any push or hook handover after restart or wake. | Expired `ActionDispatch`, revoked `SecretaryProxy`, requests that nothing authorizes, and revoked `SPEAKER_META` desk items are cancelled locally before reaching the agent runtime. |
+| **Authorization ended while recipient daemon was down or hibernated** | `Shared::recheck_batches` runs before any push or hook handover after restart or wake. | Expired `ActionDispatch`, requests that nothing authorizes, and revoked `SPEAKER_META` desk items are cancelled locally before reaching the agent runtime. |
 
 ---
 
@@ -509,7 +510,7 @@ Additional edge cases covered by regression tests:
 
 ## 15. Stage-by-Stage Ablation Summary (`Stages A → H`) & Runtime Benchmarks
 
-Each decoupling phase landed as an isolated, independently verified commit on `feat/builtin-session-decoupling`. Batch plans and seat grants, which stages B and H name, were removed later:
+Each decoupling phase landed as an isolated, independently verified commit on `feat/builtin-session-decoupling`. Batch plans, seat grants and execution proxies, which stages B and H name, were removed later:
 
 | Stage | Commit(s) | Scope & Architectural Change | Diff (`+ins / -del`) | Crate / Binary Impact | Built-in Couplings Eliminated |
 | :---: | :--- | :--- | :--- | :--- | :--- |

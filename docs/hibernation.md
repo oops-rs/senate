@@ -135,9 +135,9 @@ availability model (`senate_core::secretary_dispatch`,
   restores authority that expired or was revoked while the seat slept. Before
   triggering a wake for a desk-only item — and again inside `deliver_to` /
   `recheck_batches` right before push or hook handover to the woken session —
-  the daemon cancels revoked `SPEAKER_META` items (`"desk-revoked"`) and
-  re-verifies `ActionDispatch` TTLs and `ExecutionAuthMode::SecretaryProxy`
-  grants against the server.
+  the daemon cancels revoked `SPEAKER_META` items (`"desk-revoked"`),
+  re-verifies `ActionDispatch` TTLs and asks the server for the permit of what
+  a chair assigned.
 
 ## Validation
 
