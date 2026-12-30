@@ -2543,19 +2543,6 @@ pub enum Request {
         #[serde(default, skip_serializing_if = "is_false")]
         as_person: bool,
     },
-    /// The execution seat reports on a batch dispatch it was handed (MCP
-    /// `status` with `batch_receipt`): a status in the dispatch's thread
-    /// carrying its typed [`senate_core::BatchReceipt`], whose dispatch id,
-    /// plan, batch and action the daemon fills in from the root. Only the
-    /// dispatch's own execution seat makes one.
-    BatchReceipt {
-        session: SessionSelector,
-        thread: Seq,
-        status: StatusPayload,
-        receipt: BatchReceiptInput,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        id: Option<EventId>,
-    },
     /// The execution seat reports on an action dispatch it was handed (MCP
     /// `status` with `action_receipt`): a status in the dispatch's thread
     /// carrying its typed [`senate_core::ActionReceipt`], whose dispatch id
@@ -2741,41 +2728,6 @@ pub enum Request {
         item_id: EventId,
         id: EventId,
         decision: DeskDecision,
-    },
-    /// The person grants a batch plan ([`senate_core::BatchPlan`],
-    /// `senate batch grant`) as a note in `thread`, in their own name: the
-    /// note's id `id` is the plan's id. Speaker-level: only on the person's
-    /// own confirmation (Touch ID or the Senate app), never from an agent's
-    /// process tree; the server checks the plan again.
-    BatchGrant {
-        committee: CommitteeId,
-        thread: Seq,
-        repo: String,
-        base_sha: String,
-        caller: SenatorName,
-        seat: SenatorName,
-        batches: Vec<String>,
-        actions: Vec<senate_core::BatchAction>,
-        expires_at: DateTime<Utc>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        evaluation: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        note: Option<String>,
-        /// The plan's id and its note's; a retry resends the same one.
-        id: EventId,
-    },
-    /// The person revokes a batch plan (`senate batch revoke`) in its
-    /// thread, in their own name. It only takes authority away, so the
-    /// operator's terminal proof is enough; never from an agent's process
-    /// tree.
-    BatchRevoke {
-        committee: CommitteeId,
-        thread: Seq,
-        plan: EventId,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        reason: Option<String>,
-        /// The revocation's event id; a retry resends the same one.
-        id: EventId,
     },
     /// The person grants a collaborator permission to send `Kind::Request`
     /// directly to one of the person's primary agent seats
@@ -4661,16 +4613,6 @@ pub struct RecipientNote {
     pub chair_now: Option<SenatorName>,
 }
 
-/// What a runner says of its run on a batch dispatch; the rest of the
-/// [`senate_core::BatchReceipt`] comes from the dispatch itself.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct BatchReceiptInput {
-    pub phase: senate_core::BatchReceiptPhase,
-    pub run_id: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub evidence_ref: Option<String>,
-}
-
 /// What a seat says of its work on an action dispatch; the rest of the
 /// [`senate_core::ActionReceipt`] comes from the dispatch itself.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -4680,13 +4622,6 @@ pub struct ActionReceiptInput {
     pub evidence_ref: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
-}
-
-/// The typed receipt a status carries, if any.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum TaskReceipt {
-    Batch(BatchReceiptInput),
-    Action(ActionReceiptInput),
 }
 
 /// An event the daemon appended on the agent's behalf.

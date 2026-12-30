@@ -1047,34 +1047,6 @@ impl Shared {
                 changed = true;
             }
         }
-        if let Some(revoke) = senate_core::BatchPlanRevocation::verified(event, &self.people()) {
-            // A person ended a plan: its dispatches not yet pushed never are,
-            // whatever verdict they had.
-            for item in self.store.waiting_for(agent)? {
-                if item.event.committee == event.committee
-                    && senate_core::BatchDispatch::of(&item.event)
-                        .is_some_and(|d| d.plan_id == revoke.plan_id)
-                {
-                    let cancelled = self.store.cancel(
-                        Some(agent),
-                        &item.event.committee,
-                        item.event.seq,
-                        true,
-                        "plan revoked",
-                    )?;
-                    if !cancelled.is_empty() {
-                        tracing::info!(
-                            %agent,
-                            committee = %event.committee,
-                            root = %item.event.seq,
-                            plan = %revoke.plan_id,
-                            "a person revoked the batch plan; its dispatch is not pushed"
-                        );
-                    }
-                }
-            }
-            changed = true;
-        }
         if let Some(root) = event.thread
             && (answered_for_me_in_takeover(event, agent)
                 || answered_for_me_by_a_secretary(event, agent, &self.companion_config.name))
@@ -1129,64 +1101,6 @@ impl Shared {
     ) -> Result<Route<'a>, StoreError> {
         let event = &item.event;
         let target = self.recipient(&item.agent, event, cands)?;
-        // A batch dispatch goes only on a grant: the Speaker's scope check
-        // (or a person's own say). Never on a timeout: it waits unrouted, so
-        // nothing behind it waits with it. Where nothing triages no grant
-        // will come, and a refusal or any other verdict parks it.
-        if senate_core::is_dispatch(event) && event.thread.is_none() {
-            let verdict = self.store.verdict(&event.committee, event.seq)?;
-            match verdict {
-                Some(TriageVerdict::Agent) => {}
-                None if self.triaged.load(Ordering::Relaxed) => {
-                    return Ok(Route::Wait {
-                        until: Instant::now() + self.timing.triage_wait,
-                        to: None,
-                    });
-                }
-                None => {
-                    let max_wait = self.timing.triage_wait.min(Duration::from_secs(2));
-                    let waited = (chrono::Utc::now() - item.enqueued_at)
-                        .to_std()
-                        .unwrap_or_default();
-                    if waited < max_wait {
-                        return Ok(Route::Wait {
-                            until: Instant::now() + (max_wait - waited),
-                            to: None,
-                        });
-                    }
-                    self.store.cancel(
-                        Some(&item.agent),
-                        &event.committee,
-                        event.seq,
-                        false,
-                        "no scope check",
-                    )?;
-                    tracing::info!(
-                        committee = %event.committee,
-                        seq = %event.seq,
-                        why = "no scope check",
-                        "batch dispatch without a grant; not pushed"
-                    );
-                    return Ok(Route::Nowhere);
-                }
-                Some(_) => {
-                    self.store.cancel(
-                        Some(&item.agent),
-                        &event.committee,
-                        event.seq,
-                        false,
-                        "parked",
-                    )?;
-                    tracing::info!(
-                        committee = %event.committee,
-                        seq = %event.seq,
-                        why = "parked",
-                        "batch dispatch without a grant; not pushed"
-                    );
-                    return Ok(Route::Nowhere);
-                }
-            }
-        }
         // A question covered for an away principal is not triaged: the
         // principal's own copy is, when it returns.
         let people = self.people();
@@ -4339,42 +4253,6 @@ pub(super) mod tests {
             Some("parked")
         );
 
-        // 4. When triaged == false, BatchDispatch waits briefly for Seq(root + 1) instead of
-        // cancelling on first sight, then cancels with "no scope check" once wait elapses.
-        let dispatch = senate_core::BatchDispatch {
-            plan_id: EventId::new(),
-            parent_root: Seq(1),
-            batch_id: "b1".into(),
-            action: senate_core::BatchAction::Test,
-            repo: "oops-rs/senate".into(),
-            base_sha: "0a6e8a10c0ffee0a6e8a10c0ffee0a6e8a10c0ff".into(),
-        };
-        let batch_ev = NewEvent::new(
-            project.clone(),
-            Kind::Request,
-            Address::senator(&"peer-agent".parse::<SenatorName>()?),
-            "run batch",
-        )
-        .to(Address::senator(&agent))
-        .with_meta(meta::BATCH_DISPATCH, dispatch.value())
-        .into_event(Seq(4), chrono::Utc::now());
-        shared.store.ingest(&agent, &batch_ev, true, None)?;
-        let mut batch_item = shared.store.item(&agent, &project, Seq(4))?.unwrap();
-        // However long storing it took: the wait starts here.
-        batch_item.enqueued_at = chrono::Utc::now();
-        assert!(matches!(
-            shared.route(&batch_item, &[&session])?,
-            Route::Wait { to: None, .. }
-        ));
-        batch_item.enqueued_at -= chrono::TimeDelta::seconds(10);
-        assert!(matches!(
-            shared.route(&batch_item, &[&session])?,
-            Route::Nowhere
-        ));
-        assert_eq!(
-            shared.store.local_deliveries(&batch_ev)?[0].via.as_deref(),
-            Some("no scope check")
-        );
         Ok(())
     }
 

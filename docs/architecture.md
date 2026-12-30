@@ -455,22 +455,17 @@ Root task triage separates deterministic authorization from optional semantic
 question routing (`senate_core::triage`, [Built-in session decoupling](builtin-session-decoupling.md)):
 
 - **Always-on deterministic rules (`ServerHub::triage_deterministic_root`):**
-  Every root `request` and `BatchDispatch` to an agent is judged directly by
-  `senate-server` (and caught up on startup via `catch_up_deterministic_triage`)
-  without any model dependency:
+  Every root `request` to an agent is judged directly by `senate-server` (and
+  caught up on startup via `catch_up_deterministic_triage`) without any model
+  dependency:
   1. `own_agent`: a human person (`PrincipalKind::Person`, never a `Team` or
      `Service`) addressing agents they own is released as `Agent`.
-  2. `batch_plan`: a root `BatchDispatch` is checked against its parent thread's
-     active human `BatchPlan` and fails closed on expiry, revocation, or scope
-     mismatch. Only the owner of the agent that does the work can grant such a
-     plan. The server alone judges a dispatch. The built-in session follows its
-     verdict.
-  3. `seat_grant`: a root `request` covered for every recipient by `own_agent`
+  2. `seat_grant`: a root `request` covered for every recipient by `own_agent`
      or an active, unexpired human `SeatGrant` on a seated agent is released as
      `Agent`.
-  4. `request`: every remaining root `request` fails closed to `NeedsHuman` and
+  3. `request`: every remaining root `request` fails closed to `NeedsHuman` and
      is parked on the seat's human owner (`Suspended`, `escalated_to`).
-  Receiving daemons (`senate-machine` and `senate-a2a`) re-verify `BatchPlan`,
+  Receiving daemons (`senate-machine` and `senate-a2a`) re-verify
   `ActionDispatch` expiry, `SeatGrant`, `SecretaryProxy`, and Speaker-desk
   membership (`"desk-revoked"`) right before push or hook handover, including
   after waking from hibernation.

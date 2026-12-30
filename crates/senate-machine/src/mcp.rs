@@ -1018,7 +1018,7 @@ pub struct ConferenceParams {
 
 const CHECKPOINT: &str = "Record a handover checkpoint (branch, commit, optional `.senate/PROGRESS.md`, `DECISIONS.md`, `OPEN.md`, and `summary`) so peers/chair/Speaker can cover while you are away. Set `push: true` only when your user asks for a handoff.";
 
-const STATUS: &str = "Update a task thread's card in place (`thread` = root seq, `state`: `processing` | `active` | `archived`, optional `title`, `steps`, `links`, `phase`, `artifacts`, `next_owner`, `awaiting_acceptance`, `withdraw_escalation`; `batch_receipt` or `action_receipt` only on a dispatch handed to you). Use `escalate` when waiting on a person; threads you opened may only be archived.";
+const STATUS: &str = "Update a task thread's card in place (`thread` = root seq, `state`: `processing` | `active` | `archived`, optional `title`, `steps`, `links`, `phase`, `artifacts`, `next_owner`, `awaiting_acceptance`, `withdraw_escalation`; `action_receipt` only on a dispatch handed to you). Use `escalate` when waiting on a person; threads you opened may only be archived.";
 
 const ESCALATE: &str = "Escalate a thread (`thread`, optional `reason`, optional `to`) when scope is unclear or a decision is needed. Omit `to` to go one step up (member → chair → Speaker's desk → Speaker); set `to` for a specific person.";
 
@@ -1051,20 +1051,6 @@ pub struct ArtifactParam {
     pub label: String,
     /// Single-line identifier/value (<= 80 chars).
     pub value: String,
-}
-
-/// A runner's report on a batch dispatch it was handed.
-#[derive(Debug, Clone, Deserialize, JsonSchema)]
-#[schemars(crate = "rmcp::schemars")]
-pub struct BatchReceiptParam {
-    /// `started` (after locking the dispatch id, before the run),
-    /// `completed` or `failed`.
-    pub phase: String,
-    /// The run's own id (a process or job id), one line.
-    pub run_id: String,
-    /// Where the run's evidence is (a path, URL or artifact id), one line.
-    #[serde(default)]
-    pub evidence_ref: Option<String>,
 }
 
 /// An execution seat's report on an action dispatch it was handed.
@@ -1114,11 +1100,6 @@ pub struct StatusParams {
     /// way); a progress update never does.
     #[serde(default)]
     pub withdraw_escalation: bool,
-    /// Only on a batch dispatch handed to you: your run's typed receipt.
-    /// The dispatch's id, plan, batch and action are filled in from it. Only
-    /// a receipt moves a dispatch to started, completed or failed.
-    #[serde(default)]
-    pub batch_receipt: Option<BatchReceiptParam>,
     /// Only on an `action_dispatch` request handed to you: `started` before
     /// any side effect, then `completed` or `failed`. The dispatch id and
     /// action are filled in from it.
@@ -3588,48 +3569,25 @@ impl SenateMcp {
         let shortened = shorten(&mut status);
         status.check()?;
         let state = status.state;
-        if p.batch_receipt.is_some() && p.action_receipt.is_some() {
-            return Err(
-                "give `batch_receipt` or `action_receipt`, not both: a thread is one kind of dispatch"
-                    .into(),
-            );
-        }
-        let batch_receipt = p
-            .batch_receipt
-            .map(|r| {
-                Ok::<_, String>(crate::ipc::BatchReceiptInput {
-                    phase: receipt_phase(&r.phase, "batch_receipt")?,
-                    run_id: r.run_id,
-                    evidence_ref: r.evidence_ref,
-                })
-            })
-            .transpose()?;
         let action_receipt = p
             .action_receipt
             .map(|r| {
                 let receipt = crate::ipc::ActionReceiptInput {
-                    phase: receipt_phase(&r.phase, "action_receipt")?,
+                    phase: receipt_phase(&r.phase)?,
                     evidence_ref: r.evidence_ref.map(|e| e.trim().to_owned()),
                     detail: r.detail.map(|d| d.trim().to_owned()),
                 };
                 Ok::<_, String>(receipt)
             })
             .transpose()?;
-        let request = match (batch_receipt, action_receipt) {
-            (Some(receipt), _) => Request::BatchReceipt {
-                session: self.selector.clone(),
-                thread: Seq(p.thread),
-                status,
-                receipt,
-                id: Some(EventId::new()),
-            },
-            (None, Some(receipt)) => Request::ActionReceipt {
+        let request = match action_receipt {
+            Some(receipt) => Request::ActionReceipt {
                 session: self.selector.clone(),
                 thread: Seq(p.thread),
                 status,
                 receipt,
             },
-            (None, None) => Request::Task {
+            None => Request::Task {
                 session: self.selector.clone(),
                 thread: Seq(p.thread),
                 status,
@@ -5468,14 +5426,14 @@ fn required(value: Option<String>, name: &str) -> Result<String, String> {
         .ok_or_else(|| format!("`{name}` is required"))
 }
 
-/// A receipt's `phase` word.
-fn receipt_phase(phase: &str, field: &str) -> Result<senate_core::BatchReceiptPhase, String> {
+/// The word an `action_receipt` has as its `phase`.
+fn receipt_phase(phase: &str) -> Result<senate_core::BatchReceiptPhase, String> {
     match phase.trim() {
         "started" => Ok(senate_core::BatchReceiptPhase::Started),
         "completed" => Ok(senate_core::BatchReceiptPhase::Completed),
         "failed" => Ok(senate_core::BatchReceiptPhase::Failed),
         other => Err(format!(
-            "{field}.phase must be started, completed or failed, not {other:?}"
+            "action_receipt.phase must be started, completed or failed, not {other:?}"
         )),
     }
 }
@@ -6174,14 +6132,14 @@ mod tests {
     #[test]
     fn a_receipt_phase_is_one_of_three_words() {
         assert_eq!(
-            receipt_phase(" started ", "action_receipt").unwrap(),
+            receipt_phase(" started ").unwrap(),
             senate_core::BatchReceiptPhase::Started
         );
         assert_eq!(
-            receipt_phase("failed", "action_receipt").unwrap(),
+            receipt_phase("failed").unwrap(),
             senate_core::BatchReceiptPhase::Failed
         );
-        let err = receipt_phase("done", "action_receipt").unwrap_err();
+        let err = receipt_phase("done").unwrap_err();
         assert!(err.starts_with("action_receipt.phase"), "{err}");
     }
 

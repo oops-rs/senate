@@ -343,10 +343,6 @@ pub struct Inner {
     /// `GET .../threads?include_discussions` served: what only the chair
     /// ledger asks for.
     pub discussion_reads: usize,
-    /// `GET .../batch-context` answers 503 while set.
-    pub batch_context_broken: bool,
-    /// How many `GET .../batch-context` were asked.
-    pub batch_contexts: usize,
     /// The next brief handler signals arrival and waits for release.
     brief_gate: Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>,
     /// Every `GET /v1/resolve`: `(name, committee)`.
@@ -1247,37 +1243,6 @@ async fn brief(State(st): St, UrlPath(committee): UrlPath<String>, headers: Head
 
 /// `GET .../presence`: no live presence here, only each seat's duty
 /// folded from the committee's events.
-async fn batch_context(
-    State(st): St,
-    UrlPath(committee): UrlPath<String>,
-    Query(q): Query<senate_core::BatchContextQuery>,
-    headers: HeaderMap,
-) -> Response {
-    if let Err(r) = auth(&st, &headers) {
-        return r;
-    }
-    let mut inner = st.inner.lock().unwrap();
-    inner.batch_contexts += 1;
-    if inner.batch_context_broken {
-        return StatusCode::SERVICE_UNAVAILABLE.into_response();
-    }
-    let events = inner.events.get(&committee).cloned().unwrap_or_default();
-    let thread = |root: Seq| -> Vec<Event> {
-        events
-            .iter()
-            .filter(|e| e.seq == root || e.thread == Some(root))
-            .cloned()
-            .collect()
-    };
-    Json(senate_core::BatchContext {
-        plan_thread: thread(q.plan_root),
-        dispatch_thread: thread(q.dispatch),
-        people: inner.roster.people(),
-        agents: inner.roster.agents(),
-    })
-    .into_response()
-}
-
 async fn seat_grants(
     State(st): St,
     UrlPath(committee): UrlPath<String>,
@@ -1731,8 +1696,6 @@ impl FakeServer {
                 searches: Vec::new(),
                 brief_broken: false,
                 discussion_reads: 0,
-                batch_context_broken: false,
-                batch_contexts: 0,
                 secretaries: Default::default(),
                 refuse_secretaries: 0,
                 refuse_chair: 0,
@@ -1804,10 +1767,6 @@ impl FakeServer {
             .route("/v1/committees/{committee}/brief", get(brief))
             .route("/v1/committees/{committee}/memory", get(memory))
             .route("/v1/committees/{committee}/presence", get(presence))
-            .route(
-                "/v1/committees/{committee}/batch-context",
-                get(batch_context),
-            )
             .route("/v1/committees/{committee}/seat-grants", get(seat_grants))
             .route("/v1/committees/{committee}/threads", get(threads))
             .route(
@@ -1908,14 +1867,6 @@ impl FakeServer {
     }
 
     /// Make `GET .../brief` fail (500) or work again.
-    pub fn set_batch_context_broken(&self, broken: bool) {
-        self.state.inner.lock().unwrap().batch_context_broken = broken;
-    }
-
-    pub fn batch_contexts(&self) -> usize {
-        self.state.inner.lock().unwrap().batch_contexts
-    }
-
     pub fn set_brief_broken(&self, broken: bool) {
         self.state.inner.lock().unwrap().brief_broken = broken;
     }

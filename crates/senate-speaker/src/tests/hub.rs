@@ -63,42 +63,6 @@ pub(crate) struct MemoryHub {
 }
 
 impl MemoryHub {
-    /// The server's part for a dispatch: the verdict of the plan's scope
-    /// check, and the wait for a person when it is refused.
-    async fn judge_dispatch(&self, event: &Event) -> Result<(), HubError> {
-        let plan_thread = match senate_core::BatchDispatch::of(event) {
-            Some(d) => self.thread(&event.committee, d.parent_root).await?,
-            None => Vec::new(),
-        };
-        let roster = self.lock().roster.clone();
-        let Some(triage) = senate_core::deterministic_root_triage(
-            event,
-            &roster,
-            &plan_thread,
-            &Default::default(),
-            &roster.agents(),
-            senate_core::Locale::Zh,
-            Utc::now(),
-        ) else {
-            return Ok(());
-        };
-        let zh = senate_core::Locale::Zh;
-        self.append(senate_core::triage_note_event(
-            &event.committee,
-            event.seq,
-            &triage,
-            None,
-            zh,
-        ))
-        .await?;
-        if triage.verdict == senate_core::TriageVerdict::NeedsHuman
-            && let Some(park) = senate_core::park_on_owner_event(event, &roster, &triage, None, zh)
-        {
-            self.append(park).await?;
-        }
-        Ok(())
-    }
-
     pub(crate) fn new() -> Arc<Self> {
         Self::with_capacity(1024)
     }
@@ -462,9 +426,6 @@ impl senate_core::hub::FixtureBackend for MemoryHub {
         };
         // No receivers is fine: nothing is listening yet.
         let _ = self.tx.send(stored.clone());
-        if senate_core::is_dispatch(&stored) {
-            self.judge_dispatch(&stored).await?;
-        }
         Ok(Appended {
             event: stored,
             duplicate: false,

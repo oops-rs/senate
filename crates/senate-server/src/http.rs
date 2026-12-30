@@ -179,10 +179,6 @@ pub(crate) fn router(state: AppState) -> Router {
         )
         .route("/v1/committees/{committee}/threads", get(threads))
         .route("/v1/committees/{committee}/presence", get(presence))
-        .route(
-            "/v1/committees/{committee}/batch-context",
-            get(batch_context),
-        )
         .route("/v1/committees/{committee}/seat-grants", get(seat_grants))
         .route("/v1/committees/{committee}/delegation", get(delegation))
         .route(
@@ -391,28 +387,6 @@ async fn remove_alias(
     )
     .await?;
     Ok(StatusCode::NO_CONTENT)
-}
-
-/// `GET .../batch-context`: what a bridge re-checks a granted batch
-/// dispatch against just before it hands it over
-/// ([`sins::delivery_check`]): the plan's thread and the dispatch's
-/// own as stored now, the people and the agents seated now.
-async fn batch_context(
-    State(state): State<AppState>,
-    person: Person,
-    caller: CallerCommittee,
-    path: Result<Path<String>, PathRejection>,
-    params: Result<Query<sins::BatchContextQuery>, QueryRejection>,
-) -> Result<Json<sins::BatchContext>, ApiFailure> {
-    let value = crate::ops::common::batch_context(
-        state.ops,
-        person,
-        caller.0,
-        decode_path(path),
-        query(params).map_err(Into::into),
-    )
-    .await?;
-    Ok(Json(value))
 }
 
 /// The person's own in-process link, with the desk that settles dispatches.

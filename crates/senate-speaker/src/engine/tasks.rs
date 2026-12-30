@@ -144,18 +144,6 @@ impl Engine {
         if !self.judges(&event.committee) {
             return Ok(RootVerdict::Skip);
         }
-        // Whether a plan covers a dispatch is for the server alone: it knows
-        // every agent that was not removed from the committee, and writes the
-        // verdict and the wait for a person itself.
-        if senate_core::is_dispatch(event) {
-            return Ok(match self.hub.triage_deterministic_root(event).await? {
-                Some(triage) => RootVerdict::Logged {
-                    triage,
-                    already_parked: true,
-                },
-                None => RootVerdict::Skip,
-            });
-        }
         let (seat_grants, seated) = if event.kind == Kind::Request {
             (
                 self.hub.seat_grants(&event.committee).await?,

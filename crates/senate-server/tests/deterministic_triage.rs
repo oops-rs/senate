@@ -11,19 +11,17 @@ use std::sync::Arc;
 use chrono::{Duration, Utc};
 use common::*;
 use reqwest::{Method, StatusCode};
-use senate_core::api::{AppendResponse, CALLER_COMMITTEE_HEADER, Me, ThreadsPage};
+use senate_core::api::{AppendResponse, CALLER_COMMITTEE_HEADER, Me};
 use senate_core::task::WatchdogPhase;
 use senate_core::{
-    Address, BatchAction, BatchContext, BatchDispatch, BatchPlan, BatchPlanRevocation, BatchStage,
-    Event, EventId, Kind, NewEvent, Principal, PrincipalKind, RULE_BATCH_PLAN, RULE_BATCH_REFUSED,
-    RULE_OWN_AGENT, RULE_REQUEST, RULE_SEAT_GRANT, SeatGrant, SeatGrantRevocation, Seq,
-    StatusPayload, StatusState, TriagePayload, TriageVerdict, meta,
+    Address, Event, Kind, NewEvent, Principal, PrincipalKind, RULE_OWN_AGENT, RULE_REQUEST,
+    RULE_SEAT_GRANT, SeatGrant, SeatGrantRevocation, Seq, StatusPayload, StatusState,
+    TriagePayload, TriageVerdict, meta,
 };
 use senate_log::{LogStore, MemoryStore};
 use senate_server::{Server, ServerConfig, TokenConfig, WatchdogConfig};
 use serde_json::json;
 
-const SHA: &str = "0a6e8a10c0ffee0a6e8a10c0ffee0a6e8a10c0ff";
 const OPS_TOKEN: &str = "ops-team-token";
 const SVC_TOKEN: &str = "svc-token";
 
@@ -246,174 +244,6 @@ async fn zero_built_in_seat_grant_and_revocation() {
     assert_eq!(parked.len(), 1);
     assert_eq!(parked[0].state, StatusState::Suspended);
     assert_eq!(parked[0].escalated_to, Some(name("alice")));
-
-    server.running.shutdown().await.unwrap();
-}
-
-#[tokio::test]
-async fn zero_built_in_batch_plan_granted_revoked_and_human_only_batch_context() {
-    let server = start_server(Arc::new(MemoryStore::new()), None, |c| {
-        c.roster.speaker = Some("senator::alice".parse().unwrap());
-        c.roster
-            .principals
-            .push(Principal::of_kind(name("ops"), PrincipalKind::Team));
-        c.roster
-            .principals
-            .push(Principal::of_kind(name("svc"), PrincipalKind::Service));
-        c.tokens
-            .push(TokenConfig::with_token(name("ops"), OPS_TOKEN));
-        c.tokens
-            .push(TokenConfig::with_token(name("svc"), SVC_TOKEN));
-    })
-    .await;
-
-    let eval_root = server.append("evaluation office#500").await;
-    for (token, agent) in [(BOB, "claude"), (ALICE, "codex")] {
-        post_ok(
-            &server,
-            token,
-            &NewEvent::new(committee(), Kind::Note, agent_addr(agent), "here"),
-        )
-        .await;
-    }
-
-    let plan = BatchPlan {
-        plan_id: EventId::new(),
-        committee: committee(),
-        parent_root: eval_root.seq,
-        evaluation_id: Some("office#500".into()),
-        repo: "oops-rs/office".into(),
-        base_sha: SHA.into(),
-        authorized_by: name("alice"),
-        authorized_caller: path("claude"),
-        execution_seat: path("codex"),
-        allowed_batches: vec!["case-1".into(), "case-2".into()],
-        allowed_actions: vec![BatchAction::Test],
-        expires_at: Utc::now() + Duration::hours(2),
-    };
-    let mut plan_note = NewEvent::new(committee(), Kind::Note, person_addr("alice"), "batch plan")
-        .in_thread(plan.parent_root)
-        .with_meta(meta::BATCH_PLAN, plan.value());
-    plan_note.id = plan.plan_id.clone();
-    post_ok(&server, ALICE, &plan_note).await;
-
-    let make_dispatch = |batch_id: &str| {
-        let d = BatchDispatch {
-            plan_id: plan.plan_id.clone(),
-            parent_root: plan.parent_root,
-            batch_id: batch_id.into(),
-            action: BatchAction::Test,
-            repo: "oops-rs/office".into(),
-            base_sha: SHA.into(),
-        };
-        let mut req = NewEvent::new(
-            committee(),
-            Kind::Request,
-            agent_addr("claude"),
-            format!("run {batch_id}"),
-        )
-        .to(agent_addr("codex"))
-        .with_meta(meta::BATCH_DISPATCH, d.value());
-        req.id = d.event_id();
-        req
-    };
-
-    // 1. In-scope BatchDispatch is immediately granted with zero Built-in!
-    let granted = post_ok(&server, BOB, &make_dispatch("case-1")).await;
-    let granted_thread = thread_events(&server, granted.seq).await;
-    let verdicts = speaker_verdicts(&granted_thread, granted.seq);
-    assert_eq!(verdicts.len(), 1, "{granted_thread:#?}");
-    assert_eq!(verdicts[0].verdict, TriageVerdict::Agent);
-    assert_eq!(verdicts[0].rule.as_deref(), Some(RULE_BATCH_PLAN));
-    assert!(speaker_statuses(&granted_thread, granted.seq).is_empty());
-
-    let page: ThreadsPage = server
-        .request(
-            Method::GET,
-            &senate_core::api::threads_path(&committee()),
-            ALICE,
-        )
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    let summary = page.threads.iter().find(|t| t.root == granted.seq).unwrap();
-    assert_eq!(summary.triage, Some(TriageVerdict::Agent));
-    assert_eq!(
-        senate_core::batch_stage(
-            &granted,
-            &granted_thread,
-            senate_core::BatchDelivery::Unknown
-        ),
-        Some(BatchStage::Granted)
-    );
-
-    // batch-context includes only human principals in `people` (excludes Team/Service).
-    let ctx: BatchContext = server
-        .request(
-            Method::GET,
-            &senate_core::api::batch_context_path(&committee()),
-            BOB,
-        )
-        .query(&[
-            ("plan_root", eval_root.seq.0.to_string()),
-            ("dispatch", granted.seq.0.to_string()),
-        ])
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    assert!(ctx.people.is_person(&path("alice")));
-    assert!(!ctx.people.is_person(&path("ops")));
-    assert!(!ctx.people.is_person(&path("svc")));
-    assert!(matches!(
-        senate_core::delivery_check(&granted, &ctx, Utc::now()),
-        senate_core::DeliveryCheck::Deliver(_)
-    ));
-
-    // 2. Out-of-scope BatchDispatch gets NeedsHuman + parked on execution seat's owner.
-    let out_of_scope = post_ok(&server, BOB, &make_dispatch("case-99")).await;
-    let oos_thread = thread_events(&server, out_of_scope.seq).await;
-    let oos_verdicts = speaker_verdicts(&oos_thread, out_of_scope.seq);
-    assert_eq!(oos_verdicts.len(), 1);
-    assert_eq!(oos_verdicts[0].verdict, TriageVerdict::NeedsHuman);
-    assert_eq!(oos_verdicts[0].rule.as_deref(), Some(RULE_BATCH_REFUSED));
-    let oos_parked = speaker_statuses(&oos_thread, out_of_scope.seq);
-    assert_eq!(oos_parked.len(), 1);
-    assert_eq!(oos_parked[0].state, StatusState::Suspended);
-    assert_eq!(oos_parked[0].escalated_to, Some(name("alice")));
-
-    // 3. Revoked BatchPlan -> subsequent listed batch is refused & parked!
-    post_ok(
-        &server,
-        ALICE,
-        &NewEvent::new(committee(), Kind::Note, person_addr("alice"), "revoke plan")
-            .in_thread(eval_root.seq)
-            .with_meta(
-                meta::BATCH_PLAN_REVOKE,
-                BatchPlanRevocation {
-                    plan_id: plan.plan_id.clone(),
-                    revoked_by: name("alice"),
-                    reason: Some("stop batch".into()),
-                }
-                .value(),
-            ),
-    )
-    .await;
-    let after_revoke = post_ok(&server, BOB, &make_dispatch("case-2")).await;
-    let rev_thread = thread_events(&server, after_revoke.seq).await;
-    let rev_verdicts = speaker_verdicts(&rev_thread, after_revoke.seq);
-    assert_eq!(rev_verdicts.len(), 1);
-    assert_eq!(rev_verdicts[0].verdict, TriageVerdict::NeedsHuman);
-    assert_eq!(rev_verdicts[0].rule.as_deref(), Some(RULE_BATCH_REFUSED));
-    assert_eq!(
-        speaker_statuses(&rev_thread, after_revoke.seq)[0].escalated_to,
-        Some(name("alice"))
-    );
 
     server.running.shutdown().await.unwrap();
 }

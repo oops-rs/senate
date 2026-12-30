@@ -211,16 +211,13 @@ pub(crate) fn request_effect(request: &Request) -> RequestEffect {
         | Request::Say { .. }
         | Request::RecordDecision { .. } => PersonWrite,
 
-        // A person's batch plan grants agents execution authority: on the
-        // person's own confirmation only. Revoking one only takes it away.
         // Resume only a durable, already confirmed plan. Never take new
         // rows from this request when the pending flag is set.
         Request::Personal(ipc::PersonalRequest::EnableChairs { reviewed }) if reviewed.pending => {
             Operator
         }
-        Request::Personal(ipc::PersonalRequest::EnableChairs { .. })
-        | Request::BatchGrant { .. } => Presence,
-        Request::Personal(_) | Request::BatchRevoke { .. } => Operator,
+        Request::Personal(ipc::PersonalRequest::EnableChairs { .. }) => Presence,
+        Request::Personal(_) => Operator,
 
         // A person's seat grant lets a collaborator (and optionally their
         // agents) send Kind::Request directly to one of the person's seats:
@@ -599,7 +596,6 @@ pub(crate) fn request_effect(request: &Request) -> RequestEffect {
         | Request::SecretaryWork { .. }
         | Request::Approvals
         | Request::SeatGrants { .. }
-        | Request::BatchReceipt { .. }
         | Request::ActionReceipt { .. }
         | Request::Checkpoint { .. } => SessionOrRead,
     }
@@ -641,7 +637,6 @@ pub(crate) fn refused_behind_ssh(request: &Request) -> bool {
             ..
         }
         | Request::Personal(_)
-        | Request::BatchRevoke { .. }
         | Request::SeatGrantRevoke { .. }
         | Request::Secretaries { .. }
         | Request::OrderRunNow { .. }
@@ -662,8 +657,8 @@ pub(crate) fn behind_ssh_refusal() -> IpcError {
 
 fn routine_operator_action(request: &Request) -> bool {
     // Observe, cards, history deletion, host repair/restart, aliases, seats,
-    // batch-plan revocation and desk-worker admin exercise the actual caller
-    // check in disposable fixtures too.
+    // and desk-worker admin exercise the actual caller check in disposable
+    // fixtures too.
     if matches!(
         request,
         Request::VerifyHostOperator
@@ -682,7 +677,6 @@ fn routine_operator_action(request: &Request) -> bool {
                 ..
             }
             | Request::Personal(_)
-            | Request::BatchRevoke { .. }
             | Request::SeatGrantRevoke { .. }
             | Request::SetReviewMode { .. }
     ) {
@@ -773,10 +767,6 @@ pub(super) fn person_only_in(request: &Request, locale: Locale) -> Option<&'stat
             )
         }
         Request::Personal(_) => locale.pick("请本人在控制面本机管理个人授权。","Manage personal grants from your own terminal on the control plane."),
-        Request::BatchGrant { .. } | Request::BatchRevoke { .. } => locale.pick(
-            "批次计划只能由本人在自己的终端或 Senate app 中授予或撤销（`senate batch grant` / `senate batch revoke`）",
-            "Only the person grants or revokes a batch plan, from their own terminal or the Senate app (`senate batch grant` / `senate batch revoke`)",
-        ),
         Request::SeatGrant { .. } | Request::SeatGrantRevoke { .. } => locale.pick(
             "席位授权只能由本人在自己的终端或 Senate app 中授予或撤销（`senate seat grant` / `senate seat revoke`）",
             "Only the person grants or revokes seat collaborator access, from their own terminal or the Senate app (`senate seat grant` / `senate seat revoke`)",
@@ -995,7 +985,6 @@ pub(crate) fn always_requires_touch(request: &Request) -> bool {
             ..
         } | Request::DeskApproveBatch { .. }
             | Request::Personal(ipc::PersonalRequest::EnableChairs { .. })
-            | Request::BatchGrant { .. }
             | Request::SeatGrant { .. }
             | Request::Authorize { .. }
             | Request::Joint(ipc::JointRequest::Open { .. } | ipc::JointRequest::Dissolve { .. })

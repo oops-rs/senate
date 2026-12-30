@@ -72,12 +72,6 @@ pub fn threads_path(committee: &CommitteeId) -> String {
     format!("/v1/committees/{committee}/threads")
 }
 
-/// `GET .../batch-context`: what a bridge re-checks a batch dispatch
-/// against just before it delivers it ([`crate::BatchContext`]).
-pub fn batch_context_path(committee: &CommitteeId) -> String {
-    format!("/v1/committees/{committee}/batch-context")
-}
-
 /// Validate a queued delegation against the committee writer at handover.
 pub fn delegation_path(committee: &CommitteeId, seq: Seq) -> String {
     format!("/v1/committees/{committee}/delegation?seq={seq}")
@@ -187,7 +181,6 @@ fn routes_preserve_the_wire_paths() -> Result<(), Box<dyn std::error::Error>> {
         (memory_path(&c), "memory"),
         (brief_path(&c), "brief"),
         (threads_path(&c), "threads"),
-        (batch_context_path(&c), "batch-context"),
         (delegation_path(&c, Seq(9)), "delegation?seq=9"),
         (seat_grants_path(&c), "seat-grants"),
         (presence_path(&c), "presence"),

@@ -1,6 +1,6 @@
 //! Seat owner collaborator grants (`SeatGrant`): deterministic verdict in the
 //! Speaker's `root_verdict` and `Engine::relay` (strictly after `own_agent`
-//! and `batch_dispatch`, before `request`). Never asks the model.
+//! and before `request`). Never asks the model.
 
 use senate_core::hub::FixtureBackend as _;
 

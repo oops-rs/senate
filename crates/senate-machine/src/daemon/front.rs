@@ -1362,7 +1362,6 @@ macro_rules! request_selector {
             | Request::Brief { session, .. }
             | Request::Bound { session, .. }
             | Request::Task { session, .. }
-            | Request::BatchReceipt { session, .. }
             | Request::ActionReceipt { session, .. }
             | Request::Escalate { session, .. }
             | Request::Take { session, .. }
@@ -1509,12 +1508,10 @@ macro_rules! request_selector {
             | Request::DeskDecide { .. }
             | Request::DeskApproveBatch { .. }
             | Request::RecordDecision { .. }
-            | Request::BatchGrant { .. }
             | Request::WorkerAdmission { .. }
             | Request::OutsideHandover { .. }
             | Request::HandoverResult { .. }
             | Request::Personal(_)
-            | Request::BatchRevoke { .. }
             | Request::SeatGrant { .. }
             | Request::SeatGrantRevoke { .. }
             | Request::SeatGrants { .. }

@@ -310,7 +310,6 @@ pub(super) fn refusal(request: &Request) -> Option<IpcError> {
         | Request::Checkpoint { .. }
         | Request::Send { .. }
         | Request::ChatThread { .. }
-        | Request::BatchReceipt { .. }
         | Request::ActionReceipt { .. }
         | Request::Thread { .. }
         // Governance reads, and opening or revising a proposal as itself.
@@ -435,9 +434,7 @@ pub(super) fn refusal(request: &Request) -> Option<IpcError> {
         Request::Say { .. }
         | Request::Take { .. }
         | Request::RecordDecision { .. }
-        | Request::BatchGrant { .. }
         | Request::Personal(_)
-        | Request::BatchRevoke { .. }
         | Request::SeatGrant { .. }
         | Request::SeatGrantRevoke { .. }
         | Request::SeatGrants { .. }

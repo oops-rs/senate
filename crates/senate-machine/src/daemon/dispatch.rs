@@ -834,21 +834,6 @@ impl Shared {
                 };
                 wrap(on_heap(|| self.on_task(&session, thread, status, id, acting, None)).await)
             }
-            Request::BatchReceipt {
-                session,
-                thread,
-                status,
-                receipt,
-                id,
-            } => {
-                let acting = Acting {
-                    committee: None,
-                    agent: None,
-                    as_person: false,
-                };
-                let receipt = Some(crate::ipc::TaskReceipt::Batch(receipt));
-                wrap(on_heap(|| self.on_task(&session, thread, status, id, acting, receipt)).await)
-            }
             Request::ActionReceipt {
                 session,
                 thread,
@@ -861,8 +846,7 @@ impl Shared {
                     as_person: false,
                 };
                 // The daemon writes it with the receipt's derived id.
-                let receipt = Some(crate::ipc::TaskReceipt::Action(receipt));
-                wrap(on_heap(|| self.on_task(&session, thread, status, None, acting, receipt)).await)
+                wrap(on_heap(|| self.on_task(&session, thread, status, None, acting, Some(receipt))).await)
             }
             Request::Escalate {
                 session,
@@ -880,43 +864,6 @@ impl Shared {
                 id,
                 committee,
             } => wrap(on_heap(|| self.on_take(&session, thread, id, committee)).await),
-            Request::BatchGrant {
-                committee,
-                thread,
-                repo,
-                base_sha,
-                caller,
-                seat,
-                batches,
-                actions,
-                expires_at,
-                evaluation,
-                note,
-                id,
-            } => {
-                let plan = senate_core::BatchPlan {
-                    plan_id: id,
-                    committee,
-                    parent_root: thread,
-                    evaluation_id: evaluation,
-                    repo,
-                    base_sha,
-                    authorized_by: self.config.person.clone(),
-                    authorized_caller: caller,
-                    execution_seat: seat,
-                    allowed_batches: batches,
-                    allowed_actions: actions,
-                    expires_at,
-                };
-                wrap(on_heap(|| self.on_batch_grant(plan, note)).await)
-            }
-            Request::BatchRevoke {
-                committee,
-                thread,
-                plan,
-                reason,
-                id,
-            } => wrap(on_heap(|| self.on_batch_revoke(committee, thread, plan, reason, id)).await),
             Request::SeatGrant {
                 committee,
                 target_seat,

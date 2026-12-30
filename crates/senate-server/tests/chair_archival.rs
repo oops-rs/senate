@@ -375,13 +375,11 @@ async fn the_bridge_may_stamp_a_bare_archive_by_the_asker_or_chair() {
         );
 
         // Malformed receipts are rejected before the archive check.
-        for key in [meta::BATCH_RECEIPT, meta::ACTION_RECEIPT] {
-            let extra = stamped.clone().with_meta(key, json!({}));
-            assert_eq!(
-                local(&extra).await.unwrap().status(),
-                StatusCode::BAD_REQUEST
-            );
-        }
+        let extra = stamped.clone().with_meta(meta::ACTION_RECEIPT, json!({}));
+        assert_eq!(
+            local(&extra).await.unwrap().status(),
+            StatusCode::BAD_REQUEST
+        );
         let mut titled = StatusPayload::new(StatusState::Archived);
         titled.title = Some("renamed".into());
         for extra in [

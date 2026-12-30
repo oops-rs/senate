@@ -136,8 +136,7 @@ availability model (`senate_core::secretary_dispatch`,
   triggering a wake for a desk-only item — and again inside `deliver_to` /
   `recheck_batches` right before push or hook handover to the woken session —
   the daemon cancels revoked `SPEAKER_META` items (`"desk-revoked"`) and
-  re-verifies `BatchPlan` dispatches, `ActionDispatch` TTLs, collaborator
-  `SeatGrant`s, and `ExecutionAuthMode::SecretaryProxy` grants against the
+  re-verifies `ActionDispatch` TTLs, collaborator `SeatGrant`s, and `ExecutionAuthMode::SecretaryProxy` grants against the
   server.
 
 ## Validation

@@ -8,7 +8,6 @@ mod agents;
 mod agreement;
 mod announcement;
 mod basis_brain;
-mod batch_plan;
 mod bot_seats;
 mod confirm;
 mod continuity;

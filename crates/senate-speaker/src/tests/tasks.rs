@@ -234,6 +234,29 @@ async fn own_agent_holds_for_any_of_the_persons_agents_and_not_for_someone_elses
     assert!(rig.brain.triage_inputs().is_empty());
 }
 
+/// What an agent asks for inside a thread that already runs gets no verdict
+/// of its own: the Speaker grants it nothing.
+#[tokio::test]
+async fn a_request_inside_a_released_thread_gets_no_verdict_of_its_own() {
+    let hub = bound_hub().await;
+    let rig = Rig::start(hub).await;
+    let root = rig
+        .append(request(user("bob"), agent("bob"), "run case-1"))
+        .await;
+    rig.settle().await;
+    let follow = rig
+        .append(request(agent("alice"), agent("bob"), "also deploy it").in_thread(root.seq))
+        .await;
+    rig.settle().await;
+    let events = rig.hub.events(&refund());
+    assert_eq!(verdicts(&events, root.seq).len(), 1);
+    assert!(verdicts(&events, follow.seq).is_empty(), "{events:#?}");
+    assert!(senate_core::is_agent_request_in_thread(
+        &follow,
+        &senate_core::People::new([name("alice"), name("bob"), name("pm")])
+    ));
+}
+
 #[tokio::test]
 async fn a_brain_failure_is_unsure() {
     let hub = bound_hub().await;

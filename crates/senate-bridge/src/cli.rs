@@ -11,8 +11,6 @@ mod cli_a2a;
 mod cli_agenda;
 #[path = "cli_appointment.rs"]
 mod cli_appointment;
-#[path = "cli_batch.rs"]
-mod cli_batch;
 #[path = "cli_chat.rs"]
 mod cli_chat;
 #[path = "cli_cleanup.rs"]
@@ -325,11 +323,6 @@ enum Cmd {
     Personal {
         #[command(subcommand)]
         action: cli_personal::PersonalCmd,
-    },
-    /// Grant or revoke a batch plan for an agent's batch dispatches.
-    Batch {
-        #[command(subcommand)]
-        action: cli_batch::BatchCmd,
     },
     /// Grant, revoke or list collaborator access to your agent seats.
     Seat {
@@ -1039,7 +1032,6 @@ fn run(command: Cmd, output: Output) -> anyhow::Result<()> {
         Cmd::Appointment(args) => cli_appointment::run(args),
         Cmd::Desk(args) => cli_desk::run(args),
         Cmd::Personal { action } => cli_personal::run(action),
-        Cmd::Batch { action } => cli_batch::run(action),
         Cmd::Seat { action } => cli_seat::run(action),
         Cmd::Update(args) => cli_update::run(args, cli_locale()),
         Cmd::Setup {

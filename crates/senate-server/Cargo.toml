@@ -81,10 +81,6 @@ name = "authority_boundary"
 required-features = ["http"]
 
 [[test]]
-name = "batch_plan"
-required-features = ["http"]
-
-[[test]]
 name = "brief"
 required-features = ["http"]
 

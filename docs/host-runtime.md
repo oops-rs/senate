@@ -96,11 +96,6 @@ session, `senate-machine` (`daemon/batch.rs` and `daemon/delivery.rs`)
 independently re-verifies execution authority right before push or hook handover
 ([Built-in session decoupling](builtin-session-decoupling.md)):
 
-- **`BatchPlan` dispatches (`recheck_batch`):** re-checked against the parent
-  thread and roster on the server; out-of-scope, expired, or revoked plans are
-  cancelled (`plan_revalidation_refused`), and dispatches with ambiguous prior
-  handover state fail closed (`reconcile_needed`) so a runner never starts twice
-  on one grant.
 - **`ActionDispatch` expiry:** approved v1 action dispatches whose
   `ActionSpec::expired(now)` TTL elapsed while waiting are cancelled
   (`action_dispatch_expired`).
@@ -118,8 +113,8 @@ independently re-verifies execution authority right before push or hook handover
   triggering a hibernation wake and right before `deliver_to` if the session's
   agent no longer presides on `Office::desk`.
 
-Whenever the server cannot be reached to complete a required `BatchPlan`,
-`SeatGrant`, or `SecretaryProxy` recheck, the item stays held (`Recheck::Unchecked`,
+Whenever the server cannot be reached to complete a required `SeatGrant` or
+`SecretaryProxy` recheck, the item stays held (`Recheck::Unchecked`,
 retried after `BATCH_RECHECK = 5s`) and is never injected unchecked into a
 hosted session.
 

@@ -76,15 +76,6 @@ pub trait SenateApi: Send + Sync {
         after: Seq,
         senator: &SenatorName,
     ) -> anyhow::Result<SenateStream>;
-    /// `GET .../batch-context`: the plan's thread and roster for delivery-time check.
-    async fn batch_context(
-        &self,
-        committee: &CommitteeId,
-        query: &senate_core::BatchContextQuery,
-    ) -> anyhow::Result<senate_core::BatchContext> {
-        let _ = (committee, query);
-        Err(anyhow!("batch_context is not supported by this SenateApi"))
-    }
     async fn delegation(
         &self,
         _committee: &CommitteeId,
@@ -372,20 +363,6 @@ impl SenateApi for HttpSenate {
             .await
             .context("opening the committee stream")?;
         Ok(sse_stream(status_checked(response, "stream").await?))
-    }
-
-    async fn batch_context(
-        &self,
-        committee: &CommitteeId,
-        query: &senate_core::BatchContextQuery,
-    ) -> anyhow::Result<senate_core::BatchContext> {
-        let response = self
-            .authed(self.http.get(self.url(&api::batch_context_path(committee))))
-            .query(query)
-            .send()
-            .await
-            .context("reading batch context")?;
-        Ok(checked(response, "batch_context").await?.json().await?)
     }
 
     async fn delegation(

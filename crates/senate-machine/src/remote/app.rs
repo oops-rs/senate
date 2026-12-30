@@ -215,8 +215,8 @@ pub(crate) fn required_scope(request: &Request) -> Option<AppScope> {
         | Request::Desk { set: Some(_) }
         | Request::Secretaries { .. }
         // Speaker-level here (archiving a committee) or acts on who holds
-        // authority: seat and batch grants and their revocation, review
-        // modes, joint mandates, secretaries and seats.
+        // authority: seat grants and their revocation, review modes, joint
+        // mandates, secretaries and seats.
         | Request::ArchiveCommittee { .. }
         | Request::SetCommitteeVisibility {
             action:
@@ -226,8 +226,6 @@ pub(crate) fn required_scope(request: &Request) -> Option<AppScope> {
         }
         | Request::SeatGrant { .. }
         | Request::SeatGrantRevoke { .. }
-        | Request::BatchGrant { .. }
-        | Request::BatchRevoke { .. }
         | Request::SetReviewMode { .. }
         | Request::Joint(
             crate::ipc::JointRequest::Open { .. } | crate::ipc::JointRequest::Dissolve { .. },
