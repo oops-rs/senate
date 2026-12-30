@@ -3322,6 +3322,37 @@ async fn the_person_governs_in_person_here_and_at_a_compute_node() -> anyhow::Re
     Ok(())
 }
 
+/// Nobody checks the person at a compute node before they start a session on
+/// the control plane, so its first task does not say that somebody did.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_task_given_from_a_compute_node_does_not_claim_a_check() -> anyhow::Result<()> {
+    let dir = crate::testenv::short_tempdir()?;
+    let (server, front) = rig(dir.path(), Arc::new(senate_log::MemoryStore::new())).await;
+    let hub = Arc::new(front);
+    let input = first_task_input(dir.path())?;
+    let request = serde_json::json!({
+        "op": "spawn", "runtime": "claude", "committee": project(), "cwd": input.cwd,
+        "prompt": "Look after the backlog", "machine": "studio",
+    });
+    let (node, _stop) = paired(&server, hub.clone(), dir.path()).await?;
+    let reply = asked(
+        &node,
+        "person-terminal",
+        false,
+        serde_json::from_value(request)?,
+    )
+    .await;
+    assert!(reply.ok, "{:?}", reply.error);
+    let started: ipc::SpawnReply = serde_json::from_value(reply.result.unwrap())?;
+    let task = started.request.expect("a first task");
+    let task = hub.primary().fetch_event(&project(), task).await?;
+    assert_eq!(task.from, Address::senator(&agent("alice")));
+    assert_eq!(task.in_person(), Some(senate_core::InPerson::Unverified));
+    server.shutdown().await?;
+    Ok(())
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn failed_sleep_stops_followup_and_notifies_once() -> anyhow::Result<()> {

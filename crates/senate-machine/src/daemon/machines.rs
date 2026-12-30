@@ -1286,6 +1286,9 @@ impl Front {
         } else {
             "session"
         };
+        // A node says so of whatever its person asks. Only for what they decide
+        // in person does it mean that somebody checked.
+        let present = user_verified && approval_guard::decided_in_person(&request);
         let call = approval_guard::VERIFIED_ORIGIN.scope(origin, async {
             match request {
                 Request::Machines => {
@@ -1327,6 +1330,7 @@ impl Front {
                 request => Box::pin(self.dispatch_authorized(request)).await,
             }
         });
+        let call = approval_guard::PRESENT.scope(present, call);
         Ok(USER_VERIFIED.scope(user_verified, call).await)
     }
 
