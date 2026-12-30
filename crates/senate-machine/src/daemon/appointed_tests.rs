@@ -3119,6 +3119,7 @@ async fn single_task_approval_from_mac_paired_app_and_compute_node() -> anyhow::
 
 /// `request`, asked at `front` from `origin`. `checked`: that machine asked the
 /// person to confirm it.
+#[cfg(unix)]
 async fn asked(front: &Arc<Front>, origin: &'static str, checked: bool, request: Request) -> Reply {
     use approval_guard::{PRESENT, VERIFIED_ORIGIN};
     let served = Box::pin(front.dispatch_confirmed_host(request, checked));
