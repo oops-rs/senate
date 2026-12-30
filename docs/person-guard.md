@@ -372,9 +372,11 @@ its server. No header, event or network connection carries it, so a copied token
 cannot claim it. A compute node passes these decisions to the control plane over
 their authenticated connection, with the result of its own presence check. With
 `user_presence_auth = true` the control plane takes a Speaker-level decision only
-if the node checked. An agent on a compute node cannot ask its person to confirm
-an execution authorization while the command chain is on. The person decides the
-request on the desk instead.
+if the node checked. So the signed app on a node asks for Touch ID also where its
+own word is enough on the control plane. What a node cannot check, the person
+decides on the control plane. An agent on a compute node cannot ask its person to
+confirm an execution authorization while the command chain is on. The person
+decides the request on the desk instead.
 
 ## The machine server's credentials
 

@@ -668,16 +668,25 @@ impl Front {
         }
     }
 
-    /// What the person decides at a compute node, decided on its control
-    /// plane while the server asks for more than their token: only that machine
-    /// can tell it that they decide ([`approval_guard::in_person`]). `None`
-    /// serves it here.
+    /// Whether what the person decides at this compute node is decided on its
+    /// control plane: the server asks for more than their token, and only that
+    /// machine can tell it that they decide ([`approval_guard::in_person`]).
+    pub(super) async fn hub_decides(&self) -> Result<bool, IpcError> {
+        if self.hub_route().is_none() {
+            return Ok(false);
+        }
+        let me = self.primary().verified_me().await?;
+        Ok(me.command_chain || !me.in_person_actions.is_empty())
+    }
+
+    /// The control plane's answer to what the person decides at this compute
+    /// node, if it decides that ([`Self::hub_decides`]).
     pub(super) async fn decide_on_hub(&self, request: &Request) -> Option<Reply> {
         let hub = self.hub_route()?;
         approval_guard::in_person()?;
-        match self.primary().verified_me().await {
-            Ok(me) if !me.command_chain && me.in_person_actions.is_empty() => None,
-            Ok(_) => Some(hub.call(request, false).await),
+        match self.hub_decides().await {
+            Ok(false) => None,
+            Ok(true) => Some(hub.call(request, false).await),
             Err(error) => Some(Reply::err(error)),
         }
     }

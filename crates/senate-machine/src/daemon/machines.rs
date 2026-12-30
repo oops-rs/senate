@@ -1255,7 +1255,8 @@ impl Front {
             || (approval_guard::decided_in_person(&request) && !self.user_presence_auth);
         if crate::remote::app_requires_verification(&request) && !confirmed && !caller_is_agent {
             return Err(
-                "confirm this Speaker action with your person on the compute node first".into(),
+                "Confirm this on the compute node, or decide it on the control plane / 请在计算节点上确认，或到控制面决定"
+                    .into(),
             );
         }
         if let Some(selector) = super::front::selector_mut(&mut request) {

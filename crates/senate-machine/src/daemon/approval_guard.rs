@@ -1286,7 +1286,9 @@ impl Front {
         let require_touch = (answers_a_prompt(&request)
             && crate::app_confirmation::macos::approvals_require_touch(home))
             || always_requires_touch(&request)
-            || self.chair_confirmation_needed(&request);
+            || self.chair_confirmation_needed(&request)
+            // The control plane takes it only if somebody checked here.
+            || (decided_in_person(&request) && self.hub_decides().await.unwrap_or(false));
         if peer.signed_app && !session_action && pin_change.is_none() && !require_touch {
             return self
                 .dispatch_app_confirmation(
@@ -3716,6 +3718,65 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// On the machine of the server the signed app's word is enough for a
+    /// decision that authorizes nothing. A control plane takes one from a
+    /// compute node only if the person was checked there, so the node asks them.
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn a_node_asks_the_person_before_its_control_plane_decides() -> anyhow::Result<()> {
+        use super::super::appointed_tests::{enable, paired, project, rig};
+
+        let dir = crate::testenv::short_tempdir()?;
+        let (server, front) = rig(dir.path(), Arc::default()).await;
+        enable(&front).await;
+        let hub = Arc::new(front);
+        let (node, _stop) = paired(&server, hub.clone(), dir.path()).await?;
+        assert!(hub.user_presence_auth && node.user_presence_auth);
+        let person = ReparentedChild::spawn().await;
+        // Whether the person was asked. They agree to whatever they are asked.
+        let asked = async |front: &Arc<Front>| {
+            let agenda = Request::AgendaPut {
+                committee: project(),
+                name: "backlog".parse().unwrap(),
+                title: "Backlog".into(),
+                state: Default::default(),
+                body: "Keep it short".into(),
+            };
+            let app = PresencePeer {
+                operator: Some(person.0),
+                session: None,
+                signed_app: true,
+                remote_operator: false,
+            };
+            let (_client, connection) = tokio::io::duplex(1);
+            let mut reader = tokio::io::BufReader::new(connection);
+            let (_running, shutdown) = watch::channel(false);
+            assert_eq!(front.app_confirmations.pending_fixture(), 0);
+            let served = front.app_confirmed_dispatch(app, agenda, &mut reader, shutdown);
+            let mut served = Box::pin(VERIFIED_ORIGIN.scope("app", served));
+            let mut asked = false;
+            loop {
+                tokio::select! {
+                    biased;
+                    reply = &mut served => {
+                        assert!(reply.ok, "{:?}", reply.error);
+                        return asked;
+                    }
+                    () = tokio::task::yield_now() => {
+                        asked |= front.app_confirmations.confirm_fixture().is_some();
+                    }
+                }
+            }
+        };
+        for chain in [false, true] {
+            server.admin().unwrap().set_command_chain(chain).await?;
+            assert!(!asked(&hub).await);
+            assert_eq!(asked(&node).await, chain);
+        }
+        server.shutdown().await?;
+        Ok(())
     }
 
     /// `senate session review-mode set` is the person's: a caller with no

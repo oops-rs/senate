@@ -3176,7 +3176,7 @@ async fn person_decides(asks: bool) -> anyhow::Result<()> {
     let reply = asked(&node, "person-terminal", false, decision(&task().await?)).await;
     if asks {
         let refused = reply.error.unwrap();
-        assert!(refused.message.contains("on the compute node first"));
+        assert!(refused.message.contains("Confirm this on the compute node"));
     } else {
         assert_eq!(how(reply).await?, Some(Unverified));
     }
