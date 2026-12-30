@@ -346,6 +346,13 @@ receives members' escalations, and does what the Speaker asks. A chairing
 agent's session gets chair tools scoped to its committee. A chair absent
 (or concerned itself) leaves its duties to the Speaker's desk.
 
+While the command chain is on, what is put to the chair waits for the office,
+not for the agent that held it then. When the chair changes, the daemon brings
+it to the new one: messages to `chair`, requests that no chair accepted,
+questions inside tasks and proposals. The new chair can also refuse a request
+that came before its term. Whoever asked reads the reason as an answer in the
+thread. While nobody chairs, all of it is on the Speaker's desk.
+
 ### The chains
 
 - **Authority, downward:** Speaker's office → chair → members, handled

@@ -154,6 +154,18 @@ impl ChairCache {
     }
 }
 
+/// Whether the command chain handed the request `event` to the chair. It names
+/// who chaired when it was sent, and is the office's until a chair accepts it.
+fn is_handed_to_the_chair(event: &Event) -> bool {
+    let handoff = senate_core::Handoff::of(event);
+    handoff.is_some_and(|h| h.basis == senate_core::HandoffBasis::Chain)
+}
+
+/// Whether `event` is for whoever chairs its committee.
+fn is_for_the_chair(event: &Event) -> bool {
+    event.to.contains(&Address::Chair) || is_handed_to_the_chair(event)
+}
+
 /// What an agent writes: see [`Shared::on_send`].
 pub(crate) struct SendMessage {
     pub(crate) kind: SayKind,
@@ -683,10 +695,11 @@ impl Shared {
         Ok(names)
     }
 
-    /// Whether `event` is addressed to `chair` on its committee and `agent`
-    /// chairs it: pushed to that agent's session. Not its own words.
+    /// Whether `event` is for the office of the chair ([`is_for_the_chair`]) and
+    /// `agent` chairs its committee: pushed to that agent's session. Not its own
+    /// words.
     pub(crate) fn for_chair(&self, agent: &SenatorName, event: &Event) -> bool {
-        event.to.contains(&Address::Chair)
+        is_for_the_chair(event)
             && event.from != Address::senator(agent)
             && event.from != Address::Chair
             && !self.people().is_person(agent)
@@ -1250,6 +1263,10 @@ impl Shared {
     /// only as `chair` is withdrawn ([`crate::state::CHAIR_MOVED`]). An item the
     /// new chair lost on an earlier move is queued again; one it was pushed
     /// already is not.
+    ///
+    /// While the command chain is on, more passes to the new chair than its docket
+    /// shows as a message: a request that no chair accepted, a question inside a
+    /// task and a proposal.
     pub(crate) async fn chair_pass(&self) {
         let committees = std::mem::take(&mut *lock(&self.chair_moved));
         for committee in committees {
@@ -1266,7 +1283,9 @@ impl Shared {
             return Ok(());
         };
         let addressed = |event: &Event, agent: &SenatorName| {
-            event.to.contains(&Address::Chair) && !event.is_directed_to(&Address::senator(agent))
+            is_handed_to_the_chair(event)
+                || event.to.contains(&Address::Chair)
+                    && !event.is_directed_to(&Address::senator(agent))
         };
         for item in self.store.waiting_on(committee)? {
             if item.agent != chair && addressed(&item.event, &item.agent) {
@@ -1290,10 +1309,27 @@ impl Shared {
         let page = tokio::time::timeout(ROLE_TIMEOUT, self.api.chair_docket(committee))
             .await
             .map_err(|_| anyhow::anyhow!("the server was slow"))??;
+        let mut events: Vec<Event> = page.items.into_iter().map(|item| item.event).collect();
+        if self.command_chain() {
+            let query = senate_core::api::PendingQuery {
+                who: Some(chair.clone()),
+                ..Default::default()
+            };
+            let page = tokio::time::timeout(ROLE_TIMEOUT, self.api.pending(committee, &query))
+                .await
+                .map_err(|_| anyhow::anyhow!("the server was slow"))??;
+            for row in page.items.iter().filter(|row| row.on == Address::Chair) {
+                let seq = match row.reason {
+                    senate_core::PendingReason::Handoff => row.root,
+                    _ => row.seq,
+                };
+                let event = self.fetch_event(committee, seq).await;
+                events.push(event.map_err(|e| anyhow::anyhow!(e.message))?);
+            }
+        }
         let mut queued = false;
         let cap = self.unbound_cap(&chair, committee)?;
-        for item in page.items {
-            let event = item.event;
+        for event in events {
             if !self.for_chair(&chair, &event) {
                 continue;
             }

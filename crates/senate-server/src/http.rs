@@ -754,7 +754,9 @@ async fn decide_handoff(
             .map_err(|e| ApiFailure::new(500u16, "store", e.to_string()))?
             .ok_or_else(|| ApiFailure::bad_request("missing root"))?;
         let from = sins::Address::senator(&chair);
-        if event.to != [from.clone()]
+        // A request that came by the command chain names whoever chaired then.
+        let is_here = event.to == [from.clone()] || info.handoff.basis == sins::HandoffBasis::Chain;
+        if !is_here
             || (info.lapsed.is_some()
                 && state
                     .store
@@ -784,8 +786,13 @@ async fn decide_handoff(
             ),
         )
         .await?;
+        // Whoever asked by the command chain only learns the reason from here.
+        let recipient = match info.handoff.basis {
+            sins::HandoffBasis::Chain => Some(event.from),
+            _ => (event.on_behalf_of).filter(|_| info.handoff.source.is_some()),
+        };
         // Replaying the same close repairs an interrupted return message.
-        if let Some(recipient) = event.on_behalf_of.filter(|_| info.handoff.source.is_some()) {
+        if let Some(recipient) = recipient {
             let answer = NewEvent::new(committee.clone(), sins::Kind::Answer, from, reason)
                 .with_id(decision_id(&committee, root, "answer"))
                 .in_thread(root)

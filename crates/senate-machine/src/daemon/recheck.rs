@@ -210,19 +210,19 @@ impl Shared {
                 return Ok(Recheck::Unchecked);
             }
         };
-        if found.iter().any(|(root, view)| {
-            *root == event.seq
-                && view.chair == item.agent
-                && view.accepted.is_none()
-                && view.lapsed.is_none()
-        }) {
-            return Ok(Recheck::Deliver);
-        }
-        self.cancel_item(
-            item,
-            HANDOFF_SETTLED,
-            "the request no longer waits for this chair",
-        )
+        let waits_for = found
+            .iter()
+            .find(|(root, view)| {
+                *root == event.seq && view.accepted.is_none() && view.lapsed.is_none()
+            })
+            .map(|(_, view)| &view.chair);
+        let reason = match waits_for {
+            Some(chair) if *chair == item.agent => return Ok(Recheck::Deliver),
+            // It has this one again if it chairs once more.
+            Some(_) => crate::state::CHAIR_MOVED,
+            None => HANDOFF_SETTLED,
+        };
+        self.cancel_item(item, reason, "the request no longer waits for this chair")
     }
 
     /// Re-verify execution authority right before handover (push or hook,

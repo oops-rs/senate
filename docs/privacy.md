@@ -267,3 +267,9 @@ the receiving thread number, chair identity and any refusal reason to
 receiving copy and sends the reason back in the original thread. Both use the same
 committee access checks and configured connection, including the paired
 node relay. No additional service receives the request.
+
+While the command chain is on, a refused request keeps its reason as an answer
+in the same thread, so whoever may read the committee can read it. The daemon
+then also sends `POST /v1/committees/{committee}/pending` with the name of the
+person, for their inbox, or of a new chair. The reply lists what waits for them
+there, with titles and questions from the committee log.

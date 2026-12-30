@@ -231,6 +231,61 @@ async fn a_direct_request_is_announced_to_the_chair_while_it_waits() {
     );
 }
 
+/// While the command chain is on a request waits for the office of the chair. It
+/// goes where the chair goes, also back to one that had not heard of it yet.
+#[tokio::test]
+async fn what_waits_for_the_chair_goes_where_the_chair_goes() {
+    let dir = tempfile::tempdir().unwrap();
+    let (server, front) = rig(dir.path(), Arc::new(senate_log::MemoryStore::new())).await;
+    chairs(&front, dir.path()).await;
+    let admin = server.admin().unwrap();
+    admin.set_command_chain(true).await.unwrap();
+    let s = front.primary();
+    s.refresh_me().await;
+    let request = super::roles::SendMessage {
+        to: vec![Address::senator(&seat("next"))],
+        at: None,
+        ..ask("chained")
+    };
+    let sent = s.on_send(&caller("worker"), request).await.unwrap();
+    let root = sent.posted.seq;
+    let known = |agent: &str| {
+        let item = s.store.item(&seat(agent), &here(), root).unwrap();
+        item.map(|item| item.status)
+    };
+    let hears = async |agent: &str| {
+        let session = s.store.session(agent).unwrap().unwrap();
+        let heard = s
+            .hook_context(&session, HookEvent::UserPromptSubmit, false, None, None, 0)
+            .await;
+        heard.unwrap().0.is_some_and(|text| {
+            text.contains("please check") && text.contains("chair(action=\"accept\"")
+        })
+    };
+    let moved = async |to: &str| {
+        s.appoint_current(&here(), &seat(to), ChairDecision::Person { verified: true })
+            .await
+            .unwrap();
+        lock(&s.chair_moved).insert(here());
+    };
+
+    let event = s.fetch_event(&here(), root).await.unwrap();
+    s.store.enqueue(&seat("lead"), &event).unwrap();
+    moved("next").await;
+    assert!(!hears("lead").await, "it chairs no more");
+    s.chair_pass().await;
+    assert_eq!(known("lead"), Some(ItemStatus::Cancelled));
+    assert_eq!(known("next"), Some(ItemStatus::Pending));
+    moved("lead").await;
+    s.chair_pass().await;
+    assert_eq!(known("next"), Some(ItemStatus::Cancelled));
+    assert!(hears("lead").await, "it chairs once more");
+    s.on_chair_handoff(&caller("lead"), root, Some("Not now"))
+        .await
+        .unwrap();
+    server.shutdown().await.unwrap();
+}
+
 #[tokio::test]
 async fn handoff_restart_and_repeated_accept() {
     let dir = tempfile::tempdir().unwrap();
