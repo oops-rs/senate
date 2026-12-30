@@ -1471,11 +1471,7 @@ fn render_tasks(reply: &InboxReply, locale: Locale, how: ShowAll) -> String {
         } else if reply.awaiting_chair.contains(&t.root) {
             out.push_str(locale.pick(" · 主席尚未接手", " · chair has not accepted yet"));
         }
-        // No person has to authorize what the chair takes on.
-        let waits = senate_core::ForwardedRequestState::AwaitingAuthorization;
-        if let Some(state) = t.forwarded_request_state()
-            && (handoff.is_none() || state != waits)
-        {
+        if let Some(state) = t.forwarded_request_state() {
             out.push_str(&format!(" · {}", state.label(locale)));
         }
         if t.agents().count() > 0 && reply.agents.len() > 1 {

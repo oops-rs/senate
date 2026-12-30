@@ -779,10 +779,20 @@ async fn a_request_for_another_committee_says_who_decides_on_it() {
         let chairs = "[senator::codex], who chairs there, decides whether to take it on.";
         assert!(w.last_word(sent.posted.seq).await.contains(chairs));
         w.worker.wait_for(body).await;
-        // No person has to authorize it.
+        // No person has to authorize it, for whoever reads of it.
         let docket = w.inbox("s-codex").await;
         assert!(docket.contains("waiting for the chair"), "{docket}");
         assert!(!docket.contains("person authorization"), "{docket}");
+        let live = w.desk.senate();
+        let threads = senate_core::api::threads_path(&committee());
+        let threads = format!("{}{threads}?include_discussions=true", live.url);
+        let page = reqwest::Client::new().get(threads);
+        let page = page.bearer_auth(&live.token).send().await.unwrap();
+        let page: senate_core::api::ThreadsPage = page.json().await.unwrap();
+        let asked = page.threads.iter().find(|t| t.root == sent.posted.seq);
+        let linked = asked.and_then(|t| t.linked_downstream.as_ref()).unwrap();
+        assert_eq!(linked.root, passed);
+        assert_eq!(linked.forwarded_request_state, None);
         let request = Request::ChairHandoff {
             session: Laptop::session("s-codex"),
             seq: passed,
