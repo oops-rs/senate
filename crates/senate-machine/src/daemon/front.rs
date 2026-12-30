@@ -1055,7 +1055,8 @@ impl Front {
                 {
                     return Reply::err(error);
                 }
-                Box::pin(self.dispatch_confirmed_host(request, verified)).await
+                let act = Box::pin(self.dispatch_confirmed_host(request, verified));
+                approval_guard::PRESENT.scope(verified, act).await
             }
         }
     }

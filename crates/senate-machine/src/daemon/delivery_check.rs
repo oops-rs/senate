@@ -1308,7 +1308,7 @@ mod tests {
             (timing.backoff_base, timing.backoff_max),
             watch.clone(),
         ));
-        let local: client::LocalTransport = Arc::new(|request| {
+        let local: client::LocalTransport = Arc::new(|request, _| {
             async move { panic!("unexpected request: {}", request.url().path()) }.boxed()
         });
         Shared::open(

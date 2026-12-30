@@ -1216,6 +1216,11 @@ impl Front {
             | Request::Stop { .. }
             | Request::ApproveSession { .. }
             | Request::FindSession { .. } => !caller_is_agent,
+            // What the person decides in person: this machine can tell the
+            // server so, the node cannot.
+            request if approval_guard::decided_in_person(request) => {
+                !caller_is_agent && self.hub.is_none()
+            }
             _ => false,
         };
         if !admitted {
@@ -1227,8 +1232,11 @@ impl Front {
             return Ok(super::node_mode::agent_spawn_refusal());
         }
         let user_verified = user_verified && !caller_is_agent;
-        if crate::remote::app_requires_verification(&request) && !user_verified && !caller_is_agent
-        {
+        // A decision that nobody was asked to confirm there is still theirs
+        // where this machine asks for no confirmation either. The log says so.
+        let confirmed = user_verified
+            || (approval_guard::decided_in_person(&request) && !self.user_presence_auth);
+        if crate::remote::app_requires_verification(&request) && !confirmed && !caller_is_agent {
             return Err(
                 "confirm this Speaker action with your person on the compute node first".into(),
             );

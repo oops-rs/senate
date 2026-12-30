@@ -675,7 +675,7 @@ pub(crate) fn pooled_transport(client: Client) -> (crate::client::LocalTransport
     let connecting = Arc::new(Semaphore::new(MAX_CONNECTING));
     let pool = Arc::new(Pool::default());
     let pooled = pool.clone();
-    let transport: crate::client::LocalTransport = Arc::new(move |request: reqwest::Request| {
+    let transport: crate::client::LocalTransport = Arc::new(move |request: reqwest::Request, _| {
         let (client, connecting, pool) = (client.clone(), connecting.clone(), pooled.clone());
         let stream = is_stream(&request);
         let slots = if stream {

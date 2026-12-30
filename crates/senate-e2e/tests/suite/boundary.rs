@@ -2538,6 +2538,7 @@ async fn a_secretary_forwards_with_the_persons_one_shot_confirmation() {
         root.meta.get("verified_origin"),
         Some(&serde_json::json!("person-confirmed"))
     );
+    assert_eq!(root.in_person(), Some(senate_core::InPerson::Verified));
     let push = copilot.wait_for("Fix the diagnostic logging").await;
     assert!(push.contains("authorized by [senator::alice]"), "{push}");
     assert!(push.contains("logging only"), "{push}");
@@ -2872,6 +2873,10 @@ async fn an_already_forwarded_request_is_authorized_by_the_person() {
         .unwrap()
         .unwrap();
     assert!(own_grant.meta.get(meta::INITIATED_BY).is_none());
+    assert_eq!(
+        own_grant.in_person(),
+        Some(senate_core::InPerson::Unverified)
+    );
 
     // One authorization is for one seat. Nobody is asked to confirm more.
     let clerk = desk.inbox("s-clerk");

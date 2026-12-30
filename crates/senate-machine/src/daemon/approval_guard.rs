@@ -35,6 +35,34 @@ const NO_PROOF: &str = "the daemon could not tell which process sent this reques
 const NO_PROOF: &str = "the daemon could not tell which process sent this request";
 tokio::task_local! {
     pub(super) static VERIFIED_ORIGIN: &'static str;
+    /// Whether the person confirmed on this machine, for exactly the request
+    /// served here, that they are there.
+    pub(super) static PRESENT: bool;
+}
+
+/// The origin of what the person confirmed for one of their agents.
+const PERSON_CONFIRMED: &str = "person-confirmed";
+
+/// How this daemon knows that the person themselves makes the request served
+/// here. `None` for a request of an agent, and for what the daemon does by
+/// itself. All agents of a person have the person's token, so the server can
+/// learn this from nobody else.
+pub(super) fn in_person() -> Option<senate_core::InPerson> {
+    use senate_core::InPerson::{Unverified, Verified};
+
+    let checked = || {
+        PRESENT
+            .try_with(|present| *present)
+            .or_else(|_| super::machines::USER_VERIFIED.try_with(|verified| *verified))
+            .unwrap_or(false)
+    };
+    match VERIFIED_ORIGIN.try_with(|origin| *origin).ok()? {
+        PERSON_CONFIRMED => Some(Verified),
+        "app" | "person-terminal" | super::remote_app::REMOTE_APP => {
+            Some(if checked() { Verified } else { Unverified })
+        }
+        _ => None,
+    }
 }
 
 pub(super) fn annotate_origin(event: NewEvent) -> NewEvent {
@@ -934,6 +962,32 @@ pub(crate) fn person_confirmed_for_agent(request: &Request) -> bool {
     }
 }
 
+/// Whether the server lets only the person decide `request`, in person, while
+/// the command chain is on. It has to come over the in-process link of the
+/// machine that runs the server ([`in_person`]), so a compute node passes it to
+/// its control plane.
+pub(super) fn decided_in_person(request: &Request) -> bool {
+    use senate_core::api::{OrderStateChange, OrderTokenAdmin};
+
+    match request {
+        Request::ProposalResolve { .. }
+        | Request::AgendaPut { .. }
+        | Request::OrderRunNow { .. }
+        | Request::DeskDecide { .. }
+        | Request::DeskApproveBatch { .. } => true,
+        Request::OrderStatePut { change, .. } => *change == OrderStateChange::Resume,
+        Request::OrderTokenManage { admin, .. } => matches!(
+            admin,
+            OrderTokenAdmin::Issue { .. } | OrderTokenAdmin::Rotate { .. }
+        ),
+        Request::ThreadMutate {
+            session, operation, ..
+        } => *session == SessionSelector::default() && operation.requires_execution_authority(),
+        Request::Authorize { session, .. } => *session == SessionSelector::default(),
+        _ => false,
+    }
+}
+
 /// Whether `request` is a high-stakes execution authorization / unsafe
 /// toggle that ALWAYS requires Touch ID / `app_confirmation` on macOS, even
 /// if `approvals_require_touch` is off or the caller is the signed app.
@@ -1495,11 +1549,10 @@ impl Front {
             let Request::Approve { id, decision } = approved.into_request() else {
                 unreachable!("presence request is sealed to its original payload");
             };
-            return wrap(
-                self.primary()
-                    .answer_desktop_approval(&id, decision, Some(expected))
-                    .await,
-            );
+            let answer = self
+                .primary()
+                .answer_desktop_approval(&id, decision, Some(expected));
+            return wrap(PRESENT.scope(true, answer).await);
         }
         if let Some(task) = reviewed_task {
             match self.primary().fetch_event(&task.committee, task.seq).await {
@@ -1514,7 +1567,14 @@ impl Front {
             }
         }
         if let Some(plan) = grant_plan {
-            return wrap(self.primary().grant_confirmed(&plan).await);
+            let request = approved.into_request();
+            let grant = async {
+                match self.decide_on_hub(&request).await {
+                    Some(reply) => reply,
+                    None => wrap(self.primary().grant_confirmed(&plan).await),
+                }
+            };
+            return PRESENT.scope(true, grant).await;
         }
         if let Some(target) = approval_target {
             let Request::ApproveSession {
@@ -1523,11 +1583,10 @@ impl Front {
             else {
                 unreachable!("presence request is sealed to its original payload");
             };
-            return wrap(
+            let answer =
                 self.primary()
-                    .answer_confirmed_hosted_prompt(&target, notice.as_ref(), decision)
-                    .await,
-            );
+                    .answer_confirmed_hosted_prompt(&target, notice.as_ref(), decision);
+            return wrap(PRESENT.scope(true, answer).await);
         }
         self.dispatch_app_confirmation(approved, peer.session, true)
             .await
@@ -1628,7 +1687,7 @@ impl Front {
             _ => EventId::new(),
         };
         let result = VERIFIED_ORIGIN
-            .scope("person-confirmed", async {
+            .scope(PERSON_CONFIRMED, async {
                 if forward {
                     seat.forward_confirmed(&plan, id)
                         .await

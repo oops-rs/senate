@@ -47,7 +47,7 @@ async fn call(server: &Running, method: Method, url: &str, body: Option<Value>) 
         .local_bridge
         .as_ref()
         .unwrap()
-        .send(request.build().unwrap())
+        .send(request.build().unwrap(), None)
         .await
         .unwrap()
 }

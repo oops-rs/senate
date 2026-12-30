@@ -272,7 +272,12 @@ impl FromRequestParts<AppState> for Person {
         state: &AppState,
     ) -> Result<Self, Self::Rejection> {
         if let Some(identity) = parts.extensions.get::<LocalIdentity>() {
-            return Ok(identity.identify(state)?);
+            let person = identity.identify(state)?;
+            // Set by the in-process link alone ([`crate::server::LocalBridge`]).
+            return Ok(match parts.extensions.get::<sins::InPerson>() {
+                Some(how) => person.in_person(*how),
+                None => person,
+            });
         }
         let token = parts
             .headers

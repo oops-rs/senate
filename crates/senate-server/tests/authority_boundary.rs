@@ -119,6 +119,90 @@ async fn stale_lookup_cannot_authorize_a_later_write() {
     s.running.shutdown().await.unwrap();
 }
 
+/// Every agent of a person has the person's token, so a token does not show who
+/// decides. While the command chain is on, the process that runs the server has
+/// to say so, on the link that only it has.
+#[tokio::test]
+async fn a_token_does_not_show_that_the_person_decides() {
+    use sins::InPerson::{Unverified, Verified};
+
+    let mut roster = common::roster();
+    roster.speaker = Some("senator::alice".parse().unwrap());
+    roster.agents = vec![
+        common::seated("alice-chair", "alice"),
+        common::seated("alice-worker", "alice"),
+    ];
+    let running = Server::builder(
+        ServerConfig::new(roster, common::tokens()),
+        Arc::new(senate_log::MemoryStore::new()),
+    )
+    .local_person(name("alice"))
+    .with_administration(sins::Administration::ServicesAndGovernance)
+    .start()
+    .await
+    .unwrap();
+    let admin = running.admin().unwrap();
+    admin.set_appointed_authority(true).await.unwrap();
+    admin
+        .set_chair(&committee(), common::path("alice-chair"))
+        .await
+        .unwrap();
+    let link = running.local_bridge.clone().unwrap();
+    let s = TestServer {
+        running,
+        client: reqwest::Client::new(),
+    };
+    let task = async || {
+        let asked = NewEvent::new(committee(), Kind::Request, person_addr("alice"), "deploy")
+            .to(common::agent_addr("alice-chair"));
+        let res = s.post_event(ALICE, &asked).await;
+        assert_eq!(res.status(), StatusCode::OK);
+        res.json::<AppendResponse>().await.unwrap().event.seq
+    };
+    let decision = |root| {
+        let from = person_addr("alice");
+        ThreadOperation::Authorize { refuse: false }.append_command(
+            committee(),
+            from,
+            root,
+            EventId::new(),
+        )
+    };
+    let by_link = async |event: &NewEvent, how| {
+        let path = senate_core::api::events_path(&event.committee);
+        let request = s.client.post(s.url(&path)).json(event).build().unwrap();
+        link.send(request, how).await.unwrap()
+    };
+
+    // Off, the token decides, as it always has, and the log says what this
+    // process knows of it.
+    let decided = s.post_event(ALICE, &decision(task().await)).await;
+    let decided: AppendResponse = decided.json().await.unwrap();
+    assert_eq!(decided.event.in_person(), None);
+
+    let admin = s.running.admin().unwrap();
+    admin.set_command_chain(true).await.unwrap();
+    let root = task().await;
+    for refused in [
+        s.post_event(ALICE, &decision(root)).await,
+        by_link(&decision(root), None).await,
+    ] {
+        let in_person = senate_core::api::code::IN_PERSON;
+        common::api_error(refused, StatusCode::FORBIDDEN, in_person).await;
+    }
+    // Nothing that the event says of itself counts.
+    let claimed = decision(root).with_meta(meta::IN_PERSON, serde_json::json!("verified"));
+    let refused = s.post_event(ALICE, &claimed).await;
+    assert_eq!(refused.status(), StatusCode::BAD_REQUEST);
+    for how in [Unverified, Verified] {
+        let answer = by_link(&decision(task().await), Some(how)).await;
+        assert_eq!(answer.status(), StatusCode::OK);
+        let answer: AppendResponse = answer.json().await.unwrap();
+        assert_eq!(answer.event.in_person(), Some(how));
+    }
+    s.running.shutdown().await.unwrap();
+}
+
 #[tokio::test]
 async fn revoked_stream_ends_before_next_event() {
     stream_revocation(true).await;

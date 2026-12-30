@@ -151,7 +151,7 @@ mod tests {
         let asked = Arc::new(Mutex::new(Vec::new()));
         let duties = Arc::new(Mutex::new(BTreeMap::new()));
         let (count, log, shown) = (past_the_gate.clone(), asked.clone(), duties.clone());
-        let local: client::LocalTransport = Arc::new(move |request| {
+        let local: client::LocalTransport = Arc::new(move |request, _| {
             let (count, log, shown) = (count.clone(), log.clone(), shown.clone());
             async move {
                 let (status, body) = match request.url().path() {

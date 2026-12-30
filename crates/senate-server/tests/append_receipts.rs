@@ -259,7 +259,7 @@ async fn cancelled_close_resumes_only_its_original_status_after_restart() {
     let decision = tokio::select! {
         biased;
         event = feed.recv() => event.unwrap(),
-        _ = bridge.send(request) => panic!("close finished before decision fan-out"),
+        _ = bridge.send(request, None) => panic!("close finished before decision fan-out"),
     };
     assert_eq!(decision.kind, Kind::Decision);
     running.shutdown().await.unwrap();

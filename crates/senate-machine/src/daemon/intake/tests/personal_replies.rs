@@ -35,9 +35,9 @@ fn machine(home: &Path, bridge: LocalBridge, pushes: Option<Arc<Pushes>>) -> Arc
     s.personal = Some(Arc::new(bridge.personal().unwrap().clone()));
     s.api = ApiClient::with_local_transport(
         "http://fixture.invalid",
-        Arc::new(move |request| {
+        Arc::new(move |request, in_person| {
             let bridge = bridge.clone();
-            async move { bridge.send(request).await }.boxed()
+            async move { bridge.send(request, in_person).await }.boxed()
         }),
     )
     .unwrap();

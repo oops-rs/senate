@@ -85,9 +85,9 @@ async fn run() -> anyhow::Result<()> {
     ) -> anyhow::Result<ApiClient> {
         let bridge = server.local_bridge.clone().unwrap();
         let desk = Arc::new(bridge.personal().unwrap().clone());
-        let local: LocalTransport = Arc::new(move |req| {
+        let local: LocalTransport = Arc::new(move |req, in_person| {
             let bridge = bridge.clone();
-            async move { bridge.send(req).await }.boxed()
+            async move { bridge.send(req, in_person).await }.boxed()
         });
         let api = ApiClient::with_local_transport(&server.base_url(), local.clone())?;
         h.config.server_url = server.base_url();

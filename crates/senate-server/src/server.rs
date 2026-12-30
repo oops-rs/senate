@@ -458,9 +458,13 @@ impl LocalBridge {
         self.personal.as_ref()
     }
 
+    /// Serve `request` as this link's person. `in_person`: how the caller, in
+    /// this process, knows that the person makes it themselves. What the
+    /// request itself says of that counts for nothing.
     pub async fn send(
         &self,
         request: reqwest::Request,
+        in_person: Option<sins::InPerson>,
     ) -> Result<reqwest::Response, std::io::Error> {
         use tower::ServiceExt as _;
         let url = request.url();
@@ -488,6 +492,9 @@ impl LocalBridge {
         local
             .headers_mut()
             .remove(axum::http::header::AUTHORIZATION);
+        if let Some(how) = in_person {
+            local.extensions_mut().insert(how);
+        }
         let response = match self.app.clone().oneshot(local).await {
             Ok(response) => response,
             Err(never) => match never {},

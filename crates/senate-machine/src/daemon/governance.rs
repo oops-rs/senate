@@ -81,6 +81,14 @@ impl ClosedThreads {
 }
 
 impl Shared {
+    /// The client for a request that may be the person's own: the server hears
+    /// from it how this daemon knows that ([`approval_guard::in_person`]). For
+    /// what a person decides the token alone is not enough while the command
+    /// chain is on.
+    pub(super) fn person_api(&self) -> ApiClient {
+        self.api.in_person(approval_guard::in_person())
+    }
+
     /// The committee a governance read acts on and the client it reads
     /// with: the session's scope when there is a session.
     fn governance_read(
@@ -245,7 +253,7 @@ impl Shared {
         action: ProposalAction,
         expected_revision: EventId,
     ) -> Result<ResolveProposalResponse, IpcError> {
-        self.api
+        self.person_api()
             .resolve_proposal(
                 &committee,
                 root_seq,
@@ -255,7 +263,7 @@ impl Shared {
                 },
             )
             .await
-            .map_err(server_error)
+            .map_err(|e| decision_error(e, self.locale))
     }
 
     pub(super) async fn on_agendas(
@@ -275,10 +283,10 @@ impl Shared {
         state: AgendaState,
         body: String,
     ) -> Result<AgendaRecord, IpcError> {
-        self.api
+        self.person_api()
             .put_agenda(&committee, &name, &PutAgendaRequest { title, state, body })
             .await
-            .map_err(server_error)
+            .map_err(|e| decision_error(e, self.locale))
     }
 
     pub(super) async fn on_orders(
@@ -308,10 +316,10 @@ impl Shared {
         name: Name,
         matters: Vec<String>,
     ) -> Result<RunOrderResponse, IpcError> {
-        self.api
+        self.person_api()
             .run_order(&committee, &name, &RunOrderRequest { matters })
             .await
-            .map_err(server_error)
+            .map_err(|e| decision_error(e, self.locale))
     }
 
     pub(super) async fn on_order_state_put(
@@ -320,10 +328,10 @@ impl Shared {
         name: Name,
         change: OrderStateChange,
     ) -> Result<StandingOrderRecord, IpcError> {
-        self.api
+        self.person_api()
             .put_order_state(&committee, &name, &PutOrderStateRequest { change })
             .await
-            .map_err(server_error)
+            .map_err(|e| decision_error(e, self.locale))
     }
 
     pub(super) async fn on_order_matter_delete(
@@ -345,10 +353,10 @@ impl Shared {
         name: Name,
         admin: OrderTokenAdmin,
     ) -> Result<OrderTokenResponse, IpcError> {
-        self.api
+        self.person_api()
             .order_tokens(&committee, &name, &admin)
             .await
-            .map_err(server_error)
+            .map_err(|e| decision_error(e, self.locale))
     }
 
     /// `order(action="complete")`: the calling session's own confined run

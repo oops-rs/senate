@@ -433,7 +433,7 @@ mod tests {
         let home = tempfile::tempdir()?;
         let current = Arc::new(Mutex::new(CommitteeAliases::new()));
         let service = current.clone();
-        let transport: crate::client::LocalTransport = Arc::new(move |req| {
+        let transport: crate::client::LocalTransport = Arc::new(move |req, _| {
             assert_eq!(req.url().path(), "/v1/committee-aliases");
             let body = serde_json::to_string(&*lock(&service)).unwrap();
             Box::pin(async move {
@@ -758,7 +758,7 @@ mod tests {
         let home = tempfile::tempdir()?;
         let checks = Arc::new(AtomicUsize::new(0));
         let counter = checks.clone();
-        let transport: crate::client::LocalTransport = Arc::new(move |req| {
+        let transport: crate::client::LocalTransport = Arc::new(move |req, _| {
             let counter = counter.clone();
             Box::pin(async move {
                 let chair = if req.url().path() == "/v1/committees/team/chair"

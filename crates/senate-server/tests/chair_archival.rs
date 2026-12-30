@@ -347,7 +347,7 @@ async fn the_bridge_may_stamp_a_bare_archive_by_the_asker_or_chair() {
     let bridge = server.running.local_bridge.as_ref().unwrap();
     let local = |event: &NewEvent| {
         let url = server.url(&senate_core::api::events_path(&event.committee));
-        bridge.send(server.client.post(url).json(event).build().unwrap())
+        bridge.send(server.client.post(url).json(event).build().unwrap(), None)
     };
     server.append("opens").await;
     set_chair(&server, &committee(), "copilot").await;

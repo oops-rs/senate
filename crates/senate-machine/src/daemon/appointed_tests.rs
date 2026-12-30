@@ -74,7 +74,7 @@ pub(super) async fn rig_under(
     let routes = server.local_bridge.clone().unwrap();
     let desk = routes.personal().unwrap().clone();
     let fail_once = AtomicBool::new(true);
-    let local: crate::client::LocalTransport = Arc::new(move |request| {
+    let local: crate::client::LocalTransport = Arc::new(move |request, in_person| {
         let text = request
             .body()
             .and_then(|b| b.as_bytes())
@@ -87,7 +87,7 @@ pub(super) async fn rig_under(
             return Box::pin(async move {
                 pair.1.notify_one();
                 pair.2.notified().await;
-                routes.send(request).await
+                routes.send(request, in_person).await
             });
         }
         if text.contains("fixture-refuse") {
@@ -111,7 +111,7 @@ pub(super) async fn rig_under(
         if text.contains("lost-after-commit") && fail_once.swap(false, Ordering::SeqCst) {
             let routes = routes.clone();
             return Box::pin(async move {
-                let response = routes.send(request).await?;
+                let response = routes.send(request, in_person).await?;
                 assert!(response.status().is_success());
                 Ok(http::Response::builder()
                     .status(503)
@@ -138,7 +138,7 @@ pub(super) async fn rig_under(
             reads.fetch_add(1, Ordering::SeqCst);
         }
         let routes = routes.clone();
-        Box::pin(async move { routes.send(request).await })
+        Box::pin(async move { routes.send(request, in_person).await })
     });
     let front = test_front_configured(home, "studio", Some(local), |common, config| {
         #[cfg(unix)]
@@ -954,13 +954,13 @@ pub(super) async fn paired(
     ));
     let routes = server.local_bridge.clone().unwrap();
     // As the control plane passes a node's requests on ([`Front::node_api`]).
-    let local: crate::client::LocalTransport = Arc::new(move |mut request| {
+    let local: crate::client::LocalTransport = Arc::new(move |mut request, _| {
         let routes = routes.clone();
         request.headers_mut().insert(
             senate_core::api::NODE_RELAY_HEADER,
             reqwest::header::HeaderValue::from_static("1"),
         );
-        Box::pin(async move { routes.send(request).await })
+        Box::pin(async move { routes.send(request, None).await })
     });
     let mut laptop = test_front_configured(&dir.join("node"), "laptop", Some(local), |_, cfg| {
         cfg.token.clear()
@@ -1860,7 +1860,7 @@ async fn appointed_startup_survives_unavailable_desk() -> anyhow::Result<()> {
     let (server, front) = rig(dir.path(), Arc::new(senate_log::MemoryStore::new())).await;
     let desk = front.primary().personal.clone();
     let offline = async || {
-        let transport: crate::client::LocalTransport = Arc::new(|request| {
+        let transport: crate::client::LocalTransport = Arc::new(|request, _| {
             assert_eq!(
                 request.method(),
                 http::Method::GET,
@@ -2834,6 +2834,241 @@ async fn single_task_approval_from_mac_paired_app_and_compute_node() -> anyhow::
         }
         server.shutdown().await?;
     }
+    Ok(())
+}
+
+/// `request`, asked at `front` from `origin`. `checked`: that machine asked the
+/// person to confirm it.
+async fn asked(front: &Arc<Front>, origin: &'static str, checked: bool, request: Request) -> Reply {
+    use approval_guard::{PRESENT, VERIFIED_ORIGIN};
+    let served = Box::pin(front.dispatch_confirmed_host(request, checked));
+    VERIFIED_ORIGIN
+        .scope(origin, PRESENT.scope(checked, served))
+        .await
+}
+
+/// While the command chain is on, the server takes what only the person decides
+/// from nobody for their token alone. The daemon of its machine says that they
+/// decide it, and whether somebody checked that they were there, also for what
+/// a paired device or a compute node of theirs asks.
+#[cfg(unix)]
+#[tokio::test]
+async fn the_server_hears_from_its_machine_that_the_person_decides() -> anyhow::Result<()> {
+    for asks in [true, false] {
+        Box::pin(person_decides(asks)).await?;
+    }
+    Ok(())
+}
+
+/// `asks`: this machine asks the person to confirm what they decide.
+#[cfg(unix)]
+async fn person_decides(asks: bool) -> anyhow::Result<()> {
+    use senate_core::InPerson::{Unverified, Verified};
+
+    let dir = crate::testenv::short_tempdir()?;
+    let (server, mut front) = rig(dir.path(), Arc::new(senate_log::MemoryStore::new())).await;
+    enable(&front).await;
+    front.user_presence_auth = asks;
+    let hub = Arc::new(front);
+    let (node, _stop) = paired(&server, hub.clone(), dir.path()).await?;
+    let shared = hub.primary();
+    appoint(shared, "lead").await;
+
+    let task = async || -> anyhow::Result<Event> {
+        let alice = Address::senator(&agent("alice"));
+        let asked = NewEvent::new(project(), Kind::Request, alice, "deploy")
+            .to(Address::senator(&agent("lead")));
+        Ok(shared.api.append(&asked).await?.event)
+    };
+    let decision = |task: &Event| Request::ThreadMutate {
+        reviewed: Some(ipc::ReviewedTask::of(task)),
+        session: SessionSelector::default(),
+        committee: project(),
+        thread: task.seq,
+        id: EventId::new(),
+        operation: senate_core::api::ThreadOperation::Authorize { refuse: false },
+    };
+    let how = async |reply: Reply| -> anyhow::Result<_> {
+        assert!(reply.ok, "{:?}", reply.error);
+        let posted: ipc::Posted = serde_json::from_value(reply.result.unwrap())?;
+        let decided = shared.fetch_event(&project(), posted.seq).await?;
+        Ok(decided.in_person())
+    };
+    // The chain is off: a compute node decides by itself, as it always has.
+    let reply = asked(&node, "person-terminal", false, decision(&task().await?)).await;
+    assert_eq!(how(reply).await?, None);
+
+    server.admin().unwrap().set_command_chain(true).await?;
+    // What the daemon does by itself comes as far as the server.
+    let reply = hub.dispatch_authorized(decision(&task().await?)).await;
+    let refused = reply.error.expect("nobody decided");
+    assert_eq!(refused.code, codes::NOT_A_PERSON);
+    assert!(refused.message.contains("Only the person decides this"));
+    for (what, reply) in [
+        (
+            "session",
+            asked(&hub, "session", false, decision(&task().await?)).await,
+        ),
+        (
+            "unverified",
+            asked(&hub, "unverified", false, decision(&task().await?)).await,
+        ),
+        // A compute node has the person's access too.
+        (
+            "node session",
+            asked(&node, "session", false, decision(&task().await?)).await,
+        ),
+    ] {
+        let refused = reply.error.unwrap_or_else(|| panic!("{what} decided"));
+        assert_eq!(refused.code, codes::NOT_A_PERSON, "{what}: {refused:?}");
+    }
+    // The compute node could not ask them. This machine insists on it, or not.
+    let reply = asked(&node, "person-terminal", false, decision(&task().await?)).await;
+    if asks {
+        let refused = reply.error.unwrap();
+        assert!(refused.message.contains("on the compute node first"));
+    } else {
+        assert_eq!(how(reply).await?, Some(Unverified));
+    }
+    for (what, known, reply) in [
+        (
+            "terminal",
+            Unverified,
+            asked(&hub, "person-terminal", false, decision(&task().await?)).await,
+        ),
+        (
+            "app",
+            Verified,
+            asked(&hub, "app", true, decision(&task().await?)).await,
+        ),
+        (
+            "device",
+            Verified,
+            hub.remote_app_call(decision(&task().await?), true, "phone")
+                .await,
+        ),
+        (
+            "node",
+            Verified,
+            asked(&node, "person-terminal", true, decision(&task().await?)).await,
+        ),
+    ] {
+        assert_eq!(how(reply).await?, Some(known), "{what}");
+    }
+    server.shutdown().await?;
+    Ok(())
+}
+
+/// The same for what the person decides about how a committee works: agendas,
+/// proposals and standing orders.
+#[cfg(unix)]
+#[tokio::test]
+async fn the_person_governs_in_person_here_and_at_a_compute_node() -> anyhow::Result<()> {
+    use senate_core::api::{OrderStateChange, OrderTokenAdmin, ProposalAction};
+    use senate_core::{ProposalEffect, ProposalPayload, StandingOrderSpec};
+
+    let dir = crate::testenv::short_tempdir()?;
+    let (server, front) = rig(dir.path(), Arc::new(senate_log::MemoryStore::new())).await;
+    enable(&front).await;
+    let hub = Arc::new(front);
+    let (node, _stop) = paired(&server, hub.clone(), dir.path()).await?;
+    let shared = hub.primary();
+    appoint(shared, "lead").await;
+    server.admin().unwrap().set_command_chain(true).await?;
+
+    for (machine, order) in [(&hub, "watch"), (&node, "tidy")] {
+        let order: senate_core::Name = order.parse()?;
+        let spec: StandingOrderSpec = serde_json::from_value(serde_json::json!({
+            "name": order,
+            "title": "Look after the backlog",
+            "prompt": "Say what needs doing.",
+            "scope": {"kind": "advisory"},
+            "schedule": {"cron": "0 0 1 1 *"},
+            "intake": {"max_pending": 5},
+            "state": "active",
+        }))?;
+        let payload = ProposalPayload {
+            v: 1,
+            title: "Look after the backlog".into(),
+            resolution: "The chair looks after it".into(),
+            effect: ProposalEffect::StandingOrder { spec },
+            origin_order: None,
+            origin_order_rev: None,
+            matters: Vec::new(),
+            supersedes: None,
+        };
+        let lead = Address::senator(&agent("lead"));
+        let proposal = NewEvent::new(project(), Kind::Note, lead, "Why")
+            .with_meta(meta::PROPOSAL, payload.value());
+        let proposal = shared.api.append(&proposal).await?.event;
+        let state = |change| Request::OrderStatePut {
+            committee: project(),
+            name: order.clone(),
+            change,
+        };
+        for (request, theirs) in [
+            (
+                Request::AgendaPut {
+                    committee: project(),
+                    name: order.clone(),
+                    title: "Backlog".into(),
+                    state: Default::default(),
+                    body: "Keep it short".into(),
+                },
+                true,
+            ),
+            (
+                Request::ProposalResolve {
+                    committee: project(),
+                    root_seq: proposal.seq,
+                    action: ProposalAction::Approve,
+                    expected_revision: proposal.id.clone(),
+                },
+                true,
+            ),
+            (state(OrderStateChange::Pause), false),
+            (state(OrderStateChange::Resume), true),
+            (
+                Request::OrderTokenManage {
+                    committee: project(),
+                    name: order.clone(),
+                    admin: serde_json::from_value(serde_json::json!({
+                        "action": "issue", "label": "ci",
+                    }))?,
+                },
+                true,
+            ),
+            (
+                Request::OrderTokenManage {
+                    committee: project(),
+                    name: order.clone(),
+                    admin: OrderTokenAdmin::List,
+                },
+                false,
+            ),
+            (
+                Request::OrderRunNow {
+                    committee: project(),
+                    name: order.clone(),
+                    matters: vec![],
+                },
+                true,
+            ),
+        ] {
+            assert_eq!(approval_guard::decided_in_person(&request), theirs);
+            let what = request.op();
+            if theirs {
+                let refused = asked(machine, "session", false, request.clone()).await;
+                let refused = refused
+                    .error
+                    .unwrap_or_else(|| panic!("{what} went through"));
+                assert_eq!(refused.code, codes::NOT_A_PERSON, "{what}: {refused:?}");
+            }
+            let reply = asked(machine, "person-terminal", true, request).await;
+            assert!(reply.ok, "{what}: {:?}", reply.error);
+        }
+    }
+    server.shutdown().await?;
     Ok(())
 }
 

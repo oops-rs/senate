@@ -1325,7 +1325,7 @@ async fn receiving_front_with_parent(
     let binary = fixture_binary(dir.path())?;
     let audits = Arc::new(Mutex::new(Vec::new()));
     let log = audits.clone();
-    let local: crate::client::LocalTransport = Arc::new(move |request| {
+    let local: crate::client::LocalTransport = Arc::new(move |request, _| {
         let log = log.clone();
         let history = history.clone();
         Box::pin(async move {
@@ -1635,7 +1635,7 @@ fn senate_server(
     let asked = Asked::default();
     let events = Arc::new(tokio::sync::Mutex::new(Some(events)));
     let seen = asked.clone();
-    let transport: crate::client::LocalTransport = Arc::new(move |request: reqwest::Request| {
+    let transport: crate::client::LocalTransport = Arc::new(move |request: reqwest::Request, _| {
         let (seen, events) = (seen.clone(), events.clone());
         Box::pin(async move {
             lock(&seen).push((
@@ -1670,7 +1670,7 @@ fn senate_server(
 #[tokio::test]
 async fn node_relay_replaces_untrusted_marks() {
     let dir = tempfile::tempdir().unwrap();
-    let local: crate::client::LocalTransport = Arc::new(|request| {
+    let local: crate::client::LocalTransport = Arc::new(|request, _| {
         Box::pin(async move {
             let values: Vec<_> = request
                 .headers()
@@ -1724,7 +1724,7 @@ async fn machines_a_node_reaches_the_control_planes_senate_api_and_its_streams_o
         .bearer_auth("the-node-must-not-send-this")
         .build()
         .unwrap();
-    let response = within(transport(me)).await.unwrap();
+    let response = within(transport(me, None)).await.unwrap();
     assert_eq!(response.status(), 200);
     assert_eq!(response.text().await.unwrap(), r#"{"echo":true}"#);
     assert_eq!(
@@ -1737,7 +1737,7 @@ async fn machines_a_node_reaches_the_control_planes_senate_api_and_its_streams_o
         .header("accept", "text/event-stream")
         .build()
         .unwrap();
-    let mut response = within(transport(stream)).await.unwrap();
+    let mut response = within(transport(stream, None)).await.unwrap();
     assert_eq!(response.headers()["content-type"], "text/event-stream");
     events.send("data: one\n\n").await.unwrap();
     assert_eq!(
@@ -1756,7 +1756,7 @@ async fn machines_a_node_reaches_the_control_planes_senate_api_and_its_streams_o
         .get("http://studio.node.invalid/admin")
         .build()
         .unwrap();
-    let response = within(transport(outside)).await.unwrap();
+    let response = within(transport(outside, None)).await.unwrap();
     assert_eq!(response.status(), 403);
     assert!(!lock(&asked).iter().any(|(_, path, _)| path == "/admin"));
 
@@ -1771,6 +1771,7 @@ async fn machines_a_node_reaches_the_control_planes_senate_api_and_its_streams_o
         http.get("http://studio.node.invalid/v1/me")
             .build()
             .unwrap(),
+        None,
     ))
     .await
     .unwrap_err();
@@ -2040,7 +2041,7 @@ async fn machines_a_node_reaches_its_control_plane_at_a_fallback_address() {
         .unwrap();
     // The control plane's server (unreachable in this fixture) answers
     // through it: reached, whatever the server said.
-    let response = within(transport(me)).await.unwrap();
+    let response = within(transport(me, None)).await.unwrap();
     assert!(response.status().as_u16() >= 200);
 }
 
@@ -2049,7 +2050,7 @@ async fn machines_a_node_reaches_its_control_plane_at_a_fallback_address() {
 /// agent callers.
 #[tokio::test]
 async fn machines_node_docket_forwards_to_hub_for_person_and_blocks_agents() {
-    let transport: crate::client::LocalTransport = Arc::new(|request: reqwest::Request| {
+    let transport: crate::client::LocalTransport = Arc::new(|request: reqwest::Request, _| {
         Box::pin(async move {
             let body = match request.url().path() {
                 "/v1/me" => serde_json::json!({
@@ -2116,7 +2117,7 @@ async fn machines_unseated_paused_session_is_pruned_from_sessions_and_roster() {
     let seat_path = senate_core::api::committee_seat_path(&committee);
     let unseated_name = unseated_agent.to_string();
     let stayed_name = stayed_agent.to_string();
-    let transport: crate::client::LocalTransport = Arc::new(move |request: reqwest::Request| {
+    let transport: crate::client::LocalTransport = Arc::new(move |request: reqwest::Request, _| {
         let seat_path = seat_path.clone();
         let unseated_name = unseated_name.clone();
         let stayed_name = stayed_name.clone();
@@ -2267,7 +2268,7 @@ async fn machines_unseated_paused_session_is_pruned_from_sessions_and_roster() {
 fn json_server(big: Vec<u8>) -> (crate::client::LocalTransport, Asked) {
     let asked = Asked::default();
     let seen = asked.clone();
-    let transport: crate::client::LocalTransport = Arc::new(move |request: reqwest::Request| {
+    let transport: crate::client::LocalTransport = Arc::new(move |request: reqwest::Request, _| {
         let (seen, big) = (seen.clone(), big.clone());
         Box::pin(async move {
             lock(&seen).push((
@@ -2326,7 +2327,7 @@ async fn machines_a_nodes_api_requests_share_one_pooled_connection_over_mtls() {
             .bearer_auth("the-node-must-not-send-this")
             .build()
             .unwrap();
-        let response = within(transport(request)).await.unwrap();
+        let response = within(transport(request, None)).await.unwrap();
         assert_eq!(response.status(), 200);
         let body = response.bytes().await.unwrap();
         if path == "/v1/big" {
@@ -2340,12 +2341,15 @@ async fn machines_a_nodes_api_requests_share_one_pooled_connection_over_mtls() {
         .body("hello")
         .build()
         .unwrap();
-    assert_eq!(within(transport(post)).await.unwrap().status(), 200);
+    assert_eq!(within(transport(post, None)).await.unwrap().status(), 200);
     let outside = http
         .get("http://studio.node.invalid/admin")
         .build()
         .unwrap();
-    assert_eq!(within(transport(outside)).await.unwrap().status(), 403);
+    assert_eq!(
+        within(transport(outside, None)).await.unwrap().status(),
+        403
+    );
     assert_eq!(pool.opened(), 1, "every request after the first reused it");
     let asked = lock(&asked).clone();
     assert_eq!(asked.len(), 5, "{asked:?}");
@@ -2362,7 +2366,7 @@ type Echoed = Arc<Mutex<Vec<(Vec<u8>, bool)>>>;
 fn echo_server() -> (crate::client::LocalTransport, Echoed) {
     let seen = Arc::new(Mutex::new(Vec::new()));
     let recorded = seen.clone();
-    let transport: crate::client::LocalTransport = Arc::new(move |request: reqwest::Request| {
+    let transport: crate::client::LocalTransport = Arc::new(move |request: reqwest::Request, _| {
         let recorded = recorded.clone();
         Box::pin(async move {
             let body = request
@@ -2413,7 +2417,7 @@ async fn machines_a_nodes_large_api_bodies_go_gzipped_after_the_control_planes_w
             .body(checkpoint.clone())
             .build()
             .unwrap();
-        let response = within(transport(post)).await.unwrap();
+        let response = within(transport(post, None)).await.unwrap();
         assert_eq!(response.status(), 200);
         assert!(
             response
@@ -2434,7 +2438,7 @@ async fn machines_a_nodes_large_api_bodies_go_gzipped_after_the_control_planes_w
         .body("hello")
         .build()
         .unwrap();
-    assert_eq!(within(transport(small)).await.unwrap().status(), 200);
+    assert_eq!(within(transport(small, None)).await.unwrap().status(), 200);
     assert_eq!(pool.gzipped(), 2);
     assert_eq!(pool.opened(), 1);
     let seen = lock(&seen).clone();
@@ -2470,7 +2474,7 @@ async fn machines_a_node_falls_back_to_one_connection_a_request_for_a_v7_control
             .get(format!("http://studio.node.invalid{path}"))
             .build()
             .unwrap();
-        let response = within(transport(request)).await.unwrap();
+        let response = within(transport(request, None)).await.unwrap();
         assert_eq!(response.status(), 200);
         let body = response.bytes().await.unwrap();
         if path == "/v1/big" {
@@ -2485,7 +2489,7 @@ async fn machines_a_node_falls_back_to_one_connection_a_request_for_a_v7_control
         .body(big.clone())
         .build()
         .unwrap();
-    assert_eq!(within(transport(post)).await.unwrap().status(), 200);
+    assert_eq!(within(transport(post, None)).await.unwrap().status(), 200);
     assert_eq!(pool.gzipped(), 0);
 
     // Its tunnel still comes up: a v7 control plane reads the hello's
@@ -2696,7 +2700,7 @@ async fn machines_node_roster_and_aliases_go_in_one_hop_with_its_own_sessions_me
     let resting: SenatorName = "agy-00000000-0000-4000-8000-000000000003".parse().unwrap();
     let committee = CommitteeId::new("webway").unwrap();
     let scribe_name = scribe.to_string();
-    let transport: crate::client::LocalTransport = Arc::new(move |request: reqwest::Request| {
+    let transport: crate::client::LocalTransport = Arc::new(move |request: reqwest::Request, _| {
         let scribe_name = scribe_name.clone();
         Box::pin(async move {
             let (status, body) = match request.url().path() {
@@ -3953,9 +3957,9 @@ async fn personal_reader_gate_rechecks_pairings_and_replaced_tunnels() {
         .unwrap();
     admin.set_chair(&committee, chair.clone()).await.unwrap();
     let routes = server.local_bridge.clone().unwrap();
-    let local: crate::client::LocalTransport = Arc::new(move |request| {
+    let local: crate::client::LocalTransport = Arc::new(move |request, in_person| {
         let routes = routes.clone();
-        Box::pin(async move { routes.send(request).await })
+        Box::pin(async move { routes.send(request, in_person).await })
     });
     let desk = server
         .local_bridge

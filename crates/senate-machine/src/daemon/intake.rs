@@ -1571,7 +1571,7 @@ pub(super) mod tests {
             (timing.backoff_base, timing.backoff_max),
             watch.clone(),
         ));
-        let local: client::LocalTransport = Arc::new(move |request| {
+        let local: client::LocalTransport = Arc::new(move |request, _| {
             let room = room.clone();
             async move {
                 let path = request.url().path();
@@ -3027,7 +3027,7 @@ pub(super) mod tests {
             watch.clone(),
         ));
         let mock = state.clone();
-        let local: client::LocalTransport = Arc::new(move |request| {
+        let local: client::LocalTransport = Arc::new(move |request, _| {
             let mock = mock.clone();
             async move {
                 if matches!(

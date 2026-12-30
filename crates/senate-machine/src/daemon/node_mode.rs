@@ -151,9 +151,15 @@ impl HubLink {
             }
             return Reply::err(error);
         }
-        // A person's own request on this socket was confirmed here.
-        let user_verified =
-            !caller_is_agent && machines::USER_VERIFIED.try_with(|v| *v).unwrap_or(true);
+        // A person's own request on this socket was confirmed here. For what
+        // only they decide the log says whether somebody checked that they
+        // were there, so that is what the control plane is told.
+        let user_verified = !caller_is_agent
+            && if approval_guard::decided_in_person(request) {
+                approval_guard::in_person() == Some(senate_core::InPerson::Verified)
+            } else {
+                machines::USER_VERIFIED.try_with(|v| *v).unwrap_or(true)
+            };
         let timeout = if matches!(request, Request::Spawn { .. }) {
             HUB_SPAWN_TIMEOUT
         } else {
@@ -624,6 +630,9 @@ impl Front {
             {
                 Some(hub.call(request, false).await)
             }
+            request if approval_guard::decided_in_person(request) => {
+                self.decide_on_hub(request).await
+            }
             Request::Docket { .. } | Request::Roster | Request::Aliases
                 if !caller_is_agent && hub.online() =>
             {
@@ -656,6 +665,20 @@ impl Front {
                 })
             }
             _ => None,
+        }
+    }
+
+    /// What the person decides at a compute node, decided on its control
+    /// plane while the server asks for more than their token: only that machine
+    /// can tell it that they decide ([`approval_guard::in_person`]). `None`
+    /// serves it here.
+    pub(super) async fn decide_on_hub(&self, request: &Request) -> Option<Reply> {
+        let hub = self.hub_route()?;
+        approval_guard::in_person()?;
+        match self.primary().verified_me().await {
+            Ok(me) if !me.command_chain && me.in_person_actions.is_empty() => None,
+            Ok(_) => Some(hub.call(request, false).await),
+            Err(error) => Some(Reply::err(error)),
         }
     }
 

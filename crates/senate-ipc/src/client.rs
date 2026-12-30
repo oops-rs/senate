@@ -19,7 +19,9 @@ use senate_core::api::{
     self, AppendResponse, CheckpointQuery, Cursor, CursorQuery, Heartbeat, Me, PresencePage,
     SearchQuery, ThreadsPage, ThreadsQuery,
 };
-use senate_core::{Brief, CheckpointRecord, CommitteeId, Event, NewEvent, SenatorName, Seq};
+use senate_core::{
+    Brief, CheckpointRecord, CommitteeId, Event, InPerson, NewEvent, SenatorName, Seq,
+};
 
 use reqwest::header::HeaderMap;
 use reqwest::{Client, RequestBuilder, Response, StatusCode};
@@ -187,12 +189,17 @@ pub struct ApiClient {
     /// server enforces private-committee isolation against outside-committee
     /// agents owned by the same person.
     caller_committee: Option<CommitteeId>,
+    /// See [`Self::in_person`].
+    in_person: Option<InPerson>,
 }
 
-/// The machine server's in-memory request capability.
+/// The machine server's in-memory request capability. How this process knows
+/// that the person makes the request themselves goes beside it and not in it
+/// ([`ApiClient::in_person`]), so nothing that a request says can claim it.
 pub type LocalTransport = std::sync::Arc<
     dyn Fn(
             reqwest::Request,
+            Option<InPerson>,
         ) -> futures::future::BoxFuture<'static, Result<Response, std::io::Error>>
         + Send
         + Sync,
@@ -200,7 +207,7 @@ pub type LocalTransport = std::sync::Arc<
 
 struct Prepared<'a> {
     request: RequestBuilder,
-    local: Option<&'a LocalTransport>,
+    local: Option<(&'a LocalTransport, Option<InPerson>)>,
     gzip: Gzip,
 }
 
@@ -227,10 +234,10 @@ impl Prepared<'_> {
     async fn send(self) -> Result<Response, ApiClientError> {
         let gzip = self.gzip;
         let response = match self.local {
-            Some(local) => {
+            Some((local, in_person)) => {
                 let request = self.request.build()?;
                 if let Some(timeout) = request.timeout().copied() {
-                    tokio::time::timeout(timeout, local(request))
+                    tokio::time::timeout(timeout, local(request, in_person))
                         .await
                         .map_err(|_| {
                             std::io::Error::new(
@@ -239,7 +246,7 @@ impl Prepared<'_> {
                             )
                         })??
                 } else {
-                    local(request).await?
+                    local(request, in_person).await?
                 }
             }
             None if gzip == Gzip::Ask => {
@@ -322,6 +329,7 @@ impl ApiClient {
             streaming,
             local: None,
             caller_committee: None,
+            in_person: None,
         })
     }
 
@@ -329,6 +337,16 @@ impl ApiClient {
     pub fn for_committee(&self, committee: CommitteeId) -> Self {
         let mut scoped = self.clone();
         scoped.caller_committee = Some(committee);
+        scoped
+    }
+
+    /// Return a clone for what the person does themselves, with how this
+    /// process knows that. Every agent of a person has the same token, so only
+    /// this process can say it, and only its own server hears it: nothing of
+    /// it goes over a network.
+    pub fn in_person(&self, how: Option<InPerson>) -> Self {
+        let mut scoped = self.clone();
+        scoped.in_person = how;
         scoped
     }
 
@@ -386,7 +404,7 @@ impl ApiClient {
         }
         Prepared {
             request,
-            local: self.local.as_ref(),
+            local: self.local.as_ref().map(|local| (local, self.in_person)),
             gzip: Gzip::Raw,
         }
     }

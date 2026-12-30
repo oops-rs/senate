@@ -73,7 +73,7 @@ fn work_difference(a: &NewEvent, b: &Event, l: Locale) -> Option<&'static str> {
 fn append_error(e: ApiClientError, l: Locale) -> IpcError {
     let unsent = matches!(&e, ApiClientError::Http(e) if e.is_connect());
     if unsent || e.definitive_rejection() {
-        return server_error(e);
+        return decision_error(e, l);
     }
     let mut error = server_error(e);
     error.message = ipc::may_be_recorded(&error.message, l);
@@ -373,7 +373,7 @@ impl Shared {
         } else {
             event
         };
-        Ok(self.api.append(&event).await)
+        Ok(self.person_api().append(&event).await)
     }
 
     /// The receipt of an append the server took: what the agent is told.
@@ -1829,7 +1829,7 @@ mod tests {
         ));
         let appended = Arc::new(Mutex::new(Vec::<NewEvent>::new()));
         let seen = Arc::clone(&appended);
-        let local: client::LocalTransport = Arc::new(move |request| {
+        let local: client::LocalTransport = Arc::new(move |request, _| {
             let log = log.clone();
             let seen = Arc::clone(&seen);
             async move {

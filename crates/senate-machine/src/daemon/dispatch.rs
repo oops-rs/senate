@@ -1585,9 +1585,13 @@ pub(super) async fn serve_connection(
                             .await
                         {
                             Ok(()) => wrap(
-                                shared
-                                    .primary()
-                                    .on_desk_decide(committee, seq, item_id, id, decision, None)
+                                approval_guard::VERIFIED_ORIGIN
+                                    .scope(
+                                        origin,
+                                        shared.primary().on_desk_decide(
+                                            committee, seq, item_id, id, decision, None,
+                                        ),
+                                    )
                                     .await,
                             ),
                             Err(error) => Reply::err(error),
@@ -1604,9 +1608,8 @@ pub(super) async fn serve_connection(
                             .await
                         {
                             Ok(()) => wrap(
-                                shared
-                                    .primary()
-                                    .on_desk_approve_batch(items, note)
+                                approval_guard::VERIFIED_ORIGIN
+                                    .scope(origin, shared.primary().on_desk_approve_batch(items, note))
                                     .await,
                             ),
                             Err(error) => Reply::err(error),

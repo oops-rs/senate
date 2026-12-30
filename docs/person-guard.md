@@ -347,6 +347,35 @@ private signing key by a hosted agent. Doctor reports a missing, changed, or
 inactive app pin. Unsigned development appliances have no trusted presence
 path.
 
+## What the server hears about the person
+
+All agents of a person use the person's credential, so a credential does not
+show who uses it. While the command chain is on, the server refuses what only
+the person decides, unless the daemon on its machine says for this one request
+that the person makes it. These decisions are:
+
+- authorizing or refusing a request
+- approving or rejecting a proposal, and writing an agenda
+- resuming a standing order, running it at once, and issuing or rotating its
+  intake token
+- whatever the Speaker's desk records as the person's own choice.
+
+The daemon says so for a request that passed the checks above as the person's:
+from the signed app, their own terminal or a paired device, or one that an agent
+asked for and the person confirmed. It also says whether anybody checked that
+the person was there: `verified` after Touch ID, the login password or the paired
+device's own check, else `unverified`. The log keeps the word in
+`meta.in_person`. Where the caller checks are advisory, so is the word.
+
+The word goes beside the request on the in-process link between the daemon and
+its server. No header, event or network connection carries it, so a copied token
+cannot claim it. A compute node passes these decisions to the control plane over
+their authenticated connection, with the result of its own presence check. With
+`user_presence_auth = true` the control plane takes a Speaker-level decision only
+if the node checked. An agent on a compute node cannot ask its person to confirm
+an execution authorization while the command chain is on. The person decides the
+request on the desk instead.
+
 ## The machine server's credentials
 
 The machine's person and native Senate seats use verified local bridge IPC.

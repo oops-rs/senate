@@ -901,6 +901,7 @@ fn eligible(event: &sins::Event) -> Option<public::MessageKind> {
                     | meta::SOURCES
                     | meta::TOPIC
                     | meta::COMPANION
+                    | meta::IN_PERSON
                     | "verified_origin"
             )
         })
@@ -965,6 +966,15 @@ mod tests {
         let at = Utc::now();
         assert_eq!(
             eligible(&event.clone().into_event(Seq(1), at)),
+            Some(public::MessageKind::Question)
+        );
+        // What a person says themselves is as public as what they say through
+        // a token.
+        let theirs = event
+            .clone()
+            .with_meta(meta::IN_PERSON, "unverified".into());
+        assert_eq!(
+            eligible(&theirs.into_event(Seq(1), at)),
             Some(public::MessageKind::Question)
         );
         for key in [

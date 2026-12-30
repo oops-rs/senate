@@ -564,9 +564,10 @@ impl Assembly {
                 .ok_or_else(|| AssemblyError::Managed("missing seat transport".into()))?;
             let api = senate_machine::client::ApiClient::with_local_transport(
                 &running.base_url(),
-                Arc::new(move |request| {
+                // A managed seat is an agent, never the person.
+                Arc::new(move |request, _| {
                     let transport = transport.clone();
-                    Box::pin(async move { transport.send(request).await })
+                    Box::pin(async move { transport.send(request, None).await })
                 }),
             )
             .map_err(|e| AssemblyError::Managed(e.to_string()))?;

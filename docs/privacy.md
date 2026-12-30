@@ -233,6 +233,7 @@ committee log. See [worker limits](setup.md#committee-worker-limits).
 
 
 - **Host:** a machine you pair with explicitly, on your LAN or mesh.
+- While the command chain is on, what the person decides at a compute node goes to the control plane on the same connection, with the result of the node's presence check. See [what the server hears about the person](person-guard.md#what-the-server-hears-about-the-person).
 - Compute nodes and paired apps announce whether they can read personal requests on the existing tunnel or app session. This flag carries no grant or request contents. A new app can reopen an empty session without the flag if an older host closes the handshake.
 - **Trigger** — `senate setup remote enable` sets `[remote] experimental = true`. A join connects to the specified host (default port 7443). Automatic listener selection reads local interfaces without sending probes.
 - **Join data** — TLS 1.3 carries the device certificate, name, kind and connection-bound proofs. Both ends keep public key pins. The control plane retains a derived key for future joins. The password stays off the wire.

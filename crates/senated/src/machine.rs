@@ -129,9 +129,9 @@ impl HostedSenate {
             .ok_or_else(|| anyhow::anyhow!("No in-process bridge; use Senate IPC"))?;
         Ok(senate_machine::client::ApiClient::with_local_transport(
             &self.url,
-            Arc::new(move |request| {
+            Arc::new(move |request, in_person| {
                 let routes = routes.clone();
-                Box::pin(async move { routes.send(request).await })
+                Box::pin(async move { routes.send(request, in_person).await })
             }),
         )?)
     }
@@ -1152,10 +1152,11 @@ impl Component for DeveloperMachine {
             let personal = routes
                 .personal()
                 .map(|desk| Arc::new(desk.clone()) as Arc<dyn senate_core::personal::PersonalDesk>);
-            let local: senate_machine::client::LocalTransport = Arc::new(move |request| {
-                let routes = routes.clone();
-                Box::pin(async move { routes.send(request).await })
-            });
+            let local: senate_machine::client::LocalTransport =
+                Arc::new(move |request, in_person| {
+                    let routes = routes.clone();
+                    Box::pin(async move { routes.send(request, in_person).await })
+                });
             if self.fixture {
                 daemon::start_in_process_fixture(
                     options,
@@ -1312,7 +1313,7 @@ mod tests {
                 "/v1/personal-dispatch",
             ] {
                 let request = http.get(format!("{}{path}", top.url)).build()?;
-                assert_eq!(link.send(request).await?.status(), 404, "{path}");
+                assert_eq!(link.send(request, None).await?.status(), 404, "{path}");
             }
             machine.shutdown().await;
         }
@@ -1364,7 +1365,7 @@ mod tests {
         };
         assert_eq!(issue().send().await?.status(), 404);
         let issued: Issued = local
-            .send(issue().build()?)
+            .send(issue().build()?, None)
             .await?
             .error_for_status()?
             .json()
@@ -1458,7 +1459,7 @@ mod tests {
             .await?;
         assert_eq!(replies.events.len(), 1);
         let other: Issued = local
-            .send(issue().build()?)
+            .send(issue().build()?, None)
             .await?
             .error_for_status()?
             .json()
@@ -1499,6 +1500,7 @@ mod tests {
                 http.post(format!("{}{}", top.url, senate_core::worker::ADMIN_PATH))
                     .json(&Admin::Revoke { id: issued.id })
                     .build()?,
+                None,
             )
             .await?
             .error_for_status()?;

@@ -55,9 +55,9 @@ async fn fixture(
     let mut shared = conference_fixture(home);
     Arc::get_mut(&mut shared).unwrap().api = ApiClient::with_local_transport(
         "http://fixture.invalid",
-        Arc::new(move |request| {
+        Arc::new(move |request, in_person| {
             let bridge = bridge.clone();
-            async move { bridge.send(request).await }.boxed()
+            async move { bridge.send(request, in_person).await }.boxed()
         }),
     )?;
     let row = conference_session(home, &actor, &office);

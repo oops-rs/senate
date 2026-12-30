@@ -1959,6 +1959,22 @@ fn server_error(e: ApiClientError) -> IpcError {
     error
 }
 
+/// [`server_error`] for what the server lets only the person decide: what to
+/// do when this machine could not tell it that they do
+/// ([`approval_guard::in_person`]).
+fn decision_error(e: ApiClientError, l: Locale) -> IpcError {
+    if e.code() != Some(api::code::IN_PERSON) {
+        return server_error(e);
+    }
+    IpcError::new(
+        codes::NOT_A_PERSON,
+        l.pick(
+            "只有本人能决定这件事。请在运行这个 Senate 的机器上，用 Senate 应用或自己的终端操作；也可以用和它配对的设备。",
+            "Only the person decides this. Use the Senate app or your own terminal on the machine that runs this Senate, or a device paired with it.",
+        ),
+    )
+}
+
 fn wrap<T: Serialize>(result: Result<T, IpcError>) -> Reply {
     match result {
         Ok(v) => Reply::ok(&v),
