@@ -1010,19 +1010,19 @@ impl Shared {
             || senate_core::CommitteeSeatChange::of(event).is_some()
             || senate_core::CommitteeArchive::of(event).is_some()
         {
-            Some(batch::GrantChange::Seats)
+            Some(recheck::PermitChange::Seats)
         } else if let (Some(thread), Some(status)) = (event.thread, StatusPayload::of(event))
             && (status.takeover.is_some()
                 || matches!(status.state, StatusState::Suspended | StatusState::Archived))
         {
-            Some(batch::GrantChange::Thread(thread))
+            Some(recheck::PermitChange::Thread(thread))
         } else {
             None
         };
         if let Some(change) = change {
             // An outstanding claim schedules its own recheck if invalidated.
             // The next fresh lookup sees the change directly.
-            let _ = lock(&self.seat_revocations).send((event.committee.clone(), change));
+            let _ = lock(&self.permit_changes).send((event.committee.clone(), change));
         }
         if let Some(root) = event.thread
             && (answered_for_me_in_takeover(event, agent)
@@ -1119,7 +1119,7 @@ impl Shared {
                         &event.committee,
                         event.seq,
                         false,
-                        batch::UNVERIFIED_REQUEST,
+                        recheck::UNVERIFIED_REQUEST,
                     )?;
                     return Ok(Route::Nowhere);
                 }
@@ -3214,7 +3214,7 @@ pub(super) mod tests {
                 let (session, _owner) = if moment == "after wake" {
                     // A live wake check cannot authorize later delivery.
                     let item = shared.store.item(&agent, &c, event.seq)?.unwrap();
-                    let (ready, checks) = shared.recheck_batches(vec![item.clone()]).await?;
+                    let (ready, checks) = shared.recheck_items(vec![item.clone()]).await?;
                     assert_eq!(ready.len(), 1);
                     assert_eq!(
                         checks
@@ -3276,9 +3276,9 @@ pub(super) mod tests {
                         lock(&mock.permits).remove(&event.seq);
                     }
                     "lag" => {
-                        for _ in 0..=SEAT_REVOCATION_CAPACITY {
-                            lock(&shared.seat_revocations)
-                                .send((c.clone(), batch::GrantChange::Thread(Seq(99))))
+                        for _ in 0..=PERMIT_CHANGE_CAPACITY {
+                            lock(&shared.permit_changes)
+                                .send((c.clone(), recheck::PermitChange::Thread(Seq(99))))
                                 .unwrap();
                         }
                     }
@@ -3326,13 +3326,7 @@ pub(super) mod tests {
         let permit = lock(&mock.permits)
             .insert(event.seq, serde_json::json!("unavailable"))
             .unwrap();
-        assert!(
-            shared
-                .recheck_batches(vec![item.clone()])
-                .await?
-                .0
-                .is_empty()
-        );
+        assert!(shared.recheck_items(vec![item.clone()]).await?.0.is_empty());
         let held = shared.store.item(&worker, &project, event.seq)?.unwrap();
         assert_eq!(held.status, item.status);
         lock(&mock.permits).insert(event.seq, permit);
@@ -3353,7 +3347,7 @@ pub(super) mod tests {
             NewEvent::new(project.clone(), Kind::Note, Address::Committee, "")
                 .with_meta(meta::CHAIR, serde_json::json!({"senator":"other"})),
         ] {
-            let (ready, checks) = shared.recheck_batches(vec![item.clone()]).await?;
+            let (ready, checks) = shared.recheck_items(vec![item.clone()]).await?;
             assert_eq!(ready.len(), 1);
             shared.observe_task(&worker, &change.into_event(Seq(4), now))?;
             assert!(
@@ -3363,7 +3357,7 @@ pub(super) mod tests {
             );
         }
         lock(&mock.permits).remove(&event.seq);
-        assert!(shared.recheck_batches(vec![item]).await?.0.is_empty());
+        assert!(shared.recheck_items(vec![item]).await?.0.is_empty());
         assert_eq!(
             shared
                 .store
@@ -3535,9 +3529,9 @@ pub(super) mod tests {
             }
             shared.observe_task(&agent, &closed)?;
             if overflow {
-                for _ in 0..SEAT_REVOCATION_CAPACITY {
-                    lock(&shared.seat_revocations)
-                        .send((project.clone(), batch::GrantChange::Thread(Seq(7))))
+                for _ in 0..PERMIT_CHANGE_CAPACITY {
+                    lock(&shared.permit_changes)
+                        .send((project.clone(), recheck::PermitChange::Thread(Seq(7))))
                         .unwrap();
                 }
             }
@@ -4038,7 +4032,7 @@ pub(super) mod tests {
         assert_eq!(shared.desk_pusher(), None);
         assert!(
             shared
-                .recheck_batches(vec![hook_snapshot])
+                .recheck_items(vec![hook_snapshot])
                 .await?
                 .0
                 .is_empty()

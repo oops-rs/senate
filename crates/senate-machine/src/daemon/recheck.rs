@@ -1,4 +1,4 @@
-//! What may be handed over now ([`Shared::recheck_batches`]).
+//! What may be handed over now ([`Shared::recheck_items`]).
 //!
 //! An authorization is judged when a request arrives; the bridge may hand
 //! the request over much later (the seat was busy, the daemon was offline or
@@ -12,7 +12,7 @@
 use super::*;
 
 /// How soon an item whose check the server could not answer is tried again.
-pub(super) const BATCH_RECHECK: Duration = Duration::from_secs(5);
+pub(super) const RECHECK_AFTER: Duration = Duration::from_secs(5);
 
 /// The queue's reason for an approved action dispatch whose TTL expired before handover.
 pub(super) const ACTION_DISPATCH_EXPIRED: &str = "action_dispatch_expired";
@@ -39,7 +39,7 @@ pub(super) enum Recheck {
 /// Changes observed between a server lookup and the final local handoff. An
 /// item with a permit that one of them concerns is looked up again.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub(super) enum GrantChange {
+pub(super) enum PermitChange {
     /// The thread was taken over, held or closed.
     Thread(Seq),
     Seats,
@@ -56,12 +56,12 @@ struct Basis {
 /// One bounded subscription per handover, only when an item needs a permit.
 /// A later item's network check can suspend after an earlier item passed.
 #[derive(Default)]
-pub(super) struct SeatChecks {
-    changes: Option<broadcast::Receiver<(CommitteeId, GrantChange)>>,
+pub(super) struct PermitChecks {
+    changes: Option<broadcast::Receiver<(CommitteeId, PermitChange)>>,
     permits: BTreeMap<ItemKey, Basis>,
 }
 
-impl SeatChecks {
+impl PermitChecks {
     pub(super) fn claim(
         self,
         shared: &Shared,
@@ -71,7 +71,7 @@ impl SeatChecks {
         let Some(mut changes) = self.changes else {
             return claim(&keys);
         };
-        let _guard = lock(&shared.seat_revocations);
+        let _guard = lock(&shared.permit_changes);
         let mut seen = BTreeSet::new();
         let lagged = loop {
             match changes.try_recv() {
@@ -89,12 +89,12 @@ impl SeatChecks {
             self.permits.get(key).is_none_or(|basis| {
                 let changed = |change| seen.contains(&(key.1.clone(), change));
                 !lagged
-                    && !changed(GrantChange::Thread(basis.thread))
-                    && !changed(GrantChange::Seats)
+                    && !changed(PermitChange::Thread(basis.thread))
+                    && !changed(PermitChange::Seats)
             })
         });
         if keys.len() != offered {
-            shared.batch_recheck_due(Instant::now());
+            shared.recheck_due(Instant::now());
         }
         // Commit provenance before the push, wake or hook can expose work.
         // A failed handover may leave a conservative restriction.
@@ -158,12 +158,12 @@ impl Shared {
     /// delivery-time authorization check passes (permits and action dispatch
     /// TTLs, including after hibernation wake). Items refused or expired are
     /// cancelled; items the server could not check stay pending/held and are
-    /// checked again within [`BATCH_RECHECK`].
-    pub(super) async fn recheck_batches(
+    /// checked again within [`RECHECK_AFTER`].
+    pub(super) async fn recheck_items(
         &self,
         items: Vec<QueueItem>,
-    ) -> Result<(Vec<QueueItem>, SeatChecks), StoreError> {
-        let mut checks = SeatChecks::default();
+    ) -> Result<(Vec<QueueItem>, PermitChecks), StoreError> {
+        let mut checks = PermitChecks::default();
         let mut held = BTreeSet::new();
         let mut kept = Vec::with_capacity(items.len());
         for item in items {
@@ -206,7 +206,7 @@ impl Shared {
             Ok(found) => found,
             Err(error) => {
                 tracing::warn!(%error, committee = %event.committee, seq = %event.seq, "could not check whether a request still waits for the chair, holding delivery");
-                self.batch_recheck_due(Instant::now() + BATCH_RECHECK);
+                self.recheck_due(Instant::now() + RECHECK_AFTER);
                 return Ok(Recheck::Unchecked);
             }
         };
@@ -218,7 +218,7 @@ impl Shared {
         }) {
             return Ok(Recheck::Deliver);
         }
-        self.cancel_batch(
+        self.cancel_item(
             item,
             HANDOFF_SETTLED,
             "the request no longer waits for this chair",
@@ -230,7 +230,7 @@ impl Shared {
     async fn recheck_delivery_authorization(
         &self,
         item: &QueueItem,
-        checks: &mut SeatChecks,
+        checks: &mut PermitChecks,
     ) -> Result<Recheck, StoreError> {
         let event = &item.event;
 
@@ -242,18 +242,18 @@ impl Shared {
             // lookup and the final push/hook claim invalidates that claim.
             checks
                 .changes
-                .get_or_insert_with(|| lock(&self.seat_revocations).subscribe());
+                .get_or_insert_with(|| lock(&self.permit_changes).subscribe());
             let permit = match self.api.delegation(&event.committee, event.seq).await {
                 Ok(permit) => permit,
                 Err(error) => {
                     tracing::warn!(%error,seq=%event.seq,"delegation could not be checked, holding delivery");
-                    self.batch_recheck_due(Instant::now() + BATCH_RECHECK);
+                    self.recheck_due(Instant::now() + RECHECK_AFTER);
                     return Ok(Recheck::Unchecked);
                 }
             };
             let Some(permit) = permit.filter(|p| p.allows(event, &item.agent, &self.config.person))
             else {
-                return self.cancel_batch(
+                return self.cancel_item(
                     item,
                     DELEGATION_REVOKED,
                     "the authorization no longer holds",
@@ -273,19 +273,19 @@ impl Shared {
         if let Some(dispatch) = senate_core::ActionDispatchPayload::of(event)
             && dispatch.spec.expired(chrono::Utc::now())
         {
-            return self.cancel_batch(item, ACTION_DISPATCH_EXPIRED, "action dispatch expired");
+            return self.cancel_item(item, ACTION_DISPATCH_EXPIRED, "action dispatch expired");
         }
 
         // b) Sharing an owner does not let an agent act as that person, even
         // if an old triage note says own_agent.
         if self.is_non_own_person_seat_request(event) {
-            return self.cancel_batch(item, UNVERIFIED_REQUEST, "nothing authorizes this request");
+            return self.cancel_item(item, UNVERIFIED_REQUEST, "nothing authorizes this request");
         }
 
         Ok(Recheck::Deliver)
     }
 
-    fn cancel_batch(
+    fn cancel_item(
         &self,
         item: &QueueItem,
         reason: &str,
@@ -312,13 +312,13 @@ impl Shared {
     }
 
     /// Run the delivery loop again by `at` at the latest.
-    pub(super) fn batch_recheck_due(&self, at: Instant) {
-        let mut due = lock(&self.batch_recheck);
+    pub(super) fn recheck_due(&self, at: Instant) {
+        let mut due = lock(&self.recheck_at);
         *due = Some(due.map_or(at, |d| d.min(at)));
     }
 
     /// When the delivery loop must check a waiting item again, once.
-    pub(super) fn take_batch_recheck(&self) -> Option<Instant> {
-        lock(&self.batch_recheck).take()
+    pub(super) fn take_recheck(&self) -> Option<Instant> {
+        lock(&self.recheck_at).take()
     }
 }

@@ -179,7 +179,6 @@ mod appointed_tests;
 mod appointments;
 pub mod approval_guard;
 mod auto_resume;
-mod batch;
 mod claude_recovery;
 mod cleanup;
 mod committee_ops;
@@ -221,6 +220,7 @@ mod personal_replies;
 mod personal_stats;
 mod preside;
 mod query_ops;
+mod recheck;
 mod remote_app;
 mod remote_approve;
 mod replace;
@@ -280,7 +280,7 @@ const RECIPIENT_NOTE_TIMEOUT: Duration = Duration::from_secs(2);
 /// lagged.
 const WATCH_CAPACITY: usize = 256;
 /// Changes buffered during a permit check before a full recheck.
-const SEAT_REVOCATION_CAPACITY: usize = 64;
+const PERMIT_CHANGE_CAPACITY: usize = 64;
 /// Events remembered as announced to the person.
 const ANNOUNCED_CAP: usize = 1024;
 
@@ -765,11 +765,11 @@ pub(crate) struct Shared {
     host_notices_ready: Notify,
     active_stop_notices: Mutex<BTreeMap<EventId, SenatorName>>,
     /// When an item whose delivery-time check the server could not answer
-    /// is checked again ([`batch`]).
-    batch_recheck: Mutex<Option<Instant>>,
+    /// is checked again ([`recheck`]).
+    recheck_at: Mutex<Option<Instant>>,
     /// Changes observed during outstanding permit checks. Serialize
     /// publication with the final synchronous queue claim, never an await.
-    seat_revocations: Mutex<broadcast::Sender<(CommitteeId, batch::GrantChange)>>,
+    permit_changes: Mutex<broadcast::Sender<(CommitteeId, recheck::PermitChange)>>,
     /// The control plane's personal desk, when this daemon runs beside it.
     /// No node, remote client or managed seat has one.
     personal: Option<Arc<dyn PersonalDesk>>,
@@ -1801,8 +1801,8 @@ impl Shared {
             escalations: Mutex::new(BTreeMap::new()),
             host_notices_ready: Notify::new(),
             active_stop_notices: Mutex::new(BTreeMap::new()),
-            batch_recheck: Mutex::new(None),
-            seat_revocations: Mutex::new(broadcast::channel(SEAT_REVOCATION_CAPACITY).0),
+            recheck_at: Mutex::new(None),
+            permit_changes: Mutex::new(broadcast::channel(PERMIT_CHANGE_CAPACITY).0),
             personal: common.personal.clone(),
             hosted_approvals: hosted_approvals::Monitor::default(),
             terminal_use: terminal_use::Monitor::default(),

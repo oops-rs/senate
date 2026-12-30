@@ -92,7 +92,7 @@ supervised stdio connection to Agentamer.
 
 Because a queued message may wait on a human terminal conversation hold, a
 daemon restart, or a cold hibernation wake before reaching its hosted or joined
-session, `senate-machine` (`daemon/batch.rs` and `daemon/delivery.rs`)
+session, `senate-machine` (`daemon/recheck.rs` and `daemon/delivery.rs`)
 independently re-verifies execution authority right before push or hook handover
 ([Built-in session decoupling](builtin-session-decoupling.md)):
 
@@ -115,7 +115,7 @@ independently re-verifies execution authority right before push or hook handover
   agent no longer presides on `Office::desk`.
 
 Whenever the server cannot be reached for a permit, the item stays held
-(`Recheck::Unchecked`, retried after `BATCH_RECHECK = 5s`) and is never
+(`Recheck::Unchecked`, retried after `RECHECK_AFTER = 5s`) and is never
 injected unchecked into a hosted session.
 
 ## Process lifecycle and recovery

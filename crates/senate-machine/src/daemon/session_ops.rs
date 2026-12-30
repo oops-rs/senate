@@ -1446,7 +1446,7 @@ impl Shared {
             self.watch_claude_handoff(session).await;
             items.iter_mut().for_each(Self::clear_delivery_notes);
             self.with_ledger_hint(agent, &mut items).await;
-            let (items, checks) = self.recheck_batches(items).await.map_err(internal)?;
+            let (items, checks) = self.recheck_items(items).await.map_err(internal)?;
             let dropped = self.store.dropped(agent, &committee).map_err(internal)?;
             let resent: Vec<ItemKey> = items
                 .iter()

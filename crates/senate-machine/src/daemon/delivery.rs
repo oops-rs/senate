@@ -590,7 +590,7 @@ impl Shared {
                 .iter()
                 .all(|i| senate_core::delegation::grant_id(&i.event).is_some())
             {
-                let (ready, checks) = self.recheck_batches(items).await?;
+                let (ready, checks) = self.recheck_items(items).await?;
                 let keys = ready.iter().map(QueueItem::key).collect();
                 if checks
                     .claim(self, keys, |current| Ok(current.to_vec()))?
@@ -613,7 +613,7 @@ impl Shared {
         if let Some(at) = self.check_deliveries(&sessions).await {
             due = Some(due.map_or(at, |d| d.min(at)));
         }
-        if let Some(at) = self.take_batch_recheck() {
+        if let Some(at) = self.take_recheck() {
             due = Some(due.map_or(at, |d| d.min(at)));
         }
         Ok(due)
@@ -692,7 +692,7 @@ impl Shared {
             self.refresh_display_aliases().await;
             self.watch_claude_handoff(session).await;
         }
-        let (items, checks) = self.recheck_batches(items).await?;
+        let (items, checks) = self.recheck_items(items).await?;
         if items.is_empty() {
             return Ok(false);
         }
