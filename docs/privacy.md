@@ -251,6 +251,10 @@ requests. Node API connections use protocol 14 for this capability. The
 review and worker bindings stay in local state. The committee log records
 appointments, assignment terms and prompt answers. No new endpoint is used.
 
+Readers declare in the same places that they read the command chain. Node API
+connections and the app's streams use protocol 16 for it. An older machine
+closes such a connection, and the client opens it again the older way.
+
 ### Chair requests
 
 The configured Senate server receives the request through the existing

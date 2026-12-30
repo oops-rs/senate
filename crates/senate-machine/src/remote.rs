@@ -53,6 +53,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::oneshot;
 use tokio::sync::watch;
 
+use crate::ipc::Reads;
 use crate::paths::Paths;
 use senate_core::Name;
 use senate_keystore as keystore;
@@ -64,7 +65,16 @@ const SLEEP_LIST: u8 = 13;
 // Independent node API connections can precede the registration hello.
 // Their envelope must identify a reader of the same generation.
 const APPOINTED_READER: u8 = 14;
-const VERSION: u8 = 15;
+/// Joining with the password.
+const JOIN: u8 = 15;
+/// A caller of this version also reads the command chain.
+const CHAIN_READER: u8 = 16;
+/// The versions that say what a caller reads, the newest first.
+const READERS: [(u8, Reads); 2] = [
+    (CHAIN_READER, Reads::Chain),
+    (APPOINTED_READER, Reads::Appointed),
+];
+const VERSION: u8 = 16;
 const BASE_VERSION: u8 = 4;
 /// The app's requests and streams.
 const APP: u8 = 5;
@@ -126,7 +136,7 @@ struct Envelope {
     call: Call,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 enum Call {
     Join {
@@ -188,6 +198,8 @@ enum Call {
     /// One long connection for many of the app's requests, each with its
     /// own id ([`session`]); `gzip` (v9): its long frames packed both ways.
     AppSession {
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        reads_chain: bool,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         reads_appointed_requests: bool,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -315,6 +327,29 @@ impl Envelope {
 }
 
 impl Call {
+    /// The app's session, saying what the app `reads`.
+    fn app_session(gzip: bool, reads: Reads) -> Self {
+        Self::AppSession {
+            reads_chain: reads >= Reads::Chain,
+            reads_appointed_requests: reads >= Reads::Appointed,
+            reads_personal_requests: reads >= Reads::Personal,
+            gzip,
+        }
+    }
+
+    /// What a caller of `version` reads, for the calls that say it by their
+    /// version alone: a node's connections and the app's streams. Those can
+    /// come before a node's hello or an app's session.
+    fn reader_at(&self, version: u8) -> Option<Reads> {
+        let by_version = self.node_reader() || self.app_stream_reader();
+        by_version.then(|| {
+            READERS
+                .iter()
+                .find(|(first, _)| version >= *first)
+                .map_or(Reads::Personal, |(_, reads)| *reads)
+        })
+    }
+
     fn node_reader(&self) -> bool {
         matches!(
             self,
@@ -336,7 +371,10 @@ impl Call {
     /// The oldest protocol version with this call.
     fn version(&self) -> u8 {
         match self {
-            Self::Join { .. } => VERSION,
+            Self::Join { .. } => JOIN,
+            Self::AppSession {
+                reads_chain: true, ..
+            } => CHAIN_READER,
             Self::List { .. } | Self::Watch { .. } | Self::Attach { .. } => BASE_VERSION,
             Self::AppWatch { gzip: true }
             | Self::TimelineWatch { gzip: true, .. }
@@ -1431,7 +1469,7 @@ struct State {
     join_attempts: std::collections::VecDeque<std::time::Instant>,
     // Concurrent app sessions may be running different builds. A new
     // session cannot vouch for an older one using the same pairing.
-    app_readers: BTreeMap<String, Vec<std::sync::Weak<(bool, bool)>>>,
+    app_readers: BTreeMap<String, Vec<std::sync::Weak<Reads>>>,
     devices: BTreeMap<String, Device>,
     generation: u64,
     enabled: bool,
@@ -1650,8 +1688,8 @@ impl Service {
         self.changes.send_replace(());
     }
 
-    fn app_reader(&self, id: &str, capable: (bool, bool)) -> Arc<(bool, bool)> {
-        let reader = Arc::new(capable);
+    fn app_reader(&self, id: &str, reads: Reads) -> Arc<Reads> {
+        let reader = Arc::new(reads);
         let mut state = locked(&self.state);
         let sessions = state.app_readers.entry(id.to_owned()).or_default();
         sessions.retain(|session| session.strong_count() > 0);
@@ -1663,9 +1701,10 @@ impl Service {
     /// No device record, credential or approval digest is rewritten.
     /// The live pairings, and what is wrong with each whose app cannot be
     /// confirmed to read personal requests.
+    /// Each has to read what this Senate `needs`.
     pub(crate) fn personal_devices(
         &self,
-        appointed: bool,
+        needs: Reads,
     ) -> Result<(Vec<Device>, Vec<String>), String> {
         let profile = if self.fixed_authority {
             None
@@ -1693,20 +1732,15 @@ impl Service {
         let mut problems = Vec::new();
         for device in &devices {
             let scopes = &device.scopes;
-            if appointed
-                && state
-                    .app_readers
-                    .get(&device.id)
-                    .into_iter()
-                    .flatten()
-                    .filter_map(std::sync::Weak::upgrade)
-                    .any(|r| !r.1)
+            if state
+                .app_readers
+                .get(&device.id)
+                .into_iter()
+                .flatten()
+                .filter_map(std::sync::Weak::upgrade)
+                .any(|reads| *reads < needs)
             {
-                problems.push(format!(
-                    "{}: {}",
-                    device_label(device),
-                    crate::ipc::OLD_CHAIR_READER
-                ));
+                problems.push(format!("{}: {}", device_label(device), needs.missing()));
                 continue;
             }
             if scopes.node && !scopes.app_read && !scopes.app_control && !scopes.app_speaker {
@@ -1725,9 +1759,7 @@ impl Service {
             if sessions.peek().is_none() && scopes.node {
                 continue;
             }
-            if sessions.peek().is_none()
-                || !sessions.all(|capable| capable.0 && (!appointed || capable.1))
-            {
+            if sessions.peek().is_none() || !sessions.all(|reads| *reads >= Reads::Personal) {
                 problems.push(format!(
                     "paired client {} is offline or lacks personal request support or chair appointment support",
                     device_label(device)
@@ -1981,7 +2013,9 @@ pub struct Client {
     /// (it closed a v7 call unanswered).
     before_sleep: Arc<Mutex<Option<tokio::time::Instant>>>,
     before_node: Arc<Mutex<Option<tokio::time::Instant>>>,
-    before_appointed: Arc<Mutex<Option<tokio::time::Instant>>>,
+    /// The older version this machine answered after it closed on a newer one
+    /// of [`READERS`], and until when it is taken for one that speaks no more.
+    older_reader: Arc<Mutex<Option<(u8, tokio::time::Instant)>>>,
     /// Until when this machine is taken for one from before protocol v9
     /// (it closed a packed app session or stream unanswered).
     before_pack_app: Arc<Mutex<Option<tokio::time::Instant>>>,
@@ -2057,7 +2091,7 @@ impl Client {
             legacy: Arc::default(),
             before_sleep: Arc::default(),
             before_node: Arc::default(),
-            before_appointed: Arc::default(),
+            older_reader: Arc::default(),
             before_pack_app: Arc::default(),
             fallbacks: Arc::default(),
             reached: Arc::new(Mutex::new(reached)),
@@ -2082,7 +2116,7 @@ impl Client {
             legacy: Arc::default(),
             before_sleep: Arc::default(),
             before_node: Arc::default(),
-            before_appointed: Arc::default(),
+            older_reader: Arc::default(),
             before_pack_app: Arc::default(),
             fallbacks: Arc::default(),
             reached: Arc::default(),
@@ -2130,7 +2164,7 @@ impl Client {
             legacy: Arc::default(),
             before_sleep: Arc::default(),
             before_node: Arc::default(),
-            before_appointed: Arc::default(),
+            older_reader: Arc::default(),
             before_pack_app: Arc::default(),
             reached: Arc::default(),
             ..self.clone()
@@ -2344,14 +2378,6 @@ impl Client {
         *locked(&self.legacy) = Some(tokio::time::Instant::now() + session::LEGACY_RETRY);
     }
 
-    fn before_appointed(&self) -> bool {
-        locked(&self.before_appointed).is_some_and(|until| tokio::time::Instant::now() < until)
-    }
-
-    fn mark_before_appointed(&self) {
-        *locked(&self.before_appointed) = Some(tokio::time::Instant::now() + session::LEGACY_RETRY);
-    }
-
     /// Whether this machine is taken for one from before protocol v9 now:
     /// its app session and streams go unpacked.
     fn before_pack_app(&self) -> bool {
@@ -2367,30 +2393,61 @@ impl Client {
 
     async fn call(&self, call: Call, timeout: Duration) -> anyhow::Result<(RemoteStream, Reply)> {
         let version = call.version();
-        if !call.node_reader() || self.before_appointed() {
-            return self.call_at(call, version, timeout).await;
-        }
-        // Retry only an empty handshake on an older control plane. An
-        // operation with an unknown outcome must never be submitted twice.
-        let legacy = match &call {
-            Call::NodeSession {} => Some(Call::NodeSession {}),
-            Call::NodeApi {} => Some(Call::NodeApi {}),
-            Call::NodeApiPool { gzip } => Some(Call::NodeApiPool { gzip: *gzip }),
-            Call::NodeApiMux { gzip } => Some(Call::NodeApiMux { gzip: *gzip }),
-            _ => None,
-        };
-        match self.call_at(call, APPOINTED_READER, timeout).await {
-            Err(error) if error.is::<Closed>() && legacy.is_some() => {
-                let result = self
-                    .call_at(legacy.expect("empty handshake"), version, timeout)
-                    .await;
-                if result.is_ok() {
-                    self.mark_before_appointed();
-                }
-                result
+        match call {
+            // These two last. They ask from the newest version on each time,
+            // so they do not keep saying less once the machine is upgraded.
+            Call::NodeSession {} | Call::NodeApiMux { .. } => {
+                self.call_as_reader(call, version, None, timeout).await
             }
-            result => result,
+            Call::NodeApi {} | Call::NodeApiPool { .. } => {
+                let known = self.older_reader();
+                self.call_as_reader(call, version, known, timeout).await
+            }
+            _ => self.call_at(call, version, timeout).await,
         }
+    }
+
+    /// `call` at the newest version this machine answers, to say what this
+    /// client reads: `own` at the least, and none above the one it is `known`
+    /// to answer. An older machine closes on a version it does not know and is
+    /// sent the call again. So it has to be one that opens an empty
+    /// connection: an operation with an unknown outcome must never be
+    /// submitted twice.
+    async fn call_as_reader(
+        &self,
+        call: Call,
+        own: u8,
+        known: Option<u8>,
+        timeout: Duration,
+    ) -> anyhow::Result<(RemoteStream, Reply)> {
+        let newer = READERS.iter().map(|(version, _)| *version);
+        let newer = newer.filter(|version| known.is_none_or(|known| *version <= known));
+        for version in newer.chain([own]) {
+            match self.call_at(call.clone(), version, timeout).await {
+                Err(error) if error.is::<Closed>() => {}
+                opened => {
+                    if known.is_none() && opened.is_ok() {
+                        self.note_reader(version);
+                    }
+                    return opened;
+                }
+            }
+        }
+        Err(Closed.into())
+    }
+
+    /// The older version this machine is taken to speak now.
+    fn older_reader(&self) -> Option<u8> {
+        let now = tokio::time::Instant::now();
+        let known = locked(&self.older_reader).filter(|(_, until)| now < *until);
+        known.map(|(version, _)| version)
+    }
+
+    /// Asked from the newest version on, this machine answered `version`.
+    fn note_reader(&self, version: u8) {
+        let until = tokio::time::Instant::now() + session::LEGACY_RETRY;
+        let older = version < READERS[0].0;
+        *locked(&self.older_reader) = older.then_some((version, until));
     }
 
     /// `call` in an envelope of `version` (at least the call's own).
@@ -2616,26 +2673,12 @@ impl Client {
         gzip: bool,
         legacy: u8,
     ) -> anyhow::Result<(RemoteStream, Reply)> {
-        if self.legacy() || self.before_pack_app() || self.before_appointed() {
-            return self
-                .call_at(stream.clone().call(gzip), legacy, HANDSHAKE)
-                .await;
+        let call = stream.clone().call(gzip);
+        if self.legacy() || self.before_pack_app() {
+            return self.call_at(call, legacy, HANDSHAKE).await;
         }
-        match self
-            .call_at(stream.clone().call(gzip), APPOINTED_READER, HANDSHAKE)
-            .await
-        {
-            Err(error) if error.is::<Closed>() => {
-                let result = self
-                    .call_at(stream.clone().call(gzip), legacy, HANDSHAKE)
-                    .await;
-                if result.is_ok() {
-                    self.mark_before_appointed();
-                }
-                result
-            }
-            result => result,
-        }
+        let known = self.older_reader();
+        self.call_as_reader(call, legacy, known, HANDSHAKE).await
     }
 
     async fn open_stream_packed(
@@ -2940,17 +2983,20 @@ impl Client {
     }
 
     #[cfg(test)]
-    pub(crate) async fn legacy_app_session(&self) -> anyhow::Result<RemoteStream> {
-        let (stream, reply) = self
-            .call(
-                Call::AppSession {
-                    gzip: true,
-                    reads_appointed_requests: false,
-                    reads_personal_requests: false,
-                },
-                HANDSHAKE,
-            )
-            .await?;
+    pub(crate) async fn app_session_reading(&self, reads: Reads) -> anyhow::Result<RemoteStream> {
+        let (stream, reply) = self.call(Call::app_session(true, reads), HANDSHAKE).await?;
+        ensure!(matches!(reply, Reply::Stream), "unexpected remote reply");
+        Ok(stream)
+    }
+
+    /// [`Self::app_stream`] as a client of protocol `version` opens it.
+    #[cfg(test)]
+    pub(crate) async fn app_stream_at(
+        &self,
+        stream: AppStream,
+        version: u8,
+    ) -> anyhow::Result<RemoteStream> {
+        let (stream, reply) = self.call_at(stream.call(true), version, HANDSHAKE).await?;
         ensure!(matches!(reply, Reply::Stream), "unexpected remote reply");
         Ok(stream)
     }
@@ -2963,24 +3009,19 @@ impl Client {
         if !self.before_pack_app() {
             // Older hosts reject unknown fields. Only negotiate the empty
             // session twice on a clean close, never replay an app request.
-            let open = async |reads_personal_requests, reads_appointed_requests| {
-                self.call(
-                    Call::AppSession {
-                        gzip: true,
-                        reads_appointed_requests,
-                        reads_personal_requests,
-                    },
-                    HANDSHAKE,
-                )
-                .await
-            };
-            let opened = match open(true, true).await {
-                Err(error) if error.is::<Closed>() => match open(true, false).await {
-                    Err(error) if error.is::<Closed>() => open(false, false).await,
-                    other => other,
-                },
-                other => other,
-            };
+            let open = async |reads| self.call(Call::app_session(true, reads), HANDSHAKE).await;
+            let mut opened = open(Reads::Chain).await;
+            if opened.is_ok() {
+                // The streams beside it say so too, although this machine may
+                // have been an older one a moment ago.
+                self.note_reader(CHAIN_READER);
+            }
+            for reads in [Reads::Appointed, Reads::Personal, Reads::Basic] {
+                if !opened.as_ref().is_err_and(|error| error.is::<Closed>()) {
+                    break;
+                }
+                opened = open(reads).await;
+            }
             match opened {
                 Ok((stream, Reply::Stream)) => {
                     self.proved(true);
@@ -2995,14 +3036,7 @@ impl Client {
             }
         }
         let (stream, reply) = match self
-            .call(
-                Call::AppSession {
-                    gzip: false,
-                    reads_appointed_requests: false,
-                    reads_personal_requests: false,
-                },
-                HANDSHAKE,
-            )
+            .call(Call::app_session(false, Reads::Basic), HANDSHAKE)
             .await
         {
             Err(error) if error.is::<Closed>() && self.proven(false) => {
@@ -3253,17 +3287,13 @@ impl Service {
             tokio::time::timeout(HANDSHAKE, send(wire, &value)).await?
         }
 
-        let _legacy = ((request.node_reader() || request.app_stream_reader())
-            && version < APPOINTED_READER)
-            .then(|| self.app_reader(&device.id, (true, false)));
-        if _legacy.is_some() && front.requires_appointed_reader() {
-            return reply(
-                &mut wire,
-                Reply::Refused {
-                    message: crate::ipc::OLD_CHAIR_READER.into(),
-                },
-            )
-            .await;
+        let reads = request.reader_at(version);
+        let _older = reads
+            .filter(|reads| *reads < Reads::Chain)
+            .map(|reads| self.app_reader(&device.id, reads));
+        if let Some(missing) = reads.and_then(|reads| front.refuses(reads)) {
+            let message = missing.into();
+            return reply(&mut wire, Reply::Refused { message }).await;
         }
         let keepalive = version >= SESSION;
         let stream = match request {
@@ -3301,15 +3331,10 @@ impl Service {
                 request,
                 user_verified,
             } => {
-                let _reader = self.app_reader(&device.id, (false, false));
-                if front.requires_appointed_reader() && !_reader.1 {
-                    return reply(
-                        &mut wire,
-                        Reply::Refused {
-                            message: crate::ipc::OLD_CHAIR_READER.into(),
-                        },
-                    )
-                    .await;
+                let _reader = self.app_reader(&device.id, Reads::Basic);
+                if let Some(missing) = front.refuses(Reads::Basic) {
+                    let message = missing.into();
+                    return reply(&mut wire, Reply::Refused { message }).await;
                 }
                 let kind = app::kind(&request);
                 let answer = match app::admit_with_presence(
@@ -3377,18 +3402,17 @@ impl Service {
             }
             Call::AppSession {
                 gzip,
+                reads_chain,
                 reads_appointed_requests,
                 reads_personal_requests,
             } => {
+                let reads = Reads::said(
+                    reads_personal_requests,
+                    reads_appointed_requests,
+                    reads_chain,
+                );
                 return self
-                    .app_session(
-                        wire,
-                        front,
-                        device,
-                        peer,
-                        gzip,
-                        (reads_personal_requests, reads_appointed_requests),
-                    )
+                    .app_session(wire, front, device, peer, gzip, reads)
                     .await;
             }
             Call::NodeSession {} => return self.node_session(wire, front, device, peer).await,
@@ -4024,7 +4048,7 @@ impl Service {
         device: &Device,
         peer: SocketAddr,
         gzip: bool,
-        readers: (bool, bool),
+        reads: Reads,
     ) -> anyhow::Result<()> {
         let scopes = &device.scopes;
         if !(scopes.app_read || scopes.app_control || scopes.app_speaker) {
@@ -4034,18 +4058,11 @@ impl Service {
             return tokio::time::timeout(HANDSHAKE, send(&mut wire, &Reply::Refused { message }))
                 .await?;
         }
-        let _reader = self.app_reader(&device.id, readers);
-        if front.requires_appointed_reader() && !_reader.1 {
-            return tokio::time::timeout(
-                HANDSHAKE,
-                send(
-                    &mut wire,
-                    &Reply::Refused {
-                        message: crate::ipc::OLD_CHAIR_READER.into(),
-                    },
-                ),
-            )
-            .await?;
+        let _reader = self.app_reader(&device.id, reads);
+        if let Some(missing) = front.refuses(reads) {
+            let message = missing.into();
+            return tokio::time::timeout(HANDSHAKE, send(&mut wire, &Reply::Refused { message }))
+                .await?;
         }
         self.audit.record(device, "app_session", Some(peer), None);
         tokio::time::timeout(HANDSHAKE, send(&mut wire, &Reply::Stream)).await??;
@@ -4169,7 +4186,9 @@ mod tests {
         assert!(parse(r#"{"version":12,"call":{"op":"list"}}"#)?.supported());
         assert!(parse(r#"{"version":13,"call":{"op":"list"}}"#)?.supported());
         assert!(parse(r#"{"version":14,"call":{"op":"list"}}"#)?.supported());
-        assert!(!parse(r#"{"version":16,"call":{"op":"list"}}"#)?.supported());
+        assert!(parse(r#"{"version":15,"call":{"op":"list"}}"#)?.supported());
+        assert!(parse(r#"{"version":16,"call":{"op":"list"}}"#)?.supported());
+        assert!(!parse(r#"{"version":17,"call":{"op":"list"}}"#)?.supported());
         // A drop or a file read is a v10 call: a v9 envelope does not have it.
         let drop = r#"{"op":"session_drop","session_id":"s","name":"a.png","kind":"file","wire_size":1,"gzip":false,"from_terminal":true}"#;
         assert!(!parse(&format!(r#"{{"version":9,"call":{drop}}}"#))?.supported());
@@ -4202,15 +4221,7 @@ mod tests {
         assert_eq!(Call::AppWatch { gzip: false }.version(), 5);
         assert!(parse(r#"{"version":5,"call":{"op":"app_watch","extra":1}}"#).is_err());
         // The session is version 6's, and so is a stream's keepalive.
-        assert_eq!(
-            Call::AppSession {
-                gzip: false,
-                reads_appointed_requests: false,
-                reads_personal_requests: false
-            }
-            .version(),
-            6
-        );
+        assert_eq!(Call::app_session(false, Reads::Basic).version(), 6);
         assert!(!parse(r#"{"version":5,"call":{"op":"app_session"}}"#)?.supported());
         assert!(parse(r#"{"version":6,"call":{"op":"app_session"}}"#)?.supported());
         assert!(parse(r#"{"version":6,"call":{"op":"app_watch"}}"#)?.supported());
@@ -4235,15 +4246,7 @@ mod tests {
         assert!(!parse(r#"{"version":7,"call":{"op":"node_api_pool","gzip":true}}"#)?.supported());
         assert!(parse(r#"{"version":8,"call":{"op":"node_api_pool","gzip":true}}"#)?.supported());
         assert!(parse(r#"{"version":8,"call":{"op":"node_api_pool"}}"#)?.supported());
-        assert_eq!(
-            Call::AppSession {
-                gzip: false,
-                reads_appointed_requests: false,
-                reads_personal_requests: false
-            }
-            .version(),
-            6
-        );
+        assert_eq!(Call::app_session(false, Reads::Basic).version(), 6);
         assert_eq!(Call::List { attention: true }.version(), 4);
         Ok(())
     }
@@ -4276,11 +4279,7 @@ mod tests {
                 APP,
             ),
             (
-                Call::AppSession {
-                    gzip: false,
-                    reads_appointed_requests: false,
-                    reads_personal_requests: false,
-                },
+                Call::app_session(false, Reads::Basic),
                 r#"{"op":"app_session"}"#,
                 SESSION,
             ),
@@ -4294,11 +4293,7 @@ mod tests {
             Call::AppWatch { gzip: true },
             timeline(true),
             activity(true),
-            Call::AppSession {
-                gzip: true,
-                reads_appointed_requests: false,
-                reads_personal_requests: false,
-            },
+            Call::app_session(true, Reads::Basic),
         ] {
             assert_eq!(call.version(), PACK_APP);
             let wire = serde_json::to_value(&call)?;
@@ -4315,7 +4310,42 @@ mod tests {
         assert!(!parse(r#"{"version":6,"call":{"op":"app_watch","gzip":true}}"#)?.supported());
         assert!(parse(r#"{"version":9,"call":{"op":"app_session","gzip":true}}"#)?.supported());
         assert!(parse(r#"{"version":9,"call":{"op":"app_session"}}"#)?.supported());
-        assert_eq!(VERSION, 15);
+        assert_eq!(VERSION, 16);
+        Ok(())
+    }
+
+    /// A node's connections and the app's streams say by their version what
+    /// the caller reads, and the app's session says it in its fields. What
+    /// 0.48.4 sent keeps its meaning, and an older machine is still sent that.
+    #[test]
+    fn a_call_says_what_its_caller_reads() -> anyhow::Result<()> {
+        for call in [
+            Call::NodeSession {},
+            Call::NodeApiMux { gzip: true },
+            Call::AppWatch { gzip: true },
+        ] {
+            assert_eq!(call.reader_at(13), Some(Reads::Personal));
+            assert_eq!(call.reader_at(14), Some(Reads::Appointed));
+            assert_eq!(call.reader_at(15), Some(Reads::Appointed));
+            assert_eq!(call.reader_at(VERSION), Some(Reads::Chain));
+        }
+        assert_eq!(Call::List { attention: true }.reader_at(VERSION), None);
+        let session = Call::app_session(true, Reads::Appointed);
+        assert_eq!(session.version(), PACK_APP);
+        assert_eq!(
+            serde_json::to_string(&session)?,
+            r#"{"op":"app_session","reads_appointed_requests":true,"reads_personal_requests":true,"gzip":true}"#
+        );
+        let session = Call::app_session(true, Reads::Chain);
+        assert_eq!(session.version(), CHAIN_READER);
+        assert_eq!(serde_json::to_value(&session)?["reads_chain"], true);
+        // Joining keeps the version it came with, for a machine of 0.48.4.
+        let join = Call::Join {
+            name: "laptop".parse()?,
+            kind: DeviceKind::App,
+            proof: [0; 32],
+        };
+        assert_eq!(join.version(), 15);
         Ok(())
     }
 

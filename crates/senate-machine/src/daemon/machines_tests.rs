@@ -220,6 +220,7 @@ impl NodeHandler for TestNode {
             }],
             trusted_repos: vec!["/repo".into()],
             hardware: Some("macbook".into()),
+            reads: Reads::Chain,
             ..NodeHello::default()
         }
     }
@@ -408,6 +409,7 @@ async fn piped_node_with(
         os: "testos".into(),
         arch: "testarch".into(),
         version: "1".into(),
+        reads_chain: false,
         reads_appointed_requests: false,
         reads_personal_requests: false,
         profiles: Vec::new(),
@@ -4042,13 +4044,60 @@ async fn personal_reader_gate_rechecks_pairings_and_replaced_tunnels() {
         .require_appointed
         .store(true, Ordering::SeqCst);
     check().unwrap();
-    assert!(client.legacy_app_session().await.is_err());
+    assert!(client.app_session_reading(Reads::Basic).await.is_err());
     shared
         .machines
         .require_appointed
         .store(false, Ordering::SeqCst);
-    let _older = client.legacy_app_session().await.unwrap();
+    let _older = client.app_session_reading(Reads::Basic).await.unwrap();
     assert!(reason().contains("tablet"));
+    drop(_older);
+    // An app of 0.48.4 is served until the command chain needs a newer one.
+    // Then neither its session nor a stream of it is.
+    let session = client.app_session_reading(Reads::Appointed).await;
+    let stream = client.app_stream_at(AppStream::Watch, 15).await;
+    let older = (session.unwrap(), stream.unwrap());
+    let chain = &shared.machines.require_chain;
+    chain.store(true, Ordering::SeqCst);
+    assert!(reason().contains(ipc::OLD_CHAIN_READER), "{}", reason());
+    drop(older);
+    for refused in [
+        client.app_session_reading(Reads::Appointed).await,
+        client.app_stream_at(AppStream::Watch, 15).await,
+    ] {
+        let refused = refused.err().unwrap().to_string();
+        assert!(refused.contains(ipc::OLD_CHAIN_READER), "{refused}");
+    }
+    assert!(app.call(&Request::Ping, false, WAIT).await.unwrap().ok);
+    let _stream = client.app_stream(AppStream::Watch).await.unwrap();
+    tokio::time::timeout(WAIT, async {
+        while check().is_err() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    chain.store(false, Ordering::SeqCst);
+    // A control plane still on 0.48.4 knows this build for a reader of what
+    // appointed chairs give.
+    let appointed = &shared.machines.require_appointed;
+    appointed.store(true, Ordering::SeqCst);
+    service.speak_at_most(15);
+    let newer = Client::from_credentials(&credentials).unwrap();
+    let _stream = newer.app_stream(AppStream::Watch).await.unwrap();
+    let as_newer = crate::remote::AppSession::new(newer.clone());
+    assert!(as_newer.call(&Request::Ping, false, WAIT).await.unwrap().ok);
+    let _stream = newer.app_stream(AppStream::Watch).await.unwrap();
+    // It is upgraded, and the next session finds out for the streams too.
+    service.speak_at_most(u8::MAX);
+    chain.store(true, Ordering::SeqCst);
+    let refused = newer.app_stream(AppStream::Watch).await.err().unwrap();
+    assert!(refused.to_string().contains(ipc::OLD_CHAIN_READER));
+    let as_newer = crate::remote::AppSession::new(newer.clone());
+    assert!(as_newer.call(&Request::Ping, false, WAIT).await.unwrap().ok);
+    let _stream = newer.app_stream(AppStream::Watch).await.unwrap();
+    chain.store(false, Ordering::SeqCst);
+    appointed.store(false, Ordering::SeqCst);
     service.revoke_for_test(&device.id);
 
     // A machine paired as a node with app access, whose app is not open.
@@ -4068,7 +4117,7 @@ async fn personal_reader_gate_rechecks_pairings_and_replaced_tunnels() {
     check().unwrap();
     // An older app on it still blocks.
     let client = Client::from_credentials(&credentials).unwrap();
-    let older = client.legacy_app_session().await.unwrap();
+    let older = client.app_session_reading(Reads::Basic).await.unwrap();
     assert!(reason().contains("paired client mac"));
     drop(older);
     tokio::time::timeout(WAIT, async {
@@ -5311,13 +5360,24 @@ fn appointed_reader_admission_rejects_old_node_after_activation() {
     assert!(!registry.check_personal_nodes(&[]).is_empty());
     registry.unregister("node", first);
     assert!(registry.register("id", "node", hello(false)).is_none());
-    assert!(registry.register("id", "node", hello(true)).is_some());
+    let (first, ..) = registry.register("id", "node", hello(true)).unwrap();
+    assert!(registry.check_personal_nodes(&[]).is_empty());
+    // The command chain asks for more than 0.48.4 reads.
+    registry.require_chain.store(true, Ordering::SeqCst);
+    let problems = registry.check_personal_nodes(&[]);
+    assert_eq!(problems, [format!("node node: {}", ipc::OLD_CHAIN_READER)]);
+    registry.unregister("node", first);
+    assert!(registry.register("id", "node", hello(true)).is_none());
+    let mut newer = serde_json::to_value(hello(true)).unwrap();
+    newer["reads_chain"] = true.into();
+    let newer = serde_json::from_value(newer).unwrap();
+    assert!(registry.register("id", "node", newer).is_some());
     assert!(registry.check_personal_nodes(&[]).is_empty());
 }
 
 #[tokio::test]
 async fn appointed_legacy_node_request() {
-    for version in [7, 11, 12, 13, 14] {
+    for version in [7, 11, 12, 13, 14, 15] {
         let hub = Hub::start().await;
         hub.service.speak_at_most(version);
         let (_, client) = hub.device(
@@ -5332,6 +5392,15 @@ async fn appointed_legacy_node_request() {
             .await
             .unwrap();
         assert!(reply.ok, "{version} {:?}", reply.error);
+        // The control plane is upgraded, and the command chain needs nodes
+        // that read it. This one does and says so when it connects again.
+        hub.service.speak_at_most(u8::MAX);
+        let shared = hub.front.primary();
+        shared.machines.require_chain.store(true, Ordering::SeqCst);
+        let (_stop, shutdown) = watch::channel(false);
+        tokio::spawn(NodeConnector::new(client, TestNode::new()).run(shutdown));
+        hub.until("the node", |_| shared.machines.online("laptop"))
+            .await;
     }
 }
 

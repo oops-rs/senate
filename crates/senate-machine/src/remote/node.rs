@@ -41,7 +41,7 @@ use super::{
     ATTACH_HANDSHAKE, Call, Client, HANDSHAKE, MAX_REPLY, Pipe, Reply, pack, read_message, send,
     session, telemetry,
 };
-use crate::ipc::{self, LocalSessionRow, NodeProfile, Request, SessionRow};
+use crate::ipc::{self, LocalSessionRow, NodeProfile, Reads, Request, SessionRow};
 
 pub use super::session::{KEEPALIVE, SILENCE_LIMIT};
 
@@ -76,6 +76,10 @@ pub enum NodeUp {
         os: String,
         arch: String,
         version: String,
+        /// The node reads what the command chain keeps waiting ([`Reads`]).
+        /// An older control plane leaves this unread.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        reads_chain: bool,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         reads_appointed_requests: bool,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -272,8 +276,7 @@ pub struct NodeHello {
     pub os: String,
     pub arch: String,
     pub version: String,
-    pub reads_appointed_requests: bool,
-    pub reads_personal_requests: bool,
+    pub reads: Reads,
     pub profiles: Vec<NodeProfile>,
     pub trusted_repos: Vec<String>,
     pub hardware: Option<String>,
@@ -294,8 +297,7 @@ impl NodeHello {
             os: std::env::consts::OS.to_owned(),
             arch: std::env::consts::ARCH.to_owned(),
             version: env!("CARGO_PKG_VERSION").to_owned(),
-            reads_appointed_requests: true,
-            reads_personal_requests: true,
+            reads: Reads::Chain,
             profiles,
             trusted_repos,
             hardware: crate::hardware::this_machine(),
@@ -722,8 +724,9 @@ async fn serve_tunnel<H: NodeHandler>(
         os: hello.os,
         arch: hello.arch,
         version: hello.version,
-        reads_appointed_requests: hello.reads_appointed_requests,
-        reads_personal_requests: hello.reads_personal_requests,
+        reads_chain: hello.reads >= Reads::Chain,
+        reads_appointed_requests: hello.reads >= Reads::Appointed,
+        reads_personal_requests: hello.reads >= Reads::Personal,
         profiles: hello.profiles,
         trusted_repos: hello.trusted_repos,
         sessions: last.sessions.clone(),
@@ -1371,6 +1374,7 @@ mod tests {
             os: "macos".into(),
             arch: "aarch64".into(),
             version: "0.38.0".into(),
+            reads_chain: false,
             reads_appointed_requests: false,
             reads_personal_requests: false,
             profiles: Vec::new(),
@@ -1411,6 +1415,7 @@ mod tests {
             os: "macos".into(),
             arch: "aarch64".into(),
             version: "1".into(),
+            reads_chain: false,
             reads_appointed_requests: false,
             reads_personal_requests: false,
             profiles: Vec::new(),

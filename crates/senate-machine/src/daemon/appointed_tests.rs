@@ -787,7 +787,7 @@ async fn appointed_review_blocks_old_clients_and_requires_a_fresh_list_for_chang
     let request = Request::Personal(ipc::PersonalRequest::EnableChairs {
         reviewed: front.chair_review().await.unwrap(),
     });
-    let legacy = front.legacy_reader();
+    let legacy = front.local_reader(Reads::Basic);
     assert!(
         !front
             .confirmed_chair_action(true, &request)
@@ -1742,6 +1742,33 @@ async fn appointed_local_client_negotiates_before_a_read() -> anyhow::Result<()>
     let _: serde_json::Value = client.call(&Request::Ping, Duration::from_secs(3)).await?;
     let _: serde_json::Value = client.call(&Request::Ping, Duration::from_secs(3)).await?;
     drop(client);
+
+    // 0.48.4 reads the work of appointed chairs, not the command chain. What
+    // the chain wrote stays in the log when it is off again.
+    let (client, daemon) = crate::local::Stream::pair()?;
+    let rx = tx.subscribe();
+    let again = tokio::spawn(super::dispatch::serve_connection(front.clone(), daemon, rx));
+    let mut io = BufReader::new(client);
+    let older = b"{\"op\":\"ping\",\"reads_appointed_requests\":true}\n";
+    io.get_mut().write_all(older).await?;
+    assert!(read(&mut io).await.ok);
+    let admin = server.admin().unwrap();
+    for on in [true, false] {
+        admin.set_command_chain(on).await?;
+        front.primary().verified_me().await?;
+        assert_eq!(front.primary().command_chain(), on);
+        io.get_mut().write_all(older).await?;
+        assert_eq!(
+            read(&mut io).await.error.unwrap().message,
+            ipc::OLD_CHAIN_READER
+        );
+        io.get_mut().write_all(&modern).await?;
+        assert!(read(&mut io).await.ok);
+    }
+    drop(io);
+    again.await?;
+    // Known again after a restart, before the server says anything.
+    assert_eq!(front.primary().store.reader_state()?, (Reads::Chain, false));
     drop(tx);
     run.await?;
     server.shutdown().await?;

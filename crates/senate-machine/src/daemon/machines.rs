@@ -84,8 +84,13 @@ struct Nodes {
 
 /// The compute nodes connected to this control plane.
 pub(crate) struct MachineRegistry {
+    /// Whether every client has to read the work of appointed chairs.
     pub(super) require_appointed: AtomicBool,
-    pub(super) legacy_clients: std::sync::atomic::AtomicUsize,
+    /// Whether every client has to read the command chain.
+    pub(super) require_chain: AtomicBool,
+    /// The requests served now for clients on this machine that are older
+    /// than this build, by what those read.
+    pub(super) old_clients: Mutex<BTreeMap<Reads, usize>>,
     local: String,
     watch: broadcast::Sender<WatchEvent>,
     state: Mutex<Nodes>,
@@ -185,7 +190,8 @@ impl MachineRegistry {
             watch,
             state: Mutex::new(Nodes::default()),
             require_appointed: AtomicBool::new(false),
-            legacy_clients: Default::default(),
+            require_chain: AtomicBool::new(false),
+            old_clients: Mutex::default(),
             next: AtomicU64::new(1),
             #[cfg(test)]
             listings_read: AtomicU64::new(0),
@@ -203,17 +209,28 @@ impl MachineRegistry {
         &self.local
     }
 
+    /// What every client has to read now.
+    pub(super) fn needs(&self) -> Reads {
+        if self.require_chain.load(Ordering::SeqCst) {
+            Reads::Chain
+        } else if self.require_appointed.load(Ordering::SeqCst) {
+            Reads::Appointed
+        } else {
+            Reads::Basic
+        }
+    }
+
     pub(super) fn check_personal_nodes(&self, devices: &[crate::remote::Device]) -> Vec<String> {
+        let needs = self.needs();
         let mut problems = Vec::new();
         let mut state = lock(&self.state);
         state
             .last_reader
             .retain(|id, _| devices.iter().any(|d| d.id == *id));
         for (name, node) in &state.nodes {
-            if self.require_appointed.load(Ordering::SeqCst) && !node.hello.reads_appointed_requests
-            {
-                problems.push(format!("node {name}: {}", ipc::OLD_CHAIR_READER));
-            } else if !node.hello.reads_personal_requests {
+            if node.hello.reads < needs {
+                problems.push(format!("node {name}: {}", needs.missing()));
+            } else if node.hello.reads < Reads::Personal {
                 problems.push(format!(
                     "node {name} has not announced personal request support"
                 ));
@@ -320,6 +337,7 @@ impl MachineRegistry {
             os,
             arch,
             version,
+            reads_chain,
             reads_appointed_requests,
             reads_personal_requests,
             profiles,
@@ -355,8 +373,14 @@ impl MachineRegistry {
         }
         let kick = Arc::new(Notify::new());
         let mut state = lock(&self.state);
-        if self.require_appointed.load(Ordering::SeqCst) && !reads_appointed_requests {
-            tracing::warn!(node = name, "{}", ipc::OLD_CHAIR_READER);
+        let reads = Reads::said(
+            reads_personal_requests,
+            reads_appointed_requests,
+            reads_chain,
+        );
+        let needs = self.needs();
+        if reads < needs {
+            tracing::warn!(node = name, "{}", needs.missing());
             return None;
         }
         if let Some(previous) = state.nodes.get(name) {
@@ -386,8 +410,7 @@ impl MachineRegistry {
                     os,
                     arch,
                     version,
-                    reads_appointed_requests,
-                    reads_personal_requests,
+                    reads,
                     profiles,
                     trusted_repos,
                     hardware,

@@ -171,7 +171,7 @@ pub async fn join(
         send(
             &mut wire,
             &Envelope {
-                version: VERSION,
+                version: JOIN,
                 call: Call::Join {
                     name: name.clone(),
                     kind,

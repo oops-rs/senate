@@ -159,7 +159,7 @@ use crate::format;
 use crate::ipc::{
     self, ApprovalsReply, ApproveReply, BoundReply, CatchUpReply, CheckpointReply, CommitteeStatus,
     EscalateReply, HookDropReport, HookDropStatus, HookEvent, HookReply, HookReport, InboxReply,
-    IpcError, JoinReply, Pong, Posted, RecipientNote, Reply, Request, SayKind, SearchReply,
+    IpcError, JoinReply, Pong, Posted, Reads, RecipientNote, Reply, Request, SayKind, SearchReply,
     SessionSelector, StatusReply, ThreadReply, ThreadSeen, WatchEvent, codes,
 };
 use crate::kernel_process;
@@ -1891,12 +1891,13 @@ async fn reconcile_chairs(shared: Arc<Shared>, mut stop: watch::Receiver<bool>) 
 /// unreachable server (the streams retry). The log epoch `/v1/me` names is
 /// checked, and the Senate it serves recorded, before any stream opens.
 async fn verify_person(shared: &Shared) -> anyhow::Result<bool> {
-    let (enabled, pending) = shared.store.reader_state()?;
-    if enabled || pending {
-        shared
-            .machines
-            .require_appointed
-            .store(true, Ordering::SeqCst);
+    let (needs, pending) = shared.store.reader_state()?;
+    let machines = &shared.machines;
+    if needs >= Reads::Appointed || pending {
+        machines.require_appointed.store(true, Ordering::SeqCst);
+    }
+    if needs >= Reads::Chain {
+        machines.require_chain.store(true, Ordering::SeqCst);
     }
     let config = &shared.config;
     match tokio::time::timeout(Duration::from_secs(5), shared.api.me_stated()).await {
@@ -2374,11 +2375,22 @@ impl Shared {
         me: &senate_core::api::Me,
         confirmed: Option<senate_core::PrincipalKind>,
     ) {
-        if me.appointed_authority
-            && !self.machines.require_appointed.swap(true, Ordering::SeqCst)
-            && let Err(error) = self.store.remember_appointed_reader()
-        {
-            tracing::error!(%error,"Could not persist appointed reader policy");
+        // For good: what was written while a switch was on stays in the log.
+        let machines = &self.machines;
+        for (on, required, reads) in [
+            (
+                me.appointed_authority,
+                &machines.require_appointed,
+                Reads::Appointed,
+            ),
+            (me.command_chain, &machines.require_chain, Reads::Chain),
+        ] {
+            if on
+                && !required.swap(true, Ordering::SeqCst)
+                && let Err(error) = self.store.remember_reader(reads)
+            {
+                tracing::error!(%error, ?reads, "could not remember what every client has to read");
+            }
         }
         self.note_seat_duty_policy(me.seat_duty_policy);
         lock(&self.server_managed).clone_from(&me.managed_senators);

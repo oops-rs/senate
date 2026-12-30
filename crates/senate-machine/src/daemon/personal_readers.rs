@@ -12,11 +12,18 @@ fn rollout_matches(info: &senate_core::api::ChairInfo, change: &AppointChair) ->
     info.source == Some(senate_core::ChairSource::Set) && Some(info.state()) == change.expected
 }
 
-pub(super) struct LegacyReader<'a>(&'a std::sync::atomic::AtomicUsize);
+/// A request being served for a client that is older than this build.
+pub(super) struct OldClient<'a>(&'a machines::MachineRegistry, Reads);
 
-impl Drop for LegacyReader<'_> {
+impl Drop for OldClient<'_> {
     fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::SeqCst);
+        let mut serving = lock(&self.0.old_clients);
+        if let Some(count) = serving.get_mut(&self.1) {
+            *count -= 1;
+            if *count == 0 {
+                serving.remove(&self.1);
+            }
+        }
     }
 }
 
@@ -73,10 +80,20 @@ impl Front {
         Box::pin(self.dispatch_authorized(request)).await
     }
 
-    pub(super) fn legacy_reader(&self) -> LegacyReader<'_> {
-        let count = &self.primary().machines.legacy_clients;
-        count.fetch_add(1, Ordering::SeqCst);
-        LegacyReader(count)
+    /// Count a request of a client on this machine while it is served, unless
+    /// the client reads all there is.
+    pub(super) fn local_reader(&self, reads: Reads) -> Option<OldClient<'_>> {
+        let machines = &self.primary().machines;
+        (reads < Reads::Chain).then(|| {
+            *lock(&machines.old_clients).entry(reads).or_default() += 1;
+            OldClient(machines, reads)
+        })
+    }
+
+    /// Why a client that `reads` this much is not served now, if it is not.
+    pub(crate) fn refuses(&self, reads: Reads) -> Option<&'static str> {
+        let needs = self.primary().machines.needs();
+        (reads < needs).then(|| needs.missing())
     }
 
     pub(crate) fn requires_appointed_reader(&self) -> bool {
@@ -220,7 +237,7 @@ impl Front {
             ));
         }
         if current.pending && current.enabled {
-            shared.store.remember_appointed_reader().map_err(internal)?;
+            shared.remember_reader(Reads::Appointed)?;
             return shared.resume_chair_rollout(&scope).await;
         }
         let speaker = |review: &ipc::ChairReview| review.office.as_ref().map(|o| o.speaker.clone());
@@ -303,16 +320,20 @@ impl Front {
             gate.store(false, Ordering::SeqCst);
             return Err(IpcError::bad_request(e.to_string()));
         }
-        shared.store.remember_appointed_reader().map_err(internal)?;
+        shared.remember_reader(Reads::Appointed)?;
         shared.resume_chair_rollout(&scope).await
     }
 }
 
 impl Shared {
+    fn remember_reader(&self, what: Reads) -> Result<(), IpcError> {
+        self.store.remember_reader(what).map_err(internal)
+    }
+
     pub(super) async fn recover_chair_rollout(&self, me: &Me) -> Result<(), IpcError> {
         if me.appointed_authority {
-            self.store.remember_appointed_reader().map_err(internal)?;
-        } else if !self.store.reader_state().map_err(internal)?.0 {
+            self.remember_reader(Reads::Appointed)?;
+        } else if self.store.reader_state().map_err(internal)?.0 < Reads::Appointed {
             self.machines
                 .require_appointed
                 .store(false, Ordering::SeqCst);
@@ -448,11 +469,13 @@ impl Shared {
                 "Update and connect that app or machine. If you no longer use a pairing, find its full ID with senate setup remote devices, run senate setup remote revoke <ID>, then run the sudo command it prints. Then run this command again.",
             )
         };
-        if self.machines.require_appointed.load(Ordering::SeqCst)
-            && self.machines.legacy_clients.load(Ordering::SeqCst) > 0
+        let needs = self.machines.needs();
+        if lock(&self.machines.old_clients)
+            .keys()
+            .any(|reads| *reads < needs)
         {
             return Err(refused(
-                ipc::OLD_CHAIR_READER,
+                needs.missing(),
                 "Close older Senate clients, then run the command again.",
             ));
         }
@@ -499,7 +522,7 @@ impl Shared {
         }
         let (devices, mut problems) = match self.remote.get() {
             Some(service) => service
-                .personal_devices(self.machines.require_appointed.load(Ordering::SeqCst))
+                .personal_devices(needs)
                 .map_err(|reason| unpaired(&reason))?,
             None => {
                 // Listener startup is asynchronous and it can be disabled

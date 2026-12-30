@@ -4334,17 +4334,35 @@ impl Store {
         Ok(())
     }
 
-    pub(crate) fn remember_appointed_reader(&self) -> Result<(), StoreError> {
-        self.conn()
-            .execute("INSERT OR IGNORE INTO appointed_reader(id) VALUES(1)", [])?;
+    /// Remember that every client of this Senate has to read `what` from now
+    /// on, also after a restart and before the server answers.
+    pub(crate) fn remember_reader(&self, what: crate::ipc::Reads) -> Result<(), StoreError> {
+        let id = if what == crate::ipc::Reads::Chain {
+            2
+        } else {
+            1
+        };
+        self.conn().execute(
+            "INSERT OR IGNORE INTO appointed_reader(id) VALUES(?1)",
+            [id],
+        )?;
         Ok(())
     }
-    pub(crate) fn reader_state(&self) -> Result<(bool, bool), StoreError> {
-        Ok(self.conn().query_row(
-            "SELECT EXISTS(SELECT 1 FROM appointed_reader), EXISTS(SELECT 1 FROM chair_rollout)",
+    /// What every client has to read, and whether a confirmed list of chairs is
+    /// not finished yet.
+    pub(crate) fn reader_state(&self) -> Result<(crate::ipc::Reads, bool), StoreError> {
+        use crate::ipc::Reads;
+        let (id, pending): (Option<i64>, bool) = self.conn().query_row(
+            "SELECT (SELECT MAX(id) FROM appointed_reader), EXISTS(SELECT 1 FROM chair_rollout)",
             [],
             |r| Ok((r.get(0)?, r.get(1)?)),
-        )?)
+        )?;
+        let needs = match id {
+            None => Reads::Basic,
+            Some(1) => Reads::Appointed,
+            Some(_) => Reads::Chain,
+        };
+        Ok((needs, pending))
     }
     pub(crate) fn save_chair_rollout(
         &self,

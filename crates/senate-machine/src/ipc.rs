@@ -5548,9 +5548,90 @@ fn should_request_proof(
     required || kind != crate::mac_scope::ProofKind::Operator || !known_agent
 }
 
+/// What a client can read of this Senate. A client of one level reads what
+/// the levels before it added, and fails on what the ones after it did.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Reads {
+    /// Nothing that came later. It does not say what it reads.
+    #[default]
+    Basic,
+    /// Requests of the personal desk.
+    Personal,
+    /// The work an appointed chair gives.
+    Appointed,
+    /// What waits for a chair or the Speaker in the command chain.
+    Chain,
+}
+
+impl Reads {
+    /// What the marks of a client say. One from before a mark leaves it out.
+    pub(crate) fn said(personal: bool, appointed: bool, chain: bool) -> Self {
+        match (chain, appointed, personal) {
+            (true, ..) => Self::Chain,
+            (_, true, _) => Self::Appointed,
+            (.., true) => Self::Personal,
+            _ => Self::Basic,
+        }
+    }
+
+    /// What a client is told that has to read this and does not.
+    pub(crate) fn missing(self) -> &'static str {
+        match self {
+            Self::Chain => OLD_CHAIN_READER,
+            _ => OLD_CHAIR_READER,
+        }
+    }
+}
+
 pub(crate) const OLD_CHAIR_READER: &str =
     "Upgrade this client to read appointed chair work / 请升级客户端以读取主席派工";
+pub(crate) const OLD_CHAIN_READER: &str =
+    "Upgrade this client to read the command chain / 请升级客户端以读取命令链";
 pub(crate) const READER_FIELD: &str = ",\"reads_appointed_requests\":true}";
+/// Before [`READER_FIELD`], which an older daemon expects at the end. It
+/// ignores this one.
+const CHAIN_FIELD: &str = ",\"reads_chain\":true";
+
+/// What the client that sent `line` reads, and its request without that mark.
+pub(crate) fn split_reader(line: &str) -> (Reads, std::borrow::Cow<'_, str>) {
+    let Some(request) = line.trim_end().strip_suffix(READER_FIELD) else {
+        return (Reads::Basic, line.into());
+    };
+    let (reads, request) = match request.strip_suffix(CHAIN_FIELD) {
+        Some(request) => (Reads::Chain, request),
+        None => (Reads::Appointed, request),
+    };
+    (reads, format!("{request}}}").into())
+}
+
+#[cfg(test)]
+mod reader_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_line_says_what_its_client_reads() {
+        let home = tempfile::tempdir().unwrap();
+        let request = Request::Ping;
+        let line = request_line(&home.path().join("none"), &request)
+            .await
+            .unwrap();
+        let line = std::str::from_utf8(&line).unwrap();
+        let same = |body: &str| serde_json::from_str::<Request>(body).unwrap() == request;
+        let (reads, body) = split_reader(line);
+        assert_eq!(reads, Reads::Chain);
+        assert!(same(&body));
+        // What 0.48.4 does with this line: it takes its own mark off the end.
+        let older = line.trim_end().strip_suffix(READER_FIELD).unwrap();
+        assert!(same(&format!("{older}}}")));
+        // What a client of 0.48.4 sends, and one from before any mark.
+        let (reads, body) = split_reader("{\"op\":\"ping\",\"reads_appointed_requests\":true}\n");
+        assert_eq!(reads, Reads::Appointed);
+        assert!(same(&body));
+        let (reads, body) = split_reader("{\"op\":\"ping\"}\n");
+        assert_eq!(reads, Reads::Basic);
+        assert!(same(&body));
+    }
+}
 
 /// Encode a request, with a one-time macOS scope proof for person operations.
 /// A request the daemon only serves with a proof of its caller is not sent
@@ -5561,6 +5642,7 @@ pub async fn request_line(socket: &Path, request: &Request) -> Result<Vec<u8>, C
     // strict inner schema is decoded after removing this transport field.
     debug_assert_eq!(body.last(), Some(&b'}'));
     body.pop();
+    body.extend_from_slice(CHAIN_FIELD.as_bytes());
     body.extend_from_slice(READER_FIELD.as_bytes());
     let mut frame = Vec::new();
     #[cfg(feature = "fake-proofs")]
