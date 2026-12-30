@@ -383,8 +383,19 @@ impl Front {
             }
         }
         tracing::info!(on, verified, "the person switched the command chain");
-        // No event tells of it, and this machine has to act on it at once.
+        // No event tells of it, and each machine has to act on it at once.
         shared.refresh_me().await;
+        for node in self.machines.online_names() {
+            let machines = self.machines.clone();
+            tokio::spawn(async move {
+                // To say its status, a node asks the server for `/v1/me`.
+                let wait = Duration::from_secs(10);
+                let status = machines.call_node(&node, Request::Status, (false, false), wait);
+                if let Err(error) = status.await {
+                    tracing::warn!(%node, %error, "a compute node may not know yet that the command chain was switched");
+                }
+            });
+        }
         if on {
             shared.remember_reader(Reads::Chain)?;
         }

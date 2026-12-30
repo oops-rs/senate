@@ -1714,6 +1714,36 @@ async fn the_person_switches_the_command_chain() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// A compute node hears of the switch at once. Until it does, it serves
+/// clients that cannot read the chain.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_compute_node_hears_that_the_command_chain_was_switched() -> anyhow::Result<()> {
+    use ipc::PersonalRequest as P;
+
+    let dir = crate::testenv::short_tempdir()?;
+    let (server, front) = rig(dir.path(), Arc::default()).await;
+    enable(&front).await;
+    let hub = Arc::new(front);
+    let (node, _stop) = paired(&server, hub.clone(), dir.path()).await?;
+    assert_eq!(node.refuses(Reads::Appointed), None);
+    let speaker = "senator::alice".parse()?;
+    for (is_on, request) in [(true, P::EnableChain { speaker }), (false, P::DisableChain)] {
+        let request = Request::Personal(request);
+        let reply = hub.confirmed_chair_action(true, &request).await.unwrap();
+        assert!(reply.ok, "{:?}", reply.error);
+        tokio::time::timeout(Duration::from_secs(6), async {
+            while node.primary().command_chain() != is_on {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await?;
+        assert!(node.refuses(Reads::Appointed).is_some());
+    }
+    server.shutdown().await?;
+    Ok(())
+}
+
 /// The answer to the switch may get lost, and what `/v1/me` says after it.
 /// Older clients stay out all the same, whether the machine hears of the chain
 /// later or the person switches it off first.
