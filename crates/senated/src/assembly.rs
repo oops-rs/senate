@@ -815,6 +815,12 @@ impl Senated {
         self.server.as_ref()?.local_bridge.clone()
     }
 
+    /// The local person's own desk, for tests: nobody is there to confirm.
+    #[cfg(feature = "testing")]
+    pub fn personal_desk(&self) -> Option<senate_server::Personal> {
+        self.local_bridge()?.personal().cloned()
+    }
+
     pub fn base_url(&self) -> String {
         format!("http://{}", self.local_addr)
     }

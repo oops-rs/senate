@@ -26,6 +26,7 @@ mod boundary;
 mod chat_sim;
 mod child_offline;
 mod cleanup;
+mod command_chain;
 mod conference;
 mod continuity;
 mod criteria;

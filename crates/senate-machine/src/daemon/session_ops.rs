@@ -1172,12 +1172,13 @@ impl Shared {
                 .ok()?
                 .threads;
         let chair = self.chair_of(committee);
+        let presides = self.presides(agent);
         let agents = std::slice::from_ref(agent);
         let mut roots: Vec<Seq> = threads
             .iter()
             .filter(|t| {
                 (t.is_for(agent) && t.waits() == Some(senate_core::WaitsOn::Agents))
-                    || super::query_ops::awaits_acceptance_of(t, agents, chair.as_ref())
+                    || super::query_ops::awaits_word_of(t, agents, chair.as_ref(), presides)
             })
             .map(|t| t.root)
             .collect();

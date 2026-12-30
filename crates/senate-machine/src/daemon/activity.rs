@@ -128,17 +128,22 @@ impl Shared {
             .last()
             .filter(|_| has_more)
             .map(|t| t.updated.to_string());
+        let person_presides = self.person_is_speaker();
         Ok(CommitteeThreadPage {
             rows: rows
                 .into_iter()
-                .map(|t| thread_row(&committee, t))
+                .map(|t| thread_row(&committee, t, person_presides))
                 .collect(),
             next_cursor,
         })
     }
 }
 
-fn thread_row(committee: &CommitteeId, t: senate_core::task::ThreadSummary) -> CommitteeThread {
+fn thread_row(
+    committee: &CommitteeId,
+    t: senate_core::task::ThreadSummary,
+    person_presides: bool,
+) -> CommitteeThread {
     CommitteeThread {
         committee: committee.clone(),
         root: t.root,
@@ -161,6 +166,9 @@ fn thread_row(committee: &CommitteeId, t: senate_core::task::ThreadSummary) -> C
             .map(|o| Address::senator(&o.agent).to_string()),
         state: t.state.to_string(),
         waits_on: t.waits().map(|waits| match waits {
+            senate_core::task::WaitsOn::Decision {
+                owner: Address::Speaker,
+            } if person_presides => "person".into(),
             // The chair, the Speaker or an agent decides first: not the person.
             senate_core::task::WaitsOn::Agents | senate_core::task::WaitsOn::Decision { .. } => {
                 "agents".into()

@@ -236,8 +236,9 @@ pub struct ThreadFacts<'a> {
     pub to: &'a [Address],
     /// It waits on the agents it was addressed to.
     pub waits_on_agents: bool,
-    /// It waits on a person: escalated to one, or taken over by one.
-    pub waits_on_person: bool,
+    /// It waits on somebody else's word: a person's (escalated to one, or taken
+    /// over by one), or whoever has to accept the work or to decide something.
+    pub waits_on_word: bool,
     /// The last event in it.
     pub last_at: DateTime<Utc>,
 }
@@ -245,7 +246,7 @@ pub struct ThreadFacts<'a> {
 /// Why the open thread `facts` describes is archived, if it is. `gone`
 /// says whether a senator has no seat once the run is done. A person, the
 /// chair and the Speaker are never gone: a thread that one of them can
-/// still act on, or that waits on a person, is archived only for being
+/// still act on, or that waits on somebody's word, is archived only for being
 /// [`Cause::Stale`], and a notice the daemon still follows never is.
 pub fn thread_cause(
     facts: &ThreadFacts<'_>,
@@ -264,7 +265,7 @@ pub fn thread_cause(
         }
         return (stale && !facts.tracked).then_some(Cause::Stale);
     }
-    if facts.waits_on_person {
+    if facts.waits_on_word {
         return stale.then_some(Cause::Stale);
     }
     let everyone_asked_gone = !facts.to.is_empty() && facts.to.iter().all(gone_address);
@@ -1327,7 +1328,7 @@ mod tests {
             on_behalf_of: None,
             to,
             waits_on_agents: true,
-            waits_on_person: false,
+            waits_on_word: false,
             last_at: now() - chrono::Duration::days(3),
         }
     }
@@ -1340,13 +1341,13 @@ mod tests {
         // and not archived for that.
         let escalated = ThreadFacts {
             waits_on_agents: false,
-            waits_on_person: true,
+            waits_on_word: true,
             ..thread(&asker, &to)
         };
         assert_eq!(thread_cause(&escalated, gone, None, now()), None);
         let alice = senator("alice");
         let taken = ThreadFacts {
-            waits_on_person: true,
+            waits_on_word: true,
             ..thread(&alice, &to)
         };
         assert_eq!(thread_cause(&taken, gone, None, now()), None);

@@ -1210,23 +1210,7 @@ impl Shared {
             event.body.push_str(&banner);
         }
         event.meta.remove(format::COVERING_META);
-        event.meta.remove(format::SPEAKER_META);
-        event.meta.remove(format::CHAIR_META);
-        if !event.is_directed_to(&Address::senator(agent)) && self.for_chair(agent, &event) {
-            event.meta.insert(
-                format::CHAIR_META.into(),
-                event.committee.to_string().into(),
-            );
-        }
-        if !event.is_directed_to(&Address::senator(agent)) && self.for_speaker(agent, &event) {
-            let senate = self
-                .senate_path()
-                .map(|p| p.to_string())
-                .unwrap_or_default();
-            event
-                .meta
-                .insert(format::SPEAKER_META.into(), senate.into());
-        }
+        self.mark_office(agent, &mut event);
         if !event.is_directed_to(&Address::senator(agent))
             && let Some(old) = lock(&self.covering).covered_for(&event, agent)
         {
@@ -1272,6 +1256,31 @@ impl Shared {
             }
         }
         event
+    }
+
+    /// Mark `event` when `agent` gets it as the chair or for the Speaker's desk,
+    /// and drop such a mark that its writer set.
+    pub(super) fn mark_office(&self, agent: &SenatorName, event: &mut Event) {
+        event.meta.remove(format::SPEAKER_META);
+        event.meta.remove(format::CHAIR_META);
+        if event.is_directed_to(&Address::senator(agent)) {
+            return;
+        }
+        if self.for_chair(agent, event) {
+            let committee = event.committee.to_string();
+            event
+                .meta
+                .insert(format::CHAIR_META.into(), committee.into());
+        }
+        if self.for_speaker(agent, event) {
+            let senate = self
+                .senate_path()
+                .map(|p| p.to_string())
+                .unwrap_or_default();
+            event
+                .meta
+                .insert(format::SPEAKER_META.into(), senate.into());
+        }
     }
 
     /// The session, as `agent`, now owns the threads of the roots it was

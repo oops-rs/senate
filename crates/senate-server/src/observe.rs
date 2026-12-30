@@ -738,6 +738,9 @@ async fn committee_view(
         settled_threads: false,
         desk_items: false,
     };
+    let person_presides = hub
+        .office()
+        .is_some_and(|office| office.desk_owner().is_some_and(|s| hub.is_person(s)));
     let mut threads = Vec::new();
     let mut waiting_on_person = BTreeSet::new();
     let mut before = None;
@@ -777,10 +780,21 @@ async fn committee_view(
                 continue;
             }
             let seq = wire_seq(thread.root)?;
-            if matches!(
-                thread.waits(),
-                Some(sins::task::WaitsOn::Person | sins::task::WaitsOn::Acceptance { .. })
-            ) && let Some(owner) = &thread.owner
+            let waits_on = match thread.waits() {
+                Some(sins::task::WaitsOn::Decision {
+                    owner: sins::Address::Speaker,
+                }) if person_presides => public::WaitsOn::Person,
+                // The chair, the Speaker or an agent decides first: not the person.
+                Some(sins::task::WaitsOn::Agents | sins::task::WaitsOn::Decision { .. }) => {
+                    public::WaitsOn::Agents
+                }
+                Some(sins::task::WaitsOn::Person | sins::task::WaitsOn::Acceptance { .. }) => {
+                    public::WaitsOn::Person
+                }
+                None => public::WaitsOn::None,
+            };
+            if waits_on == public::WaitsOn::Person
+                && let Some(owner) = &thread.owner
                 && seated.contains(&owner.agent)
             {
                 waiting_on_person.insert(owner.agent.to_string());
@@ -796,16 +810,7 @@ async fn committee_view(
                     .map(|addr| visible_address(addr, &visible))
                     .collect(),
                 state: thread_state(thread.state),
-                waits_on: match thread.waits() {
-                    // The chair, the Speaker or an agent decides first: not the person.
-                    Some(sins::task::WaitsOn::Agents | sins::task::WaitsOn::Decision { .. }) => {
-                        public::WaitsOn::Agents
-                    }
-                    Some(sins::task::WaitsOn::Person | sins::task::WaitsOn::Acceptance { .. }) => {
-                        public::WaitsOn::Person
-                    }
-                    None => public::WaitsOn::None,
-                },
+                waits_on,
                 link: link(id, Target::Thread(committee.to_string(), seq)),
             });
         }

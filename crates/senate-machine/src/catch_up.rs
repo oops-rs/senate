@@ -20,15 +20,19 @@ pub const TRUNCATE_AT: usize = 300;
 pub struct CatchUpItem {
     /// The event, with `body` already cut when `truncated`.
     pub event: Event,
-    /// Addressed to this agent.
+    /// Addressed to this agent, also as the chair or at the Speaker's desk.
     pub directed: bool,
     pub truncated: bool,
 }
 
-/// Order and trim one page of events for `me`.
+/// Order and trim one page of events for `me`. What came to it as the chair or
+/// at the Speaker's desk has the daemon's mark ([`format::CHAIR_META`],
+/// [`format::SPEAKER_META`]).
 pub fn arrange(events: Vec<Event>, me: &Address) -> Vec<CatchUpItem> {
-    let (mut directed, rest): (Vec<Event>, Vec<Event>) =
-        events.into_iter().partition(|e| e.is_directed_to(me));
+    let offices = [format::CHAIR_META, format::SPEAKER_META];
+    let (mut directed, rest): (Vec<Event>, Vec<Event>) = events.into_iter().partition(|e| {
+        e.is_directed_to(me) || offices.iter().any(|mark| e.meta.contains_key(*mark))
+    });
     directed.sort_by_key(|e| e.seq);
     let mut out: Vec<CatchUpItem> = directed
         .into_iter()
@@ -96,5 +100,27 @@ mod tests {
         assert_eq!(out[2].event.body.chars().count(), TRUNCATE_AT + 1);
         assert!(!out[3].truncated && out[3].event.body.len() == 1000);
         assert!(out[4].truncated);
+    }
+
+    #[test]
+    fn what_came_to_an_office_of_this_agent_is_directed() {
+        let f = CommitteeId::new("refund-v2").unwrap();
+        let me: Address = "senator::claude".parse().unwrap();
+        let to_chair = |seq, marks: &[&str]| {
+            let event = NewEvent::new(f.clone(), Kind::Question, Address::Speaker, "Which?");
+            let mut event = event.to(Address::Chair).into_event(Seq(seq), Utc::now());
+            for mark in marks {
+                event.meta.insert((*mark).into(), "refund-v2".into());
+            }
+            event
+        };
+        let page = vec![
+            to_chair(1, &[]),
+            to_chair(2, &[format::CHAIR_META]),
+            to_chair(3, &[format::SPEAKER_META]),
+        ];
+        let out = arrange(page, &me);
+        let read: Vec<_> = out.iter().map(|i| (i.event.seq.0, i.directed)).collect();
+        assert_eq!(read, [(2, true), (3, true), (1, false)]);
     }
 }

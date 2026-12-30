@@ -2291,6 +2291,7 @@ impl Shared {
         own.insert(agent.clone());
         let mut reader = format::Reader::new(Address::senator(agent), self.people(), own)
             .with_person_names(self.person_names())
+            .with_presides(self.presides(agent))
             .with_unsafe_ignore_execution_auth(self.unsafe_ignore_execution_auth());
         // Routing reads an omitted person_kind as a person; provenance
         // needs /v1/me to have confirmed one.

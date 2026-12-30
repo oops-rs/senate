@@ -121,6 +121,12 @@ impl Shared {
         id: Option<EventId>,
     ) -> Result<Posted, IpcError> {
         let (item, _) = self.docket_item(&committee, seq).await?;
+        if crate::preside::is_only_asked_inside(&item, &Address::Speaker) {
+            return Err(IpcError::bad_request(roles::roles_text::asked_inside(
+                seq,
+                self.locale,
+            )));
+        }
         match &item.awaiting {
             Awaiting::Pick { candidates, .. } if !candidates.contains(&to) => {
                 return Err(IpcError::bad_request(preside_text::not_a_candidate(
@@ -438,9 +444,11 @@ impl Shared {
         };
         let acted = serde_json::json!(speaker.to_string());
         let root = item.event;
-        let task = root.thread.is_none()
-            && matches!(root.kind, Kind::Question | Kind::Request)
-            && root.to.iter().any(|a| people.is_agent_address(a));
+        // Any other word of the office answers what a task waits for it to say.
+        let task = item.waiting.is_some()
+            || root.thread.is_none()
+                && matches!(root.kind, Kind::Question | Kind::Request)
+                && root.to.iter().any(|a| people.is_agent_address(a));
         let mut event = if task {
             let mut status = StatusPayload::new(senate_core::StatusState::Suspended);
             status.escalated_to = Some(person);

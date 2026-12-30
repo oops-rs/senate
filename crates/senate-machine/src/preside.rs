@@ -30,8 +30,8 @@
 //! Speaker are not translated.
 
 use senate_core::{
-    Address, Awaiting, CheckpointRecord, DocketItem, Kind, Locale, Name, SeatFacts, SenatePath,
-    SenatorId, SenatorName,
+    Address, Awaiting, CheckpointRecord, DocketItem, Event, Kind, Locale, Name, SeatFacts,
+    SenatePath, SenatorId, SenatorName, Waiting,
 };
 
 use crate::daemon::senate_words;
@@ -41,6 +41,8 @@ use crate::ipc::{ChairDocketReply, DeskRole, DocketReply, SenateDocket};
 /// Characters of an item's body shown on the docket: the whole of nearly
 /// every item, since whoever presides acts on what it asks.
 const ITEM_CHARS: usize = 4_000;
+/// Characters of a task's body shown under a question that was asked inside it.
+const ASKED_IN_CHARS: usize = 600;
 /// Characters of each checkpoint file shown for an away agent.
 const CHECKPOINT_FILE_CHARS: usize = 1_500;
 
@@ -226,6 +228,34 @@ pub fn nudge(new: usize, senate: Option<&SenatePath>, locale: Locale) -> String 
     }
 }
 
+/// Whether `office` is only asked something inside the task that `item` shows,
+/// and the task itself is somebody else's.
+pub(crate) fn is_only_asked_inside(item: &DocketItem, office: &Address) -> bool {
+    item.waiting.is_some()
+        && matches!(item.awaiting, Awaiting::Addressed)
+        && !item.event.to.contains(office)
+}
+
+/// A question inside a task that waits for this office, and the tools for it.
+fn render_asked(asked: &Waiting, event: &Event, who: format::Decides, locale: Locale) -> String {
+    let (c, root, seq) = (&event.committee, event.seq, asked.seq);
+    let by = format::mention(&asked.by);
+    let how = tools(format::how_to_decide(c, root, who, locale));
+    let (question, _) = format::truncate_chars(asked.reason.as_deref().unwrap_or(""), ITEM_CHARS);
+    let (task, _) = format::truncate_chars(&event.body, ASKED_IN_CHARS);
+    let fenced = |text: &str| format::fence(text).replace('\n', "\n  ");
+    let (question, task) = (fenced(&question), fenced(&task));
+    locale.pick(
+        format!("- `{c}` thread {root} · {by} 在任务里提问（seq {seq}）。{how}\n  {question}\n  任务：\n  {task}\n"),
+        format!("- `{c}` thread {root} · {by} asks inside this task (seq {seq}). {how}\n  {question}\n  The task:\n  {task}\n"),
+    )
+}
+
+/// The docket names a tool by its short name.
+fn tools(how: String) -> String {
+    how.replace("mcp__senate__", "")
+}
+
 /// Why an item awaits the chair, and the chair's tools for it.
 fn why_chair(item: &DocketItem, locale: Locale) -> String {
     match (&item.awaiting, locale) {
@@ -402,17 +432,29 @@ fn seat_line(seat: &SeatFacts, locale: Locale) -> String {
     }
 }
 
-fn render_senate(docket: &SenateDocket, locale: Locale, out: &mut String) {
+fn render_senate(
+    docket: &SenateDocket,
+    reader: Option<&SenatorName>,
+    locale: Locale,
+    out: &mut String,
+) {
     out.push_str(&format!(
         "## {}\n",
         senate_named(docket.senate.as_ref(), locale)
     ));
-    render_items(docket, false, locale, out);
+    render_items(docket, false, reader, locale, out);
 }
 
 /// The items of a docket (the desk's, or a chair's), the seats, and the
 /// away agents' checkpoints.
-fn render_items(docket: &SenateDocket, chair: bool, locale: Locale, out: &mut String) {
+/// `reader` is the agent that works the desk, `None` for a person.
+fn render_items(
+    docket: &SenateDocket,
+    chair: bool,
+    reader: Option<&SenatorName>,
+    locale: Locale,
+    out: &mut String,
+) {
     let items: usize = docket.pages.iter().map(|p| p.items.len()).sum();
     if items == 0 {
         out.push_str(match (chair, locale) {
@@ -424,8 +466,28 @@ fn render_items(docket: &SenateDocket, chair: bool, locale: Locale, out: &mut St
         });
     }
     for page in &docket.pages {
+        let office = if chair {
+            Address::Chair
+        } else {
+            Address::Speaker
+        };
+        let speaker = page.office.as_ref().and_then(|office| office.desk_owner());
+        let who = match reader {
+            _ if chair => format::Decides::Member,
+            None => format::Decides::Person,
+            Some(agent) if speaker.is_none_or(|speaker| speaker == agent) => {
+                format::Decides::Speaker
+            }
+            Some(_) => format::Decides::Desk,
+        };
         for item in &page.items {
             let event = &item.event;
+            if let Some(asked) = &item.waiting {
+                out.push_str(&render_asked(asked, event, who, locale));
+            }
+            if is_only_asked_inside(item, &office) {
+                continue;
+            }
             let from = event
                 .author()
                 .map(|m| m.to_string())
@@ -455,10 +517,10 @@ fn render_items(docket: &SenateDocket, chair: bool, locale: Locale, out: &mut St
                 kind_word(&event.kind, locale),
                 format::one_line(&from),
                 meant_for(item, locale),
-                if chair {
-                    why_chair(item, locale)
-                } else {
-                    why(item, locale)
+                match format::how_to_put_forward(event, who, locale) {
+                    Some(how) => tools(how),
+                    None if chair => why_chair(item, locale),
+                    None => why(item, locale),
                 },
                 format::fence(&body).replace('\n', "\n  "),
             ));
@@ -541,7 +603,7 @@ pub fn render_chair_docket(reply: &ChairDocketReply, locale: Locale) -> String {
         pages: vec![reply.page.clone()],
         checkpoints: reply.checkpoints.clone(),
     };
-    render_items(&docket, true, locale, &mut out);
+    render_items(&docket, true, None, locale, &mut out);
     out
 }
 
@@ -560,7 +622,7 @@ pub fn render_docket(reply: &DocketReply, locale: Locale) -> String {
         ));
     }
     for senate in &reply.senates {
-        render_senate(senate, locale, &mut out);
+        render_senate(senate, reply.speaker.as_ref(), locale, &mut out);
     }
     out
 }
@@ -703,6 +765,101 @@ mod tests {
         let mut all_live = reply.clone();
         all_live.page.seats.retain(|seat| seat.connected);
         assert!(!render_chair_docket(&all_live, Locale::En).contains("not listed"));
+    }
+
+    /// What a task waits for the office to say is not work for the office.
+    #[test]
+    fn a_question_inside_a_task_is_listed_with_the_tools_that_answer_it() {
+        use senate_core::{DocketPage, NewEvent, Seq};
+        let c: senate_core::CommitteeId = "refund-v2".parse().unwrap();
+        let now = chrono::Utc::now();
+        let task = |on: Address, to: Address| DocketItem {
+            event: NewEvent::new(
+                c.clone(),
+                Kind::Request,
+                Address::senator(&path("copilot")),
+                "Find the slow tests.",
+            )
+            .to(to)
+            .into_event(Seq(5), now),
+            awaiting: Awaiting::Addressed,
+            intended: None,
+            waiting: Some(Waiting {
+                on,
+                by: Address::senator(&path("codex")),
+                seq: Seq(7),
+                ts: now,
+                reason: Some("May I drop a slow test?".into()),
+            }),
+        };
+        let page = |item| DocketPage {
+            committee: c.clone(),
+            speaker: None,
+            office: None,
+            items: vec![item],
+            covered: Default::default(),
+            seats: Vec::new(),
+            head: Seq(9),
+        };
+        let codex = || Address::senator(&path("codex"));
+        let chair = |item, locale| {
+            let reply = ChairDocketReply {
+                chair: path("copilot"),
+                page: page(item),
+                checkpoints: Vec::new(),
+            };
+            render_chair_docket(&reply, locale)
+        };
+        let desk = |speaker: Option<&str>, locale| {
+            let reply = DocketReply {
+                speaker: speaker.map(path),
+                senates: vec![SenateDocket {
+                    senate: None,
+                    pages: vec![page(task(Address::Speaker, codex()))],
+                    checkpoints: Vec::new(),
+                }],
+            };
+            render_docket(&reply, locale)
+        };
+        for (locale, asks, the_task) in [
+            (
+                Locale::En,
+                "- `refund-v2` thread 5 · [senator::codex] asks inside this task (seq 7).",
+                "The task:",
+            ),
+            (
+                Locale::Zh,
+                "- `refund-v2` thread 5 · [senator::codex] 在任务里提问（seq 7）。",
+                "任务：",
+            ),
+        ] {
+            let of_chair = chair(task(Address::Chair, codex()), locale);
+            let of_speaker = desk(Some("claude"), locale);
+            let of_person = desk(None, locale);
+            for (text, answer) in [
+                (&of_chair, "answer(thread=5)"),
+                (&of_speaker, "answer(thread=5, committee=\"refund-v2\")"),
+                (&of_person, "senate reply 5 --committee refund-v2"),
+            ] {
+                for needle in [
+                    asks,
+                    answer,
+                    "│ May I drop a slow test?",
+                    the_task,
+                    "│ Find the slow tests.",
+                ] {
+                    assert!(text.contains(needle), "{needle} in {text}");
+                }
+                // One entry, by the short names of the tools.
+                assert_eq!(text.matches("│ Find the slow tests.").count(), 1, "{text}");
+                assert!(!text.contains("mcp__senate__"), "{text}");
+                assert!(!text.contains("route"), "{text}");
+            }
+        }
+        // A task of the chair's own that waits for it, too, is listed as both.
+        let both = chair(task(Address::Chair, Address::Chair), Locale::En);
+        assert!(both.contains("asks inside this task"), "{both}");
+        assert!(both.contains("addressed to the chair"), "{both}");
     }
 
     #[test]

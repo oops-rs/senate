@@ -246,6 +246,11 @@ impl Shared {
         self.desk_role_for(agent, self.office().as_ref(), self.speaker_seat().as_ref())
     }
 
+    /// Whether `agent`, one this machine runs, is the Speaker itself.
+    pub(crate) fn presides(&self, agent: &SenatorName) -> bool {
+        self.desk_role(agent) == Some(DeskRole::Speaker)
+    }
+
     pub(super) fn desk_role_for(
         &self,
         agent: &SenatorName,
@@ -925,6 +930,12 @@ impl Shared {
     ) -> Result<Posted, IpcError> {
         let (session, committee) = self.chairing(selector).await?;
         let item = self.chair_item(&committee, seq).await?;
+        if crate::preside::is_only_asked_inside(&item, &Address::Chair) {
+            return Err(IpcError::bad_request(roles_text::asked_inside(
+                seq,
+                self.locale,
+            )));
+        }
         match &item.awaiting {
             Awaiting::Pick { candidates, .. } if !candidates.contains(&to) => {
                 return Err(IpcError::bad_request(roles_text::not_a_candidate(
@@ -1418,7 +1429,17 @@ impl Shared {
         let (session, committee) = self.chairing(selector).await?;
         let item = self.chair_item(&committee, seq).await?;
         let root = item.event;
-        let asker = root.on_behalf_of.clone().unwrap_or(root.from.clone());
+        let asker = match item.waiting {
+            Some(asked) => {
+                if let Some(up) = self.one_step_up(&committee, &root, &session.agent).await? {
+                    return self
+                        .pass_on(&session, committee, root.seq, up, Some(reason), id)
+                        .await;
+                }
+                asked.by
+            }
+            None => root.on_behalf_of.clone().unwrap_or(root.from.clone()),
+        };
         let origin = Origin {
             locator: self.locator_of(&committee, asker),
             thread: root.seq,
@@ -2139,7 +2160,57 @@ impl Shared {
 
     // ---- escalation one step up --------------------------------------------
 
-    /// `escalate` with no `to`: one step up. A desk worker hands it to the
+    /// Who is one step above `agent` for what the task in `root`'s thread waits
+    /// for it to decide: as the chair, or by name. `None` when it does not wait
+    /// for `agent`, or waits for it as the Speaker, who asks a person.
+    async fn one_step_up(
+        &self,
+        committee: &CommitteeId,
+        root: &Event,
+        agent: &SenatorName,
+    ) -> Result<Option<Address>, IpcError> {
+        let task = self.task_now(committee, root).await?;
+        let Some(asked) = task.and_then(|task| task.waiting) else {
+            return Ok(None);
+        };
+        let chair = self.current_chair(committee).await;
+        let is_chair = chair.as_ref() == Some(agent);
+        Ok(match asked.on {
+            Address::Chair if is_chair => Some(Address::Speaker),
+            Address::Senator(asked) if asked == *agent => Some(match chair {
+                Some(_) if !is_chair => Address::Chair,
+                _ => Address::Speaker,
+            }),
+            _ => None,
+        })
+    }
+
+    /// Whoever a task waits for puts the question to the office above it, in the
+    /// same thread. It stays the question of whoever asked first, who hears the
+    /// answer.
+    async fn pass_on(
+        &self,
+        session: &Session,
+        committee: CommitteeId,
+        root: Seq,
+        up: Address,
+        reason: Option<String>,
+        id: Option<EventId>,
+    ) -> Result<Posted, IpcError> {
+        let mut status = StatusPayload::new(senate_core::StatusState::Suspended);
+        status.waiting_on = Some(up.clone());
+        status.reason = reason
+            .map(|r| r.trim().to_string())
+            .filter(|r| !r.is_empty());
+        status.check().map_err(IpcError::bad_request)?;
+        let from = Address::senator(&session.agent);
+        self.post(Self::status_event(committee, from, root, &status, id).to(up))
+            .await
+    }
+
+    /// `escalate` with no `to`: one step up. What the task waits for the agent
+    /// to decide it passes on in the same thread ([`Self::pass_on`]).
+    /// Otherwise it asks something of its own. A desk worker hands it to the
     /// Speaker (a principal; an agent Speaker to its own person: it stops
     /// at the Speaker); a member to its committee's chair (a person chair
     /// gets an escalation, an agent chair a question addressed to `chair`
@@ -2154,6 +2225,16 @@ impl Shared {
         id: Option<EventId>,
     ) -> Result<EscalateReply, IpcError> {
         let agent = &session.agent;
+        if let Some(up) = self.one_step_up(&committee, root, agent).await? {
+            let posted = self
+                .pass_on(session, committee, root.seq, up, reason, id)
+                .await?;
+            return Ok(EscalateReply {
+                went: self.office_told(&posted).await,
+                posted,
+                instead_of: None,
+            });
+        }
         let people = self.people();
         if self.desk_role(agent).is_some() {
             let person = self
@@ -2194,10 +2275,23 @@ impl Shared {
         Ok(EscalateReply {
             posted,
             went: Some(up.1),
+            instead_of: None,
         })
     }
 
-    /// The thread is suspended on `person` (`escalated_to`).
+    /// The office that `posted` went to, if it went to one.
+    async fn office_told(&self, posted: &Posted) -> Option<EscalatedTo> {
+        match posted.to.first()? {
+            Address::Chair => Some(EscalatedTo::Chair {
+                chair: self.current_chair(&posted.committee).await?,
+            }),
+            Address::Speaker => Some(EscalatedTo::Desk),
+            _ => None,
+        }
+    }
+
+    /// The thread is suspended on `person` (`escalated_to`) or, while the command
+    /// chain is on, on the office above the agent: the stored event says which.
     pub(crate) async fn escalate_to_person(
         &self,
         session: &Session,
@@ -2221,9 +2315,11 @@ impl Shared {
             id,
         );
         let posted = self.post(event).await?;
+        let office = self.office_told(&posted).await;
         Ok(EscalateReply {
             posted,
-            went: Some(EscalatedTo::Person { person }),
+            instead_of: office.is_some().then(|| person.clone()),
+            went: office.or(Some(EscalatedTo::Person { person })),
         })
     }
 
@@ -2395,6 +2491,19 @@ pub(crate) mod roles_text {
                  desk with chair_escalate.",
             )
             .to_owned()
+    }
+
+    pub(crate) fn asked_inside(root: Seq, locale: Locale) -> String {
+        match locale {
+            Locale::Zh => format!(
+                "这是任务 {root} 里的提问，不能转派。在它的 thread 里回答（answer），或往上交一级（escalate）。\
+                 需要别的 agent 提供情况时，用 ask 问它。"
+            ),
+            Locale::En => format!(
+                "This is a question inside task {root}: it is not routed. Answer it in its thread \
+                 (answer), or pass it one step up (escalate). To hear from another agent first, ask it."
+            ),
+        }
     }
 
     pub(crate) fn route_to_a_member(to: &SenatorName, locale: Locale) -> String {

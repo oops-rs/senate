@@ -643,9 +643,9 @@ impl Shared {
                 on_behalf_of: thread.on_behalf_of.as_ref(),
                 to: &thread.to,
                 waits_on_agents: thread.waits() == Some(WaitsOn::Agents),
-                waits_on_person: matches!(
+                waits_on_word: matches!(
                     thread.waits(),
-                    Some(WaitsOn::Person | WaitsOn::Acceptance { .. })
+                    Some(WaitsOn::Person | WaitsOn::Acceptance { .. } | WaitsOn::Decision { .. })
                 ),
                 last_at,
             };

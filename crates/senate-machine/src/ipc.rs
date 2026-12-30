@@ -3485,8 +3485,13 @@ pub fn handoff_label(info: &senate_core::api::HandoffView, l: Locale) -> String 
             format!("secretary {secretary}"),
         ),
         Basis::Joint { name } => format!("Joint {name}"),
+        Basis::Chain => l.pick("逐级派工", "the command chain").to_string(),
         _ => l.pick("直接", "direct").to_string(),
     };
+    let asked_for = (info.handoff.asked_for.as_ref())
+        .filter(|seat| **seat != info.chair)
+        .map(|seat| l.pick(format!("，原本找 {seat}"), format!(", asked for {seat}")))
+        .unwrap_or_default();
     let state = if let Some(reason) = &info.refusal {
         let reason = crate::format::one_line(reason);
         l.pick(format!("已拒绝（{reason}）"), format!("refused ({reason})"))
@@ -3525,8 +3530,8 @@ pub fn handoff_label(info: &senate_core::api::HandoffView, l: Locale) -> String 
     };
     let chair = &info.chair;
     l.pick(
-        format!("直达主席 {chair}（{via}） · {state}"),
-        format!("direct to chair {chair} via {via} · {state}"),
+        format!("直达主席 {chair}（{via}{asked_for}） · {state}"),
+        format!("direct to chair {chair} via {via}{asked_for} · {state}"),
     )
 }
 
@@ -3891,6 +3896,9 @@ pub struct EscalateReply {
     pub posted: Posted,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub went: Option<EscalatedTo>,
+    /// The person it was to go to, when the command chain put it to an office first.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instead_of: Option<Name>,
 }
 
 /// What awaits the chair of one committee.
@@ -4630,6 +4638,9 @@ pub struct CatchUpReply {
     /// ([`crate::format::Reader::user`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub user: Option<SenatorName>,
+    /// `me` is the Speaker itself ([`crate::format::Reader::presides`]).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub presides: bool,
     /// Directed first, then the rest, each group in seq order.
     pub items: Vec<CatchUpItem>,
     /// More events remain after this page.
@@ -4655,7 +4666,8 @@ impl CatchUpReply {
             self.people.clone(),
             self.own.iter().cloned().collect(),
         )
-        .with_person_names(self.person_names.clone());
+        .with_person_names(self.person_names.clone())
+        .with_presides(self.presides);
         let reader = match &self.user {
             Some(user) => reader.with_user(user.clone()),
             None => reader,
@@ -6026,6 +6038,37 @@ where
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_handoff_down_the_chain_says_whom_its_sender_asked_for() {
+        use senate_core::Locale;
+        let view = |basis: serde_json::Value, asked_for: Option<&str>| {
+            let term = EventId::new();
+            serde_json::from_value::<senate_core::api::HandoffView>(serde_json::json!({
+                "handoff": { "basis": basis, "term": term, "asked_for": asked_for },
+                "chair": "copilot", "delivered": true,
+            }))
+            .unwrap()
+        };
+        let chain = serde_json::json!({ "kind": "chain" });
+        let label = |view: &senate_core::api::HandoffView| {
+            [Locale::En, Locale::Zh].map(|l| super::handoff_label(view, l))
+        };
+        let [en, zh] = label(&view(chain.clone(), Some("codex")));
+        assert!(
+            en.starts_with("direct to chair copilot via the command chain, asked for codex · "),
+            "{en}"
+        );
+        assert!(
+            zh.starts_with("直达主席 copilot（逐级派工，原本找 codex） · "),
+            "{zh}"
+        );
+        for asked_for in [None, Some("copilot")] {
+            let [en, zh] = label(&view(chain.clone(), asked_for));
+            assert!(en.contains("via the command chain · "), "{en}");
+            assert!(zh.contains("（逐级派工） · "), "{zh}");
+        }
+    }
+
     #[test]
     fn keyed_work_is_rejected_by_legacy_id_reader() {
         #[derive(Deserialize)]

@@ -77,12 +77,12 @@ After global registration the hooks run in every `claude`, `codex`, and `agy` se
 Presiding tools are consolidated: one tool per office, with the operation in `action`.
 
 - `speaker(action="docket")`: Inspect picks, committee crossings, and unattended agent questions.
-- `speaker(action="route" | "cover" | "hold" | "escalate")`: Re-route queries, provide checkpoint answers for absent agents, hold an item pending context, or escalate to human principals.
+- `speaker(action="route" | "cover" | "hold" | "escalate")`: Re-route queries, provide checkpoint answers for absent agents, hold an item pending context, or escalate to human principals. The Speaker decides a question asked inside a task with `answer`.
 - Use **speaker(action="forward" | "refuse")** to route or refuse a crossing. A secretary who requests an authorizing forward needs confirmation from the person.
 - `speaker(action="authorize")`: Authorize a request already forwarded without authorization, in its existing thread, without delivering it again. The person's CLI equivalent is `senate desk authorize <committee#seq>`.
 - `speaker(action="chair" | "alias" | "unseat")`: At the person's request, appoint a committee chair, give a senator an alias on a committee, or remove its seat there.
 - `open_committee`: At the person's request, open a committee for a project directory and start its chair there in one step.
-- `chair(action="docket" | "route" | "cover" | "escalate")`: Coordinate single-committee agent queues; `escalate` sends an unsettled item to the Speaker's desk.
+- `chair(action="docket" | "route" | "cover" | "escalate")`: Coordinate single-committee agent queues; `escalate` sends an unsettled item to the Speaker's desk. The chair decides a question asked inside a member's task with `answer`, or passes it on with `escalate`.
 - `joint(action="list" | "propose")` and `conference(action=…)`: Standing cross-committee mandates and asynchronous conference rooms (see [Workflow](workflow.md)).
 - `secretary(action="list")`: List who covers for this session's agent while it is away. The person appoints and dismisses secretaries with `senate desk secretary appoint|dismiss`; `senate secretary "<prompt>"` asks the default secretary.
 - `take`: Person-only. A thread takeover speaks in the person's name, so the person runs `senate thread take <seq>`; an agent hands a thread off with `escalate`.

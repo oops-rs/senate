@@ -267,11 +267,12 @@ impl Shared {
         }
         let roots: std::collections::BTreeSet<_> = reply.handoffs.iter().map(|(r, _)| *r).collect();
         let handed = |t: &senate_core::ThreadSummary| roots.contains(&t.root);
-        // An agent's inbox also holds what waits on its acceptance: the
-        // threads it opened (or chairs) whose work was delivered to it.
+        // An agent's inbox also holds what waits on its word: work delivered to
+        // it (or to it as the chair), and what a task needs it to decide.
         let chair = (!for_person)
             .then(|| self.chair_of(&reply.committee))
             .flatten();
+        let presides = !for_person && reply.agents.first().is_some_and(|a| self.presides(a));
         let mut threads: Vec<_> = page
             .threads
             .into_iter()
@@ -279,7 +280,7 @@ impl Shared {
             .filter(|t| {
                 handed(t)
                     || reply.agents.iter().any(|a| t.is_for(a))
-                    || !for_person && awaits_acceptance_of(t, &reply.agents, chair.as_ref())
+                    || !for_person && awaits_word_of(t, &reply.agents, chair.as_ref(), presides)
                     || t.escalated_to.as_ref() == Some(person)
                     || for_person && t.directed_to(person).is_some()
                     || for_person && t.is_sponsored_by(person)
@@ -403,7 +404,10 @@ impl Shared {
         let mut events = Vec::with_capacity(page.events.len());
         for value in page.events {
             match client::decode_event(value) {
-                Decoded::Event(e) if e.committee == committee => events.push(*e),
+                Decoded::Event(mut e) if e.committee == committee => {
+                    self.mark_office(&agent, &mut e);
+                    events.push(*e);
+                }
                 Decoded::Event(e) => tracing::warn!(
                     %committee,
                     seq = %e.seq,
@@ -436,6 +440,7 @@ impl Shared {
                 person_names: reader.person_names,
                 own: reader.own.into_iter().collect(),
                 user: reader.user,
+                presides: reader.presides,
                 items,
                 has_more: page.has_more,
                 read_before,
@@ -470,6 +475,7 @@ impl Shared {
             person_names: reader.person_names,
             own: reader.own.into_iter().collect(),
             user: reader.user,
+            presides: reader.presides,
             items,
             has_more: page.has_more,
             read_before,
@@ -1484,19 +1490,25 @@ impl Shared {
     }
 }
 
-/// Whether `thread` waits on the acceptance of one of `agents`: the owner
-/// is one of them, or it is the committee's chair and `chair` is one of
-/// them ([`senate_core::WaitsOn::Acceptance`]).
-pub(super) fn awaits_acceptance_of(
+/// Whether `thread` waits on the word of one of `agents`: work to accept
+/// ([`senate_core::WaitsOn::Acceptance`]) or something to decide
+/// ([`senate_core::WaitsOn::Decision`]). It is put to one of them by name, to
+/// the committee's chair, who is `chair`, or to the Speaker, when one of them
+/// `presides`.
+pub(super) fn awaits_word_of(
     thread: &senate_core::ThreadSummary,
     agents: &[SenatorName],
     chair: Option<&SenatorName>,
+    presides: bool,
 ) -> bool {
-    match thread.waits() {
-        Some(senate_core::WaitsOn::Acceptance { owner }) => agents
-            .iter()
-            .any(|a| owner == Address::senator(a) || (owner == Address::Chair && chair == Some(a))),
-        _ => false,
+    use senate_core::WaitsOn;
+    let Some(WaitsOn::Acceptance { owner } | WaitsOn::Decision { owner }) = thread.waits() else {
+        return false;
+    };
+    match owner {
+        Address::Chair => chair.is_some_and(|chair| agents.contains(chair)),
+        Address::Speaker => presides,
+        owner => agents.iter().any(|agent| owner == Address::senator(agent)),
     }
 }
 
@@ -1557,15 +1569,17 @@ mod tests {
             3,
         );
         let t = board.get(Seq(1)).unwrap().clone();
-        assert!(awaits_acceptance_of(
+        assert!(awaits_word_of(
             &t,
             std::slice::from_ref(&claude),
-            None
+            None,
+            false,
         ));
-        assert!(!awaits_acceptance_of(
+        assert!(!awaits_word_of(
             &t,
             std::slice::from_ref(&codex),
-            None
+            None,
+            false,
         ));
 
         // Handed to `chair`: the chair's, nobody else's.
@@ -1585,15 +1599,17 @@ mod tests {
             4,
         );
         let t = board.get(Seq(1)).unwrap().clone();
-        assert!(!awaits_acceptance_of(
+        assert!(!awaits_word_of(
             &t,
             std::slice::from_ref(&claude),
-            None
+            None,
+            false,
         ));
-        assert!(awaits_acceptance_of(
+        assert!(awaits_word_of(
             &t,
             std::slice::from_ref(&claude),
-            Some(&claude)
+            Some(&claude),
+            false,
         ));
 
         // Archived (accepted): it waits on no one.
@@ -1608,10 +1624,50 @@ mod tests {
             5,
         );
         let t = board.get(Seq(1)).unwrap().clone();
-        assert!(!awaits_acceptance_of(
+        assert!(!awaits_word_of(
             &t,
             std::slice::from_ref(&claude),
-            Some(&claude)
+            Some(&claude),
+            false,
         ));
+    }
+
+    /// What a task asks an office is in the inbox of whoever holds it.
+    #[test]
+    fn a_question_to_an_office_waits_in_its_holders_inbox() {
+        let committee = CommitteeId::new("refund-v2").unwrap();
+        let [claude, codex]: [SenatorName; 2] = ["claude", "codex"].map(|n| n.parse().unwrap());
+        let people = senate_core::People::new([senate_core::Name::new("alice").unwrap()]);
+        let mut board = TaskBoard::new(people);
+        let from = Address::senator(&codex);
+        let root = NewEvent::new(
+            committee.clone(),
+            Kind::Request,
+            Address::senator(&claude),
+            "Fix it",
+        );
+        board.observe(&root.to(from.clone()).into_event(Seq(1), Utc::now()));
+        let mut ask = |on: Address, seq: u64| {
+            let mut status = StatusPayload::new(StatusState::Suspended);
+            status.waiting_on = Some(on.clone());
+            let event = NewEvent::new(committee.clone(), Kind::Status, from.clone(), "")
+                .in_thread(Seq(1))
+                .to(on)
+                .with_meta(meta::STATUS, status.value());
+            board.observe(&event.into_event(Seq(seq), Utc::now()));
+            board.get(Seq(1)).unwrap().clone()
+        };
+        let waits_for = |task: &senate_core::ThreadSummary, agent, chair, presides| {
+            awaits_word_of(task, std::slice::from_ref(agent), chair, presides)
+        };
+        let task = ask(Address::Chair, 2);
+        assert!(waits_for(&task, &claude, Some(&claude), false));
+        assert!(!waits_for(&task, &claude, Some(&codex), true));
+        let task = ask(Address::Speaker, 3);
+        assert!(waits_for(&task, &claude, None, true));
+        assert!(!waits_for(&task, &claude, Some(&claude), false));
+        let task = ask(Address::senator(&claude), 4);
+        assert!(waits_for(&task, &claude, None, false));
+        assert!(!waits_for(&task, &codex, Some(&codex), true));
     }
 }

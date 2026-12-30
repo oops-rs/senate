@@ -935,22 +935,32 @@ impl Shared {
         root: &Event,
         seen: Seq,
     ) -> Result<Option<Address>, IpcError> {
-        let (_, mut events) = self.thread_events(committee, root.clone()).await?;
-        events.sort_by_key(|e| e.seq);
-        let people = self.people();
-        let mut board = senate_core::TaskBoard::new(people.clone());
-        for event in &events {
-            board.observe(event);
-        }
-        let Some(escalation) = board.get(root.seq).and_then(|t| t.escalation.as_ref()) else {
+        let task = self.task_now(committee, root).await?;
+        let Some(escalation) = task.and_then(|t| t.escalation) else {
             return Ok(None);
         };
         if escalation.to != self.config.person || escalation.seq > seen {
             return Ok(None);
         }
-        Ok(people
+        Ok(self
+            .people()
             .as_agent(&escalation.by)
             .map(|_| escalation.by.clone()))
+    }
+
+    /// The task that `root` opened, as it stands. `None` when it opened none.
+    pub(super) async fn task_now(
+        &self,
+        committee: &CommitteeId,
+        root: &Event,
+    ) -> Result<Option<senate_core::ThreadSummary>, IpcError> {
+        let (_, mut events) = self.thread_events(committee, root.clone()).await?;
+        events.sort_by_key(|e| e.seq);
+        let mut board = senate_core::TaskBoard::new(self.people());
+        for event in &events {
+            board.observe(event);
+        }
+        Ok(board.get(root.seq).cloned())
     }
 
     /// A reply in a discussion opened with the chair of `there` went to the

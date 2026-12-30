@@ -1,0 +1,370 @@
+//! The command chain: work goes down and questions go up one level at a time,
+//! as the sessions and the person see it.
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+use crate::common;
+
+use common::*;
+use senate_bridge::ipc::{DocketReply, EscalateReply, EscalatedTo, InboxReply, Posted, Request};
+use senate_bridge::{mcp, preside};
+use senate_core::personal::PersonalDesk;
+use senate_core::{
+    Address, EventId, Handoff, Locale, PendingReason, Seq,
+    api::{AppointChair, PendingPage, PendingQuery},
+};
+
+struct Chain {
+    desk: Desk,
+    agent_presides: bool,
+    speaker: FakeInbox,
+    chair: FakeInbox,
+    worker: FakeInbox,
+    _dir: tempfile::TempDir,
+}
+
+/// `who` presides, `copilot` is the appointed chair and `codex` works there.
+async fn chain(who: &str) -> Chain {
+    let dir = tempfile::tempdir().unwrap();
+    let local = format!("[local]\nspeaker = \"senator::{who}\"\n");
+    let mut desk = Desk::new(dir.path(), "alice", Locale::En, &local);
+    desk.start().await;
+    let admin = desk.senate().daemon.admin.clone();
+    admin.set_appointed_authority(true).await.unwrap();
+    drop(admin);
+    desk.stop().await;
+    // The machine reads at its start that appointments count.
+    desk.start().await;
+    let [speaker, chair, worker] = ["s-claude", "s-copilot", "s-codex"].map(|s| desk.inbox(s));
+    desk.session_start("s-claude", &speaker).await.unwrap();
+    for (session, inbox, agent) in [
+        ("s-copilot", &chair, "copilot"),
+        ("s-codex", &worker, "codex"),
+    ] {
+        desk.session_start_as(session, inbox, agent).await.unwrap();
+    }
+    for agent in ["claude", "copilot", "codex"] {
+        desk.wait_connected(agent, true).await;
+    }
+    let agent_presides = who != "alice";
+    let change = AppointChair {
+        id: EventId::new(),
+        committee: committee(),
+        senator: path("copilot"),
+        acted_by: agent_presides.then(|| path(who)),
+        expected: None,
+        unverified: false,
+    };
+    let daemon = &desk.senate().daemon;
+    let person = daemon.personal_desk().unwrap();
+    person.appoint_chair(change).await.unwrap();
+    daemon.admin.set_command_chain(true).await.unwrap();
+    Chain {
+        desk,
+        agent_presides,
+        speaker,
+        chair,
+        worker,
+        _dir: dir,
+    }
+}
+
+impl Chain {
+    async fn event(&self, seq: Seq) -> senate_core::Event {
+        let admin = &self.desk.senate().daemon.admin;
+        admin.get(&committee(), seq).await.unwrap().unwrap()
+    }
+
+    /// What waits for `who`: the thread, why, and what is asked inside it.
+    async fn pending(&self, who: &str) -> Vec<(Seq, PendingReason, Option<String>)> {
+        let senate = self.desk.senate();
+        let query = PendingQuery {
+            who: Some(path(who)),
+            ..Default::default()
+        };
+        let path = senate_core::api::pending_path(&committee());
+        let answer = reqwest::Client::new()
+            .post(format!("{}{path}", senate.url))
+            .bearer_auth(&senate.token)
+            .json(&query)
+            .send()
+            .await
+            .unwrap();
+        assert!(answer.status().is_success(), "{answer:?}");
+        let page: PendingPage = answer.json().await.unwrap();
+        let rows = page.items.into_iter();
+        rows.map(|p| (p.root, p.reason, p.text)).collect()
+    }
+
+    /// The task at `root` waits for `who` alone, to decide on `question`.
+    async fn decides(&self, who: &str, root: Seq, question: &str) {
+        let row = (root, PendingReason::Decision, Some(question.to_owned()));
+        for name in ["alice", "claude", "copilot", "codex"] {
+            let has = self.pending(name).await.contains(&row);
+            assert_eq!(has, name == who, "{name}: {question}");
+        }
+    }
+
+    /// What the agent of `session` reads in its inbox.
+    async fn inbox(&self, session: &str) -> String {
+        let request = Request::Inbox {
+            session: Laptop::session(session),
+            committee: None,
+            agent: None,
+            all: false,
+        };
+        let reply: InboxReply = self.desk.ipc(request).await;
+        mcp::render_inbox(&reply, Locale::En, mcp::ShowAll::Param)
+    }
+
+    /// The Speaker's docket as whoever presides reads it.
+    async fn docket(&self) -> String {
+        let session = match self.agent_presides {
+            true => Laptop::session("s-claude"),
+            false => Default::default(),
+        };
+        let committee = Some(committee());
+        let request = Request::Docket { session, committee };
+        let reply: DocketReply = self.desk.ipc(request).await;
+        preside::render_docket(&reply, Locale::En)
+    }
+
+    /// The chair takes what the Speaker asked and gives `codex` a part of it.
+    async fn assign(&self, body: &str) -> Seq {
+        let given = self.desk.request("s-copilot", senator("codex"), body).await;
+        let heard = self.worker.wait_for(body).await;
+        assert!(
+            heard.contains("assigned by chair [senator::copilot]"),
+            "{heard}"
+        );
+        given.seq
+    }
+
+    async fn escalate(
+        &self,
+        session: &str,
+        thread: Seq,
+        to: Option<&str>,
+        reason: &str,
+    ) -> EscalateReply {
+        let request = Request::Escalate {
+            session: Laptop::session(session),
+            thread,
+            to: to.map(name),
+            reason: Some(reason.into()),
+            id: None,
+        };
+        self.desk.ipc(request).await
+    }
+
+    /// The person reads the thread and answers in it.
+    async fn person_answers(&self, thread: Seq, body: &str) -> Posted {
+        let request = Request::Thread {
+            session: Default::default(),
+            committee: Some(committee()),
+            thread,
+            mark_seen: true,
+        };
+        let _: serde_json::Value = self.desk.ipc(request).await;
+        let request = Request::Answer {
+            session: Default::default(),
+            thread,
+            body: body.into(),
+            id: None,
+            committee: Some(committee()),
+            agent: None,
+            as_person: true,
+        };
+        self.desk.ipc(request).await
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_question_goes_up_to_the_person_and_its_answer_comes_back() {
+    let w = chain("claude").await;
+    let task = "Speed up the refund tests.";
+    let asked = w.desk.request("s-claude", senator("codex"), task).await;
+    let handoff = Handoff::of(&w.event(asked.seq).await).unwrap();
+    assert_eq!(handoff.asked_for, Some(path("codex")));
+    let heard = w.chair.wait_for(task).await;
+    for needle in [
+        "meant for [senator::codex]",
+        "chair(action=\"accept\", seq=",
+        "The sender asked for [senator::codex], who was not told.",
+    ] {
+        assert!(heard.contains(needle), "{needle} in {heard}");
+    }
+    assert!(w.inbox("s-claude").await.contains("asked for codex"));
+    let request = Request::ChairHandoff {
+        session: Laptop::session("s-copilot"),
+        seq: asked.seq,
+        refusal: None,
+    };
+    let _: Posted = w.desk.ipc(request).await;
+    let given = w.assign("Find the three slowest refund tests.").await;
+    assert!(!w.worker.messages().iter().any(|m| m.contains(task)));
+
+    // The worker names the person. The chair hears it, and the worker is told so.
+    let question = "May I drop a slow test?";
+    let up = w.escalate("s-codex", given, Some("alice"), question).await;
+    let copilot = path("copilot");
+    assert_eq!(up.went, Some(EscalatedTo::Chair { chair: copilot }));
+    assert_eq!(up.instead_of, Some(name("alice")));
+    let told = mcp::render_escalated(&up, given, Locale::En);
+    assert!(told.contains("[senator::alice] was not told"), "{told}");
+    let heard = w.chair.wait_for(question).await;
+    for needle in [
+        "meant for [senator::alice]",
+        "for you as chair of `refund-v2`",
+        "↳ This task waits for you to decide.",
+    ] {
+        assert!(heard.contains(needle), "{needle} in {heard}");
+    }
+    w.decides("copilot", given, question).await;
+    for session in ["s-copilot", "s-codex"] {
+        let inbox = w.inbox(session).await;
+        assert!(
+            inbox.contains("suspended until [chair] decides"),
+            "{session}: {inbox}"
+        );
+        assert!(inbox.contains(question), "{session}: {inbox}");
+    }
+
+    // It is asked inside the worker's task, so the chair does not route it.
+    let request = Request::ChairRoute {
+        session: Laptop::session("s-copilot"),
+        seq: given,
+        to: path("codex"),
+        id: None,
+    };
+    let refused = w.desk.try_ipc::<Posted>(request).await.unwrap_err();
+    assert!(refused.to_string().contains("question inside"), "{refused}");
+
+    // The chair passes it on in the same thread.
+    let unsure = "It guards a rule that I do not know.";
+    let up = w.escalate("s-copilot", given, None, unsure).await;
+    assert_eq!(up.went, Some(EscalatedTo::Desk));
+    assert_eq!(up.posted.thread, Some(given));
+    let heard = w.speaker.wait_for(unsure).await;
+    assert!(
+        heard.contains("This task waits for you to decide as Speaker."),
+        "{heard}"
+    );
+    w.decides("claude", given, unsure).await;
+    let docket = w.docket().await;
+    for needle in [
+        "[senator::codex] asks inside this task",
+        unsure,
+        "Find the three slowest refund tests.",
+    ] {
+        assert!(docket.contains(needle), "{needle} in {docket}");
+    }
+
+    // Only the Speaker makes the task wait for the person.
+    let money = "Spend 20 dollars on faster machines?";
+    let up = w.escalate("s-claude", given, Some("alice"), money).await;
+    let person = EscalatedTo::Person {
+        person: name("alice"),
+    };
+    assert_eq!((up.went, up.instead_of), (Some(person), None));
+    w.decides("alice", given, money).await;
+
+    // The answer reaches whoever asked, and the task is still the worker's.
+    let answer = "Yes, up to 20 dollars.";
+    let said = w.person_answers(given, answer).await;
+    assert!(said.to.contains(&senator("codex")), "{:?}", said.to);
+    w.worker.wait_for(answer).await;
+    assert_eq!(w.pending("alice").await, []);
+    let work = (given, PendingReason::Answer, None);
+    assert!(w.pending("codex").await.contains(&work));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_person_as_speaker_decides_what_the_chair_passes_on() {
+    let w = chain("alice").await;
+    let given = w.assign("Find the slowest refund tests.").await;
+    let up = w
+        .escalate("s-codex", given, Some("alice"), "May I drop a slow test?")
+        .await;
+    assert_eq!(up.posted.to, [Address::Chair]);
+    assert_eq!(w.pending("alice").await, []);
+    let unsure = "It guards a rule that I do not know.";
+    let up = w.escalate("s-copilot", given, None, unsure).await;
+    assert_eq!(up.posted.to, [Address::Speaker]);
+    w.decides("alice", given, unsure).await;
+    let docket = w.docket().await;
+    let command = format!("`senate reply {given} --committee refund-v2 <text>`");
+    assert!(docket.contains(&command), "{docket}");
+
+    let answer = "Yes, drop it.";
+    w.person_answers(given, answer).await;
+    w.worker.wait_for(answer).await;
+    assert_eq!(w.pending("alice").await, []);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_proposal_reaches_the_person_when_both_offices_passed_it_on() {
+    let w = chain("claude").await;
+    let title = "Keep a test for each rule";
+    let submit = |session: &str, thread| Request::ProposalSubmit {
+        session: Laptop::session(session),
+        committee: None,
+        thread,
+        payload: senate_core::ProposalPayload {
+            v: senate_core::proposal::PROPOSAL_V1,
+            title: title.into(),
+            resolution: format!("{title}."),
+            effect: senate_core::ProposalEffect::Decision,
+            origin_order: None,
+            origin_order_rev: None,
+            matters: Vec::new(),
+            supersedes: None,
+        },
+        body: String::new(),
+        id: None,
+    };
+    let waits_for = async |who: &str, root: Seq| {
+        for name in ["alice", "claude", "copilot"] {
+            let rows = w.pending(name).await;
+            let has = rows
+                .iter()
+                .any(|row| (row.0, row.1) == (root, PendingReason::Decision));
+            assert_eq!(has, name == who, "{name}: {rows:?}");
+        }
+    };
+    let plan: Posted = w.desk.ipc(submit("s-codex", None)).await;
+    assert_eq!(plan.to, [Address::Chair]);
+    let heard = w.chair.wait_for(title).await;
+    let pass = format!("proposal(action=\"revise\", thread={})", plan.seq);
+    assert!(heard.contains(&pass), "{heard}");
+    waits_for("copilot", plan.seq).await;
+
+    let passed: Posted = w.desk.ipc(submit("s-copilot", Some(plan.seq))).await;
+    assert_eq!(passed.to, [Address::Speaker]);
+    let heard = w.speaker.wait_for(title).await;
+    assert!(
+        heard.contains("Put it to the person as it stands"),
+        "{heard}"
+    );
+    waits_for("claude", plan.seq).await;
+    let docket = w.docket().await;
+    assert!(
+        docket.contains("A person approves this proposal"),
+        "{docket}"
+    );
+
+    let _: Posted = w.desk.ipc(submit("s-claude", Some(plan.seq))).await;
+    waits_for("alice", plan.seq).await;
+}
+
+/// What the Speaker gives the chair itself needs nobody's approval.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_chair_starts_on_what_the_speaker_asks_of_it() {
+    let w = chain("claude").await;
+    let task = "Plan the next sprint.";
+    w.desk.request("s-claude", senator("copilot"), task).await;
+    let heard = w.chair.wait_for(task).await;
+    assert!(
+        heard.contains("assigned by the Speaker, [senator::claude]. Within this request, do the work or give it to members"),
+        "{heard}"
+    );
+}

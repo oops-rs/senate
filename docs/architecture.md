@@ -357,6 +357,11 @@ agent's session gets chair tools scoped to its committee. A chair absent
 - **Cover** for a message to an absent senator: its own secretaries →
   its committee's chair → the Speaker's desk.
 
+The server enforces the first two only while the command chain is on. It then
+gives a message to whoever is one step above or below its sender, and the log
+keeps whom the sender named (`meta.redirected`). Each reader sees that name as
+"meant for".
+
 ## Answering
 
 What an agent does with a message depends on who sent it:
@@ -524,6 +529,16 @@ threads and never takes one over).
   the read mark afterwards only when nothing crossed (otherwise the mark
   stays where it was, so what was not shown stays new), and say in one line
   that something newer is waiting.
+- While the command chain is on, an agent's escalation goes to its chair and
+  the chair's to the Speaker, whoever it names. Only the Speaker puts a
+  question to a person. The `escalate` receipt says who was told.
+- A question to the chair or the Speaker is a `status` with `waiting_on` and a
+  `reason`. Its body is empty, so every view shows the reason in its place. It
+  is in the inbox and on the docket of whoever holds that office. Their answer
+  in the thread answers the question, and the task stays with its agent. They
+  can also pass it one step up in the same thread (`escalate` with `to`
+  omitted). It stays the question of whoever asked first, who hears the answer.
+  Such a question cannot be routed to another agent.
 - It is withdrawn explicitly by whoever made it: a `status` from the same
   author with `withdraw` (the `status` tool's `withdraw_escalation`), naming
   the state the thread goes back to. Anyone else's withdrawal is ignored.

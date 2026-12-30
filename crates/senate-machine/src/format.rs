@@ -32,6 +32,7 @@
 //! The same rendering is used for inbox pushes, hook `additionalContext`, and
 //! `catch_up`, so the agent learns one shape.
 
+use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
 
@@ -39,7 +40,7 @@ use std::collections::BTreeMap;
 
 use senate_core::{
     Address, CommitteeId, Event, Kind, Locale, Locator, Mention, Origin, PROPOSAL_DECISION, People,
-    PersonNames, SenatorName, Seq, TriagePayload, TriageVerdict, meta,
+    PersonNames, Redirected, SenatorName, Seq, StatusPayload, TriagePayload, TriageVerdict, meta,
 };
 
 /// Starts every line of a pushed body.
@@ -116,6 +117,17 @@ pub fn fence(body: &str) -> String {
         }
     }
     out
+}
+
+/// What the author of `event` wrote: its body or, for a `status` without one,
+/// its reason. A question to the chair or the Speaker is such a status.
+pub fn words(event: &Event) -> Cow<'_, str> {
+    let reason = (event.kind == Kind::Status && event.body.trim().is_empty())
+        .then(|| StatusPayload::of(event)?.reason);
+    match reason.flatten() {
+        Some(reason) => Cow::Owned(reason),
+        None => Cow::Borrowed(&event.body),
+    }
 }
 
 /// An address as running text shows it: a bracketed mention, kept to one
@@ -463,8 +475,8 @@ fn crossing(event: &Event, me: &Reader, locale: Locale) -> String {
             Locale::En => format!(" · answered by {by}"),
         });
     }
-    if let Some(to) = senate_core::locator::intended(event) {
-        let to = one_line(&to.in_text());
+    let intended = senate_core::locator::intended(event).map(|to| one_line(&to.in_text()));
+    if let Some(to) = intended.or_else(|| not_told(event)) {
         out.push_str(&match locale {
             Locale::Zh => format!(" · 原本发给 {to}"),
             Locale::En => format!(" · meant for {to}"),
@@ -491,6 +503,21 @@ fn crossing(event: &Event, me: &Reader, locale: Locale) -> String {
         out.push_str(&format!(" · {}", joint.badge(locale)));
     }
     out
+}
+
+/// Whom the sender named and the command chain left out: it puts a message to
+/// whoever is one step above or below its sender ([`Redirected`]).
+fn not_told(event: &Event) -> Option<String> {
+    let named = Redirected::of(event)?;
+    let person = named.escalated_to.as_ref().map(Address::senior);
+    let mut left_out: Vec<Address> = Vec::new();
+    for to in named.to.into_iter().chain(person).chain(named.waiting_on) {
+        if !event.to.contains(&to) && !left_out.contains(&to) {
+            left_out.push(to);
+        }
+    }
+    let left_out: Vec<_> = left_out.iter().map(mention).collect();
+    (!left_out.is_empty()).then(|| left_out.join(", "))
 }
 
 /// ` · for [senator::claude] (its work is yours now)` for an event
@@ -531,6 +558,8 @@ pub struct Reader {
     /// verification for now). `None`: nobody's messages count as the
     /// user's.
     pub user: Option<SenatorName>,
+    /// The reader is the Speaker itself, not a secretary at its desk.
+    pub presides: bool,
     /// Explicit opt-in receiver-side bypass for unverified cross-committee
     /// forwarded requests (never modifies or forges server provenance).
     pub unsafe_ignore_execution_auth: bool,
@@ -550,6 +579,7 @@ impl Reader {
             own,
             chairs: BTreeMap::new(),
             user: None,
+            presides: false,
             unsafe_ignore_execution_auth: false,
             person_names: PersonNames::default(),
             aliases: None,
@@ -586,6 +616,12 @@ impl Reader {
     /// The same reader, run by the person `user`.
     pub fn with_user(mut self, user: SenatorName) -> Self {
         self.user = Some(user);
+        self
+    }
+
+    /// The same reader, the Speaker itself or not.
+    pub fn with_presides(mut self, presides: bool) -> Self {
+        self.presides = presides;
         self
     }
 
@@ -894,12 +930,14 @@ fn verified_for(
     me: &Reader,
 ) -> Option<senate_core::ExecutionAuthPayload> {
     let authorized_senator = senate_core::SenatorName::new(auth.authorized_by.clone()).ok()?;
-    // The writer can also name an AI Speaker or a scoped secretary as
-    // appointer. Delivery validates the live appointment separately.
-    if !matches!(auth.mode, senate_core::ExecutionAuthMode::Appointed { .. })
-        && !me.people.is_empty()
-        && !me.people.is_person(&authorized_senator)
-    {
+    // The Speaker may be an agent, as whoever appointed the chair, too.
+    // Delivery asks the server whether the work may start.
+    let by_office = matches!(
+        auth.mode,
+        senate_core::ExecutionAuthMode::Appointed { .. }
+            | senate_core::ExecutionAuthMode::Speaker { .. }
+    );
+    if !by_office && !me.people.is_empty() && !me.people.is_person(&authorized_senator) {
         return None;
     }
     if is_retired(&auth.mode) {
@@ -990,6 +1028,9 @@ pub fn footer(event: &Event, me: &Reader, locale: Locale) -> Option<String> {
     if senate_core::is_conference_stream(&event.committee) {
         return conference_footer(event, locale);
     }
+    if let Some(line) = decision_footer(event, me, locale) {
+        return Some(line);
+    }
     if event.meta.contains_key(SPEAKER_META) {
         // Put to the Speaker: dealt with by the presiding tools, not by an
         // answer in this session's own Senate.
@@ -1046,13 +1087,26 @@ pub fn footer(event: &Event, me: &Reader, locale: Locale) -> Option<String> {
         ));
     }
     if event.kind == Kind::Request
-        && event.to.contains(&me.me)
-        && senate_core::Handoff::of(event).is_some()
+        && (event.to.contains(&me.me) || reads_as_chair(event, me))
+        && let Some(handoff) = senate_core::Handoff::of(event)
     {
         let accept = format!("mcp__senate__chair(action=\"accept\", seq={root})");
+        // Whoever the sender asked for hears nothing before the chair does.
+        let asked_for = handoff
+            .asked_for
+            .map(|seat| Address::senator(&seat))
+            .filter(|seat| *seat != me.me)
+            .map(|seat| {
+                let seat = mention(&seat);
+                locale.pick(
+                    format!("对方想找的是 {seat}，它没有收到；接手后由你分派。"),
+                    format!(" The sender asked for {seat}, who was not told. Once you accept, you give out the work."),
+                )
+            })
+            .unwrap_or_default();
         return Some(locale.pick(
-            format!("↳ 此请求不含执行授权。获任主席可用 {accept} 接手，或用 chair(action=\"refuse\", seq={root}, reason=…) 拒绝。普通回复不代表决定。"),
-            format!("↳ No permission to execute. As appointed chair, accept with {accept} or chair(action=\"refuse\", seq={root}, reason=…). An answer leaves it waiting.")
+            format!("↳ 此请求不含执行授权。获任主席可用 {accept} 接手，或用 chair(action=\"refuse\", seq={root}, reason=…) 拒绝。普通回复不代表决定。{asked_for}"),
+            format!("↳ No permission to execute. As appointed chair, accept with {accept} or chair(action=\"refuse\", seq={root}, reason=…). An answer leaves it waiting.{asked_for}")
         ));
     }
     if event.from == Address::Committee && event.is_chair_discussion() {
@@ -1094,10 +1148,27 @@ pub fn footer(event: &Event, me: &Reader, locale: Locale) -> Option<String> {
             ),
         });
     }
-    if let Some(auth) = verified_execution_auth(event, me)
-        && matches!(auth.mode, senate_core::ExecutionAuthMode::Appointed { .. })
-    {
+    let assigned = verified_execution_auth(event, me).filter(|auth| {
+        matches!(
+            auth.mode,
+            senate_core::ExecutionAuthMode::Appointed { .. }
+                | senate_core::ExecutionAuthMode::Speaker { .. }
+        )
+    });
+    if let Some(auth) = assigned {
         let badge = auth.badge(locale);
+        // The Speaker gave it to the chair, who gives out work in turn.
+        if matches!(
+            auth.mode,
+            senate_core::ExecutionAuthMode::Speaker {
+                appointment: Some(_)
+            }
+        ) {
+            return Some(locale.pick(
+                format!("↳ {badge}。在这项任务的范围内，你可以自己做，也可以分派给本委员会的成员。完成后用 {answer} 回复。"),
+                format!("↳ {badge}. Within this request, do the work or give it to members of your committee. Report with {answer}."),
+            ));
+        }
         return Some(locale.pick(
             format!("↳ {badge}。只执行本项任务，不能再次委派。完成后用 {answer} 回复。"),
             format!(
@@ -1276,6 +1347,132 @@ pub fn footer(event: &Event, me: &Reader, locale: Locale) -> Option<String> {
         Kind::Note if !is_decision_proposal(event) => peer_reply(event, me, locale),
         _ => None,
     }
+}
+
+/// Who has something to decide: each has other tools for it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Decides {
+    /// The committee's chair, or an agent that is asked by name.
+    Member,
+    /// The Speaker itself.
+    Speaker,
+    /// A secretary at the Speaker's desk: the Speaker or a person decides.
+    Desk,
+    /// The person, who reads the desk in a terminal.
+    Person,
+}
+
+impl Decides {
+    /// As whom the reader has `event`, by the daemon's marks on it. `None`: not
+    /// as the holder of an office.
+    fn by_mark(event: &Event, me: &Reader) -> Option<Self> {
+        if event.meta.contains_key(SPEAKER_META) {
+            Some(if me.presides {
+                Self::Speaker
+            } else {
+                Self::Desk
+            })
+        } else {
+            event.meta.contains_key(CHAIR_META).then_some(Self::Member)
+        }
+    }
+}
+
+/// What to do about a question inside a task that waits for `who` to decide.
+pub fn how_to_decide(committee: &CommitteeId, root: Seq, who: Decides, locale: Locale) -> String {
+    let c = one_line(committee.as_str());
+    let read = format!("mcp__senate__thread(seq={root}, committee=\"{c}\")");
+    let up = format!(
+        "mcp__senate__speaker(action=\"escalate\", committee=\"{c}\", seq={root}, reason=…)"
+    );
+    match who {
+        Decides::Member => locale.pick(
+            format!("这个任务在等你决定。先用 mcp__senate__thread(seq={root}) 看前后经过，再用 mcp__senate__answer(thread={root}) 说明怎么做。这只回答这个问题，不算完成任务。不该由你决定的，用 mcp__senate__escalate(thread={root}, reason=…) 往上交一级。"),
+            format!("This task waits for you to decide. Read it with mcp__senate__thread(seq={root}), then say what to do with mcp__senate__answer(thread={root}). That answers the question, not the task. If it is not yours to decide, pass it one step up with mcp__senate__escalate(thread={root}, reason=…)."),
+        ),
+        Decides::Speaker => locale.pick(
+            format!("这个任务在等你以 Speaker 身份决定。先用 {read} 看前后经过，再用 mcp__senate__answer(thread={root}, committee=\"{c}\") 说明怎么做。这只回答这个问题，不算完成任务。只有本人能决定的，用 {up} 交给本人。"),
+            format!("This task waits for you to decide as Speaker. Read it with {read}, then say what to do with mcp__senate__answer(thread={root}, committee=\"{c}\"). That answers the question, not the task. What only the person can decide, put to them with {up}."),
+        ),
+        Decides::Desk => locale.pick(
+            format!("这个任务在等 Speaker 决定，你的回复不能代替。用 {read} 看前后经过；要请本人决定时用 {up}，否则留在办公桌上。"),
+            format!("This task waits for the Speaker to decide. A reply of yours does not count as theirs. Read it with {read}. To ask the person, use {up}, or leave it on the desk."),
+        ),
+        Decides::Person => locale.pick(
+            format!("这个任务在等 Speaker 决定。用 `senate thread {root} --committee {c}` 看前后经过，用 `senate reply {root} --committee {c} <文字>` 说明怎么做。这只回答这个问题，不算完成任务。"),
+            format!("This task waits for the Speaker to decide. Read it with `senate thread {root} --committee {c}` and say what to do with `senate reply {root} --committee {c} <text>`. That answers the question, not the task."),
+        ),
+    }
+}
+
+/// What to do about a proposal that `who` has to put forward before a person
+/// sees it: `event` is the proposal or a revision of it. `None` when it is none.
+pub fn how_to_put_forward(event: &Event, who: Decides, locale: Locale) -> Option<String> {
+    let root = event.thread.unwrap_or(event.seq);
+    let c = one_line(event.committee.as_str());
+    if is_decision_proposal(event) {
+        let up = match who {
+            Decides::Member => {
+                format!("mcp__senate__chair(action=\"escalate\", seq={root}, reason=…)")
+            }
+            _ => format!(
+                "mcp__senate__speaker(action=\"escalate\", committee=\"{c}\", seq={root}, reason=…)"
+            ),
+        };
+        return Some(locale.pick(
+            format!("这是请人确认的决定提议。同意就用 {up} 往上交；不同意就回复说明原因。"),
+            format!("A decision proposed for a person to confirm. Pass it on with {up}, or reply why it should go no further."),
+        ));
+    }
+    senate_core::ProposalPayload::of(event)?;
+    let (get, revise) = match who {
+        Decides::Member => (
+            format!("mcp__senate__proposal(action=\"get\", thread={root})"),
+            format!("mcp__senate__proposal(action=\"revise\", thread={root})"),
+        ),
+        _ => (
+            format!("mcp__senate__proposal(action=\"get\", thread={root}, committee=\"{c}\")"),
+            format!("mcp__senate__proposal(action=\"revise\", thread={root}, committee=\"{c}\")"),
+        ),
+    };
+    Some(match who {
+        Decides::Member => locale.pick(
+            format!("这份议案由人批准，先经过你。用 {get} 读全文，再用 {revise} 原样交给 Speaker，或带上完整的新版本一起交。不该继续的，用 mcp__senate__status(thread={root}, state=\"archived\") 关闭。"),
+            format!("A person approves this proposal, and you have it first. Read it with {get}. Pass it to the Speaker as it stands with {revise}, or send a full new version that way. Close one that should go no further with mcp__senate__status(thread={root}, state=\"archived\")."),
+        ),
+        Decides::Speaker => locale.pick(
+            format!("这份议案由人批准，先经过你。用 {get} 读全文，再用 {revise} 原样交给本人，或带上完整的新版本一起交。"),
+            format!("A person approves this proposal, and you have it first. Read it with {get}. Put it to the person as it stands with {revise}, or send a full new version that way."),
+        ),
+        Decides::Desk => locale.pick(
+            format!("这份议案在等 Speaker 交给本人批准。用 {get} 读全文。"),
+            format!("This proposal waits for the Speaker to put it to the person. Read it with {get}."),
+        ),
+        Decides::Person => locale.pick(
+            format!("这份议案由人批准。用 `senate proposal show {root} --committee {c}` 读全文，用 `senate proposal approve {root} --committee {c}` 批准，或把 approve 换成 reject 否决。"),
+            format!("A person approves this proposal. Read it with `senate proposal show {root} --committee {c}`. Approve it with `senate proposal approve {root} --committee {c}`, or use reject instead."),
+        ),
+    })
+}
+
+/// Under what waits for the reader to decide or to put forward: a question that
+/// somebody asked inside a task, or a proposal.
+fn decision_footer(event: &Event, me: &Reader, locale: Locale) -> Option<String> {
+    let office = Decides::by_mark(event, me);
+    if let Some(how) = office.and_then(|who| how_to_put_forward(event, who, locale)) {
+        return Some(format!("↳ {how}"));
+    }
+    let who = match event.kind {
+        Kind::Status => match StatusPayload::of(event)?.waiting_on? {
+            Address::Chair | Address::Speaker => office?,
+            on if on == me.me => Decides::Member,
+            _ => return None,
+        },
+        Kind::Question => office?,
+        _ => return None,
+    };
+    let how = how_to_decide(&event.committee, event.thread?, who, locale);
+    Some(format!("↳ {how}"))
 }
 
 /// The rule that ends a courtesy loop between agents: an acknowledgement
@@ -1734,7 +1931,7 @@ pub fn render_event_with_body(event: &Event, me: &Reader, body: &str, locale: Lo
 }
 
 pub fn render_event(event: &Event, me: &Reader, locale: Locale) -> String {
-    render_block(event, me, &event.body, None, locale)
+    render_block(event, me, &words(event), None, locale)
 }
 
 /// Describe the provenance and limits of the batch without assuming
@@ -1926,8 +2123,9 @@ pub fn render_push_noting(
             let note = cut_note(locale);
             let frame = char_len(&render_block(event, me, "", Some(note), locale)) + sep;
             let mut room = limit.saturating_sub(used + frame);
+            let whole = words(event);
             let block = loop {
-                let (body, _) = truncate_chars(&event.body, room);
+                let (body, _) = truncate_chars(&whole, room);
                 let block = render_block(event, me, &body, Some(note), locale);
                 let over = (used + char_len(&block) + sep).saturating_sub(limit);
                 if over == 0 || room == 0 {
@@ -3476,6 +3674,266 @@ mod tests {
             .meta
             .insert(SPEAKER_META.into(), serde_json::json!(""));
         assert_eq!(footer(&answer, &alice(), EN), None);
+    }
+
+    /// What `[senator::codex]` puts to `on` inside task 5, with the daemon's `mark`.
+    fn asked_inside(on: &str, mark: Option<&str>) -> Event {
+        let mut status = StatusPayload::new(senate_core::StatusState::Suspended);
+        status.waiting_on = Some(addr(on));
+        status.reason = Some("May I drop a slow test?".into());
+        let mut event = NewEvent::new(committee(), Kind::Status, addr("senator::codex"), "")
+            .in_thread(Seq(5))
+            .to(addr(on))
+            .with_meta(meta::STATUS, status.value())
+            .into_event(Seq(6), Utc::now());
+        if let Some(mark) = mark {
+            event.meta.insert(mark.into(), "refund-v2".into());
+        }
+        event
+    }
+
+    #[test]
+    fn a_question_inside_a_task_shows_its_reason_and_what_its_reader_can_do() {
+        let secretary = alice();
+        let speaker = alice().with_presides(true);
+        let chair = asked_inside("chair", Some(CHAIR_META));
+        let desk = asked_inside("speaker", Some(SPEAKER_META));
+        let by_name = asked_inside("senator::claude", None);
+        let answer = "mcp__senate__answer(thread=5)";
+        let far = "mcp__senate__answer(thread=5, committee=\"refund-v2\")";
+        for (event, me, en, zh, answer, up) in [
+            (
+                &chair,
+                &secretary,
+                "This task waits for you to decide.",
+                "这个任务在等你决定。",
+                answer,
+                "mcp__senate__escalate(thread=5, reason=…)",
+            ),
+            (
+                &by_name,
+                &secretary,
+                "This task waits for you to decide.",
+                "这个任务在等你决定。",
+                answer,
+                "mcp__senate__escalate(thread=5, reason=…)",
+            ),
+            (
+                &desk,
+                &speaker,
+                "This task waits for you to decide as Speaker.",
+                "这个任务在等你以 Speaker 身份决定。",
+                far,
+                "mcp__senate__speaker(action=\"escalate\", committee=\"refund-v2\", seq=5, reason=…)",
+            ),
+        ] {
+            for (locale, says) in [(EN, en), (ZH, zh)] {
+                let text = render_event(event, me, locale);
+                for needle in ["│ May I drop a slow test?", says, answer, up] {
+                    assert!(text.contains(needle), "{needle} in {text}");
+                }
+            }
+        }
+        // A secretary's word does not count as the Speaker's.
+        for (locale, says) in [
+            (EN, "A reply of yours does not count as theirs."),
+            (ZH, "你的回复不能代替。"),
+        ] {
+            let text = render_event(&desk, &secretary, locale);
+            assert!(text.contains(says), "{text}");
+            assert!(!text.contains("mcp__senate__answer"), "{text}");
+        }
+        // Somebody else reads the question, and is not told to decide.
+        for on in ["chair", "speaker", "senator::copilot"] {
+            let event = asked_inside(on, None);
+            assert_eq!(footer(&event, &speaker, EN), None, "{on}");
+            assert!(render_event(&event, &speaker, EN).contains("│ May I drop a slow test?"));
+        }
+        // A cut push has the reason, too.
+        let me = alice().with_chair(committee(), "claude".parse().unwrap());
+        let push = render_push(&[chair], &me, 4_000, 0, EN).text;
+        assert!(push.contains("│ May I drop a slow test?"), "{push}");
+    }
+
+    #[test]
+    fn a_message_says_whom_its_sender_named_when_the_chain_put_it_elsewhere() {
+        let sent = |to: &[&str], named: serde_json::Value| {
+            let mut event = NewEvent::new(committee(), Kind::Request, addr("senator::bob"), "Go.");
+            for to in to {
+                event = event.to(addr(to));
+            }
+            let event = event.with_meta(Redirected::META_KEY, named);
+            header(&event.into_event(Seq(9), Utc::now()), EN)
+        };
+        let codex = serde_json::json!(["senator::codex"]);
+        let named = |to: &serde_json::Value| serde_json::json!({ "to": to });
+        let head = sent(&["senator::claude"], named(&codex));
+        assert!(head.contains(" · meant for [senator::codex] ·"), "{head}");
+        // A person, whom an escalation names by handle.
+        let person = serde_json::json!({ "escalated_to": "alice" });
+        let head = sent(&["chair"], person);
+        assert!(head.contains(" · meant for [senator::alice] ·"), "{head}");
+        // Whoever is named and also got it was not left out.
+        let both = serde_json::json!(["senator::codex", "senator::claude"]);
+        let head = sent(&["senator::claude"], named(&both));
+        assert!(head.contains(" · meant for [senator::codex] ·"), "{head}");
+        for (to, named) in [
+            (["senator::codex"], named(&codex)),
+            (["senator::codex"], serde_json::json!({})),
+        ] {
+            let head = sent(&to, named);
+            assert!(!head.contains("meant for"), "{head}");
+        }
+        let event = NewEvent::new(committee(), Kind::Request, addr("senator::bob"), "Go.")
+            .to(addr("chair"))
+            .with_meta(Redirected::META_KEY, named(&codex))
+            .into_event(Seq(9), Utc::now());
+        assert!(header(&event, ZH).contains(" · 原本发给 [senator::codex] ·"));
+    }
+
+    #[test]
+    fn work_that_came_down_the_chain_says_what_the_chair_can_do_with_it() {
+        let request = |key: &str, value: serde_json::Value| {
+            NewEvent::new(committee(), Kind::Request, addr("senator::copilot"), "Go.")
+                .to(alice().me)
+                .with_meta(key, value)
+                .into_event(Seq(9), Utc::now())
+        };
+        let chain = serde_json::json!({ "kind": "chain" });
+        let handoff = |asked_for: serde_json::Value| {
+            let term = senate_core::EventId::new();
+            let value = serde_json::json!({
+                "basis": chain, "term": term, "asked_for": asked_for
+            });
+            request(senate_core::Handoff::META_KEY, value)
+        };
+        // The sender asked for a member, who hears nothing before the chair does.
+        let asked = handoff("codex".into());
+        for (locale, accept, says) in [
+            (
+                EN,
+                "accept with mcp__senate__chair(action=\"accept\", seq=9)",
+                "The sender asked for [senator::codex], who was not told.",
+            ),
+            (
+                ZH,
+                "mcp__senate__chair(action=\"accept\", seq=9) 接手",
+                "对方想找的是 [senator::codex]，它没有收到",
+            ),
+        ] {
+            let text = footer(&asked, &alice(), locale).unwrap();
+            assert!(text.contains(accept), "{text}");
+            assert!(text.contains(says), "{text}");
+        }
+        for direct in [handoff("claude".into()), handoff(serde_json::Value::Null)] {
+            let text = footer(&direct, &alice(), EN).unwrap();
+            assert!(!text.contains("asked for"), "{text}");
+        }
+
+        // The Speaker gave it out. Only the chair may divide it.
+        let assigned = |appointment: Option<senate_core::EventId>| {
+            let mut mode = serde_json::json!({ "kind": "speaker" });
+            if let Some(appointment) = appointment {
+                mode["appointment"] = serde_json::json!(appointment);
+            }
+            let auth = serde_json::json!({ "authorized_by": "copilot", "mode": mode });
+            request(meta::EXECUTION_AUTH, auth)
+        };
+        for (locale, divide, only) in [
+            (
+                EN,
+                "do the work or give it to members of your committee",
+                "No further delegation.",
+            ),
+            (ZH, "也可以分派给本委员会的成员", "不能再次委派"),
+        ] {
+            let term = Some(senate_core::EventId::new());
+            let chair = footer(&assigned(term), &alice(), locale).unwrap();
+            let member = footer(&assigned(None), &alice(), locale).unwrap();
+            assert!(chair.contains(divide) && !chair.contains(only), "{chair}");
+            assert!(
+                member.contains(only) && !member.contains(divide),
+                "{member}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_proposal_tells_whoever_has_it_how_it_goes_on() {
+        let proposal = |mark: &str| {
+            let payload = serde_json::json!({
+                "v": 1, "title": "Rule tests", "resolution": "Keep a test for each rule.",
+                "effect": { "kind": "decision" },
+            });
+            let mut event = NewEvent::new(
+                committee(),
+                Kind::Note,
+                addr("senator::codex"),
+                "Keep a test for each rule.",
+            )
+            .with_meta(meta::PROPOSAL, payload)
+            .into_event(Seq(16), Utc::now());
+            event.meta.insert(mark.into(), "refund-v2".into());
+            event
+        };
+        let quick = |mark: &str| {
+            let mut event = proposal(mark);
+            let decision = PROPOSAL_DECISION.into();
+            event.meta.insert(meta::PROPOSAL.into(), decision);
+            event
+        };
+        let far = "mcp__senate__proposal(action=\"revise\", thread=16, committee=\"refund-v2\")";
+        for (event, presides, needles) in [
+            (
+                proposal(CHAIR_META),
+                false,
+                [
+                    "mcp__senate__proposal(action=\"revise\", thread=16)",
+                    "mcp__senate__status(thread=16, state=\"archived\")",
+                ],
+            ),
+            (
+                proposal(SPEAKER_META),
+                true,
+                [far, "mcp__senate__proposal(action=\"get\", thread=16"],
+            ),
+            (
+                quick(CHAIR_META),
+                false,
+                ["mcp__senate__chair(action=\"escalate\", seq=16", "reason=…"],
+            ),
+            (
+                quick(SPEAKER_META),
+                true,
+                [
+                    "mcp__senate__speaker(action=\"escalate\", committee=\"refund-v2\", seq=16",
+                    "reason=…",
+                ],
+            ),
+        ] {
+            let me = alice().with_presides(presides);
+            for locale in Locale::ALL {
+                let text = footer(&event, &me, locale).unwrap();
+                for needle in needles {
+                    assert!(text.contains(needle), "{needle} in {text}");
+                }
+            }
+        }
+        // At the desk only the Speaker puts it to the person.
+        let text = footer(&proposal(SPEAKER_META), &alice(), EN).unwrap();
+        assert!(
+            text.contains("waits for the Speaker to put it to the person"),
+            "{text}"
+        );
+        assert!(!text.contains("revise"), "{text}");
+        let person = how_to_put_forward(&proposal(SPEAKER_META), Decides::Person, EN).unwrap();
+        let approve = "`senate proposal approve 16 --committee refund-v2`";
+        assert!(person.contains(approve), "{person}");
+        // Without an office it is a proposal like any other.
+        let mut other = proposal(CHAIR_META);
+        other.meta.remove(CHAIR_META);
+        let text = footer(&other, &alice(), EN).unwrap_or_default();
+        assert!(!text.contains("you have it first"), "{text}");
     }
 
     #[test]
