@@ -1669,6 +1669,20 @@ impl Front {
             } => (session, committee, *seq, note, false),
             _ => return self.dispatch(request).await,
         };
+        // Refused before the person is asked, and not after they confirmed.
+        match self.hub_decides().await {
+            Ok(false) => {}
+            Ok(true) => {
+                return Reply::err(IpcError::new(
+                    codes::NOT_A_PERSON,
+                    self.primary().locale.pick(
+                        "命令链开启时，计算节点上的 agent 不能请本人确认这项授权。请本人在议长台上决定。",
+                        "While the command chain is on, an agent on a compute node cannot ask the person to confirm this authorization. The person decides it at the Speaker's desk.",
+                    ),
+                ));
+            }
+            Err(error) => return Reply::err(error),
+        }
         let (seat, secretary) = match self.presiding(session).await {
             Ok(found) => found,
             Err(error) => return Reply::err(error),
@@ -3774,6 +3788,51 @@ mod tests {
             server.admin().unwrap().set_command_chain(chain).await?;
             assert!(!asked(&hub).await);
             assert_eq!(asked(&node).await, chain);
+        }
+        server.shutdown().await?;
+        Ok(())
+    }
+
+    /// The control plane would not take the person's confirmation for an agent of
+    /// a compute node, so they are not asked for it.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_agent_at_a_node_is_refused_before_the_person_is_asked() -> anyhow::Result<()> {
+        use super::super::appointed_tests::{enable, paired, project, rig};
+
+        let dir = crate::testenv::short_tempdir()?;
+        let (server, front) = rig(dir.path(), Arc::default()).await;
+        enable(&front).await;
+        let hub = Arc::new(front);
+        let (node, _stop) = paired(&server, hub, dir.path()).await?;
+        let grant = Request::Authorize {
+            session: SessionSelector {
+                session_id: Some("desk".into()),
+                claude_pid: None,
+            },
+            committee: project(),
+            seq: Seq(1),
+            note: None,
+        };
+        assert!(person_confirmed_for_agent(&grant));
+        let mut reader = tokio::io::BufReader::new(tokio::io::empty());
+        let (_running, shutdown) = watch::channel(false);
+        for chain in [false, true] {
+            server.admin().unwrap().set_command_chain(chain).await?;
+            let agent = PresencePeer {
+                operator: None,
+                session: Some(std::process::id()),
+                signed_app: false,
+                remote_operator: false,
+            };
+            let request = grant.clone();
+            let reply = node
+                .agent_initiated_dispatch(agent, true, request, &mut reader, shutdown.clone())
+                .await;
+            let refused = reply.error.unwrap().message;
+            // While it is off, the session is looked up first. There is none.
+            let at_once = refused.contains("an agent on a compute node cannot ask");
+            assert_eq!(at_once, chain, "{refused}");
         }
         server.shutdown().await?;
         Ok(())
