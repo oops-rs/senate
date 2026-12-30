@@ -1650,7 +1650,6 @@ impl Shared {
                     .await?;
                 Some(
                     host::codex_backend::Unpublished::start(
-                        &self.config,
                         self.scope_fixture,
                         &paths,
                         &id,
@@ -1932,7 +1931,6 @@ impl Shared {
                 cwd,
                 &launch,
                 |command| {
-                    self.config.remove_webhook_secrets(command);
                     if let Some(gh_config) = &confined {
                         super::order_runner::scrub_outbound_credentials(command, gh_config);
                     }

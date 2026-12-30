@@ -11,7 +11,6 @@ mod joint;
 mod orders;
 mod roles;
 mod secretary_work;
-mod triggers;
 pub(crate) mod worker;
 
 use std::sync::Arc;
@@ -71,17 +70,7 @@ impl std::ops::Deref for AppState {
 
 pub(crate) fn router(state: AppState) -> Router {
     let epoch = state.epoch_header.clone();
-    let mut routes = Router::new();
-    if state.ops.has_hooks() {
-        routes = routes.route(
-            "/v1/webhooks/{name}",
-            post(triggers::webhook).layer(axum::extract::DefaultBodyLimit::max(
-                sins::trigger::BODY_LIMIT,
-            )),
-        );
-    }
-    routes
-        .route(sins::trigger::ADMIN_PATH, post(triggers::admin))
+    Router::new()
         .route("/healthz", get(|| async { "ok" }))
         .route(sins::worker::ADMIN_PATH, post(worker::admin))
         .merge(worker::routes(state.bound))

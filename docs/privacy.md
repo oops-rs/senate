@@ -147,7 +147,6 @@ no sleeping agents and never triggers delivery or task acceptance.
 | Speaker work runner | git remote, `gh` (GitHub API), your model gateway | A work order runs | Off |
 | `/senate handoff` checkpoint push | your repository's `origin` | An agent calls `checkpoint` with `push=true` | Only when asked |
 | Remote machines | the paired machine | `[remote] experimental = true` and pairing | Off |
-| Incoming webhooks | (inbound only) | `[[webhooks]]` configured | Off |
 | Help → Documentation | `senate.elata.ai` | You click it (opens your browser) | Manual only |
 
 Nothing else: no license server, no notarization callback, no "phone home" from the CLI or daemon.
@@ -244,10 +243,6 @@ committee log. See [worker limits](setup.md#committee-worker-limits).
 - **Password display** — Only an interactive terminal outside a hosted session can receive a new password. This keeps it out of agent transcripts and model requests. Supplying a password to join uses hidden terminal input or one line on stdin. Do not put it in a chat, command argument or shell history.
 - **Local storage** — macOS defaults to Keychain. `senate setup remote key-store file` moves keys to unencrypted private files accessible to processes running as your user. Use `keychain` to move back. Keep these files out of shared backups. Device changes and connection metadata stay in the local profile and audit logs.
 - **Turn off** — Run `senate setup remote disable`. See [Remote Machines](remote-machines.md).
-
-### Incoming webhooks
-
-`[[webhooks]]` only adds a route (`POST /v1/webhooks/{name}`) to a Senate you host; Senate sends nothing out. See [Setup — Schedules and incoming webhooks](setup.md#schedules-and-incoming-webhooks).
 
 ## What stays local
 

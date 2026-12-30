@@ -1015,8 +1015,8 @@ the HTTP stack (`axum`, `hyper`, `tower`, `reqwest`, `flate2`,
 of them, and `ServerBuilder::start_embedded` is its only way to start. That
 path is also present with the feature. It runs the startup that
 `ServerBuilder::start` runs: the engine lease, the roster and the Speaker's
-office, the writers, alias migration, triage catch-up, triggers, standing
-orders and the watchdog. It binds nothing. Shutting it down, or dropping
+office, the writers, alias migration, triage catch-up, standing orders and
+the watchdog. It binds nothing. Shutting it down, or dropping
 it, first marks it stopped. A client kept after that point is refused
 (`503`, code `internal`) before its bearer is checked. An open subscription
 ends before its next frame. A call already under way starts no further

@@ -445,7 +445,6 @@ pub(super) fn refusal(request: &Request) -> Option<IpcError> {
         | Request::SetCard { .. }
         | Request::RemoteControl { .. }
         | Request::ObserveAdmin { .. }
-        | Request::Schedule { .. }
         | Request::DeskWorker { .. }
         | Request::VerifyHostOperator
         | Request::UpdateStatus

@@ -421,72 +421,30 @@ cargo test -p senate --test suite -- --exact hosted::a_finished_test_leaves_no_h
 
 The filter matches any part of a name, so `cli::` also runs `desk_cli::`. `crates/senate/tests/upgrade.rs` is a binary of its own (`--test upgrade`), because it sets an environment variable for its whole process.
 
-## Schedules and incoming webhooks
+## Scheduled work and deliveries from outside
 
-An administrator can add the following top-level tables to a server’s
-`senated.toml` or to a machine’s `senate.toml` when it hosts a Senate with
-`[local]`. On a machine connected only to a remote Senate, configure the
-triggers on the hosting server. The daemon reads the definitions at startup.
-Use `senate setup doctor` on the machine or `senated doctor --config senated.toml`
-on the server to check the configuration and the availability of enabled webhook
-secrets in the environment of the diagnostic process.
+A standing order runs on a cron schedule, on what another system delivers, or
+on both. Propose one with `senate order propose` or in the app. It takes
+effect once the person approves it.
 
-```toml
-[[schedules]]
-name = "nightly-deps"
-cron = "15 2 * * 1-5"
-timezone = "Asia/Taipei"
-committee = "dependencies"
-prompt = "Review the dependency update report."
-dedupe_window_secs = 300
-
-[[webhooks]]
-name = "ci"
-secret_env = "SENATE_CI_WEBHOOK_SECRET"
-signature_header = "X-Hub-Signature-256"
-events = ["workflow_run"]
-committee = "dependencies"
-to = "chair"
-kind = "note"
-template = "{{repo}} · {{event}} · {{title}} · {{url}}"
+```sh
+senate order propose nightly-deps --committee dependencies \
+    --title 'Nightly dependency review' \
+    --prompt 'Review the dependency update report.' \
+    --advisory --cron '15 2 * * 1-5' --tz Asia/Taipei
 ```
 
-Names are unique across both tables and accept 1–64 ASCII letters, digits,
-hyphens or underscores. Both tables default to `enabled = true`, `to = "chair"`
-and `kind = "request"`. Other recipients are `speaker` and `senator::<name>`
-(including committee aliases). Other kinds are `question` and `note`.
+With `--intake immediate` or `--intake on-schedule` an order takes deliveries.
+Issue a token for the system that delivers with `senate order token issue`. Its
+requests are described in the [intake protocol](intake-protocol.md). A service
+that can only send webhooks in a format of its own needs a small relay.
 
-Cron uses five fields in minute, hour, day of month, month and day of week
-order. It supports lists, ranges, steps, three-letter month and weekday names,
-and either 0 or 7 for Sunday. When both day fields are restricted, either can
-match. The default timezone is UTC. An IANA timezone follows local wall time,
-skipping nonexistent minutes and firing at both occurrences of a repeated
-minute. The daemon records its next due time in the log registry. On restart it
-delivers one outstanding occurrence and resumes the calendar. A missed append
-is retried with the same event ID. The optional schedule cooldown applies to
-both manual and automatic fires.
-
-Webhooks receive JSON with `POST /v1/webhooks/{name}`. Sign the exact request
-bytes with HMAC-SHA256 and send `sha256=<hex>` in `X-Hub-Signature-256` or
-`X-Senate-Signature-256`. GitLab token mode uses `X-Gitlab-Token`. Set
-`signature_header` to pin a header for the route. Custom header names use
-the HMAC format. Set exactly one of `secret_env` and `secret_file`. File paths
-may be absolute or relative to the configuration file. Terminate TLS at the
-server’s reverse proxy for network deliveries.
-
-The body limit is 256 KiB. Missing or invalid credentials return HTTP 401 and
-an oversized body returns 413. An optional event allowlist matches
-`X-GitHub-Event`, `X-Gitlab-Event`, `X-Senate-Event` or the JSON string
-`event`, `event_type` or `object_kind`. A filtered delivery returns success
-without posting. Within 24 hours, a repeated delivery ID or identical raw body
-on the same route and committee returns `duplicate`. Providers can send
-`X-GitHub-Delivery`, `X-Senate-Delivery` or `X-Gitlab-Event-UUID`.
-The receipt and message are stored together in the event log.
-
-Templates accept `{{event}}`, `{{repo}}`, `{{title}}`, `{{url}}`, `{{ref}}`,
-`{{actor}}`, `{{summary}}` and `{{raw}}`. Summary falls back to a bounded
-JSON excerpt. Payload strings are inserted once as text. Rendered messages are capped at 16 KiB. Only the administrator’s
-configuration selects the destination, message kind and template.
+Earlier versions had `[[schedules]]` and `[[webhooks]]` in `senate.toml` and
+`senated.toml`. This version has neither, and does not start while a file still
+has one of these tables: what it did would stop without a word. Propose a
+standing order for each, then take the tables out. If a webhook read its
+secret from the environment (`secret_env`), take the variable out of the
+service's environment too: the agents the daemon starts now inherit it.
 
 ### Managed senators
 

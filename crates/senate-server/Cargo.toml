@@ -48,8 +48,6 @@ tracing = { workspace = true }
 [dev-dependencies]
 sins = { workspace = true, features = ["fixture"] }
 senate-log = { workspace = true }
-hex.workspace = true
-ring.workspace = true
 rusqlite.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "net", "sync", "test-util", "time"] }
 tempfile = { workspace = true }
@@ -220,10 +218,6 @@ required-features = ["http"]
 
 [[test]]
 name = "supervision"
-required-features = ["http"]
-
-[[test]]
-name = "triggers"
 required-features = ["http"]
 
 [[test]]

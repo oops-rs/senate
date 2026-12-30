@@ -44,9 +44,6 @@ pub async fn checks_with_model(path: &Path, probe_model: bool) -> Vec<Check> {
             format!("{} is valid", path.display()),
         ),
     )];
-    if let Err(message) = config.server.triggers.check_secrets(l) {
-        checks.push(Check::fail("triggers", message, None::<String>));
-    }
     checks.push(database_check(&config.server.database_url, l).await);
     let running = health(&config.server.listen).await;
     checks.push(match &running {

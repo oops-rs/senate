@@ -43,8 +43,7 @@ pub struct ServerConfig {
     pub extra: toml::Table,
 }
 
-// Keep the legacy flat schedules and webhooks keys. Collect unknown sections
-// only after both the kernel and trigger fields have been consumed.
+// `[triggers]` belongs to an extension: the kernel must not take it for its own.
 #[derive(Deserialize)]
 struct FileConfig {
     listen: String,
@@ -55,8 +54,6 @@ struct FileConfig {
     #[serde(flatten)]
     runtime: RuntimeConfig,
     #[serde(flatten)]
-    sources: sins::trigger::Config,
-    #[serde(flatten)]
     extra: toml::Table,
 }
 
@@ -65,7 +62,6 @@ impl From<FileConfig> for ServerConfig {
         if let Some(ext) = file.extension {
             file.extra.insert("triggers".into(), ext);
         }
-        file.runtime.triggers = file.sources;
         Self {
             runtime: file.runtime,
             listen: file.listen,
@@ -120,27 +116,15 @@ impl ServerConfig {
             path: path.to_path_buf(),
             source,
         })?;
-        let mut config = Self::from_toml_str(&text)?;
-        config.triggers.resolve_secret_files(path);
-        Ok(config)
+        Self::from_toml_str(&text)
     }
 
     /// Parse and validate config text.
     pub fn from_toml_str(text: &str) -> Result<Self, ConfigError> {
-        let config: Self = toml::from_str(text).map_err(|error: toml::de::Error| {
-            // TOML errors retain the entire input for Debug and quote a
-            // source line in Display. Keep the location and reason only.
-            let line = error
-                .span()
-                .and_then(|span| text.get(..span.start))
-                .map(|prefix| prefix.bytes().filter(|&b| b == b'\n').count() + 1);
-            let reason = redact_url(error.message());
-            let message = match line {
-                Some(line) => format!("line {line}: {reason}"),
-                None => reason,
-            };
-            ConfigError::Parse(serde::de::Error::custom(message))
-        })?;
+        let config: Self = parse(text)?;
+        parse::<senate_core::FormerTriggers>(text)?
+            .check(config.locale)
+            .map_err(ConfigError::Invalid)?;
         config.validate()?;
         Ok(config)
     }
@@ -149,6 +133,23 @@ impl ServerConfig {
     pub fn new(roster: RosterConfig, tokens: Vec<TokenConfig>) -> Self {
         RuntimeConfig::new(roster, tokens).into()
     }
+}
+
+/// TOML errors retain the entire input for Debug and quote a source line in
+/// Display. Keep the location and reason only.
+fn parse<T: serde::de::DeserializeOwned>(text: &str) -> Result<T, ConfigError> {
+    toml::from_str(text).map_err(|error: toml::de::Error| {
+        let line = error
+            .span()
+            .and_then(|span| text.get(..span.start))
+            .map(|prefix| prefix.bytes().filter(|&b| b == b'\n').count() + 1);
+        let reason = redact_url(error.message());
+        let message = match line {
+            Some(line) => format!("line {line}: {reason}"),
+            None => reason,
+        };
+        ConfigError::Parse(serde::de::Error::custom(message))
+    })
 }
 
 /// Listener-free builder used when HTTP support is disabled.
@@ -409,8 +410,6 @@ mod tests {
             r#"
             listen = "127.0.0.1:0"
             database_url = "memory:"
-            schedules = []
-            webhooks = []
             [[roster.principals]]
             handle = "alice"
             [[tokens]]
@@ -424,6 +423,25 @@ mod tests {
         assert_eq!(config.extra.len(), 1);
         assert_eq!(config.extra["triggers"]["x"].as_integer(), Some(1));
         assert!(!format!("{config:?}").contains("example-token"));
+    }
+
+    #[test]
+    fn a_schedule_or_webhook_that_is_still_configured_is_refused() {
+        for table in ["schedules", "webhooks"] {
+            let text = format!(
+                "listen = \"127.0.0.1:0\"\ndatabase_url = \"memory:\"\n[[{table}]]\nname = \"ci\"\nenabled = false\n"
+            );
+            let refused = ServerConfig::from_toml_str(&text).unwrap_err().to_string();
+            assert!(refused.contains("senate order propose"), "{refused}");
+        }
+        let empty =
+            "schedules = []\nwebhooks = []\nlisten = \"127.0.0.1:0\"\ndatabase_url = \"memory:\"\n";
+        assert!(ServerConfig::from_toml_str(empty).is_ok());
+
+        // Not even a file that cannot be read as either shows its secrets.
+        let wrong = "schedules = 1\nlisten = \"127.0.0.1:0\"\ndatabase_url = \"memory:\"\n[[tokens]]\ntoken = \"example-token\"\nperson = \"alice\"\n[[roster.principals]]\nhandle = \"alice\"\n";
+        let refused = ServerConfig::from_toml_str(wrong).unwrap_err();
+        assert!(!format!("{refused} {refused:?}").contains("example-token"));
     }
 
     #[test]

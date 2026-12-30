@@ -47,8 +47,6 @@ mod node_cli;
 #[cfg(unix)]
 #[path = "cli_scene.rs"]
 mod cli_scene;
-#[path = "cli_schedule.rs"]
-mod cli_schedule;
 #[path = "cli_seat.rs"]
 mod cli_seat;
 #[path = "cli_secretary.rs"]
@@ -190,8 +188,6 @@ enum Cmd {
         #[arg(long, help = cli_help::locale().pick("输出 JSON。", "Print JSON."))]
         json: bool,
     },
-    #[command(about = cli_help::locale().pick("查看或运行配置的计划和 webhook。", "Inspect or run configured schedules and webhooks."))]
-    Schedule(cli_schedule::ScheduleArgs),
     #[command(about = cli_help::locale().pick("按委员会查看托管终端。", "Watch hosted terminals by committee."))]
     Watch(WatchArgs),
     #[command(about = cli_help::locale().pick("向默认秘书提问并等待答复。", "Ask the default secretary and wait for an answer."))]
@@ -1045,7 +1041,6 @@ fn run(command: Cmd, output: Output) -> anyhow::Result<()> {
         Cmd::Personal { action } => cli_personal::run(action),
         Cmd::Batch { action } => cli_batch::run(action),
         Cmd::Seat { action } => cli_seat::run(action),
-        Cmd::Schedule(args) => cli_schedule::run(args),
         Cmd::Update(args) => cli_update::run(args, cli_locale()),
         Cmd::Setup {
             command: Some(command),

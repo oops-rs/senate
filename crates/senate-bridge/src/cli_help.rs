@@ -51,11 +51,7 @@ const GROUPS: &[(&str, &str, &[&str])] = &[
         "Governance",
         &["brief", "proposal", "agenda", "order"],
     ),
-    (
-        "本机管理",
-        "Machine",
-        &["setup", "machines", "schedule", "update"],
-    ),
+    ("本机管理", "Machine", &["setup", "machines", "update"]),
 ];
 
 const FOOTER: &str = "\

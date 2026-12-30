@@ -303,8 +303,8 @@ General (connection, language, committees, `senate watch`), Sessions
 profiles), Governance (in-person confirmation, the
 Speaker's desk) and Advanced (risky switches, this Mac's own Senate, and the
 file as text). The core (`config_edit.rs`) checks a save the way the daemon
-reads the file, writes only the keys that changed (comments, seats and
-triggers stay), writes it whole with mode 0600, and refuses a save against a
+reads the file, writes only the keys that changed (comments and seats
+stay), writes it whole with mode 0600, and refuses a save against a
 file that changed meanwhile; a change the daemon reads only at start offers
 Restart Now when Senate.app manages the service.
 

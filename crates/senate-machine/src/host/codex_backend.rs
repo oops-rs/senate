@@ -93,7 +93,6 @@ fn bind_backend_home(cmd: &mut Command, paths: &Paths) {
 
 impl Unpublished {
     pub(crate) async fn start(
-        config: &crate::BridgeConfig,
         fixture: bool,
         paths: &Paths,
         id: &EventId,
@@ -116,7 +115,6 @@ impl Unpublished {
         let mut launcher = crate::linux_scope::command(bridge, id);
         #[cfg(not(target_os = "linux"))]
         let mut launcher = background_command(bridge);
-        config.remove_webhook_secrets(&mut launcher);
         bind_backend_home(&mut launcher, paths);
         if fixture {
             launcher

@@ -205,8 +205,6 @@ pub struct BridgeConfig {
     /// `[chair]`: what a committee's chair is shown of its own ledger.
     #[serde(default, skip_serializing_if = "ChairConfig::is_empty")]
     pub chair: ChairConfig,
-    #[serde(flatten)]
-    pub triggers: senate_core::trigger::Config,
     /// Base URL of the Senate server, e.g. `https://senate.example.com`.
     /// Empty in a file for a machine used alone: `senated --machine` fills
     /// it in for the Senate it hosts.
@@ -1504,19 +1502,6 @@ pub enum ConfigError {
 }
 
 impl BridgeConfig {
-    /// Webhook credentials authenticate external messages. Hosted runtimes
-    /// and their child processes have no use for the daemon's signing keys.
-    pub(crate) fn remove_webhook_secrets(&self, child: &mut tokio::process::Command) {
-        for name in self
-            .triggers
-            .webhooks
-            .iter()
-            .filter_map(|w| w.secret_env.as_ref())
-        {
-            child.env_remove(name);
-        }
-    }
-
     /// A configuration with every optional key at its default.
     pub fn new(server_url: &str, token: &str, person: Name) -> Self {
         Self {
@@ -1550,7 +1535,6 @@ impl BridgeConfig {
             hooks: HooksConfig::default(),
             managed: Default::default(),
             a2a_secretaries: Vec::new(),
-            triggers: Default::default(),
             profiles: BTreeMap::new(),
             uplink: None,
         }
@@ -1639,9 +1623,9 @@ impl BridgeConfig {
                 path: path.to_owned(),
                 message,
             })?;
-        config
-            .triggers
-            .validate(config.locale)
+        toml::from_str::<senate_core::FormerTriggers>(text)
+            .map_err(|e| e.to_string())
+            .and_then(|former| former.check(config.locale))
             .map_err(|message| ConfigError::Invalid {
                 path: path.to_owned(),
                 message,

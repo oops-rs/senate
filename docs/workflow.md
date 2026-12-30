@@ -696,27 +696,21 @@ The convener can close with outstanding concerns or missing responses. The recor
 
 MCP follows the same workflow with the one `conference` tool: `conference(action="convene")` (`topic`, `seats`, `idempotency_key`, optional `origin`, `sla_secs` or `deadline`), `action="rsvp"`, `action="post"`, `action="signoff"` (`id`, `stance`, optional `note` and `target`), `action="read"`, `action="escalate_overdue"`, and `action="adjourn"` (`id`, `summary`, `record_decision` and optional `decision_summary`).
 
-## Inspecting and testing triggers
+## Standing orders
 
-`senate schedule list` shows the configured schedules and webhook endpoints
-visible to your roster identity, their destinations, and last/next run status.
-Dates are printed with UTC offsets. A webhook has no scheduled next run.
+`senate order list` shows a committee's standing orders and how each is
+running. `senate order show` prints one whole: its prompt, its schedule, the
+deliveries that wait and recent rejections. See
+[setup](setup.md#scheduled-work-and-deliveries-from-outside) for how to
+propose one.
 
 ```sh
-senate schedule list
-senate schedule test-webhook ci --payload ./build.json
-senate schedule test-webhook ci --payload - < build.json
-senate schedule run nightly-deps
-senate schedule test-webhook ci --payload ./build.json --send
+senate order list
+senate order show nightly-deps
+senate order run nightly-deps
+senate order pause nightly-deps
 ```
 
-The preview reads the machine’s configuration and renders locally, including
-when the daemon is offline. For a fixture that exercises an event allowlist,
-include the event name in a JSON `event` field. The two manual send commands
-use the machine-hosted Senate’s private operator IPC. A standalone server
-accepts its scheduled fires and signed webhook deliveries. Define and change
-triggers in the hosting configuration described in [setup](setup.md#schedules-and-incoming-webhooks).
-
-The committee log identifies these messages as `trigger::<name>` and records
-the trigger type, name and delivery ID. Webhook fields may contain text from
-outside the team. The bridge fences this input when delivering it to an agent.
+The committee log records what an order sends as `trigger::<name>`. A delivery
+may contain text from outside the team. The bridge fences this input when
+delivering it to an agent.

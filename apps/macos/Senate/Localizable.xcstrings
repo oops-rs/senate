@@ -17068,13 +17068,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Every setting, including seats and triggers. Checked before it is saved."
+            "value": "Every setting, including seats. Checked before it is saved."
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "包含所有设置，包括席位和触发器。保存前会检查。"
+            "value": "包含所有设置，包括席位。保存前会检查。"
           }
         }
       }

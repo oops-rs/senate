@@ -262,8 +262,8 @@ fn with_context(context: Option<&str>, text: &str) -> String {
 }
 
 /// Collect secret variable names from the active machine configuration
-/// (webhook `secret_env`, managed `a2a_senators` `token_env`, and
-/// `a2a_secretaries` `env:VAR` header references).
+/// (managed `a2a_senators` `token_env`, and `a2a_secretaries` `env:VAR`
+/// header references).
 pub(crate) fn configured_secret_envs(paths: &Paths) -> anyhow::Result<BTreeSet<String>> {
     let mut secrets = BTreeSet::new();
     let config_path = paths.config();
@@ -285,14 +285,6 @@ pub(crate) fn configured_secret_envs(paths: &Paths) -> anyhow::Result<BTreeSet<S
             "cannot determine private environment variables from the machine configuration"
         ),
     };
-    for secret in cfg
-        .triggers
-        .webhooks
-        .iter()
-        .filter_map(|w| w.secret_env.as_ref())
-    {
-        secrets.insert(secret.clone());
-    }
     for secret in cfg
         .managed
         .a2a_senators
@@ -1342,13 +1334,6 @@ server_url = "http://127.0.0.1:1"
 token = "tok"
 person = "alice"
 
-[[webhooks]]
-name = "gh"
-committee = "ops"
-to = "chair"
-template = "push"
-secret_env = "WEBHOOK_HMAC_SECRET"
-
 [[a2a_senators]]
 name = "remote-bot"
 committee = "ops"
@@ -1360,7 +1345,6 @@ token_env = "A2A_BEARER_SECRET"
         assert!(crate::BridgeConfig::load_unchecked(&paths.senate_toml()).is_ok());
 
         let secrets = configured_secret_envs(&paths).unwrap();
-        assert!(secrets.contains("WEBHOOK_HMAC_SECRET"));
         assert!(secrets.contains("A2A_BEARER_SECRET"));
 
         let legacy = paths.home().join("bridge.toml");
@@ -1389,8 +1373,7 @@ token_env = "A2A_BEARER_SECRET"
                 ("SENATE_HOME", "/tmp/senate"),
                 ("senate_agent", "chair"),
                 ("SENATED_CONFIG", "/etc/senated.toml"),
-                ("WEBHOOK_HMAC_SECRET", "top-secret-1"),
-                ("A2A_BEARER_SECRET", "top-secret-2"),
+                ("A2A_BEARER_SECRET", "top-secret"),
                 ("CLAUDECODE", "1"),
                 ("CLAUDE_CODE_ENTRYPOINT", "cli"),
                 ("CLAUDE_CODE_SESSION_ID", "abc"),

@@ -286,7 +286,7 @@ impl Machine {
 
     async fn start_full(
         paths: Paths,
-        mut config: BridgeConfig,
+        config: BridgeConfig,
         hosted: Hosted,
         timing: Timing,
         desktop: Option<senate_machine::notify::Desktop>,
@@ -302,7 +302,6 @@ impl Machine {
             .managed
             .validate_machine(&config.person)
             .map_err(MachineError::Invalid)?;
-        config.triggers.resolve_secret_files(&paths.config());
         hosted.validate(&config).map_err(MachineError::Invalid)?;
         // Before anything is hosted or spawned: a socket path that cannot
         // bind would otherwise fail inside the supervised developer-machine
@@ -395,11 +394,6 @@ impl Machine {
                 poll: uplink::POLL.min(timing.sweep),
                 locale,
             });
-        if plans.is_empty()
-            && (!config.triggers.schedules.is_empty() || !config.triggers.webhooks.is_empty())
-        {
-            return Err(MachineError::Invalid(locale.pick("请在托管委员会的服务器或本机 [local] 上配置触发器", "Configure triggers on the hosting server or enable [local] on this machine").into()));
-        }
         if plans.is_empty() {
             bridge.validate().map_err(MachineError::Invalid)?;
         }
@@ -588,11 +582,6 @@ impl Machine {
             .map_err(MachineError::Invalid)?;
         node.validate(&hosted, &config)
             .map_err(MachineError::Invalid)?;
-        if !config.triggers.schedules.is_empty() || !config.triggers.webhooks.is_empty() {
-            return Err(MachineError::Invalid(
-                "a compute node runs no triggers: configure them on the control plane".into(),
-            ));
-        }
         paths
             .check_socket(config.locale)
             .map_err(|e| MachineError::Invalid(e.to_string()))?;
@@ -1054,7 +1043,6 @@ fn senate_config(plan: &Plan, machine: &BridgeConfig) -> Result<SenatedConfig, M
             )]
         },
     );
-    server.triggers = machine.triggers.clone();
     server.name = Some(plan.name.clone());
     server.parent = plan.parent.clone();
     server.listen = plan.listen.to_string();

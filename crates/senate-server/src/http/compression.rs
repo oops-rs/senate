@@ -9,8 +9,7 @@
 //! Requests: a `Content-Encoding: gzip` body is decoded before the handler
 //! sees it, read under [`MAX_COMPRESSED_REQUEST_BYTES`] and expanded under
 //! [`MAX_DECOMPRESSED_REQUEST_BYTES`], so a decompression bomb costs at most
-//! that much. Webhook bodies are left as they came: their HMAC signs the
-//! bytes on the wire.
+//! that much.
 
 use std::io::{Read as _, Write as _};
 
@@ -37,8 +36,6 @@ pub(crate) const MAX_COMPRESSED_REQUEST_BYTES: usize = 4 * 1024 * 1024;
 pub(crate) const MAX_DECOMPRESSED_REQUEST_BYTES: usize = 2 * 1024 * 1024;
 /// Compressed off the async workers above this size.
 const INLINE_GZIP_BYTES: usize = 1024 * 1024;
-/// Signed over the raw wire bytes: never decoded here.
-const WEBHOOKS_PREFIX: &str = "/v1/webhooks/";
 
 /// The middleware: decode the request, run the handler, encode the response.
 pub(crate) async fn gzip(request: Request, next: Next) -> Response {
@@ -259,9 +256,7 @@ fn too_large(message: String) -> ApiFailure {
 }
 
 async fn gunzip_request(request: Request) -> Result<Request, ApiFailure> {
-    if request.uri().path().starts_with(WEBHOOKS_PREFIX)
-        || request_coding(request.headers())? == Coding::Identity
-    {
+    if request_coding(request.headers())? == Coding::Identity {
         return Ok(request);
     }
     let declared = request

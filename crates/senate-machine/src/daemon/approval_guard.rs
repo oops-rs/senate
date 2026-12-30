@@ -337,10 +337,6 @@ pub(crate) fn request_effect(request: &Request) -> RequestEffect {
         | Request::Approve { .. }
         | Request::ApproveSession { .. } => Presence,
 
-        Request::Schedule {
-            command: senate_core::trigger::Admin::List,
-        } => SessionOrRead,
-        Request::Schedule { .. } => Operator,
         Request::DeskWorker { command } => match command {
             senate_core::worker::Admin::Issue { .. }
             | senate_core::worker::Admin::Rotate { .. } => Presence,
@@ -639,7 +635,6 @@ pub(crate) fn refused_behind_ssh(request: &Request) -> bool {
         | Request::SetCommitteeSeatPolicy { .. }
         | Request::SetCard { .. }
         | Request::ObserveAdmin { .. }
-        | Request::Schedule { .. }
         | Request::DeskWorker { .. }
         | Request::ThreadMutate {
             operation: senate_core::api::ThreadOperation::RevokeDelegation,
@@ -673,7 +668,6 @@ fn routine_operator_action(request: &Request) -> bool {
         request,
         Request::VerifyHostOperator
             | Request::ObserveAdmin { .. }
-            | Request::Schedule { .. }
             | Request::DeskWorker { .. }
             | Request::SetCard { .. }
             | Request::SessionForget { .. }
@@ -731,13 +725,6 @@ pub(super) fn person_only_in(request: &Request, locale: Locale) -> Option<&'stat
         Request::SetCard { session, .. } if session == &SessionSelector::default() => {
             "Use the `card` MCP tool for your own seat or ask the person to manage profile cards from their own terminal or the Senate app"
         }
-        Request::Schedule {
-            command:
-                senate_core::trigger::Admin::Run { .. } | senate_core::trigger::Admin::Send { .. },
-        } => locale.pick(
-            "请在本人的操作终端触发此任务",
-            "Run this trigger from your own operator terminal",
-        ),
         Request::DeskWorker { .. } => {
             "Use your Senate MCP tools or ask the person to manage desk-worker credentials from their own terminal or the Senate app"
         }
@@ -890,11 +877,7 @@ pub(super) fn advisory_host_action(request: &Request) -> bool {
 #[cfg(any(target_os = "macos", target_os = "linux", windows))]
 pub(crate) fn operator_only(request: &Request) -> bool {
     match request {
-        Request::Schedule {
-            command:
-                senate_core::trigger::Admin::Run { .. } | senate_core::trigger::Admin::Send { .. },
-        }
-        | Request::Replace { .. }
+        Request::Replace { .. }
         | Request::ReplaceTo { .. }
         | Request::Hibernate { .. }
         | Request::Wake { .. }

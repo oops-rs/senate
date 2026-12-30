@@ -432,7 +432,6 @@ impl Shared {
             Request::SetCommitteeSeat { committee, request } => {
                 wrap(self.set_committee_seat(&committee, &request).await)
             }
-            Request::Schedule { command } => wrap(self.api.schedule(&command, self.config.locale).await.map_err(server_error)),
             Request::DeskWorker { command } => wrap(self.api.desk_worker(&command).await.map_err(server_error)),
             Request::ServerHealth => match self.api.me().await {
                 Ok(me) => wrap(Ok(ipc::ServerHealthReply {

@@ -5,7 +5,6 @@
 mod common;
 
 use std::io::{Read as _, Write as _};
-use std::sync::Arc;
 
 use common::*;
 use eventsource_stream::Eventsource as _;
@@ -13,8 +12,6 @@ use futures::StreamExt as _;
 use reqwest::header::{ACCEPT_ENCODING, CONTENT_ENCODING, CONTENT_LENGTH, VARY};
 use reqwest::{Method, StatusCode};
 use senate_core::api::{AppendResponse, EventsPage};
-use senate_core::trigger;
-use senate_log::MemoryStore;
 
 fn gzip(bytes: &[u8]) -> Vec<u8> {
     let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
@@ -267,56 +264,4 @@ async fn gzip_request_bodies_are_decoded_under_a_cap() {
     // Nothing refused was appended.
     let page: EventsPage = events(&server, None).await.json().await.unwrap();
     assert_eq!(page.events.len(), 1);
-}
-
-#[tokio::test]
-async fn webhook_hmac_still_signs_the_bytes_on_the_wire() {
-    let dir = tempfile::tempdir().unwrap();
-    let keyfile = dir.path().join("key");
-    std::fs::write(&keyfile, "test-hook-key\n").unwrap();
-    let text = format!(
-        r#"
-[[webhooks]]
-name = "build"
-committee = "refund-v2"
-template = "{{{{title}}}}"
-secret_file = {keyfile:?}
-"#
-    );
-    let triggers: trigger::Config = toml::from_str(&text).unwrap();
-    let server =
-        TestServer::start_configured(Arc::new(MemoryStore::new()), |c| c.triggers = triggers).await;
-    let sign = |bytes: &[u8]| {
-        format!(
-            "sha256={}",
-            hex::encode(
-                ring::hmac::sign(
-                    &ring::hmac::Key::new(ring::hmac::HMAC_SHA256, b"test-hook-key"),
-                    bytes
-                )
-                .as_ref()
-            )
-        )
-    };
-    let plain = br#"{"title":"Build report"}"#;
-    let packed = gzip(plain);
-    let post = |signature: String, delivery: &str| {
-        server
-            .client
-            .post(server.url("/v1/webhooks/build"))
-            .header(CONTENT_ENCODING, "gzip")
-            .header("X-Hub-Signature-256", signature)
-            .header("X-GitHub-Delivery", delivery)
-            .body(packed.clone())
-    };
-    // Signed over the plain JSON but sent gzipped: the server must not
-    // have decoded the body before checking the signature.
-    let decoded_first = post(sign(plain), "one").send().await.unwrap();
-    assert_eq!(decoded_first.status(), StatusCode::UNAUTHORIZED);
-    // Signed over the wire bytes: the signature holds.
-    // Signed over the wire bytes: the signature holds, and the handler gets
-    // those bytes as they came (gzip, so not the JSON it takes).
-    let raw = post(sign(&packed), "two").send().await.unwrap();
-    let error = api_error(raw, StatusCode::BAD_REQUEST, "bad_request").await;
-    assert_eq!(error.message, "invalid JSON");
 }

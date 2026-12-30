@@ -3,8 +3,8 @@
 //!
 //! A structured save touches only the keys whose value the person changed:
 //! comments, the order of the file and every table the app does not edit
-//! (`[managed]` seats, `[triggers]`, `[[preside]]`, keys a newer version
-//! knows) stay as they were. Either kind of save is checked the way the
+//! (`[managed]` seats, `[[preside]]`, keys a newer version knows) stay as
+//! they were. Either kind of save is checked the way the
 //! daemon reads the file before anything is written, and is written whole
 //! (a temporary file renamed over it), mode 0600: the file holds a token.
 //!
@@ -828,11 +828,10 @@ headers = { authorization = "env:ORCA_TOKEN" } # never the token itself
 committees = ["refund-v2"]
 allowed_committees = ["ios-*", "refund-v2"]
 
-[[schedules]]
+# A table of a newer version.
+[[rotations]]
 name = "nightly"
-committee = "refund-v2"
-cron = "0 3 * * *"
-prompt = "Run the nightly checks."
+at = "03:00" # local time
 
 [profiles.review]
 runtime = "codex"
@@ -914,7 +913,7 @@ note = "Independent diff review."
         let saved = save_bridge_config(home.clone(), doc.revision, s).unwrap();
         assert!(saved.restart_required);
         let text = on_disk(&home);
-        // Comments, seats and schedules are as they were.
+        // Comments, seats and tables unknown here are as they were.
         assert!(text.starts_with("# My machine.\n"));
         assert!(text.contains("server_url = \"https://other.example.com\" # the team's"));
         assert!(text.contains("# Seats the daemon runs itself.\n[[acp_senators]]"));
@@ -923,7 +922,7 @@ note = "Independent diff review."
         assert!(text.contains(
             "# An external agent on the Speaker's desk.\n[[a2a_secretaries]]\nname = \"orca\"\nurl = \"https://orca.example/\"\nheaders = { authorization = \"env:ORCA_TOKEN\" } # never the token itself\ncommittees = [\"refund-v2\"]\nallowed_committees = [\"ios-*\", \"refund-v2\"]\n"
         ));
-        assert!(text.contains("cron = \"0 3 * * *\""));
+        assert!(text.contains("[[rotations]]\nname = \"nightly\"\nat = \"03:00\" # local time\n"));
         assert!(text.contains(hooks));
         // Defaults nobody changed stay out of the file.
         assert!(!text.contains("resume_on_start"));

@@ -1440,7 +1440,6 @@ fn help_groups_the_commands_and_gives_each_one_line_when_piped() {
             "order",
             "setup",
             "machines",
-            "schedule",
             "update"
         ]
     );
@@ -2155,7 +2154,7 @@ async fn outside_a_worktree_the_one_committee_with_the_alias_is_used_and_named()
 }
 
 #[test]
-fn doctor_rejects_an_invalid_schedule_and_cli_has_no_registration_command() {
+fn doctor_names_a_schedule_that_is_still_configured_and_what_replaces_it() {
     let dir = tempfile::tempdir_in("/tmp").unwrap();
     let paths = senate_bridge::Paths::new(dir.path().join("senate"));
     paths.ensure_home().unwrap();
@@ -2166,10 +2165,10 @@ person = "alice"
 locale = "zh"
 [local]
 [[schedules]]
-name = "broken"
+name = "nightly"
 committee = "reports"
 prompt = "review"
-cron = "* 79 * * *"
+cron = "0 3 * * *"
 "#,
     )
     .unwrap();
@@ -2181,19 +2180,8 @@ cron = "* 79 * * *"
     assert!(!output.status.success());
     let report = String::from_utf8(output.stdout).unwrap();
     assert!(
-        report.contains("broken") && report.contains("无效的 cron"),
+        report.contains("[[schedules]]") && report.contains("senate order propose"),
         "{report}"
-    );
-    let output = bridge(dir.path(), paths.home())
-        .args(["schedule", "register", "example"])
-        .output()
-        .unwrap();
-    assert!(!output.status.success());
-    assert!(
-        serde_json::from_value::<senate_bridge::ipc::Request>(
-            json!({"op":"schedule","command":{"action":"register"}})
-        )
-        .is_err()
     );
 }
 
