@@ -894,13 +894,7 @@ impl Shared {
                     comm_seen.pop_first();
                 }
             }
-            {
-                let mut seen = lock(&self.announced_to_person);
-                seen.insert((event.committee.clone(), event.seq));
-                while seen.len() > ANNOUNCED_CAP {
-                    seen.pop_first();
-                }
-            }
+            self.is_news_to_person(event);
             let escalated = sig.kind == senate_core::CommissionSignalKind::Blocked
                 || direct.as_ref().is_some_and(|a| a.escalated);
             let text = if !sig.text.trim().is_empty() {
@@ -943,19 +937,41 @@ impl Shared {
                     }
                 }
             }
-            {
-                let mut seen = lock(&self.announced_to_person);
-                if !seen.insert((event.committee.clone(), event.seq)) {
-                    return;
-                }
-                while seen.len() > ANNOUNCED_CAP {
-                    seen.pop_first();
-                }
+            if !self.is_news_to_person(event) {
+                return;
             }
             (attention.escalated, attention.text, None)
         } else {
             return;
         };
+        self.tell_person(event, escalated, text, signal);
+    }
+
+    /// Tell the person of a prompt in their agent's terminal that nobody else can
+    /// answer, whomever its notice is addressed to.
+    pub(super) fn announce_prompt(&self, notice: &Event) {
+        if self.is_news_to_person(notice) {
+            self.tell_person(notice, false, notice.body.clone(), None);
+        }
+    }
+
+    /// Whether the person was not told of `event` before. From here on they were.
+    fn is_news_to_person(&self, event: &Event) -> bool {
+        let mut seen = lock(&self.announced_to_person);
+        let is_news = seen.insert((event.committee.clone(), event.seq));
+        while seen.len() > ANNOUNCED_CAP {
+            seen.pop_first();
+        }
+        is_news
+    }
+
+    fn tell_person(
+        &self,
+        event: &Event,
+        escalated: bool,
+        text: String,
+        signal: Option<senate_core::CommissionSignalKind>,
+    ) {
         if let Some(notifications) = &self.notifications {
             // Named as the app names them: aliases as last read, else the
             // short form; never a bracketed id.

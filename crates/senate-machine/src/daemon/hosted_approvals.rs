@@ -574,6 +574,14 @@ impl Shared {
         Ok(())
     }
 
+    /// Whether an appointed chair started this session, so that the one of now may
+    /// answer for it.
+    fn works_for_a_chair(&self, native: &str, notice: &ApprovalNotice) -> bool {
+        let (committee, agent) = (&notice.committee, &notice.agent);
+        let term = self.store.worker_term(native, committee, agent);
+        term.is_ok_and(|term| term.is_some())
+    }
+
     async fn approval_recipient(
         &self,
         native: &str,
@@ -583,17 +591,24 @@ impl Shared {
             self.api.chair(&notice.committee),
             self.api.docket(&notice.committee),
         )?;
+        let appointed = chair
+            .appointment()
+            .is_some_and(|term| term.chair != notice.agent);
+        if self.command_chain() {
+            // Whoever is right above the agent, where the server puts it anyway.
+            let office = docket.office.as_ref();
+            let presides = office.is_some_and(|o| o.desk_owner() == Some(&notice.agent));
+            let works_desk = office.is_some_and(|o| o.works_desk(&notice.agent));
+            return Ok(if presides {
+                Address::senior(&self.config.person)
+            } else if appointed && !works_desk {
+                Address::Chair
+            } else {
+                Address::Speaker
+            });
+        }
         if self.machines.require_appointed.load(Ordering::SeqCst) {
-            let term = self
-                .store
-                .worker_term(native, &notice.committee, &notice.agent)
-                .ok()
-                .flatten();
-            if !chair
-                .appointment()
-                .is_some_and(|a| term.is_some() && a.chair != notice.agent)
-                || notice.screen
-            {
+            if !appointed || notice.screen || !self.works_for_a_chair(native, notice) {
                 return Ok(Address::senior(&self.config.person));
             }
             // A disconnected chair can collect the notice on reconnect.
@@ -884,10 +899,11 @@ impl Shared {
                     return Ok(());
                 }
                 let mut body = approval_body(notice, self.locale);
-                if recipient == Address::Chair
+                let chair_answers = recipient == Address::Chair
                     && answerable
                     && self.machines.require_appointed.load(Ordering::SeqCst)
-                {
+                    && self.works_for_a_chair(native, notice);
+                if chair_answers {
                     body.push_str(self.locale.pick("\n现任获任命主席可用 chair 和本提示的序号选择 allow_once 或 deny。","\nThe current appointed chair can use chair with this notice’s seq and allow_once or deny."));
                 }
                 let mut event =
@@ -907,6 +923,12 @@ impl Shared {
                 }
                 let posted = self.api.append(&event).await?;
                 tracing::info!(notice = %notice.id, committee = %notice.committee, seq = %posted.event.seq, ?relay_thread, "posted hosted approval notice");
+                // The server moves it itself when this side does not know of the
+                // command chain yet.
+                let moved = senate_core::Redirected::of(&posted.event).is_some();
+                if (self.command_chain() || moved) && !chair_answers {
+                    self.announce_prompt(&posted.event);
+                }
                 self.edit_approvals(host_id, |state| {
                     update_notice(state, &notice.id, |n| {
                         n.seq = Some(posted.event.seq);
@@ -1053,9 +1075,8 @@ fn observe_input(state: &mut HostApprovalState, at: u64) -> bool {
 }
 
 #[cfg(test)]
-#[test]
-fn typing_keeps_a_relayed_codex_wait_open_for_its_native_outcome() -> anyhow::Result<()> {
-    let ordinary = ApprovalNotice {
+fn ordinary_notice() -> anyhow::Result<ApprovalNotice> {
+    Ok(ApprovalNotice {
         id: EventId::new(),
         prompt: "ordinary".into(),
         at: 100,
@@ -1076,7 +1097,156 @@ fn typing_keeps_a_relayed_codex_wait_open_for_its_native_outcome() -> anyhow::Re
         append_attempted: true,
         failures: 0,
         screen: false,
+    })
+}
+
+/// The person finds the prompt itself in their inbox and answers it there. The
+/// notice on the committee goes to whoever is right above the agent.
+#[cfg(test)]
+#[tokio::test]
+async fn a_choice_on_the_screen_is_reported_one_level_up() -> anyhow::Result<()> {
+    use super::appointed_tests::{agent, project, rig_counted};
+    use senate_core::personal::PersonalDesk as _;
+    for speaker in ["alice", "next"] {
+        let dir = tempfile::tempdir()?;
+        let store = Arc::new(senate_log::MemoryStore::new());
+        let (server, front) = rig_counted(dir.path(), store, Arc::default(), speaker, false).await;
+        let admin = server.admin().unwrap();
+        admin.set_appointed_authority(true).await?;
+        let s = front.primary();
+        s.refresh_me().await;
+        let told = async |name: &str| {
+            let notice = ApprovalNotice {
+                agent: agent(name),
+                committee: project(),
+                screen: true,
+                ..ordinary_notice().unwrap()
+            };
+            s.approval_recipient("work", &notice).await.unwrap()
+        };
+        let appointed = senate_core::api::AppointChair {
+            id: EventId::new(),
+            committee: project(),
+            senator: agent("lead"),
+            acted_by: (speaker == "next").then(|| agent(speaker)),
+            expected: None,
+            unverified: false,
+        };
+        let desk = server.local_bridge.as_ref().unwrap().personal().unwrap();
+        desk.appoint_chair(appointed).await?;
+        let person = Address::senior(&s.config.person);
+        assert_eq!(told("worker").await, person, "without the command chain");
+
+        admin.set_command_chain(true).await?;
+        s.refresh_me().await;
+        assert_eq!(told("worker").await, Address::Chair);
+        assert_eq!(told("lead").await, Address::Speaker);
+        let above = match speaker {
+            "next" => person,
+            _ => Address::Chair,
+        };
+        assert_eq!(told("next").await, above);
+        server.shutdown().await?;
+    }
+    Ok(())
+}
+
+/// With the command chain on the notice goes to the chair. The person still hears
+/// of a prompt that the chair cannot answer.
+#[cfg(all(test, unix))]
+#[tokio::test]
+async fn the_person_hears_of_a_prompt_that_only_a_person_can_answer() -> anyhow::Result<()> {
+    use super::appointed_tests::{appoint, enable, hosted_worker, rig};
+    struct Case {
+        started_by_chair: bool,
+        on_screen: bool,
+        /// Whether this machine knows already that the chain is on.
+        known: bool,
+        chair_answers: bool,
+    }
+    let case = |started_by_chair, on_screen, known, chair_answers| Case {
+        started_by_chair,
+        on_screen,
+        known,
+        chair_answers,
     };
+    for case in [
+        case(true, false, true, true),
+        case(true, true, true, false),
+        case(false, false, true, false),
+        case(true, true, false, false),
+    ] {
+        let dir = crate::testenv::short_tempdir()?;
+        let (server, front) = rig(dir.path(), Arc::new(senate_log::MemoryStore::new())).await;
+        let front = Arc::new(front);
+        enable(&front).await;
+        let s = front.primary();
+        let term = appoint(s, "lead").await;
+        server.admin().unwrap().set_command_chain(true).await?;
+        if case.known {
+            s.refresh_me().await;
+        }
+        let term = case.started_by_chair.then_some(&term);
+        let (host, _owner) = hosted_worker(s, term)?;
+        // Nobody sits at the terminal.
+        let viewer = host::directory(&Paths::new(&s.home), &host).join("viewer.json");
+        std::fs::write(
+            viewer,
+            serde_json::to_string(&host::ViewerActivity::default())?,
+        )?;
+        for signal in [
+            ClaudeApprovalSignal::Requested {
+                tool: "Bash".into(),
+                fingerprint: "first".into(),
+                confirmation_label: None,
+            },
+            ClaudeApprovalSignal::Pending,
+        ] {
+            let at = observed_at();
+            s.on_hosted_claude_approval("work", &host, at, signal)
+                .await
+                .unwrap();
+        }
+        s.edit_approvals(&host, |state| {
+            state.notices[0].screen = case.on_screen;
+            true
+        })?;
+        let mut watch = s.watch.subscribe();
+        let states = s.store.hosted_approval_states()?;
+        let notice = &states[0].1.notices[0];
+        s.send_approval_notice(&host, "work", notice).await.unwrap();
+
+        let mut told = Vec::new();
+        while let Ok(news) = watch.try_recv() {
+            if let WatchEvent::ForPerson { news, .. } = news {
+                told.push(news);
+            }
+        }
+        let log = s
+            .api
+            .events(&notice.committee, Seq::ZERO, None)
+            .await?
+            .events;
+        let mut log = log
+            .into_iter()
+            .filter_map(|value| match client::decode_event(value) {
+                client::Decoded::Event(event) => Some(event),
+                _ => None,
+            });
+        let stored = log.find(|event| event.id == notice.id).unwrap();
+        assert_eq!(stored.to, [Address::Chair]);
+        assert_eq!(stored.body.contains("allow_once"), case.chair_answers);
+        assert_eq!(told.len(), usize::from(!case.chair_answers));
+        assert!(told.iter().all(|news| news.id == notice.id));
+        server.shutdown().await?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn typing_keeps_a_relayed_codex_wait_open_for_its_native_outcome() -> anyhow::Result<()> {
+    let ordinary = ordinary_notice()?;
     let relayed = ApprovalNotice {
         id: EventId::new(),
         prompt: "relayed".into(),

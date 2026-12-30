@@ -3,10 +3,10 @@ use super::machines::tests::test_front_configured;
 use super::*;
 use senate_core::{Administration, ExecutionAuthPayload, Principal, RosterConfig, SeatedAgent};
 
-fn agent(id: &str) -> SenatorName {
+pub(super) fn agent(id: &str) -> SenatorName {
     id.parse().unwrap()
 }
-fn project() -> CommitteeId {
+pub(super) fn project() -> CommitteeId {
     "studio".parse().unwrap()
 }
 fn assignment() -> NewEvent {
@@ -253,7 +253,7 @@ async fn chairs_are_enabled_under_a_parent_but_not_over_a_child() {
     server.shutdown().await.unwrap();
 }
 
-async fn appoint(shared: &Shared, name: &str) -> EventId {
+pub(super) async fn appoint(shared: &Shared, name: &str) -> EventId {
     let _lock = shared.chair_change(&project()).await;
     shared
         .appoint_current(
@@ -1181,24 +1181,12 @@ async fn exercise_prompt(
     Ok(())
 }
 
-/// Claude Code reports a request first and its notification later. The chair
-/// answers the request the notice was opened for, and no other.
+/// A Claude Code session `id` of `name`, as this machine records it.
 #[cfg(unix)]
-#[tokio::test]
-async fn chair_answers_the_claude_request_its_notice_was_opened_for() -> anyhow::Result<()> {
-    use crate::host_approval::{ClaudeApprovalSignal, observed_at};
-    use crate::state::{HostedRegistration, SessionUpsert};
-    use tokio::io::AsyncWriteExt as _;
-    let dir = crate::testenv::short_tempdir()?;
-    let (server, front) = rig(dir.path(), Arc::new(senate_log::MemoryStore::new())).await;
-    let front = Arc::new(front);
-    let shared = front.primary();
-    enable(&front).await;
-    let term = appoint(shared, "lead").await;
-    let c = project();
-    let upsert = |id: &str, name: &str| SessionUpsert {
+fn claude_session(cwd: &std::path::Path, id: &str, name: &str) -> crate::state::SessionUpsert {
+    crate::state::SessionUpsert {
         session_id: id.into(),
-        cwd: dir.path().into(),
+        cwd: cwd.into(),
         git_root: None,
         branch: None,
         inferred_committee: None,
@@ -1210,13 +1198,16 @@ async fn chair_answers_the_claude_request_its_notice_was_opened_for() -> anyhow:
         runtime: Runtime::Claude,
         agent: agent(name),
         agent_source: crate::agent::AgentSource::Session,
-    };
-    shared.store.upsert_session(&upsert("lead", "lead"))?;
-    shared.store.join_session("lead", &c)?;
-    let selector = SessionSelector {
-        session_id: Some("lead".into()),
-        claude_pid: None,
-    };
+    }
+}
+
+/// The session "work" of the worker in a terminal that Senate runs, started by the
+/// chair with `term` if one is given. It runs while the file stays open.
+#[cfg(unix)]
+pub(super) fn hosted_worker(
+    shared: &Shared,
+    term: Option<&EventId>,
+) -> anyhow::Result<(EventId, std::fs::File)> {
     let paths = Paths::new(&shared.home);
     let id = EventId::new();
     let host = crate::host::directory(&paths, &id);
@@ -1224,18 +1215,44 @@ async fn chair_answers_the_claude_request_its_notice_was_opened_for() -> anyhow:
     let owner = std::fs::File::create_new(host.join("owner"))?;
     owner.lock()?;
     shared.store.register_hosted_launch(
-        &upsert("work", "worker"),
+        &claude_session(&shared.home, "work", "worker"),
         &id,
-        &c,
-        HostedRegistration {
+        &project(),
+        crate::state::HostedRegistration {
             cursor: None,
             model: &Default::default(),
             review_mode: None,
             private_codex: false,
             project: Default::default(),
         },
-        Some(&term),
+        term,
     )?;
+    Ok((id, owner))
+}
+
+/// Claude Code reports a request first and its notification later. The chair
+/// answers the request the notice was opened for, and no other.
+#[cfg(unix)]
+#[tokio::test]
+async fn chair_answers_the_claude_request_its_notice_was_opened_for() -> anyhow::Result<()> {
+    use crate::host_approval::{ClaudeApprovalSignal, observed_at};
+    use tokio::io::AsyncWriteExt as _;
+    let dir = crate::testenv::short_tempdir()?;
+    let (server, front) = rig(dir.path(), Arc::new(senate_log::MemoryStore::new())).await;
+    let front = Arc::new(front);
+    let shared = front.primary();
+    enable(&front).await;
+    let term = appoint(shared, "lead").await;
+    let c = project();
+    let chair = claude_session(dir.path(), "lead", "lead");
+    shared.store.upsert_session(&chair)?;
+    shared.store.join_session("lead", &c)?;
+    let selector = SessionSelector {
+        session_id: Some("lead".into()),
+        claude_pid: None,
+    };
+    let (id, _owner) = hosted_worker(shared, Some(&term))?;
+    let paths = Paths::new(&shared.home);
     let terminal = tokio::net::UnixListener::bind(crate::host::control::socket(&paths, &id))?;
     let request = |fingerprint: &str| ClaudeApprovalSignal::Requested {
         tool: "Bash".into(),

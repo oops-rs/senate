@@ -50,7 +50,10 @@ parent or separate approval is needed. Workers check a live permit before
 starting. The chair can use `chair(action="allow_once", seq=…)` or `deny`
 for a pending prompt from a worker started by any appointed chair of
 this committee, including workers on a paired node. A screen-only
-choice, including folder trust, stays with the person.
+choice, including folder trust, stays with the person, who finds it in their
+inbox. While the command chain is on, its notice on the committee goes to the
+chair, or to the Speaker when the chair itself waits or nobody chairs. The
+person is still told of it.
 
 Removing or replacing the chair ends the term. The committee may then have
 no chair who can approve work. A returning chair starts a new term.
@@ -92,7 +95,8 @@ Joint 协议。请先升级并重新连接配对应用和计算节点，关闭�
 `prompt` 交代首项任务，后续直接向本委员会同一人名下的执行者发送请求。
 执行者开始前核实权限。现任主席可回应本委员会历任获任命主席启动的执行者发出的权限提示，
 包括配对节点上的执行者。请
-使用 `chair(action="allow_once", seq=…)` 或 `deny`。仅在屏幕上出现的选择仍由本人处理。
+使用 `chair(action="allow_once", seq=…)` 或 `deny`。仅在屏幕上出现的选择仍由本人处理，本人可在收件箱看到。
+命令链打开时，委员会里的相应通知发给主席，主席自己在等待或没有主席时发给议长。本人仍会收到提醒。
 撤任或换任即终止权限，原主席回任会开启新任期。旧派工失效，新任务由现任主席决定。
 后续派工从首次调用到每次重试都要使用相同的 `idempotency_key`。首项任务未送达时，
 用错误中显示的原 `attempt_id` 重试。执行者登记后，守护进程会在原会话上继续未完成的步骤。

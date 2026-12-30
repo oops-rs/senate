@@ -1492,12 +1492,39 @@ pub fn how_to_put_forward(event: &Event, who: Decides, locale: Locale) -> Option
     })
 }
 
+/// What `who` has to do with a prompt in an agent's terminal, `None` when `event`
+/// is none. Whether the chair may answer it stands in the message.
+pub fn how_to_see_to_prompt(event: &Event, who: Decides, locale: Locale) -> Option<String> {
+    let is_prompt = event.meta.get(meta::HOSTED_APPROVAL) == Some(&serde_json::json!(true));
+    if event.kind != Kind::Question || !is_prompt {
+        return None;
+    }
+    let (c, seq) = (one_line(event.committee.as_str()), event.seq);
+    Some(match who {
+        Decides::Member => locale.pick(
+            format!("这是终端里的提示，运行该 agent 的本人已在收件箱里看到。消息写明可由你选择时，用 mcp__senate__chair(action=\"allow_once\", seq={seq}) 或 deny。否则只有本人能选，你无需回答。有情况要告诉本人，用 mcp__senate__chair(action=\"escalate\", seq={seq}, reason=…) 往上交。"),
+            format!("A prompt in a terminal. Whoever runs that agent has it in their inbox. If the message says that you can choose, use mcp__senate__chair(action=\"allow_once\", seq={seq}) or deny. Otherwise only a person can, and there is nothing for you to answer. If they should know more about it, use mcp__senate__chair(action=\"escalate\", seq={seq}, reason=…)."),
+        ),
+        Decides::Speaker | Decides::Desk => locale.pick(
+            format!("这是终端里的提示，运行该 agent 的本人已在收件箱里看到。只有本人能选，你无需回答。有情况要告诉本人，用 mcp__senate__speaker(action=\"escalate\", committee=\"{c}\", seq={seq}, reason=…)。"),
+            format!("A prompt in a terminal. Whoever runs that agent has it in their inbox. Only a person can choose there, and there is nothing for you to answer. If they should know more about it, use mcp__senate__speaker(action=\"escalate\", committee=\"{c}\", seq={seq}, reason=…)."),
+        ),
+        Decides::Person => locale.pick(
+            "这是终端里的提示，只有人能选。",
+            "A prompt in a terminal. Only a person can choose there.",
+        ).to_owned(),
+    })
+}
+
 /// Under what waits for the reader to decide or to put forward: a question that
-/// somebody asked inside a task, word that somebody does not act on it, or a
-/// proposal.
+/// somebody asked inside a task, word that somebody does not act on it, a proposal,
+/// or a prompt in a terminal.
 fn decision_footer(event: &Event, me: &Reader, locale: Locale) -> Option<String> {
     let office = Decides::by_mark(event, me);
-    if let Some(how) = office.and_then(|who| how_to_put_forward(event, who, locale)) {
+    let how = office.and_then(|who| {
+        how_to_put_forward(event, who, locale).or_else(|| how_to_see_to_prompt(event, who, locale))
+    });
+    if let Some(how) = how {
         return Some(format!("↳ {how}"));
     }
     let who = match event.kind {
@@ -3950,6 +3977,63 @@ mod tests {
                 "{member}"
             );
         }
+    }
+
+    /// Nobody can hand on or answer for a terminal, also not inside a task.
+    #[test]
+    fn a_prompt_in_a_terminal_says_who_can_answer_it() {
+        let prompt = |mark: Option<&str>, thread: Option<Seq>| {
+            let from = addr("senator::codex");
+            let mut event = NewEvent::new(committee(), Kind::Question, from, "Waits.")
+                .with_meta(meta::HOSTED_APPROVAL, serde_json::json!(true));
+            event.thread = thread;
+            let mut event = event.into_event(Seq(16), Utc::now());
+            if let Some(mark) = mark {
+                event.meta.insert(mark.into(), "refund-v2".into());
+            }
+            event
+        };
+        let speaker = alice().with_presides(true);
+        for (mark, me, tools) in [
+            (
+                CHAIR_META,
+                &alice(),
+                [
+                    "mcp__senate__chair(action=\"allow_once\", seq=16)",
+                    "mcp__senate__chair(action=\"escalate\", seq=16, reason=…)",
+                ],
+            ),
+            (
+                SPEAKER_META,
+                &speaker,
+                [
+                    "mcp__senate__speaker(action=\"escalate\", committee=\"refund-v2\"",
+                    "seq=16, reason=…)",
+                ],
+            ),
+        ] {
+            for thread in [None, Some(Seq(5))] {
+                for (locale, says) in [
+                    (EN, "there is nothing for you to answer"),
+                    (ZH, "只有本人能选，你无需回答"),
+                ] {
+                    let how = footer(&prompt(Some(mark), thread), me, locale).unwrap();
+                    for needle in [says, tools[0], tools[1]] {
+                        assert!(how.contains(needle), "{needle} in {how}");
+                    }
+                    for no in ["route", "cover", "mcp__senate__answer"] {
+                        assert!(!how.contains(no), "{no} in {how}");
+                    }
+                }
+            }
+        }
+        let how = how_to_see_to_prompt(&prompt(None, None), Decides::Person, EN);
+        assert!(how.unwrap().contains("Only a person can choose there."));
+        // An ordinary question to the chair is none.
+        let mut other = prompt(Some(CHAIR_META), None);
+        other.meta.remove(meta::HOSTED_APPROVAL);
+        let how = footer(&other, &alice(), EN).unwrap();
+        assert!(how.contains("action=\"route\""), "{how}");
     }
 
     #[test]

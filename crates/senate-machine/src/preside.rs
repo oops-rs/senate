@@ -540,7 +540,9 @@ fn render_items(
                 kind_word(&event.kind, locale),
                 format::one_line(&from),
                 meant_for(item, locale),
-                match format::how_to_put_forward(event, who, locale) {
+                match format::how_to_put_forward(event, who, locale)
+                    .or_else(|| format::how_to_see_to_prompt(event, who, locale))
+                {
                     Some(how) => tools(how),
                     None if chair => why_chair(item, locale),
                     None => why(item, locale),
