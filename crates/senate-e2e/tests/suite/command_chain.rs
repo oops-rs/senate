@@ -779,6 +779,10 @@ async fn a_request_for_another_committee_says_who_decides_on_it() {
         let chairs = "[senator::codex], who chairs there, decides whether to take it on.";
         assert!(w.last_word(sent.posted.seq).await.contains(chairs));
         w.worker.wait_for(body).await;
+        // No person has to authorize it.
+        let docket = w.inbox("s-codex").await;
+        assert!(docket.contains("waiting for the chair"), "{docket}");
+        assert!(!docket.contains("person authorization"), "{docket}");
         let request = Request::ChairHandoff {
             session: Laptop::session("s-codex"),
             seq: passed,
