@@ -34,7 +34,3 @@ lto = "thin"
 codegen-units = 1
 opt-level = "s"
 strip = "symbols"
-
-# Until SINS 0.10.0 is on crates.io: its merge commit. Take this out then.
-[patch.crates-io]
-sins = { git = "https://github.com/oops-rs/sins", rev = "0f489f7126df4afd88073f8ac0bc5aaab4b311bd" }
