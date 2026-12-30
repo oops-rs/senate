@@ -23,7 +23,6 @@ async fn fixture(
     let roster = RosterConfig {
         speaker: Some("senator::alice".parse().unwrap()),
         secretaries: Default::default(),
-        execution_proxies: Default::default(),
         principals: vec![Principal::new(alice.clone())],
         agents: [actor.clone(), chair.clone()]
             .map(|agent| SeatedAgent::new(agent, alice.clone()))

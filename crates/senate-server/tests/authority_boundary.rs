@@ -550,20 +550,13 @@ fn office_of_alice() -> senate_core::RosterConfig {
     roster
 }
 
-async fn set_desk(s: &TestServer, secretaries: &[&str], proxy_until: Option<String>) {
-    let proxies: Vec<_> = proxy_until
-        .into_iter()
-        .map(|until| serde_json::json!({ "secretary": "claude", "expires_at": until }))
-        .collect();
+async fn set_desk(s: &TestServer, secretaries: &[&str]) {
     s.request(
         Method::PUT,
         &senate_core::api::secretaries_of_path(&common::path("alice")),
         ALICE,
     )
-    .json(&serde_json::json!({
-        "secretaries": secretaries,
-        "execution_proxies": proxies,
-    }))
+    .json(&serde_json::json!({ "secretaries": secretaries }))
     .send()
     .await
     .unwrap()
@@ -606,7 +599,7 @@ async fn an_office_withdrawn_during_admission_refuses_a_seat_change_for_another_
         .send();
     let withdraw = async {
         auth.observed.notified().await;
-        set_desk(&s, &[], None).await;
+        set_desk(&s, &[]).await;
         auth.resume.notify_one();
     };
     let (response, ()) =
@@ -630,7 +623,7 @@ async fn an_office_withdrawn_during_admission_refuses_a_seat_change_for_another_
     );
 
     auth.pause_at.store(0, Ordering::SeqCst);
-    set_desk(&s, &["claude"], None).await;
+    set_desk(&s, &["claude"]).await;
     s.request(Method::PUT, &committee_seat_path(&committee()), ALICE)
         .json(&seat(EventId::new()))
         .send()

@@ -726,6 +726,8 @@ async fn me(State(st): St, headers: HeaderMap) -> Response {
             let inner = st.inner.lock().unwrap();
             Json(Me {
                 appointed_authority: false,
+                command_chain: false,
+                in_person_actions: Default::default(),
                 seat_duty_policy: Default::default(),
                 managed_senators: vec![],
                 private: vec![],
@@ -1336,6 +1338,7 @@ fn chair_items(events: &[Event]) -> Vec<senate_core::DocketItem> {
             event: e.clone(),
             awaiting: senate_core::Awaiting::Addressed,
             intended: None,
+            waiting: None,
         })
         .collect()
 }
@@ -1379,6 +1382,7 @@ async fn docket(
                     event: event.clone(),
                     awaiting: set.cloned().unwrap_or(senate_core::Awaiting::Addressed),
                     intended,
+                    waiting: None,
                 })
             })
             .collect::<Vec<_>>()

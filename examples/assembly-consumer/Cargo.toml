@@ -16,7 +16,7 @@ senate-core = { path = "../../crates/senate-core" }
 senate-speaker = { path = "../../crates/senate-speaker" }
 senate-a2a = { path = "../../crates/senate-a2a" }
 # The exact version Senate uses, so `sins` types and Senate's are the same.
-sins = { version = "=0.9.1", features = ["log"] }
+sins = { version = "=0.10.0", features = ["log"] }
 anyhow = "1"
 async-trait = "0.1"
 serde_json = "1"
@@ -27,3 +27,7 @@ axum = "0.8"
 futures = "0.3"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream"] }
 tempfile = "3"
+
+# Until SINS 0.10.0 is on crates.io: its merge commit. Take this out then.
+[patch.crates-io]
+sins = { git = "https://github.com/oops-rs/sins", rev = "0f489f7126df4afd88073f8ac0bc5aaab4b311bd" }

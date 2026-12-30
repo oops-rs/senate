@@ -24,7 +24,6 @@ fn gated(wait: Duration) -> senate_bridge::daemon::Timing {
 
 fn verdict(root: Seq, v: TriageVerdict) -> NewEvent {
     let triage = TriagePayload {
-        seat_grants: None,
         verdict: v,
         p_needs_human: 0.2,
         p_agent: 0.7,

@@ -2872,5 +2872,28 @@ async fn an_already_forwarded_request_is_authorized_by_the_person() {
         .unwrap()
         .unwrap();
     assert!(own_grant.meta.get(meta::INITIATED_BY).is_none());
+
+    // One authorization is for one seat. Nobody is asked to confirm more.
+    let clerk = desk.inbox("s-clerk");
+    desk.session_start_as("s-clerk", &clerk, "claude-clerk")
+        .await
+        .unwrap();
+    desk.wait_connected("claude-clerk", true).await;
+    let _: senate_core::SenatorName = desk
+        .ipc(Request::SetAlias {
+            senator: senate_core::alias::AliasName::bare("claude-clerk".parse().unwrap()),
+            alias: "secretary".parse().unwrap(),
+            committee: Some(committee()),
+        })
+        .await;
+    let (_, for_two) = forward_only("Retro authorization, and @secretary knows").await;
+    let root = hub.get(&committee(), for_two).await.unwrap().unwrap();
+    assert_eq!(root.to, [senator("copilot"), senator("claude-clerk")]);
+    let refused = desk
+        .try_ipc::<Authorized>(secretary_authorize(committee(), for_two))
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(refused.contains("for one seat"), "{refused}");
     desk.stop().await;
 }

@@ -455,12 +455,7 @@ async fn one_confirmation_carries_three_committees_to_the_follow_up_work() -> an
             );
             let permit = s.api.delegation(&c, seq).await?.expect("a live permit");
             assert!(
-                permit.allows(
-                    &event,
-                    &started.senator,
-                    &s.config.person,
-                    chrono::Utc::now()
-                ),
+                permit.allows(&event, &started.senator, &s.config.person),
                 "{name}: task {seq} waits for the person"
             );
         }

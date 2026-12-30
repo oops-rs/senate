@@ -612,6 +612,18 @@ impl Shared {
         if let Some(existing) = existing {
             return Ok(Planned::Done(Self::authorized(&existing, true)));
         }
+        // An authorization is for one seat. The text of this request called
+        // `@secretary` too, so the server would refuse it after the person
+        // confirmed.
+        if root.to.len() != 1 {
+            let at = format!("{} #{}", root.committee, root.seq);
+            let to: Vec<_> = root.to.iter().map(ToString::to_string).collect();
+            let to = to.join(", ");
+            return Err(IpcError::bad_request(self.locale.pick(
+                format!("{at} 发给了 {to}，而一次授权只给一个席位。请带着授权重新转发给其中一个。"),
+                format!("{at} went to {to}, and an authorization is for one seat. Forward it again to one of them, with the authorization."),
+            )));
+        }
         let (me, actor) = self.person_at_desk().await?;
         self.refresh_display_aliases().await;
         let aliases = lock(&self.display_aliases)

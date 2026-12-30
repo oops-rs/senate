@@ -263,6 +263,7 @@ pub fn docket() -> DocketReply {
                 candidates: vec![reviewer.clone(), path("tester")],
             },
             intended: None,
+            waiting: None,
         },
         DocketItem {
             event: event(
@@ -275,6 +276,7 @@ pub fn docket() -> DocketReply {
                 agents: vec![reviewer.clone()],
             },
             intended: None,
+            waiting: None,
         },
     ];
     DocketReply {
@@ -2292,6 +2294,7 @@ pub fn desk_fixture(w: &mut World) {
             event,
             awaiting: Awaiting::Addressed,
             intended: Some(intended),
+            waiting: None,
         });
     }
     page.head = Seq(63);
@@ -2437,6 +2440,7 @@ pub fn busy_senate(w: &mut World) {
         seq: Seq(59),
         ts: Utc::now() - chrono::Duration::hours(2),
         reason: Some("Moving the docs changes every published link; that is your call.".into()),
+        passed_on: None,
     });
     escalation.escalated_to = Some(alice());
     escalation.directed = vec![directed(
@@ -4417,6 +4421,7 @@ pub fn proposal(
             root_id: EventId::new(),
             author: Address::senator(&path("claude")),
             legacy: false,
+            in_person: None,
             title: title.into(),
             resolution: format!("Resolve: {title}"),
             effect,

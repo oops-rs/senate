@@ -249,7 +249,7 @@ async fn chairs_are_enabled_under_a_parent_but_not_over_a_child() {
     down.id = EventId::new();
     down.meta.extend(own.meta.clone());
     let refused = admin.append(down).await.unwrap_err().to_string();
-    assert!(refused.contains("delegation missing"), "{refused}");
+    assert!(refused.contains("only the server stamps"), "{refused}");
     server.shutdown().await.unwrap();
 }
 
@@ -332,13 +332,7 @@ async fn appointed_requests_use_live_permits_across_restart_and_return() {
             Some(term.id.clone())
         );
         let permit = shared.api.delegation(&c, event.seq).await.unwrap().unwrap();
-        assert!(permit.expires_at.is_none());
-        assert!(permit.allows(
-            &event,
-            &agent("worker"),
-            &shared.config.person,
-            chrono::Utc::now()
-        ));
+        assert!(permit.allows(&event, &agent("worker"), &shared.config.person));
         work.push(event);
     }
     shared
@@ -632,8 +626,7 @@ async fn appointed_host_launch_and_two_followups_need_no_person() -> anyhow::Res
         assert!(shared.api.delegation(&c, seq).await?.unwrap().allows(
             &event,
             &reply.senator,
-            &shared.config.person,
-            chrono::Utc::now()
+            &shared.config.person
         ));
     }
     appoint(shared, "next").await;
@@ -649,12 +642,7 @@ async fn appointed_host_launch_and_two_followups_need_no_person() -> anyhow::Res
             .api
             .delegation(&c, reply.request.unwrap())
             .await?
-            .is_some_and(|permit| permit.allows(
-                &original,
-                &reply.senator,
-                &shared.config.person,
-                chrono::Utc::now()
-            ))
+            .is_some_and(|permit| permit.allows(&original, &reply.senator, &shared.config.person))
     );
     assert!(
         shared

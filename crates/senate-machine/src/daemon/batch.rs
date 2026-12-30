@@ -21,8 +21,8 @@ pub(super) const UNVERIFIED_REQUEST: &str = "unverified_request";
 /// The queue's reason for a request put to a chair that was accepted, refused
 /// or lapsed before the chair was told of it.
 const HANDOFF_SETTLED: &str = "handoff_settled";
-/// The queue's reason for a request whose authorization ended, or is of a
-/// kind that counts no more.
+/// The queue's reason for a request whose authorization ended, or that rests
+/// on one of a kind that counts no more: the server gives no permit for it.
 const DELEGATION_REVOKED: &str = "delegation_revoked";
 
 /// What became of one item at its delivery-time check.
@@ -51,7 +51,6 @@ struct Basis {
     /// The thread of the item: a change to it can end the permit.
     thread: Seq,
     grant: EventId,
-    expires_at: Option<chrono::DateTime<chrono::Utc>>,
 }
 
 /// One bounded subscription per handover, only when an item needs a permit.
@@ -85,13 +84,11 @@ impl SeatChecks {
                 Err(_) => break true,
             }
         };
-        let now = chrono::Utc::now();
         let offered = keys.len();
         keys.retain(|key| {
             self.permits.get(key).is_none_or(|basis| {
                 let changed = |change| seen.contains(&(key.1.clone(), change));
                 !lagged
-                    && basis.expires_at.is_none_or(|end| end > now)
                     && !changed(GrantChange::Thread(basis.thread))
                     && !changed(GrantChange::Seats)
             })
@@ -240,18 +237,6 @@ impl Shared {
         if senate_core::Handoff::of(event).is_some() {
             return self.recheck_handoff(item).await;
         }
-        // Nobody gives an execution proxy, a child budget or a personal grant
-        // any more. What one authorized before and was never handed over
-        // starts nothing.
-        if senate_core::ExecutionAuthPayload::of(event)
-            .is_some_and(|auth| format::is_retired(&auth.mode))
-        {
-            return self.cancel_batch(
-                item,
-                DELEGATION_REVOKED,
-                "this kind of authorization counts no more",
-            );
-        }
         if senate_core::delegation::grant_id(event).is_some() {
             // Subscribe before asking. A streamed change between this
             // lookup and the final push/hook claim invalidates that claim.
@@ -266,8 +251,7 @@ impl Shared {
                     return Ok(Recheck::Unchecked);
                 }
             };
-            let Some(permit) = permit
-                .filter(|p| p.allows(event, &item.agent, &self.config.person, chrono::Utc::now()))
+            let Some(permit) = permit.filter(|p| p.allows(event, &item.agent, &self.config.person))
             else {
                 return self.cancel_batch(
                     item,
@@ -280,7 +264,6 @@ impl Shared {
                 Basis {
                     thread: event.thread.unwrap_or(event.seq),
                     grant: permit.grant_id,
-                    expires_at: permit.expires_at,
                 },
             );
             return Ok(Recheck::Deliver);

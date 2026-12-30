@@ -1252,7 +1252,6 @@ impl Shared {
                         note
                     }
                     (Some(v), _) => TriagePayload {
-                        seat_grants: None,
                         verdict: v,
                         p_needs_human: 0.0,
                         p_agent: 0.0,
@@ -1261,7 +1260,6 @@ impl Shared {
                         reason: None,
                     },
                     (None, _) => TriagePayload {
-                        seat_grants: None,
                         verdict: TriageVerdict::Unsure,
                         p_needs_human: 0.0,
                         p_agent: 0.0,
@@ -3152,7 +3150,6 @@ pub(super) mod tests {
             kind: senate_core::SenatorKind::Person,
             desk: vec![agent.clone()],
             built_in: None,
-            execution_proxies: Vec::new(),
         }));
         let desk = NewEvent::new(project.clone(), Kind::Question, shared.person(), "desk")
             .to(Address::Speaker)
@@ -3189,7 +3186,6 @@ pub(super) mod tests {
                 "permit read",
                 "no local signal",
                 "lag",
-                "expired",
                 "chair ABA",
                 "live",
             ] {
@@ -3210,10 +3206,6 @@ pub(super) mod tests {
                 let event = permitted(&mock, &c, &agent, Seq(3), "the chair's task")?;
                 let grant = senate_core::delegation::grant_id(&event).unwrap();
                 shared.store.enqueue(&agent, &event)?;
-                if moment == "expired" {
-                    lock(&mock.permits).get_mut(&event.seq).unwrap()["expires_at"] =
-                        serde_json::json!(now);
-                }
                 let chair = |name: &str| {
                     NewEvent::new(c.clone(), Kind::Note, Address::Committee, "")
                         .with_meta(meta::CHAIR, serde_json::json!({"senator":name}))
@@ -3942,7 +3934,6 @@ pub(super) mod tests {
             kind: senate_core::SenatorKind::Person,
             desk: vec![sec1.clone(), sec2.clone()],
             built_in: None,
-            execution_proxies: Vec::new(),
         }));
 
         let desk_item = |seq: u64, text: &str| {
@@ -4043,7 +4034,6 @@ pub(super) mod tests {
             kind: senate_core::SenatorKind::Person,
             desk: Vec::new(),
             built_in: None,
-            execution_proxies: Vec::new(),
         }));
         assert_eq!(shared.desk_pusher(), None);
         assert!(

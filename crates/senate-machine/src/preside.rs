@@ -636,6 +636,7 @@ mod tests {
             .into_event(Seq(seq), chrono::Utc::now()),
             awaiting: Awaiting::Addressed,
             intended: None,
+            waiting: None,
         };
         let mut seats: Vec<SeatFacts> = (0..40).map(|n| seat(&format!("gone{n}"))).collect();
         seats.push(SeatFacts {

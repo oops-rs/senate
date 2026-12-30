@@ -10,11 +10,11 @@ use std::sync::Arc;
 use common::*;
 use reqwest::{Method, Response, StatusCode};
 use senate_core::api::{
-    self, AppendResponse, CommitteeArchiveInfo, CommitteeVisibilityInfo, ExecutionProxyGrant,
-    ExternalBotSeatInfo, ThreadOperation,
+    self, AppendResponse, CommitteeArchiveInfo, CommitteeVisibilityInfo, ExternalBotSeatInfo,
+    ThreadOperation,
 };
 use senate_core::{EventId, ExternalBotSeatChange, Kind, NewEvent, Seq};
-use senate_log::MemoryStore;
+use senate_log::{LogStore, MemoryStore};
 use serde_json::{Value, json};
 
 async fn start() -> TestServer {
@@ -38,23 +38,21 @@ async fn conflict(response: Response) {
     api_error(response, StatusCode::CONFLICT, "conflict").await;
 }
 
+/// An earlier version could let a desk secretary authorize in the person's
+/// name. What it stored for that is still in the registry.
 #[tokio::test]
-async fn legacy_proxy_can_be_removed_but_cannot_authorize() {
+async fn an_old_execution_proxy_authorizes_nothing() {
     const DESK: &str = "claude-desk-summon";
-    let server = TestServer::start_configured(Arc::new(MemoryStore::new()), |config| {
+    let store = Arc::new(MemoryStore::new());
+    for (key, value) in [
+        ("secretaries:alice", json!([DESK])),
+        ("execution-proxies:alice", json!([{ "secretary": DESK }])),
+    ] {
+        store.put_registry(key, Some(value)).await.unwrap();
+    }
+    let server = TestServer::start_configured(store, |config| {
         config.roster.speaker = Some("senator::alice".parse().unwrap());
         config.roster.agents.push(seated(DESK, "alice"));
-        config
-            .roster
-            .secretaries
-            .insert(path("alice"), vec![path(DESK)]);
-        config.roster.execution_proxies.insert(
-            path("alice"),
-            vec![ExecutionProxyGrant {
-                secretary: path(DESK),
-                expires_at: None,
-            }],
-        );
     })
     .await;
     let hub = server.running.admin().unwrap();
@@ -79,15 +77,7 @@ async fn legacy_proxy_can_be_removed_but_cannot_authorize() {
         server.post_event(ALICE, &authorize).await.status(),
         StatusCode::FORBIDDEN
     );
-    assert!(!hub.office().unwrap().execution_proxies.is_empty());
-    hub.set_secretaries_with_proxies(path("alice"), vec![path(DESK)], Some(vec![]))
-        .await
-        .unwrap();
-    assert!(hub.office().unwrap().execution_proxies.is_empty());
-    assert_eq!(
-        server.post_event(ALICE, &authorize).await.status(),
-        StatusCode::FORBIDDEN
-    );
+    assert_eq!(hub.office().unwrap().desk, [path(DESK)]);
     assert_eq!(hub.head(&committee()).await.unwrap(), before);
     server.running.shutdown().await.unwrap();
 }

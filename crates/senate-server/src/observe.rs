@@ -797,7 +797,10 @@ async fn committee_view(
                     .collect(),
                 state: thread_state(thread.state),
                 waits_on: match thread.waits() {
-                    Some(sins::task::WaitsOn::Agents) => public::WaitsOn::Agents,
+                    // The chair, the Speaker or an agent decides first: not the person.
+                    Some(sins::task::WaitsOn::Agents | sins::task::WaitsOn::Decision { .. }) => {
+                        public::WaitsOn::Agents
+                    }
                     Some(sins::task::WaitsOn::Person | sins::task::WaitsOn::Acceptance { .. }) => {
                         public::WaitsOn::Person
                     }

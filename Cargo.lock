@@ -3189,11 +3189,9 @@ checksum = "bbbb5d9659141646ae647b42fe094daf6c6192d1620870b449d9557f748b2daa"
 
 [[package]]
 name = "sins"
-version = "0.9.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e5329ca89abe006c82814e3b6db80ab8437506120bf80a7fb3ef2cc4622c7602"
+version = "0.10.0"
+source = "git+https://github.com/oops-rs/sins?rev=0f489f7126df4afd88073f8ac0bc5aaab4b311bd#0f489f7126df4afd88073f8ac0bc5aaab4b311bd"
 dependencies = [
- "anyhow",
  "async-trait",
  "chrono",
  "chrono-tz",
@@ -3202,7 +3200,6 @@ dependencies = [
  "hex",
  "libc",
  "ractor",
- "ring",
  "rusqlite",
  "serde",
  "serde_json",

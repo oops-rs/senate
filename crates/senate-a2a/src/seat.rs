@@ -62,7 +62,7 @@ use senate_core::api::{self, Heartbeat};
 use senate_core::event::is_provisional;
 use senate_core::task::{TRIAGE_WAIT_SECS, TriagePayload, TriageVerdict, needs_triage};
 use senate_core::{
-    ActionDispatchPayload, ActionReceipt, Address, BatchReceiptPhase, CommitteeId, DutyPayload,
+    ActionDispatchPayload, ActionReceipt, ActionReceiptPhase, Address, CommitteeId, DutyPayload,
     Event, Kind, NewEvent, People, SenatorName, Seq, StatusPayload, StatusState, Step, meta,
 };
 use serde::{Deserialize, Serialize};
@@ -752,7 +752,7 @@ impl Inner {
                     key,
                     &event,
                     &started,
-                    BatchReceiptPhase::Started,
+                    ActionReceiptPhase::Started,
                     None,
                     None,
                 )
@@ -876,7 +876,7 @@ impl Inner {
         key: &ThreadKey,
         root: &Event,
         status: &StatusPayload,
-        phase: BatchReceiptPhase,
+        phase: ActionReceiptPhase,
         evidence_ref: Option<String>,
         detail: Option<String>,
     ) -> bool {
@@ -1266,26 +1266,9 @@ impl Inner {
         } else {
             senate_core::ExecutionAuthPayload::of(event)
         };
-        // Nobody gives an execution proxy, a child budget or a personal grant
-        // any more. What one authorized before and never ran starts nothing.
-        if auth.as_ref().is_some_and(|auth| {
-            matches!(
-                auth.mode,
-                senate_core::ExecutionAuthMode::SecretaryProxy { .. }
-                    | senate_core::ExecutionAuthMode::Delegated { .. }
-                    | senate_core::ExecutionAuthMode::PersonalSecretary { .. }
-            )
-        }) {
-            tracing::info!(
-                committee = %event.committee,
-                seq = %event.seq,
-                "this kind of authorization counts no more; skipped"
-            );
-            return false;
-        }
         if senate_core::delegation::grant_id(event).is_some() {
-            return matches!(self.api.delegation(&event.committee,event.seq).await,
-                Ok(Some(permit)) if permit.allows(event,self.senator(),&self.person,chrono::Utc::now()));
+            return matches!(self.api.delegation(&event.committee, event.seq).await,
+                Ok(Some(permit)) if permit.allows(event, self.senator(), &self.person));
         }
         if auth.is_some() {
             // An agent cannot authorize what it writes.
@@ -1323,11 +1306,11 @@ impl Inner {
 /// protocol state alone: `completed` for a task that completed; `failed`
 /// for one that failed, was canceled or rejected. A direct message, the
 /// agent's text, a timeout, an error or a stop earn none.
-fn terminal_phase(outcome: &Outcome, terminal: Option<&TaskState>) -> Option<BatchReceiptPhase> {
+fn terminal_phase(outcome: &Outcome, terminal: Option<&TaskState>) -> Option<ActionReceiptPhase> {
     match (outcome, terminal?) {
-        (Outcome::Completed(_), TaskState::Completed) => Some(BatchReceiptPhase::Completed),
+        (Outcome::Completed(_), TaskState::Completed) => Some(ActionReceiptPhase::Completed),
         (Outcome::Ended(..), TaskState::Failed | TaskState::Canceled | TaskState::Rejected) => {
-            Some(BatchReceiptPhase::Failed)
+            Some(ActionReceiptPhase::Failed)
         }
         _ => None,
     }
@@ -1716,7 +1699,7 @@ mod tests {
 
     #[test]
     fn only_a_tasks_terminal_state_ends_an_action() {
-        use senate_core::BatchReceiptPhase as Phase;
+        use senate_core::ActionReceiptPhase as Phase;
         let done = || Outcome::Completed("all good".into());
         assert_eq!(
             terminal_phase(&done(), Some(&TaskState::Completed)),
@@ -1946,7 +1929,6 @@ mod tests {
         rule: Option<&str>,
     ) -> Event {
         let triage = TriagePayload {
-            seat_grants: None,
             verdict,
             p_needs_human: 0.0,
             p_agent: 1.0,
@@ -2035,7 +2017,7 @@ mod tests {
                     .filter_map(ActionReceipt::of)
                     .map(|r| r.phase)
                     .collect::<Vec<_>>(),
-                [BatchReceiptPhase::Started]
+                [ActionReceiptPhase::Started]
             );
         }
     }

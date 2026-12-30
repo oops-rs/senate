@@ -108,7 +108,6 @@ fn only_a_persons_request_to_an_agent_of_their_own_is_released() {
     let roster = Roster::try_from(RosterConfig {
         speaker: Some("senator::alice".parse().unwrap()),
         secretaries: Default::default(),
-        execution_proxies: Default::default(),
         principals: vec![
             Principal::new(alice.clone()),
             Principal::new(bob.clone()),
@@ -139,16 +138,8 @@ fn only_a_persons_request_to_an_agent_of_their_own_is_released() {
                 "deploy",
                 0,
             );
-            let triage = deterministic_root_triage(
-                &asked,
-                &roster,
-                &[],
-                &Default::default(),
-                &[],
-                Locale::En,
-                asked.ts,
-            )
-            .expect("a request always gets a deterministic verdict");
+            let triage = deterministic_root_triage(&asked, &roster, Locale::En)
+                .expect("a request always gets a deterministic verdict");
             let expected = if person == Some(owner) {
                 (TriageVerdict::Agent, RULE_OWN_AGENT)
             } else {
@@ -296,7 +287,6 @@ async fn exhaustive_task_claim_revocation_and_human_edit_interleavings_preserve_
                 )]
                 .into_iter()
                 .collect(),
-                execution_proxies: Default::default(),
                 principals: vec![Principal::new(alice.clone())],
                 agents: vec![
                     SeatedAgent::new(sec1.clone(), alice.clone()),

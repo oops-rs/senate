@@ -363,15 +363,6 @@ async fn office(store: Arc<dyn LogStore>) -> TestServer {
     .await
 }
 
-fn active(server: &TestServer) -> bool {
-    server
-        .running
-        .admin()
-        .expect("test host administration")
-        .roster_now()
-        .is_active_execution_proxy(&path(HELPER), chrono::Utc::now())
-}
-
 #[tokio::test]
 async fn generic_registry_cannot_write_or_erase_delegations() {
     let temp = tempfile::tempdir().unwrap();
@@ -414,91 +405,67 @@ async fn generic_registry_cannot_write_or_erase_delegations() {
                 .any(|(key, _)| key == "append-receipt:fixture")
         );
     }
-    assert!(!active(&server));
     server.running.shutdown().await.unwrap();
-    let recovered = office(store.clone()).await;
-    assert!(!active(&recovered));
-    recovered.running.shutdown().await.unwrap();
     store.close().await.unwrap();
 }
 
+/// An execution proxy of an earlier version stays in the store. The office
+/// opens with it, and an older client may still send the field.
 #[tokio::test]
-async fn only_paired_grants_survive_restart_and_legacy_updates_preserve_them() {
+async fn an_office_with_an_old_execution_proxy_opens_and_keeps_its_desk() {
     let temp = tempfile::tempdir().unwrap();
     let store = Arc::new(
         SqliteStore::open(temp.path().join("grants.db"))
             .await
             .unwrap(),
     );
-    // An orphan grant from an older generic writer cannot borrow the
-    // configured desk.
     let grants = json!([{"secretary":HELPER}]);
-    store
-        .put_registry("execution-proxies:alice", Some(grants.clone()))
-        .await
-        .unwrap();
-    let second = office(store.clone()).await;
-    assert!(!active(&second));
-    second.running.shutdown().await.unwrap();
-    store
-        .put_registry("secretaries:alice", Some(json!([HELPER])))
-        .await
-        .unwrap();
-    store
-        .put_registry("execution-proxies:alice", Some(grants.clone()))
-        .await
-        .unwrap();
-    let second = office(store.clone()).await;
+    for (key, value) in [
+        ("secretaries:alice", json!([HELPER])),
+        ("execution-proxies:alice", grants.clone()),
+    ] {
+        store.put_registry(key, Some(value)).await.unwrap();
+    }
+    let desk = |server: &TestServer| {
+        let hub = server.running.admin().expect("test host administration");
+        hub.office().unwrap().desk
+    };
+    let expected = [path(HELPER)];
+    let first = office(store.clone()).await;
+    assert_eq!(desk(&first), expected);
     let route = api::secretaries_of_path(&path("alice"));
     for body in [
         json!({"secretaries":[HELPER],"execution_proxies":grants}),
+        json!({"secretaries":[HELPER],"execution_proxies":[]}),
         json!({"secretaries":[HELPER]}),
     ] {
-        let response = second
+        let response = first
             .request(Method::PUT, &route, ALICE)
             .json(&body)
             .send()
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::OK);
-        assert!(active(&second));
+        assert_eq!(desk(&first), expected);
     }
+    first.running.shutdown().await.unwrap();
+    let second = office(store.clone()).await;
+    assert_eq!(desk(&second), expected);
     second.running.shutdown().await.unwrap();
-    let third = office(store.clone()).await;
-    assert!(active(&third));
-    let revoked = third
-        .request(Method::PUT, &route, ALICE)
-        .json(&json!({"secretaries":[HELPER],"execution_proxies":[]}))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(revoked.status(), StatusCode::OK);
-    third.running.shutdown().await.unwrap();
-    let fourth = office(store.clone()).await;
-    assert!(!active(&fourth));
-    fourth.running.shutdown().await.unwrap();
     store.close().await.unwrap();
 }
 
 #[tokio::test]
-async fn delegate_recovery_requires_a_live_owner_and_a_human_grantor() {
+async fn a_desk_is_not_recovered_without_a_live_owner_of_its_secretary() {
     let store = Arc::new(MemoryStore::new());
     store
         .put_registry("secretaries:alice", Some(json!([HELPER])))
         .await
         .unwrap();
-    store
-        .put_registry(
-            "execution-proxies:alice",
-            Some(json!([{"secretary":HELPER}])),
-        )
-        .await
-        .unwrap();
-    let missing = TestServer::start_configured(store.clone(), |c| {
+    let missing = TestServer::start_configured(store, |c| {
         c.roster.speaker = Some(path("alice").into());
     })
     .await;
-    assert!(!active(&missing));
     assert!(
         missing
             .running
@@ -509,38 +476,13 @@ async fn delegate_recovery_requires_a_live_owner_and_a_human_grantor() {
     );
     assert_eq!(missing.act_as(BOB, HELPER).await, StatusCode::FORBIDDEN);
     missing.running.shutdown().await.unwrap();
-
-    let changed = TestServer::start_configured(store, |c| {
-        c.roster.speaker = Some(path("alice").into());
-        c.roster.principals[0].kind = PrincipalKind::Service;
-        c.roster.agents.push(seated(HELPER, "bob"));
-    })
-    .await;
-    assert!(!active(&changed));
-    assert!(
-        changed
-            .running
-            .admin()
-            .expect("test host administration")
-            .roster_now()
-            .execution_proxies_of(&path("alice"))
-            .is_empty()
-    );
-    changed.running.shutdown().await.unwrap();
 }
 
 #[tokio::test]
-async fn principal_refresh_does_not_release_owned_names_or_proxy_rights() {
+async fn principal_refresh_does_not_release_owned_names() {
     let store = Arc::new(MemoryStore::new());
     store
         .put_registry("secretaries:alice", Some(json!([HELPER])))
-        .await
-        .unwrap();
-    store
-        .put_registry(
-            "execution-proxies:alice",
-            Some(json!([{"secretary":HELPER}])),
-        )
         .await
         .unwrap();
     let server = TestServer::start_configured(store, |c| {
@@ -549,7 +491,6 @@ async fn principal_refresh_does_not_release_owned_names_or_proxy_rights() {
     })
     .await;
     assert_eq!(server.act_as(BOB, HELPER).await, StatusCode::OK);
-    assert!(active(&server));
     server
         .running
         .admin()
@@ -557,7 +498,6 @@ async fn principal_refresh_does_not_release_owned_names_or_proxy_rights() {
         .set_principals(vec![Principal::new(name("alice"))])
         .await
         .unwrap();
-    assert!(!active(&server));
     assert_eq!(server.act_as(ALICE, HELPER).await, StatusCode::FORBIDDEN);
     // Removing the Speaker must not turn "alice" into the Service's agent.
     assert!(

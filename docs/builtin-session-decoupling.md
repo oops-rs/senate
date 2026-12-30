@@ -311,18 +311,17 @@ Every root task candidate (`needs_triage` or `is_untriaged_speaker_request_relay
 
 ### Receiver-Side Delivery Re-Verification (Including Post-Wake)
 
-Authorization can expire or be revoked while a message sits in a local queue, waits on a human terminal dialogue hold, or triggers a hibernation cold wake:
+An authorization can end while a message sits in a local queue, waits on a human terminal dialogue hold, or triggers a hibernation cold wake. An approved action can also expire:
 
 ```text
-Authorized at root commit -> Queued / Waiting on Wake -> Revoked or Expired -> Recipient Wakes -> Delivery Recheck Cancels
+Authorized at root commit -> Queued / Waiting on Wake -> Ended or Expired -> Recipient Wakes -> Delivery Recheck Cancels
 ```
 
 Right before handing any batch to a live session (`Shared::deliver_to` -> `Shared::recheck_batches` in `crates/senate-machine/src/daemon/batch.rs`, mirrored in `crates/senate-a2a/src/seat.rs`), the receiver re-verifies:
 
 - **`ActionDispatchPayload` TTL:** Cancels with `action_dispatch_expired` if `dispatch.spec.expired(now)`.
 - **Requests without an authorization:** Cancels a root `Kind::Request` that carries none and was not written by the seat's own person with `unverified_request`, whatever an earlier verdict on it says.
-- **Work a chair answers for (`ExecutionAuthMode::Appointed`):** Asks the server for the permit; cancels with `delegation_revoked` if there is none, and holds the item if the server cannot say.
-- **Work that an execution proxy, a child budget or a personal grant authorized (`ExecutionAuthMode::{SecretaryProxy, Delegated, PersonalSecretary}`):** Cancels with `delegation_revoked`. Nobody can give one any more; old logs hold what they authorized.
+- **Work whose authorization can end:** Asks the server for the permit; cancels with `delegation_revoked` if there is none, and holds the item if the server cannot say. That is work a chair answers for (`ExecutionAuthMode::Appointed` and `Handoff`), work the Speaker gave (`Speaker`), and what an execution proxy, a child budget or a personal grant authorized (`SecretaryProxy`, `Delegated` and `PersonalSecretary`). Nobody can give one of those last three any more. Old logs still hold what they authorized, and the server gives no permit for it.
 - **Desk appointment revocation (`"desk-revoked"`):** Both before triggering a hibernation wake (`delivery.rs:446,501`) and inside `deliver_to` (`delivery.rs:659`), any queued desk-only item (`SPEAKER_META` and not directly addressed to `Address::senator(agent)`) is cancelled with `"desk-revoked"` if `!self.presided_by(&item.agent)`.
 
 ### Scoped `IntelligentTaskGrant` & `AgreementCheck` Boundaries
@@ -462,7 +461,7 @@ Any Senate with a configured `roster.speaker` (such as a human Speaker or an age
 | **Crash mid-outbound chat mirroring** | `ChatCoordinator` resumes from durable `Hub::cursor(committee, "speaker")`. | Checks `Hub::mirrors_of_seq` first; if the crash occurred after `ChatSurface::post` but before `put_mirror`/`set_cursor`, the platform deduplicates by identical `senate:<epoch>:<committee>:<seq>:<target>` `operation_id`. |
 | **Crash mid-commit of `MemoryDigest` + `MemoryPoint`s** | Task remains `Claimed` until `lease_until` expires, then returns to `Pending` for retry (or same worker retries with same `op_id`). | `DigestPayload` uses `["digest", committee, through]` and each point uses `["memory", committee, through, i]`; re-submitting commits any missing points while already-stored events return `duplicate = true`. |
 | **External secretary crashes or disconnects while holding task claim** | `IntelligentTaskClaim::is_active(now)` becomes `false` once `now >= lease_until` (`120s` default). | Next `list_tasks` or `claim_task` transitions task back to `Pending` on expiry. The next successful claim increments the attempt, fencing out late submissions. |
-| **Authorization ended while recipient daemon was down or hibernated** | `Shared::recheck_batches` runs before any push or hook handover after restart or wake. | Expired `ActionDispatch`, requests that nothing authorizes, and revoked `SPEAKER_META` desk items are cancelled locally before reaching the agent runtime. |
+| **Authorization ended while recipient daemon was down or hibernated** | `Shared::recheck_batches` runs before any push or hook handover after restart or wake. | Expired `ActionDispatch`, requests that nothing authorizes, work without a permit, and revoked `SPEAKER_META` desk items are cancelled locally before reaching the agent runtime. |
 
 ---
 

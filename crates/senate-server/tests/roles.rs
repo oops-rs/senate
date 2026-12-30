@@ -1593,7 +1593,6 @@ async fn a_stream_says_the_office_when_it_opens_and_when_the_desk_changes() {
     server.append("before the stream").await;
     let set = |list: &[&str]| SetSecretaries {
         secretaries: list.iter().map(|s| path(s)).collect(),
-        execution_proxies: None,
         acted_by: None,
     };
     let route = |senator: &str| senate_core::api::secretaries_of_path(&path(senator));
@@ -1662,7 +1661,6 @@ async fn secretaries_are_registered_by_whom_the_rules_allow_and_kept_across_a_re
     };
     let set = |list: &[&str], acted_by: Option<&str>| SetSecretaries {
         secretaries: list.iter().map(|s| path(s)).collect(),
-        execution_proxies: None,
         acted_by: acted_by.map(path),
     };
     let route = |senator: &str| senate_core::api::secretaries_of_path(&path(senator));
@@ -1759,44 +1757,6 @@ async fn ordinary_senator_forging_execution_auth_is_forbidden() {
     );
     api_error(
         server.post_event(ALICE, &forged).await,
-        StatusCode::FORBIDDEN,
-        "forbidden",
-    )
-    .await;
-    server.running.shutdown().await.unwrap();
-}
-
-#[tokio::test]
-async fn proxy_issuance_and_authorizing_forward_are_refused() {
-    let server = start(None, office_of_alice).await;
-    let route = senate_core::api::secretaries_of_path(&path("alice"));
-    let origin = Origin {
-        locator: "/senate::commons::senator::bob".parse().unwrap(),
-        thread: Seq(1),
-    };
-    let expired_body = json!({
-        "secretaries": ["claude"],
-        "execution_proxies": [
-            { "secretary": "claude", "expires_at": "2020-01-01T00:00:00Z" }
-        ]
-    });
-    let resp = put(&server, ALICE, &route, &expired_body).await;
-    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
-    let proxy_req = with_acted_by(
-        from_speaker(committee(), Kind::Request, "publish v0.14.4")
-            .to(Address::senator(&path("bob")))
-            .with_meta(meta::ORIGIN, origin.value())
-            .with_meta(
-                "execution_auth",
-                json!({
-                    "authorized_by": "alice",
-                    "mode": { "kind": "secretary_proxy", "secretary": "claude" }
-                }),
-            ),
-        "claude",
-    );
-    api_error(
-        server.post_event(ALICE, &proxy_req).await,
         StatusCode::FORBIDDEN,
         "forbidden",
     )
@@ -2406,92 +2366,36 @@ async fn a_committee_that_cannot_take_it_is_refused_with_why() {
     server.running.shutdown().await.unwrap();
 }
 
+/// Neither as the person's direct approval nor under an execution proxy, which
+/// an earlier version could give it.
 #[tokio::test]
-async fn ordinary_secretary_cannot_forge_direct_execution_auth_and_non_person_cannot_grant_proxy() {
+async fn a_secretary_cannot_authorize_a_request_in_the_persons_name() {
     let server = start(None, office_of_alice).await;
-    let route = senate_core::api::secretaries_of_path(&path("alice"));
     let origin = Origin {
         locator: "/senate::commons::senator::bob".parse().unwrap(),
         thread: Seq(1),
     };
-
-    let active_grant = json!({
-        "secretaries": ["claude"],
-        "execution_proxies": [
-            { "secretary": "claude", "expires_at": null }
-        ]
-    });
-    assert_eq!(
-        put(&server, ALICE, &route, &active_grant).await.status(),
-        StatusCode::FORBIDDEN
-    );
-
-    // Secretary attempting to issue Direct mode instead of SecretaryProxy is forbidden.
-    let direct_by_secretary = with_acted_by(
-        from_speaker(committee(), Kind::Request, "Run")
-            .to(Address::senator(&path("bob")))
-            .with_meta(meta::ORIGIN, origin.value())
-            .with_meta(
-                meta::EXECUTION_AUTH,
-                json!({
-                    "authorized_by": "alice",
-                    "mode": { "kind": "direct" }
-                }),
-            ),
-        "claude",
-    );
-    api_error(
-        server.post_event(ALICE, &direct_by_secretary).await,
-        StatusCode::FORBIDDEN,
-        "forbidden",
-    )
-    .await;
-
-    // Delegated acted_by cannot grant/modify execution_proxies even under the person's token.
-    let delegated = json!({
-        "secretaries": ["claude"],
-        "execution_proxies": [],
-        "acted_by": "claude"
-    });
-    api_error(
-        put(&server, ALICE, &route, &delegated).await,
-        StatusCode::FORBIDDEN,
-        "forbidden",
-    )
-    .await;
-
-    let proxy_req = with_acted_by(
-        from_speaker(committee(), Kind::Request, "Run")
-            .to(Address::senator(&path("bob")))
-            .with_meta(meta::ORIGIN, origin.value())
-            .with_meta(
-                meta::EXECUTION_AUTH,
-                json!({
-                    "authorized_by": "alice",
-                    "mode": { "kind": "secretary_proxy", "secretary": "claude" }
-                }),
-            ),
-        "claude",
-    );
-    assert_eq!(
-        server.post_event(ALICE, &proxy_req).await.status(),
-        StatusCode::FORBIDDEN
-    );
-
-    let revoke = json!({
-        "secretaries": ["claude"],
-        "execution_proxies": []
-    });
-    assert_eq!(
-        put(&server, ALICE, &route, &revoke).await.status(),
-        StatusCode::OK
-    );
-    api_error(
-        server.post_event(ALICE, &proxy_req).await,
-        StatusCode::FORBIDDEN,
-        "forbidden",
-    )
-    .await;
+    for mode in [
+        json!({ "kind": "direct" }),
+        json!({ "kind": "secretary_proxy", "secretary": "claude" }),
+    ] {
+        let request = with_acted_by(
+            from_speaker(committee(), Kind::Request, "Run")
+                .to(Address::senator(&path("bob")))
+                .with_meta(meta::ORIGIN, origin.value())
+                .with_meta(
+                    meta::EXECUTION_AUTH,
+                    json!({ "authorized_by": "alice", "mode": mode }),
+                ),
+            "claude",
+        );
+        api_error(
+            server.post_event(ALICE, &request).await,
+            StatusCode::FORBIDDEN,
+            "forbidden",
+        )
+        .await;
+    }
     server.running.shutdown().await.unwrap();
 }
 
@@ -2728,16 +2632,7 @@ async fn a_grant_needs_an_unauthorized_root_and_a_proxy_cannot_authorize() {
     )
     .await;
 
-    // A person cannot issue a new proxy. A secretary cannot approve.
-    let route = senate_core::api::secretaries_of_path(&path("alice"));
-    let active = json!({
-        "secretaries": ["claude"],
-        "execution_proxies": [{ "secretary": "claude", "expires_at": null }]
-    });
-    assert_eq!(
-        put(&server, ALICE, &route, &active).await.status(),
-        StatusCode::FORBIDDEN
-    );
+    // A secretary cannot approve.
     let root = forwarded_root(&server, "Proxy-authorized later").await;
     let proxy = with_acted_by(
         grant(
@@ -2873,7 +2768,7 @@ async fn mailbox_forward_links_a_non_desk_thread_and_retries_its_receipt_once() 
 }
 
 #[tokio::test]
-async fn mailbox_forward_checks_the_actual_actor_and_refuses_proxy_authority() {
+async fn mailbox_forward_checks_the_actual_actor() {
     use senate_core::{EventId, ExecutionAuthMode, ExecutionAuthPayload, api::ThreadOperation};
 
     let server = start(None, office_of_alice).await;
@@ -2933,34 +2828,6 @@ async fn mailbox_forward_checks_the_actual_actor_and_refuses_proxy_authority() {
     assert_eq!(direct.kind, Kind::Request);
     assert_eq!(auth.mode, ExecutionAuthMode::Direct);
     assert_eq!(auth.authorized_by, name("alice"));
-
-    let route = senate_core::api::secretaries_of_path(&path("alice"));
-    let expires = (chrono::Utc::now() + chrono::Duration::hours(1)).to_rfc3339();
-    let grant = |expires_at: &str| {
-        json!({
-            "secretaries": ["claude"],
-            "execution_proxies": [{ "secretary": "claude", "expires_at": expires_at }]
-        })
-    };
-    assert_eq!(
-        put(&server, ALICE, &route, &grant(&expires)).await.status(),
-        StatusCode::FORBIDDEN
-    );
-    let command = forward("claude");
-    assert_eq!(
-        put(&server, ALICE, &route, &grant("2020-01-01T00:00:00Z"))
-            .await
-            .status(),
-        StatusCode::FORBIDDEN
-    );
-    for command in [command, forward("claude")] {
-        api_error(
-            server.post_event(ALICE, &command).await,
-            StatusCode::FORBIDDEN,
-            "forbidden",
-        )
-        .await;
-    }
 }
 
 #[tokio::test]

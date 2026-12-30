@@ -344,7 +344,6 @@ async fn senate_with(owners: Vec<Name>) -> Running {
     let roster = RosterConfig {
         speaker: None,
         secretaries: Default::default(),
-        execution_proxies: Default::default(),
         principals: ["alice", "bob"]
             .into_iter()
             .map(|h| Principal::new(name(h)))
@@ -1356,7 +1355,7 @@ fn receipts(log: &[Event], root: &Event) -> Vec<(Event, senate_core::ActionRecei
 
 #[tokio::test]
 async fn an_action_goes_out_as_text_and_data_and_completes_from_the_task_state() {
-    use senate_core::BatchReceiptPhase as Phase;
+    use senate_core::ActionReceiptPhase as Phase;
     let s = seat_with(false, vec![name("bob")]).await;
     let dispatch = approve_action(&s.running, &[("target", "site")]).await;
     let answer = wait_for(
@@ -1399,7 +1398,7 @@ async fn an_action_goes_out_as_text_and_data_and_completes_from_the_task_state()
 
 #[tokio::test]
 async fn a_failed_task_fails_the_action_and_a_direct_reply_ends_none() {
-    use senate_core::BatchReceiptPhase as Phase;
+    use senate_core::ActionReceiptPhase as Phase;
     let s = seat_with(false, vec![name("bob")]).await;
     let failing = approve_action(&s.running, &[("mode", "fail")]).await;
     wait_for(

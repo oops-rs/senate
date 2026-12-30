@@ -5,12 +5,8 @@ mod common;
 use common::*;
 use reqwest::{Method, StatusCode};
 use senate_core::{
-    Address, Event, ExecutionAuthPayload, Kind, NewEvent, Seq, TriagePayload, TriageVerdict,
-    api::AppendResponse, meta,
-};
-use senate_core::{
-    CommitteeSeatAction, EventId, StatusPayload, StatusState,
-    api::{SetCommitteeSeat, committee_seat_path},
+    Address, Event, EventId, ExecutionAuthPayload, Kind, NewEvent, Seq, TriagePayload,
+    TriageVerdict, api::AppendResponse, meta,
 };
 use senate_log::{LogStore, MemoryStore};
 use serde_json::{Value, json};
@@ -201,144 +197,81 @@ async fn active(s: &TestServer, e: &Event) -> bool {
     r.json::<Value>().await.unwrap()["event_id"] == json!(e.id)
 }
 
-// Replay the two immutable stamps written by a pre-upgrade server.
-async fn legacy_child(store: Arc<MemoryStore>) -> (TestServer, Event, Event) {
+/// An earlier version let a chair, a secretary or the holder of a personal
+/// grant authorize work without the person. Those requests stay in the log.
+#[tokio::test]
+async fn what_a_retired_kind_of_grant_authorized_gets_no_permit() {
+    use senate_core::ExecutionAuthMode;
+    let store = Arc::new(MemoryStore::new());
     let s = start(store.clone()).await;
     let root = parent(&s).await;
     s.running.shutdown().await.unwrap();
     let expiry = chrono::Utc::now() + chrono::TimeDelta::hours(1);
+    let budget = json!({"limit":1,"expires_at":expiry});
     let grant = ExecutionAuthPayload::grant_id(&root);
-    store
-        .append(
-            NewEvent::new(
-                committee(),
-                Kind::Note,
-                person_addr("alice"),
-                "Execution authorized for this request.",
-            )
-            .in_thread(root.seq)
-            .with_id(grant.clone())
-            .with_to(root.to.clone())
-            .with_meta(
-                meta::EXECUTION_AUTH,
-                ExecutionAuthPayload {
-                    authorized_by: name("alice"),
-                    mode: senate_core::ExecutionAuthMode::Direct,
-                    note: None,
-                    target_event_id: Some(root.id.clone()),
-                }
-                .value(),
-            )
-            .with_meta(
-                meta::DELEGATION_BUDGET,
-                json!({"limit":1,"expires_at":expiry}),
-            ),
-        )
-        .await
-        .unwrap();
-    let child=store.append(NewEvent::new(committee(),Kind::Request,agent_addr("lead"),"review")
-        .to(agent_addr("existing"))
-        .with_meta(meta::EXECUTION_AUTH,ExecutionAuthPayload{authorized_by:name("alice"),mode:senate_core::ExecutionAuthMode::Delegated{parent:root.seq,grant_id:grant,command_id:EventId::new(),slot:0,worker:path("existing")},note:None,target_event_id:None}.value())
-        .with_meta(meta::DELEGATION,json!({"parent":root.seq,"parent_id":root.id,"scope":"review","slot":0,"expires_at":expiry}))).await.unwrap().event;
-    let s = start(store).await;
-    assert!(active(&s, &child).await);
-    (s, root, child)
-}
-
-#[tokio::test]
-async fn legacy_child_expiry_and_revocation_survive_restart() {
-    let store = Arc::new(MemoryStore::new());
-    let (s, root, child) = legacy_child(store.clone()).await;
-    let permit = s
-        .request(
-            Method::GET,
-            &senate_core::api::delegation_path(&committee(), child.seq),
-            ALICE,
-        )
-        .send()
-        .await
-        .unwrap()
-        .json::<senate_core::DelegationPermit>()
-        .await
-        .unwrap();
-    let expires = permit.expires_at.unwrap();
-    assert!(permit.allows(
-        &child,
-        &path("existing"),
-        &permit.owner,
-        expires - chrono::TimeDelta::milliseconds(1)
-    ));
-    assert!(!permit.allows(&child, &path("existing"), &permit.owner, expires));
-    let revoke = command(
-        root.seq,
-        person_addr("alice"),
-        json!({"action":"revoke_delegation"}),
-    );
-    let first = post(&s, &revoke).await;
-    s.running.shutdown().await.unwrap();
-    let s = start(store).await;
-    assert_eq!(post(&s, &revoke).await.event.id, first.event.id);
-    assert!(!active(&s, &child).await);
-}
-
-#[tokio::test]
-async fn legacy_child_ends_on_archive_takeover_owner_or_seat_change() {
-    for change in ["archive", "takeover", "owner", "seat"] {
-        let store = Arc::new(MemoryStore::new());
-        let (s, root, child) = legacy_child(store.clone()).await;
-        match change {
-            "seat" => {
-                for action in [CommitteeSeatAction::Unseat, CommitteeSeatAction::Join] {
-                    let response = s
-                        .request(Method::PUT, &committee_seat_path(&committee()), ALICE)
-                        .json(&SetCommitteeSeat {
-                            senator: path("existing"),
-                            action,
-                            id: EventId::new(),
-                            acted_by: None,
-                            duty: None,
-                            keep_alias: false,
-                        })
-                        .send()
-                        .await
-                        .unwrap();
-                    assert!(
-                        response.status().is_success(),
-                        "{}",
-                        response.text().await.unwrap()
-                    );
-                }
-            }
-            "owner" => {
-                s.running.shutdown().await.unwrap();
-                let changed = TestServer::start_configured(store.clone(), |c| {
-                    c.roster.speaker = Some("senator::alice".parse().unwrap());
-                    c.roster.agents = vec![seated("lead", "alice"), seated("existing", "bob")];
-                })
-                .await;
-                assert!(!active(&changed, &child).await);
-                changed.running.shutdown().await.unwrap();
-                let s = start(store).await;
-                assert!(!active(&s, &child).await);
-                continue;
-            }
-            _ => {
-                let mut status = StatusPayload::new(StatusState::Archived);
-                if change == "takeover" {
-                    status = StatusPayload::new(StatusState::Suspended);
-                    status.takeover = Some(name("alice"));
-                }
-                post(
-                    &s,
-                    &NewEvent::new(committee(), Kind::Status, person_addr("alice"), "")
-                        .in_thread(root.seq)
-                        .with_meta(meta::STATUS, status.value()),
-                )
-                .await;
-            }
+    let auth = |mode, target_event_id| {
+        ExecutionAuthPayload {
+            authorized_by: name("alice"),
+            mode,
+            note: None,
+            target_event_id,
         }
-        s.running.shutdown().await.unwrap();
-        let s = start(store).await;
-        assert!(!active(&s, &child).await, "{change}");
+        .value()
+    };
+    let approval = NewEvent::new(committee(), Kind::Note, person_addr("alice"), "approved")
+        .in_thread(root.seq)
+        .with_id(grant.clone())
+        .with_to(root.to.clone())
+        .with_meta(
+            meta::EXECUTION_AUTH,
+            auth(ExecutionAuthMode::Direct, Some(root.id.clone())),
+        )
+        .with_meta("delegation_budget", budget.clone());
+    store.append(approval).await.unwrap();
+    let mut asked = Vec::new();
+    for (from, to, mode, key, value) in [
+        (
+            "lead",
+            "existing",
+            ExecutionAuthMode::Delegated {
+                parent: root.seq,
+                grant_id: grant,
+                command_id: EventId::new(),
+                slot: 0,
+                worker: path("existing"),
+            },
+            "delegation",
+            json!({"parent":root.seq,"parent_id":root.id,"scope":"review","slot":0,"expires_at":expiry}),
+        ),
+        (
+            "fresh",
+            "lead",
+            ExecutionAuthMode::PersonalSecretary {
+                secretary: path("fresh"),
+                grant_id: EventId::new(),
+                slot: 0,
+            },
+            "delegation_budget",
+            budget,
+        ),
+        (
+            "fresh",
+            "existing",
+            ExecutionAuthMode::SecretaryProxy {
+                secretary: path("fresh"),
+            },
+            meta::ACTED_BY,
+            json!("fresh"),
+        ),
+    ] {
+        let request = NewEvent::new(committee(), Kind::Request, agent_addr(from), "review")
+            .to(agent_addr(to))
+            .with_meta(meta::EXECUTION_AUTH, auth(mode, None))
+            .with_meta(key, value);
+        asked.push(store.append(request).await.unwrap().event);
+    }
+    let s = start(store).await;
+    for request in asked {
+        assert!(!active(&s, &request).await, "{request:?}");
     }
 }

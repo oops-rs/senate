@@ -87,7 +87,7 @@ Before waking a worker or handing off a request, the
 bridge or A2A seat checks `GET /v1/committees/{committee}/delegation?seq={seq}`
 on the configured Senate server. The check sends the committee and event
 number with normal authentication. It returns only the current owner's
-event and grant IDs, seat, owner and optional expiry, or no permit.
+event and grant IDs, seat and owner, or no permit.
 There is no additional service.
 
 The control plane replaces any `X-Senate-Node-Relay` values on a forwarded

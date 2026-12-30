@@ -814,17 +814,6 @@ async fn append(
 ) -> Result<Json<AppendResponse>, ApiFailure> {
     let committee = committee_path(path)?;
     let event = json_body(body)?;
-    if event
-        .meta
-        .get(senate_core::api::ThreadOperation::META_KEY)
-        .and_then(|op| op.get("action"))
-        .and_then(|v| v.as_str())
-        == Some("delegate")
-    {
-        return Err(ApiFailure::forbidden(
-            "Delegation budgets have been retired / 已取消委派额度",
-        ));
-    }
     procedure::invoke(
         &state,
         &person,

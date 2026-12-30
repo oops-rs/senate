@@ -161,7 +161,10 @@ fn thread_row(committee: &CommitteeId, t: senate_core::task::ThreadSummary) -> C
             .map(|o| Address::senator(&o.agent).to_string()),
         state: t.state.to_string(),
         waits_on: t.waits().map(|waits| match waits {
-            senate_core::task::WaitsOn::Agents => "agents".into(),
+            // The chair, the Speaker or an agent decides first: not the person.
+            senate_core::task::WaitsOn::Agents | senate_core::task::WaitsOn::Decision { .. } => {
+                "agents".into()
+            }
             senate_core::task::WaitsOn::Person => "person".into(),
             senate_core::task::WaitsOn::Acceptance { .. } => "acceptance".into(),
         }),

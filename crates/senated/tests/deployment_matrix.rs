@@ -226,7 +226,6 @@ async fn groups_a_c_f_h_run_full_governance_gateway_and_memory_without_builtin()
         let roster = RosterConfig {
             speaker: Some("senator::alice".parse().unwrap()),
             secretaries: Default::default(),
-            execution_proxies: Default::default(),
             principals: vec![
                 principal_with_chat("alice", "u_alice"),
                 principal_with_chat("bob", "u_bob"),
@@ -320,7 +319,6 @@ async fn groups_a_c_f_h_run_full_governance_gateway_and_memory_without_builtin()
             )]
             .into_iter()
             .collect(),
-            execution_proxies: Default::default(),
             principals: vec![
                 principal_with_chat("alice", "u_alice"),
                 principal_with_chat("bob", "u_bob"),
@@ -455,7 +453,6 @@ async fn groups_a_c_f_h_run_full_governance_gateway_and_memory_without_builtin()
             secretaries: [(presider.clone(), vec![backup_agent.clone()])]
                 .into_iter()
                 .collect(),
-            execution_proxies: Default::default(),
             principals: vec![
                 principal_with_chat("alice", "u_alice"),
                 principal_with_chat("bob", "u_bob"),
@@ -557,7 +554,6 @@ async fn groups_b_d_e_g_and_builtin_second_order_and_triage_duty_off() {
             secretaries: [("alice".parse().unwrap(), vec![clerk.clone()])]
                 .into_iter()
                 .collect(),
-            execution_proxies: Default::default(),
             principals: vec![
                 Principal::new(Name::new("alice").unwrap()),
                 Principal::new(Name::new("bob").unwrap()),
@@ -733,7 +729,6 @@ async fn groups_b_d_e_g_and_builtin_second_order_and_triage_duty_off() {
             ]
             .into_iter()
             .collect(),
-            execution_proxies: Default::default(),
             principals: vec![
                 Principal::new(Name::new("alice").unwrap()),
                 Principal::new(Name::new("bob").unwrap()),
@@ -819,7 +814,6 @@ fn contention_roster(paused: usize) -> (RosterConfig, Vec<SenatorName>) {
         secretaries: [("alice".parse().unwrap(), secs.clone())]
             .into_iter()
             .collect(),
-        execution_proxies: Default::default(),
         principals: vec![
             Principal::new(Name::new("alice").unwrap()),
             Principal::new(Name::new("bob").unwrap()),

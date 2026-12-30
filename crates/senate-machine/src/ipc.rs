@@ -4573,7 +4573,7 @@ pub struct RecipientNote {
 /// [`senate_core::ActionReceipt`] comes from the dispatch itself.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ActionReceiptInput {
-    pub phase: senate_core::BatchReceiptPhase,
+    pub phase: senate_core::ActionReceiptPhase,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub evidence_ref: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

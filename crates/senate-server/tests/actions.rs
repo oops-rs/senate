@@ -21,7 +21,7 @@ use senate_core::api::{
 };
 use senate_core::task::{WatchdogPayload, WatchdogPhase};
 use senate_core::{
-    Address, BatchReceiptPhase, Event, EventId, HubError, Kind, Locale, MemoryPayload, NewEvent,
+    ActionReceiptPhase, Address, Event, EventId, HubError, Kind, Locale, MemoryPayload, NewEvent,
     OrderSchedule, OrderScope, OrderState, ProposalEffect, ProposalPayload, ProposalState,
     ProposalVote, Seq, StandingOrderSpec, StatusPayload, StatusState, meta,
 };
@@ -156,7 +156,7 @@ async fn get(server: &TestServer, seq: Seq) -> Event {
 fn receipt_event(
     root: &Event,
     from: &str,
-    phase: BatchReceiptPhase,
+    phase: ActionReceiptPhase,
     evidence: Option<&str>,
 ) -> NewEvent {
     let receipt =
@@ -581,7 +581,7 @@ async fn clients_cannot_forge_a_dispatch_or_a_receipt() {
     )
     .await;
     // A seat never reports "uncertain".
-    let mut uncertain = receipt_event(&dispatch, "deployer", BatchReceiptPhase::Started, None);
+    let mut uncertain = receipt_event(&dispatch, "deployer", ActionReceiptPhase::Started, None);
     uncertain.meta[meta::ACTION_RECEIPT]["phase"] = json!("uncertain");
     error_text(
         server.post_event(ALICE, &uncertain).await,
@@ -597,7 +597,7 @@ async fn clients_cannot_forge_a_dispatch_or_a_receipt() {
         )
         .await;
     let plain = json_of::<AppendResponse>(plain, StatusCode::OK).await.event;
-    let mut elsewhere = receipt_event(&dispatch, "deployer", BatchReceiptPhase::Started, None);
+    let mut elsewhere = receipt_event(&dispatch, "deployer", ActionReceiptPhase::Started, None);
     elsewhere.thread = Some(plain.seq);
     error_text(
         server.post_event(ALICE, &elsewhere).await,
@@ -605,21 +605,21 @@ async fn clients_cannot_forge_a_dispatch_or_a_receipt() {
     )
     .await;
     // Another seat.
-    let other = receipt_event(&dispatch, "claude", BatchReceiptPhase::Completed, None);
+    let other = receipt_event(&dispatch, "claude", ActionReceiptPhase::Completed, None);
     error_text(
         server.post_event(ALICE, &other).await,
         StatusCode::FORBIDDEN,
     )
     .await;
     // A person, writing as themselves.
-    let person = receipt_event(&dispatch, "alice", BatchReceiptPhase::Completed, None);
+    let person = receipt_event(&dispatch, "alice", ActionReceiptPhase::Completed, None);
     error_text(
         server.post_event(ALICE, &person).await,
         StatusCode::FORBIDDEN,
     )
     .await;
     // The seat, on someone's behalf.
-    let proxied = receipt_event(&dispatch, "deployer", BatchReceiptPhase::Completed, None)
+    let proxied = receipt_event(&dispatch, "deployer", ActionReceiptPhase::Completed, None)
         .on_behalf_of(person_addr("alice"));
     assert!(
         server
@@ -629,7 +629,7 @@ async fn clients_cannot_forge_a_dispatch_or_a_receipt() {
             .is_client_error()
     );
     // Naming another action.
-    let mut wrong = receipt_event(&dispatch, "deployer", BatchReceiptPhase::Started, None);
+    let mut wrong = receipt_event(&dispatch, "deployer", ActionReceiptPhase::Started, None);
     wrong.meta[meta::ACTION_RECEIPT]["action"] = json!("rollback");
     error_text(
         server.post_event(ALICE, &wrong).await,
@@ -638,7 +638,7 @@ async fn clients_cannot_forge_a_dispatch_or_a_receipt() {
     .await;
 
     // The seat itself: accepted, and a retry is stored once.
-    let started = receipt_event(&dispatch, "deployer", BatchReceiptPhase::Started, None);
+    let started = receipt_event(&dispatch, "deployer", ActionReceiptPhase::Started, None);
     let first: AppendResponse =
         json_of(server.post_event(ALICE, &started).await, StatusCode::OK).await;
     let again: AppendResponse =
@@ -674,7 +674,7 @@ async fn a_terminal_receipt_is_remembered_once_by_the_speakers_office() {
         server
             .post_event(
                 ALICE,
-                &receipt_event(&dispatch, "deployer", BatchReceiptPhase::Started, None),
+                &receipt_event(&dispatch, "deployer", ActionReceiptPhase::Started, None),
             )
             .await,
         StatusCode::OK,
@@ -695,7 +695,7 @@ async fn a_terminal_receipt_is_remembered_once_by_the_speakers_office() {
     let done = receipt_event(
         &dispatch,
         "deployer",
-        BatchReceiptPhase::Completed,
+        ActionReceiptPhase::Completed,
         Some("https://ci.example/run/7"),
     );
     let receipt = json_of::<AppendResponse>(server.post_event(ALICE, &done).await, StatusCode::OK)
@@ -833,7 +833,7 @@ async fn the_watchdog_reports_a_started_action_with_no_outcome_once() {
         server
             .post_event(
                 ALICE,
-                &receipt_event(&dispatch, "deployer", BatchReceiptPhase::Started, None),
+                &receipt_event(&dispatch, "deployer", ActionReceiptPhase::Started, None),
             )
             .await,
         StatusCode::OK,
@@ -876,7 +876,7 @@ async fn the_watchdog_reports_a_started_action_with_no_outcome_once() {
     );
     // A completed action is never reported.
     let (_, finished) = dispatched(&server).await;
-    for phase in [BatchReceiptPhase::Started, BatchReceiptPhase::Completed] {
+    for phase in [ActionReceiptPhase::Started, ActionReceiptPhase::Completed] {
         json_of::<AppendResponse>(
             server
                 .post_event(ALICE, &receipt_event(&finished, "deployer", phase, None))

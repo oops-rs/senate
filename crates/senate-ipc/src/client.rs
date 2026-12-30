@@ -1063,7 +1063,6 @@ impl ApiClient {
         let url = self.url(&api::secretaries_of_path(senator));
         let body = api::SetSecretaries {
             secretaries,
-            execution_proxies: None,
             acted_by,
         };
         let resp = self.authed(self.http.put(url)).json(&body).send().await?;
@@ -1081,7 +1080,6 @@ impl ApiClient {
         let url = self.url(&api::secretaries_of_path(senator));
         let body = api::SetSecretaries {
             secretaries: vec![secretary],
-            execution_proxies: None,
             acted_by,
         };
         let resp = self.authed(self.http.post(url)).json(&body).send().await?;

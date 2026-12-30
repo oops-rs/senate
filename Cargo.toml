@@ -12,7 +12,7 @@ repository = "https://github.com/oops-rs/senate"
 # Every version is chosen once, here. A member names what it uses with
 # `workspace = true`.
 [workspace.dependencies]
-sins = { version = "=0.9.1", default-features = false }
+sins = { version = "=0.10.0", default-features = false }
 # Members, bottom of the stack first.
 senate-observe = { path = "crates/senate-observe", version = "0.48.4" }
 senate-observe-client = { path = "crates/senate-observe-client", version = "0.48.4" }
@@ -148,3 +148,7 @@ unsafe_code = "deny"
 dbg_macro = "warn"
 todo = "warn"
 unwrap_used = "warn"
+
+# Until SINS 0.10.0 is on crates.io: its merge commit. Take this out then.
+[patch.crates-io]
+sins = { git = "https://github.com/oops-rs/sins", rev = "0f489f7126df4afd88073f8ac0bc5aaab4b311bd" }

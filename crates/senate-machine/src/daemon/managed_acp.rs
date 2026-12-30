@@ -582,7 +582,6 @@ mod tests {
             speaker: SenatorId::here("desk-speaker".parse().unwrap()),
             kind: SenatorKind::Agent,
             desk: vec![worker.parse().unwrap()],
-            execution_proxies: Vec::new(),
             built_in: None,
         }
     }

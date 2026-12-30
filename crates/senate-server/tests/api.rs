@@ -2065,7 +2065,6 @@ async fn pending_acceptance_and_linked_downstream_mirror_lifecycle() {
         secretaries: [(path("alice"), vec![path("secretary-bot")])]
             .into_iter()
             .collect(),
-        execution_proxies: Default::default(),
         principals: vec![
             senate_core::Principal::new(name("alice")),
             senate_core::Principal::new(name("bob")),

@@ -52,12 +52,21 @@ impl Faulty {
 #[async_trait]
 impl LogStore for Faulty {
     async fn append(&self, event: NewEvent) -> Result<Appended, LogError> {
+        let stored = self.append_bound(event, &[]).await?;
+        Ok(stored.expect("nothing is bound"))
+    }
+
+    async fn append_bound(
+        &self,
+        event: NewEvent,
+        bindings: &[(String, serde_json::Value)],
+    ) -> Result<Option<Appended>, LogError> {
         if self
             .skip
             .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
             .is_ok()
         {
-            return self.inner.append(event).await;
+            return self.inner.append_bound(event, bindings).await;
         }
         let fault = self.fault.swap(NO_FAULT, Ordering::SeqCst);
         if fault == CRASH_BEFORE_COMMIT {
@@ -67,7 +76,7 @@ impl LogStore for Faulty {
             self.entered.notify_one();
             self.release.notified().await;
         }
-        let result = self.inner.append(event).await;
+        let result = self.inner.append_bound(event, bindings).await;
         match fault {
             CRASH_AFTER_COMMIT => panic!("injected crash after commit"),
             LOSE_ACK_AFTER_COMMIT => Err(LogError::Task("lost ack after commit".into())),

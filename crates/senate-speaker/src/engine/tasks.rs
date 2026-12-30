@@ -144,15 +144,8 @@ impl Engine {
         if !self.judges(&event.committee) {
             return Ok(RootVerdict::Skip);
         }
-        if let Some(deterministic) = senate_core::deterministic_root_triage(
-            event,
-            &self.roster,
-            &[],
-            &Default::default(),
-            &[],
-            l,
-            chrono::Utc::now(),
-        ) {
+        if let Some(deterministic) = senate_core::deterministic_root_triage(event, &self.roster, l)
+        {
             return Ok(RootVerdict::Write(deterministic));
         }
         match self.desk_turn(&event.committee).await {
@@ -198,10 +191,7 @@ impl Engine {
             chat,
             to,
             &self.roster,
-            &Default::default(),
-            &[],
             self.locale(committee),
-            chrono::Utc::now(),
         )
     }
 

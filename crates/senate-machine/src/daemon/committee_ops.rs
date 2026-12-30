@@ -1166,14 +1166,6 @@ impl Shared {
         reviewed: Option<ipc::ReviewedTask>,
         operation: api::ThreadOperation,
     ) -> Result<Posted, IpcError> {
-        if matches!(
-            operation,
-            api::ThreadOperation::Delegate { .. } | api::ThreadOperation::RevokeDelegation
-        ) {
-            return Err(IpcError::bad_request(
-                "Delegation budgets have been retired / 已取消委派额度",
-            ));
-        }
         let from = if selector == &SessionSelector::default() {
             self.person()
         } else {

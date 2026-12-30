@@ -5427,11 +5427,11 @@ fn required(value: Option<String>, name: &str) -> Result<String, String> {
 }
 
 /// The word an `action_receipt` has as its `phase`.
-fn receipt_phase(phase: &str) -> Result<senate_core::BatchReceiptPhase, String> {
+fn receipt_phase(phase: &str) -> Result<senate_core::ActionReceiptPhase, String> {
     match phase.trim() {
-        "started" => Ok(senate_core::BatchReceiptPhase::Started),
-        "completed" => Ok(senate_core::BatchReceiptPhase::Completed),
-        "failed" => Ok(senate_core::BatchReceiptPhase::Failed),
+        "started" => Ok(senate_core::ActionReceiptPhase::Started),
+        "completed" => Ok(senate_core::ActionReceiptPhase::Completed),
+        "failed" => Ok(senate_core::ActionReceiptPhase::Failed),
         other => Err(format!(
             "action_receipt.phase must be started, completed or failed, not {other:?}"
         )),
@@ -6133,11 +6133,11 @@ mod tests {
     fn a_receipt_phase_is_one_of_three_words() {
         assert_eq!(
             receipt_phase(" started ").unwrap(),
-            senate_core::BatchReceiptPhase::Started
+            senate_core::ActionReceiptPhase::Started
         );
         assert_eq!(
             receipt_phase("failed").unwrap(),
-            senate_core::BatchReceiptPhase::Failed
+            senate_core::ActionReceiptPhase::Failed
         );
         let err = receipt_phase("done").unwrap_err();
         assert!(err.starts_with("action_receipt.phase"), "{err}");

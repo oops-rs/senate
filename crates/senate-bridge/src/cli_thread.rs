@@ -295,9 +295,6 @@ fn mutate(at: ThreadAt, operation: ThreadOperation, output: Output) -> anyhow::R
     let closes = matches!(operation, ThreadOperation::Close { hold: false, .. });
     let verb = match &operation {
         ThreadOperation::Forward { .. } => locale.pick("已转发至", "Forwarded to"),
-        ThreadOperation::Delegate { .. } | ThreadOperation::RevokeDelegation => {
-            anyhow::bail!("Delegation budgets have been retired / 已取消委派额度")
-        }
         ThreadOperation::Assign { .. } => locale.pick("已分派", "Assigned"),
         ThreadOperation::Authorize { refuse: true } => {
             locale.pick("已拒绝授权", "Refused execution of")

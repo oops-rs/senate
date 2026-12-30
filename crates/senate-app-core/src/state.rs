@@ -1782,6 +1782,7 @@ pub(crate) mod inbox_fixtures {
                 event: event.into_event(senate_core::Seq(7), Utc::now()),
                 awaiting: Awaiting::Addressed,
                 intended: intended.then(|| "other::senator::alice".parse().unwrap()),
+                waiting: None,
             }
         };
         for kind in [Kind::Request, Kind::Question] {

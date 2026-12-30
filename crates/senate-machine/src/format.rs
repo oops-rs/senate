@@ -910,7 +910,7 @@ fn verified_for(
 
 /// An execution proxy, a child budget or a personal grant: old logs name
 /// them, nobody can give one any more, and none authorizes anything.
-pub(crate) fn is_retired(mode: &senate_core::ExecutionAuthMode) -> bool {
+fn is_retired(mode: &senate_core::ExecutionAuthMode) -> bool {
     matches!(
         mode,
         senate_core::ExecutionAuthMode::SecretaryProxy { .. }
@@ -2141,7 +2141,6 @@ mod tests {
 
     fn triage(verdict: TriageVerdict, reason: Option<&str>) -> serde_json::Value {
         TriagePayload {
-            seat_grants: None,
             verdict,
             p_needs_human: 0.4,
             p_agent: 0.3,

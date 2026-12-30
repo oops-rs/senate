@@ -51,7 +51,6 @@ async fn run() -> anyhow::Result<()> {
         let roster = RosterConfig {
             speaker: None,
             secretaries: Default::default(),
-            execution_proxies: Default::default(),
             principals: vec![Principal::new(alice.clone())],
             agents: vec![SeatedAgent::new(chair.clone(), alice.clone())],
         };
