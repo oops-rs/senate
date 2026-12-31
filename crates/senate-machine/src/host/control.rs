@@ -13,7 +13,7 @@ use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _, BufReader};
 
 use super::directory;
 use super::prompt::{self, NoChoice, PermissionChoice};
-use super::{Tty, VIEWER_IDLE_NS, Viewer, ViewerActivity, accept, input, observed_at};
+use super::{SLOW_START, Tty, VIEWER_IDLE_NS, Viewer, ViewerActivity, accept, input, observed_at};
 use crate::ipc::{self, IpcError, codes};
 use crate::paths::Paths;
 use crate::state::Store;
@@ -556,12 +556,12 @@ async fn type_line_once(
         let _ = stream.write_u8(DROP_GONE).await;
         return;
     }
-    let quiet_ns = u64::try_from(quiet.as_nanos()).unwrap_or(u64::MAX);
-    let remaining = |since: u64| {
+    let remaining = |since: u64, quiet: Duration| {
+        let quiet = u64::try_from(quiet.as_nanos()).unwrap_or(u64::MAX);
         let since = now.saturating_sub(since);
-        (since < quiet_ns).then(|| Duration::from_nanos(quiet_ns - since))
+        (since < quiet).then(|| Duration::from_nanos(quiet - since))
     };
-    let wait = match remaining(input_at).filter(|_| input_at > 0) {
+    let wait = match remaining(input_at, quiet).filter(|_| input_at > 0) {
         Some(wait) => Some((TYPED_RECENTLY, wait)),
         None => match tty.screen.program().map(|report| report.state) {
             Some(
@@ -574,7 +574,15 @@ async fn type_line_once(
             // while a background task runs, however long that takes. A turn
             // keeps drawing, so a quiet screen is one that takes a line.
             Some(super::evidence::Program::Working) | None => {
-                remaining(tty.screen.last_output()).map(|wait| (TUI_BUSY, wait))
+                let output = tty.screen.last_output();
+                let wait = if output == tty.screen.started {
+                    // It has drawn nothing: it is quiet because it is still
+                    // starting, and would lose the line.
+                    remaining(output, quiet.max(SLOW_START)).map(|wait| wait.min(quiet))
+                } else {
+                    remaining(output, quiet)
+                };
+                wait.map(|wait| (TUI_BUSY, wait))
             }
         },
     };
@@ -1166,6 +1174,43 @@ mod tests {
         Ok(())
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn a_wake_waits_for_a_tui_that_has_drawn_nothing_yet() -> anyhow::Result<()> {
+        let quiet = Duration::from_secs(10);
+        for draws in [true, false] {
+            let (pty, _pts) = pty_process::open()?;
+            let (_, write) = pty.into_split();
+            let tty = Tty::new(write, Scheme::Light, 24, 80);
+            let viewer = Mutex::new(Viewer {
+                path: PathBuf::new(),
+                activity: ViewerActivity::default(),
+                dirty: false,
+                draft: input::Draft::default(),
+                answered_at: 0,
+            });
+            let (mut server, mut client) = UnixStream::pair()?;
+            let started = tty.screen.started;
+            let after = |secs: u64| started + secs * 1_000_000_000;
+            // Quiet for longer than a wake asks for, as agy is while it
+            // waits for an MCP server.
+            for (secs, wait) in [(12, 10_000), (40, 5_000)] {
+                wake_once(&mut server, &viewer, &tty, quiet, || after(secs)).await;
+                assert_eq!(reply(&mut client).await?, (TUI_BUSY, Some(wait)));
+            }
+            if draws {
+                // From here on it is any other TUI.
+                tty.screen.set_last_output(after(41));
+                wake_once(&mut server, &viewer, &tty, quiet, || after(46)).await;
+                assert_eq!(reply(&mut client).await?, (TUI_BUSY, Some(5_000)));
+            }
+            // One that never draws is typed into in the end: only a wake it
+            // does not answer gets its sender told.
+            wake_once(&mut server, &viewer, &tty, quiet, || after(51)).await;
+            assert_eq!(reply(&mut client).await?, (NUDGED, None));
+        }
+        Ok(())
+    }
+
     #[tokio::test]
     async fn an_answer_is_not_typed_after_another_key_or_answer() -> anyhow::Result<()> {
         let (pty, pts) = pty_process::open()?;
@@ -1265,6 +1310,7 @@ mod tests {
         rustix::fs::fcntl_setfl(&slave, flags | rustix::fs::OFlags::NONBLOCK)?;
         let (_, write) = pty.into_split();
         let tty = Tty::new(write, Scheme::Light, 24, 80);
+        tty.screen.output(b"> ");
         let viewer = Mutex::new(Viewer {
             path: PathBuf::new(),
             activity: ViewerActivity::default(),
@@ -1352,6 +1398,7 @@ mod tests {
         rustix::fs::fcntl_setfl(&slave, flags | rustix::fs::OFlags::NONBLOCK)?;
         let (_, write) = pty.into_split();
         let tty = Tty::new(write, Scheme::Light, 24, 80);
+        tty.screen.output(b"> ");
         let viewer = Mutex::new(Viewer {
             path: PathBuf::new(),
             activity: ViewerActivity::default(),

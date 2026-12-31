@@ -1407,8 +1407,20 @@ impl HostedClaude {
         Self::launch_with(companion, limit, HostedModel::default()).await
     }
 
+    /// One that draws an input line as it starts, as Claude Code does. Senate
+    /// types into no terminal that has drawn nothing yet.
+    async fn launch_drawing() -> Self {
+        let (h, project) = Self::setup(false, 4).await;
+        std::fs::write(h.dir.path().join("draw"), "").unwrap();
+        Self::launch_in(h, project, HostedModel::default()).await
+    }
+
     async fn launch_with(companion: bool, limit: usize, model: HostedModel) -> Self {
         let (h, project) = Self::setup(companion, limit).await;
+        Self::launch_in(h, project, model).await
+    }
+
+    async fn launch_in(h: Harness, project: PathBuf, model: HostedModel) -> Self {
         let seat = Self::spawn(&h, &project, "seat-fixture", model).await;
         let terminal = call(&h, &Self::attach_request()).await;
         Self {
@@ -1463,6 +1475,9 @@ case "$1" in
     --session-id=*) ;;
     *) exit 1 ;;
 esac
+if [ -f "$output/draw" ]; then
+    printf '> '
+fi
 if [ -f "$output/report-idle" ]; then
     printf '\033]7501;state=idle\007'
 fi
@@ -6222,6 +6237,8 @@ case "$1" in
 esac
 # This fixture has no MCP process. Simulate completed discovery.
 rm -f "$SENATE_HOME/hosts/$SENATE_HOSTED_AGY/agy-mcp-pending"
+# agy draws its input line before its first hook runs.
+printf '> '
 input() {{ printf '{{"conversationId":"%s","cwd":"%s"}}' "$conversation" "$PWD"; }}
 stop() {{ input | {BIN:?} hook stop --runtime agy; }}
 turn() {{
@@ -6947,7 +6964,7 @@ async fn a_hosted_claude_is_typed_into_only_when_its_transcript_never_shows_a_pu
     use senate_bridge::ipc::{HookEvent, HookReply, SessionActivity};
     use std::io::Write as _;
 
-    let mut fixture = HostedClaude::launch(false).await;
+    let mut fixture = HostedClaude::launch_drawing().await;
     let h = &fixture.h;
     let pid = fixture.pid();
     let native = fixture.seat.session_id.clone();
@@ -9891,7 +9908,7 @@ async fn attaching_a_session_senate_does_not_host_says_what_it_is() {
 async fn claude_compaction_excludes_the_older_push_from_the_next_wake() {
     use senate_bridge::ipc::{HookEvent, HookReply};
 
-    let mut fixture = HostedClaude::launch(false).await;
+    let mut fixture = HostedClaude::launch_drawing().await;
     let h = &fixture.h;
     let native = fixture.seat.session_id.clone();
     let inbox = common::FakeInbox::bind(h.dir.path().join("compact-inbox.sock"));

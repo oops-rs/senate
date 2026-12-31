@@ -454,7 +454,7 @@ Senate tracks message delivery uniformly across runtimes:
 
 The `receipt` tool reports this state per recipient on this machine. `senate session list` shows each hosted session's `ACTIVITY` (`active`, `idle`, `prompt`, `not responding`) and `WAITING` count/age.
 
-When something waits unseen for an idle hosted session, its host types `[senate] new messages` + Enter into its terminal (for Claude Code and Codex, push comes first and the line follows only if still unseen 45 s later). It never types onto an unsent human line, into a prompt/choice, or within 10 s of human typing or TUI output. A session is woken at most three times (a minute apart) without answering; if still stuck, Senate posts a single note in the thread to the sender and committee chair (or Speaker if the chair is stuck), and a follow-up when it gets through.
+When something waits unseen for an idle hosted session, its host types `[senate] new messages` + Enter into its terminal (for Claude Code and Codex, push comes first and the line follows only if still unseen 45 s later). It never types onto an unsent human line, into a prompt/choice, into a TUI that is still starting, or within 10 s of human typing or TUI output. A session is woken at most three times (a minute apart) without answering; if still stuck, Senate posts a single note in the thread to the sender and committee chair (or Speaker if the chair is stuck), and a follow-up when it gets through.
 
 ## Where Each Command Lives
 

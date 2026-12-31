@@ -62,3 +62,11 @@ async fn ignore() -> Result<()> {
 async fn noop() -> Result<()> {
     probe(Scenario::Noop).await
 }
+
+/// agy waits for every MCP server of the person's own before it starts. One
+/// that cannot be reached makes that slow: the session still starts, and one
+/// restored still gets its messages.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_unreachable_mcp_server_only_slows_the_start() -> Result<()> {
+    probe(Scenario::SlowServer).await
+}

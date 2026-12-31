@@ -61,7 +61,7 @@ async fn gateway(
                 tokio::time::timeout(WAIT, barrier.notified()).await.unwrap();
             }
             let seq = if index == 0 { seq } else { restored };
-            let part = if index == 0 || (scenario == Scenario::Restore && index == 2) || (scenario == Scenario::Typed && index == 3) {
+            let part = if index == 0 || (matches!(scenario, Scenario::Restore | Scenario::SlowServer) && index == 2) || (scenario == Scenario::Typed && index == 3) {
                 json!({"functionCall":{
                     "name":"call_mcp_tool",
                     "args":{"ServerName":"senate","ToolName":"thread","Arguments":{"seq":seq,"only":true}}
@@ -97,7 +97,25 @@ async fn start(h: &mut Harness) -> Result<()> {
 }
 
 async fn call<T: serde::de::DeserializeOwned>(h: &Harness, request: Request) -> Result<T> {
-    Ok(ipc::request(&h.socket(), &request, WAIT, WAIT).await?)
+    // As long as the command line waits.
+    let limit = senate_bridge::host::REQUEST_TIMEOUT;
+    Ok(ipc::request(&h.socket(), &request, WAIT, limit).await?)
+}
+
+/// An MCP server that drops each connection after `held` without an answer,
+/// as an unreachable one ends.
+async fn slow_server(held: Duration) -> Result<String> {
+    let server = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let url = format!("http://{}/mcp", server.local_addr()?);
+    tokio::spawn(async move {
+        while let Ok((connection, _)) = server.accept().await {
+            tokio::spawn(async move {
+                tokio::time::sleep(held).await;
+                drop(connection);
+            });
+        }
+    });
+    Ok(url)
 }
 
 fn snapshot(home: &Path) -> Result<Vec<Option<Vec<u8>>>> {
@@ -295,10 +313,14 @@ pub enum Scenario {
     User,
     Outages,
     Late,
+    /// The person's own MCP server cannot be reached: agy starts slowly.
+    SlowServer,
 }
 
 pub async fn exercise(cwd: &Path, scenario: Scenario) -> Result<()> {
     let delivery = matches!(scenario, Scenario::Late | Scenario::Outages);
+    // Its first turn is the spawn request, which wakes it.
+    let woken = matches!(scenario, Scenario::CustomWake | Scenario::SlowServer);
     let mut h = Harness::with_committees(&["refund-v2"]).await;
     h.dir = tempfile::tempdir_in("/tmp")?;
     let root = h.dir.path().to_owned();
@@ -337,6 +359,14 @@ pub async fn exercise(cwd: &Path, scenario: Scenario) -> Result<()> {
     }
     if scenario == Scenario::Empty {
         fs::remove_file(home.join(".gemini/config/mcp_config.json"))?;
+    }
+    if scenario == Scenario::SlowServer {
+        // agy waits for it twice before it opens its conversation.
+        let url = slow_server(Duration::from_secs(8)).await?;
+        fs::write(
+            home.join(".gemini/config/mcp_config.json"),
+            json!({"mcpServers":{"unreachable":{"url":url}}}).to_string(),
+        )?;
     }
     let before = snapshot(&home)?;
     let mut bytes = [0u8; 32];
@@ -404,7 +434,7 @@ exec env -i PATH=/usr/bin:/bin:/usr/sbin:/sbin HOME="$HOME" TMPDIR="$HOME" LANG=
             cwd: cwd.to_path_buf().into(),
             chair: false,
             secretary: false,
-            prompt: (delivery || scenario == Scenario::CustomWake).then(|| TASK.to_owned()),
+            prompt: (delivery || woken).then(|| TASK.to_owned()),
             model: HostedModel::default(),
             machine: None,
         },
@@ -454,7 +484,7 @@ exec env -i PATH=/usr/bin:/bin:/usr/sbin:/sbin HOME="$HOME" TMPDIR="$HOME" LANG=
         log.lock().unwrap().is_empty(),
         "bootstrap called the gateway"
     );
-    if !matches!(scenario, Scenario::Outages | Scenario::CustomWake) {
+    if scenario != Scenario::Outages && !woken {
         h.stop().await;
         start(&mut h).await?;
         assert!(scope.exists());
@@ -481,7 +511,7 @@ exec env -i PATH=/usr/bin:/bin:/usr/sbin:/sbin HOME="$HOME" TMPDIR="$HOME" LANG=
     if custom {
         assert!(input.contains("custom context"));
     }
-    if scenario == Scenario::CustomWake {
+    if woken {
         assert_eq!(input.matches(TASK).count(), 1);
         assert!(input.contains("[senate] new messages"));
     } else if delivery {
@@ -551,7 +581,10 @@ exec env -i PATH=/usr/bin:/bin:/usr/sbin:/sbin HOME="$HOME" TMPDIR="$HOME" LANG=
                 .join("agy-bootstrap-local")
                 .exists()
         );
-        if matches!(scenario, Scenario::Restore | Scenario::Typed) {
+        if matches!(
+            scenario,
+            Scenario::Restore | Scenario::Typed | Scenario::SlowServer
+        ) {
             use senate_bridge::state::ItemStatus;
             assert!(
                 fs::read(&transcript)? == saved,
