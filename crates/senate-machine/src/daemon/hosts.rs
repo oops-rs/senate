@@ -29,8 +29,8 @@ struct Pending {
     named: watch::Sender<Option<String>>,
 }
 
-/// Total deadline for naming a new hosted agy.
-const AGY_NAMING_TIMEOUT: Duration = Duration::from_secs(15);
+/// How often to look whether a new hosted agy holds its conversation's lock.
+const AGY_LOOK: Duration = Duration::from_secs(5);
 const PUBLICATION_TIMEOUT: Duration = Duration::from_secs(7);
 fn check_acp_publication(published: &watch::Sender<bool>, alive: bool) -> Result<(), IpcError> {
     if !alive || published.receiver_count() == 0 {
@@ -2011,32 +2011,29 @@ impl Shared {
                 // it, then wait for verified conversation evidence.
                 let guard=self.check_appointment(&committee,appointment.as_ref()).await?;
                 let (child, errors) = start_terminal(&cwd, attempt.as_deref_mut())?;
-                let (ready, ack) = await_ready(child, errors).await?;
+                let (ready, ack) = await_ready(child, &errors).await?;
                 drop(guard);
-                process = Some(ready);
+                let owner = process.insert(ready);
                 publication = Some(ack);
-                // Keep the hook live throughout the original deadline. A
-                // concurrent hook and lock probe use the same first-writer gate.
-                let wait = async { naming.wait_for(Option::is_some).await.map(|id| id.clone()) };
-                #[cfg(target_os = "macos")]
-                let wait = async {
-                    tokio::pin!(wait);
-                    tokio::select! {
-                        biased;
-                        result = &mut wait => result,
-                        () = async {
-                            tokio::time::sleep(AGY_NAMING_TIMEOUT / 3).await;
-                            if let Some(home) = dirs::home_dir() {
-                                self.hosts.identify_agy(&paths, &id, &home).await;
-                            }
-                        } => wait.await,
+                let look = || async {
+                    #[cfg(target_os = "macos")]
+                    if let Some(home) = dirs::home_dir() {
+                        self.hosts.identify_agy(&paths, &id, &home).await;
                     }
                 };
-                let named = tokio::time::timeout(AGY_NAMING_TIMEOUT, wait)
-                    .await
-                    .map_err(|_| IpcError::new(codes::SERVER, self.locale.pick("15 秒内未收到已验证的 agy 会话 ID，请检查工作区钩子和 agy 版本（已验证 1.5.30）。","no verified agy conversation ID arrived within 15 seconds. Check workspace hooks and agy version (tested with 1.5.30).")))?
-                    .map_err(IpcError::internal)?
-                    .ok_or_else(|| IpcError::internal("agy named no conversation"))?;
+                let limit = self.timing.agy_naming;
+                let named = tokio::select! {
+                    named = tokio::time::timeout(limit, agy_name(&mut naming, look)) => named
+                        .map_err(|_| IpcError::new(codes::SERVER, agy_not_named(limit, self.locale)))?
+                        .map_err(IpcError::internal)?
+                        .ok_or_else(|| IpcError::internal("agy named no conversation"))?,
+                    () = owner.stop.closed() => return Err(with_host_report(
+                        IpcError::new(codes::SERVER, self.locale.pick(
+                            "agy 还没有开始会话就退出了", "agy exited before it started a conversation",
+                        )),
+                        &errors,
+                    )),
+                };
                 // The host must have armed its local fallback before publication.
                 // A hook may already have completed while IPC was unavailable.
                 let conversation = Runtime::Agy.native_id(&named)
@@ -2066,7 +2063,7 @@ impl Shared {
             if !unnamed {
                 let guard=self.check_appointment(&committee,appointment.as_ref()).await?;
                 let (child, errors) = start_terminal(&cwd, attempt.as_deref_mut())?;
-                let (ready, ack) = await_ready(child, errors).await?;
+                let (ready, ack) = await_ready(child, &errors).await?;
                 drop(guard);
                 process = Some(ready);
                 publication = Some(ack);
@@ -2462,9 +2459,57 @@ async fn claude_reachable(session: &Session) -> bool {
             .is_ok_and(|result| result.is_ok())
 }
 
+/// Wait until a new hosted agy has named its conversation: with its first
+/// hook, or by the lock a `look` finds. It can start slowly
+/// ([`host::SLOW_START`]), so one early look is not enough. The hook stays
+/// live during a look.
+async fn agy_name<F: Future<Output = ()>>(
+    naming: &mut watch::Receiver<Option<String>>,
+    look: impl Fn() -> F,
+) -> Result<Option<String>, watch::error::RecvError> {
+    let named = async { naming.wait_for(Option::is_some).await.map(|id| id.clone()) };
+    tokio::pin!(named);
+    loop {
+        tokio::select! {
+            biased;
+            named = &mut named => return named,
+            () = async {
+                tokio::time::sleep(AGY_LOOK).await;
+                look().await;
+            } => {}
+        }
+    }
+}
+
+fn agy_not_named(limit: Duration, locale: Locale) -> String {
+    let secs = limit.as_secs();
+    locale.pick(
+        format!(
+            "agy 在 {secs} 秒内没有开始会话。它启动时会先连接自己配置里的每个 MCP 服务，没有响应的服务会拖住它：\
+             请检查 `agy mcp list` 里的服务是否都能连上。如果都能，再检查工作区钩子和 agy 版本（1.5.30 或更高）"
+        ),
+        format!(
+            "agy started no conversation within {secs} seconds. It connects to every MCP server in \
+             its own configuration first, and one that does not answer holds it up: check that \
+             the servers in `agy mcp list` can be reached. If they can, check the workspace hooks \
+             and agy's version (1.5.30 or later)"
+        ),
+    )
+}
+
+/// `error` with what the terminal host wrote before it ended.
+fn with_host_report(error: IpcError, errors: &std::fs::File) -> IpcError {
+    let mut details = String::new();
+    let _ = errors.take(4096).read_to_string(&mut details);
+    if details.trim().is_empty() {
+        return error;
+    }
+    IpcError::new(&error.code, format!("{error}: {}", details.trim()))
+}
+
 async fn await_ready(
     mut child: Child,
-    errors: std::fs::File,
+    errors: &std::fs::File,
 ) -> Result<(HostProcess, ChildStdin), IpcError> {
     let Some(ack) = child.stdin.take() else {
         let _ = stop_child(&mut child).await;
@@ -2493,16 +2538,7 @@ async fn await_ready(
         if let Err(stop_error) = process.stop().await {
             tracing::warn!(%stop_error, "stopping a failed terminal launch");
         }
-        let mut details = String::new();
-        let _ = errors.take(4096).read_to_string(&mut details);
-        return if details.trim().is_empty() {
-            Err(error)
-        } else {
-            Err(IpcError::new(
-                &error.code,
-                format!("{error}: {}", details.trim()),
-            ))
-        };
+        return Err(with_host_report(error, errors));
     }
     Ok((process, ack))
 }
@@ -2547,8 +2583,39 @@ fn restore_trust(recorded: Option<PathBuf>, person: bool, cwd: &Path) -> Option<
 
 #[cfg(test)]
 mod tests {
-    use super::{owns_claude_hook, profile_has_transcript, restore_directory_gone, restore_trust};
+    use super::{
+        agy_name, owns_claude_hook, profile_has_transcript, restore_directory_gone, restore_trust,
+        watch,
+    };
     use senate_core::Locale;
+
+    /// agy opens its conversation only once the person's MCP servers have
+    /// answered or timed out: a single early look can miss it.
+    #[tokio::test(start_paused = true)]
+    async fn a_slow_agy_is_looked_at_until_it_has_a_name() {
+        let (named, mut naming) = watch::channel(None);
+        let looks = std::cell::Cell::new(0);
+        let name = agy_name(&mut naming, || async {
+            looks.set(looks.get() + 1);
+            if looks.get() == 3 {
+                named.send_replace(Some("agy:late".to_owned()));
+            }
+        })
+        .await;
+        assert_eq!(name.unwrap().as_deref(), Some("agy:late"));
+        assert_eq!(looks.get(), 3);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_hook_names_agy_while_a_look_hangs() {
+        let (named, mut naming) = watch::channel(None);
+        let name = agy_name(&mut naming, || async {
+            named.send_replace(Some("agy:hook".to_owned()));
+            std::future::pending().await
+        })
+        .await;
+        assert_eq!(name.unwrap().as_deref(), Some("agy:hook"));
+    }
 
     #[cfg(target_os = "macos")]
     #[tokio::test]

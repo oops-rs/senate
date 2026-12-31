@@ -120,6 +120,10 @@ pub use terminal::{
 
 pub(crate) const START_TIMEOUT: Duration = Duration::from_secs(10);
 pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(90);
+/// How long a TUI may take before it draws anything. agy first connects to
+/// every MCP server of the person's own, twice, and gives one that does not
+/// answer ten seconds each time.
+pub(crate) const SLOW_START: Duration = Duration::from_secs(45);
 pub(crate) const IO_CHUNK: usize = 8192;
 /// The host's greeting. A host from before terminal colours greets with
 /// [`ATTACHED_PLAIN`] and takes only resize and key frames.
@@ -1247,7 +1251,9 @@ pub async fn run(
         return Err(error).context("report host readiness");
     }
     let published = tokio::select! {
-        result = tokio::time::timeout(Duration::from_secs(20), publication.read_u8()) =>
+        // The daemon stops a launch it gives up on, and the pipe closes with
+        // the daemon. No caller waits for a launch longer than this.
+        result = tokio::time::timeout(REQUEST_TIMEOUT, publication.read_u8()) =>
             matches!(result, Ok(Ok(PUBLISHED))),
         status = child.wait() => bail!("the coding TUI exited before publication ({})", status?),
         _ = terminate.recv() => false,

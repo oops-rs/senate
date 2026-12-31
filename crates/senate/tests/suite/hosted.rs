@@ -14,7 +14,7 @@ use common::{
     Harness, RECORD_HOSTED_ARGV, agy_fixture, committee, eventually, fast_timing,
     hosted_fixture_argv, path,
 };
-use senate_bridge::daemon::{DaemonOptions, start_with_host_binary};
+use senate_bridge::daemon::{DaemonOptions, Timing, start_with_host_binary};
 use senate_bridge::ipc::{self, HostedModel, HostedRuntime, Request, SpawnReply};
 use senate_bridge::testenv;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
@@ -34,12 +34,16 @@ impl Drop for KillHosts {
 }
 
 async fn start(h: &mut Harness) {
+    start_timed(h, fast_timing()).await;
+}
+
+async fn start_timed(h: &mut Harness, timing: Timing) {
     h.daemon = Some(
         start_with_host_binary(
             DaemonOptions {
                 paths: h.paths.clone(),
                 config: h.config.clone(),
-                timing: fast_timing(),
+                timing,
                 desktop: None,
             },
             BIN.into(),
@@ -6104,18 +6108,18 @@ async fn a_hosted_agy_names_its_conversation_through_its_first_hook_and_resumes_
     h.stop().await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_hosted_agy_that_never_names_its_conversation_is_rolled_back() {
+/// Why a new session with a stand-in for agy that runs `body`, without
+/// Senate's hooks, does not start. Nothing of it may stay.
+async fn unnamed_agy(body: &str, agy_naming: Duration) -> String {
     let mut h = Harness::new().await;
     h.config.hosted_session_limit = Some(1);
     h.dir = tempfile::tempdir_in("/tmp").unwrap();
     h.paths = senate_bridge::Paths::new(h.dir.path().join("senate"));
     h.paths.ensure_home().unwrap();
-    let project = h.workdir("agy-silent", None);
+    let project = h.workdir("agy-unnamed", None);
     let scope_parent = project.join(".senate/runtime");
-    // agy without Senate's hooks: it runs, but no hook names it.
-    let fixture = h.dir.path().join("silent-agy");
-    std::fs::write(&fixture, "#!/bin/sh\nif [ \"$1\" = --help ]; then echo '--settings --add-dir --prompt-interactive --conversation'; exit; fi\nwhile IFS= read -r line; do :; done\n").unwrap();
+    let fixture = h.dir.path().join("unnamed-agy");
+    std::fs::write(&fixture, format!("#!/bin/sh\nif [ \"$1\" = --help ]; then echo '--settings --add-dir --prompt-interactive --conversation'; exit; fi\n{body}\n")).unwrap();
     std::fs::set_permissions(&fixture, std::fs::Permissions::from_mode(0o700)).unwrap();
     std::fs::write(
         h.paths.config(),
@@ -6124,7 +6128,14 @@ async fn a_hosted_agy_that_never_names_its_conversation_is_rolled_back() {
     .unwrap();
     h.config.committees.push(committee());
     common::native_agy_profile(&h);
-    start(&mut h).await;
+    start_timed(
+        &mut h,
+        Timing {
+            agy_naming,
+            ..fast_timing()
+        },
+    )
+    .await;
     let error = ipc::request::<SpawnReply>(
         &h.socket(),
         &Request::Spawn {
@@ -6147,13 +6158,8 @@ async fn a_hosted_agy_that_never_names_its_conversation_is_rolled_back() {
         Duration::from_secs(30),
     )
     .await
-    .unwrap_err();
-    assert!(
-        error
-            .to_string()
-            .contains("no verified agy conversation ID"),
-        "{error}"
-    );
+    .unwrap_err()
+    .to_string();
     assert!(h.store().all_sessions().unwrap().is_empty());
     let hosts = h.paths.home().join("hosts");
     eventually("the unnamed host removed", TIMEOUT, || {
@@ -6164,6 +6170,33 @@ async fn a_hosted_agy_that_never_names_its_conversation_is_rolled_back() {
     .await;
     assert!(!scope_parent.exists());
     h.stop().await;
+    error
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_hosted_agy_that_never_names_its_conversation_is_rolled_back() {
+    let error = unnamed_agy(
+        "while IFS= read -r line; do :; done",
+        Duration::from_secs(3),
+    )
+    .await;
+    assert!(
+        error.contains("agy started no conversation within 3 seconds")
+            && error.contains("agy mcp list"),
+        "{error}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_hosted_agy_that_exits_before_it_names_its_conversation_is_reported_at_once() {
+    // It outlives the host's own startup check. The caller gives up long
+    // before the time agy has to name its conversation.
+    let error = unnamed_agy("sleep 1; exit 7", Duration::from_secs(600)).await;
+    assert!(
+        error.contains("agy exited before it started a conversation")
+            && error.contains("exit status: 7"),
+        "{error}"
+    );
 }
 
 /// A stand-in for agy that takes turns: every line typed into it (but

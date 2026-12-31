@@ -6178,6 +6178,8 @@ impl IpcError {
 }
 
 pub(crate) fn spawn_outcome_unknown(attempt_id: &str, detail: impl std::fmt::Display) -> IpcError {
+    let detail = detail.to_string();
+    let detail = detail.trim_end_matches(['.', '。']);
     IpcError::new(
         codes::SPAWN_OUTCOME_UNKNOWN,
         format!(

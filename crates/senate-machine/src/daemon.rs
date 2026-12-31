@@ -321,6 +321,9 @@ pub struct Timing {
     /// How long a hosted TUI showing a choice must have written nothing
     /// before its host reports a prompt waiting ([`crate::host::prompt`]).
     pub screen_prompt_quiet: Duration,
+    /// How long a new hosted agy may take to name its conversation, which
+    /// it opens only once it has started.
+    pub agy_naming: Duration,
     /// How long a session asked to pause must be quiet after its
     /// checkpoint before its terminal is stopped.
     pub pause_quiet: Duration,
@@ -349,6 +352,7 @@ impl Default for Timing {
             checkpoint_interval: Duration::from_secs(2 * 3600),
             check: CheckTiming::default(),
             screen_prompt_quiet: crate::host::prompt::QUIET,
+            agy_naming: crate::host::SLOW_START,
             pause_quiet: Duration::from_secs(10),
             shutdown_pause: Duration::from_secs(crate::config::SHUTDOWN_PAUSE_SECS),
         }

@@ -661,6 +661,7 @@ pub fn fast_timing() -> Timing {
         checkpoint_interval: Duration::from_secs(7200),
         check: Default::default(),
         screen_prompt_quiet: Duration::from_secs(15),
+        agy_naming: Timing::default().agy_naming,
         pause_quiet: Duration::from_millis(300),
         shutdown_pause: Duration::from_secs(90),
     }

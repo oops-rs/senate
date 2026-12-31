@@ -2081,6 +2081,7 @@ pub fn fast_timing() -> Timing {
             busy_after: Duration::from_secs(8),
         },
         screen_prompt_quiet: Duration::from_millis(600),
+        agy_naming: Timing::default().agy_naming,
         pause_quiet: Duration::from_millis(300),
         shutdown_pause: Duration::from_secs(90),
     }

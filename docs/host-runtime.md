@@ -431,6 +431,12 @@ directory and unchanged Senate-created ignore file. The directory stays
 in place across a daemon restart. Bare terminals still use optional global
 setup. ACP keeps its existing session configuration.
 
+The daemon waits up to 45 seconds for a new host's first hook, which names
+the conversation. On macOS it also looks every five seconds for a
+conversation lock held by the host's own agy. agy draws nothing and runs no
+hook until every MCP server in its own configuration has answered or timed
+out.
+
 A new host submits one ASCII space. A user `SessionStart` hook can replace
 `lastUserInput` with its own context. Senate identifies the startup turn
 by the verified host, root conversation and persisted bootstrap phase.

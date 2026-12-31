@@ -137,6 +137,8 @@ senate session resume triage       # resumes the same agy conversation
 
 A new hosted `agy` registers through a single-space startup turn that Senate ends before model generation. It receives `--prompt` once as an ordinary Senate request on a fresh turn. `--model` resolves against `agy models` (for `agy`) or the app-server's `model/list` (for Codex): an exact ID wins, and a family name selects its newest numeric version. `agy` accepts `--effort` from `low` to `max`; `[agy] bin` in `senate.toml` picks the executable. Native hosts load missing hooks and MCP from a private directory under `.senate/runtime/agy/` via `--add-dir`. Hosted native `agy` passes session-only `--settings` granting `mcp(senate/*)` and trusting only its canonical spawn directory realpath (for example `/private/tmp/x` on macOS).
 
+`agy` connects to every MCP server in its own configuration (`~/.gemini/config/mcp_config.json`) before it draws anything. One that cannot be reached delays every start and restore, by up to 20 seconds with agy 1.6.5 to 1.6.7. Senate waits up to 45 seconds for a new session to open its conversation. To avoid the delay, run `agy mcp remove <name>` until the server is back: these versions also connect to a server turned off with `agy mcp disable`.
+
 Restores keep the original conversation and omit the startup turn. On agy 1.5.30 the first prompt you type may run before workspace tools are available. Senate keeps messages queued through that turn and wakes the session again after tool discovery. If a Senate message arrives first, the initial wake finishes without a model request and a second wake delivers the message with tools available.
 
 ## ACP & A2A v1.0 Agents
