@@ -1117,11 +1117,8 @@ pub fn install_cargo(plan: &Plan, target: Target, locale: Locale) -> anyhow::Res
         status.success(),
         "{}",
         locale.pick(
-            format!("{} 失败（{status}）；服务没有改动", cargo.command.join(" ")),
-            format!(
-                "{} failed ({status}); the service was not changed",
-                cargo.command.join(" ")
-            ),
+            format!("{} 失败（{status}）", cargo.command.join(" ")),
+            format!("{} failed ({status})", cargo.command.join(" ")),
         )
     );
     for path in &installed {

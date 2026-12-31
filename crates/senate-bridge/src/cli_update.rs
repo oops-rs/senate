@@ -234,19 +234,20 @@ pub(super) fn run(args: Update, locale: Locale) -> anyhow::Result<()> {
     }
 
     let named = args.version.is_some();
-    let (plan, target) = match find(&args, &exe, &rt, locale) {
-        Ok(found) => found,
-        Err(error) => {
-            // Without a network the service can still be put right with the
-            // programs that are here.
-            let asked_for_more = looking || named || args.force || args.fleet() || args.json;
-            if !asked_for_more && let Ok(programs) = Programs::of(&exe, this, locale) {
-                rest(programs, None, Vec::new())
-                    .unwrap_or_else(|error| eprintln!("senate update: {error:#}"));
-            }
-            return Err(error);
+    // Where the latest release cannot be had, for want of a network say, the
+    // service can still be put right with the programs that are here: with
+    // both, as an installation that failed can have replaced one.
+    let with_these = || {
+        let asked_for_more = looking || named || args.force || args.fleet() || args.json;
+        if !asked_for_more
+            && is_version(&exe, this, locale).is_ok()
+            && let Ok(programs) = Programs::of(&exe, this, locale)
+        {
+            rest(programs, None, Vec::new())
+                .unwrap_or_else(|error| eprintln!("senate update: {error:#}"));
         }
     };
+    let (plan, target) = find(&args, &exe, &rt, locale).inspect_err(|_| with_these())?;
     if looking {
         let service =
             super::service_spec().is_ok_and(|(spec, _)| service::installed_here(&spec).is_some());
@@ -292,8 +293,9 @@ pub(super) fn run(args: Update, locale: Locale) -> anyhow::Result<()> {
         return rest(Programs::of(&exe, this, locale)?, None, Vec::new());
     }
     let lock = lock(home)?;
-    let new = install(&args, &plan, target, &rt, locale)?;
+    let new = install(&args, &plan, target, &rt, locale);
     drop(lock);
+    let new = new.inspect_err(|_| with_these())?;
     if new.version == this && !(args.force || half) {
         // Homebrew's formula follows a release by a little.
         println_unless(

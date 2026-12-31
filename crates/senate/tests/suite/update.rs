@@ -606,19 +606,55 @@ async fn with_nothing_to_install_only_the_daemon_is_put_right() {
     task.abort();
 }
 
-/// Which version is the latest cannot be found out. The service is started
-/// all the same, and the command still says what it could not do.
+/// Which version is the latest cannot be found out, or it cannot be
+/// installed. The service is put right all the same, and the command still
+/// says what it could not do. Where Cargo replaced one program and failed at
+/// the other, the service does not get one of each version.
 #[tokio::test]
-async fn the_service_is_put_right_without_a_network_too() {
-    let stopped = Machine::new(None, THIS).with_its_service();
-    let output = stopped.update(NO_NETWORK, &[]).await;
-    assert!(!output.status.success());
-    assert_eq!(
-        String::from_utf8_lossy(&output.stdout),
-        format!("senated did not run; v{THIS} was started.\n")
+async fn the_service_is_put_right_without_the_latest_release_too() {
+    let index = br#"{"name":"senate","vers":"99.0.0","yanked":false}"#;
+    let files = vec![
+        ("LATEST".into(), b"v99.0.0".to_vec()),
+        ("se/na/senate".into(), index.to_vec()),
+    ];
+    let (base, task) = serve(files).await;
+    let half = Machine::new(Some(BEFORE), THIS).with_its_service();
+    let root = half.root();
+    let (cargo, new) = (root.join("cargo"), root.join("new"));
+    script(&new, "echo senate 99.0.0");
+    let moves = format!(
+        "/bin/mv '{}' '{}'",
+        new.display(),
+        root.join("bin/senate").display()
     );
+    script(&cargo, &format!("{moves}\nexit 101"));
+    let mut cmd = half.command(&base, &[]);
+    cmd.env_remove("SENATE_DOWNLOAD_BASE_URL")
+        .env("SENATE_CRATES_INDEX_URL", &base)
+        .env("CARGO_HOME", &root)
+        .env("CARGO", &cargo);
+    let output = tokio::task::spawn_blocking(move || cmd.output().unwrap());
+    let output = output.await.unwrap();
     let said = String::from_utf8_lossy(&output.stderr);
-    assert!(said.contains("127.0.0.1:9"), "{said}");
+    assert!(said.contains("senate senated failed (exit"), "{said}");
+    assert!(!new.exists() && !output.status.success());
+    assert_eq!(half.told(), Vec::<String>::new());
+
+    let stopped = Machine::new(None, THIS).with_its_service();
+    let behind = Machine::new(Some(BEFORE), THIS).with_its_service();
+    let (one, two) = tokio::join!(stopped.update(NO_NETWORK, &[]), behind.update(&base, &[]));
+    task.abort();
+    let started = format!("senated did not run; v{THIS} was started.\n");
+    let restarted = format!("senated restarted from v{BEFORE} to v{THIS}.\n{MINI_BEHIND}");
+    for (output, did, why) in [
+        (one, started, "127.0.0.1:9"),
+        (two, restarted, "nothing installed was changed"),
+    ] {
+        assert!(!output.status.success());
+        assert_eq!(String::from_utf8_lossy(&output.stdout), did);
+        let said = String::from_utf8_lossy(&output.stderr);
+        assert!(said.contains(why), "{said}");
+    }
 }
 
 /// Once launchd has let go of the service, neither Ctrl-C nor a terminal
