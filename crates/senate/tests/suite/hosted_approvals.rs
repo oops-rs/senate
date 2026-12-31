@@ -3338,11 +3338,15 @@ async fn hibernation_dedicated_codex_reclaims_tree_and_wakes_once() {
             .map(|line| serde_json::from_str::<Value>(line).unwrap())
             .collect::<Vec<_>>()
     };
+    // The TUI is there a moment before it writes down what it opened.
+    let opened = |tui: u32| {
+        let file = root.join(format!("tui-{tui}"));
+        eventually("the TUI opened the thread", WAIT, move || {
+            (std::fs::read_to_string(&file).ok()? == *thread).then_some(())
+        })
+    };
     let old = processes(&terminal);
-    assert_eq!(
-        std::fs::read_to_string(root.join(format!("tui-{}", old[0]))).unwrap(),
-        *thread
-    );
+    opened(old[0]).await;
     let request = Request::Hibernate {
         senator: seat.senator.clone().into(),
     };
@@ -3414,10 +3418,7 @@ async fn hibernation_dedicated_codex_reclaims_tree_and_wakes_once() {
     );
     let new = processes(&fresh);
     assert!(new.iter().all(|pid| !old.contains(pid)));
-    assert_eq!(
-        std::fs::read_to_string(root.join(format!("tui-{}", new[0]))).unwrap(),
-        *thread
-    );
+    opened(new[0]).await;
     let log = calls(new[3]);
     assert!(!log.iter().any(|c| c[0] == "thread/start"));
     assert!(

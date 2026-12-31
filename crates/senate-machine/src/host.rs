@@ -2876,8 +2876,11 @@ mod tests {
                 .kill_on_drop(true);
             command.spawn()
         };
+        // macOS checks a program that was just copied as it first starts, and
+        // on a busy machine takes its time.
+        let start_limit = Duration::from_secs(60);
         let mut original = start()?;
-        let (peer, _) = tokio::time::timeout(Duration::from_secs(5), listener.accept()).await??;
+        let (peer, _) = tokio::time::timeout(start_limit, listener.accept()).await??;
         let owner = DaemonIdentity::capture(original.id().context("original daemon PID")?)?;
         assert!(owner.admits(&paths, &peer).await);
         assert!(!owner.admits(&paths, &UnixStream::pair()?.0).await);
@@ -2891,7 +2894,7 @@ mod tests {
         assert!(original.wait().await?.success());
         std::fs::remove_file(paths.socket())?;
         let mut replacement = start()?;
-        let (peer, _) = tokio::time::timeout(Duration::from_secs(5), listener.accept()).await??;
+        let (peer, _) = tokio::time::timeout(start_limit, listener.accept()).await??;
         assert!(owner.admits(&paths, &peer).await);
         assert!(late.admits(&paths, &peer).await);
         #[cfg(target_os = "macos")]
