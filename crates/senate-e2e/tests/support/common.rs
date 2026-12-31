@@ -1487,6 +1487,26 @@ impl Desk {
         .await
     }
 
+    /// The hosted Senate's log, as another program opens it.
+    pub async fn log(&self) -> Arc<dyn senate_log::LogStore> {
+        let dir = self.paths.hosted(senate_bridge::paths::HOSTED_KEY);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("log.db");
+        senate_log::connect(&format!("sqlite:{}", db.display()))
+            .await
+            .unwrap()
+    }
+
+    /// Before the machine starts: the person named `committees`, and no
+    /// other, for the Senate above, `world`.
+    pub async fn shares(&self, world: &World, committees: &[CommitteeId]) {
+        let named = committees.iter().map(|c| (c.to_string(), 0.into()));
+        let named: serde_json::Map<String, Value> = named.collect();
+        let list = serde_json::json!({"above": world.server_url(), "committees": named});
+        let log = self.log().await;
+        log.put_registry("uplink:shared", Some(list)).await.unwrap();
+    }
+
     /// The hosted Senate's events on `committee`.
     pub async fn events_of(&self, committee: &CommitteeId) -> Vec<Event> {
         self.senate()

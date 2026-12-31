@@ -151,6 +151,7 @@ pub fn roles() -> senate_machine::ipc::RolesReply {
             speaker: "/acme::senator::claude-e444".parse().unwrap(),
             registration: Registration::Registered,
             at: Utc::now(),
+            shared: Some(vec![committee()]),
         }),
     }
 }

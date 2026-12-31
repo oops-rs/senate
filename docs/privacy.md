@@ -133,6 +133,7 @@ no sleeping agents and never triggers delivery or task acceptance.
 | `[update] mode` in `senate.toml` | same as `senate update` | `senated`, once a day | Off |
 | `install.sh` / `install.ps1` | `github.com` release downloads | You run the installer | Manual only |
 | Remote Senate server | your `server_url` | Team profile, including CLI committee previews through the daemon | Off (solo profile is loopback) |
+| Senate above your own | your `server_url` | `[local]` beside `server_url` and `token` | Off; then only the committees you name are shared |
 | Setup credential check (`GET /v1/me`) | your `--server` or `server_url` | You confirm `senate setup` on a profile with a stored token | Manual only |
 | Setup device login | your `--server` or `server_url` | You confirm `senate setup` and no valid token is stored | Manual only |
 | A2A senators | each configured agent URL | Daemon running with `[[a2a_senators]]` or `[[a2a_secretaries]]` | Off |
@@ -176,6 +177,17 @@ Senate name. A selected session can also trigger a read of its current
 identity and alias. Preview does not post a duty, bind the directory,
 create a committee or reserve a name. Repository analysis stays local
 during preview. The CLI does not contact a separate identity service.
+
+### Senate above your own
+
+- **Host:** the `server_url` in `~/.senate/senate.toml`, when that file has `[local]` as well. The machine then hosts its own Senate and registers it there by name, with you as its Speaker.
+- **Trigger:** the daemon is running. It looks there every two seconds.
+- **What is shared:** the committees you name with `senate committee share <committee>`, which asks you to confirm. There is none at first, and a committee of the same name there changes nothing. `senate committee share` without a name lists them.
+- **Sent for those:** who sits there (name, alias, duty, presence, folder and branch), their answers to what came from there, and that they wait for a person or a permission in such a thread. Also the questions that your desk passes on, and the names that agents there look up in the other Senate. What was said before you named the committee stays here.
+- **Not sent:** anything said on another committee, on a private one while it is private, or on `office`, the secretary's own. If your desk hands a task from there to such a committee, only the answer your desk gives goes up. Whoever writes to such a committee from there is told that this was not delivered.
+- **Read:** the committees which that Senate lists for you, to find what is meant for this one.
+- **Your own words:** what you say yourself to someone in that Senate goes there in your name, whatever is shared.
+- **Turn off:** `senate committee unshare <committee>` stops it at once for that committee. Remove `server_url` and `token` and restart the daemon to leave that Senate. What was sent before stays on that server.
 
 ### `senate setup` sign-in
 

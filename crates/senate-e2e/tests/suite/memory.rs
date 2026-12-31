@@ -45,6 +45,7 @@ async fn a_child_secretary_digests_private_chat_and_only_the_answer_crosses_up()
     )
     .unwrap();
     let child_brain = ScriptedBrain::new();
+    desk.shares(&world, &[committee()]).await;
     desk.start_with_brain(fast_timing(), child_brain.clone())
         .await;
     let child = &desk.senate().daemon;

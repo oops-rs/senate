@@ -119,6 +119,7 @@ pub(crate) fn required_scope(request: &Request) -> Option<AppScope> {
         | Request::ChatThread { .. }
         | Request::Desk { set: None }
         | Request::CommitteeVisibility { .. }
+        | Request::SharedCommittees
         | Request::CommitteeSeatPolicy { .. }
         | Request::Directory { .. }
         | Request::Memory { .. }
@@ -190,6 +191,7 @@ pub(crate) fn required_scope(request: &Request) -> Option<AppScope> {
                 | crate::ipc::CommitteeVisibilityOp::RemoveMember { .. },
             ..
         }
+        | Request::ShareCommittee { share: false, .. }
         | Request::RestartHost { .. }
         | Request::Joint(crate::ipc::JointRequest::Propose { .. })
         // The person opens or revises a proposal, reports an advisory run
@@ -222,6 +224,7 @@ pub(crate) fn required_scope(request: &Request) -> Option<AppScope> {
                 | crate::ipc::CommitteeVisibilityOp::AddMember { .. },
             ..
         }
+        | Request::ShareCommittee { share: true, .. }
         | Request::SetReviewMode { .. }
         | Request::Joint(
             crate::ipc::JointRequest::Open { .. } | crate::ipc::JointRequest::Dissolve { .. },
@@ -691,6 +694,18 @@ mod tests {
                 AppScope::Speaker,
             ),
             (
+                serde_json::json!({"op": "shared_committees"}),
+                AppScope::Read,
+            ),
+            (
+                serde_json::json!({"op": "share_committee", "committee": "senate", "share": false}),
+                AppScope::Control,
+            ),
+            (
+                serde_json::json!({"op": "share_committee", "committee": "senate", "share": true}),
+                AppScope::Speaker,
+            ),
+            (
                 serde_json::json!({"op": "set_review_mode"}),
                 AppScope::Speaker,
             ),
@@ -770,7 +785,7 @@ mod tests {
             }
             checked += 1;
         }
-        assert_eq!(checked, 16);
+        assert_eq!(checked, 19);
     }
 
     /// Whatever the signed app on this Mac must have the person confirm

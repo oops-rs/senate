@@ -131,8 +131,10 @@ keeps an `ambiguous` answer (with the candidates as qualified names) for
 when it can arise; today only `senator::*` with several agents is refused
 with candidates. Each `senated` answers for
 itself (`GET /v1/resolve`) and the caller asks the Senate above for the
-rest: there is no central registry. A parent knows its children's names
-and Speakers, not their agents.
+rest: there is no central registry. For an agent on a committee that is
+not shared with the Senate above, nothing is looked up there. A parent
+knows its children's names and Speakers, and of their agents only those
+on the committees they [share](#parent-and-child-senates) with it.
 
 ### The boundary rule
 
@@ -682,9 +684,9 @@ Senates nest. A child Senate registers with the Senate above as a Senate,
 authenticated as its Speaker, a principal of the parent
 (`PUT /v1/children/{name}`); the parent refuses a child whose named Speaker
 is not on its roster, is not who authenticated, or is an agent. The parent
-keeps each child's name and Speaker in its store; it never learns the
-child's senators, and none of the child's agents is seated above. **There
-is no log synchronisation between levels.**
+keeps each child's name and Speaker in its store and is told who sits on
+the committees that the child shares with it. None of the child's agents is
+seated above. **There is no log synchronisation between levels.**
 
 - From the parent, a child is addressed `<child>::<committee>::speaker`:
   its Speaker's office for that committee. A qualified name pointing into
@@ -705,9 +707,9 @@ is no log synchronisation between levels.**
   machine's daemon reads the parent's brief, or searches its memory, on
   demand with the person's token there (`GET /v1/me`, `.../brief`,
   `.../memory`). The token stays in the daemon.
-  - Only the session's own committee is read, and only while the parent
-    lists it in `/v1/me`. Any other committee is refused in words that
-    name nothing else above.
+  - Only the session's own committee is read, and only while it is shared
+    with the parent and the parent lists it in `/v1/me`. Any other
+    committee is refused in words that name nothing else above.
   - What it returns is the focus, the decisions in force, the facts and
     the digest. It never includes open questions, checkpoints or
     presence.
@@ -716,13 +718,29 @@ is no log synchronisation between levels.**
     superseded or deleted.
   - Nothing is cached or written on either side, so there is still no
     synchronisation.
-- A committee that is private in the child takes no part in any of this,
-  whether or not the parent has one of that name. Its seats are not
-  declared above, nothing goes up or is brought to it, its desk forwards
-  nothing up and its agents read no `parent_context`. A question or a
-  request from above gets a note that it was not delivered, and so does a
-  person's answer. Only the answer to what its desk had forwarded up before
-  still comes down to whoever asked.
+- Only the committees that the person of the child names take part in any
+  of this (`senate committee share <committee>`, confirmed in person). A
+  committee of that name above is not enough, and nor is a message from
+  there. A private committee takes no part while it is private. `office`,
+  the secretary's own, is on every machine and cannot be named.
+  - The seats of a committee that takes no part are not declared above,
+    nothing goes up or is brought to it, its desk forwards nothing up and
+    its agents read no `parent_context`. A question or a request from above
+    gets a note that it was not delivered, and so does a person's answer.
+    Only the answer to what its desk had forwarded up before still comes
+    down to whoever asked.
+  - What was said on a committee before it was named stays in the child.
+    `senate committee unshare` takes effect at once. What waits above on a
+    person for that committee is then taken back there.
+  - The desk can hand a task from above to a committee that is not shared.
+    Its own answer goes up without naming the seat it is from. Questions
+    and permission prompts from that committee do not.
+  - The list is kept in the child's store and is for one Senate above.
+    Under another `server_url` nothing is shared until the person names it
+    again.
+  - A version from before the list shared every committee that both Senates
+    had. The first start with the list names those, without `office` and
+    the private ones.
 - A seat of the child whose thread waits on a person is waited for above
   too. While the command chain is on there, the parent's Speaker gets the
   question, and answers it or puts it to a person. Whoever decides, the

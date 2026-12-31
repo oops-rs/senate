@@ -238,8 +238,21 @@ pub fn approvals_word(locale: Locale) -> &'static str {
     locale.pick("审批", "approvals")
 }
 
-/// This Senate's registration with the Senate above.
+/// This Senate's registration with the Senate above, and which committees
+/// are shared with it.
 pub fn uplink(locale: Locale, u: &senate_machine::ipc::UplinkStatus) -> String {
+    let registration = registration(locale, u);
+    match &u.shared {
+        Some(shared) => format!(
+            "{registration}{}{}",
+            locale.pick("；", "; "),
+            senate_machine::sharing::words(shared, locale)
+        ),
+        None => registration,
+    }
+}
+
+fn registration(locale: Locale, u: &senate_machine::ipc::UplinkStatus) -> String {
     use senate_machine::ipc::Registration;
     let above = u
         .parent

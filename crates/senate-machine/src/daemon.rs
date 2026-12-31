@@ -167,6 +167,7 @@ use crate::notify::{News, Notifications, NotifyConfig};
 use crate::paths::Paths;
 use crate::routing;
 use crate::session::{self, Runtime, Session, SessionState};
+use crate::sharing::Sharing;
 use crate::state::{ItemKey, ItemStatus, QueueItem, SessionUpsert, Store, StoreError};
 use crate::stream::{self, CommitteeWorker};
 
@@ -777,6 +778,11 @@ pub(crate) struct Shared {
     /// The control plane's personal desk, when this daemon runs beside it.
     /// No node, remote client or managed seat has one.
     personal: Option<Arc<dyn PersonalDesk>>,
+    /// Which committees here take part with the Senate above, when this
+    /// daemon runs beside a Senate that has one.
+    sharing: Option<Arc<dyn Sharing>>,
+    /// Those committees as they were last read, for the status.
+    shared_above: Mutex<Option<Vec<CommitteeId>>>,
     hosted_approvals: hosted_approvals::Monitor,
     terminal_use: terminal_use::Monitor,
     hook_drops: Mutex<HookDrops>,
@@ -1147,6 +1153,7 @@ pub async fn start(options: DaemonOptions) -> anyhow::Result<DaemonHandle> {
         None,
         None,
         None,
+        None,
     )
     .await
 }
@@ -1158,6 +1165,7 @@ pub async fn start_in_process(
     observe_consent: Option<Arc<senate_observe::AppConsentedGrants>>,
     local: crate::client::LocalTransport,
     personal: Option<Arc<dyn PersonalDesk>>,
+    sharing: Option<Arc<dyn Sharing>>,
 ) -> anyhow::Result<DaemonHandle> {
     let host_binary =
         std::env::current_exe()?.with_file_name(format!("senate{}", std::env::consts::EXE_SUFFIX));
@@ -1170,6 +1178,7 @@ pub async fn start_in_process(
         false,
         Some(local),
         personal,
+        sharing,
         None,
     )
     .await
@@ -1184,6 +1193,7 @@ pub async fn start_in_process_fixture(
     observe_consent: Option<Arc<senate_observe::AppConsentedGrants>>,
     local: crate::client::LocalTransport,
     personal: Option<Arc<dyn PersonalDesk>>,
+    sharing: Option<Arc<dyn Sharing>>,
 ) -> anyhow::Result<DaemonHandle> {
     let host_binary =
         std::env::current_exe()?.with_file_name(format!("senate{}", std::env::consts::EXE_SUFFIX));
@@ -1196,6 +1206,7 @@ pub async fn start_in_process_fixture(
         true,
         Some(local),
         personal,
+        sharing,
         None,
     )
     .await
@@ -1263,6 +1274,7 @@ pub async fn start_node_with_host_binary(
         fixture,
         Some(local),
         None,
+        None,
         Some(hub),
     )
     .await
@@ -1280,6 +1292,7 @@ pub async fn start_with_host_binary(
         None,
         None,
         true,
+        None,
         None,
         None,
         None,
@@ -1317,6 +1330,7 @@ async fn start_bridge(
     fixture_bootstrap: bool,
     local: Option<crate::client::LocalTransport>,
     personal: Option<Arc<dyn PersonalDesk>>,
+    sharing: Option<Arc<dyn Sharing>>,
     hub: Option<node_mode::HubLink>,
 ) -> anyhow::Result<DaemonHandle> {
     #[cfg(not(target_os = "macos"))]
@@ -1447,6 +1461,7 @@ async fn start_bridge(
     let common = Common {
         local,
         personal,
+        sharing,
         scope_fixture: fixture,
         #[cfg(target_os = "macos")]
         owned_codex_backends: scope.is_some(),
@@ -1679,6 +1694,7 @@ struct Common {
     scope_fixture: bool,
     local: Option<crate::client::LocalTransport>,
     personal: Option<Arc<dyn PersonalDesk>>,
+    sharing: Option<Arc<dyn Sharing>>,
     owned_codex_backends: bool,
     #[cfg(target_os = "macos")]
     protected_hosting: bool,
@@ -1810,6 +1826,8 @@ impl Shared {
             recheck_at: Mutex::new(None),
             permit_changes: Mutex::new(broadcast::channel(PERMIT_CHANGE_CAPACITY).0),
             personal: common.personal.clone(),
+            sharing: common.sharing.clone(),
+            shared_above: Mutex::default(),
             hosted_approvals: hosted_approvals::Monitor::default(),
             terminal_use: terminal_use::Monitor::default(),
             hook_drops: Mutex::new(HookDrops::default()),

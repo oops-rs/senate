@@ -64,6 +64,7 @@ pub(in crate::daemon) async fn test_front_configured(
         scope_fixture: false,
         local,
         personal: None,
+        sharing: None,
         owned_codex_backends: false,
         #[cfg(target_os = "macos")]
         protected_hosting: false,

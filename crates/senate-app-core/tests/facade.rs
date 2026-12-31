@@ -820,7 +820,7 @@ async fn the_senate_shows_its_chairs_children_and_uplink() {
     assert_eq!(child.seats[0].duty.as_deref(), Some("reviews refunds"));
     assert_eq!(
         senate.uplink.as_deref(),
-        Some("registered as alice-desk with /acme")
+        Some("registered as alice-desk with /acme; shared committees: refund-v2")
     );
 }
 

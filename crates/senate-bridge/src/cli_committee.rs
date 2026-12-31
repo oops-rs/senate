@@ -119,6 +119,32 @@ pub(super) enum CommitteeCmd {
         #[arg(add = ArgValueCandidates::new(completion::committees))]
         committee: CommitteeId,
     },
+    /// Let a committee take part with the Senate above, or list those that do.
+    ///
+    /// When this machine's Senate has another one above it, only the
+    /// committees you name here are shared with it: it sees who sits on them
+    /// (their duty, presence, folder and branch), what it asks them is
+    /// brought here, and their answers and questions to people go up. What
+    /// was said on a committee before you name it stays here. Asks you to
+    /// confirm. Without a committee, lists the shared ones.
+    #[command(after_help = "Examples:
+  senate committee share
+  senate committee share refund-v2
+  senate committee unshare refund-v2")]
+    Share {
+        /// The committee.
+        #[arg(add = ArgValueCandidates::new(completion::committees))]
+        committee: Option<CommitteeId>,
+    },
+    /// Stop sharing a committee with the Senate above (immediate).
+    ///
+    /// Its seats are no longer listed there, nothing said on it goes up,
+    /// and a question that waits there for an answer is taken back.
+    Unshare {
+        /// The committee.
+        #[arg(add = ArgValueCandidates::new(completion::committees))]
+        committee: CommitteeId,
+    },
     /// View or edit the allowlisted people on a private committee.
     Members {
         /// The committee.
@@ -364,6 +390,50 @@ fn render_archived(info: &senate_core::api::CommitteeArchiveInfo, locale: Locale
         (false, None, Locale::Zh) => format!("{c} 没有归档"),
         (false, None, Locale::En) => format!("{c} was not archived"),
     }
+}
+
+/// Whether `committee` is `shared` with the Senate above now.
+fn render_shared(committee: &CommitteeId, shared: bool, locale: Locale) -> String {
+    if shared {
+        return locale.pick(
+            format!(
+                "委员会 {committee} 现在和上级 Senate 共享。停止共享：\
+                 `senate committee unshare {committee}`"
+            ),
+            format!(
+                "Committee {committee} is shared with the Senate above. To stop: \
+                 `senate committee unshare {committee}`"
+            ),
+        );
+    }
+    locale.pick(
+        format!("委员会 {committee} 不再和上级 Senate 共享。"),
+        format!("Committee {committee} is no longer shared with the Senate above."),
+    )
+}
+
+fn render_all_shared(reply: &ipc::SharedCommitteesReply, locale: Locale) -> String {
+    let above = &reply.above;
+    if reply.committees.is_empty() {
+        return locale.pick(
+            format!(
+                "没有和上级 Senate {above} 共享任何委员会。要共享一个：\
+                 `senate committee share <委员会>`"
+            ),
+            format!(
+                "No committee is shared with the Senate above, {above}. To share one: \
+                 `senate committee share <committee>`"
+            ),
+        );
+    }
+    let names: Vec<&str> = reply.committees.iter().map(CommitteeId::as_str).collect();
+    locale.pick(
+        format!("和上级 Senate {above} 共享的委员会：{}", names.join("、")),
+        format!(
+            "Shared with the Senate above, {above}: {}",
+            names.join(", ")
+        ),
+    )
 }
 
 /// `senate committees archive <c>...`: check each, show what is hidden,
@@ -748,6 +818,40 @@ pub(super) fn run_committee(command: CommitteeCmd, output: Output) -> anyhow::Re
                     format!("Committee {} is now public.", info.committee),
                 )
             );
+            // It takes part with the Senate above again when it was named
+            // before it was private.
+            let shared: anyhow::Result<ipc::SharedCommitteesReply> =
+                runtime(false)?.block_on(daemon_call(&paths, &Request::SharedCommittees));
+            if shared.is_ok_and(|shared| shared.committees.contains(&committee)) {
+                println!("{}", render_shared(&committee, true, locale));
+            }
+            Ok(())
+        }
+        CommitteeCmd::Share { committee } => {
+            let request = match &committee {
+                Some(committee) => Request::ShareCommittee {
+                    committee: committee.clone(),
+                    share: true,
+                },
+                None => Request::SharedCommittees,
+            };
+            let reply: ipc::SharedCommitteesReply =
+                runtime(false)?.block_on(daemon_call(&paths, &request))?;
+            match &committee {
+                Some(committee) => println!("{}", render_shared(committee, true, locale)),
+                None => println!("{}", render_all_shared(&reply, locale)),
+            }
+            Ok(())
+        }
+        CommitteeCmd::Unshare { committee } => {
+            let _: ipc::SharedCommitteesReply = runtime(false)?.block_on(daemon_call(
+                &paths,
+                &Request::ShareCommittee {
+                    committee: committee.clone(),
+                    share: false,
+                },
+            ))?;
+            println!("{}", render_shared(&committee, false, locale));
             Ok(())
         }
         CommitteeCmd::Members {

@@ -126,6 +126,7 @@ pub mod seat_duty;
 pub mod service;
 pub mod session;
 pub mod sessions;
+pub mod sharing;
 pub mod state;
 pub mod stats;
 pub mod status;

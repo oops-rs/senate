@@ -32,6 +32,7 @@ async fn the_parent_reaches_alices_desk_and_hears_back_in_its_own_thread() {
         Locale::En,
         &under(&world, "tok-alice", "secretaries = [\"claude\"]\n"),
     );
+    desk.shares(&world, &[refund()]).await;
     desk.start().await;
 
     // Registered above as a child, alice its Speaker.
@@ -358,6 +359,7 @@ async fn a_name_is_looked_for_nearest_first_and_a_person_above_is_asked_directly
         Locale::En,
         &under(&world, "tok-alice", ""),
     );
+    desk.shares(&world, &[refund()]).await;
     desk.start().await;
     assert_eq!(
         desk.wait_registration().await.registration,
@@ -481,6 +483,7 @@ async fn the_desk_forwards_an_agents_question_above_and_the_answer_comes_back_do
         Locale::En,
         &under(&world, "tok-alice", "secretaries = [\"claude\"]\n"),
     );
+    desk.shares(&world, &[refund()]).await;
     desk.start().await;
     assert_eq!(
         desk.wait_registration().await.registration,
@@ -597,6 +600,7 @@ async fn chair_authority_under_a_parent_stays_below() {
         Locale::En,
         &under(&world, "tok-alice", ""),
     );
+    desk.shares(&world, &[refund()]).await;
     desk.start().await;
     assert_eq!(
         desk.wait_registration().await.registration,
@@ -684,16 +688,6 @@ async fn on_desk(desk: &Desk, body: &str) -> senate_core::Event {
     .await
 }
 
-async fn uplink_store(desk: &Desk) -> std::sync::Arc<dyn senate_log::LogStore> {
-    let db = desk
-        .paths
-        .hosted(senate_bridge::paths::HOSTED_KEY)
-        .join("log.db");
-    senate_log::connect(&format!("sqlite:{}", db.display()))
-        .await
-        .unwrap()
-}
-
 /// What the uplink keeps in the hosted Senate's registry, by key. The
 /// machine is stopped while `f` has the store.
 async fn uplink_registry<T, F, Fut>(desk: &mut Desk, f: F) -> T
@@ -702,7 +696,7 @@ where
     Fut: std::future::Future<Output = T>,
 {
     desk.stop().await;
-    let store = uplink_store(desk).await;
+    let store = desk.log().await;
     let out = f(store).await;
     desk.start().await;
     out
@@ -723,6 +717,7 @@ async fn a_parent_whose_log_was_wiped_is_registered_with_and_read_again() {
         Locale::En,
         &under(&world, "tok-alice", ""),
     );
+    desk.shares(&world, &[refund()]).await;
     desk.start().await;
     assert_eq!(
         desk.wait_registration().await.registration,
@@ -747,7 +742,7 @@ async fn a_parent_whose_log_was_wiped_is_registered_with_and_read_again() {
     on_desk(&desk, "Asked last before the wipe").await;
 
     // Delivering the question and committing the page cursor are separate writes.
-    let store = uplink_store(&desk).await;
+    let store = desk.log().await;
     let cursor = format!("uplink:cursor:{}", refund());
     eventually_async("the old page cursor is committed", || async {
         store
@@ -850,6 +845,7 @@ async fn a_cursor_beyond_the_parents_log_is_dropped_and_the_committee_read_again
         Locale::En,
         &under(&world, "tok-alice", ""),
     );
+    desk.shares(&world, &[refund()]).await;
     desk.start().await;
     desk.wait_registration().await;
     let first = ask_desk(&world, "The first question").await;
@@ -916,6 +912,7 @@ async fn entries_kept_with_no_epoch_are_dropped_and_the_parents_log_read_again()
         Locale::En,
         &under(&world, "tok-alice", ""),
     );
+    desk.shares(&world, &[refund()]).await;
     desk.start().await;
     desk.wait_registration().await;
     let first = ask_desk(&world, "The first question").await;
@@ -978,6 +975,7 @@ async fn a_wiped_child_log_does_not_replay_threads_it_already_answered_above() {
         Locale::En,
         &under(&world, "tok-alice", ""),
     );
+    desk1.shares(&world, &[refund()]).await;
     desk1.start().await;
     assert_eq!(
         desk1.wait_registration().await.registration,
@@ -1032,6 +1030,7 @@ async fn a_wiped_child_log_does_not_replay_threads_it_already_answered_above() {
         Locale::En,
         &under(&world, "tok-alice", ""),
     );
+    desk2.shares(&world, &[refund()]).await;
     desk2.start().await;
     assert_eq!(
         desk2.wait_registration().await.registration,
@@ -1124,6 +1123,7 @@ async fn the_parents_speaker_relays_to_a_child_senates_seat_and_hears_back() {
         Locale::En,
         &under(&world, "tok-alice", "secretaries = [\"claude\"]\n"),
     );
+    desk.shares(&world, &[refund()]).await;
     desk.start().await;
     assert_eq!(
         desk.wait_registration().await.registration,
@@ -1247,6 +1247,7 @@ async fn the_parent_reports_a_paused_child_seat() {
         Locale::En,
         &under(&world, "tok-alice", ""),
     );
+    desk.shares(&world, &[refund()]).await;
     desk.start().await;
     assert_eq!(
         desk.wait_registration().await.registration,
@@ -1348,6 +1349,7 @@ async fn a_seat_whose_session_ended_is_away_at_once_and_its_mail_goes_to_the_des
         Locale::En,
         &under(&world, "tok-alice", "secretaries = [\"claude\"]\n"),
     );
+    desk.shares(&world, &[refund()]).await;
     desk.start().await;
     assert_eq!(
         desk.wait_registration().await.registration,
@@ -1435,6 +1437,7 @@ async fn an_archived_committee_below_leaves_the_parent_and_refuses_new_threads_c
         Locale::En,
         &under(&world, "tok-alice", "secretaries = [\"claude\"]\n"),
     );
+    desk.shares(&world, &[refund()]).await;
     desk.start().await;
     assert_eq!(
         desk.wait_registration().await.registration,
@@ -1557,6 +1560,7 @@ async fn a_private_committee_below_forwards_nothing_and_reads_nothing_above() {
         Locale::En,
         &under(&world, "tok-alice", "secretaries = [\"claude\"]\n"),
     );
+    desk.shares(&world, &[refund()]).await;
     desk.start().await;
     desk.wait_registration().await;
     let claude = desk.inbox("s-claude");
@@ -1657,6 +1661,7 @@ async fn a_question_forwarded_twice_is_asked_once_above() {
         Locale::En,
         &under(&world, "tok-alice", "secretaries = [\"claude\"]\n"),
     );
+    desk.shares(&world, &[refund()]).await;
     desk.start().await;
     desk.wait_registration().await;
     let claude = desk.inbox("s-claude");
@@ -1751,6 +1756,7 @@ async fn a_question_sent_on_above_is_answered_back_down() {
         Locale::En,
         &under(&world, "tok-alice", "secretaries = [\"claude\"]\n"),
     );
+    desk.shares(&world, &[refund()]).await;
     desk.start().await;
     desk.wait_registration().await;
     let claude = desk.inbox("s-claude");

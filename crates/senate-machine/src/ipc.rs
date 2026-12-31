@@ -2383,6 +2383,16 @@ pub enum Request {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         id: Option<EventId>,
     },
+    /// Read which committees here take part with the Senate above
+    /// ([`crate::sharing`]).
+    SharedCommittees,
+    /// Let a committee here take part with the Senate above, or stop that:
+    /// on the machine that hosts this Senate only. Sharing is
+    /// `Presence`-level; stopping is `Operator`-level.
+    ShareCommittee {
+        committee: CommitteeId,
+        share: bool,
+    },
     /// Read a committee's effective seat admission & duplicate-duty policy.
     CommitteeSeatPolicy {
         committee: CommitteeId,
@@ -4016,6 +4026,10 @@ pub struct UplinkStatus {
     pub speaker: senate_core::SenatorId,
     pub registration: Registration,
     pub at: DateTime<Utc>,
+    /// The committees here that take part with it, by name. The daemon says
+    /// so when it is asked; the file does not, nor does an earlier version.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shared: Option<Vec<CommitteeId>>,
 }
 
 /// Where a child Senate's registration with the Senate above stands.
@@ -4060,6 +4074,7 @@ impl UplinkStatus {
             speaker,
             registration,
             at: Utc::now(),
+            shared: None,
         }
     }
 
@@ -5061,6 +5076,15 @@ pub struct ActivityEntry {
     pub thread: Option<Seq>,
     pub line: String,
     pub state: Option<String>,
+}
+
+/// The committees here that take part with the Senate above.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SharedCommitteesReply {
+    /// The Senate above: its path when it answered before, else its address.
+    pub above: String,
+    /// Those that take part now, by name.
+    pub committees: Vec<CommitteeId>,
 }
 
 /// Explicit visibility mutation intent so daemon guards can classify

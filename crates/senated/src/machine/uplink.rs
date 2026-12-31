@@ -75,15 +75,19 @@
 //!   thread archived above by a person, or by whoever it waits on there, is
 //!   archived here, in each of its tasks, and nothing is said back.
 //!
-//! A committee that is private here takes no part in any of this, whether
-//! or not the Senate above has one of that name: its seats are not
-//! declared, nothing the uplink reads on it meanwhile goes up, then or
-//! later, and nothing is brought to it. That holds for the committee a
-//! thread was put to and for the one its desk handed it to. A question or a
-//! request for it, or a person's answer, is answered above with a `note`
-//! that it was not delivered, and what waited on a person there is taken
-//! back. Only the answer to what its desk had
-//! forwarded up before still comes down to whoever asked.
+//! # Which committees take part
+//!
+//! Those the person here named ([`senate_machine::sharing`]), as long as
+//! they are not private. Any other takes no part in any of this, whether or
+//! not the Senate above has one of that name: its seats are not declared,
+//! nothing said on it meanwhile goes up, then or later, and nothing is
+//! brought to it. That holds for the committee a thread was put to and for
+//! the one its desk handed it to; what the desk then answers itself goes up,
+//! without naming the seat it is from. A question or a request for such a
+//! committee, or a person's answer, is answered above with a `note` that it
+//! was not delivered, and what waited on a person there is taken back. Only
+//! the answer to what its desk had forwarded up before still comes down to
+//! whoever asked.
 //!
 //! # Polling
 //!
@@ -104,7 +108,8 @@
 //! | `uplink:cursor-id:<committee>` | the event the cursor above is on (`{seq, id}`) |
 //! | `uplink:late:here:<committee>:<thread>` | a thread here that is late (`{from, since}`) |
 //! | `uplink:late:above:<committee>:<thread>` | a thread above that a notice of this Senate is late in |
-//! | `uplink:epoch` | the epoch of the log above that all but `child-cursor` and `late:here` belong to |
+//! | `uplink:epoch` | the epoch of the log above that all but `child-cursor`, `late:here` and `shared` belong to |
+//! | `uplink:shared` | the committees here that take part ([`super::sharing`]) |
 //!
 //! # A Senate above that gives no clear answer
 //!
@@ -165,12 +170,15 @@ use senate_core::{
 use senate_log::LogStore;
 use senate_machine::client::{ApiClient, ApiClientError, Decoded, decode_event};
 use senate_machine::ipc::{Registration, UplinkStatus};
+use senate_machine::sharing::Sharing;
 use senate_server::Admin;
 use serde::{Deserialize, Serialize};
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 pub use senate_core::api::{MAX_BACKOFF, UPLINK_POLL as POLL};
+
+use super::sharing::Shared;
 
 /// Bound on one request to the Senate above.
 const TIMEOUT: Duration = Duration::from_secs(5);
@@ -184,14 +192,14 @@ const UNCLEAR: u32 = 3;
 /// The most late threads [`UplinkHealth::late`] lists.
 const LATE_CAP: usize = 20;
 /// Events read per page.
-const PAGE: usize = 200;
+pub(super) const PAGE: usize = 200;
 /// The most events here [`UplinkHealth::pending_events`] counts.
 const PENDING_CAP: usize = 10_000;
 
 /// Registry key prefixes.
-const CURSOR: &str = "uplink:cursor:";
+pub(super) const CURSOR: &str = "uplink:cursor:";
 const CURSOR_ID: &str = "uplink:cursor-id:";
-const CHILD_CURSOR: &str = "uplink:child-cursor:";
+pub(super) const CHILD_CURSOR: &str = "uplink:child-cursor:";
 const DOWN: &str = "uplink:down:";
 const UP: &str = "uplink:up:";
 const ESCALATED: &str = "uplink:escalated:";
@@ -261,10 +269,10 @@ pub struct UplinkHealth {
     /// Tries in a row that failed since then.
     #[serde(default, skip_serializing_if = "is_zero_u32")]
     pub consecutive_failures: u32,
-    /// Events here past the uplink's cursors (`uplink:child-cursor:*`)
-    /// that it has not read yet, and those of late threads: those that go
-    /// up (answers, escalations, forwards) are among them. At most
-    /// `PENDING_CAP`.
+    /// Events on the committees that take part past the uplink's cursors
+    /// (`uplink:child-cursor:*`), which it has not read yet, and those of
+    /// late threads. Most of them never go up: those that do (answers,
+    /// escalations, forwards) are among them. At most `PENDING_CAP`.
     #[serde(default, skip_serializing_if = "is_zero_usize")]
     pub pending_events: usize,
     /// When the oldest of them was written, when there are any.
@@ -641,9 +649,11 @@ struct Worker {
     above: ApiClient,
     config: UplinkConfig,
     registered: bool,
-    /// The committees the Senate above shares with this one, as its last
-    /// `/v1/me` listed them: the ones whose seats are declared up.
-    shared: Vec<CommitteeId>,
+    /// The committees here that take part, as the person named them.
+    sharing: Shared,
+    /// The committees above, as its last `/v1/me` listed them: only on
+    /// those are seats declared.
+    listed: Vec<CommitteeId>,
     /// The registration last written, to log a change once.
     last: Option<Registration>,
     /// How long to wait before the next try to register: the poll period
@@ -733,16 +743,17 @@ impl Context {
     }
 }
 
-/// How many events here lie past the uplink's cursors
+/// How many events on `committees` here lie past the uplink's cursors
 /// (`uplink:child-cursor:<committee>`), up to `cap`, and when the oldest
 /// of them was written.
 async fn pending_here(
     hub: &Admin,
+    committees: &[CommitteeId],
     cap: usize,
 ) -> Result<(usize, Option<chrono::DateTime<chrono::Utc>>), String> {
     let mut count = 0;
     let mut oldest: Option<chrono::DateTime<chrono::Utc>> = None;
-    for committee in hub.committees().await.map_err(|e| e.to_string())? {
+    for committee in committees {
         let key = format!("{CHILD_CURSOR}{committee}");
         let mut cursor: Seq = hub
             .checkpoint(&key)
@@ -754,7 +765,7 @@ async fn pending_here(
             .unwrap_or(Seq::ZERO);
         while count < cap {
             let events = hub
-                .read(&committee, cursor, PAGE.min(cap - count))
+                .read(committee, cursor, PAGE.min(cap - count))
                 .await
                 .map_err(|e| e.to_string())?;
             let Some(last) = events.last() else {
@@ -789,11 +800,12 @@ enum Pass {
 impl Worker {
     fn new(hub: Arc<Admin>, above: ApiClient, config: UplinkConfig) -> Self {
         Self {
+            sharing: Shared::new(hub.clone(), config.url.clone(), config.dir.clone()),
             hub,
             above,
             config,
             registered: false,
-            shared: Vec::new(),
+            listed: Vec::new(),
             last: None,
             backoff: Duration::ZERO,
             known: None,
@@ -813,6 +825,17 @@ impl Worker {
     }
 
     async fn run(&mut self, stop: CancellationToken) {
+        // Not before the list is there: the first time it depends on which
+        // Senate the last status here is about, and that is written next.
+        let mut wait = Duration::ZERO;
+        while let Err(e) = self.sharing.shared().await {
+            tracing::warn!("uplink: reading which committees are shared: {e}");
+            wait = next_backoff(wait, self.config.poll);
+            tokio::select! {
+                () = stop.cancelled() => return,
+                () = tokio::time::sleep(wait) => {}
+            }
+        }
         loop {
             let mut wait = self.config.poll;
             if !self.registered {
@@ -926,7 +949,11 @@ impl Worker {
     /// ([`UplinkHealth::pending_events`]) and when the oldest was written.
     /// A store that cannot be read leaves the last count.
     async fn count_pending(&mut self) {
-        match pending_here(self.hub.as_ref(), PENDING_CAP).await {
+        let shared = match self.sharing.shared().await {
+            Ok(shared) => shared,
+            Err(e) => return tracing::debug!("uplink: counting what waits here: {e}"),
+        };
+        match pending_here(self.hub.as_ref(), &shared, PENDING_CAP).await {
             Ok((count, oldest)) => {
                 self.health.pending_events = count;
                 self.health.oldest_pending_at = oldest;
@@ -944,7 +971,7 @@ impl Worker {
             let Some((above, committee, thread)) = place(key) else {
                 continue;
             };
-            if above && self.not_shared(&committee) {
+            if above && self.not_listed(&committee) {
                 continue;
             }
             // One above has a notice to send, about an event there.
@@ -955,10 +982,14 @@ impl Worker {
                     Err(_) => continue,
                 },
             };
-            self.health.pending_events += waiting.len();
-            let oldest = waiting.first().copied();
-            let known = self.health.oldest_pending_at;
-            self.health.oldest_pending_at = known.into_iter().chain(oldest).min();
+            // One on a committee that takes no part has only the end of a
+            // wait to say.
+            if above || shared.contains(&committee) {
+                self.health.pending_events += waiting.len();
+                let oldest = waiting.first().copied();
+                let known = self.health.oldest_pending_at;
+                self.health.oldest_pending_at = known.into_iter().chain(oldest).min();
+            }
             if self.health.late.len() < LATE_CAP {
                 self.health.late.push(LateThread {
                     thread: format!("{committee}:{thread}"),
@@ -1349,13 +1380,14 @@ impl Worker {
         self.declare().await?;
         self.unclear = 0;
         self.scan().await?;
+        self.leave().await?;
         self.retry().await
     }
 
     /// Declare this Senate's seats above: every senator on each committee
-    /// the Senate above shares with it, with its duty and presence here.
-    /// The whole set every pass; it also tells the Senate above this one
-    /// is online. Only seats cross, never content.
+    /// that takes part and that Senate has too, with its duty and presence
+    /// here. The whole set every pass; it also tells the Senate above this
+    /// one is online. Only seats cross, never content.
     async fn declare(&self) -> Result<(), Pass> {
         // An archived committee's seats are not declared: gone from above too.
         let (here, _) = self
@@ -1369,8 +1401,8 @@ impl Worker {
             .await
             .map_err(|e| Pass::Failed(format!("reading the aliases here: {e}")))?;
         let mut seats = Vec::new();
-        for committee in self.shared.iter().filter(|c| here.contains(c)) {
-            if self.private_here(committee).await? {
+        for committee in self.listed.iter().filter(|c| here.contains(c)) {
+            if self.apart(committee).await?.is_some() {
                 continue;
             }
             let page =
@@ -1520,7 +1552,7 @@ impl Worker {
                 continue;
             };
             let (events, with) = if above {
-                if self.unread.contains(&committee) || self.not_shared(&committee) {
+                if self.unread.contains(&committee) || self.not_listed(&committee) {
                     continue;
                 }
                 match self.late_above(&committee, thread, late.from).await {
@@ -1566,10 +1598,10 @@ impl Worker {
     /// Whether the Senate above shows this one no such `committee` now. What
     /// waits there is kept for when it does again. An archived one can still
     /// be read, and its threads answered.
-    fn not_shared(&self, committee: &CommitteeId) -> bool {
+    fn not_listed(&self, committee: &CommitteeId) -> bool {
         self.known
             .as_ref()
-            .is_some_and(|a| !self.shared.contains(committee) && !a.archived.contains(committee))
+            .is_some_and(|a| !self.listed.contains(committee) && !a.archived.contains(committee))
     }
 
     /// Whether reading `committee` above failed in this pass: it was not
@@ -1663,7 +1695,7 @@ impl Worker {
         let Some(parent) = self.parent().cloned() else {
             return Ok(());
         };
-        self.shared.clone_from(&me.committees);
+        self.listed.clone_from(&me.committees);
         let above = Above::of(&me);
         self.known = Some(above.clone());
         let mut with = Context::new(parent, above);
@@ -1909,7 +1941,7 @@ impl Worker {
             if said.contains(&derived(event, "uplink:archived")) {
                 return Ok(());
             }
-            if self.private_here(&committee).await? {
+            if self.apart(&committee).await?.is_some() {
                 // Whoever waits for an answer is told there is none, once
                 // each, and so is a person whose word in a thread reaches
                 // nobody. Not another Senate: that could go on for ever.
@@ -2002,7 +2034,7 @@ impl Worker {
         let Some(brought) = brought else {
             return Ok(());
         };
-        if self.private_here(&brought.committee).await? {
+        if self.apart(&brought.committee).await?.is_some() {
             return Ok(());
         }
         let existing = self
@@ -2158,7 +2190,7 @@ impl Worker {
                 false => Whose::Desk,
             };
             if let Whose::Task((committee, ..), again) = &whose
-                && self.private_here(committee).await?
+                && self.apart(committee).await?.is_some()
             {
                 if *again {
                     return Ok(());
@@ -2561,11 +2593,8 @@ impl Worker {
             resolve: derived(&wait, "uplink:resolve"),
         };
         // Nothing on it may be read here again, so this is said right away.
-        for private in [&committee, desk] {
-            if self.private_here(private).await? {
-                let by = Locator::at(self.here(), private.clone(), Address::Speaker);
-                return self.withdraw_above(&pending, &by, None).await;
-            }
+        if self.takes_none_of(&committee, &pending).await? {
+            return self.leave_wait(&pending).await;
         }
         let root = wait.thread.unwrap_or(wait.seq);
         let after = self
@@ -2810,7 +2839,7 @@ impl Worker {
             return Ok(());
         };
         let (committee, seq, _) = &question.task;
-        if self.private_here(committee).await? {
+        if self.apart(committee).await?.is_some() {
             return Ok(());
         }
         let (_, in_force) = self.asked_in(question).await?;
@@ -2892,7 +2921,7 @@ impl Worker {
         (committee, seq, _): &Task,
         closed: &StatusPayload,
     ) -> Result<(), Pass> {
-        if self.private_here(committee).await? {
+        if self.apart(committee).await?.is_some() {
             return Ok(());
         }
         // Several tasks can be on one committee, and an earlier version
@@ -3106,12 +3135,20 @@ impl Worker {
 
     /// An event here in a thread whose escalation is in force above: when
     /// the thread no longer waits on a person here (they answered here,
-    /// the seat took it back, it was closed), say so above, once.
+    /// the seat took it back, it was closed), or it takes no part any more,
+    /// say so above, once.
     async fn settle_escalation(&self, event: &Event, thread: Seq) -> Result<(), Pass> {
         let key = format!("{ESCALATED}{}:{thread}", event.committee);
         let Some(pending) = self.get::<Escalated>(&key).await? else {
             return Ok(());
         };
+        if self.takes_none_of(&event.committee, &pending).await? {
+            let left = self.leave_wait(&pending).await;
+            if !matches!(&left, Err(unclear) if !self.gives_up(unclear)) {
+                self.drop_key(&key).await?;
+            }
+            return left;
+        }
         if event.seq <= pending.seq
             || self
                 .waits_here(&event.committee, thread, event.seq)
@@ -3120,12 +3157,7 @@ impl Worker {
         {
             return Ok(());
         }
-        let mut by = local_author(
-            &self.here(),
-            &event.committee,
-            &event.from,
-            event.meta.get(meta::ANSWERED_BY),
-        );
+        let mut by = self.author(event).await?;
         // The person's word above, brought to the seat that waited.
         if event.from == Address::Committee
             && let Some(wait) = self
@@ -3167,8 +3199,34 @@ impl Worker {
         Ok(archived.contains(committee))
     }
 
-    /// Whether `committee` is private here. Then it takes no part in what
-    /// passes between the two Senates, as a private one above does not.
+    /// Why `committee` takes no part in what passes between the two Senates,
+    /// when it takes none: it is private here, as a private one above takes
+    /// none, or nobody named it.
+    async fn apart(&self, committee: &CommitteeId) -> Result<Option<Why>, Pass> {
+        if self.private_here(committee).await? {
+            return Ok(Some(Why::Private));
+        }
+        let named = self.named_since(committee).await?;
+        Ok(named.is_none().then_some(Why::NotShared))
+    }
+
+    /// The last seq on `committee` from before the person named it.
+    async fn named_since(&self, committee: &CommitteeId) -> Result<Option<Seq>, Pass> {
+        let named = self.sharing.since(committee).await;
+        named.map_err(|e| Pass::Failed(format!("reading whether {committee} is shared: {e}")))
+    }
+
+    /// Why `event` stays here, though its committee takes part by now: it
+    /// was written when that took none.
+    async fn said_apart(&self, event: &Event) -> Result<Option<Why>, Pass> {
+        if self.written_in_private(event).await? {
+            return Ok(Some(Why::Private));
+        }
+        let named = self.named_since(&event.committee).await?;
+        let before = named.is_none_or(|last| event.seq <= last);
+        Ok(before.then_some(Why::NotShared))
+    }
+
     async fn private_here(&self, committee: &CommitteeId) -> Result<bool, Pass> {
         self.hub
             .is_committee_private(committee)
@@ -3198,26 +3256,47 @@ impl Worker {
         Ok(before.is_some_and(|(_, private)| *private))
     }
 
-    /// Take back above what waits there on a person for `committee` here,
-    /// or was passed up by its desk for another: it is private now, and an
-    /// answer there would reach nobody. Said by the desk: not who sits on it.
-    async fn leave_waits_above(&self, committee: &CommitteeId) -> Result<(), Pass> {
-        let own = format!("{ESCALATED}{committee}:");
+    /// What waits on a person above for a committee that takes no part any
+    /// more is to be taken back there ([`Self::settle_escalation`]): its
+    /// thread here is late from the event on that asked.
+    async fn leave(&self) -> Result<(), Pass> {
         let waits = self
             .hub
             .checkpoints(ESCALATED)
             .await
             .map_err(|e| Pass::Failed(format!("reading {ESCALATED}*: {e}")))?;
-        let by = Locator::at(self.here(), committee.clone(), Address::Speaker);
-        for (key, _) in waits {
-            if let Some(pending) = self.get::<Escalated>(&key).await?
-                && (key.starts_with(&own) || &pending.desk == committee)
+        for (key, wait) in waits {
+            let late = key.replacen(ESCALATED, LATE_HERE, 1);
+            let (Some((_, committee, _)), Ok(wait)) = (place(&late), serde_json::from_value(wait))
+            else {
+                continue;
+            };
+            if self.takes_none_of(&committee, &wait).await?
+                && self.get::<Late>(&late).await?.is_none()
             {
-                self.withdraw_above(&pending, &by, None).await?;
-                self.drop_key(&key).await?;
+                let (from, since) = (wait.seq, chrono::Utc::now());
+                self.put(&late, &Late { from, since }).await?;
             }
         }
         Ok(())
+    }
+
+    /// Whether an answer above to `wait`, which `committee` here waits for,
+    /// would reach nobody: that takes no part any more, or the desk that
+    /// passed it up does not.
+    async fn takes_none_of(&self, committee: &CommitteeId, wait: &Escalated) -> Result<bool, Pass> {
+        let apart = match self.apart(committee).await? {
+            None => self.apart(&wait.desk).await?,
+            apart => apart,
+        };
+        Ok(apart.is_some())
+    }
+
+    /// Take `wait` back above. Said by the desk, as it was asked: not by who
+    /// sits here, nor where.
+    async fn leave_wait(&self, wait: &Escalated) -> Result<(), Pass> {
+        let by = Locator::at(self.here(), wait.desk.clone(), Address::Speaker);
+        self.withdraw_above(wait, &by, None).await
     }
 
     /// Tell the asker above that `committee` here is archived.
@@ -3415,9 +3494,7 @@ impl Worker {
     /// One event here: an answer in a thread that came from above goes up,
     /// as does a seat parking that thread on a person, and the end of that.
     async fn on_here(&self, event: &Event) -> Result<(), Pass> {
-        let private = self.private_here(&event.committee).await?;
         let ended = match event.thread {
-            _ if private => self.leave_waits_above(&event.committee).await,
             Some(thread) => self.settle_escalation(event, thread).await,
             None => Ok(()),
         };
@@ -3434,7 +3511,7 @@ impl Worker {
             .meta
             .get(meta::APPROVAL_WAIT)
             .filter(|_| notice.is_hosted_approval(&roster.people()));
-        match self.say(event, private, archived.as_ref(), approval).await {
+        match self.say(event, archived.as_ref(), approval).await {
             Err(unclear) if self.gives_up(&unclear) => match approval {
                 // Nobody's message: it is answered here.
                 Some(_) => Ok(()),
@@ -3483,14 +3560,14 @@ impl Worker {
     async fn say(
         &self,
         event: &Event,
-        private: bool,
         archived: Option<&Event>,
         approval: Option<&serde_json::Value>,
     ) -> Result<(), Pass> {
         let Some(parent) = self.parent() else {
             return Ok(());
         };
-        if !private
+        let mut apart = self.apart(&event.committee).await?;
+        if apart.is_none()
             && event.thread.is_none()
             && event.from == Address::Speaker
             && event.source.is_some()
@@ -3677,14 +3754,18 @@ impl Worker {
             }
             self.not_delivered(event, why).await
         };
-        // A prompt's notice is what its end quotes; and the desk of another
-        // committee, which speaks above for this one, may be private.
-        if private
-            || self.private_here(&root.committee).await?
-            || self.written_in_private(event).await?
-            || self.written_in_private(notice).await?
-        {
-            return undelivered(Why::Private).await;
+        // The desk of another committee, which speaks above for this one,
+        // may take no part; and a prompt's notice is what its end quotes.
+        if apart.is_none() {
+            apart = self.apart(&root.committee).await?;
+        }
+        for said in [event, notice] {
+            if apart.is_none() {
+                apart = self.said_apart(said).await?;
+            }
+        }
+        if let Some(why) = apart {
+            return undelivered(why).await;
         }
         let Some(asked) = self.asked_above(&asked_on, origin.thread, &root).await? else {
             return undelivered(Why::Gone).await;
@@ -3692,12 +3773,7 @@ impl Worker {
         if escalated && self.closed_above(&asked_on, origin.thread).await?.is_some() {
             return undelivered(Why::Closed).await;
         }
-        let answered_by = local_author(
-            &self.here(),
-            &event.committee,
-            &event.from,
-            event.meta.get(meta::ANSWERED_BY),
-        );
+        let answered_by = self.author(event).await?;
         let mut up = NewEvent::new(
             asked_on.clone(),
             kind,
@@ -3757,6 +3833,22 @@ impl Worker {
             None => self.not_delivered(event, why).await,
         }
     }
+
+    /// Who the Senate above is told `event` here is from: the seat that
+    /// wrote it, or the desk that passes it on for one on a committee that
+    /// takes no part.
+    async fn author(&self, event: &Event) -> Result<Locator, Pass> {
+        let (here, of) = (self.here(), &event.committee);
+        let author = local_author(&here, of, &event.from, event.meta.get(meta::ANSWERED_BY));
+        let apart = match author.committee().filter(|theirs| *theirs != of) {
+            Some(theirs) => self.apart(theirs).await?,
+            None => None,
+        };
+        Ok(match apart {
+            Some(_) => Locator::at(here, of.clone(), event.from.clone()),
+            None => author,
+        })
+    }
 }
 
 /// A desk-forwarded answer already carries the seat that wrote it.
@@ -3798,6 +3890,7 @@ fn refused(e: &ApiClientError) -> bool {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Why {
     Private,
+    NotShared,
     Gone,
     Closed,
     TooLarge,
@@ -3813,6 +3906,10 @@ impl Why {
             Self::Private => locale.pick(
                 "私密委员会里说的话不外传",
                 "what is said on a private committee stays there",
+            ),
+            Self::NotShared => locale.pick(
+                "委员会没有和上级共享，或者说这句话时还没有",
+                "the committee is not shared with it, or was not yet when this was said",
             ),
             Self::Gone => locale.pick(
                 "上级已没有这个线程",
@@ -4296,8 +4393,9 @@ mod health_tests {
                 .for_each(|t| t.wait = Duration::ZERO);
         };
 
-        let first = answer("first").await;
         let mut worker = started();
+        worker.sharing.share(&desk).await.unwrap();
+        let first = answer("first").await;
         worker.scan().await.ok().unwrap();
         // Long tried, but not for a day.
         hours_ago(&worker, 23).await;
@@ -4398,7 +4496,7 @@ mod health_tests {
         worker.drop_key(&down).await.ok().unwrap();
 
         worker.known = Some(above.clone());
-        worker.shared = ["cut", "desk", "stuck"]
+        worker.listed = ["cut", "desk", "stuck"]
             .map(|id| CommitteeId::new(id).unwrap())
             .into();
         let since = Utc::now() - chrono::Duration::hours(25);
@@ -4616,7 +4714,12 @@ mod health_tests {
             let event = NewEvent::new(committee.clone(), Kind::Note, from.clone(), format!("n{n}"));
             seqs.push(hub.append(event).await.unwrap().event.seq);
         }
-        assert_eq!(pending_here(hub.as_ref(), 100).await.unwrap().0, 5);
+        let named = std::slice::from_ref(&committee);
+        let all = pending_here(hub.as_ref(), named, 100).await.unwrap();
+        assert_eq!(all.0, 5);
+        // Nothing waits on a committee that takes no part.
+        let none = pending_here(hub.as_ref(), &[], 100).await.unwrap();
+        assert_eq!(none, (0, None));
         // The uplink read the first two.
         store
             .put_registry(
@@ -4625,10 +4728,11 @@ mod health_tests {
             )
             .await
             .unwrap();
-        let (count, oldest) = pending_here(hub.as_ref(), 100).await.unwrap();
+        let (count, oldest) = pending_here(hub.as_ref(), named, 100).await.unwrap();
         let third = hub.get(&committee, seqs[2]).await.unwrap().unwrap();
         assert_eq!((count, oldest), (3, Some(third.ts)));
-        assert_eq!(pending_here(hub.as_ref(), 2).await.unwrap().0, 2);
+        let capped = pending_here(hub.as_ref(), named, 2).await.unwrap();
+        assert_eq!(capped.0, 2);
         // All read: nothing waits.
         store
             .put_registry(
@@ -4637,7 +4741,8 @@ mod health_tests {
             )
             .await
             .unwrap();
-        assert_eq!(pending_here(hub.as_ref(), 100).await.unwrap(), (0, None));
+        let none = pending_here(hub.as_ref(), named, 100).await.unwrap();
+        assert_eq!(none, (0, None));
         running.shutdown().await.unwrap();
     }
 }

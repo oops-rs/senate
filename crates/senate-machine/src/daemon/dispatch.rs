@@ -247,6 +247,10 @@ impl Shared {
                 action,
                 id,
             } => wrap(on_heap(|| self.on_set_committee_visibility(committee, action, id)).await),
+            Request::SharedCommittees => wrap(on_heap(|| self.on_shared_committees()).await),
+            Request::ShareCommittee { committee, share } => {
+                wrap(on_heap(|| self.on_share_committee(committee, share)).await)
+            }
             Request::CommitteeSeatPolicy { committee } => {
                 wrap(on_heap(|| self.on_committee_seat_policy(committee)).await)
             }

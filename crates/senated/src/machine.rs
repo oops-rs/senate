@@ -46,7 +46,9 @@
 //! the Senate above (`/<parent>::senator::<person>`); a parent's agent as
 //! the Speaker is refused at start ("not supported yet"). The
 //! developer-machine side serves the hosted Senate and is given the Senate
-//! above as its uplink ([`BridgeConfig::uplink`]).
+//! above as its uplink ([`BridgeConfig::uplink`]), with the list of the
+//! committees that take part ([`senate_machine::sharing`]): only those the
+//! person named do.
 //!
 //! Directory layout under the Senate home:
 //!
@@ -63,6 +65,7 @@
 // clippy's 128 bytes there; it is returned rarely, while setting up.
 #![cfg_attr(windows, allow(clippy::result_large_err))]
 
+mod sharing;
 pub mod uplink;
 
 use std::io::Write;
@@ -1152,6 +1155,11 @@ impl Component for DeveloperMachine {
             let personal = routes
                 .personal()
                 .map(|desk| Arc::new(desk.clone()) as Arc<dyn senate_core::personal::PersonalDesk>);
+            let sharing = options.config.uplink.as_ref().map(|above| {
+                let dir = options.paths.hosted(HOSTED_KEY);
+                let shared = sharing::Shared::new(ctx.admin.clone(), above.url.clone(), dir);
+                Arc::new(shared) as Arc<dyn senate_machine::sharing::Sharing>
+            });
             let local: senate_machine::client::LocalTransport =
                 Arc::new(move |request, in_person| {
                     let routes = routes.clone();
@@ -1164,6 +1172,7 @@ impl Component for DeveloperMachine {
                     self.observe_consent.clone(),
                     local,
                     personal,
+                    sharing,
                 )
                 .await?
             } else {
@@ -1173,6 +1182,7 @@ impl Component for DeveloperMachine {
                     self.observe_consent.clone(),
                     local,
                     personal,
+                    sharing,
                 )
                 .await?
             }

@@ -773,6 +773,20 @@ pub(crate) fn request_reason(
                 format!("Remove {member} from private committee {committee}"),
             ),
         },
+        Request::ShareCommittee {
+            committee,
+            share: true,
+        } => locale.pick(
+            format!("把委员会 {committee} 的席位和答复共享给上级 Senate"),
+            format!("Share the seats and answers of committee {committee} with the Senate above"),
+        ),
+        Request::ShareCommittee {
+            committee,
+            share: false,
+        } => locale.pick(
+            format!("不再把委员会 {committee} 共享给上级 Senate"),
+            format!("Stop sharing committee {committee} with the Senate above"),
+        ),
         other => serde_json::to_value(other)
             .ok()
             .and_then(|value| value["op"].as_str().map(|op| op.replace('_', " ")))

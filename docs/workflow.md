@@ -405,6 +405,20 @@ senate committee unarchive api-test           # back again
 
 An archived committee is hidden from `senate committee`, the app roster, completion, and the sidebar. It rejects new threads, seats, spawns, or agent connections, while open threads may still be answered and closed and its log, memory, and search stay readable. Archiving is refused while a hosted session on it runs or any agent is connected to it. Only the Speaker in person (outside any coding session's process tree) may archive or unarchive.
 
+## Sharing a Committee with the Senate Above
+
+When this machine's Senate has your team's Senate above it (`[local]` beside `server_url`), the two share only the committees you name:
+
+```sh
+senate committee share refund-v2     # asks you to confirm
+senate committee share               # the shared ones
+senate committee unshare refund-v2   # at once
+```
+
+That Senate then lists who sits on the committee, and people and agents there can write to it. The answers go up, and so do questions to a person in the same thread. What was said before you shared it stays here. Whoever writes to a committee you did not share is told that it was not delivered.
+
+A private committee takes no part while it is private, and the secretary's own (`office`) cannot be shared. If your desk hands a task from above to another committee, only the answer your desk gives goes up. Share that committee too if its questions should. [Privacy](privacy.md#senate-above-your-own) lists what is sent.
+
 ## Find a committee or a remembered decision
 
 Run `senate directory` to list visible open committees and their seats. Search names, aliases, duties and card text with `senate directory storage`. Use `--committee commons` to narrow the search and `--json` for structured results. A committee match includes its whole roster. A member match shows matching seats and the committee-wide active count. Online seats and paused, resumable seats (idle) count as active. Cards appear where the server has a card registry. The directory also lists the configured parent and the seats registered by child Senates.
@@ -462,7 +476,7 @@ The daily commands are `status` (also bare `senate`), `inbox`, `watch`, `ask`, `
 
 | Group | Commands |
 | :--- | :--- |
-| `senate committee` | `list` (default) · `joint` · `archive` · `unarchive` · `leave` · `where` · `memory` · `stats` |
+| `senate committee` | `list` (default) · `joint` · `archive` · `unarchive` · `share` · `unshare` · `leave` · `where` · `memory` · `stats` |
 | `senate thread` | `show <seq>` (also `thread <seq>`) · `take` · `close` · `conference` · `chat` |
 | `senate app` | `open` · `scene` (Unix) |
 | `senate session` | `list` · `start` · `watch` · `find` · `approve` · `stop` · `resume` · `replace` · `restart` · `authorize` · `history` · `show` · `rebind` · `prune` · `profiles` · `review-mode` · `cleanup` · `acp` |

@@ -239,6 +239,12 @@ impl Shared {
         self.note_senate(&me, confirmed);
         self.note_office(&me);
         self.note_speaker(me.speaker.clone());
+        if let Some(sharing) = &self.sharing {
+            match sharing.shared().await {
+                Ok(shared) => *lock(&self.shared_above) = Some(shared),
+                Err(e) => tracing::debug!("reading which committees are shared: {e}"),
+            }
+        }
         Ok(me)
     }
 
@@ -1676,23 +1682,32 @@ impl Shared {
         })
     }
 
-    /// Refused when `committee` is private here: it takes no part in what
-    /// passes between this Senate and the one above, which checks only the
-    /// privacy of its own committee of that name.
+    /// Refused when `committee` takes no part in what passes between this
+    /// Senate and the one above: it is private here, or the person did not
+    /// name it ([`crate::sharing`]). The Senate above checks only what it
+    /// knows of its own committee of that name.
     pub(super) async fn takes_part_above(&self, committee: &CommitteeId) -> Result<(), IpcError> {
-        if !self
+        if self
             .on_committee_visibility(committee.clone())
             .await?
             .private
         {
+            return Err(IpcError::bad_request(self.locale.pick(
+                format!("委员会 {committee} 是私密的，不与上级 Senate 往来。"),
+                format!(
+                    "Committee {committee} is private: it takes no part in what passes between this Senate and the one above."
+                ),
+            )));
+        }
+        let shared = match &self.sharing {
+            Some(sharing) => sharing.shared().await.map_err(IpcError::internal)?,
+            None => Vec::new(),
+        };
+        if shared.contains(committee) {
             return Ok(());
         }
-        Err(IpcError::bad_request(self.locale.pick(
-            format!("委员会 {committee} 是私密的，不与上级 Senate 往来。"),
-            format!(
-                "Committee {committee} is private: it takes no part in what passes between this Senate and the one above."
-            ),
-        )))
+        let why = crate::sharing::refusal(committee, self.locale);
+        Err(IpcError::bad_request(why))
     }
 
     /// The Senate above, when `intended` is in it: this Senate's name
@@ -2087,10 +2102,19 @@ impl Shared {
             ));
         }
         if let Some(at) = at {
-            let (level, found) =
-                crate::client::resolve_outward(&self.levels(), &at, Some(&committee))
-                    .await
-                    .map_err(server_error)?;
+            // A committee that takes no part with the Senate above asks it
+            // nothing either.
+            let mut levels = self.levels();
+            let outward = match levels.len() {
+                1 => Ok(()),
+                _ => self.takes_part_above(&committee).await,
+            };
+            if outward.is_err() {
+                levels.truncate(1);
+            }
+            let (level, found) = crate::client::resolve_outward(&levels, &at, Some(&committee))
+                .await
+                .map_err(server_error)?;
             match found {
                 api::Resolved::Here {
                     committee: there,
@@ -2101,6 +2125,9 @@ impl Shared {
                 }
                 api::Resolved::Here { locator, .. } => intended = Some(locator),
                 api::Resolved::Elsewhere => {
+                    if let Err(apart) = outward {
+                        return Err(self.only_here(&at, &apart).await);
+                    }
                     // No Senate this machine reaches has it: refused here,
                     // unless it can be below the topmost one, in a child
                     // Senate it cannot see into.
@@ -2190,6 +2217,30 @@ impl Shared {
             tokio::try_join!(self.api.me(), top.me()).map_err(server_error)?
         };
         Ok(nowhere(at, &own, &top))
+    }
+
+    /// This Senate does not have `at`, and the one above was not asked:
+    /// `apart` says why the writer's committee takes no part there.
+    async fn only_here(&self, at: &Locator, apart: &IpcError) -> IpcError {
+        let mut reason = self
+            .locale
+            .pick("这个 Senate 里没有", "it is not in this Senate")
+            .to_owned();
+        if at.senate().is_none()
+            && let Some(committee) = at.committee()
+            && let Ok(me) = self.api.me().await
+        {
+            let here = me.senate_path();
+            reason = senate_core::ids::no_committee(&here, committee, &me.committees);
+        }
+        reason.push_str(&match self.locale {
+            Locale::Zh => format!("。没有去上级 Senate 查找：{}", apart.message),
+            Locale::En => format!(
+                ". It was not looked for in the Senate above. {}",
+                apart.message
+            ),
+        });
+        self.unresolved(at, api::Resolved::Unknown { reason })
     }
 
     /// A qualified name that resolved to no one, or to several.
@@ -2420,12 +2471,13 @@ impl Shared {
         }
     }
 
-    /// What the machine's uplink last wrote, when this Senate is a child.
+    /// What the machine's uplink last wrote, when this Senate is a child,
+    /// and which committees are shared with the Senate above.
     pub(crate) fn uplink_status(&self) -> Option<crate::ipc::UplinkStatus> {
         let uplink = self.config.uplink.as_ref()?;
         let dir = crate::paths::Paths::new(&self.home).hosted(HOSTED_KEY);
-        Some(crate::ipc::UplinkStatus::read(&dir).unwrap_or_else(|| {
-            crate::ipc::UplinkStatus {
+        let mut status =
+            crate::ipc::UplinkStatus::read(&dir).unwrap_or_else(|| crate::ipc::UplinkStatus {
                 url: uplink.url.clone(),
                 parent: None,
                 name: self
@@ -2440,8 +2492,10 @@ impl Shared {
                 }),
                 registration: crate::ipc::Registration::Pending,
                 at: chrono::Utc::now(),
-            }
-        }))
+                shared: None,
+            });
+        status.shared.clone_from(&lock(&self.shared_above));
+        Some(status)
     }
 
     /// The Speaker of this Senate, as a senator id, when known.

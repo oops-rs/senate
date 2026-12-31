@@ -223,6 +223,7 @@ async fn an_answer_given_for_an_offline_child_senate_reaches_it_once_and_is_not_
         Locale::En,
         &under(&world, "tok-alice", ""),
     );
+    desk.shares(&world, &[committee()]).await;
     desk.start().await;
     assert_eq!(
         desk.wait_registration().await.registration,

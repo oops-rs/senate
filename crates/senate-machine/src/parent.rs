@@ -13,11 +13,11 @@
 //! # Scope
 //!
 //! The committee read above is the calling session's own committee here,
-//! by the same id, and only while the Senate above lists it as one this
-//! person can join (`GET /v1/me`): the committees a child shares with its
-//! parent are the ones both have, as the uplink declares seats on. A
-//! request names no committee. Anything else is refused with the same
-//! words whatever the reason, so a refusal tells nothing about which
+//! by the same id, and only while the person shares it with the Senate
+//! above ([`crate::sharing`]; asking alone would name it there) and that
+//! Senate lists it as one this person can join (`GET /v1/me`). A request
+//! names no committee. What that Senate does not list is refused with the
+//! same words whatever the reason, so a refusal tells nothing about which
 //! committees exist above.
 //!
 //! # Requests above
@@ -36,7 +36,7 @@
 //! here: rendered references say so (`↑/acme::refund@<epoch>#12`).
 
 use chrono::{DateTime, Utc};
-use senate_core::api::{self, Me};
+use senate_core::api;
 use senate_core::brief::Brief;
 use senate_core::{
     Address, CommitteeId, EventId, Locale, MemoryHit, PointKind, Retired, SenatePath, Seq,
@@ -183,8 +183,9 @@ pub struct ParentContextReply {
 pub enum ParentError {
     /// This Senate has no Senate above.
     NoParent,
-    /// The committee is not one the Senate above shares with this one.
-    NotShared(CommitteeId),
+    /// The Senate above lists no such committee for this one: an open one
+    /// that this person can join there.
+    NotListed(CommitteeId),
     /// The Senate above did not answer.
     Unreachable,
     /// The Senate above refused the read.
@@ -203,13 +204,12 @@ impl ParentError {
                 "This Senate has no Senate above: there is no parent committee context to read."
                     .into()
             }
-            (Self::NotShared(c), Locale::Zh) => {
-                format!("委员会 {c} 没有和上一级 Senate 共享：它在上面的内容不可读。")
+            (Self::NotListed(c), Locale::Zh) => {
+                format!("上一级 Senate 没有给这里列出委员会 {c}：没有可读的内容。")
             }
-            (Self::NotShared(c), Locale::En) => format!(
-                "Committee {c} is not shared with the Senate above: nothing of it there can be \
-                 read."
-            ),
+            (Self::NotListed(c), Locale::En) => {
+                format!("The Senate above lists no committee {c} for this one: nothing to read.")
+            }
             (Self::Unreachable, Locale::Zh) => "上一级 Senate 没有应答；稍后再试。".into(),
             (Self::Unreachable, Locale::En) => {
                 "The Senate above did not answer; try again later.".into()
@@ -242,12 +242,6 @@ fn above_error(error: &ApiClientError) -> ParentError {
     }
 }
 
-/// The committees the Senate above shares with the one here: those its
-/// `/v1/me` lists (open, not archived). Whether `committee` is one.
-pub fn shared(me: &Me, committee: &CommitteeId) -> bool {
-    me.committees.contains(committee)
-}
-
 /// Read `committee`'s context above, as `ask` says.
 pub async fn read(
     above: &ApiClient,
@@ -255,8 +249,8 @@ pub async fn read(
     ask: &Ask,
 ) -> Result<ParentContextReply, ParentError> {
     let me = above.me().await.map_err(|e| above_error(&e))?;
-    if !shared(&me, committee) {
-        return Err(ParentError::NotShared(committee.clone()));
+    if !me.committees.contains(committee) {
+        return Err(ParentError::NotListed(committee.clone()));
     }
     let epoch = Some(me.epoch.clone()).filter(|e| !e.is_empty());
     let senate = me.senate_path();
@@ -852,7 +846,7 @@ mod tests {
         let unknown = CommitteeId::new("elsewhere").unwrap();
         assert_eq!(
             read(&above, &unknown, &Ask::default()).await,
-            Err(ParentError::NotShared(unknown))
+            Err(ParentError::NotListed(unknown))
         );
         // An epoch that changes within one read is refused.
         let url = parent_0_14_1("E-reset").await;
@@ -885,9 +879,8 @@ mod tests {
         );
         let committee = CommitteeId::new("refund").unwrap();
         assert_eq!(
-            ParentError::NotShared(committee).message(Locale::En),
-            "Committee refund is not shared with the Senate above: nothing of it there can be \
-             read."
+            ParentError::NotListed(committee).message(Locale::En),
+            "The Senate above lists no committee refund for this one: nothing to read."
         );
         assert_eq!(
             same_epoch(Some("a"), Some("b")),

@@ -1734,6 +1734,94 @@ impl Shared {
         Ok(info)
     }
 
+    /// The list of the committees that take part with the Senate above.
+    fn sharing(&self) -> Result<&Arc<dyn crate::sharing::Sharing>, IpcError> {
+        self.sharing.as_ref().ok_or_else(|| {
+            IpcError::bad_request(self.locale.pick(
+                "这台机器的 Senate 没有上级 Senate，没有可以共享的对象。计算节点请在控制面上运行。",
+                "This machine's Senate has no Senate above to share with. On a compute node, run this on the control plane.",
+            ))
+        })
+    }
+
+    pub(super) async fn on_shared_committees(
+        &self,
+    ) -> Result<ipc::SharedCommitteesReply, IpcError> {
+        let committees = self.sharing()?.shared().await.map_err(IpcError::internal)?;
+        *lock(&self.shared_above) = Some(committees.clone());
+        let above = self.uplink_status().map(|above| match above.parent {
+            Some(path) => path.to_string(),
+            None => above.url,
+        });
+        Ok(ipc::SharedCommitteesReply {
+            above: above.unwrap_or_default(),
+            committees,
+        })
+    }
+
+    /// Let `committee` take part with the Senate above, or stop that, as
+    /// the person: the front checked that they asked.
+    pub(super) async fn on_share_committee(
+        &self,
+        committee: CommitteeId,
+        share: bool,
+    ) -> Result<ipc::SharedCommitteesReply, IpcError> {
+        let sharing = self.sharing()?;
+        if !share {
+            sharing.stop(&committee).await.map_err(IpcError::internal)?;
+            tracing::info!(%committee, "no longer shared with the Senate above");
+            let reply = self.on_shared_committees().await?;
+            self.publish_status();
+            return Ok(reply);
+        }
+        if crate::sharing::never(&committee) {
+            return Err(IpcError::bad_request(crate::sharing::refusal(
+                &committee,
+                self.locale,
+            )));
+        }
+        let me = self.verified_me().await?;
+        if me.archived.contains(&committee) {
+            return Err(IpcError::bad_request(super::archived_refusal(
+                &committee,
+                self.locale,
+            )));
+        }
+        if !me.committees.contains(&committee) {
+            let here = me.senate_path();
+            return Err(IpcError::bad_request(senate_core::ids::no_committee(
+                &here,
+                &committee,
+                &me.committees,
+            )));
+        }
+        if self
+            .on_committee_visibility(committee.clone())
+            .await?
+            .private
+        {
+            return Err(IpcError::bad_request(self.locale.pick(
+                format!(
+                    "委员会 {committee} 是私密的，不与上级 Senate 往来。要共享它，先运行 \
+                     `senate committee public {committee}`。"
+                ),
+                format!(
+                    "Committee {committee} is private: it takes no part in what passes between \
+                     this Senate and the one above. To share it, first run \
+                     `senate committee public {committee}`."
+                ),
+            )));
+        }
+        sharing
+            .share(&committee)
+            .await
+            .map_err(IpcError::internal)?;
+        tracing::info!(%committee, "shared with the Senate above");
+        let reply = self.on_shared_committees().await?;
+        self.publish_status();
+        Ok(reply)
+    }
+
     /// The Senates a qualified name is looked for in, nearest first: the
     /// one served, then the one above when it is a child.
     pub(crate) fn levels(&self) -> Vec<&ApiClient> {
@@ -1882,6 +1970,7 @@ mod tests {
                 scope_fixture: false,
                 local: Some(local),
                 personal: None,
+                sharing: None,
                 owned_codex_backends: false,
                 #[cfg(target_os = "macos")]
                 protected_hosting: false,

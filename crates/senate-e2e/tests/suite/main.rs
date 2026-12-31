@@ -49,6 +49,7 @@ mod release_version;
 mod secretary_agents;
 mod secretary_team;
 mod session_replace;
+mod sharing;
 mod sqlite;
 mod supervision;
 mod tasks;

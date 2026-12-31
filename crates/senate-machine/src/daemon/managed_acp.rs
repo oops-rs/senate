@@ -482,6 +482,8 @@ pub(super) fn refusal(request: &Request) -> Option<IpcError> {
         | Request::ArchiveCommittee { .. }
         | Request::CommitteeVisibility { .. }
         | Request::SetCommitteeVisibility { .. }
+        | Request::SharedCommittees
+        | Request::ShareCommittee { .. }
         | Request::CommitteeSeatPolicy { .. }
         | Request::Presence { .. }
         | Request::BotSeats { .. }
@@ -559,6 +561,7 @@ mod tests {
             scope_fixture: false,
             local: None,
             personal: None,
+            sharing: None,
             owned_codex_backends: false,
             #[cfg(target_os = "macos")]
             protected_hosting: false,

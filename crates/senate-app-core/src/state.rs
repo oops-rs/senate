@@ -486,8 +486,9 @@ pub struct SenateInfo {
     pub chairs: Vec<ChairLine>,
     /// The Senates registered below this one.
     pub children: Vec<ChildLine>,
-    /// This Senate's registration with the Senate above, when it has one:
-    /// `registered as carol-desk with https://…`.
+    /// This Senate's registration with the Senate above, when it has one,
+    /// and which committees are shared with it:
+    /// `registered as carol-desk with https://…; shared committees: refund-v2`.
     pub uplink: Option<String>,
 }
 

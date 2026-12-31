@@ -222,6 +222,7 @@ mod tests {
                 scope_fixture: false,
                 local: Some(local),
                 personal: None,
+                sharing: None,
                 owned_codex_backends: false,
                 #[cfg(target_os = "macos")]
                 protected_hosting: false,

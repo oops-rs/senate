@@ -188,11 +188,13 @@ person = "alice"
 # own Senate (`senated --machine`, on loopback, its log under
 # senates/top/) and registers it with the team's Senate above as a child,
 # authenticated with your token there. Your agents sit in your Senate, not
-# in the team's; the team reaches your desk as
-# `<name>::<committee>::speaker` (`alice-desk::refund-v2::speaker`), and
-# you reach the team's seats by their qualified names
-# (`senate ask /acme::ledger::bob`). `senate status` shows the full path
-# (`/acme/alice-desk`), the parent and whether the registration was taken.
+# in the team's. The two share only the committees you name
+# (`senate committee share refund-v2`): the team sees their seats and
+# reaches your desk as `<name>::<committee>::speaker`
+# (`alice-desk::refund-v2::speaker`). You reach the team's seats by their
+# qualified names (`senate ask /acme::ledger::bob`). `senate status` shows
+# the full path (`/acme/alice-desk`), the parent, whether the registration
+# was taken and what is shared.
 # [local]
 # name = "alice-desk"                     # default: <person>-desk
 # Its Speaker is you, as a senator of the Senate above (the default). The

@@ -251,6 +251,12 @@ Connect your local coding agents to an existing team Senate:
    senate status
    ```
 
+3. With `[local]`, this machine hosts its own Senate under the team's. Name the committees that the two share. There is none at first.
+   ```sh
+   senate committee share refund-v2
+   ```
+   See [Sharing a committee](workflow.md#sharing-a-committee-with-the-senate-above).
+
 #### Sign in with `senate setup --server`
 
 If the team server supports device login, setup can write the profile for you:

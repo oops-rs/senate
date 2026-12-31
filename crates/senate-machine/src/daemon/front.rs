@@ -1486,6 +1486,8 @@ macro_rules! request_selector {
             | Request::ArchiveCommittee { .. }
             | Request::CommitteeVisibility { .. }
             | Request::SetCommitteeVisibility { .. }
+            | Request::SharedCommittees
+            | Request::ShareCommittee { .. }
             | Request::CommitteeSeatPolicy { .. }
             | Request::Presence { .. }
             | Request::BotSeats { .. }

@@ -71,6 +71,8 @@ async fn a_local_agent_reads_the_parents_brief_and_memory_read_only_with_stable_
         Locale::En,
         &under(&world, "tok-alice", "secretaries = [\"claude\"]\n"),
     );
+    let local = CommitteeId::new("alice-notes").unwrap();
+    desk.shares(&world, &[refund(), local.clone()]).await;
     desk.start().await;
     assert_eq!(
         desk.wait_registration().await.registration,
@@ -355,9 +357,8 @@ async fn a_local_agent_reads_the_parents_brief_and_memory_read_only_with_stable_
         assert!(!render(r, Locale::En).contains("tok-alice"));
     }
 
-    // 4. A session on a committee the Senate above does not share is
+    // 4. A session on a committee the Senate above does not list is
     // refused, and the refusal names nothing of what is there.
-    let local = CommitteeId::new("alice-notes").unwrap();
     let other = desk.inbox("s-other");
     desk.session_start("s-other", &other).await.unwrap();
     desk.ipc::<serde_json::Value>(Request::OpenCommittee {
@@ -379,7 +380,7 @@ async fn a_local_agent_reads_the_parents_brief_and_memory_read_only_with_stable_
         .unwrap_err()
         .to_string();
     assert!(
-        refused.contains("alice-notes is not shared with the Senate above"),
+        refused.contains("The Senate above lists no committee alice-notes"),
         "{refused}"
     );
     for leak in [
@@ -402,7 +403,7 @@ async fn a_local_agent_reads_the_parents_brief_and_memory_read_only_with_stable_
         .await
         .unwrap_err()
         .to_string();
-    assert!(refused.contains("alice-notes is not shared"), "{refused}");
+    assert!(refused.contains("no committee alice-notes"), "{refused}");
     // And no selector, no read.
     let anonymous = desk
         .try_ipc::<ParentContextReply>(Request::ParentContext {

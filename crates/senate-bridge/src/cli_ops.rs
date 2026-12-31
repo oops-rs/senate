@@ -527,7 +527,8 @@ impl UplinkHealth {
     }
 
     /// `senate status`'s line on the uplink: how long it has been down,
-    /// and what here waits for it. Nothing while it is up and keeping up.
+    /// and how much here it has not looked at. Nothing while it is up and
+    /// keeping up.
     fn line(&self, now: chrono::DateTime<chrono::Utc>, l: Locale) -> Option<String> {
         let age = |at: chrono::DateTime<chrono::Utc>| {
             crate::sessions::short(u64::try_from((now - at).num_seconds()).unwrap_or(0))
@@ -539,13 +540,18 @@ impl UplinkHealth {
                 let n = self.pending_events;
                 let oldest = age(oldest);
                 match l {
-                    Locale::Zh => format!("本机有 {n} 个事件等待上行，最早的在 {oldest} 前"),
-                    Locale::En if n == 1 => {
-                        format!("1 event here waits for the uplink, from {oldest} ago")
-                    }
-                    Locale::En => {
-                        format!("{n} events here wait for the uplink, the oldest from {oldest} ago")
-                    }
+                    Locale::Zh => format!(
+                        "共享的委员会里有 {n} 个事件还没核对（只有给上级的答复和提问会发上去），\
+                         最早的在 {oldest} 前"
+                    ),
+                    Locale::En if n == 1 => format!(
+                        "1 event on the shared committees is still to be looked at (only answers \
+                         and questions for that Senate go up), from {oldest} ago"
+                    ),
+                    Locale::En => format!(
+                        "{n} events on the shared committees are still to be looked at (only \
+                         answers and questions for that Senate go up), the oldest from {oldest} ago"
+                    ),
                 }
             });
         match (self.disconnected_since, waiting) {
@@ -748,11 +754,13 @@ fn status_says_how_long_the_uplink_is_down_and_what_waits() {
     assert_eq!(
         down.line(now, Locale::En).unwrap(),
         "uplink: down for 12m (3 failed tries in a row); \
-         7 events here wait for the uplink, the oldest from 10m ago"
+         7 events on the shared committees are still to be looked at (only answers and \
+         questions for that Senate go up), the oldest from 10m ago"
     );
     assert_eq!(
         down.line(now, Locale::Zh).unwrap(),
-        "上行：与上一级 Senate 的连接已断开 12m（连续失败 3 次）；本机有 7 个事件等待上行，最早的在 10m 前"
+        "上行：与上一级 Senate 的连接已断开 12m（连续失败 3 次）；共享的委员会里有 7 个事件\
+         还没核对（只有给上级的答复和提问会发上去），最早的在 10m 前"
     );
 
     // Connected: only a backlog older than a pass or two is shown.
@@ -768,7 +776,8 @@ fn status_says_how_long_the_uplink_is_down_and_what_waits() {
     };
     assert_eq!(
         behind.line(now, Locale::En).unwrap(),
-        "uplink: 1 event here waits for the uplink, from 2m ago"
+        "uplink: 1 event on the shared committees is still to be looked at (only answers and \
+         questions for that Senate go up), from 2m ago"
     );
 
     // A thread that is late is named, with why.

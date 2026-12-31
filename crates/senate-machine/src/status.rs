@@ -1038,8 +1038,18 @@ fn children_line(children: &[senate_core::api::ChildSenate], l: Locale) -> Strin
     }
 }
 
-/// The Senate above and where the registration with it stands.
+/// The Senate above, where the registration with it stands, and which
+/// committees here are shared with it.
 fn parent_line(uplink: &UplinkStatus, l: Locale) -> String {
+    let mut line = registration_words(uplink, l);
+    if let Some(shared) = &uplink.shared {
+        line.push_str(l.pick("；", "; "));
+        line.push_str(&crate::sharing::words(shared, l));
+    }
+    line
+}
+
+fn registration_words(uplink: &UplinkStatus, l: Locale) -> String {
     let parent = match &uplink.parent {
         Some(p) => senate_words(Some(p), l),
         None => l.pick("上一级 Senate", "the Senate above").to_owned(),
@@ -1584,6 +1594,7 @@ mod tests {
                 speaker: "/acme::senator::alice".parse().unwrap(),
                 registration,
                 at: Utc::now(),
+                shared: None,
             }),
         }
     }
@@ -1684,6 +1695,31 @@ mod tests {
             let uplink = roles.uplink.take().unwrap();
             assert!(parent_line(&uplink, Locale::En).contains(en));
             assert!(parent_line(&uplink, Locale::Zh).contains(zh));
+        }
+    }
+
+    #[test]
+    fn the_senate_above_is_shown_with_what_is_shared() {
+        let mut roles = child_roles(Registration::Registered, &[]);
+        let mut uplink = roles.uplink.take().unwrap();
+        for (shared, en, zh) in [
+            (
+                Vec::new(),
+                "; no committee is shared with it (`senate committee share <committee>`)",
+                "；没有共享任何委员会（`senate committee share <委员会>`）",
+            ),
+            (
+                vec!["ledger", "refund-v2"],
+                "; shared committees: ledger, refund-v2",
+                "；共享的委员会：ledger、refund-v2",
+            ),
+        ] {
+            let ids = shared.into_iter().map(|id| CommitteeId::new(id).unwrap());
+            uplink.shared = Some(ids.collect());
+            for (locale, words) in [(Locale::En, en), (Locale::Zh, zh)] {
+                let line = parent_line(&uplink, locale);
+                assert!(line.ends_with(words), "{line}");
+            }
         }
     }
 

@@ -257,7 +257,12 @@ pub(crate) fn request_effect(request: &Request) -> RequestEffect {
                 ipc::CommitteeVisibilityOp::MakePublic | ipc::CommitteeVisibilityOp::AddMember { .. },
             ..
         } => Presence,
+        // The same with the Senate above: letting a committee take part is
+        // confirmed, ending that is immediate.
+        Request::ShareCommittee { share: true, .. } => Presence,
+        Request::ShareCommittee { share: false, .. } => Operator,
         Request::CommitteeVisibility { .. }
+        | Request::SharedCommittees
         | Request::CommitteeSeatPolicy { .. }
         | Request::Presence { .. }
         | Request::BotSeats { .. } => SessionOrRead,
@@ -801,6 +806,10 @@ pub(super) fn person_only_in(request: &Request, locale: Locale) -> Option<&'stat
         Request::SetCommitteeVisibility { .. } => locale.pick(
             "私密委员会的可见性与白名单只能由本人在终端或 Senate App 中修改，Agent 无权更改",
             "Committee visibility and private members can only be changed in person from your terminal or the Senate app; agents cannot change visibility",
+        ),
+        Request::ShareCommittee { .. } => locale.pick(
+            "哪些委员会和上级 Senate 共享只能由本人决定：请本人在自己的终端运行 `senate committee share` 或 `senate committee unshare`",
+            "Only the person decides which committees are shared with the Senate above: ask them to run `senate committee share` or `senate committee unshare` from their own terminal",
         ),
         Request::SetCommitteeSeatPolicy { .. } => locale.pick(
             "委员会的席位准入与重复职责策略只能由本人在终端或飞书向 Speaker 修改，Agent 无权更改",
@@ -3380,6 +3389,21 @@ mod tests {
     }
 
     #[test]
+    fn sharing_with_the_senate_above_is_the_persons() {
+        let share = |share| Request::ShareCommittee {
+            committee: CommitteeId::new("senate").unwrap(),
+            share,
+        };
+        assert_eq!(request_effect(&share(true)), RequestEffect::Presence);
+        assert_eq!(request_effect(&share(false)), RequestEffect::Operator);
+        for request in [share(true), share(false)] {
+            assert!(person_only(&request).is_some());
+        }
+        let list = request_effect(&Request::SharedCommittees);
+        assert_eq!(list, RequestEffect::SessionOrRead);
+    }
+
+    #[test]
     fn governance_is_the_persons_and_approval_needs_touch() {
         let req = |v: serde_json::Value| -> Request { serde_json::from_value(v).unwrap() };
         let rev = "01JZ0000000000000000000001";
@@ -3679,6 +3703,7 @@ mod tests {
             scope_fixture: false,
             local: None,
             personal: None,
+            sharing: None,
             owned_codex_backends: false,
             #[cfg(target_os = "macos")]
             protected_hosting: false,

@@ -184,25 +184,54 @@ fn name(handle: &str) -> senate_core::Name {
     handle.parse().unwrap()
 }
 
+/// The committees these tests share, unless they say otherwise.
+const SHARED: [&str; 10] = [
+    "aaa", "closed", "demo", "desk", "ledger", "one", "open", "relay", "two", "work",
+];
+
+/// alice named `committees`, and no other, for the Senate at `url` before
+/// anything was said on them. Once `machine` is registered there: until then
+/// it may still write the list that it starts with.
+async fn shares(machine: &Machine, url: &str, committees: &[&str]) {
+    let named = committees.iter().map(|c| ((*c).to_owned(), 0.into()));
+    let named: serde_json::Map<String, serde_json::Value> = named.collect();
+    let list = serde_json::json!({"above": url, "committees": named});
+    let admin = &machine.senate().unwrap().daemon.admin;
+    let kept = admin.save_checkpoint("uplink:shared", Some(list)).await;
+    kept.unwrap();
+}
+
 /// alice's machine under `above`, its Senate registered there.
 async fn machine_under(above: &Senated, paths: &Paths) -> Machine {
     machine_at(&above.base_url(), paths).await
 }
 
-/// alice's machine under the Senate that answers at `url`.
+/// alice's machine under the Senate that answers at `url`, with which it
+/// shares [`SHARED`].
 async fn machine_at(url: &str, paths: &Paths) -> Machine {
+    let machine = machine_alone(url, paths).await;
+    shares(&machine, url, &SHARED).await;
+    machine
+}
+
+/// The same, as it starts: nobody named a committee.
+async fn machine_alone(url: &str, paths: &Paths) -> Machine {
     let text = format!(
         "person = \"alice\"\nserver_url = \"{url}\"\ntoken = \"tok-alice\"\n[local]\nsecretaries = [\"claude\"]\n",
     );
     let config: BridgeConfig = toml::from_str(&text).unwrap();
     let hosted: Hosted = toml::from_str(&text).unwrap();
+    // An earlier run left its own there.
+    let before = UplinkStatus::read(&paths.hosted("top"));
     let machine = Machine::start_with(paths.clone(), config, hosted, quick())
         .await
         .unwrap();
-    assert_eq!(
-        registration(paths).await.registration,
-        Registration::Registered
-    );
+    eventually("its Senate is registered above", || async {
+        let status = UplinkStatus::read(&paths.hosted("top"))?;
+        let now = before.as_ref().is_none_or(|before| before.at < status.at);
+        (now && status.registration == Registration::Registered).then_some(())
+    })
+    .await;
     machine
 }
 
@@ -373,6 +402,7 @@ async fn a_machine_under_a_parent_hosts_its_senate_and_registers_it_there() {
     let status = registration(&paths).await;
     assert_eq!(status.registration, Registration::Registered);
     assert_eq!(status.speaker.to_string(), "/acme::senator::alice");
+    shares(&machine, &above.base_url(), &SHARED).await;
     let children = ApiClient::new(&above.base_url(), "tok-bob")
         .unwrap()
         .children()
@@ -5288,6 +5318,283 @@ async fn a_new_child_waits_until_the_chain_above_is_off() {
         registration(&paths).await.registration,
         Registration::Registered
     );
+    machine.shutdown().await;
+    above.shutdown().await.unwrap();
+}
+
+impl Desk<'_> {
+    /// The note above that the thread `root` was not delivered here, once
+    /// all that was said there by then was read: one.
+    async fn turned_away(&self, root: &Event) -> Event {
+        let notes = async || {
+            let mut notes = self.said_above(root.seq, Kind::Note).await;
+            notes.retain(|note| note.body.contains("not delivered"));
+            notes
+        };
+        eventually(&format!("{} is not delivered", root.body), || async {
+            (!notes().await.is_empty()).then_some(())
+        })
+        .await;
+        let read = format!("uplink:cursor:{}", self.committee);
+        let last = all(self.above.admin.as_ref(), &self.committee).await;
+        let last = last.last().map(|event| event.seq);
+        eventually("the note is read", || async {
+            let read = self.here().checkpoint(&read).await.unwrap()?;
+            (serde_json::from_value(read).ok() >= last).then_some(())
+        })
+        .await;
+        let mut notes = notes().await;
+        assert_eq!(notes.len(), 1);
+        notes.remove(0)
+    }
+}
+
+/// A committee that both Senates have takes no part until the person here
+/// names it: what is asked of it above is not brought here, and whoever
+/// asked is told. The secretary's own takes none, though it stands on the
+/// list.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_committee_that_nobody_named_takes_no_part() {
+    let above = acme().await;
+    let dir = tempfile::tempdir().unwrap();
+    let url = above.base_url();
+    let machine = machine_alone(&url, &Paths::new(dir.path().join("h"))).await;
+    let open = Desk::on(&above, &machine, "open");
+    for committee in ["desk", "office", "open"] {
+        let desk = Desk::on(&above, &machine, committee);
+        let note = NewEvent::new(desk.committee.clone(), Kind::Note, Desk::claude(), "ours");
+        desk.here().append(note).await.unwrap();
+        let root = desk.asked_by("bob", "before?").await;
+        desk.turned_away(&root).await;
+    }
+    shares(&machine, &url, &["office", "open"]).await;
+    open.caught_up().await;
+    for committee in ["desk", "office"] {
+        let desk = Desk::on(&above, &machine, committee);
+        let root = desk.asked_by("bob", "and now?").await;
+        let told = desk.turned_away(&root).await;
+        assert_eq!(told.to, [person("bob")]);
+        let here = all(desk.here(), &desk.committee).await;
+        assert_eq!(here.len(), 1, "{here:?}");
+    }
+    assert!(!open.holds("before?").await);
+    machine.shutdown().await;
+    above.shutdown().await.unwrap();
+}
+
+/// The machine at `paths`, which does not run, without a list of what it
+/// shares.
+async fn as_an_earlier_version_leaves_it(paths: &Paths) {
+    let log = paths.hosted("top").join("log.db");
+    let log = format!("sqlite:{}", log.display());
+    let log = senate_log::connect(&log).await.unwrap();
+    log.put_registry("uplink:shared", None).await.unwrap();
+}
+
+/// An earlier version shared every committee that both Senates had. Those
+/// still are, without the secretary's own and the private ones. This is
+/// done once: one that gets the same name later is not among them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_an_earlier_version_shared_still_is() {
+    let above = acme().await;
+    let dir = tempfile::tempdir().unwrap();
+    let paths = Paths::new(dir.path().join("h"));
+    let url = above.base_url();
+    let machine = machine_under(&above, &paths).await;
+    for committee in ["closed", "desk", "office", "work"] {
+        let desk = Desk::on(&above, &machine, committee);
+        if committee != "work" {
+            let note = NewEvent::new(desk.committee.clone(), Kind::Note, Desk::claude(), "ours");
+            desk.here().append(note).await.unwrap();
+        }
+        let theirs = NewEvent::new(desk.committee.clone(), Kind::Note, person("bob"), "theirs");
+        let last = desk.says("tok-bob", theirs).await.seq;
+        let read = format!("uplink:cursor:{committee}");
+        eventually("it is read above", || async {
+            let read = desk.here().checkpoint(&read).await.unwrap()?;
+            (serde_json::from_value(read).ok() >= Some(last)).then_some(())
+        })
+        .await;
+    }
+    Desk::on(&above, &machine, "closed")
+        .private(true, "private")
+        .await;
+    let here = NewEvent::new(
+        CommitteeId::new("mine").unwrap(),
+        Kind::Note,
+        Desk::claude(),
+        "only here",
+    );
+    let admin = &machine.senate().unwrap().daemon.admin;
+    admin.append(here).await.unwrap();
+    machine.shutdown().await;
+
+    as_an_earlier_version_leaves_it(&paths).await;
+    let machine = machine_alone(&url, &paths).await;
+    let admin = &machine.senate().unwrap().daemon.admin;
+    let named = admin.checkpoint("uplink:shared").await.unwrap();
+    let expected = serde_json::json!({"above": url, "committees": {"desk": 0}});
+    assert_eq!(named, Some(expected));
+    Desk::on(&above, &machine, "desk").caught_up().await;
+
+    let work = Desk::on(&above, &machine, "work");
+    let note = NewEvent::new(work.committee.clone(), Kind::Note, Desk::claude(), "ours");
+    work.here().append(note).await.unwrap();
+    let root = work.asked_by("bob", "one of ours?").await;
+    work.turned_away(&root).await;
+    machine.shutdown().await;
+    above.shutdown().await.unwrap();
+}
+
+/// The list is for the Senate above that it was made for. Under another one
+/// nothing is shared, though the committees there have the same names.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn under_another_senate_nothing_is_shared() {
+    let (above, other) = (acme().await, acme().await);
+    let dir = tempfile::tempdir().unwrap();
+    let paths = Paths::new(dir.path().join("h"));
+    let machine = machine_under(&above, &paths).await;
+    Desk::on(&above, &machine, "desk").caught_up().await;
+    machine.shutdown().await;
+
+    let machine = machine_alone(&other.base_url(), &paths).await;
+    let desk = Desk::on(&other, &machine, "desk");
+    let root = desk.asked_by("bob", "you too?").await;
+    desk.turned_away(&root).await;
+    assert!(!desk.holds("you too?").await);
+    machine.shutdown().await;
+
+    let machine = machine_alone(&above.base_url(), &paths).await;
+    Desk::on(&above, &machine, "desk").caught_up().await;
+    machine.shutdown().await;
+
+    // Nor what an earlier version shared with the first one.
+    as_an_earlier_version_leaves_it(&paths).await;
+    let machine = machine_alone(&other.base_url(), &paths).await;
+    let desk = Desk::on(&other, &machine, "desk");
+    let root = desk.asked_by("bob", "and now?").await;
+    desk.turned_away(&root).await;
+    machine.shutdown().await;
+    above.shutdown().await.unwrap();
+    other.shutdown().await.unwrap();
+}
+
+/// Once a committee is no longer shared, what waits above on a person for it
+/// is taken back, though nobody says anything here, and what is said here
+/// stays here.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_waits_above_is_taken_back_once_a_committee_is_not_shared() {
+    let above = acme().await;
+    let dir = tempfile::tempdir().unwrap();
+    let url = above.base_url();
+    let machine = machine_under(&above, &Paths::new(dir.path().join("h"))).await;
+    let desk = Desk::on(&above, &machine, "desk");
+    let asked = desk.asked_by("bob", "which parser?").await;
+    let incoming = arrives(desk.here(), &desk.committee, "which parser?").await;
+    let root = desk.asked_by("bob", "review it").await;
+    let (_, task) = desk.handed(&root).await;
+    desk.parks(task.seq, "alice", "which branch?").await;
+    desk.passed_up(root.seq, "which branch?").await;
+    desk.noted(1).await;
+
+    shares(&machine, &url, &[]).await;
+    let back = desk.taken_back(root.seq, 1).await;
+    assert_eq!(
+        back[0].0.meta[meta::ANSWERED_BY],
+        "/acme/alice-desk::desk::speaker"
+    );
+    desk.noted(0).await;
+    let task = folded(desk.here(), &desk.committee, task.seq).await;
+    assert!(task.escalation.is_some(), "alice is still asked here");
+    let unsaid = desk.answers(&incoming, "the secret one").await;
+    let told = desk.told_undelivered(&unsaid).await;
+    assert!(told.body.contains("not shared"), "{}", told.body);
+    assert!(desk.said_above(asked.seq, Kind::Answer).await.is_empty());
+    // The question that did get there is not called undelivered.
+    let here = all(desk.here(), &desk.committee).await;
+    let told = here.iter().filter(|e| e.body.contains("not delivered"));
+    assert_eq!(told.count(), 1);
+    machine.shutdown().await;
+    above.shutdown().await.unwrap();
+}
+
+/// What was said on a committee before it was named stays here, also when
+/// that is read only once it takes part.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_was_said_before_a_committee_was_named_stays() {
+    let dir = tempfile::tempdir().unwrap();
+    let (above, gate, machine) = gated(&dir).await;
+    let desk = Desk::on(&above, &machine, "desk");
+    let root = desk.asked_by("bob", "which parser?").await;
+    let incoming = arrives(desk.here(), &desk.committee, "which parser?").await;
+    gate.fails("GET /v1/me", 503, OWN_WORDS);
+    gate.failed("GET /v1/me", 1).await;
+    let before = desk.answers(&incoming, "the secret one").await;
+    let list = serde_json::json!({"above": gate.url(), "committees": {"desk": before.seq}});
+    let kept = desk.here().save_checkpoint("uplink:shared", Some(list));
+    kept.await.unwrap();
+    desk.answers(&incoming, "the open one").await;
+    gate.heals();
+    arrives(above.admin.as_ref(), &desk.committee, "the open one").await;
+    let told = desk.told_undelivered(&before).await;
+    assert!(told.body.contains("not shared"), "{}", told.body);
+    assert_eq!(desk.said_above(root.seq, Kind::Answer).await.len(), 1);
+    machine.shutdown().await;
+    above.shutdown().await.unwrap();
+}
+
+/// The desk of a shared committee hands a thread to one that is not. What is
+/// asked there stays there, and who asked is told. The answer that the desk
+/// passes on goes up as the desk's own.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_desk_does_not_say_which_other_committee_did_the_work() {
+    let above = acme().await;
+    let dir = tempfile::tempdir().unwrap();
+    let url = above.base_url();
+    let machine = machine_alone(&url, &Paths::new(dir.path().join("h"))).await;
+    shares(&machine, &url, &["desk"]).await;
+    let desk = Desk::on(&above, &machine, "desk");
+    let work = Desk::on(&above, &machine, "work");
+    let root = desk.asked_by("bob", "review it").await;
+    let incoming = arrives(desk.here(), &desk.committee, "review it").await;
+    let task = desk.handed_on(&incoming, &work).await;
+    let asks = work.parks(task.seq, "alice", "which secret branch?").await;
+    let told = work.told_undelivered(&asks).await;
+    assert!(told.body.contains("not shared"), "{}", told.body);
+
+    let seat = "/acme/alice-desk::work::senator::claude";
+    let passed_on = NewEvent::new(
+        desk.committee.clone(),
+        Kind::Answer,
+        Address::Speaker,
+        "reviewed",
+    )
+    .in_thread(incoming.seq)
+    .with_meta(meta::ANSWERED_BY, serde_json::json!(seat));
+    desk.here().append(passed_on).await.unwrap();
+    let said = arrives(above.admin.as_ref(), &desk.committee, "reviewed").await;
+    assert_eq!(said.thread, Some(root.seq));
+    assert_eq!(
+        said.meta[meta::ANSWERED_BY],
+        "/acme/alice-desk::desk::speaker"
+    );
+    let there = all(above.admin.as_ref(), &desk.committee).await;
+    let there = serde_json::to_string(&there).unwrap();
+    assert!(!there.contains("secret") && !there.contains("work"));
+
+    // Once that one is shared too, it is named.
+    shares(&machine, &url, &["desk", "work"]).await;
+    let passed_on = NewEvent::new(
+        desk.committee.clone(),
+        Kind::Answer,
+        Address::Speaker,
+        "once more",
+    )
+    .in_thread(incoming.seq)
+    .with_meta(meta::ANSWERED_BY, serde_json::json!(seat));
+    desk.here().append(passed_on).await.unwrap();
+    let said = arrives(above.admin.as_ref(), &desk.committee, "once more").await;
+    assert_eq!(said.meta[meta::ANSWERED_BY], seat);
     machine.shutdown().await;
     above.shutdown().await.unwrap();
 }

@@ -28,13 +28,13 @@ const PROMPT: &str = "or press Enter to cancel";
 
 /// A Senate behind a loopback relay: its address, and the request line of
 /// every HTTP request that reached it through the relay.
-struct Relay {
-    url: String,
+pub(crate) struct Relay {
+    pub(crate) url: String,
     lines: Arc<Mutex<Vec<String>>>,
 }
 
 impl Relay {
-    async fn to(upstream: &str) -> Self {
+    pub(crate) async fn to(upstream: &str) -> Self {
         let upstream = upstream
             .trim_start_matches("http://")
             .trim_end_matches('/')
@@ -81,7 +81,7 @@ impl Relay {
         Self { url, lines }
     }
 
-    fn lines(&self) -> Vec<String> {
+    pub(crate) fn lines(&self) -> Vec<String> {
         self.lines.lock().unwrap().clone()
     }
 }
@@ -159,7 +159,7 @@ fn on_a_terminal(home: &Path, root: &Path, args: &[&str], answer: Option<&str>) 
 }
 
 /// [`on_a_terminal`], which must succeed: what it showed.
-fn senate(home: &Path, root: &Path, args: &[&str], answer: Option<&str>) -> String {
+pub(crate) fn senate(home: &Path, root: &Path, args: &[&str], answer: Option<&str>) -> String {
     let (code, shown) = tokio::task::block_in_place(|| on_a_terminal(home, root, args, answer));
     assert_eq!(code, 0, "senate {args:?}\n{shown}");
     shown
