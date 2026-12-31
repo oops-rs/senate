@@ -1148,9 +1148,29 @@ mod tests {
                 index_url: "http://index".into(),
                 command: vec!["/usr/bin/false".into()],
             }),
-            ..plan
+            ..plan.clone()
         };
         assert!(install_cargo(&failing, Target::LINUX_X64, EN).is_err());
+
+        // On Windows Cargo finds a copy it can replace, the running program
+        // being aside, and a Cargo that fails leaves that copy.
+        let exe = bin.join("senate.exe");
+        std::fs::write(&exe, "running").unwrap();
+        std::fs::write(bin.join("senated.exe"), "old").unwrap();
+        assert!(install_cargo(&failing, Target::WINDOWS_X64, EN).is_err());
+        assert_eq!(std::fs::read(&exe).unwrap(), b"running");
+        std::fs::write(
+            &fake,
+            format!(
+                "#!/bin/sh\nfor bin in senate senated; do\n  [ -e '{0}'/$bin.exe ] && [ -e '{0}'/$bin.exe.old ] || exit 1\n  printf new > '{0}'/$bin.exe\ndone\n",
+                bin.display()
+            ),
+        )
+        .unwrap();
+        install_cargo(&plan, Target::WINDOWS_X64, EN).unwrap();
+        assert_eq!(std::fs::read(&exe).unwrap(), b"new");
+        let old = std::fs::read(bin.join("senate.exe.old")).unwrap();
+        assert_eq!(old, b"running");
     }
 
     /// A plan with nothing in it, for tests to fill in.

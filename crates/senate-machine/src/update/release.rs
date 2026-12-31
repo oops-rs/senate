@@ -1062,8 +1062,26 @@ pub async fn plan_cargo(
     })
 }
 
+/// Move the program at `dest`, which may be running, aside, and leave a copy
+/// that Cargo can replace. When this or Cargo fails, a program is there.
+fn make_way(dest: &Path) -> std::io::Result<()> {
+    if !dest.exists() {
+        return Ok(());
+    }
+    let mut copy = dest.as_os_str().to_owned();
+    copy.push(format!(".copy.{}", std::process::id()));
+    let copy = PathBuf::from(copy);
+    std::fs::copy(dest, &copy)
+        .and_then(|_| crate::program::put(&copy, dest, true))
+        .inspect_err(|_| {
+            let _ = std::fs::remove_file(&copy);
+        })
+}
+
 /// Run the plan's `cargo install`, its output passed through to stderr.
-/// Returns the `senate` and `senated` it put in `install_dir`.
+/// Returns the `senate` and `senated` it put in `install_dir`. Cargo renames
+/// each new program over the old one, which Windows refuses while that
+/// runs, as the `senate` that asks for this does.
 pub fn install_cargo(plan: &Plan, target: Target, locale: Locale) -> anyhow::Result<Vec<PathBuf>> {
     let cargo = plan
         .cargo
@@ -1073,6 +1091,15 @@ pub fn install_cargo(plan: &Plan, target: Target, locale: Locale) -> anyhow::Res
         .command
         .split_first()
         .context("an empty cargo command")?;
+    let installed: Vec<PathBuf> = BINARIES
+        .iter()
+        .map(|bin| plan.install_dir.join(target.exe(bin)))
+        .collect();
+    if target.exe_suffix == ".exe" {
+        for path in &installed {
+            make_way(path).with_context(|| format!("moving {} aside", path.display()))?;
+        }
+    }
     let status = std::process::Command::new(program)
         .args(args)
         .stdin(std::process::Stdio::null())
@@ -1095,10 +1122,6 @@ pub fn install_cargo(plan: &Plan, target: Target, locale: Locale) -> anyhow::Res
             ),
         )
     );
-    let installed: Vec<PathBuf> = BINARIES
-        .iter()
-        .map(|bin| plan.install_dir.join(target.exe(bin)))
-        .collect();
     for path in &installed {
         anyhow::ensure!(
             path.is_file(),
