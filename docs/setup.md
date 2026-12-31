@@ -56,7 +56,7 @@ It asks nothing, and the restart does not wait for work in progress. What is don
 | Command | What it does |
 |---|---|
 | `senate update --check` | Says whether there is something to update. Changes nothing. |
-| `senate update --version 0.48.0` | Goes to that release, an older one too. Not for Homebrew, which has only its current one. |
+| `senate update --version 0.48.0` | Goes to that release with the service, to an older one too. Not for Homebrew, which has only its current one. |
 | `senate update --machines` | From the control plane: updates this machine, then asks every online compute node. `--machine NAME` (repeatable) picks the nodes. Ends with one line per node: updated, restarting once idle, up to date, offline, refused, or too old. |
 | `senate update --status` | Shows the `[update]` policy (in `senate.toml`, confirmed, in force), the running and latest versions, the 24-hour soak, and where an update stands. Without a daemon it reads the local files and writes nothing. |
 | `senate update --confirm-policy` | Shows a raised `[update]` policy in full and asks you to confirm it (Touch ID on macOS). |
@@ -73,7 +73,7 @@ remote = false      # this machine's control plane may update it
 
 - `off`: no network request and no timer.
 - `notify`: looks for a release once a day and says so. Downloads nothing.
-- `auto`: once a release has been the latest for 24 hours, verifies it, installs it, and restarts `senated` when idle.
+- `auto`: once a release has been the latest for 24 hours, verifies it, installs it, and restarts `senated` when idle. After you go back to an older version, it leaves out the one you left and takes the next.
 
 Hosted agents can edit `senate.toml`, so raising either setting has no effect until a person runs `senate update --confirm-policy` on that machine. Lowering takes effect at once. `auto` and `remote = true` work only on an official Developer ID signed macOS install. Anywhere else they are held to `notify` and `remote = false`, and `--status` says why. A node is refused by `--machines` until `remote = true` is confirmed on that node. A node running Senate older than 0.38 needs one last update by hand.
 

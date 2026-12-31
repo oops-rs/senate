@@ -55,6 +55,11 @@ async fn at_start_a_swap_to_the_running_version_settles_and_raises_the_high_wate
     other.save(&home).unwrap();
     front.settle_update();
     assert_eq!(UpdateStateRecord::load(&home).unwrap(), other);
+    // Unless it is the service's own copy: then a person put it back.
+    front.settle_update_as(true);
+    let record = UpdateStateRecord::load(&home).unwrap();
+    assert_eq!(record.phase, UpdatePhase::Idle);
+    assert_eq!(record.high_water_version.as_deref(), Some("999.0.0"));
 
     // Nothing pending: nothing changes, not even a missing record.
     let empty = tempfile::tempdir().unwrap();

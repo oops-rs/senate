@@ -797,6 +797,11 @@ mod engine_side {
     impl Front {
         /// The new daemon is up: settle a pending swap to it.
         pub(crate) fn settle_update(&self) {
+            self.settle_update_as(service_restarts_on_exit(&self.update.home));
+        }
+
+        /// `service`: this daemon is the service's own copy.
+        pub(super) fn settle_update_as(&self, service: bool) {
             let home = &self.update.home;
             let record = match UpdateStateRecord::load(home) {
                 Ok(record) => record,
@@ -814,6 +819,18 @@ mod engine_side {
             match (engine::settle_after_restart(home, &current), &record.phase) {
                 (Ok(true), _) => {
                     tracing::info!(version = %current, "the Senate update is in place")
+                }
+                // A person put the older copy back. Waiting on for the newer
+                // one, the daemon would restart again and again.
+                (Ok(false), UpdatePhase::Swapped { version, .. }) if service => {
+                    match engine::leave_newer(home, &current, None) {
+                        Ok(()) => tracing::warn!(
+                            left = %version,
+                            running = %current,
+                            "this older Senate was put back; the newer one does not return by itself"
+                        ),
+                        Err(error) => tracing::warn!(%error, "settling the Senate update"),
+                    }
                 }
                 (Ok(false), UpdatePhase::Swapped { version, .. }) => tracing::warn!(
                     installed = %version,

@@ -10,7 +10,9 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
 use senate_bridge::ipc::{MachinesReply, Reply, Request, SessionsReply};
-use senate_bridge::update::{ArchiveKind, Target, UpdateApplyReply, UpdatePhase};
+use senate_bridge::update::{
+    ArchiveKind, Target, UpdateApplyReply, UpdatePhase, UpdateStateRecord,
+};
 use senate_bridge::{Paths, service, testenv};
 use senate_core::Locale;
 use serde_json::Value;
@@ -391,6 +393,10 @@ impl Machine {
         std::fs::create_dir_all(file.parent().unwrap()).unwrap();
         let contents = service::service_file_contents(spec, &spec.managed_senated());
         std::fs::write(file, contents).unwrap();
+        for copy in service::program_copies(spec, &self.root().join("bin/senated")) {
+            std::fs::create_dir_all(copy.to.parent().unwrap()).unwrap();
+            std::fs::copy(copy.from, copy.to).unwrap();
+        }
         self
     }
 
@@ -587,8 +593,51 @@ async fn with_nothing_to_install_only_the_daemon_is_put_right() {
     assert_eq!(text(&three), format!("{up_to_date}{MINI_BEHIND}"));
     assert!(!behind.told().is_empty() && !stopped.told().is_empty());
     assert_eq!(there.told(), Vec::<String>::new());
-    assert!(!there.spec.bin_dir().exists());
     task.abort();
+}
+
+/// A step back takes the service along, also from where an earlier one or the
+/// daemon's own update stopped. What was left does not return by itself.
+#[tokio::test]
+async fn a_step_back_reaches_the_service() {
+    const NEWER: &str = "99.0.0";
+    // The service has the newer programs, and its daemon was not restarted.
+    let waits = Machine::new(Some(THIS), THIS).with_its_service();
+    let copy = waits.spec.managed_senated();
+    std::fs::write(&copy, "the newer senated").unwrap();
+    // Only `senate` went back.
+    let ahead = Machine::new(Some(NEWER), THIS).with_its_service();
+    let swapped = UpdateStateRecord {
+        phase: UpdatePhase::Swapped {
+            version: NEWER.into(),
+            prior_daemon_cdhash: None,
+            staged_app_path: None,
+        },
+        ..UpdateStateRecord::default()
+    };
+    swapped.save(&ahead.spec.senate_home).unwrap();
+    let named = ["--version", THIS];
+    let (one, two) = tokio::join!(
+        waits.update(NO_NETWORK, &named),
+        ahead.update(NO_NETWORK, &named),
+    );
+    let already = format!("Already on v{THIS}; pass --force to reinstall.\n");
+    assert_eq!(
+        text(&one),
+        format!("{already}senated v{THIS} was started again.\n{MINI_BEHIND}")
+    );
+    let program = waits.root().join("bin/senated");
+    assert_eq!(
+        std::fs::read(copy).unwrap(),
+        std::fs::read(program).unwrap()
+    );
+    assert_eq!(
+        text(&two),
+        format!("{already}senated restarted from v{NEWER} to v{THIS}.\n{MINI_BEHIND}")
+    );
+    let record = UpdateStateRecord::load(&ahead.spec.senate_home).unwrap();
+    assert_eq!(record.phase, UpdatePhase::Idle);
+    assert_eq!(record.high_water_version.as_deref(), Some(NEWER));
 }
 
 /// The one service of this user runs another home's daemon: it is not this

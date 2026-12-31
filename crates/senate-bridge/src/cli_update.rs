@@ -111,13 +111,14 @@ pub(super) struct Update {
     #[arg(long, value_name = "NAME", conflicts_with_all = ["check", "dry_run"])]
     machine: Vec<String>,
     /// The version whose `senate update` installed this one and started it
-    /// to do the rest ([`hand_over`]): every later version has to take it.
+    /// to do the rest ([`hand_over`]): every later version has to take it,
+    /// with whatever else [`hand_over_args`] passes on.
     #[arg(
         long,
         hide = true,
         value_name = "VERSION",
         conflicts_with_all = [
-            "check", "dry_run", "version", "force", "cargo", "status", "confirm_policy",
+            "check", "dry_run", "force", "cargo", "status", "confirm_policy",
         ]
     )]
     after: Option<String>,
@@ -597,6 +598,9 @@ fn updated(from: &str, new: &Programs, locale: Locale) -> String {
 #[cfg(any(unix, test))]
 fn hand_over_args(args: &Update, from: &str) -> Vec<String> {
     let mut out = vec!["update".to_owned(), "--after".into(), from.to_owned()];
+    if let Some(version) = &args.version {
+        out.extend(["--version".into(), version.clone()]);
+    }
     if args.json {
         out.push("--json".into());
     }
@@ -774,8 +778,8 @@ fn app_text(became: AppUpdate, version: &str, source: &Source, locale: Locale) -
 enum Daemon {
     /// Nothing: it runs the version, or none runs and there is no service.
     Fine,
-    /// Install the service again: its daemon runs another version, or none
-    /// answers.
+    /// Install the service again: its daemon runs another version, or would
+    /// after its next start, or none answers.
     Install,
     /// A person started it, and has to start the new one.
     ByHand,
@@ -783,18 +787,18 @@ enum Daemon {
     Newer,
 }
 
-/// `running`: the version the daemon says. `chosen`: `version` was just
-/// installed, so the daemon goes there from a newer one too. `force`: start
-/// it again even when it is there.
+/// `running`: the version the daemon says. `chosen`: a person named
+/// `version`, or it was just installed, so the daemon goes there from a newer
+/// one too. `again`: install the service again even when it is there.
 fn daemon_needs(
     service: bool,
     running: Option<&str>,
     version: &str,
     chosen: bool,
-    force: bool,
+    again: bool,
 ) -> Daemon {
     match running {
-        Some(at) if at == version && !(force && service) => Daemon::Fine,
+        Some(at) if at == version && !(again && service) => Daemon::Fine,
         Some(at) if !chosen && newer(at, version) => Daemon::Newer,
         Some(_) if !service => Daemon::ByHand,
         None if !service => Daemon::Fine,
@@ -821,14 +825,19 @@ fn update_service(
         .ok()
         .and_then(|(spec, _)| Some((service::installed_here(&spec)?, spec)));
     let before = rt.block_on(running(paths));
-    let chosen = rest.from.is_some() || rest.args.force;
+    // An update that stopped halfway, or one that waits for a restart, left
+    // the service other programs than its daemon still runs.
+    let stale = service
+        .as_ref()
+        .is_some_and(|(_, spec)| !service::stale_copies(spec, &programs.senated).is_empty());
+    let chosen = rest.from.is_some() || rest.args.force || rest.args.version.is_some();
     let mut mute = false;
     match daemon_needs(
         service.is_some(),
         before.as_deref(),
         version,
         chosen,
-        rest.args.force,
+        rest.args.force || stale,
     ) {
         Daemon::Install => {}
         Daemon::Fine if service.is_none() => return Ok(Service::None),
@@ -866,6 +875,14 @@ fn update_service(
         path: service::path_in_file(spec.platform, &contents).or(spec.path.clone()),
         ..spec
     };
+    let left = [rest.from, before.as_deref()].into_iter().flatten();
+    let left = left.filter_map(|left| Version::parse(left).ok()).max();
+    let noted = Version::parse(version)
+        .map_err(anyhow::Error::from)
+        .and_then(|version| update::engine::leave_newer(paths.home(), &version, left));
+    if let Err(error) = noted {
+        eprintln!("senate update: {error:#}");
+    }
     let plan = service::plan_install(&spec, &programs.senated);
     let restarted = super::install_service(
         &spec,
@@ -892,6 +909,10 @@ fn update_service(
         Ok(())
     });
     restarted.with_context(|| {
+        let again = match &rest.args.version {
+            Some(version) => format!("senate update --version {version}"),
+            None => "senate update".to_owned(),
+        };
         let back = rest.from.filter(|from| *from != version);
         let back = back.map(|from| {
             locale.pick(
@@ -901,8 +922,8 @@ fn update_service(
         });
         let back = back.unwrap_or_default();
         locale.pick(
-            format!("senate 已是 v{version}，但没能让服务运行它。再运行一次 senate update 重试{back}"),
-            format!("senate is v{version} now, but its service does not run it. Run senate update again to retry{back}"),
+            format!("senate 已是 v{version}，但没能让服务运行它。再运行一次 {again} 重试{back}"),
+            format!("senate is v{version} now, but its service does not run it. Run {again} again to retry{back}"),
         )
     })?;
     say(match before {
@@ -2432,7 +2453,6 @@ mod tests {
             &["--restart", "--dry-run"],
             &["--machines", "--machine", "mini"],
             &["--machines", "--check"],
-            &["--after", "0.49.1", "--version", "0.50.0"],
             &["--after", "0.49.1", "--check"],
         ] {
             assert_eq!(parse(bad).err(), Some(ArgumentConflict), "{bad:?}");
@@ -2669,13 +2689,24 @@ mod tests {
         assert_eq!(words(&[]), ["update", "--after", "0.49.1"]);
         assert_eq!(
             words(&["--version", "0.50.0", "--force", "--yes", "--json"]),
-            ["update", "--after", "0.49.1", "--json"]
+            [
+                "update",
+                "--after",
+                "0.49.1",
+                "--version",
+                "0.50.0",
+                "--json"
+            ]
         );
         assert_eq!(
             words(&["--machine", "mini", "--machine", "laptop"])[3..],
             ["--machine", "mini", "--machine", "laptop"]
         );
-        for asked in [&["--machines", "--json"][..], &["--machine", "mini"], &[]] {
+        for asked in [
+            &["--machines", "--json"][..],
+            &["--machine", "mini", "--version", "0.50.0"],
+            &[],
+        ] {
             let words = words(asked);
             let words: Vec<&str> = words[1..].iter().map(String::as_str).collect();
             let taken = parse(&words).unwrap();
@@ -2686,17 +2717,19 @@ mod tests {
 
     #[test]
     fn the_service_is_installed_again_only_when_its_daemon_is_not_there_yet() {
-        let needs = |service, running, chosen, force| {
-            daemon_needs(service, running, "0.50.0", chosen, force)
+        let needs = |service, running, chosen, again| {
+            daemon_needs(service, running, "0.50.0", chosen, again)
         };
-        for (service, running, chosen, force, want) in [
+        for (service, running, chosen, again, want) in [
             // The daemon is behind, or does not answer.
             (true, Some("0.49.0"), true, false, Daemon::Install),
             (true, Some("0.49.0"), false, false, Daemon::Install),
             (true, None, false, false, Daemon::Install),
-            // It is there already, installed by this run or not.
+            // It is there already, installed by this run or not. The next
+            // start would bring another one, or a person insists.
             (true, Some("0.50.0"), false, false, Daemon::Fine),
             (true, Some("0.50.0"), true, false, Daemon::Fine),
+            (true, Some("0.50.0"), false, true, Daemon::Install),
             (true, Some("0.50.0"), true, true, Daemon::Install),
             // Newer: back only for a person who chose the older version.
             (true, Some("0.51.0"), false, false, Daemon::Newer),
@@ -2709,9 +2742,9 @@ mod tests {
             (false, Some("0.51.0"), false, false, Daemon::Newer),
         ] {
             assert_eq!(
-                needs(service, running, chosen, force),
+                needs(service, running, chosen, again),
                 want,
-                "service {service}, running {running:?}, chosen {chosen}, force {force}"
+                "service {service}, running {running:?}, chosen {chosen}, again {again}"
             );
         }
     }

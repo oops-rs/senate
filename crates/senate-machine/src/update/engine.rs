@@ -87,7 +87,9 @@ pub enum TargetRefusal {
     Prerelease { version: String },
     #[error("{version} is not newer than the running {current}")]
     NotNewer { version: String, current: String },
-    #[error("{version} is not newer than {high_water}, which this machine already ran")]
+    #[error(
+        "{version} is not newer than {high_water}, which this machine already ran: only senate update in a terminal here installs it again"
+    )]
     BelowHighWater { version: String, high_water: String },
 }
 
@@ -249,6 +251,36 @@ pub fn settle_after_restart(home: &Path, current: &Version) -> anyhow::Result<bo
         record.save(home)?;
     }
     Ok(settled)
+}
+
+/// A person has the service run `version`, and `left` until now. Where that
+/// is a step back, nothing newer returns by itself: not the version they
+/// leave, nor one that waits for the daemon to restart, which would restart
+/// for it again and again.
+pub fn leave_newer(home: &Path, version: &Version, left: Option<Version>) -> anyhow::Result<()> {
+    let newer = |other: &Version| other > version;
+    let waits = |record: &UpdateStateRecord| match &record.phase {
+        UpdatePhase::Swapped { version, .. } => Version::parse(version).ok().filter(newer),
+        _ => None,
+    };
+    let left = left.filter(newer);
+    // Going forward there is nothing to note, nor to wait for.
+    if left.is_none() && waits(&UpdateStateRecord::load(home)?).is_none() {
+        return Ok(());
+    }
+    let _lock = UpdateLock::acquire(home)?;
+    let mut record = UpdateStateRecord::load(home)?;
+    let waits = waits(&record);
+    if waits.is_some() {
+        record.phase = UpdatePhase::Idle;
+    }
+    // `None` is less than any version.
+    if let Some(newest) = left.max(waits)
+        && record.high_water().is_none_or(|high| high < newest)
+    {
+        record.high_water_version = Some(newest.to_string());
+    }
+    record.save(home)
 }
 
 /// Look for the latest release (`notify`): record it, and when it is newer
@@ -1289,6 +1321,46 @@ mod tests {
         assert_eq!(record.high_water_version.as_deref(), Some("0.38.0"));
         assert!(record.ensure_can_stage().is_ok());
         assert!(!record.settle_after_restart(&v("0.38.0")), "once");
+    }
+
+    /// The step back is on record before the older daemon starts.
+    #[test]
+    fn a_step_back_is_not_undone_unattended() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let left = |version: &str, left: Option<&str>| {
+            leave_newer(home, &v(version), left.map(v)).unwrap();
+            UpdateStateRecord::load(home).unwrap()
+        };
+        // Forward, or to the same: nothing to note, whoever updates now.
+        let held = UpdateLock::acquire(home).unwrap();
+        let untouched = left("0.38.0", Some("0.37.2"));
+        assert_eq!(untouched, UpdateStateRecord::default());
+        assert_eq!(left("0.38.0", Some("0.38.0")), untouched);
+        assert_eq!(left("0.38.0", None), untouched);
+        leave_newer(home, &v("0.38.0"), Some(v("0.39.0"))).unwrap_err();
+        drop(held);
+        // Back from a version that ran.
+        let back = left("0.38.0", Some("0.39.0"));
+        assert_eq!(back.high_water_version.as_deref(), Some("0.39.0"));
+        // Back from one that waits for a restart, or never came up.
+        let swapped = UpdateStateRecord {
+            phase: UpdatePhase::Swapped {
+                version: "0.40.0".into(),
+                prior_daemon_cdhash: None,
+                staged_app_path: None,
+            },
+            ..UpdateStateRecord::default()
+        };
+        swapped.save(home).unwrap();
+        assert_eq!(left("0.40.0", Some("0.38.0")), swapped, "on its way there");
+        let back = left("0.38.0", None);
+        assert_eq!(back.phase, UpdatePhase::Idle);
+        assert_eq!(back.high_water_version.as_deref(), Some("0.40.0"));
+        back.check_target(&v("0.40.0"), &v("0.38.0"), Trigger::Auto)
+            .unwrap_err();
+        back.check_target(&v("0.40.1"), &v("0.38.0"), Trigger::Auto)
+            .unwrap();
     }
 
     /// `senate update` leaves the record alone: the daemon it starts drops
