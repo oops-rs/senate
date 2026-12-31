@@ -1353,6 +1353,44 @@ mod tests {
         assert_eq!(unread_for(s(5), Some(s(600))), s(5));
     }
 
+    /// A message that names a command has to name the session so that the
+    /// command finds it: by its alias, else in full.
+    #[tokio::test]
+    async fn a_session_is_named_as_a_command_takes_it() {
+        use crate::session::CommitteeSource;
+        use senate_core::alias::{CommitteeAliases, KnownAliases};
+        let home = tempfile::tempdir().unwrap();
+        let shared = fixture(home.path());
+        let agent: SenatorName = "codex-6f3c1a2b-0000-4000-8000-000000000001"
+            .parse()
+            .unwrap();
+        let committee: CommitteeId = "refund".parse().unwrap();
+        let upsert = SessionUpsert {
+            session_id: "s1".into(),
+            cwd: home.path().to_path_buf(),
+            git_root: None,
+            branch: None,
+            inferred_committee: Some((committee.clone(), CommitteeSource::Join)),
+            socket: None,
+            token: None,
+            claude_pid: None,
+            transcript_path: None,
+            ancestor_pids: vec![],
+            runtime: Runtime::Codex,
+            agent: agent.clone(),
+            agent_source: AgentSource::Session,
+        };
+        shared.store.upsert_session(&upsert).unwrap();
+        assert_eq!(shared.session_label("s1"), agent.as_str());
+        let mut table = CommitteeAliases::new();
+        table
+            .set(&committee, "critic".parse().unwrap(), agent)
+            .unwrap();
+        *lock(&shared.display_aliases) =
+            Some((tokio::time::Instant::now(), KnownAliases::Scoped(table)));
+        assert_eq!(shared.session_label("s1"), "refund::critic");
+    }
+
     #[tokio::test]
     async fn what_a_record_shows_is_settled_once_across_a_reconnect() {
         use crate::session::CommitteeSource;

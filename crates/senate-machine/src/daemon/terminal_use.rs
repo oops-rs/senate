@@ -408,19 +408,18 @@ impl Shared {
         Ok(TerminalReply::Opened { id })
     }
 
-    /// The session `session_id` as a command names it.
+    /// The session `session_id` as a command names it: by its alias, else in
+    /// full. No command takes the short name.
     pub(super) fn session_label(&self, session_id: &str) -> String {
-        let name = self.shown_session_name(session_id);
-        let committee = self
-            .store
-            .session(session_id)
-            .ok()
-            .flatten()
-            .and_then(|session| session.committee().cloned());
-        match committee {
-            Some(committee) if !name.contains("::") => format!("{committee}::{name}"),
-            _ => name,
-        }
+        let Ok(Some(session)) = self.store.session(session_id) else {
+            return "<name>".to_owned();
+        };
+        let alias = session.committee().and_then(|committee| {
+            let aliases = lock(&self.display_aliases);
+            let alias = aliases.as_ref()?.1.alias_of(committee, &session.agent)?;
+            Some(format!("{committee}::{alias}"))
+        });
+        alias.unwrap_or_else(|| session.agent.to_string())
     }
 
     /// The scratch terminal's screen as `look` has it.

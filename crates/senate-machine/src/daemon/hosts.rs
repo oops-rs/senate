@@ -1016,13 +1016,14 @@ impl Shared {
             codes::VIEWER_HOST_UNREACHABLE,
             self.locale.pick(
                 format!(
-                    "{name} 的终端无法验证当前的 senated，不接受它的请求；启动它的那次登录结束后就可能这样。--force 仍可结束它：`senate session restart {name} --force` 会在新终端里接着原来的对话，未发送的输入会丢失。"
+                    "{name} 的终端无法验证当前的 senated，不接受它的请求；启动它的那次登录结束后就可能这样。如果 senated 刚从别的位置启动，请改从原来的位置启动它。否则运行 `senate session restart {name} --force`：对话会在新终端里继续，但正在做的事会中断，未发送的输入会丢失。"
                 ),
                 format!(
                     "{name}'s terminal cannot verify the running senated and takes no request from it, \
-                     as can happen after the login it started in has ended. --force ends it anyway: \
-                     `senate session restart {name} --force` continues its conversation in a new \
-                     terminal, without unsent text."
+                     as can happen after the login it started in has ended. If senated was just \
+                     started from another place, start it from its usual one. Otherwise run \
+                     `senate session restart {name} --force`: the conversation continues in a new \
+                     terminal, but what it is doing now is interrupted and unsent text is lost."
                 ),
             ),
         )

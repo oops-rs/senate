@@ -686,11 +686,13 @@ fn session_checks(sessions: &SessionsReply, l: Locale) -> Vec<Check> {
             format!("sessions.daemon_identity.{}", row.session_id),
             l.pick(
                 format!(
-                    "{} 的终端无法验证当前的 senated，不接受它的请求",
+                    "{} 的终端无法验证当前的 senated，不接受它的请求。如果 senated 刚从别的位置启动，请改从原来的位置启动它；重启终端会中断正在做的事，未发送的输入会丢失",
                     row.label()
                 ),
                 format!(
-                    "{}'s terminal cannot verify the running senated and takes no request from it",
+                    "{}'s terminal cannot verify the running senated and takes no request from it. \
+                     If senated was just started from another place, start it from its usual one. \
+                     Restarting the terminal interrupts what it is doing and loses unsent text",
                     row.label()
                 ),
             ),
