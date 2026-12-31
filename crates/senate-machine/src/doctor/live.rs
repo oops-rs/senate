@@ -8,7 +8,7 @@ use std::time::Duration;
 use senate_core::api::Me;
 use senate_core::{CommitteeId, Locale, Seq};
 
-use super::{Check, SERVICE_INSTALL};
+use super::{Check, SERVICE_INSTALL, UPDATE};
 use crate::client::ApiClient;
 use crate::config::Hosted;
 use crate::delivery::codex::{AppServer, CodexConfig, HostedAppServer, Transport};
@@ -500,15 +500,15 @@ pub fn live(live: &Live, l: Locale) -> Vec<Check> {
                     "daemon.version",
                     l.pick(
                         format!(
-                            "守护进程运行 {}，这个 senate 是 {}：重启守护进程",
+                            "守护进程运行 {}，这个 senate 是 {}",
                             status.version, live.version
                         ),
                         format!(
-                            "the daemon runs {}, this senate is {}: restart the daemon",
+                            "the daemon runs {}, this senate is {}",
                             status.version, live.version
                         ),
                     ),
-                    Some(SERVICE_INSTALL),
+                    Some(UPDATE),
                 ));
             }
         }

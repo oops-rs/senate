@@ -38,6 +38,8 @@ const INSTALL: &str = "senate setup install --yes";
 /// The command that rewrites the service file, records the coding agents'
 /// programs and restarts the daemon.
 const SERVICE_INSTALL: &str = "senate setup service install --yes";
+/// Where versions differ: it never puts an older one in place of a newer.
+const UPDATE: &str = "senate update";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -316,8 +318,8 @@ fn manager_default_path(platform: service::Platform) -> &'static str {
     }
 }
 
-/// The service runs Senate's copy of `senated` (and `senate`); a later
-/// upgrade reaches it only at the next `setup service install`.
+/// The service runs Senate's copy of `senated` (and `senate`), which can be
+/// behind the installed one, or ahead of it after an automatic update.
 fn copy_check(spec: &service::Spec, senated: &Path, l: Locale) -> Check {
     let stale = service::stale_copies(spec, senated);
     if stale.is_empty() {
@@ -333,6 +335,7 @@ fn copy_check(spec: &service::Spec, senated: &Path, l: Locale) -> Check {
     let running = service::program_version(&copy.to);
     let found = service::program_version(&copy.from);
     let ours = env!("CARGO_PKG_VERSION");
+    let differ = matches!((&running, &found), (Some(running), Some(found)) if running != found);
     let text = match (&running, &found) {
         (Some(running), Some(found)) if running != found => l.pick(
             format!(
@@ -363,7 +366,8 @@ fn copy_check(spec: &service::Spec, senated: &Path, l: Locale) -> Check {
             ),
         ),
     };
-    Check::warn("service.binary", text, Some(SERVICE_INSTALL))
+    let fix = if differ { UPDATE } else { SERVICE_INSTALL };
+    Check::warn("service.binary", text, Some(fix))
 }
 
 fn executable(p: &Path) -> bool {

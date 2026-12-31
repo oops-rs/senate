@@ -622,13 +622,14 @@ senate setup doctor --fix    # start the managed shared Codex daemon
 | Check | Fails or warns when | Fix |
 | :--- | :--- | :--- |
 | `service.file`, `service.running` | Service file is stale or service is not running (e.g. `OS_REASON_CODESIGNING`) | `senate setup service install --yes` |
-| `service.binary` | Copy in `~/.senate/bin` is older than installed `senated` | `senate setup service install --yes` |
+| `service.binary` | Copy in `~/.senate/bin` differs from installed `senated` | `senate update` for another version, `senate setup service install --yes` for another build of the same one |
 | `service.program.*` | Daemon cannot find `claude`, `codex`, or `agy` on service `PATH`, or points to a Windows program in WSL | `senate setup service install --yes` |
 | `install.*` | Opt-in global registration is stale or incomplete | `senate setup install --yes` |
 | `install.codex.approval` | Opt-in global Codex registration lacks auto-approval | `senate setup install --yes` |
 | `install.agy.grant` | Optional global agy grant | Hosted agy supplies its own grant |
 | `leftovers.*` | Another bridge or old Senate still has hooks or MCP registered | Remove via `claude mcp remove` / `codex mcp remove` or edit named hook file |
-| `daemon`, `daemon.version` | Daemon is down or runs a different version than `senate` | `senate setup service install --yes` |
+| `daemon` | Daemon is down | `senate setup service install --yes` |
+| `daemon.version` | Daemon runs a different version than `senate` | `senate update` |
 | `daemon.caller_proof` | Daemon runs without its macOS proof service, so `attach`, new hosted sessions and other requests are refused | `senate setup service install --yes` |
 | `codex.app_server` | A stopped managed daemon is optional in dedicated mode and fails in shared mode | `senate setup doctor --fix` for a managed daemon, or start the configured `codex.listen` endpoint |
 | `sessions.git.*` | Hosted Codex worktree's shared `.git` is outside `workspace-write` sandbox | Add path to `[sandbox_workspace_write] writable_roots` as shown |

@@ -876,7 +876,7 @@ fn every_live_problem_is_named_with_its_fix() {
     let status = |id| by_id(&checks, id).status;
     let fix = |id| by_id(&checks, id).fix.clone();
     assert_eq!(status("daemon.version"), Status::Warn);
-    assert_eq!(fix("daemon.version").as_deref(), Some(SERVICE_INSTALL));
+    assert_eq!(fix("daemon.version").as_deref(), Some(UPDATE));
     let proofs = by_id(&checks, "daemon.caller_proof");
     assert_eq!(proofs.status, Status::Fail);
     assert!(proofs.found.contains("its proof service was not found"));
@@ -1075,6 +1075,13 @@ fn a_service_copy_behind_the_installed_senated_says_both_versions() {
         copy.found.contains("the service runs 0.5.0") && copy.found.contains("0.5.1 is installed"),
         "{copy:?}"
     );
+    assert_eq!(copy.fix.as_deref(), Some(UPDATE));
+
+    // Another build of the same version.
+    std::fs::write(&senated, "#!/bin/sh\necho senated 0.5.0 # built here\n").unwrap();
+    let checks = service_checks(&spec, Some(&senated), &manager(true), EN);
+    let copy = by_id(&checks, "service.binary");
+    assert_eq!(copy.status, Status::Warn);
     assert_eq!(copy.fix.as_deref(), Some(SERVICE_INSTALL));
 }
 
