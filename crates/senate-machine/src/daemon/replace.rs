@@ -672,47 +672,66 @@ impl Shared {
         senator: &SenatorName,
         committee: &CommitteeId,
     ) -> Result<(), IpcError> {
-        self.wait_connected_within(senator, committee, CONNECT_TIMEOUT)
-            .await
+        let why = self
+            .not_connected_within(senator, committee, CONNECT_TIMEOUT)
+            .await?;
+        let Some(why) = why else { return Ok(()) };
+        let name = Address::senator(senator).in_text();
+        let secs = CONNECT_TIMEOUT.as_secs();
+        Err(IpcError::new(
+            codes::SERVER,
+            self.locale.pick(
+                format!("{name} 已启动，但 {secs} 秒内没有入席并连上：{why}"),
+                format!("{name} started but was not seated and connected within {secs}s: {why}"),
+            ),
+        ))
     }
 
-    async fn wait_connected_within(
+    /// Wait until `senator` has a live session here and its stream on
+    /// `committee` is open. `Some`: why that did not come about `within`
+    /// this time.
+    async fn not_connected_within(
         &self,
         senator: &SenatorName,
         committee: &CommitteeId,
         within: Duration,
-    ) -> Result<(), IpcError> {
+    ) -> Result<Option<String>, IpcError> {
         let seat = (senator.clone(), committee.clone());
-        let connected = async {
-            loop {
-                let live = self
-                    .store
-                    .live_sessions()
-                    .map_err(internal)?
-                    .iter()
-                    .any(|s| &s.agent == senator && s.committee() == Some(committee));
-                let stream = lock(&self.streams).get(&seat).map(|w| w.state());
-                if live && matches!(stream, Some(StreamState::Connected { .. })) {
-                    return Ok::<_, IpcError>(());
-                }
-                tokio::time::sleep(Duration::from_millis(100)).await;
+        let deadline = tokio::time::Instant::now() + within;
+        // Kept while the stream tries again: it says nothing then.
+        let mut failed = None;
+        loop {
+            let live = self
+                .store
+                .live_sessions()
+                .map_err(internal)?
+                .iter()
+                .any(|s| &s.agent == senator && s.committee() == Some(committee));
+            let stream = lock(&self.streams).get(&seat).map(|w| w.state());
+            match stream {
+                Some(StreamState::Connected { .. }) if live => break,
+                Some(StreamState::Backoff { error, .. }) => failed = Some(error),
+                _ => {}
             }
-        };
-        tokio::time::timeout(within, connected)
-            .await
-            .map_err(|_| {
-                IpcError::new(
-                    codes::SERVER,
-                    format!(
-                        "{} started but was not seated and connected within {}s",
-                        Address::senator(senator).in_text(),
-                        within.as_secs()
-                    ),
-                )
-            })??;
+            if tokio::time::Instant::now() >= deadline {
+                let l = self.locale;
+                let why = match failed {
+                    _ if !live => l.pick("它的会话已经结束", "its session has ended").into(),
+                    Some(error) => error,
+                    None => l
+                        .pick(
+                            "它接收消息的连接还在打开",
+                            "the stream that brings its messages is still opening",
+                        )
+                        .into(),
+                };
+                return Ok(Some(why));
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
         // Seated on the server now, not at the next heartbeat.
         self.heartbeat(senator, committee).await;
-        Ok(())
+        Ok(None)
     }
 
     /// The new seat takes the old one's place in each desk-worker list that
@@ -1038,25 +1057,21 @@ impl Shared {
             .map(|a| a.senator.clone())
             .ok_or_else(|| IpcError::internal("the replacement adopts no session"))?;
         let l = self.locale;
-        self.wait_connected_within(&senator, &record.committee, ADOPT_CONNECT_TIMEOUT)
-            .await
-            .map_err(|e| {
-                IpcError::new(
-                    &e.code,
-                    l.pick(
-                        format!(
-                            "{} 没有连接到委员会 `{}`；没有启动或改动任何东西",
-                            Address::senator(&senator).in_text(),
-                            record.committee
-                        ),
-                        format!(
-                            "{} is not connected on `{}`; nothing was started or changed",
-                            Address::senator(&senator).in_text(),
-                            record.committee
-                        ),
+        let why = self
+            .not_connected_within(&senator, &record.committee, ADOPT_CONNECT_TIMEOUT)
+            .await?;
+        if let Some(why) = why {
+            let (name, committee) = (Address::senator(&senator).in_text(), &record.committee);
+            return Err(IpcError::new(
+                codes::SERVER,
+                l.pick(
+                    format!("{name} 没有连接到委员会 `{committee}`（{why}）；没有启动或改动任何东西"),
+                    format!(
+                        "{name} is not connected on `{committee}` ({why}); nothing was started or changed"
                     ),
-                )
-            })?;
+                ),
+            ));
+        }
         record.new = Some(NewSeat {
             senator: senator.clone(),
             session_id: session_id.clone(),

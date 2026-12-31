@@ -7654,8 +7654,10 @@ async fn replace_stops_the_unconnected_session_and_preserves_the_old_seat() {
     )
     .await;
     assert!(!ok, "{out}");
+    // And why: here the server refuses its stream.
+    let said = out.split_once("started but was not seated and connected within 30s: ");
     assert!(
-        out.contains("started but was not seated and connected"),
+        said.is_some_and(|(_, why)| why.contains("offline")),
         "{out}"
     );
     assert!(out.contains("stopped at the spawn step"), "{out}");
@@ -8112,6 +8114,20 @@ async fn replace_with_refuses_an_unsafe_target_and_changes_nothing() {
     refused(&out, &["already works a desk"]);
     unchanged(&h, "desk");
     h.server.state.inner.lock().unwrap().secretaries.clear();
+
+    // Nor one that does not hear the committee now, and it says why.
+    h.server.set_offline(true);
+    h.server.state.inner.lock().unwrap().only_stream = Some(old.senator.to_string());
+    h.server.set_offline(false);
+    let (ok, out) = senate(&h, &["session", "replace", "reviewer", "--with", "helper"]).await;
+    assert!(!ok, "{out}");
+    let said = out.split_once("is not connected on `refund-v2` (");
+    assert!(
+        said.is_some_and(|(_, why)| why.contains("offline")),
+        "{out}"
+    );
+    unchanged(&h, "not connected");
+    h.server.state.inner.lock().unwrap().only_stream = None;
 
     // Nor a session that no longer runs.
     let _: serde_json::Value = call(
