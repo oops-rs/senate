@@ -187,7 +187,7 @@ default_machine = "<name>"
 Agents can request work on any joined compute node. The former
 `[remote] allow_agent_spawn_from` setting is ignored.
 
-`senated --machine` with `[node]` (or `senated --node`) then runs in node mode. It refuses `[local]` and `server_url`/`token` beside `[node]`, so there is never a second Senate. The MacBook's daemon reaches the Mac Studio's Senate API through the node's mutually authenticated connection (`node_api`, `/v1/…` only). The Mac Studio sends each request to its own loopback server with its own credential, which never leaves it; committee event streams pass through as they come. The node keeps one tunnel open (25 s keepalive, 60 s silence limit) and reconnects with backoff. While the Mac Studio is unreachable, local hosted sessions keep running.
+`senated --machine` with `[node]` (or `senated --node`) then runs in node mode. It refuses `[local]` and `server_url`/`token` beside `[node]`, so there is never a second Senate. The MacBook's daemon reaches the Mac Studio's Senate API through the node's mutually authenticated connection (`node_api`, `/v1/…` only). The Mac Studio sends each request to its own loopback server with its own credential, which never leaves it; committee event streams pass through as they come. A node has at most 64 of these streams open. Each agent's stream goes before those that Senate.app opens to show every committee's threads. The node keeps one tunnel open (10 s keepalive, 25 s silence limit) and reconnects with backoff. While the Mac Studio is unreachable, local hosted sessions keep running.
 
 On a compute node, `senate`, the TUI and Senate.app keep using the local socket:
 

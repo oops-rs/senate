@@ -46,7 +46,7 @@ use anyhow::{Context, bail, ensure};
 use futures::FutureExt;
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::sync::Semaphore;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, TryAcquireError, oneshot};
 use tokio::time::Instant;
 
 use super::{
@@ -61,8 +61,15 @@ pub(crate) const MAX_BODY: usize = 4 * 1024 * 1024;
 /// How long the control plane waits for a request's head and body.
 const REQUEST_READ: Duration = Duration::from_secs(30);
 /// The most event streams a node keeps open through its control plane at
-/// once; another waits for one to end.
+/// once ([`Places`]).
 pub(crate) const MAX_STREAMS: usize = 64;
+/// How long an agent's stream waits for a place before it fails, and says
+/// why.
+const PLACE_WAIT: Duration = Duration::from_secs(5);
+/// How long it waits for the place one view gives up before it asks another.
+const ASK_AGAIN: Duration = Duration::from_millis(100);
+/// How long a view without a place waits before it looks for one again.
+const LOOK_AGAIN: Duration = Duration::from_millis(250);
 /// The most other requests a node has in flight at once; another waits.
 pub(crate) const MAX_SHORT: usize = 24;
 /// The most connections a node opens at once, within what its control
@@ -577,6 +584,103 @@ fn is_stream(request: &reqwest::Request) -> bool {
         || request.url().path().ends_with("/stream")
 }
 
+/// Whether the event stream `request` asks for is an agent's own: it names
+/// the agent, whose messages come on it.
+fn is_an_agents(request: &reqwest::Request) -> bool {
+    request.url().query_pairs().any(|(key, _)| key == "senator")
+}
+
+/// A node's places for event streams, [`MAX_STREAMS`] of them.
+///
+/// An agent gets its messages on its stream. A view's stream only shows a
+/// person a committee, and the app has one for each of them. So an agent's
+/// stream never waits for a view: with no place free it ends one and takes
+/// its place. A view takes a place only when no agent waits for it.
+#[derive(Clone)]
+struct Places {
+    free: Arc<Semaphore>,
+    /// What ends each view that has a place.
+    views: Arc<Mutex<Vec<oneshot::Sender<()>>>>,
+}
+
+impl Places {
+    fn new(places: usize) -> Self {
+        Self {
+            free: Arc::new(Semaphore::new(places)),
+            views: Arc::default(),
+        }
+    }
+
+    /// A place for an agent's stream.
+    async fn for_an_agent(&self) -> anyhow::Result<OwnedSemaphorePermit> {
+        let mut place = std::pin::pin!(self.free.clone().acquire_owned());
+        let deadline = Instant::now() + PLACE_WAIT;
+        // A free one at once; otherwise it is first in line for a view's.
+        let mut wait = Duration::ZERO;
+        while Instant::now() < deadline {
+            if let Ok(place) = tokio::time::timeout(wait, &mut place).await {
+                return Ok(place?);
+            }
+            self.end_a_view();
+            wait = ASK_AGAIN;
+        }
+        bail!(
+            "agents of this compute node already hold {MAX_STREAMS} event streams, the most it may have"
+        )
+    }
+
+    fn end_a_view(&self) {
+        let mut views = super::locked(&self.views);
+        // One that has ended by itself does not hear it: the next one, then.
+        while views.pop().is_some_and(|view| view.send(()).is_err()) {}
+    }
+
+    /// The event stream that `open` opens for a view, once there is a place
+    /// for it. It ends when an agent's stream needs the place.
+    async fn for_a_view<F, Fut>(&self, open: F) -> anyhow::Result<reqwest::Response>
+    where
+        F: FnOnce(OwnedSemaphorePermit) -> Fut,
+        Fut: Future<Output = anyhow::Result<reqwest::Response>>,
+    {
+        let place = loop {
+            match self.free.clone().try_acquire_owned() {
+                Ok(place) => break place,
+                Err(TryAcquireError::NoPermits) => tokio::time::sleep(LOOK_AGAIN).await,
+                Err(closed) => return Err(closed.into()),
+            }
+        };
+        let (end, mut ended) = oneshot::channel();
+        {
+            let mut views = super::locked(&self.views);
+            views.retain(|view| !view.is_closed());
+            views.push(end);
+        }
+        let response = tokio::select! {
+            biased;
+            _ = &mut ended => bail!("an agent's event stream needed this one's place"),
+            response = open(place) => response?,
+        };
+        let mut head = http::Response::builder().status(response.status());
+        for (name, value) in response.headers() {
+            head = head.header(name, value);
+        }
+        // Dropping the response gives its place back.
+        let body = futures::stream::unfold(Some((response, ended)), |held| async move {
+            let (mut response, mut ended) = held?;
+            let chunk = tokio::select! {
+                biased;
+                _ = &mut ended => return None,
+                chunk = response.chunk() => chunk,
+            };
+            match chunk {
+                Ok(chunk) => Some((Ok(chunk?), Some((response, ended)))),
+                Err(error) => Some((Err(error), None)),
+            }
+        });
+        Ok(head.body(reqwest::Body::wrap_stream(body))?.into())
+    }
+}
+
 /// An idle pooled connection: since when, and whether its control plane
 /// said it reads gzipped request bodies.
 type Idle = (Instant, RemoteStream, bool);
@@ -658,40 +762,41 @@ fn still_open(stream: &mut RemoteStream) -> bool {
 }
 
 /// The node's daemon's way to its control plane's Senate server, through
-/// `client`: event streams each on a `node_api` connection of its own,
-/// other requests on pooled connections (`serve_pooled`) or, to a
-/// control plane from before them, each on its own; at most
-/// `MAX_STREAMS` event streams and `MAX_SHORT` other requests at once
-/// (more wait), so the control plane's budget for the node is never
-/// exceeded.
+/// `client`: event streams on the node's multiplexed connection, other
+/// requests on pooled connections (`serve_pooled`) or, to a control plane
+/// from before them, each on its own; at most `MAX_STREAMS` event streams
+/// (`Places`) and `MAX_SHORT` other requests at once, to stay within the
+/// control plane's budget for the node.
 pub fn transport(client: Client) -> crate::client::LocalTransport {
     pooled_transport(client).0
 }
 
 /// [`transport`], and its pool.
 pub(crate) fn pooled_transport(client: Client) -> (crate::client::LocalTransport, Arc<Pool>) {
-    let streams = Arc::new(Semaphore::new(MAX_STREAMS));
+    let places = Places::new(MAX_STREAMS);
     let short = Arc::new(Semaphore::new(MAX_SHORT));
     let connecting = Arc::new(Semaphore::new(MAX_CONNECTING));
     let pool = Arc::new(Pool::default());
     let pooled = pool.clone();
     let transport: crate::client::LocalTransport = Arc::new(move |request: reqwest::Request, _| {
         let (client, connecting, pool) = (client.clone(), connecting.clone(), pooled.clone());
-        let stream = is_stream(&request);
-        let slots = if stream {
-            streams.clone()
-        } else {
-            short.clone()
-        };
+        let (places, short) = (places.clone(), short.clone());
         Box::pin(async move {
-            let permit = slots.acquire_owned().await.map_err(std::io::Error::other)?;
-            let response = if stream {
-                client.node_api_stream(request, permit, &connecting).await
-            } else {
-                client
-                    .node_api_short(request, permit, &connecting, &pool)
-                    .await
+            let response = async {
+                if !is_stream(&request) {
+                    let permit = short.acquire_owned().await?;
+                    client
+                        .node_api_short(request, permit, &connecting, &pool)
+                        .await
+                } else if is_an_agents(&request) {
+                    let place = places.for_an_agent().await?;
+                    client.node_api_stream(request, place, &connecting).await
+                } else {
+                    let open = |place| client.node_api_stream(request, place, &connecting);
+                    places.for_a_view(open).await
+                }
             };
+            let response: anyhow::Result<_> = response.await;
             response.map_err(|error| std::io::Error::other(format!("{error:#}")))
         })
     });
@@ -2281,6 +2386,73 @@ mod tests {
             .bearer_auth("never-sent")
             .build()
             .unwrap()
+    }
+
+    /// The head of an event stream that says nothing and holds `place`.
+    async fn quiet_stream(place: OwnedSemaphorePermit) -> anyhow::Result<reqwest::Response> {
+        let body = futures::stream::unfold(place, |place| async move {
+            std::future::pending::<()>().await;
+            Some((Ok::<_, std::io::Error>(bytes::Bytes::new()), place))
+        });
+        Ok(http::Response::new(reqwest::Body::wrap_stream(body)).into())
+    }
+
+    /// With no place free an agent's stream has a view's, one view for each
+    /// agent. A view gets none that way, and an agent that finds only agents
+    /// there is told so and does not wait for ever.
+    #[tokio::test(start_paused = true)]
+    async fn an_agents_stream_has_a_views_place_and_never_the_other_way() -> anyhow::Result<()> {
+        let places = Places::new(2);
+        let ended = Arc::new(AtomicUsize::new(0));
+        let read = |mut view: reqwest::Response| {
+            let ended = ended.clone();
+            tokio::spawn(async move {
+                assert!(matches!(view.chunk().await, Ok(None)));
+                ended.fetch_add(1, Ordering::SeqCst);
+            })
+        };
+        let views = [
+            read(places.for_a_view(quiet_stream).await?),
+            read(places.for_a_view(quiet_stream).await?),
+        ];
+        let mut waiting = std::pin::pin!(places.for_a_view(quiet_stream));
+        let second = Duration::from_secs(1);
+        assert!(tokio::time::timeout(second, &mut waiting).await.is_err());
+        assert_eq!(ended.load(Ordering::SeqCst), 0, "a view ends no view");
+
+        let first = places.for_an_agent().await?;
+        tokio::time::sleep(second).await;
+        assert_eq!(ended.load(Ordering::SeqCst), 1, "one view for one agent");
+        let second_agent = places.for_an_agent().await?;
+        futures::future::try_join_all(views).await?;
+
+        let full = places.for_an_agent().await.unwrap_err();
+        assert!(full.to_string().contains("already hold"), "{full}");
+        assert!(tokio::time::timeout(second, &mut waiting).await.is_err());
+        drop(first);
+        let view = waiting.await?;
+        drop(second_agent);
+        // One that nobody reads does not hear that it should end: the agent
+        // asks the next one.
+        let read_view = read(places.for_a_view(quiet_stream).await?);
+        super::super::locked(&places.views).reverse();
+        let _agent = places.for_an_agent().await?;
+        read_view.await?;
+        drop(view);
+        assert_eq!(places.free.available_permits(), 1);
+
+        // One that is still being opened gives its place back too.
+        let _other = places.for_an_agent().await?;
+        drop(_agent);
+        let mut opening = std::pin::pin!(places.for_a_view(|place| async move {
+            let _place = place;
+            std::future::pending().await
+        }));
+        assert!(tokio::time::timeout(second, &mut opening).await.is_err());
+        let (agent, view) = tokio::join!(places.for_an_agent(), opening);
+        drop(agent?);
+        assert!(view.unwrap_err().to_string().contains("needed this one's"));
+        Ok(())
     }
 
     /// Twenty agents' committee streams go over one TCP connection, each
