@@ -16,6 +16,8 @@ use crate::ipc::{ActivityBatch, ActivityEntry, CommitteeThread, CommitteeThreadP
 const BACKLOG: u64 = 4096;
 const BATCH_SIZE: usize = 32;
 const COALESCE: Duration = Duration::from_millis(40);
+/// How long a feed waits after a stream that brought something, and between
+/// two looks at what may let it go on.
 const FOLLOW_RETRY: Duration = Duration::from_millis(250);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 pub(super) const LIFECYCLE: &str = "hosted_lifecycle";
@@ -295,8 +297,23 @@ fn carried(shared: &Shared, committee: &CommitteeId, cursor: Seq) -> bool {
     })
 }
 
+/// Whether the machine reaches this Senate through a control plane that it
+/// has no link to now. Then no stream can be opened.
+fn cut_off(shared: &Shared) -> bool {
+    let hub = shared.workers.hub.get();
+    hub.is_some_and(|hub| !hub.online())
+}
+
+/// Publish what is said on `committee`, from a stream of its own while no
+/// agent here has one.
+///
+/// There is one of these for each committee, so all of them ask at once
+/// when a laptop goes offline. They wait for the link of a compute node,
+/// and longer after each try that brought nothing.
 async fn follow(shared: Arc<Shared>, committee: CommitteeId, mut cursor: Seq) {
     let mut bus = shared.activity.live.subscribe();
+    // Tries in a row that brought nothing.
+    let mut failed = 0;
     loop {
         let connected = lock(&shared.streams).iter().any(|((_, c), worker)| {
             c == &committee && matches!(worker.state(), StreamState::Connected { .. })
@@ -311,6 +328,13 @@ async fn follow(shared: Arc<Shared>, committee: CommitteeId, mut cursor: Seq) {
             }
             continue;
         }
+        if cut_off(&shared) {
+            failed = 0;
+            tokio::time::sleep(FOLLOW_RETRY).await;
+            continue;
+        }
+        failed += 1;
+        let next = tokio::time::Instant::now() + crate::stream::backoff(&shared.timing, failed);
         let opened = tokio::time::timeout(
             shared.timing.stall_timeout,
             shared.api.open_event_stream(&committee, cursor, None),
@@ -347,6 +371,7 @@ async fn follow(shared: Arc<Shared>, committee: CommitteeId, mut cursor: Seq) {
                                 && activity.entry.seq >= cursor
                             {
                                 cursor = activity.entry.seq;
+                                failed = 0;
                                 break 'passive;
                             }
                         }
@@ -355,6 +380,7 @@ async fn follow(shared: Arc<Shared>, committee: CommitteeId, mut cursor: Seq) {
                 let Ok(Some(Ok(message))) = message else {
                     break;
                 };
+                failed = 0;
                 if message.event == api::SSE_EVENT
                     && let Ok(event) = serde_json::from_str::<Event>(&message.data)
                     && event.committee == committee
@@ -371,7 +397,11 @@ async fn follow(shared: Arc<Shared>, committee: CommitteeId, mut cursor: Seq) {
                 }
             }
         }
-        tokio::time::sleep(FOLLOW_RETRY).await;
+        match failed {
+            0 => tokio::time::sleep(FOLLOW_RETRY).await,
+            // From when it was asked for: waiting for a place takes a while.
+            _ => tokio::time::sleep_until(next).await,
+        }
     }
 }
 
@@ -613,4 +643,104 @@ async fn send_batch(write: &mut (impl AsyncWrite + Unpin + Send), batch: Activit
     tokio::time::timeout(WRITE_TIMEOUT, send_ipc_line(write, &batch))
         .await
         .unwrap_or(false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// When each event stream was asked for.
+    type Tries = Arc<Mutex<Vec<tokio::time::Instant>>>;
+
+    /// A Senate that gives each event stream asked for what `says` has for
+    /// it, by its number from 1, and then ends it. `None`: it cannot be
+    /// reached.
+    fn senate(
+        says: impl Fn(usize) -> Option<&'static str> + Send + Sync + 'static,
+    ) -> (client::LocalTransport, Tries) {
+        let tries = Tries::default();
+        let seen = tries.clone();
+        let transport: client::LocalTransport = Arc::new(move |request: reqwest::Request, _| {
+            assert!(request.url().path().ends_with("/stream"), "{request:?}");
+            let number = {
+                let mut seen = lock(&seen);
+                seen.push(tokio::time::Instant::now());
+                seen.len()
+            };
+            let said = says(number);
+            Box::pin(async move {
+                let said = said.ok_or_else(|| std::io::Error::other("no route to host"))?;
+                let response = http::Response::builder()
+                    .header("content-type", "text/event-stream")
+                    .body(reqwest::Body::from(said));
+                Ok(response.map_err(std::io::Error::other)?.into())
+            })
+        });
+        (transport, tries)
+    }
+
+    /// The feed of one committee of `front`.
+    fn feed(front: &Front) -> Arc<ReadFeed> {
+        ActivityHub::follow(front.primary(), "refunds".parse().unwrap(), Seq::ZERO)
+    }
+
+    async fn front(dir: &Path, senate: client::LocalTransport) -> Front {
+        machines::tests::test_front_with(dir, "laptop", Some(senate)).await
+    }
+
+    const PING: &str = "event: ping\ndata: now\n\n";
+
+    /// There is one feed for each committee. Each asked four times a second
+    /// for as long as the machine was offline.
+    #[tokio::test(start_paused = true)]
+    async fn a_stream_that_brings_nothing_is_asked_for_less_and_less_often() {
+        // Not reached, and reached but ended before it said anything.
+        for says in [None, Some("")] {
+            let (senate, tries) = senate(move |_| says);
+            let dir = tempfile::tempdir().unwrap();
+            let front = front(dir.path(), senate).await;
+            let _feed = feed(&front);
+            tokio::time::sleep(Duration::from_secs(600)).await;
+            let tries = lock(&tries).len();
+            assert!((8..=20).contains(&tries), "{tries} tries, {says:?}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stream_that_brought_something_is_asked_for_again_at_once() {
+        // The third is the first that brings nothing.
+        let (senate, tries) = senate(|number| (number < 3).then_some(PING));
+        let dir = tempfile::tempdir().unwrap();
+        let front = front(dir.path(), senate).await;
+        let _feed = feed(&front);
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        let tries = lock(&tries).clone();
+        assert_eq!(tries[1] - tries[0], FOLLOW_RETRY);
+        assert_eq!(tries[2] - tries[1], FOLLOW_RETRY);
+        assert!(tries[3] - tries[2] >= Duration::from_millis(800));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_compute_node_asks_when_its_link_is_there_and_not_before() {
+        let (senate, tries) = senate(|_| None);
+        let dir = tempfile::tempdir().unwrap();
+        let front = front(dir.path(), senate).await;
+        let remote = dir.path().join("remote");
+        let (studio, _) = crate::remote::Service::for_test(&remote).await.unwrap();
+        let (_, laptop) = studio.grant_for_test("laptop", Default::default()).unwrap();
+        let client = crate::remote::Client::from_credentials(&laptop).unwrap();
+        let link = Arc::new(node_mode::HubLink::new("studio".into(), client));
+        assert!(front.primary().workers.hub.set(link.clone()).is_ok());
+        let _feed = feed(&front);
+        for _ in 0..2 {
+            lock(&tries).clear();
+            tokio::time::sleep(Duration::from_secs(600)).await;
+            assert_eq!(lock(&tries).len(), 0);
+            // However long it was gone, it is asked for at once.
+            link.connected.store(true, Ordering::SeqCst);
+            tokio::time::sleep(FOLLOW_RETRY * 2).await;
+            assert_eq!(lock(&tries).len(), 1);
+            link.connected.store(false, Ordering::SeqCst);
+        }
+    }
 }

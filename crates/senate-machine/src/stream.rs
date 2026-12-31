@@ -135,7 +135,7 @@ pub(crate) fn spawn(
 
 /// `base · 2^(attempt-1)`, capped, with ±20% jitter so laptops waking
 /// together do not reconnect in step.
-fn backoff(timing: &Timing, attempt: u32) -> Duration {
+pub(crate) fn backoff(timing: &Timing, attempt: u32) -> Duration {
     let exp = attempt.saturating_sub(1).min(16);
     let raw = timing.backoff_base.saturating_mul(1u32 << exp);
     let capped = raw.min(timing.backoff_max);
