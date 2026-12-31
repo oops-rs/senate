@@ -1106,7 +1106,7 @@ impl HostHealth {
             )
         } else {
             format!(
-                "terminal host has not verified the current daemon (started by {})",
+                "needs restart with --force: it cannot verify the running senated (started by {})",
                 self.started_by
             )
         }

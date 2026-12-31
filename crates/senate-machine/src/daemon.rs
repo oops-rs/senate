@@ -3062,6 +3062,7 @@ impl Front {
         let ticket =
             crate::host::control::grant_viewer(&paths, &id, std::process::id(), attach, None)
                 .await
+                .and_then(|ticket| ticket.ok_or_else(|| shared.hung_up_on(session)))
                 .map_err(|error| anyhow::anyhow!("{}", error.message))?;
         crate::host::connect_viewer(&path, &ticket).await
     }
@@ -3098,30 +3099,35 @@ impl Front {
                 }),
             );
         }
-        match binding {
+        let session = match binding {
             Ok(Some(session)) if !shared.hosts.unpublished(&session) => {
                 if shared.store.session_host(&session).ok().flatten().as_ref() != Some(host) {
                     return Reply::err(IpcError::bad_request("The terminal binding changed"));
                 }
+                Some(session)
             }
             // A scratch terminal has no session: the person may look at
             // any of them, or take one over (`senate terminal attach`).
-            Ok(None) if crate::host::scratch::is_scratch(&paths, host) => {}
+            Ok(None) if crate::host::scratch::is_scratch(&paths, host) => None,
             Ok(_) => {
                 return Reply::err(IpcError::bad_request("The terminal is no longer published"));
             }
             Err(error) => return Reply::err(internal(error)),
-        }
-        wrap(
-            crate::host::control::grant_viewer(
-                &paths,
-                host,
-                peer,
-                writable,
-                trace.map(|trace| trace.id),
-            )
-            .await,
+        };
+        let ticket = crate::host::control::grant_viewer(
+            &paths,
+            host,
+            peer,
+            writable,
+            trace.map(|trace| trace.id),
         )
+        .await;
+        wrap(ticket.and_then(|ticket| {
+            ticket.ok_or_else(|| match &session {
+                Some(session) => shared.hung_up_on(session),
+                None => IpcError::new(codes::VIEWER_HOST_UNREACHABLE, "The terminal host hung up"),
+            })
+        }))
     }
 }
 

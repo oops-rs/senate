@@ -223,8 +223,9 @@ impl Shared {
                 .as_ref()
                 .is_some_and(|health| health.daemon_unverified && !health.outdated)
             {
-                crate::host::control::refresh_daemon_identity(&paths, &host_id).await;
-                host_health = crate::host::health(&paths, &host_id);
+                // One that only takes long to answer is not reported.
+                let refused = crate::host::control::refresh_daemon_identity(&paths, &host_id).await;
+                host_health = crate::host::health(&paths, &host_id).filter(|_| refused);
             }
             let prompt = prompts.remove(&host_id);
             let committee = session.committee().cloned();

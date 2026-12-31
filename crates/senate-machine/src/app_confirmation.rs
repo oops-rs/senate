@@ -1185,6 +1185,7 @@ pub mod macos {
             requirement: *const c_char,
             hash: *mut u8,
         ) -> bool;
+        fn senate_code_hash_kernel(pid: i32, hash: *mut u8) -> bool;
     }
 
     pub(crate) struct Listener(pub(crate) NonNull<c_void>);
@@ -1467,6 +1468,15 @@ pub mod macos {
             .then_some(hash)
     }
 
+    /// The CDHash the kernel holds running process `pid` to. A terminal host
+    /// outlives the login it started in, and [`guest_hash`] cannot check a
+    /// Developer ID there: Security.framework asks a service of the login.
+    fn kernel_hash(pid: u32) -> Option<[u8; 20]> {
+        let mut hash = [0; 20];
+        let pid = i32::try_from(pid).ok()?;
+        unsafe { senate_code_hash_kernel(pid, hash.as_mut_ptr()) }.then_some(hash)
+    }
+
     pub(crate) fn trusted_app(home: &Path, audit: &[u32; 8]) -> bool {
         unsafe_mixed_app_at(home);
         if identifier_only() {
@@ -1673,12 +1683,18 @@ pub mod macos {
     }
 
     pub(crate) fn trusted_helper(home: &Path, pid: u32) -> bool {
-        let Some(pins) = trusted_code(home) else {
+        let (Some(pins), Some(requirement)) = (trusted_code(home), requirement(DAEMON_IDENTIFIER))
+        else {
             return false;
         };
-        requirement(DAEMON_IDENTIFIER).is_some_and(|requirement| {
-            daemon_pin_matches(guest_hash(None, pid, &requirement), &pins)
-        })
+        // A pin names the exact code, so its hash is enough. A build without
+        // pins goes by the signing identifier.
+        let hash = if identifier_only() {
+            guest_hash(None, pid, &requirement)
+        } else {
+            kernel_hash(pid)
+        };
+        daemon_pin_matches(hash, &pins)
     }
 
     pub(super) async fn authenticate_helper(home: &Path, reason: &str) -> bool {
@@ -2417,6 +2433,17 @@ pub mod macos {
                 "strict official refuses ad hoc"
             );
         }
+    }
+
+    /// A pin is taken from the file, and a host compares it with what the
+    /// kernel says of the running daemon.
+    #[cfg(test)]
+    #[test]
+    fn the_kernel_names_running_code_as_its_file_does() {
+        let file = hash_path(&std::env::current_exe().unwrap(), c"!anchor apple generic");
+        // An Intel test binary has no signature, and neither has a hash.
+        assert_eq!(kernel_hash(std::process::id()), file);
+        assert_eq!(kernel_hash(1_000_000_000), None, "no such process");
     }
 
     /// A small Mach-O in `dir`, as a fresh `cargo install` leaves one: a

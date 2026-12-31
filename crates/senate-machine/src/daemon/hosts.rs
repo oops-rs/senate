@@ -965,15 +965,25 @@ impl Shared {
             &paths,
             &target.host_id,
             force,
-            unconfirmed_audit,
+            unconfirmed_audit.clone(),
             (session.runtime == Runtime::Codex).then_some((&codex, session.session_id.as_str())),
             idle_only,
         )
         .await?;
+        // What it holds cannot be asked either: unsent text, a question.
+        if stop.is_none() && !force {
+            return Err(self.hung_up_on(&session.session_id));
+        }
         // Stopped on purpose: presence goes at once, not after the grace.
         self.depart_explicitly((target.senator.clone(), target.committee.clone()));
         drop(binding);
-        let mut recorded = host::control::wait_stopped(stop).await?;
+        let mut recorded = match stop {
+            Some(stop) => host::control::wait_stopped(stop).await?,
+            None => {
+                host::control::end_unasked(&paths, &target.host_id, &unconfirmed_audit).await?;
+                false
+            }
+        };
         if !recorded {
             // The host is gone but could not report its end, as after the
             // login it started in ended. Record the end here instead.
@@ -984,6 +994,25 @@ impl Shared {
                 .is_ok_and(|s| s.is_some_and(|s| s.state == SessionState::Ended));
         }
         Ok((session.session_id, recorded))
+    }
+
+    /// `session`'s terminal hung up on this daemon: why, and what helps.
+    pub(super) fn hung_up_on(&self, session: &str) -> IpcError {
+        let name = self.session_label(session);
+        IpcError::new(
+            codes::VIEWER_HOST_UNREACHABLE,
+            self.locale.pick(
+                format!(
+                    "{name} 的终端无法验证当前的 senated，不接受它的请求；启动它的那次登录结束后就可能这样。--force 仍可结束它：`senate session restart {name} --force` 会在新终端里接着原来的对话，未发送的输入会丢失。"
+                ),
+                format!(
+                    "{name}'s terminal cannot verify the running senated and takes no request from it, \
+                     as can happen after the login it started in has ended. --force ends it anyway: \
+                     `senate session restart {name} --force` continues its conversation in a new \
+                     terminal, without unsent text."
+                ),
+            ),
+        )
     }
 
     /// `person`: whether the person asks for this restore themselves (not
@@ -1140,8 +1169,14 @@ impl Shared {
             let _audit = self.track_stop_notice(note.id.clone(), &session.agent);
             let notice_id = note.id.clone();
             let stopped = async {
-                let stop = host::control::begin_stop(&paths, &id, true, note, None, false).await?;
-                host::control::wait_stopped(stop).await
+                match host::control::begin_stop(&paths, &id, true, note.clone(), None, false)
+                    .await?
+                {
+                    Some(stop) => host::control::wait_stopped(stop).await,
+                    None => host::control::end_unasked(&paths, &id, &note)
+                        .await
+                        .map(|()| false),
+                }
             }
             .await;
             if let Err(error) = stopped

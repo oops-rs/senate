@@ -2565,7 +2565,6 @@ impl Store {
 
     /// The host records acceptance before shutting down, even if its daemon
     /// connection is lost. The daemon has already initialized this database.
-    #[cfg_attr(windows, allow(dead_code))]
     pub(crate) fn accept_host_stop(
         path: &Path,
         host: &EventId,

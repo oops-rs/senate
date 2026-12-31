@@ -409,7 +409,7 @@ impl Shared {
     }
 
     /// The session `session_id` as a command names it.
-    fn session_label(&self, session_id: &str) -> String {
+    pub(super) fn session_label(&self, session_id: &str) -> String {
         let name = self.shown_session_name(session_id);
         let committee = self
             .store

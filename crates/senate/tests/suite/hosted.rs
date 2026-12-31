@@ -2070,6 +2070,72 @@ async fn a_host_the_daemon_no_longer_knows_stops_and_resumes() {
     fixture.h.stop().await;
 }
 
+/// A host that cannot verify the daemon hangs up on it, as after the login it
+/// started in has ended. That is said wherever the person meets it, only force
+/// ends it, and the session then goes on in a new terminal.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_host_that_hangs_up_on_the_daemon_is_ended_by_force() {
+    let mut fixture = HostedClaude::launch(false).await;
+    let h = &fixture.h;
+    let dir = fixture.terminal.parent().unwrap().to_owned();
+    let host: senate_core::EventId = dir.file_name().unwrap().to_str().unwrap().parse().unwrap();
+    std::fs::remove_file(dir.join("ctl")).unwrap();
+    let deaf = tokio::net::UnixListener::bind(dir.join("ctl")).unwrap();
+    // The daemon it verified last is another one.
+    let protocol = dir.join("host-protocol.json");
+    let mut seen: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&protocol).unwrap()).unwrap();
+    seen["daemon"]["pid"] = 1.into();
+    std::fs::write(&protocol, seen.to_string()).unwrap();
+    let (_, listed) = senate(h, &["session", "list"]).await;
+    assert!(!listed.contains("need a restart"), "it is slow: {listed}");
+    let deaf = tokio::spawn(async move { while deaf.accept().await.is_ok() {} });
+
+    let why = "terminal cannot verify the running senated";
+    let refused = async |request: Request| {
+        let socket = h.socket();
+        let reply = ipc::request::<serde_json::Value>(&socket, &request, TIMEOUT, TIMEOUT);
+        let out = reply.await.unwrap_err().to_string();
+        assert!(out.contains(why) && out.contains("--force"), "{out}");
+    };
+    refused(Request::OpenViewer {
+        host: host.clone(),
+        writable: true,
+        attempt_id: None,
+    })
+    .await;
+    let (_, listed) = senate(h, &["session", "list"]).await;
+    assert!(listed.contains("1 host(s) need a restart"), "{listed}");
+    let (ok, out) = senate(h, &["session", "stop", "seat-fixture"]).await;
+    assert!(!ok && out.contains(why) && out.contains("--force"), "{out}");
+    let (ok, out) = senate(h, &["session", "restart", "--all-outdated", "--dry-run"]).await;
+    assert!(ok && out.contains("would request a checkpoint"), "{out}");
+    // At once, not after a checkpoint was asked for.
+    refused(Request::RestartHost {
+        senator: fixture.seat.senator.clone().into(),
+        host,
+        force: false,
+    })
+    .await;
+    assert!(dir.exists(), "it was left alone");
+
+    let (ok, out) = senate(h, &["session", "stop", "seat-fixture", "--force"]).await;
+    assert!(ok, "{out}");
+    assert!(!dir.exists(), "its host has ended");
+    let restore = Request::Restore {
+        session: Default::default(),
+        senator: fixture.seat.senator.clone().into(),
+        model: Default::default(),
+    };
+    let resumed: SpawnReply = call(h, &restore).await;
+    assert_eq!(resumed.session_id, fixture.seat.session_id);
+    let terminal: PathBuf = call(h, &HostedClaude::attach_request()).await;
+    assert_ne!(terminal, fixture.terminal, "the session has a new host");
+    fixture.terminal = terminal;
+    deaf.abort();
+    fixture.h.stop().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_unconfirmed_forced_stop_audits_the_ended_host() {
     use senate_bridge::ipc::StopReply;

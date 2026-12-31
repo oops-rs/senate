@@ -284,7 +284,9 @@ also check the UID, active bridge peer and daemon executable path. This
 is advisory. Provisioned Linux additionally verifies both connections
 with pidfds and rejects a daemon in a hosted cgroup. Doctor probes a host
 with an unverified daemon binding and reports any that still do not
-recognize the current process.
+recognize the current process. Such a host takes no request, not even a
+stop: `senate session stop` and `senate session restart` then need
+`--force`, which signals its process.
 
 Review the migration with
 `senate session restart --all-outdated --dry-run`, then run

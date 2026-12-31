@@ -72,6 +72,17 @@ bool senate_code_hash_guest(const uint32_t *audit, int32_t pid, const char *expr
     return valid;
 }
 
+extern int csops(pid_t pid, unsigned int operation, void *data, size_t size);
+
+// The code hash the kernel holds a running process to. Unlike the check above
+// it needs no service of the login, so it also works after that has ended.
+bool senate_code_hash_kernel(int32_t pid, uint8_t hash[20]) {
+    enum { OPS_STATUS = 0, OPS_CDHASH = 5, VALID = 1 };
+    uint32_t status = 0;
+    return csops(pid, OPS_STATUS, &status, sizeof(status)) == 0 && (status & VALID)
+        && csops(pid, OPS_CDHASH, hash, 20) == 0;
+}
+
 bool senate_guest_team(int32_t pid, char *text, size_t size) {
     CFTypeRef value = CFNumberCreate(NULL, kCFNumberSInt32Type, &pid);
     if (!value) return false;

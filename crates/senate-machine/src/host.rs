@@ -795,7 +795,8 @@ pub async fn open_fixture_viewer(socket: &Path, writable: bool) -> anyhow::Resul
     );
     let nonce = control::grant_viewer(&paths, &host, std::process::id(), writable, None)
         .await
-        .map_err(|error| anyhow::anyhow!("{}", error.message))?;
+        .map_err(|error| anyhow::anyhow!("{}", error.message))?
+        .context("the terminal host hung up")?;
     connect_viewer(socket, &nonce).await
 }
 
@@ -2074,7 +2075,7 @@ fn recorded_pid(dir: &Path, file: &str) -> Option<Pid> {
         .and_then(Pid::from_raw)
 }
 
-/// Ends host `id`, which no session on record owns: asks it to stop (it
+/// Ends host `id` without its control socket: signals it to stop (it
 /// stops its TUI's group and removes its directory), and kills both
 /// groups if it is still running after `grace`. Nothing to do for a host
 /// that is not running.
@@ -2109,15 +2110,20 @@ pub(crate) async fn terminate(paths: &Paths, id: &EventId, grace: Duration) -> i
     if let Some(host) = recorded_pid(&dir, HOST_PID) {
         let _ = rustix::process::kill_process(host, Signal::TERM);
     }
-    let deadline = tokio::time::Instant::now() + grace;
+    let mut deadline = tokio::time::Instant::now() + grace;
+    let mut killed = false;
     while running(paths, id)? {
         if tokio::time::Instant::now() >= deadline {
+            if killed {
+                return Err(io::Error::other("the terminal host did not end"));
+            }
             for file in ["owner", HOST_PID] {
                 if let Some(pid) = recorded_pid(&dir, file) {
                     let _ = kill_process_group(pid, Signal::KILL);
                 }
             }
-            break;
+            killed = true;
+            deadline += Duration::from_secs(1);
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }

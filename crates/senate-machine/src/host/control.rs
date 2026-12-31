@@ -346,13 +346,16 @@ pub(super) async fn next_stop(
     }
 }
 
-pub(crate) async fn refresh_daemon_identity(paths: &Paths, id: &EventId) {
-    let _ = tokio::time::timeout(Duration::from_millis(300), async {
+/// Let a host verify this daemon now. Returns whether it hung up instead,
+/// not whether it was merely slow to answer.
+pub(crate) async fn refresh_daemon_identity(paths: &Paths, id: &EventId) -> bool {
+    let answer = tokio::time::timeout(Duration::from_millis(300), async {
         let mut stream = UnixStream::connect(socket(paths, id)).await?;
         stream.write_all(b"{\"protocol_probe\":true}\n").await?;
         stream.read_u8().await
     })
     .await;
+    matches!(answer, Ok(Err(error)) if hung_up(&error))
 }
 
 #[derive(Deserialize, Serialize)]
@@ -382,13 +385,14 @@ pub(super) async fn try_grant_viewer(
     true
 }
 
+/// Ask `host` to let `peer` in: the ticket, or `None` when the host hung up.
 pub(crate) async fn grant_viewer(
     paths: &Paths,
     host: &EventId,
     peer: u32,
     writable: bool,
     attempt_id: Option<super::diagnostics::AttemptId>,
-) -> Result<String, IpcError> {
+) -> Result<Option<String>, IpcError> {
     let peer = crate::kernel_process::inspect(peer)
         .and_then(|process| crate::kernel_process::BoundProcess::capture(process.identity))
         .map_err(IpcError::internal)?;
@@ -405,23 +409,24 @@ pub(crate) async fn grant_viewer(
     })
     .map_err(IpcError::internal)?;
     frame.push(b'\n');
-    tokio::time::timeout(HANDSHAKE, async {
+    let unreachable = |error: &dyn std::fmt::Display| {
+        IpcError::new(codes::VIEWER_HOST_UNREACHABLE, error.to_string())
+    };
+    let answer = tokio::time::timeout(HANDSHAKE, async {
         let mut stream = UnixStream::connect(socket(paths, host)).await?;
         stream.write_all(&frame).await?;
         stream.read_u8().await
     })
     .await
-    .map_err(|error| IpcError::new(codes::VIEWER_HOST_UNREACHABLE, error.to_string()))?
-    .map_err(|error| IpcError::new(codes::VIEWER_HOST_UNREACHABLE, error.to_string()))
-    .and_then(|accepted| {
-        if accepted == 1 {
-            Ok(nonce)
-        } else {
-            Err(IpcError::bad_request(
-                "The terminal host declined the viewer",
-            ))
-        }
-    })
+    .map_err(|error| unreachable(&error))?;
+    match answer {
+        Ok(1) => Ok(Some(nonce)),
+        Ok(_) => Err(IpcError::bad_request(
+            "The terminal host declined the viewer",
+        )),
+        Err(error) if hung_up(&error) => Ok(None),
+        Err(error) => Err(unreachable(&error)),
+    }
 }
 
 /// Whether the screen shows something a typed Enter would answer: a
@@ -917,8 +922,22 @@ pub(crate) async fn continue_api_drop(
     })?
 }
 
+/// Whether the host hung up instead of answering. It does so on a daemon it
+/// cannot verify, as after the login it started in has ended.
+fn hung_up(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::UnexpectedEof
+            | io::ErrorKind::ConnectionReset
+            | io::ErrorKind::ConnectionAborted
+            | io::ErrorKind::BrokenPipe
+    )
+}
+
 /// Release the session binding guard after this acknowledgement, before the
-/// host sends its normal HostedSessionEnd request back to the daemon.
+/// host sends its normal HostedSessionEnd request back to the daemon. `None`:
+/// the host hung up, and so does its Codex backend. Nothing was stopped; only
+/// [`end_unasked`] ends them.
 pub(crate) async fn begin_stop(
     paths: &Paths,
     id: &EventId,
@@ -926,7 +945,7 @@ pub(crate) async fn begin_stop(
     unconfirmed_audit: NewEvent,
     codex: Option<(&crate::delivery::codex::Transport, &str)>,
     idle_only: bool,
-) -> Result<UnixStream, IpcError> {
+) -> Result<Option<UnixStream>, IpcError> {
     let mut payload = serde_json::to_vec(&StopRequest {
         idle_only,
         prepare_interrupt: codex.is_some(),
@@ -935,7 +954,7 @@ pub(crate) async fn begin_stop(
     })
     .map_err(IpcError::internal)?;
     payload.push(b'\n');
-    let (mut stream, first) = tokio::time::timeout(HANDSHAKE, async {
+    let asked = tokio::time::timeout(HANDSHAKE, async {
         let mut stream = UnixStream::connect(socket(paths, id)).await.map_err(|error| {
             if error.kind() == io::ErrorKind::NotFound {
                 IpcError::bad_request("the host's stop socket is unavailable. If it was started before this update, attach and exit the terminal")
@@ -943,10 +962,19 @@ pub(crate) async fn begin_stop(
                 IpcError::internal(error)
             }
         })?;
-        stream.write_all(&payload).await.map_err(IpcError::internal)?;
-        let first = stream.read_u8().await.map_err(IpcError::internal)?;
-        Ok::<_, IpcError>((stream, first))
+        let answer = async {
+            stream.write_all(&payload).await?;
+            stream.read_u8().await
+        };
+        match answer.await {
+            Ok(first) => Ok(Some((stream, first))),
+            Err(error) if hung_up(&error) => Ok(None),
+            Err(error) => Err(IpcError::internal(error)),
+        }
     }).await.map_err(|_| IpcError::internal("timed out waiting for the terminal host to accept stop"))??;
+    let Some((mut stream, first)) = asked else {
+        return Ok(None);
+    };
     if let Some((transport, thread)) = codex
         && matches!(first, READY_FOR_INTERRUPT | ACCEPTED)
     {
@@ -995,7 +1023,7 @@ pub(crate) async fn begin_stop(
         Ok(first)
     };
     match reply {
-        Ok(ACCEPTED) => Ok(stream),
+        Ok(ACCEPTED) => Ok(Some(stream)),
         // A host from before the separate answers says this for all four.
         Ok(ATTENDED) if idle_only => Err(IpcError::bad_request(
             "a viewer is attached to this terminal, or it holds unsent text, a question or running work. Nothing was stopped. Look with senate attach, or use --force",
@@ -1029,6 +1057,21 @@ pub(super) async fn acknowledge(mut stream: UnixStream, stopped: bool, recorded:
         (true, true) => STOPPED,
     };
     let _ = stream.write_u8(reply).await;
+}
+
+/// End a host that hung up on [`begin_stop`]: record the stop, as a host
+/// does before it accepts one, then signal its process. Its Codex backend
+/// ends with it.
+pub(crate) async fn end_unasked(
+    paths: &Paths,
+    id: &EventId,
+    unconfirmed_audit: &NewEvent,
+) -> Result<(), IpcError> {
+    Store::accept_host_stop(&paths.state_db(), id, unconfirmed_audit)
+        .map_err(IpcError::internal)?;
+    super::terminate(paths, id, Duration::from_secs(8))
+        .await
+        .map_err(IpcError::internal)
 }
 
 /// Returns whether the usual host-end request was acknowledged by the bridge.

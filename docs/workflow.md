@@ -218,7 +218,7 @@ senate senator chair main --committee ibot        # make an existing senator the
 
 `senate session restart reviewer` stops a session and brings it back in the same conversation. If something would be lost, it says what (someone attached, unsent text, an open question, a running turn) and stops nothing; `--force` goes ahead. A session may switch branches in the worktree Senate made for it and still come back. Senate then no longer removes that worktree for you.
 
-On a Mac, logging out cuts running sessions off from DNS and from Senate, though they keep running. After the next login `senate session list` shows them as **restart needed**, and `senate session restart --all-outdated` restarts every one that is idle.
+On a Mac, logging out cuts running sessions off from DNS and from Senate, though they keep running. After the next login `senate session list` shows them as **restart needed**, and `senate session restart --all-outdated` restarts every one that is idle. If a terminal can no longer verify `senated`, attach, stop and restart say so; `senate session restart NAME --force` then continues its conversation in a new terminal, without unsent text.
 
 Run `senate watch` to see running, attached and paused sessions. The secretary stays pinned when stopped. The current worktree’s committee is selected on entry. Select a committee for its terminal grid or a session to zoom. Use `j`/`k` or the arrows to move, `h`/`l` to collapse or expand a group, `gg`/`G` for the first or last item, and `Tab` to switch panes. The sidebar folds on narrow terminals. `b` toggles it, `g` switches between grid and zoom, `s` selects the secretary, and `A` toggles stopped sessions.
 

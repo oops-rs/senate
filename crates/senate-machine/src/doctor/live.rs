@@ -680,18 +680,21 @@ fn session_checks(sessions: &SessionsReply, l: Locale) -> Vec<Check> {
     for row in sessions.rows.iter().filter(|row| {
         row.host_health
             .as_ref()
-            .is_some_and(|health| health.daemon_unverified)
+            .is_some_and(|health| health.daemon_unverified && !health.outdated)
     }) {
         checks.push(Check::warn(
             format!("sessions.daemon_identity.{}", row.session_id),
             l.pick(
-                format!("{} 尚未验证当前守护进程", row.label()),
-                format!("{} has not verified the current daemon", row.label()),
+                format!(
+                    "{} 的终端无法验证当前的 senated，不接受它的请求",
+                    row.label()
+                ),
+                format!(
+                    "{}'s terminal cannot verify the running senated and takes no request from it",
+                    row.label()
+                ),
             ),
-            Some(l.pick(
-                "请检查守护进程安装并先保存工作，再重启宿主终端",
-                "Check the daemon installation and save work before restarting the host",
-            )),
+            Some(format!("senate session restart {} --force", row.label())),
         ));
     }
     if !sessions.orphans.is_empty() {

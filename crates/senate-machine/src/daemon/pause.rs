@@ -71,6 +71,9 @@ impl Shared {
                 waited_secs: 0,
             });
         }
+        if !force {
+            self.check_answers(&target).await?;
+        }
         // Paused on purpose: presence goes at once, not after the grace.
         self.depart_explicitly((target.senator.clone(), target.committee.clone()));
         let timeout = Duration::from_secs(timeout_secs.unwrap_or(PAUSE_TIMEOUT_SECS));
@@ -119,6 +122,7 @@ impl Shared {
                 .map_err(|e| IpcError::bad_request(e.to_string()))?;
         }
         if !force {
+            self.check_answers(&target).await?;
             self.check_restart_idle(&target).await?;
         }
         let paused = self
@@ -152,6 +156,19 @@ impl Shared {
             resumed,
             started_empty,
         })
+    }
+
+    /// Refuse what `target`'s host would hang up on, before a checkpoint is
+    /// asked for.
+    async fn check_answers(&self, target: &StopTarget) -> Result<(), IpcError> {
+        let paths = Paths::new(&self.home);
+        let hung_up = crate::host::control::refresh_daemon_identity(&paths, &target.host_id).await;
+        // A host from before this probe hangs up on it too: it has no
+        // protocol on record.
+        if hung_up && crate::host::protocol_version(&paths, &target.host_id).is_some() {
+            return Err(self.hung_up_on(&target.session_id));
+        }
+        Ok(())
     }
 
     async fn check_restart_idle(&self, target: &StopTarget) -> Result<(), IpcError> {

@@ -460,7 +460,7 @@ pub(super) enum SessionCmd {
         /// Running sessions by name, alias, or role.
         #[arg(required_unless_present = "all_outdated", add = ArgValueCandidates::new(completion::sessions))]
         names: Vec<String>,
-        /// Select every running host that needs a protocol upgrade.
+        /// Select every running session marked * in the list: it needs a restart.
         #[arg(long, conflicts_with = "names")]
         all_outdated: bool,
         /// Restart despite recent typing or an active or unknown turn.
@@ -1267,13 +1267,7 @@ async fn restart_hosts(
         sessions
             .rows
             .iter()
-            .filter(|row| {
-                row.is_running()
-                    && row
-                        .host_health
-                        .as_ref()
-                        .is_some_and(|health| health.outdated)
-            })
+            .filter(|row| row.is_running() && row.host_health.is_some())
             .collect()
     } else {
         select_for_stop(&sessions.rows, &StopSelector::Named(names), true)
