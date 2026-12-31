@@ -448,6 +448,8 @@ nonisolated final class FakeCore: AppCoreProtocol, @unchecked Sendable {
         observeGrantList.removeAll { $0.id == id }
     }
     var committeeThreadRows: [CommitteeThread] = []
+    /// No stream of activity can be opened.
+    var activityDown = false
     private var activityListeners: [UInt64: ActivityListener] = [:]
     private var nextActivityWatch: UInt64 = 1
 
@@ -464,6 +466,7 @@ nonisolated final class FakeCore: AppCoreProtocol, @unchecked Sendable {
 
     func watchActivity(committees: [String]?, after: [String: UInt64], listener: ActivityListener) throws -> UInt64 {
         try record("watch-activity")
+        if activityDown { throw CoreError.Failed(message: "the control plane is away") }
         return lock.withLock {
             let id = nextActivityWatch
             nextActivityWatch += 1
@@ -483,6 +486,17 @@ nonisolated final class FakeCore: AppCoreProtocol, @unchecked Sendable {
         let listeners = lock.withLock { Array(activityListeners.values) }
         for listener in listeners {
             listener.onBatch(batch: batch)
+        }
+    }
+
+    /// The streams end by themselves, as when the daemon restarts.
+    func endActivity(error: String? = nil) {
+        let listeners = lock.withLock {
+            defer { activityListeners = [:] }
+            return Array(activityListeners.values)
+        }
+        for listener in listeners {
+            listener.onEnd(error: error)
         }
     }
 

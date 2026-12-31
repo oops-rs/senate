@@ -23,6 +23,16 @@ final class ThreadsModel {
 
     @ObservationIgnored weak var app: AppModel?
     @ObservationIgnored private var watch: UInt64?
+    /// The number of the stream followed now. What an earlier one still says
+    /// is not heard.
+    @ObservationIgnored private var round = 0
+    /// Streams in a row that ended before they brought anything.
+    @ObservationIgnored private var failed = 0
+    /// Waiting to follow again.
+    @ObservationIgnored private var again: Task<Void, Never>?
+    /// The first wait before following again. Each one after it is twice as
+    /// long, up to 16 times this.
+    @ObservationIgnored var retry: Duration = .seconds(1)
     @ObservationIgnored private var cursors: [String: UInt64] = [:]
     @ObservationIgnored private var pending: Set<String> = []
     @ObservationIgnored private var reload: Task<Void, Never>?
@@ -125,16 +135,51 @@ final class ThreadsModel {
             rows = [:]
         }
         for c in committees where rows[c] == nil { await read(c) }
-        guard watch == nil else { return }
-        watch = try? core.watchActivity(committees: nil, after: cursors, listener: ActivityEvents { [weak self] batch in
-            Task { @MainActor in self?.heard(batch) }
-        })
+        // Touched just before the last `stop`.
+        reloadSoon()
+        guard watch == nil, again == nil else { return }
+        follow(core)
     }
 
     func stop() {
         if let watch { app?.core?.stopActivity(id: watch) }
         watch = nil
+        round += 1
+        failed = 0
+        again?.cancel()
+        again = nil
         reload?.cancel()
+        reload = nil
+    }
+
+    private func follow(_ core: any AppCoreProtocol) {
+        round += 1
+        let round = round
+        let listener = ActivityEvents { [weak self] batch in
+            Task { @MainActor in self?.heard(batch, in: round) }
+        } ended: { [weak self] in
+            Task { @MainActor in self?.ended(round) }
+        }
+        do {
+            watch = try core.watchActivity(committees: nil, after: cursors, listener: listener)
+        } catch {
+            ended(round)
+        }
+    }
+
+    /// The stream ends when the daemon restarts, when a control plane cannot
+    /// be reached and after each reset. It is followed again until `stop`.
+    private func ended(_ round: Int) {
+        guard round == self.round, again == nil else { return }
+        watch = nil
+        let wait = retry * (1 << min(failed, 4))
+        failed += 1
+        again = Task { [weak self] in
+            try? await Task.sleep(for: wait)
+            guard let self, !Task.isCancelled else { return }
+            self.again = nil
+            if let core = self.app?.core { self.follow(core) }
+        }
     }
 
     /// Load a committee's first page of threads if not yet read.
@@ -168,7 +213,9 @@ final class ThreadsModel {
 
     /// The committees' activity: read again the committees it touched
     /// (all of them after a reset), a moment later, once.
-    private func heard(_ batch: ActivityBatch) {
+    private func heard(_ batch: ActivityBatch, in round: Int) {
+        guard round == self.round else { return }
+        failed = 0
         for (c, seq) in batch.cursors { cursors[c] = max(cursors[c] ?? 0, seq) }
         for e in batch.events { cursors[e.committee] = max(cursors[e.committee] ?? 0, e.seq) }
         if batch.reset {
@@ -183,6 +230,10 @@ final class ThreadsModel {
             guard let colon = key.lastIndex(of: ":"), let root = UInt64(key[key.index(after: colon)...]) else { return nil }
             return (committee: String(key[..<colon]), root: root)
         })
+        reloadSoon()
+    }
+
+    private func reloadSoon() {
         guard !pending.isEmpty, reload == nil else { return }
         reload = Task { [weak self] in
             try? await Task.sleep(for: .milliseconds(300))
@@ -217,7 +268,11 @@ final class ThreadsModel {
 /// The core's activity callbacks, handed to the main actor.
 private final class ActivityEvents: ActivityListener, @unchecked Sendable {
     let batch: (ActivityBatch) -> Void
-    init(_ batch: @escaping (ActivityBatch) -> Void) { self.batch = batch }
+    let ended: () -> Void
+    init(_ batch: @escaping (ActivityBatch) -> Void, ended: @escaping () -> Void) {
+        self.batch = batch
+        self.ended = ended
+    }
     func onBatch(batch: ActivityBatch) { self.batch(batch) }
-    func onEnd(error: String?) {}
+    func onEnd(error: String?) { ended() }
 }

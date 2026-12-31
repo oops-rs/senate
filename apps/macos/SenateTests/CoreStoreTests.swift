@@ -1799,6 +1799,75 @@ extension CoreStoreTests {
         #expect(store.threads.threads("refund-v2").map(\.root) == [10, 30, 20])
         store.threads.stop()
     }
+
+    private var activityStreams: Int { core.calls.filter { $0 == "watch-activity" }.count }
+
+    /// The stream of activity can end at any time, as when the daemon
+    /// restarts. The sidebar follows again, until it is told to stop.
+    @Test func committeeThreadsAreFollowedAgainWhenTheStreamEnds() async throws {
+        let store = store()
+        store.threads.retry = .milliseconds(2)
+        core.committeeThreadRows = [committeeThread("refund-v2", 10, last: 12)]
+        await store.threads.start(committees: ["refund-v2"], archived: false)
+        core.endActivity(error: "the daemon went away")
+        core.failNext = .Failed(message: "the daemon is not back yet")
+        try await until(store) { _ in self.activityStreams == 3 }
+
+        core.committeeThreadRows[0] = committeeThread("refund-v2", 10, last: 40)
+        core.pushActivity(ActivityBatch(events: [ActivityEntry(
+            committee: "refund-v2", seq: 40, at: Date(), kind: "answer", from: "senator::lead",
+            to: ["senator::codex"], onBehalfOf: nil, thread: 10, line: "done", state: nil)], cursors: [:], reset: false))
+        try await until(store) { $0.threads.threads("refund-v2").first?.lastSeq == 40 }
+
+        core.endActivity()
+        store.threads.stop()
+        try await Task.sleep(for: .milliseconds(50))
+        #expect(activityStreams == 3)
+    }
+
+    /// Offline a moment after something was said, before it was read: it is
+    /// read once the sidebar follows again, and so is what comes later.
+    @Test func whatWasSaidJustBeforeAStopIsReadAfterIt() async throws {
+        let store = store()
+        core.committeeThreadRows = [committeeThread("refund-v2", 10, last: 12)]
+        await store.threads.start(committees: ["refund-v2"], archived: false)
+        for last: UInt64 in [40, 41] {
+            core.committeeThreadRows[0] = committeeThread("refund-v2", 10, last: last)
+            core.pushActivity(ActivityBatch(events: [ActivityEntry(
+                committee: "refund-v2", seq: last, at: Date(), kind: "answer", from: "senator::lead",
+                to: ["senator::codex"], onBehalfOf: nil, thread: 10, line: "done", state: nil)], cursors: [:], reset: false))
+            try await Task.sleep(for: .milliseconds(100))
+            if last == 40 {
+                store.threads.stop()
+                await store.threads.start(committees: ["refund-v2"], archived: false)
+            }
+            try await until(store) { $0.threads.threads("refund-v2").first?.lastSeq == last }
+        }
+        store.threads.stop()
+    }
+
+    /// Without a control plane every stream fails at once.
+    @Test func aStreamThatBringsNothingIsFollowedLessAndLessOften() async throws {
+        let store = store()
+        store.threads.retry = .milliseconds(2)
+        core.activityDown = true
+        await store.threads.start(committees: ["refund-v2"], archived: false)
+        try await Task.sleep(for: .milliseconds(200))
+        // At an even pace there would be nearly a hundred.
+        #expect((3...40).contains(activityStreams), "\(activityStreams) streams")
+
+        // One that brings something starts over: 20 ms, not 16 times that.
+        store.threads.retry = .milliseconds(20)
+        core.activityDown = false
+        let before = activityStreams
+        try await until(store) { _ in self.activityStreams == before + 1 }
+        core.pushActivity(ActivityBatch(events: [], cursors: ["refund-v2": 41], reset: false))
+        let ended = ContinuousClock.now
+        core.endActivity()
+        try await until(store) { _ in self.activityStreams == before + 2 }
+        #expect(ContinuousClock.now - ended < .milliseconds(250))
+        store.threads.stop()
+    }
 }
 
 extension CoreStoreTests {
