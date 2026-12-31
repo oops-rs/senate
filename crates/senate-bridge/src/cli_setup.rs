@@ -774,6 +774,7 @@ pub(super) fn install_service(
     #[cfg(not(target_os = "macos"))]
     {
         anyhow::ensure!(app.is_none(), "--app requires macOS");
+        let _started_again = service::Uninterrupted::hold();
         service::apply_install(plan, senated, &service::SystemManager)?;
     }
     runtime(false)?.block_on(confirm_service_start(&paths, completed, locale, |line| {

@@ -819,17 +819,21 @@ fn launchd_runs(manager: &dyn Manager, target: &str, program: &Path) -> bool {
         .any(|l| l.trim() == "state = running" || l.trim().starts_with("pid = "))
 }
 
-/// While this is held, neither Ctrl-C nor a terminal that closes ends this
-/// process or a program it starts. Between `bootout` and `bootstrap` launchd
-/// has no service to keep running, and nobody else would load it again.
-#[cfg(target_os = "macos")]
-pub struct Uninterrupted([(libc::c_int, libc::sigaction); 2]);
+/// While this is held, Ctrl-C ends neither this process nor a program it
+/// starts. On macOS a terminal that closes does not either. Between
+/// `bootout` and `bootstrap` launchd has no service to keep running, Task
+/// Scheduler does not start again what `/End` stopped, and nobody else
+/// would. (On Linux it does nothing: `systemctl restart` is one step.)
+pub struct Uninterrupted {
+    #[cfg(target_os = "macos")]
+    before: [(libc::c_int, libc::sigaction); 2],
+}
 
-#[cfg(target_os = "macos")]
 impl Uninterrupted {
+    #[cfg(target_os = "macos")]
     #[allow(unsafe_code)]
     pub fn hold() -> Self {
-        Self([libc::SIGINT, libc::SIGHUP].map(|signal| {
+        let before = [libc::SIGINT, libc::SIGHUP].map(|signal| {
             // SAFETY: `sigaction` is plain data, all zeros being the default
             // action, and both pointers are to live values.
             let mut before: libc::sigaction = unsafe { std::mem::zeroed() };
@@ -837,19 +841,38 @@ impl Uninterrupted {
             ignore.sa_sigaction = libc::SIG_IGN;
             unsafe { libc::sigaction(signal, &raw const ignore, &raw mut before) };
             (signal, before)
-        }))
+        });
+        Self { before }
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    pub fn hold() -> Self {
+        #[cfg(windows)]
+        ignore_ctrl_c(true);
+        Self {}
     }
 }
 
-#[cfg(target_os = "macos")]
 impl Drop for Uninterrupted {
-    #[allow(unsafe_code)]
+    #[cfg_attr(target_os = "macos", allow(unsafe_code))]
     fn drop(&mut self) {
-        for (signal, before) in &self.0 {
+        #[cfg(target_os = "macos")]
+        for (signal, before) in &self.before {
             // SAFETY: what `sigaction` said of this signal in `hold`.
             unsafe { libc::sigaction(*signal, before, std::ptr::null_mut()) };
         }
+        #[cfg(windows)]
+        ignore_ctrl_c(false);
     }
+}
+
+#[cfg(windows)]
+#[allow(unsafe_code)]
+fn ignore_ctrl_c(ignore: bool) {
+    use windows_sys::Win32::System::Console::SetConsoleCtrlHandler;
+    // SAFETY: with no handler given, this only sets whether this process,
+    // and those it starts, ignore Ctrl-C.
+    unsafe { SetConsoleCtrlHandler(None, i32::from(ignore)) };
 }
 
 /// Load the launchd service: `bootout`, wait until the old one is gone,
@@ -1545,6 +1568,7 @@ pub fn restart(spec: &Spec, manager: &dyn Manager) -> anyhow::Result<()> {
     let steps = restart_steps(spec);
     match (spec.platform, steps.as_slice()) {
         (Platform::Windows, [stop, rest @ ..]) => {
+            let _started_again = Uninterrupted::hold();
             stop_windows_task(
                 manager,
                 stop,
