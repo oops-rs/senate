@@ -229,6 +229,8 @@ impl Chain {
             committee: ledger(),
         };
         let _: serde_json::Value = self.desk.ipc(join).await;
+        // It can decide as soon as it hears the committee, not before.
+        self.desk.wait_connected_on(&ledger(), "codex", true).await;
         let by = self.agent_presides.then_some("claude");
         appoint_on(&self.desk, ledger(), "codex", by).await;
     }

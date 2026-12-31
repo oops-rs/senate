@@ -1322,14 +1322,14 @@ impl Desk {
 
     /// Wait until `agent` has a live connection to the hosted Senate.
     pub async fn wait_connected(&self, agent: &str, connected: bool) {
-        let hub = self.senate().daemon.admin.clone();
+        self.wait_connected_on(&committee(), agent, connected).await;
+    }
+
+    pub async fn wait_connected_on(&self, committee: &CommitteeId, agent: &str, connected: bool) {
+        let hub = &self.senate().daemon.admin;
         let agent = path(agent);
-        eventually_async(&format!("{agent} connected = {connected}"), || {
-            let hub = hub.clone();
-            let agent = agent.clone();
-            async move {
-                (hub.is_agent_connected(&committee(), &agent).await == connected).then_some(())
-            }
+        eventually_async(&format!("{agent} connected = {connected}"), || async {
+            (hub.is_agent_connected(committee, &agent).await == connected).then_some(())
         })
         .await;
     }
