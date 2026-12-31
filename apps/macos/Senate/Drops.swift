@@ -101,9 +101,10 @@ extension CoreStore {
 /// on this Mac (`uploadsFiles` false: it reads them where they are), and
 /// uploads them to the session's drops first when it runs elsewhere. A
 /// dropped picture with no file is always staged, and so is a file the
-/// system lends the app for the drag only (the screenshot thumbnail's,
-/// `Attachment.isEphemeralSystemDrop`): it is read as it is dropped, since
-/// no other process may open it and it is soon removed.
+/// system lends the app for the drag only (the screenshot thumbnail's, a
+/// picture out of Photos, `Attachment.isEphemeralSystemDrop`): it is read
+/// as it is dropped, since no other process may open it and it may soon be
+/// removed.
 @Observable
 @MainActor
 final class TerminalDrops {
@@ -136,17 +137,17 @@ final class TerminalDrops {
         /// A file or folder on this Mac, by its URL.
         case file(URL)
         /// Bytes in memory, under a file name: a picture pasted or dropped
-        /// with no file, or a system drag's temporary file, read.
+        /// with no file, or a file lent for the drag, read.
         case bytes(name: String, data: Data)
     }
 
     /// What a drop holds for the session: files by their URL; else a
     /// picture alone (no text with it); else nothing of ours.
     ///
-    /// A system drag's temporary file (`Attachment.isEphemeralSystemDrop`)
-    /// is read now, while the drop is being performed, and comes as its
-    /// bytes under its own name; one that cannot be read (or is too large)
-    /// stays a URL, for `send` to say why.
+    /// A file lent for the drag (`Attachment.isEphemeralSystemDrop`) is read
+    /// now, while the drop is being performed, and comes as its bytes under
+    /// its own name; one that cannot be read (or is too large) stays a URL,
+    /// for `send` to say why.
     nonisolated static func dropped(on pasteboard: NSPasteboard, at date: Date = Date()) -> [Item] {
         if let urls = pasteboard.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL],
            !urls.isEmpty {
@@ -194,12 +195,12 @@ final class TerminalDrops {
 
     /// A drop: files typed as their own paths on this Mac, uploaded and
     /// typed as their staged paths for another machine; a picture, and a
-    /// system drag's temporary file, staged.
+    /// file lent for the drag, staged.
     ///
     /// On this Mac, a drop of files only types their paths at once, nothing
-    /// copied; one with bytes in it (or a temporary file that could not be
-    /// read) goes through `send`, which stages those and keeps the other
-    /// files' own paths, all typed in the drop's order.
+    /// copied; one with bytes in it (or a lent file that could not be read)
+    /// goes through `send`, which stages those and keeps the other files'
+    /// own paths, all typed in the drop's order.
     @discardableResult
     func takeDrop(_ pasteboard: NSPasteboard) -> Bool {
         guard sessionId != nil, accepting() else { return false }
@@ -245,7 +246,7 @@ final class TerminalDrops {
     /// Send each item, in order, then type their paths in; nothing is
     /// typed when one fails. For a session on this Mac (`uploadsFiles`
     /// false) a file is not sent: its own path is typed in its place. A
-    /// system drag's temporary file is always sent, as bytes.
+    /// file lent for the drag is always sent, as bytes.
     func send(_ items: [Item]) {
         guard let sessionId, let core = core(), running == nil else { return }
         clearing?.cancel()

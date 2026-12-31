@@ -958,9 +958,10 @@ struct AttachmentIntake {
                 took = true
                 _ = provider.loadObject(ofClass: URL.self) { url, _ in
                     guard let url else { return }
-                    // A system drag's temporary file (the screenshot
-                    // thumbnail's) is read here, as soon as it comes: it
-                    // may be gone by the time the main actor gets to it.
+                    // A file lent for the drag (the screenshot thumbnail's,
+                    // a picture out of Photos) is read here, as soon as it
+                    // comes: it may be gone by the time the main actor gets
+                    // to it.
                     let read = try? Attachment.ephemeralBytes(url)
                     Task { @MainActor in takeFile(url, read: read) }
                 }

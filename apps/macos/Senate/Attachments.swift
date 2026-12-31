@@ -10,9 +10,9 @@ import UniformTypeIdentifiers
 /// A file or folder on disk is kept by its URL and streamed from disk when
 /// sent (`sessionDropPath`), never read whole into memory here; a picture
 /// pasted or picked from Photos has only its bytes (`sessionDrop`). A file
-/// the system lends the app for a drag only (`isEphemeralSystemDrop`, such
-/// as the screenshot thumbnail's) is read into memory at once and sent as
-/// bytes under its own name.
+/// the system lends the app for a drag only (`isEphemeralSystemDrop`: the
+/// screenshot thumbnail's, a picture out of Photos) is read into memory at
+/// once and sent as bytes under its own name.
 struct Attachment: Identifiable, Equatable {
     enum Content: Equatable {
         /// Bytes in memory: a pasted screenshot, a photo.
@@ -88,10 +88,10 @@ struct Attachment: Identifiable, Equatable {
     /// URL (nothing is read but a small picture of an image), its size
     /// checked now. A link is taken for what it points to.
     ///
-    /// A system drag's temporary file (`isEphemeralSystemDrop`) is read
-    /// now instead and kept as bytes under its own name: only this app may
-    /// read it, and not for long (see there). `read` is its bytes when they
-    /// were already read, as soon as the drop came.
+    /// A file lent for a drag (`isEphemeralSystemDrop`) is read now instead
+    /// and kept as bytes under its own name: only this app may read it, and
+    /// perhaps not for long (see there). `read` is its bytes when they were
+    /// already read, as soon as the drop came.
     static func file(_ url: URL, read: Data? = nil) throws -> Attachment {
         let original = url
         let url = url.standardizedFileURL.resolvingSymlinksInPath()
@@ -114,33 +114,35 @@ struct Attachment: Identifiable, Equatable {
                           isFolder: false, size: size)
     }
 
-    /// Whether `url` is a file the system lends for one drag: a component
-    /// of its path (as given, or with links followed) is `TemporaryItems`
-    /// or starts with `NSIRD_`, case ignored. The screenshot thumbnail
-    /// (⇧⌘4, ⇧⌘5) drags
-    /// `/var/folders/…/T/TemporaryItems/NSIRD_screencaptureui_XXXXXX/Screenshot ….png`:
-    /// only the process the drag was dropped on may read it (its
-    /// `com.apple.macl`), so neither the daemon nor an agent in a terminal
-    /// can open that path, and `screencaptureui` removes it seconds later.
-    /// Such a file is read by the app at once and sent as bytes.
+    /// Whether `url` is a file the system lends for one drag, by its path
+    /// (as given, or with links followed), case ignored:
     ///
-    /// Any other file, in `/tmp` or anywhere else, is not: it is still
-    /// typed or streamed by its path.
+    /// - A component is `TemporaryItems` or starts with `NSIRD_`. The
+    ///   screenshot thumbnail (⇧⌘4, ⇧⌘5) drags
+    ///   `/var/folders/…/T/TemporaryItems/NSIRD_screencaptureui_XXXXXX/Screenshot ….png`:
+    ///   only the process the drag was dropped on may read it (its
+    ///   `com.apple.macl`), and `screencaptureui` removes it seconds later.
+    /// - It is inside a `….photoslibrary`. Photos drags the picture's own
+    ///   file there, and macOS refuses every process without access to the
+    ///   library. The library itself is a folder like any other.
+    ///
+    /// Neither the daemon nor an agent in a terminal can open such a path.
+    /// The app reads the file at once and sends its bytes. Any other file,
+    /// in `/tmp` or anywhere else, is still typed or streamed by its path.
     nonisolated static func isEphemeralSystemDrop(_ url: URL) -> Bool {
         guard url.isFileURL else { return false }
         func lent(_ path: String) -> Bool {
-            (path as NSString).pathComponents.contains { part in
-                let part = part.lowercased()
-                return part == "temporaryitems" || part.hasPrefix("nsird_")
-            }
+            let parts = (path.lowercased() as NSString).pathComponents
+            return parts.contains { $0 == "temporaryitems" || $0.hasPrefix("nsird_") }
+                || parts.dropLast().contains { ($0 as NSString).pathExtension == "photoslibrary" }
         }
         return lent(url.path) || lent(url.standardizedFileURL.resolvingSymlinksInPath().path)
     }
 
-    /// A system drag's temporary file (`isEphemeralSystemDrop`), read
-    /// whole into memory now, not mapped: it stays whole when the file
-    /// goes. Nil for anything else (a folder too). Refused past 100 MiB,
-    /// or when it cannot be read.
+    /// A file lent for a drag (`isEphemeralSystemDrop`), read whole into
+    /// memory now, not mapped: it stays whole when the file goes. Nil for
+    /// anything else (a folder too). Refused past 100 MiB, or when it
+    /// cannot be read.
     nonisolated static func ephemeralBytes(_ url: URL, limit: Int = limit) throws -> Data? {
         guard isEphemeralSystemDrop(url) else { return nil }
         let name = url.lastPathComponent

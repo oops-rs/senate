@@ -1,8 +1,9 @@
 //! Drag and drop into `senate attach` through the terminal's OSC 72 protocol.
 //!
 //! Local sessions can use ordinary paths directly. System drags like macOS
-//! screenshot thumbnails may only be readable by the receiving terminal,
-//! and only while the drop is open. Never interpret a paste as a drop.
+//! screenshot thumbnails and pictures out of Photos may only be readable by
+//! the receiving terminal, and only while the drop is open. Never interpret
+//! a paste as a drop.
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -604,13 +605,19 @@ fn preferred(offered: &[String]) -> Option<(usize, &'static str)> {
 /// Match Senate.app's Attachments.isEphemeralSystemDrop, including aliases.
 async fn is_ephemeral_system_drop(path: &Path) -> bool {
     fn lent(path: &Path) -> bool {
-        path.components().any(|part| {
-            let part = part.as_os_str().as_encoded_bytes();
-            part.eq_ignore_ascii_case(b"temporaryitems")
-                || part
-                    .get(..6)
-                    .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"nsird_"))
-        })
+        // The library itself is a folder like any other.
+        let in_photos = path.ancestors().skip(1).any(|dir| {
+            dir.extension()
+                .is_some_and(|kind| kind.eq_ignore_ascii_case("photoslibrary"))
+        });
+        in_photos
+            || path.components().any(|part| {
+                let part = part.as_os_str().as_encoded_bytes();
+                part.eq_ignore_ascii_case(b"temporaryitems")
+                    || part
+                        .get(..6)
+                        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"nsird_"))
+            })
     }
     lent(path)
         || tokio::fs::canonicalize(path)
@@ -816,6 +823,8 @@ mod tests {
         for path in [
             "/private/var/folders/T/tEMPoraryITEMS/shot",
             "/tmp/NsIrD_test/shot",
+            "/Users/a/Pictures/Photos Library.photoslibrary/resources/derivatives/7/1.jpeg",
+            "/Volumes/Photos/Old.PhotosLibrary/originals/A/A1B2.heic",
         ] {
             assert!(is_ephemeral_system_drop(Path::new(path)).await);
         }
@@ -824,6 +833,9 @@ mod tests {
             "/work/TemporaryItems2/x",
             "/work/fooNSIRD_y",
             "/work/src/main.rs",
+            "/Users/a/Pictures/Photos Library.photoslibrary",
+            "/work/photoslibrary/x",
+            "/work/Old.photoslibrary.zip/x",
         ] {
             assert!(!is_ephemeral_system_drop(Path::new(path)).await);
         }

@@ -327,7 +327,7 @@ import SenateCore
         #expect(!drops.accepts(files))
     }
 
-    // MARK: A system drag's temporary file
+    // MARK: A file lent for a drag
 
     /// The screenshot thumbnail's file (⇧⌘4, ⇧⌘5), as `screencaptureui`
     /// drags it: in `TemporaryItems/NSIRD_screencaptureui_…`, which only
@@ -342,10 +342,13 @@ import SenateCore
         return (file, dir, data)
     }
 
-    /// `TemporaryItems` and `NSIRD_…` mark a system drag's temporary file,
-    /// case ignored, links followed or not; anything else is a file.
-    @Test func aSystemDragsTemporaryFileIsKnown() throws {
+    /// `TemporaryItems`, `NSIRD_…` and a place inside a Photos library mark
+    /// a file lent for a drag, case ignored, links followed or not; anything
+    /// else is a file.
+    @Test func aFileLentForADragIsKnown() throws {
         let paths = [
+            "/Users/a/Pictures/Photos Library.photoslibrary/resources/derivatives/7/7EF0_1_102_o.jpeg",
+            "/Volumes/Photos/Old.PhotosLibrary/originals/A/A1B2.heic",
             "/var/folders/bs/x1y2z3/T/TemporaryItems/NSIRD_screencaptureui_UbYO2C/Screenshot 2026-12-15 at 1.33.38 PM.png",
             "/private/var/folders/bs/x1y2z3/T/TemporaryItems/shot.png",
             "/var/folders/bs/x1y2z3/T/temporaryitems/nsird_screencaptureui_abc/a.png",
@@ -355,7 +358,8 @@ import SenateCore
             #expect(Attachment.isEphemeralSystemDrop(URL(fileURLWithPath: path)), "\(path)")
         }
         for path in ["/Users/wendell/Desktop/Screenshot.png", "/tmp/notes.txt", "/Users/a/TemporaryItemsX/a.png",
-                     "/Users/a/MY_NSIRD/a.png"] {
+                     "/Users/a/MY_NSIRD/a.png", "/Users/a/Pictures/Photos Library.photoslibrary",
+                     "/Users/a/photoslibrary/a.png", "/Users/a/Old.photoslibrary.zip/a.png"] {
             #expect(!Attachment.isEphemeralSystemDrop(URL(fileURLWithPath: path)), "\(path)")
         }
         #expect(!Attachment.isEphemeralSystemDrop(URL(string: "https://x/TemporaryItems/a.png")!))
@@ -425,6 +429,33 @@ import SenateCore
         #expect(typed.text == "\u{1b}[200~'/tmp/senate-fake/drops/s-claude/d2/Screenshot 2026-12-15 at 1.33.38 PM.png'\u{1b}[201~ ")
         #expect(!typed.text.contains("NSIRD_") && !typed.text.contains("TemporaryItems"))
         #expect(Thumbnails.has("/tmp/senate-fake/drops/s-claude/d2/Screenshot 2026-12-15 at 1.33.38 PM.png"))
+    }
+
+    /// A picture dragged out of Photos: the path is one that no agent may
+    /// open, though the file stays where it is.
+    @Test func aPictureOutOfPhotosIsStaged() async throws {
+        let dir = try folder().appendingPathComponent("Photos Library.photoslibrary/resources/derivatives/7")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let file = dir.appendingPathComponent("7EF0_1_102_o.png")
+        let data = png(30, 20)
+        try data.write(to: file)
+        let (_, drops, typed) = terminal(uploadsFiles: false)
+
+        let photo = pasteboard()
+        photo.writeObjects([file as NSURL])
+        #expect(drops.takeDrop(photo))
+        for _ in 0..<200 where drops.busy { try await Task.sleep(for: .milliseconds(5)) }
+        #expect(core.calls.contains("dropTerminal s-claude 7EF0_1_102_o.png \(data.count)"))
+        #expect(typed.text == "\u{1b}[200~/tmp/senate-fake/drops/s-claude/d2/7EF0_1_102_o.png\u{1b}[201~ ")
+
+        // One that macOS does not let the app read either: it says so, and
+        // types nothing.
+        typed.text = ""
+        try FileManager.default.setAttributes([.posixPermissions: 0], ofItemAtPath: file.path)
+        #expect(drops.takeDrop(photo))
+        for _ in 0..<200 where drops.busy { try await Task.sleep(for: .milliseconds(5)) }
+        #expect(typed.text.isEmpty)
+        #expect(drops.upload?.failed?.contains("7EF0_1_102_o.png") == true)
     }
 
     /// An ordinary file and a screenshot thumbnail dropped together on this
