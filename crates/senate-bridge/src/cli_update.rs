@@ -118,7 +118,7 @@ pub(super) struct Update {
         hide = true,
         value_name = "VERSION",
         conflicts_with_all = [
-            "check", "dry_run", "force", "cargo", "status", "confirm_policy",
+            "check", "dry_run", "cargo", "status", "confirm_policy",
         ]
     )]
     after: Option<String>,
@@ -632,6 +632,9 @@ fn hand_over_args(args: &Update, from: &str) -> Vec<String> {
     if let Some(version) = &args.version {
         out.extend(["--version".into(), version.clone()]);
     }
+    if args.force {
+        out.push("--force".into());
+    }
     if args.json {
         out.push("--json".into());
     }
@@ -690,15 +693,17 @@ fn finish(rest: &Rest) -> anyhow::Result<()> {
         notes.push(line);
     };
     let mut service = Service::None;
+    // The compute nodes follow the daemon, which can be ahead.
+    let mut runs = version.to_owned();
     let mut app = None;
     if let Some(paths) = paths {
         // Before the restart: the tunnels take a moment to come back.
         let before = (!args.fleet()).then(|| rt.block_on(machines(paths)));
         app = update_app(rest, paths, &mut say);
-        service = update_service(rest, paths, &mut say)?;
+        (service, runs) = update_service(rest, paths, &mut say)?;
         if let Some(line) = before
             .flatten()
-            .and_then(|before| nodes_behind(&before, version, *locale))
+            .and_then(|before| nodes_behind(&before, &runs, *locale))
         {
             say(line);
         }
@@ -714,7 +719,7 @@ fn finish(rest: &Rest) -> anyhow::Result<()> {
     let from = rest.from.unwrap_or(version);
     if args.fleet() {
         let paths = paths.context("no Senate home")?;
-        return run_fleet(rest, paths, service, notes);
+        return run_fleet(rest, paths, service, &runs, notes);
     }
     if args.json {
         let changed = !rest.installed.is_empty()
@@ -819,8 +824,8 @@ enum Daemon {
 }
 
 /// `running`: the version the daemon says. `chosen`: a person named
-/// `version`, or it was just installed, so the daemon goes there from a newer
-/// one too. `again`: install the service again even when it is there.
+/// `version` or insists on it, so the daemon goes there from a newer one too.
+/// `again`: install the service again even when it is there.
 fn daemon_needs(
     service: bool,
     running: Option<&str>,
@@ -837,12 +842,26 @@ fn daemon_needs(
     }
 }
 
-/// Bring this home's daemon to the version of the programs.
+/// Whether the service has a `senate` or `senated` of another version than
+/// `version`. Another build of the same one is no reason to restart it.
+fn has_another(spec: &service::Spec, senated: &Path, version: &str) -> bool {
+    let says_its_version = |program: &Path| {
+        let name = program.file_name().and_then(|name| name.to_str());
+        name.is_some_and(|name| update::engine::release_identifier(name).is_some())
+    };
+    service::program_copies(spec, senated)
+        .iter()
+        .filter(|copy| says_its_version(&copy.to))
+        .any(|copy| version_of(&copy.to).as_deref() != Some(version))
+}
+
+/// Bring this home's daemon to the version of the programs, or to that of
+/// the service's own when they are newer: also says which one it runs.
 fn update_service(
     rest: &Rest,
     paths: &Paths,
     say: &mut dyn FnMut(String),
-) -> anyhow::Result<Service> {
+) -> anyhow::Result<(Service, String)> {
     let Rest {
         rt,
         programs,
@@ -850,18 +869,43 @@ fn update_service(
         ..
     } = rest;
     let locale = *locale;
-    let version = programs.version.as_str();
     // Where Senate knows no service manager there is no service either.
     let service = super::service_spec()
         .ok()
         .and_then(|(spec, _)| Some((service::installed_here(&spec)?, spec)));
     let before = rt.block_on(running(paths));
-    // An update that stopped halfway, or one that waits for a restart, left
-    // the service other programs than its daemon still runs.
+    let own = service
+        .as_ref()
+        .filter(|(contents, spec)| service::file_runs_managed_copy(spec, contents))
+        .map(|(_, spec)| spec.managed_senated())
+        .and_then(|senated| Some((version_of(&senated)?, senated)));
+    let left = [
+        rest.from,
+        before.as_deref(),
+        own.as_ref().map(|(own, _)| own.as_str()),
+    ];
+    let left = left.into_iter().flatten();
+    let left = left.filter_map(|left| Version::parse(left).ok()).max();
+    // The daemon's own update puts the service ahead of a `senate` it cannot
+    // replace, Homebrew's for one. Unless a person names the older version,
+    // the service keeps its own programs.
+    let chosen = rest.args.force || rest.args.version.is_some();
+    let own = own.filter(|(own, _)| !chosen && newer(own, &programs.version));
+    let ahead = own.is_some();
+    let (version, senated) =
+        own.unwrap_or_else(|| (programs.version.clone(), programs.senated.clone()));
+    let version = version.as_str();
+    // An update that stopped halfway left the service other programs than
+    // its daemon still runs.
     let stale = service
         .as_ref()
-        .is_some_and(|(_, spec)| !service::stale_copies(spec, &programs.senated).is_empty());
-    let chosen = rest.from.is_some() || rest.args.force || rest.args.version.is_some();
+        .is_some_and(|(_, spec)| has_another(spec, &senated, version));
+    let left_alone = |at: &str| {
+        locale.pick(
+            format!("senated 运行的是更新的 v{at}，没有改动它。"),
+            format!("senated runs v{at}, which is newer, and was left alone."),
+        )
+    };
     let mut mute = false;
     match daemon_needs(
         service.is_some(),
@@ -871,22 +915,23 @@ fn update_service(
         rest.args.force || stale,
     ) {
         Daemon::Install => {}
-        Daemon::Fine if service.is_none() => return Ok(Service::None),
+        Daemon::Fine if service.is_none() => return Ok((Service::None, version.to_owned())),
         Daemon::Fine => {
             mute = rt
                 .block_on(ipc::caller_proofs_down(&paths.socket()))
                 .is_some();
+            if !mute && ahead {
+                say(left_alone(version));
+                return Ok((Service::Newer, version.to_owned()));
+            }
             if !mute {
-                return Ok(Service::UpToDate);
+                return Ok((Service::UpToDate, version.to_owned()));
             }
         }
         Daemon::Newer => {
             let before = before.unwrap_or_default();
-            say(locale.pick(
-                format!("senated 运行的是更新的 v{before}，没有改动它。"),
-                format!("senated runs v{before}, which is newer, and was left alone."),
-            ));
-            return Ok(Service::Newer);
+            say(left_alone(&before));
+            return Ok((Service::Newer, before));
         }
         Daemon::ByHand => {
             let before = before.unwrap_or_default();
@@ -894,11 +939,11 @@ fn update_service(
                 format!("senated 是手动启动的，仍在运行 v{before}：请重新启动它；或运行 senate setup service install --yes，以后由服务运行它。"),
                 format!("senated was started by hand and still runs v{before}: start it again, or have a service run it from now on with senate setup service install --yes."),
             ));
-            return Ok(Service::None);
+            return Ok((Service::None, before));
         }
     }
     let Some((contents, spec)) = service else {
-        return Ok(Service::None);
+        return Ok((Service::None, version.to_owned()));
     };
     // The PATH of the shell that installed it, not of this one (over SSH,
     // say): the daemon finds the coding agents and git with it.
@@ -906,8 +951,6 @@ fn update_service(
         path: service::path_in_file(spec.platform, &contents).or(spec.path.clone()),
         ..spec
     };
-    let left = [rest.from, before.as_deref()].into_iter().flatten();
-    let left = left.filter_map(|left| Version::parse(left).ok()).max();
     let noted = Version::parse(version)
         .map_err(anyhow::Error::from)
         .and_then(|version| update::engine::leave_newer(paths.home(), &version, left));
@@ -921,11 +964,11 @@ fn update_service(
             "restarting senated; this takes up to two minutes if it pauses its sessions first...",
         )
     );
-    let plan = service::plan_install(&spec, &programs.senated);
+    let plan = service::plan_install(&spec, &senated);
     let restarted = super::install_service(
         &spec,
         &plan,
-        &programs.senated,
+        &senated,
         None,
         locale.pick("服务已重新安装。", "The service was installed again."),
         locale,
@@ -951,10 +994,14 @@ fn update_service(
             Some(version) => format!("senate update --version {version}"),
             None => "senate update".to_owned(),
         };
-        // Homebrew has no older one to go back to.
+        // Homebrew has no older one to go back to. Where the service had the
+        // newer programs, this `senate` is the older one, and is here.
         let senate = programs.senate.canonicalize().unwrap_or_default();
         let brewed = update::homebrew_managed(&senate, update::homebrew_cellar().as_deref());
-        let back = rest.from.filter(|from| *from != version && !brewed);
+        let back = match ahead {
+            true => Some(programs.version.as_str()),
+            false => rest.from.filter(|from| *from != version && !brewed),
+        };
         let back = back.map(|from| {
             locale.pick(
                 format!("，或用 senate update --version {from} 回到旧版本"),
@@ -963,8 +1010,8 @@ fn update_service(
         });
         let back = back.unwrap_or_default();
         locale.pick(
-            format!("senate 已是 v{version}，但没能让服务运行它。再运行一次 {again} 重试{back}"),
-            format!("senate is v{version} now, but its service does not run it. Run {again} again to retry{back}"),
+            format!("已安装 v{version}，但没能让服务运行它。再运行一次 {again} 重试{back}"),
+            format!("v{version} is installed, but the service does not run it. Run {again} again to retry{back}"),
         )
     })?;
     say(match before {
@@ -988,7 +1035,7 @@ fn update_service(
     for line in super::service_notes(&spec, &plan, true, locale)? {
         say(line);
     }
-    Ok(Service::Restarted)
+    Ok((Service::Restarted, version.to_owned()))
 }
 
 /// Ask `question` on the terminal: `true` for yes. `--yes` answers it;
@@ -1884,13 +1931,13 @@ fn run_fleet(
     rest: &Rest,
     paths: &Paths,
     service: Service,
+    version: &str,
     mut notes: Vec<String>,
 ) -> anyhow::Result<()> {
     let Rest {
         args, rt, locale, ..
     } = rest;
     let locale = *locale;
-    let version = rest.programs.version.as_str();
     let fleet = match rest.nodes {
         Some(fleet) => fleet.clone(),
         None => {
@@ -2739,6 +2786,7 @@ mod tests {
                 "0.49.1",
                 "--version",
                 "0.50.0",
+                "--force",
                 "--json"
             ]
         );
@@ -2748,7 +2796,7 @@ mod tests {
         );
         for asked in [
             &["--machines", "--json"][..],
-            &["--machine", "mini", "--version", "0.50.0"],
+            &["--machine", "mini", "--version", "0.50.0", "--force"],
             &[],
         ] {
             let words = words(asked);

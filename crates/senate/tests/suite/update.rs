@@ -675,6 +675,53 @@ async fn nothing_interrupts_the_command_while_the_service_is_unloaded() {
     assert_eq!(told.len(), 2, "{told:?}");
 }
 
+/// The daemon's own update left the service newer programs than this
+/// `senate`, which knows of no newer release. The service keeps them, and its
+/// daemon starts from them when it does not run them yet.
+#[tokio::test]
+async fn the_newer_programs_of_the_service_stay() {
+    const NEWER: &str = "99.0.0";
+    let ahead = |before| {
+        let machine = Machine::new(before, NEWER).with_its_service();
+        let copy = machine.spec.managed_senated();
+        script(&copy, &format!("echo senated {NEWER}"));
+        machine
+    };
+    let (waits, stopped, runs) = (ahead(Some(THIS)), ahead(None), ahead(Some(NEWER)));
+    let (one, two, three) = tokio::join!(
+        waits.update(NO_NETWORK, &["--after", BEFORE]),
+        stopped.update(NO_NETWORK, &["--after", BEFORE]),
+        runs.update(NO_NETWORK, &["--after", BEFORE, "--machines", "--json"]),
+    );
+    assert_eq!(
+        text(&one),
+        format!("senated restarted from v{THIS} to v{NEWER}.\n{MINI_BEHIND}")
+    );
+    assert_eq!(
+        text(&two),
+        format!("senated did not run; v{NEWER} was started.\n")
+    );
+    // The compute nodes follow the daemon, not this `senate`.
+    let report = json(&three);
+    assert_eq!(report["control_plane"]["running"], NEWER, "{report}");
+    assert_eq!(
+        report["notes"],
+        serde_json::json!([format!(
+            "senated runs v{NEWER}, which is newer, and was left alone."
+        )])
+    );
+    assert_eq!(runs.told(), Vec::<String>::new());
+    for machine in [&waits, &stopped, &runs] {
+        let copy = machine.spec.managed_senated();
+        assert_eq!(
+            std::fs::read_to_string(copy).unwrap(),
+            format!("#!/bin/sh\necho senated {NEWER}\n")
+        );
+        let record = UpdateStateRecord::load(&machine.spec.senate_home).unwrap();
+        assert_eq!(record.high_water_version, None);
+    }
+}
+
 /// A step back takes the service along, also from where an earlier one or the
 /// daemon's own update stopped. What was left does not return by itself.
 #[tokio::test]
@@ -683,7 +730,7 @@ async fn a_step_back_reaches_the_service() {
     // The service has the newer programs, and its daemon was not restarted.
     let waits = Machine::new(Some(THIS), THIS).with_its_service();
     let copy = waits.spec.managed_senated();
-    std::fs::write(&copy, "the newer senated").unwrap();
+    script(&copy, &format!("echo senated {NEWER}"));
     // Only `senate` went back.
     let ahead = Machine::new(Some(NEWER), THIS).with_its_service();
     let swapped = UpdateStateRecord {
@@ -743,24 +790,36 @@ async fn another_homes_service_and_a_daemon_started_by_hand_are_left_alone() {
 
 /// The daemon that answers after the restart is still the old one: the
 /// command fails, and says how to go on and how to go back. Homebrew has no
-/// older version to go back to.
+/// older version to go back to, but its `senate` is the older one where the
+/// service had newer programs of its own.
 #[tokio::test]
 async fn a_service_that_does_not_come_up_on_the_new_version_fails_the_update() {
     let machine = Machine::new(Some(BEFORE), BEFORE).with_its_service();
     let brewed = Machine::new(Some(BEFORE), BEFORE).with_its_service();
+    let ahead = Machine::new(Some(THIS), THIS).with_its_service();
+    script(&ahead.spec.managed_senated(), "echo senated 99.0.0");
     let (root, args) = (brewed.root(), ["--after", BEFORE]);
     let cellar = [("HOMEBREW_CELLAR", root.as_path())];
-    let (output, brewed) = tokio::join!(
+    let ahead_root = ahead.root();
+    let ahead_cellar = [("HOMEBREW_CELLAR", ahead_root.as_path())];
+    let (output, brewed, ahead) = tokio::join!(
         machine.update(NO_NETWORK, &args),
         brewed.update_with(NO_NETWORK, &args, &cellar),
+        ahead.update_with(NO_NETWORK, &args, &ahead_cellar),
     );
-    assert!(!output.status.success() && !brewed.status.success());
+    assert!(!output.status.success() && !brewed.status.success() && !ahead.status.success());
     let said = String::from_utf8_lossy(&brewed.stderr);
     assert!(said.contains("Run senate update again to retry"), "{said}");
     assert!(!said.contains("go back with"), "{said}");
+    let said = String::from_utf8_lossy(&ahead.stderr);
+    let back = format!("go back with senate update --version {THIS}");
+    assert!(
+        said.contains("v99.0.0 is installed, but") && said.contains(&back),
+        "{said}"
+    );
     let said = String::from_utf8_lossy(&output.stderr);
     for want in [
-        format!("senate is v{THIS} now, but its service does not run it"),
+        format!("v{THIS} is installed, but the service does not run it"),
         "Run senate update again to retry".into(),
         format!("go back with senate update --version {BEFORE}"),
         format!("v{BEFORE} still answers"),

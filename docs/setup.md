@@ -51,7 +51,7 @@ One command, however Senate was installed. It
 3. gives the service its own copies of the new programs, restarts it, and waits until it answers;
 4. on a control plane, names the compute nodes that are still on an older version.
 
-It asks nothing, and the restart does not wait for work in progress. What is done already is skipped. So run it again after an interruption, or when `senated` is behind, does not answer, or cannot tell who asks it: that works without a network too. A `senated` you started by hand is left for you to start again.
+It asks nothing, and the restart does not wait for work in progress. What is done already is skipped. So run it again after an interruption, or when `senated` is behind, does not answer, or cannot tell who asks it: that works without a network too. A `senated` you started by hand is left for you to start again. A service that is newer than your `senate` stays newer, unless you name a version.
 
 | Command | What it does |
 |---|---|
