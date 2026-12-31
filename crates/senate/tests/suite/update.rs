@@ -379,7 +379,10 @@ impl Machine {
             windows_user: None,
             path: Some("/recorded/bin:/usr/bin".into()),
         };
-        let daemon = tokio::spawn(daemon(root, spec.senate_home.clone(), before, after));
+        // A daemon that runs already listens before the command can ask it.
+        let socket = Paths::new(&spec.senate_home).socket();
+        let listener = before.map(|_| tokio::net::UnixListener::bind(&socket).unwrap());
+        let daemon = tokio::spawn(daemon(root, socket, listener, before, after));
         Self { dir, spec, daemon }
     }
 
@@ -447,17 +450,22 @@ impl Drop for Machine {
 /// an update from it when there is a file `<root>/allows`.
 async fn daemon(
     root: PathBuf,
-    senate_home: PathBuf,
+    socket: PathBuf,
+    listener: Option<tokio::net::UnixListener>,
     before: Option<&'static str>,
     after: &'static str,
 ) {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     let started = root.join("started");
-    let socket = Paths::new(&senate_home).socket();
-    while before.is_none() && !started.exists() {
-        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-    }
-    let listener = tokio::net::UnixListener::bind(socket).unwrap();
+    let listener = match listener {
+        Some(listener) => listener,
+        None => {
+            while !started.exists() {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+            tokio::net::UnixListener::bind(socket).unwrap()
+        }
+    };
     loop {
         let (stream, _) = listener.accept().await.unwrap();
         let version = before.filter(|_| !started.exists()).unwrap_or(after);
