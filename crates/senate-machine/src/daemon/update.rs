@@ -764,10 +764,17 @@ mod engine_side {
             .filter(|dir| dir.is_dir())
     }
 
-    /// `/Applications/Senate.app` when it is there.
-    fn app_path() -> Option<PathBuf> {
-        let app = PathBuf::from("/Applications/Senate.app");
-        (cfg!(target_os = "macos") && app.is_dir()).then_some(app)
+    /// This machine's Senate.app when there is one.
+    fn app_path(home: &std::path::Path) -> Option<PathBuf> {
+        #[cfg(target_os = "macos")]
+        {
+            crate::app_confirmation::macos::installed_app(home)
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = home;
+            None
+        }
     }
 
     fn own_cdhash() -> Option<[u8; 20]> {
@@ -798,20 +805,23 @@ mod engine_side {
                     return;
                 }
             };
-            let UpdatePhase::Swapped { version, .. } = &record.phase else {
+            if record.phase == UpdatePhase::Idle {
                 return;
-            };
+            }
             let Ok(current) = current() else {
                 return;
             };
-            match engine::settle_after_restart(home, &current) {
-                Ok(true) => tracing::info!(version = %current, "the Senate update is in place"),
-                Ok(false) => tracing::warn!(
+            match (engine::settle_after_restart(home, &current), &record.phase) {
+                (Ok(true), _) => {
+                    tracing::info!(version = %current, "the Senate update is in place")
+                }
+                (Ok(false), UpdatePhase::Swapped { version, .. }) => tracing::warn!(
                     installed = %version,
                     running = %current,
-                    "a Senate update is installed but this senated runs another version; restart the service (senate setup service restart)"
+                    "a newer Senate is installed but this senated is older; run senate update"
                 ),
-                Err(error) => tracing::warn!(%error, "settling the Senate update"),
+                (Ok(false), _) => {}
+                (Err(error), _) => tracing::warn!(%error, "settling the Senate update"),
             }
         }
 
@@ -838,8 +848,7 @@ mod engine_side {
                 source: Source::official(),
                 target: Target::current(locale)?,
                 cli_dir: cli_dir(),
-                app_path: app_path(),
-                app_running: None,
+                app_path: app_path(&self.update.home),
                 running_daemon_cdhash: own_cdhash(),
                 official_macos: reason.is_none(),
                 now: chrono::Utc::now().timestamp(),
@@ -904,7 +913,9 @@ mod engine_side {
                     if service_restarts_on_exit(&self.update.home) {
                         self.drain_then_restart(AUTO_IDLE);
                     } else {
-                        tracing::warn!("no service restarts senated: restart it to run the update");
+                        tracing::warn!(
+                            "no service restarts senated: start it again to run the update"
+                        );
                     }
                 }
             }

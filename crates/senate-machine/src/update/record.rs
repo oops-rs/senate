@@ -44,8 +44,8 @@ pub enum UpdatePhase {
         /// happened, kept accepted until the new one runs.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         prior_daemon_cdhash: Option<String>,
-        /// A verified `Senate.app` staged beside `/Applications/Senate.app`
-        /// while the app ran: it is moved into place when the app quits.
+        /// A `Senate.app` that waits for the open one to quit. Up to 0.49
+        /// an update left one; now an open app is left to update itself.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         staged_app_path: Option<PathBuf>,
     },
@@ -171,7 +171,8 @@ pub struct UpdateApplyReply {
     /// The daemon must restart to run it.
     #[serde(default)]
     pub restart_required: bool,
-    /// A `Senate.app` was staged while it ran: it is replaced when it quits.
+    /// A `Senate.app` that waits for the open one to quit (an older
+    /// `senated`; see [`UpdatePhase::Swapped`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub staged_app_path: Option<PathBuf>,
     /// What else to know (warnings included), one line each.

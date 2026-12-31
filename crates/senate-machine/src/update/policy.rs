@@ -41,9 +41,9 @@ pub enum ClampReason {
     SelfBuilt,
     /// `[security] unsafe_allow_mixed_app`.
     UnsafeMixedApp,
-    /// Homebrew's: `brew upgrade` updates it.
+    /// Homebrew's.
     Homebrew,
-    /// Cargo's: `cargo install` updates it.
+    /// Cargo's.
     Cargo,
     /// The running program is not signed with Senate's Developer ID.
     NotDeveloperId,
@@ -62,10 +62,10 @@ impl ClampReason {
                 "[security] unsafe_allow_mixed_app is set, so automatic and remote updates are off; this machine is held to notify"
             }
             Self::Homebrew => {
-                "Homebrew manages this Senate (brew upgrade senate); it is held to notify"
+                "Homebrew manages this Senate, and senate update updates it; it is held to notify"
             }
             Self::Cargo => {
-                "Cargo manages this Senate (cargo install senate senated); it is held to notify"
+                "Cargo manages this Senate, and senate update updates it; it is held to notify"
             }
             Self::NotDeveloperId => {
                 "this Senate is not signed with Senate's Developer ID (team C9389K29F8); it is held to notify"

@@ -903,10 +903,7 @@ fn every_live_problem_is_named_with_its_fix() {
             .contains("name taken")
     );
     assert_eq!(status("uplink.version"), Status::Warn);
-    assert_eq!(
-        fix("uplink.version").as_deref(),
-        Some("cargo install senate senated")
-    );
+    assert_eq!(fix("uplink.version").as_deref(), Some("senate update"));
     assert_eq!(status("senate.epoch"), Status::Warn);
     assert_eq!(status("senate.cursors"), Status::Fail);
     assert!(

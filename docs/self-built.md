@@ -37,11 +37,10 @@ or remote updates.
   never re-signed. Your `~/.cargo/bin/senated` is never modified.
 - **`senate update`** upgrades a Cargo install with
   `cargo install --locked senate senated` (the version comes from the
-  crates.io sparse index). It syncs the service's copies in `<home>/bin`,
-  signs the new `senated` the same way, and re-pins its CDHash. Then run
-  `senate setup service restart`. Until the restarted daemon is running,
-  the previous CDHash stays accepted, so the old daemon can still vouch for
-  the restart. The new daemon drops it when it starts.
+  crates.io sparse index). Then the new `senate` installs the service
+  again: it replaces the copies in `<home>/bin`, signs the new `senated`
+  the same way, re-pins its CDHash and restarts it. A Developer ID
+  `Senate.app` is left to update itself.
 
 Release builds (official or `cargo install`) accept each other, so there
 is no `daemon.build` mismatch to resolve and no `unsafe_allow_mixed_app`

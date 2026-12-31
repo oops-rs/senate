@@ -633,7 +633,7 @@ senate setup doctor --fix    # start the managed shared Codex daemon
 | `codex.app_server` | A stopped managed daemon is optional in dedicated mode and fails in shared mode | `senate setup doctor --fix` for a managed daemon, or start the configured `codex.listen` endpoint |
 | `sessions.git.*` | Hosted Codex worktree's shared `.git` is outside `workspace-write` sandbox | Add path to `[sandbox_workspace_write] writable_roots` as shown |
 | `sessions.*` | Orphan hosted terminals (`senate session prune`), or waiting permission prompt / screen choice (`senate attach <name>`) | As shown |
-| `uplink.*` | Parent Senate unreachable, refused registration, or runs a newer minor release | `senate update` or `cargo install senate senated` |
+| `uplink.*` | Parent Senate unreachable, refused registration, or runs a newer minor release | `senate update` |
 | `senate.*` | Local Senate unreachable, log epoch mismatch, or cursor ahead of log | `senate setup service install --yes` |
 | `bindings.*` | Saved worktree bindings expired (`senate setup clean --yes`) or committee has no messages | As shown |
 | `wsl.*` | systemd or linger is off, or service `PATH` includes `/mnt/<drive>` | As shown |

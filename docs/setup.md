@@ -36,18 +36,32 @@ irm https://raw.githubusercontent.com/oops-rs/senate/main/install.ps1 | iex
 
 Both installers verify the archive's SHA-256 checksum against the GitHub Release's `SHA256SUMS.txt` before installing. Prebuilt archives (`aarch64-apple-darwin`, `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`, `x86_64-pc-windows-msvc`) are built on every `v*` tag via `.github/workflows/release.yml`.
 
-To upgrade an existing installation later, run `senate update` (a Cargo install is upgraded with `cargo install`).
+To upgrade an existing installation later, run `senate update`.
 
 ### Updating
 
+```sh
+senate update
+```
+
+One command, however Senate was installed. It
+
+1. installs the latest release where this `senate` is: the release archive, `cargo install` for a Cargo install, or `brew upgrade senate` for Homebrew's;
+2. replaces an official Senate.app that is not open. An open one updates itself: **Check for Updates…** in its menu;
+3. gives the service its own copies of the new programs, restarts it, and waits until it answers;
+4. on a control plane, names the compute nodes that are still on an older version.
+
+It asks nothing, and the restart does not wait for work in progress. What is done already is skipped. So run it again after an interruption, or when `senated` is behind, does not answer, or cannot tell who asks it. A `senated` you started by hand is left for you to start again.
+
 | Command | What it does |
 |---|---|
-| `senate update --check` | Says whether a newer release exists. Changes nothing; works on a Senate.app-managed install too. |
-| `senate update` | Installs the release beside this `senate` and the service's copies in `~/.senate/bin`. The running daemon keeps its version until it restarts. |
-| `senate update --restart` | Has `senated` install the release itself and restart once it is idle. It updates its copies, this `senate`, and `/Applications/Senate.app` on an official macOS install, and re-pins their code hashes. Hosted sessions keep running. If no daemon is running, or it cannot update itself, the release is installed here and the service is restarted (not idle-gated). |
-| `senate update --machines` | From the control plane: updates the control plane first, waits for its daemon to come back on the new version, then asks every online compute node. `--machine NAME` (repeatable) picks the nodes. Ends with one line per node: updated, restarting once idle, up to date, offline, refused, or too old. |
+| `senate update --check` | Says whether there is something to update. Changes nothing. |
+| `senate update --version 0.48.0` | Goes to that release, an older one too. Not for Homebrew, which has only its current one. |
+| `senate update --machines` | From the control plane: updates this machine, then asks every online compute node. `--machine NAME` (repeatable) picks the nodes. Ends with one line per node: updated, restarting once idle, up to date, offline, refused, or too old. |
 | `senate update --status` | Shows the `[update]` policy (in `senate.toml`, confirmed, in force), the running and latest versions, the 24-hour soak, and where an update stands. Without a daemon it reads the local files and writes nothing. |
 | `senate update --confirm-policy` | Shows a raised `[update]` policy in full and asks you to confirm it (Touch ID on macOS). |
+
+If the `senate` you run is not the one Senate.app installed, but the app set up this home, the command names the one to use.
 
 Automatic updates are off unless you turn them on in `~/.senate/senate.toml`:
 
@@ -74,7 +88,7 @@ cargo install senate senated
 
 No feature flags or manual signing are needed, on macOS included: Touch ID, the `launchd` service and the official `Senate.app` work with these binaries (see [Building from source on macOS](self-built.md)).
 
-`senate setup service install` copies the `senated` it finds next to `senate` (and that `senate`) into `~/.senate/bin` and runs the copy, so install both the same way. On macOS that copy is signed as `dev.senate.daemon` and its code hash pinned. A `cargo install` overwrites the installed binaries in place, which macOS refuses to start a service from (`OS_REASON_CODESIGNING`). The copy is untouched, so the service keeps running the old version until it is updated. `senate update` does both: it runs `cargo install --locked senate senated` for the newest version on crates.io and then updates the service's copies; run `senate setup service restart` afterwards. `senate setup doctor` says when the copy is behind. (The `senate` binary comes only from the `senate` package; `senate-bridge` is its library.)
+`senate setup service install` copies the `senated` it finds next to `senate` (and that `senate`) into `~/.senate/bin` and runs the copy, so install both the same way. On macOS that copy is signed as `dev.senate.daemon` and its code hash pinned. A `cargo install` overwrites the installed binaries in place, which macOS refuses to start a service from (`OS_REASON_CODESIGNING`). The copy is untouched, so the service keeps running the old version until it is updated. `senate update` does both: it runs `cargo install --locked senate senated` for the newest version on crates.io, then updates the service's copies and restarts it. `senate setup doctor` says when the copy is behind. (The `senate` binary comes only from the `senate` package; `senate-bridge` is its library.)
 
 ### Shell Completion
 
@@ -161,7 +175,7 @@ installs the daemon service when needed, and
 runs the doctor checks. After correcting a failed step, run the same command
 again. For an individual step, use `setup init`,
 `setup service`, or `setup doctor`. `senate update`
-checks for a new Senate release.
+brings an installed Senate to the latest release.
 
 Hosted Claude Code, native agy and dedicated Codex receive hooks and the Senate MCP server
 on launch and restore. They need no global registration. Claude may ask for
@@ -289,7 +303,7 @@ For persistent storage, point `database_url` at an embedded SQLite file (`databa
 
 Native Windows (`x86_64-pc-windows-msvc`) is supported via `install.ps1` (named-pipe IPC, ConPTY hosted sessions, and Windows Task Scheduler service). If you prefer running inside WSL 2 alongside Linux coding agents, Senate works there as it does on Linux.
 
-After upgrading an existing Windows installation, run `senate setup service install --yes` to register the task with `senatedw.exe`. For manual runs in a terminal, use `senated.exe`.
+`senate update` also registers the task with `senatedw.exe`; after `install.ps1` over an existing installation, run `senate setup service install --yes` for that. For manual runs in a terminal, use `senated.exe`.
 
 **Everything inside the distro.** Install the build tools, Rust (or prebuilt binaries via `install.sh`), Senate, Claude Code, and Codex inside WSL (an Ubuntu distro is assumed below):
 

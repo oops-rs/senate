@@ -14,8 +14,9 @@ import Foundation
 /// A `.managed-by-app` marker in `bin/` holds the app version the service
 /// last ran from: written only once the service was installed on the new
 /// binaries, so a sync that failed half way is tried again. One in the home
-/// says Senate.app set it up. `senate update` refuses either
-/// (crates/senate-bridge/src/update.rs): Senate.app updates them.
+/// says Senate.app set it up. `senate update` updates the copies in `bin/`
+/// and moves their marker along; any other `senate` leaves such a home to
+/// the app (crates/senate-machine/src/update/release.rs).
 nonisolated struct ManagedDaemon: Sendable {
     static let marker = ".managed-by-app"
     static let binaries = ["senate", "senated"]

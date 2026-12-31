@@ -84,26 +84,28 @@ mod tests {
 
     #[test]
     fn app_managed_binaries_are_recognised_by_place_or_marker() {
-        let none = |p: &str| app_managed(Path::new(p), None);
-        assert!(none("/Applications/Senate.app/Contents/Helpers/senate"));
-        assert!(none(
-            "/Users/me/Applications/Senate.app/Contents/Helpers/senate"
-        ));
-        assert!(none(
-            "/Users/me/Library/Application Support/dev.senate.app/bin/senate"
-        ));
-        assert!(none(
-            "/Users/me/Library/Application Support/ai.elata.senate.macos/bin/senate"
-        ));
-        assert!(!none(
-            "/Users/me/Library/Application Support/ai.elata.senate.macos.old/bin/senate"
-        ));
-        assert!(!none("/Users/me/.local/bin/senate"));
-        assert!(!none("/opt/homebrew/Cellar/senate/0.25.0/bin/senate"));
-        assert!(!none("/Users/me/src/Contents/Helpers/senate"));
-        assert!(!none(
-            "/Users/me/Library/Application Support/dev.senate.app.old/bin/senate"
-        ));
+        let at = |p: &str| app_managed(Path::new(p), None);
+        for bundle in [
+            "/Applications/Senate.app/Contents/Helpers/senate",
+            "/Users/me/Applications/Senate.app/Contents/Helpers/senate",
+        ] {
+            assert_eq!(at(bundle), Some(AppManaged::Bundle), "{bundle}");
+        }
+        for copy in [
+            "/Users/me/Library/Application Support/dev.senate.app/bin/senate",
+            "/Users/me/Library/Application Support/ai.elata.senate.macos/bin/senate",
+        ] {
+            assert_eq!(at(copy), Some(AppManaged::Copy), "{copy}");
+        }
+        for by_hand in [
+            "/Users/me/Library/Application Support/ai.elata.senate.macos.old/bin/senate",
+            "/Users/me/Library/Application Support/dev.senate.app.old/bin/senate",
+            "/Users/me/.local/bin/senate",
+            "/opt/homebrew/Cellar/senate/0.25.0/bin/senate",
+            "/Users/me/src/Contents/Helpers/senate",
+        ] {
+            assert_eq!(at(by_hand), None, "{by_hand}");
+        }
 
         let dir = tempfile::tempdir().unwrap();
         let bin = dir.path().join("bin");
@@ -111,18 +113,13 @@ mod tests {
         std::fs::create_dir_all(&bin).unwrap();
         std::fs::create_dir_all(&home).unwrap();
         let exe = bin.join("senate");
-        assert!(!app_managed(&exe, Some(&home)));
+        assert_eq!(app_managed(&exe, Some(&home)), None);
         std::fs::write(home.join(APP_MANAGED_MARKER), "Senate.app\n").unwrap();
-        assert!(app_managed(&exe, Some(&home)));
-        assert!(!app_managed(&exe, None));
+        assert_eq!(app_managed(&exe, Some(&home)), Some(AppManaged::Home));
+        assert_eq!(app_managed(&exe, None), None);
         std::fs::write(bin.join(APP_MANAGED_MARKER), "0.25.0\n").unwrap();
-        assert!(app_managed(&exe, None));
-    }
-
-    #[test]
-    fn the_app_managed_refusal_names_the_app() {
-        assert!(app_managed_message(EN).contains("Update Senate.app"));
-        assert!(app_managed_message(Locale::Zh).contains("Senate.app"));
+        assert_eq!(app_managed(&exe, Some(&home)), Some(AppManaged::Copy));
+        assert_eq!(app_managed(&exe, None), Some(AppManaged::Copy));
     }
 
     #[test]
@@ -542,6 +539,15 @@ mod tests {
         .unwrap()
     }
 
+    /// [`install`], whatever the programs are.
+    async fn put(
+        plan: &Plan,
+        target: Target,
+        progress: &mut dyn FnMut(Progress),
+    ) -> anyhow::Result<Vec<PathBuf>> {
+        install(plan, target, EN, &|_| Ok(()), progress).await
+    }
+
     #[tokio::test]
     async fn an_update_downloads_verifies_and_replaces_both_binaries() {
         let target = Target::MACOS_ARM;
@@ -565,9 +571,13 @@ mod tests {
         let exe = installed(dir.path());
         let plan = plan_latest(&server, &exe, target).await;
         let mut said = Vec::new();
-        let written = install(&plan, target, EN, &mut |line| said.push(line))
-            .await
-            .unwrap();
+        let written = put(&plan, target, &mut |event| {
+            if let Progress::Message(line) = event {
+                said.push(line);
+            }
+        })
+        .await
+        .unwrap();
         let canonical = dir.path().canonicalize().unwrap();
         assert_eq!(
             written,
@@ -598,7 +608,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn install_with_progress_reports_download_bytes_and_completion() {
+    async fn an_install_reports_download_bytes_and_completion() {
         let target = Target::MACOS_ARM;
         let stem = format!("senate-v0.18.0-{}", target.triple);
         let archive = tar_gz(
@@ -613,7 +623,7 @@ mod tests {
         let exe = installed(dir.path());
         let plan = plan_latest(&server, &exe, target).await;
         let mut events = Vec::new();
-        install_with_progress(&plan, target, EN, &mut |event| events.push(event))
+        put(&plan, target, &mut |event| events.push(event))
             .await
             .unwrap();
         assert!(events.iter().any(|e| matches!(
@@ -642,7 +652,7 @@ mod tests {
         std::fs::write(dir.path().join("senate.exe"), b"old").unwrap();
         let exe = dir.path().join("senate.exe");
         let plan = plan_latest(&server, &exe, target).await;
-        let installed = install(&plan, target, EN, &mut |_| {}).await.unwrap();
+        let installed = put(&plan, target, &mut |_| {}).await.unwrap();
         assert_eq!(installed.len(), 2);
         assert_eq!(std::fs::read(&exe).unwrap(), b"new");
         assert_eq!(
@@ -676,7 +686,7 @@ mod tests {
         let plan = plan_latest(&server, &exe, target).await;
         let launcher = plan.install_dir.join(WINDOWS_LAUNCHER);
         std::fs::write(&launcher, b"old launcher").unwrap();
-        let installed = install(&plan, target, EN, &mut |_| {}).await.unwrap();
+        let installed = put(&plan, target, &mut |_| {}).await.unwrap();
         assert_eq!(installed.last(), Some(&launcher));
         assert_eq!(std::fs::read(&launcher).unwrap(), b"new launcher");
         let old = aside_name(&launcher);
@@ -695,7 +705,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let exe = installed(dir.path());
         let plan = plan_latest(&server, &exe, target).await;
-        let error = install(&plan, target, EN, &mut |_| {}).await.unwrap_err();
+        let error = put(&plan, target, &mut |_| {}).await.unwrap_err();
         assert!(error.to_string().contains("SHA-256 mismatch"), "{error:#}");
         assert_eq!(std::fs::read(&exe).unwrap(), b"old senate");
         assert_eq!(
@@ -716,7 +726,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let exe = installed(dir.path());
         let plan = plan_latest(&server, &exe, target).await;
-        let error = install(&plan, target, EN, &mut |_| {}).await.unwrap_err();
+        let error = put(&plan, target, &mut |_| {}).await.unwrap_err();
         assert!(
             error.to_string().contains("not found in SHA256SUMS.txt"),
             "{error:#}"
@@ -729,7 +739,7 @@ mod tests {
         let sums = sums_for(&format!("{stem}.tar.gz"), &archive);
         let server = release_with("v0.18.0", archive, sums, target).await;
         let plan = plan_latest(&server, &exe, target).await;
-        let error = install(&plan, target, EN, &mut |_| {}).await.unwrap_err();
+        let error = put(&plan, target, &mut |_| {}).await.unwrap_err();
         assert!(format!("{error:#}").contains("senated"), "{error:#}");
         assert_eq!(std::fs::read(&exe).unwrap(), b"old senate");
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
@@ -746,7 +756,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let exe = installed(dir.path());
         let plan = plan_latest(&server, &exe, Target::LINUX_ARM).await;
-        let error = install(&plan, Target::LINUX_ARM, EN, &mut |_| {})
+        let error = put(&plan, Target::LINUX_ARM, &mut |_| {})
             .await
             .unwrap_err();
         let error = format!("{error:#}");
@@ -756,330 +766,49 @@ mod tests {
         );
     }
 
-    #[test]
-    fn next_steps_name_the_service_doctor_and_the_app() {
-        let plan = Plan {
-            repo: DEFAULT_REPO.into(),
-            target: Target::MACOS_ARM.triple,
-            archive_kind: ArchiveKind::TarGz,
-            current_version: "0.17.2".into(),
-            tag: "v0.18.0".into(),
-            target_version: "0.18.0".into(),
-            update_available: true,
-            will_install: true,
-            archive_url: String::new(),
-            checksums_url: String::new(),
-            install_dir: PathBuf::from("/x"),
-            service_dir: None,
-            homebrew: false,
-            release_page: "https://github.com/oops-rs/senate/releases/tag/v0.18.0".into(),
-            cargo: None,
-        };
-        let none = ServiceSync::Untouched;
-        let both = next_steps(&plan, true, &none, true, EN);
-        assert!(
-            both.contains("senate setup service install --yes"),
-            "{both}"
-        );
-        assert!(both.contains("senate setup doctor"), "{both}");
-        assert!(both.contains("Senate-0.18.0.dmg"), "{both}");
-        let bare = next_steps(&plan, false, &none, false, EN);
-        assert!(!bare.contains("service install"), "{bare}");
-        assert!(!bare.contains(".dmg"), "{bare}");
-        assert!(next_steps(&plan, true, &none, false, Locale::Zh).contains("下一步"));
-    }
-
-    #[test]
-    fn next_steps_restart_a_synced_service_and_reinstall_a_stale_one() {
-        let plan = Plan {
-            repo: DEFAULT_REPO.into(),
-            target: Target::MACOS_ARM.triple,
-            archive_kind: ArchiveKind::TarGz,
-            current_version: "0.17.2".into(),
-            tag: "v0.18.0".into(),
-            target_version: "0.18.0".into(),
-            update_available: true,
-            will_install: true,
-            archive_url: String::new(),
-            checksums_url: String::new(),
-            install_dir: PathBuf::from("/home/me/.local/bin"),
-            service_dir: Some(PathBuf::from("/home/me/.senate/bin")),
-            homebrew: false,
-            release_page: String::new(),
-            cargo: None,
-        };
-        let synced = ServiceSync::Synced {
-            dir: PathBuf::from("/home/me/.senate/bin"),
-            paths: vec![PathBuf::from("/home/me/.senate/bin/senated")],
-        };
-        let out = next_steps(&plan, true, &synced, false, EN);
-        assert!(
-            out.contains("/home/me/.senate/bin were updated too"),
-            "{out}"
-        );
-        assert!(out.contains("senate setup service restart"), "{out}");
-        assert!(out.contains("from your own terminal"), "{out}");
-        assert!(!out.contains("service install"), "{out}");
-        assert_eq!(synced.warning(EN), None);
-        let zh = next_steps(&plan, true, &synced, false, Locale::Zh);
-        assert!(
-            zh.contains("也已更新") && zh.contains("senate setup service restart"),
-            "{zh}"
-        );
-
-        let failed = ServiceSync::Failed {
-            dir: PathBuf::from("/home/me/.senate/bin"),
-            error: "permission denied".into(),
-        };
-        let out = next_steps(&plan, true, &failed, false, EN);
-        assert!(out.contains("senate setup service install --yes"), "{out}");
-        assert!(out.contains("still the old version"), "{out}");
-        assert!(!out.contains("service restart"), "{out}");
-        let warning = failed.warning(EN).unwrap();
-        assert!(warning.contains("permission denied"), "{warning}");
-        assert!(
-            warning.contains("senate setup service install"),
-            "{warning}"
-        );
-        assert!(failed.warning(Locale::Zh).unwrap().contains("警告"));
-        assert!(failed.paths().is_empty());
-    }
-
-    /// A Senate home whose `bin` holds the service's old copies, and a
-    /// separate install dir with the running `senate`.
-    fn home_with_service_copies(root: &Path) -> (PathBuf, PathBuf, PathBuf) {
-        let home = root.join("home");
-        let bin = home.join("bin");
-        std::fs::create_dir_all(&bin).unwrap();
-        std::fs::write(bin.join("senate"), b"old service senate").unwrap();
-        std::fs::write(bin.join("senated"), b"old service senated").unwrap();
-        let local = root.join("local-bin");
-        std::fs::create_dir_all(&local).unwrap();
-        let exe = installed(&local);
-        (home, local, exe)
-    }
-
-    async fn release_v018(target: Target) -> Server {
-        let stem = format!("senate-v0.18.0-{}", target.triple);
-        let archive = tar_gz(
-            &stem,
-            &[("senate", b"new senate"), ("senated", b"new senated")],
-        );
-        let sums = sums_for(&format!("{stem}.tar.gz"), &archive);
-        release_with("v0.18.0", archive, sums, target).await
-    }
-
+    /// The programs are looked at once they are out of the archive and can
+    /// run; what is refused then replaces nothing.
     #[tokio::test]
-    async fn an_update_also_replaces_the_services_own_copies() {
+    async fn a_program_refused_after_the_download_changes_nothing() {
         let target = Target::MACOS_ARM;
-        let server = release_v018(target).await;
+        let stem = format!("senate-v0.18.0-{}", target.triple);
+        let archive = tar_gz(&stem, &[("senate", b"new"), ("senated", b"newd")]);
+        let sums = sums_for(&format!("{stem}.tar.gz"), &archive);
+        let server = release_with("v0.18.0", archive, sums, target).await;
         let dir = tempfile::tempdir().unwrap();
-        let (home, local, exe) = home_with_service_copies(dir.path());
-        let mut plan = plan_latest(&server, &exe, target).await;
-        plan.service_dir = service_copies_dir(&plan.install_dir, &home, false, target);
-        let bin = home.join("bin").canonicalize().unwrap();
-        assert_eq!(plan.service_dir.as_deref(), Some(bin.as_path()));
-
-        let mut written = install(&plan, target, EN, &mut |_| {}).await.unwrap();
-        let service = sync_service_copies(&plan, target, &written);
-        written.extend_from_slice(service.paths());
-
-        let local = local.canonicalize().unwrap();
+        let exe = installed(dir.path());
+        let plan = plan_latest(&server, &exe, target).await;
+        let seen = std::cell::RefCell::new(Vec::new());
+        let error = install(
+            &plan,
+            target,
+            EN,
+            &|files| {
+                for (path, name) in files {
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::PermissionsExt as _;
+                        let mode = std::fs::metadata(path)?.permissions().mode();
+                        assert_eq!(mode & 0o777, 0o755, "{name}");
+                    }
+                    seen.borrow_mut().push((name.clone(), std::fs::read(path)?));
+                }
+                anyhow::bail!("not this one")
+            },
+            &mut |_| {},
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.to_string(), "not this one");
         assert_eq!(
-            written,
-            vec![
-                local.join("senate"),
-                local.join("senated"),
-                bin.join("senate"),
-                bin.join("senated"),
+            seen.into_inner(),
+            [
+                ("senate".to_owned(), b"new".to_vec()),
+                ("senated".to_owned(), b"newd".to_vec())
             ]
         );
-        assert_eq!(
-            service,
-            ServiceSync::Synced {
-                dir: bin.clone(),
-                paths: vec![bin.join("senate"), bin.join("senated")],
-            }
-        );
-        for dir in [&local, &bin] {
-            assert_eq!(std::fs::read(dir.join("senate")).unwrap(), b"new senate");
-            assert_eq!(std::fs::read(dir.join("senated")).unwrap(), b"new senated");
-            // Renamed into place: no staged temporaries are left behind.
-            assert_eq!(std::fs::read_dir(dir).unwrap().count(), 2, "{dir:?}");
-        }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt as _;
-            for bin in ["senate", "senated"] {
-                let mode = std::fs::metadata(home.join("bin").join(bin))
-                    .unwrap()
-                    .permissions()
-                    .mode();
-                assert_eq!(mode & 0o777, 0o755, "{bin}");
-            }
-        }
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn a_running_service_senated_keeps_its_file_when_replaced() {
-        use std::os::unix::fs::MetadataExt as _;
-        let target = Target::MACOS_ARM;
-        let server = release_v018(target).await;
-        let dir = tempfile::tempdir().unwrap();
-        let (home, _, exe) = home_with_service_copies(dir.path());
-        let service_senated = home.join("bin").join("senated");
-        // What a running daemon holds: the old file, open.
-        let running = std::fs::File::open(&service_senated).unwrap();
-        let old_inode = running.metadata().unwrap().ino();
-        let mut plan = plan_latest(&server, &exe, target).await;
-        plan.service_dir = service_copies_dir(&plan.install_dir, &home, true, target);
-        let written = install(&plan, target, EN, &mut |_| {}).await.unwrap();
-        assert!(matches!(
-            sync_service_copies(&plan, target, &written),
-            ServiceSync::Synced { .. }
-        ));
-        assert_ne!(
-            std::fs::metadata(&service_senated).unwrap().ino(),
-            old_inode
-        );
-        let mut kept = Vec::new();
-        std::io::Read::read_to_end(&mut &running, &mut kept).unwrap();
-        assert_eq!(kept, b"old service senated");
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn an_unwritable_service_dir_is_reported_and_left_old() {
-        use std::os::unix::fs::PermissionsExt as _;
-        let target = Target::MACOS_ARM;
-        let server = release_v018(target).await;
-        let dir = tempfile::tempdir().unwrap();
-        let (home, local, exe) = home_with_service_copies(dir.path());
-        let bin = home.join("bin");
-        let mut plan = plan_latest(&server, &exe, target).await;
-        plan.service_dir = service_copies_dir(&plan.install_dir, &home, true, target);
-        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o555)).unwrap();
-        let written = install(&plan, target, EN, &mut |_| {}).await.unwrap();
-        let service = sync_service_copies(&plan, target, &written);
-        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
-        // Running as root writes anyway; then there is nothing to report.
-        if matches!(service, ServiceSync::Synced { .. }) {
-            return;
-        }
-        assert!(matches!(service, ServiceSync::Failed { .. }), "{service:?}");
-        assert!(service.paths().is_empty());
-        assert!(
-            service
-                .warning(EN)
-                .unwrap()
-                .contains("setup service install")
-        );
-        assert_eq!(
-            std::fs::read(local.join("senated")).unwrap(),
-            b"new senated"
-        );
-        assert_eq!(
-            std::fs::read(bin.join("senated")).unwrap(),
-            b"old service senated"
-        );
-        assert_eq!(std::fs::read_dir(&bin).unwrap().count(), 2);
-    }
-
-    #[tokio::test]
-    async fn an_install_into_the_service_dir_itself_writes_once() {
-        let target = Target::MACOS_ARM;
-        let server = release_v018(target).await;
-        let dir = tempfile::tempdir().unwrap();
-        let home = dir.path().join("home");
-        let bin = home.join("bin");
-        std::fs::create_dir_all(&bin).unwrap();
-        let exe = installed(&bin);
-        let mut plan = plan_latest(&server, &exe, target).await;
-        plan.service_dir = service_copies_dir(&plan.install_dir, &home, true, target);
-        assert_eq!(plan.service_dir, None);
-        let written = install(&plan, target, EN, &mut |_| {}).await.unwrap();
-        let service = sync_service_copies(&plan, target, &written);
-        assert_eq!(service, ServiceSync::Untouched);
-        assert_eq!(written.len(), 2);
-        assert_eq!(std::fs::read(bin.join("senated")).unwrap(), b"new senated");
-        assert_eq!(std::fs::read_dir(&bin).unwrap().count(), 2);
-    }
-
-    #[tokio::test]
-    async fn without_service_copies_no_home_bin_is_made() {
-        let target = Target::MACOS_ARM;
-        let server = release_v018(target).await;
-        let dir = tempfile::tempdir().unwrap();
-        let home = dir.path().join("home");
-        std::fs::create_dir_all(&home).unwrap();
-        let local = dir.path().join("local-bin");
-        std::fs::create_dir_all(&local).unwrap();
-        let exe = installed(&local);
-        let mut plan = plan_latest(&server, &exe, target).await;
-        // Even with the service installed: no `<home>/bin` is created.
-        plan.service_dir = service_copies_dir(&plan.install_dir, &home, true, target);
-        assert_eq!(plan.service_dir, None);
-        let written = install(&plan, target, EN, &mut |_| {}).await.unwrap();
-        assert_eq!(
-            sync_service_copies(&plan, target, &written),
-            ServiceSync::Untouched
-        );
-        assert!(!home.join("bin").exists());
-
-        // An empty `<home>/bin` with no service: left alone.
-        std::fs::create_dir_all(home.join("bin")).unwrap();
-        assert_eq!(
-            service_copies_dir(&plan.install_dir, &home, false, target),
-            None
-        );
-        // The service installed and running from `<home>/bin`: kept in step.
-        assert!(service_copies_dir(&plan.install_dir, &home, true, target).is_some());
-    }
-
-    #[test]
-    fn app_managed_service_copies_are_left_to_the_app() {
-        let target = Target::MACOS_ARM;
-        let dir = tempfile::tempdir().unwrap();
-        let (home, local, _) = home_with_service_copies(dir.path());
-        assert!(service_copies_dir(&local, &home, true, target).is_some());
-        std::fs::write(home.join("bin").join(APP_MANAGED_MARKER), "Senate.app\n").unwrap();
-        assert_eq!(service_copies_dir(&local, &home, true, target), None);
-        std::fs::remove_file(home.join("bin").join(APP_MANAGED_MARKER)).unwrap();
-        std::fs::write(home.join(APP_MANAGED_MARKER), "Senate.app\n").unwrap();
-        assert_eq!(service_copies_dir(&local, &home, true, target), None);
-    }
-
-    #[tokio::test]
-    async fn planning_for_check_or_dry_run_never_touches_the_service_copies() {
-        let target = Target::MACOS_ARM;
-        let server = release_v018(target).await;
-        let dir = tempfile::tempdir().unwrap();
-        let (home, local, exe) = home_with_service_copies(dir.path());
-        // What `--check` and `--dry-run` run: the plan and where the
-        // service copies are, and nothing after.
-        let mut plan = plan_latest(&server, &exe, target).await;
-        plan.service_dir = service_copies_dir(&plan.install_dir, &home, true, target);
-        assert!(plan.service_dir.is_some());
-        let bin = home.join("bin");
-        assert_eq!(
-            std::fs::read(bin.join("senate")).unwrap(),
-            b"old service senate"
-        );
-        assert_eq!(
-            std::fs::read(bin.join("senated")).unwrap(),
-            b"old service senated"
-        );
-        assert_eq!(std::fs::read_dir(&bin).unwrap().count(), 2);
-        assert_eq!(
-            std::fs::read(local.join("senated")).unwrap(),
-            b"old senated"
-        );
-        let json = serde_json::to_value(&plan).unwrap();
-        assert_eq!(
-            json["service_dir"],
-            bin.canonicalize().unwrap().display().to_string()
-        );
+        assert_eq!(std::fs::read(&exe).unwrap(), b"old senate");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
     }
 
     // ---- Cargo installs, the crates index and mirrors: no GitHub ----
@@ -1409,7 +1138,6 @@ mod tests {
             archive_url: String::new(),
             checksums_url: String::new(),
             install_dir: PathBuf::new(),
-            service_dir: None,
             homebrew: false,
             release_page: String::new(),
             cargo: None,

@@ -267,4 +267,4 @@ esac
 
 printf '\nNext steps:\n'
 printf '  First time:  senate setup\n'
-printf '  Upgrading:   senate setup service install --yes && senate setup doctor\n'
+printf '  Upgrading:   senate update\n'

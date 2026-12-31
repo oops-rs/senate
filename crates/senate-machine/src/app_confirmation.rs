@@ -1322,7 +1322,7 @@ pub mod macos {
         approval_touch_id: bool,
         /// The daemon CDHash `daemon` replaced when `senate update` synced
         /// `<home>/bin/senated`: still accepted, so the old daemon proves
-        /// `senate setup service restart`, until the new one runs.
+        /// the restart, until the new one runs.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         prior_daemon: Option<[u8; 20]>,
     }
@@ -1879,21 +1879,12 @@ pub mod macos {
         Ok(())
     }
 
-    /// After `senate update` synced `<home>/bin/senated` to `daemon`: pin
-    /// its CDHash in place of the old one, keeping the app pin and the
-    /// Touch ID policy. The CDHash of the daemon still running stays
-    /// accepted (`prior_daemon`) so it proves `senate setup service
-    /// restart`. Nothing changes when nothing is pinned, or the build
-    /// checks no code identity.
-    ///
-    /// The running daemon is not known here: see
-    /// [`refresh_daemon_pin_for`] and `next_daemon_pins`.
-    pub fn refresh_daemon_pin(home: &Path, daemon: &Path) -> anyhow::Result<bool> {
-        refresh_daemon_pin_for(home, daemon, None)
-    }
-
-    /// [`refresh_daemon_pin`], given the CDHash of the daemon running now
-    /// (`running`: the daemon itself passes its own) when it is known.
+    /// After the daemon's own update replaced `<home>/bin/senated` with
+    /// `daemon`: pin its CDHash in place of the old one, keeping the app pin
+    /// and the Touch ID policy. The CDHash of the daemon still running
+    /// (`running`, when it is known; see `next_daemon_pins`) stays accepted
+    /// (`prior_daemon`), so it proves itself until it restarts. Nothing
+    /// changes when nothing is pinned, or the build checks no code identity.
     pub fn refresh_daemon_pin_for(
         home: &Path,
         daemon: &Path,

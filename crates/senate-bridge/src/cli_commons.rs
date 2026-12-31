@@ -85,8 +85,8 @@ async fn daemon<T: serde::de::DeserializeOwned>(
                 anyhow::anyhow!(
                     "{}",
                     locale.pick(
-                        "正在运行的 senated 比这个 senate 旧，不支持这一步。请先重启它（senate setup service restart）。",
-                        "The running senated is older than this senate and cannot do this. Restart it first (senate setup service restart).",
+                        "正在运行的 senated 比这个 senate 旧，不支持这一步。请先运行 senate update。",
+                        "The running senated is older than this senate and cannot do this. Run senate update first.",
                     )
                 )
             }

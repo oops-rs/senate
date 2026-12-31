@@ -160,7 +160,7 @@ fn command(terminal: Option<Terminal>) -> Command {
             ("desk", "处理议长待办事项并管理秘书和工作凭据。"),
             ("setup", "配置本机并检查运行状态。"),
             ("machines", "列出控制平面及其计算节点。"),
-            ("update", "检查并安装 Senate 更新。"),
+            ("update", "把本机的 Senate 更新到最新版本。"),
         ] {
             command = command.mut_subcommand(name, |sub| sub.about(about));
         }

@@ -730,6 +730,108 @@ pub(super) fn require_host_operator() -> anyhow::Result<()> {
     })
 }
 
+/// Give the service its own copies of `senated` and the `senate` beside it,
+/// write its file, (re)start it, and wait until its daemon answers the
+/// person. `completed` starts what is said while that takes long.
+pub(super) fn install_service(
+    spec: &service::Spec,
+    plan: &service::InstallPlan,
+    senated: &std::path::Path,
+    app: Option<PathBuf>,
+    completed: &str,
+    locale: Locale,
+) -> anyhow::Result<()> {
+    let paths = Paths::new(&spec.senate_home);
+    if paths
+        .hosted(crate::paths::HOSTED_KEY)
+        .join("token")
+        .exists()
+    {
+        eprintln!(
+            "The legacy machine person token will be revoked. Check external integrations and use Senate CLI or app IPC for person actions."
+        );
+    }
+    #[cfg(target_os = "macos")]
+    {
+        use crate::app_confirmation::macos;
+        paths.ensure_home()?;
+        let app = app.or_else(|| macos::installed_app(paths.home()));
+        // The pin is the CDHash of the copy the service runs,
+        // `<home>/bin/senated` as staged (and signed `dev.senate.daemon`
+        // when it was not), taken before launchd starts it.
+        service::apply_install_then(plan, senated, &service::SystemManager, &mut |program| {
+            if crate::app_confirmation::code_identity() {
+                macos::sign_daemon_by_replacing(program)?;
+            }
+            macos::install_pins(paths.home(), app.as_deref(), program)
+        })?;
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        anyhow::ensure!(app.is_none(), "--app requires macOS");
+        service::apply_install(plan, senated, &service::SystemManager)?;
+    }
+    runtime(false)?.block_on(confirm_service_start(&paths, completed, locale, |line| {
+        eprintln!("{line}")
+    }))
+}
+
+/// What is left to say about a service `plan` installs, a line each: what
+/// was done for Codex's shared server, and, once `applied`, the terminals
+/// only their own restart protects.
+pub(super) fn service_notes(
+    spec: &service::Spec,
+    plan: &service::InstallPlan,
+    applied: bool,
+    locale: Locale,
+) -> anyhow::Result<Vec<String>> {
+    let rt = runtime(false)?;
+    let mut lines = Vec::new();
+    // Dedicated sessions bootstrap their own server when launched.
+    if crate::delivery::codex::CodexConfig::uses_shared_server(&spec.config) {
+        for program in &plan.programs {
+            let harness = install::runtime::HarnessRuntime::for_service(program);
+            lines.extend(rt.block_on(harness.ensure(
+                &spec.config,
+                install::runtime::ConfigUpdate::Unchanged,
+                applied,
+                locale,
+            )));
+        }
+    }
+    if !applied {
+        return Ok(lines);
+    }
+    let paths = Paths::new(&spec.senate_home);
+    match rt.block_on(daemon_call::<ipc::SessionsReply>(
+        &paths,
+        &Request::Sessions,
+    )) {
+        Ok(sessions) => {
+            let outdated = sessions
+                .rows
+                .iter()
+                .filter(|row| {
+                    row.host_health
+                        .as_ref()
+                        .is_some_and(|health| health.outdated)
+                })
+                .count();
+            if outdated > 0 {
+                lines.push(locale.pick(
+                    format!("{outdated} 个运行中的会话需要重启才能受到保护。用 senate session restart --all-outdated --dry-run 查看。"),
+                    format!("{outdated} running host(s) need restart to be protected. Review with senate session restart --all-outdated --dry-run."),
+                ));
+            }
+        }
+        Err(error) => lines.push(locale.pick(
+            format!("未能检查运行中的会话：{error}。请运行 senate setup doctor。"),
+            format!("Could not check the running hosts: {error}. Run senate setup doctor."),
+        )),
+    }
+    Ok(lines)
+}
+
 pub(super) fn run_service(command: ServiceCmd, output: Output) -> anyhow::Result<()> {
     if !matches!(
         command,
@@ -753,111 +855,24 @@ pub(super) fn run_service(command: ServiceCmd, output: Output) -> anyhow::Result
             };
             let plan = service::plan_install(&spec, &senated);
             if yes {
-                let paths = Paths::new(&spec.senate_home);
-                if paths
-                    .hosted(crate::paths::HOSTED_KEY)
-                    .join("token")
-                    .exists()
-                {
-                    eprintln!(
-                        "The legacy machine person token will be revoked. Check external integrations and use Senate CLI or app IPC for person actions."
-                    );
-                }
-                #[cfg(target_os = "macos")]
-                {
-                    let paths = Paths::new(&spec.senate_home);
-                    paths.ensure_home()?;
-                    let app =
-                        app.or_else(|| crate::app_confirmation::macos::installed_app(paths.home()));
-                    // The pin is the CDHash of the copy the service runs,
-                    // `<home>/bin/senated` as staged (and signed
-                    // `dev.senate.daemon` when it was not), taken before
-                    // launchd starts it.
-                    service::apply_install_then(
-                        &plan,
-                        &senated,
-                        &service::SystemManager,
-                        &mut |program| {
-                            if crate::app_confirmation::code_identity() {
-                                crate::app_confirmation::macos::sign_daemon_by_replacing(program)?;
-                            }
-                            crate::app_confirmation::macos::install_pins(
-                                paths.home(),
-                                app.as_deref(),
-                                program,
-                            )
-                        },
-                    )?;
-                }
-                #[cfg(not(target_os = "macos"))]
-                {
-                    anyhow::ensure!(app.is_none(), "--app requires macOS");
-                    service::apply_install(&plan, &senated, &service::SystemManager)?;
-                }
-                let paths = Paths::new(&spec.senate_home);
-                runtime(false)?.block_on(confirm_service_start(
-                    &paths,
+                install_service(
+                    &spec,
+                    &plan,
+                    &senated,
+                    app,
                     locale.pick("服务已安装。", "Service installed."),
                     locale,
-                    |line| eprintln!("{line}"),
-                ))?;
+                )?;
             }
             print!(
                 "{}",
                 service::render_install(&plan, spec.platform, yes, locale)
             );
-            // Dedicated sessions bootstrap their own server when launched.
-            if crate::delivery::codex::CodexConfig::uses_shared_server(&spec.config) {
-                let rt = runtime(false)?;
-                for program in &plan.programs {
-                    let harness = install::runtime::HarnessRuntime::for_service(program);
-                    if let Some(line) = rt.block_on(harness.ensure(
-                        &spec.config,
-                        install::runtime::ConfigUpdate::Unchanged,
-                        yes,
-                        locale,
-                    )) {
-                        println!("{line}");
-                    }
-                }
-            }
             if let Some(distro) = crate::wsl::distro() {
                 print!("{}", crate::wsl::notes(&distro, locale));
             }
-            if yes {
-                let paths = Paths::new(&spec.senate_home);
-                match runtime(false)?.block_on(daemon_call::<ipc::SessionsReply>(
-                    &paths,
-                    &Request::Sessions,
-                )) {
-                    Ok(sessions) => {
-                        let outdated = sessions
-                            .rows
-                            .iter()
-                            .filter(|row| {
-                                row.host_health
-                                    .as_ref()
-                                    .is_some_and(|health| health.outdated)
-                            })
-                            .count();
-                        if outdated > 0 {
-                            println!(
-                                "{}",
-                                locale.pick(
-                                    format!("{outdated} 个运行中的会话需要重启才能受到保护。用 senate session restart --all-outdated --dry-run 查看。"),
-                                    format!("{outdated} running host(s) need restart to be protected. Review with senate session restart --all-outdated --dry-run."),
-                                )
-                            );
-                        }
-                    }
-                    Err(error) => eprintln!(
-                        "{}",
-                        locale.pick(
-                            format!("安装后未能检查运行中的会话：{error}。请运行 senate setup doctor。"),
-                            format!("Could not check the running hosts after install: {error}. Run senate setup doctor."),
-                        )
-                    ),
-                }
+            for line in service_notes(&spec, &plan, yes, locale)? {
+                println!("{line}");
             }
         }
         ServiceCmd::Uninstall { yes } => {

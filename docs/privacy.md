@@ -129,7 +129,8 @@ no sleeping agents and never triggers delivery or task acceptance.
 | Endpoint | Host | When | Default |
 | --- | --- | --- | --- |
 | macOS app update check | `api.github.com` | App launch, at most once a day | **On** (macOS app only) |
-| `senate update` | `github.com`, `api.github.com`, release downloads | You run `senate update` | Manual only |
+| `senate update` | `github.com`, `api.github.com`, release downloads; Cargo's or Homebrew's own hosts for their installs | You run `senate update` | Manual only |
+| `[update] mode` in `senate.toml` | same as `senate update` | `senated`, once a day | Off |
 | `install.sh` / `install.ps1` | `github.com` release downloads | You run the installer | Manual only |
 | Remote Senate server | your `server_url` | Team profile, including CLI committee previews through the daemon | Off (solo profile is loopback) |
 | Setup credential check (`GET /v1/me`) | your `--server` or `server_url` | You confirm `senate setup` on a profile with a stored token | Manual only |
@@ -154,10 +155,10 @@ Nothing else: no license server, no notarization callback, no "phone home" from 
 
 ### `senate update` and the installers
 
-- **Hosts:** `https://github.com/<repo>/releases/latest` (redirect), `https://api.github.com` (fallback), and the release archive plus `SHA256SUMS.txt` from GitHub's release download host. A Cargo install (or `senate update --cargo`) reads `https://index.crates.io/se/na/senate` instead and runs `cargo install`, which talks to your Cargo registry; GitHub is not contacted. With `SENATE_DOWNLOAD_BASE_URL`, the latest version is that mirror's `LATEST` file, and only when it has none (404) the crates.io index, then GitHub.
-- **Trigger:** only when you run `senate update`, `install.sh` or `install.ps1`. The CLI and daemon never check for updates on their own.
+- **Hosts:** `https://github.com/<repo>/releases/latest` (redirect), `https://api.github.com` (fallback), and the release archive plus `SHA256SUMS.txt` from GitHub's release download host. On an official macOS install with an older Senate.app that is not open, also `Senate-<version>.dmg` from there. A Cargo install (or `senate update --cargo`) reads `https://index.crates.io/se/na/senate` instead and runs `cargo install`, which talks to your Cargo registry; GitHub is not contacted. A Homebrew install asks GitHub for the latest version, then runs `brew update` and `brew upgrade senate`, which contact Homebrew's hosts and the formula's download host. With `SENATE_DOWNLOAD_BASE_URL`, the latest version is that mirror's `LATEST` file, and only when it has none (404) the crates.io index, then GitHub.
+- **Trigger:** only when you run `senate update`, `install.sh` or `install.ps1`. `senated` contacts these hosts on its own only with `[update] mode = "notify"` (looks for a release once a day) or `"auto"` (also downloads it), both off by default, and when you ask it to update: from Senate.app, or with `remote = true` from its control plane.
 - **Sent:** HTTPS GETs with `User-Agent: senate/<version>`.
-- **Redirect elsewhere:** `SENATE_REPO`, `SENATE_DOWNLOAD_BASE_URL` (a mirror holding `LATEST`, `SHA256SUMS.txt` and the archives) and `SENATE_CRATES_INDEX_URL` (another sparse registry index). Homebrew or app-managed installs update through those instead.
+- **Redirect elsewhere:** `SENATE_REPO`, `SENATE_DOWNLOAD_BASE_URL` (a mirror holding `LATEST`, `SHA256SUMS.txt` and the archives) and `SENATE_CRATES_INDEX_URL` (another sparse registry index).
 
 ### Remote Senate server
 

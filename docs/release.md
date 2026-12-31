@@ -253,5 +253,4 @@ person-only commands would be refused.
    installed; `senate session restart --all-outdated --dry-run` lists the
    hosted sessions still on the old host.
 
-Elsewhere: `cargo install senate senated`, then
-`senate setup service install --yes`.
+Elsewhere, once the release is published: `senate update`.

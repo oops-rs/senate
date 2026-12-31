@@ -115,6 +115,7 @@ pub mod parent;
 pub use senate_ipc::paths;
 pub mod person;
 pub mod preside;
+mod program;
 #[doc(hidden)]
 pub mod remote;
 pub mod review_mode;

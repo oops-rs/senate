@@ -1,47 +1,52 @@
-//! `senate update`: check for a newer Senate release and install it where
-//! this `senate` is. The work is [`crate::update`]'s; this is the command:
-//! its flags, what it prints, and the one question it asks. When the
-//! installed service runs its own copies in `<home>/bin`, those are updated
-//! too, so restarting the service runs the new `senated`. A `senate` Cargo
-//! installed (or `--cargo`) is updated with `cargo install`, the version
-//! read from the crates.io sparse index: no GitHub involved.
+//! `senate update`: bring this machine's Senate to the latest release, or
+//! to a named one, and leave nothing over to do by hand.
 //!
-//! Through the daemon (`senated`):
+//! 1. Find the release: GitHub's or a mirror's, or the version in the
+//!    crates.io sparse index for a `senate` Cargo installed (or `--cargo`).
+//! 2. Put its `senate` and `senated` where this `senate` is: from the
+//!    release archive, with `cargo install`, or with `brew upgrade`.
+//! 3. Start the new `senate` in this one's place ([`hand_over`]): the rest
+//!    is done by the version it is for.
+//! 4. Replace an official Senate.app that is not open.
+//! 5. Install the service again, which gives it its own copies of the
+//!    programs, and wait until its daemon answers.
+//! 6. With `--machines` or `--machine NAME`, ask the compute nodes.
 //!
-//! - `--status` shows the `[update]` policy in force and where an update
-//!   stands (`update_status`); read from the local files when the daemon is
-//!   not running.
-//! - `--confirm-policy` lets the person confirm a raised `[update]` policy
-//!   (`update_policy_confirm`: Touch ID on macOS).
-//! - `--restart` has the daemon run the one local update transaction and
-//!   restart once idle (`update_apply`); without a daemon that can, the
-//!   release is installed here and the service restarted.
-//! - `--machines` / `--machine NAME` update compute nodes through their
-//!   control plane, the control plane first.
+//! A step with nothing to do is skipped. So another run finishes an update
+//! that stopped half way, and brings back a daemon that is behind, does not
+//! answer, or cannot tell who asks it.
+//!
+//! `--status` shows the `[update]` policy in force and where the daemon's
+//! own update stands (`update_status`; read from the local files when no
+//! daemon runs). `--confirm-policy` lets the person confirm a raised policy
+//! (`update_policy_confirm`: Touch ID on macOS).
 
 use std::io::{IsTerminal as _, Write as _};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use anyhow::Context;
 use clap::Args;
+use semver::Version;
 use senate_core::Locale;
 use serde::Serialize;
 
-use super::{Paths, Request};
+use super::{Paths, Request, service};
 use crate::ipc::{self, ClientError, MachineInfo, MachinesReply};
+use crate::update::engine::{AppUpdate, SenateApp, UpdateLock};
 use crate::update::{
-    self, ClampReason, DownloadProgress, Plan, Progress, Source, Target, UpdateApplyReply,
-    UpdateConfig, UpdatePhase, UpdatePolicyStatus, UpdateStateRecord, UpdateStatusReply, Want,
-    newer_release,
+    self, AppManaged, ClampReason, DownloadProgress, Plan, Program, Progress, Source, Target,
+    UpdateApplyReply, UpdateConfig, UpdatePhase, UpdatePolicyStatus, UpdateStateRecord,
+    UpdateStatusReply, Want, newer_release,
 };
 
-/// How long `--restart` waits for the daemon to come back on the new
-/// version before reporting what it still waits for.
-const RESTART_WAIT: Duration = Duration::from_secs(15);
-/// How long `--machines` waits for the control plane itself to come back
-/// on the new version before asking its nodes.
-const CONTROL_PLANE_WAIT: Duration = Duration::from_secs(30);
+/// How long the daemon that answers has to say it runs the new version. The
+/// service manager has seen the old one off by then, so it says so at once,
+/// or is not the service's.
+const RESTART_WAIT: Duration = Duration::from_secs(5);
+/// How long `--machines` waits for the nodes to be connected again after
+/// the control plane restarted.
+const RECONNECT_WAIT: Duration = Duration::from_secs(20);
 /// How long `--machines` watches the nodes after asking them.
 const FLEET_WAIT: Duration = Duration::from_secs(15);
 /// The first release whose daemon takes an update from its control plane:
@@ -50,24 +55,24 @@ const FIRST_REMOTE_UPDATE: &str = "0.38.0";
 
 #[derive(Args)]
 pub(super) struct Update {
-    /// Only say whether a newer release exists; download and change nothing.
+    /// Only say whether there is something to update; change nothing.
     #[arg(long, conflicts_with = "dry_run")]
     check: bool,
     /// Install this release instead of the latest, e.g. 0.18.0 or v0.18.0
     /// (older ones too).
     #[arg(long, value_name = "VERSION")]
     version: Option<String>,
-    /// Install even when this version is already the one installed.
+    /// Install and restart even when this version already runs.
     #[arg(long)]
     force: bool,
     /// Print the platform, versions, download URLs and install directory,
     /// and stop before downloading anything.
     #[arg(long)]
     dry_run: bool,
-    /// Do not ask before installing.
+    /// Do not ask before --confirm-policy confirms. An update asks nothing.
     #[arg(long, short)]
     yes: bool,
-    /// Print the result as JSON (installing with --json needs --yes).
+    /// Print the result as JSON.
     #[arg(long)]
     json: bool,
     /// Update with `cargo install --locked senate senated`, the version read
@@ -96,21 +101,26 @@ pub(super) struct Update {
         ]
     )]
     confirm_policy: bool,
-    /// Have senated install the release (its copies, this command,
-    /// Senate.app) and restart once idle; without one that can, install
-    /// here and restart the service.
-    #[arg(long, conflicts_with_all = ["check", "dry_run"])]
+    /// Every update restarts the service now; kept for those who type it.
+    #[arg(long, hide = true, conflicts_with_all = ["check", "dry_run"])]
     restart: bool,
-    /// Also update every online compute node, the control plane first.
-    #[arg(long, conflicts_with_all = ["check", "dry_run", "cargo", "force", "machine"])]
+    /// Then update every compute node that allows it.
+    #[arg(long, conflicts_with_all = ["check", "dry_run", "machine"])]
     machines: bool,
-    /// Update this compute node (repeatable), the control plane first.
+    /// Then update this compute node (repeatable).
+    #[arg(long, value_name = "NAME", conflicts_with_all = ["check", "dry_run"])]
+    machine: Vec<String>,
+    /// The version whose `senate update` installed this one and started it
+    /// to do the rest ([`hand_over`]): every later version has to take it.
     #[arg(
         long,
-        value_name = "NAME",
-        conflicts_with_all = ["check", "dry_run", "cargo", "force"]
+        hide = true,
+        value_name = "VERSION",
+        conflicts_with_all = [
+            "check", "dry_run", "version", "force", "cargo", "status", "confirm_policy",
+        ]
     )]
-    machine: Vec<String>,
+    after: Option<String>,
 }
 
 impl Update {
@@ -120,22 +130,58 @@ impl Update {
     }
 }
 
-/// What `--json` prints: the plan, and what became of it.
+/// What `--check --json` and `--dry-run --json` print.
 #[derive(Serialize)]
 struct Report<'a> {
-    /// `update_available`, `up_to_date`, `dry_run`, `installed`.
+    /// `update_available`, `up_to_date`, `dry_run`.
     status: &'static str,
     #[serde(flatten)]
     plan: &'a Plan,
+    /// This home has a service, which an update restarts.
+    service: bool,
+    /// The version its daemon runs; absent when none answers.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    running: Option<&'a str>,
+}
+
+/// What `--json` prints once an update is through.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+struct Outcome {
+    /// `installed`: something was changed. `up_to_date`: nothing had to be.
+    status: &'static str,
+    /// The version of `senate` before, and now.
+    current_version: String,
+    target_version: String,
+    /// The programs that were replaced.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     installed: Vec<PathBuf>,
-    /// Why the service's own copies (`service_dir`) are still old.
+    service: Service,
     #[serde(skip_serializing_if = "Option::is_none")]
-    service_warning: Option<String>,
-    /// Senate.app manages this `senate`: Senate.app, or `senate update
-    /// --restart` through its daemon, updates it.
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
-    app_managed: bool,
+    app: Option<AppUpdate>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    notes: Vec<String>,
+}
+
+/// What became of the service.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum Service {
+    /// This home has none.
+    None,
+    /// Its daemon ran the version already.
+    UpToDate,
+    /// It was installed again, and its daemon runs the version.
+    Restarted,
+    /// Its daemon is newer than this `senate`, and was left alone.
+    Newer,
+}
+
+/// A `senate` and the `senated` that goes with it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Programs {
+    senate: PathBuf,
+    senated: PathBuf,
+    version: String,
 }
 
 pub(super) fn run(args: Update, locale: Locale) -> anyhow::Result<()> {
@@ -146,19 +192,180 @@ pub(super) fn run(args: Update, locale: Locale) -> anyhow::Result<()> {
         return run_confirm_policy(args.yes, args.json, locale);
     }
     let exe = std::env::current_exe().context("locating this binary")?;
-    // Senate.app's own binaries (a link to them included) are updated by
-    // updating the app, or by the daemon's one update transaction
-    // (`--restart`, `--machines`): never by this command's installer. A
-    // check, a dry run or a status changes nothing, so they still run.
-    let home = super::Paths::from_env()
-        .ok()
-        .map(|paths| paths.home().to_path_buf());
-    let app_managed =
-        update::app_managed(&exe.canonicalize().unwrap_or(exe.clone()), home.as_deref());
-    if app_managed && !(args.check || args.dry_run || args.restart || args.fleet()) {
-        anyhow::bail!("{}", update::app_managed_message(locale));
+    let exe = exe.canonicalize().unwrap_or(exe);
+    let paths = Paths::from_env().ok();
+    let home = paths.as_ref().map(Paths::home);
+    let rt = super::runtime(false)?;
+    let this = env!("CARGO_PKG_VERSION");
+    let looking = args.check || args.dry_run;
+    let refusal = update::app_managed(&exe, home).and_then(|how| app_managed(how, locale));
+    if let Some(refusal) = refusal.as_ref().filter(|_| !looking) {
+        anyhow::bail!("{refusal}");
     }
-    let current = semver::Version::parse(env!("CARGO_PKG_VERSION"))?;
+    if !looking {
+        super::require_host_operator()?;
+    }
+    // An unknown name, or the wrong machine, is refused before anything is
+    // changed. A daemon that cannot answer yet is asked again after.
+    let nodes = match paths.as_ref().filter(|_| args.fleet()) {
+        Some(paths) => match rt.block_on(machines(paths)) {
+            Some(reply) => Some(Fleet::of(reply, &args, locale)?),
+            None => None,
+        },
+        None => None,
+    };
+    let rest = |programs: Programs, from: Option<&str>, installed: Vec<PathBuf>| {
+        finish(&Rest {
+            args: &args,
+            rt: &rt,
+            paths: paths.as_ref(),
+            programs,
+            from,
+            installed,
+            nodes: nodes.as_ref(),
+            locale,
+        })
+    };
+    if let Some(from) = args.after.as_deref() {
+        let programs = Programs::of(&exe, this, locale)?;
+        let installed = vec![programs.senate.clone(), programs.senated.clone()];
+        return rest(programs, Some(from), installed);
+    }
+
+    let (plan, target) = find(&args, &exe, &rt, locale)?;
+    let named = args.version.is_some();
+    if looking {
+        let service =
+            super::service_spec().is_ok_and(|(spec, _)| service::installed_here(&spec).is_some());
+        let running = paths.as_ref().and_then(|paths| rt.block_on(running(paths)));
+        let report = |status| {
+            super::print_json(&Report {
+                status,
+                plan: &plan,
+                service,
+                running: running.as_deref(),
+            })
+        };
+        if args.dry_run {
+            if args.json {
+                return report("dry_run");
+            }
+            print!("{}", render_dry_run(&plan, service, locale));
+        } else {
+            if args.json {
+                return report(if plan.update_available {
+                    "update_available"
+                } else {
+                    "up_to_date"
+                });
+            }
+            print!("{}", render_check(&plan, named, running.as_deref(), locale));
+        }
+        if let Some(refusal) = refusal {
+            println!("{refusal}");
+        }
+        return Ok(());
+    }
+
+    // Both programs or neither: a `senated` that is missing or was left at
+    // another version is put right with the `senate` that is here.
+    let half =
+        !plan.homebrew && plan.target_version == this && Programs::of(&exe, this, locale).is_err();
+    if !(plan.will_install || half) {
+        if !args.json {
+            println!("{}", up_to_date(&plan, named, locale));
+        }
+        return rest(Programs::of(&exe, this, locale)?, None, Vec::new());
+    }
+    let lock = lock(home)?;
+    let new = install(&args, &plan, target, &rt, locale)?;
+    drop(lock);
+    if new.version == this && !(args.force || half) {
+        // Homebrew's formula follows a release by a little.
+        println_unless(
+            args.json,
+            &locale.pick(
+                format!("Homebrew 还没有 {}，仍是 v{this}；请稍后再试。", plan.tag),
+                format!(
+                    "Homebrew does not have {} yet, only v{this}: try again later.",
+                    plan.tag
+                ),
+            ),
+        );
+        return rest(new, None, Vec::new());
+    }
+    println_unless(args.json, &updated(this, &new, locale));
+    #[cfg(unix)]
+    if newer(&new.version, this) {
+        let error = hand_over(&new.senate, &args, this);
+        eprintln!(
+            "senate update: {}",
+            locale.pick(
+                format!(
+                    "无法启动 {}（{error}）；由旧版本继续。",
+                    new.senate.display()
+                ),
+                format!(
+                    "could not start {} ({error}); the old version goes on.",
+                    new.senate.display()
+                ),
+            )
+        );
+    }
+    let installed = vec![new.senate.clone(), new.senated.clone()];
+    rest(new, Some(this), installed)
+}
+
+/// The daemon's own update and this one do not write at the same time.
+/// Dropped before a daemon starts, which takes it to settle its record.
+fn lock(home: Option<&Path>) -> anyhow::Result<Option<UpdateLock>> {
+    let home = home.filter(|home| home.is_dir());
+    home.map(UpdateLock::acquire).transpose()
+}
+
+fn println_unless(json: bool, line: &str) {
+    if !json {
+        println!("{line}");
+    }
+}
+
+/// Why `senate update` does not touch a `senate` Senate.app manages; `None`
+/// for the copy the app installed, which it may replace.
+fn app_managed(how: AppManaged, locale: Locale) -> Option<String> {
+    match how {
+        AppManaged::Copy => None,
+        AppManaged::Bundle => Some(
+            locale
+                .pick(
+                    "这个 senate 在 Senate.app 里面：请在 Senate.app 的菜单中选择“检查更新…”。",
+                    "This senate is inside Senate.app: use Check for Updates… in the menu of Senate.app.",
+                )
+                .to_owned(),
+        ),
+        AppManaged::Home => {
+            let own = dirs::home_dir().map(|home| {
+                home.join("Library/Application Support/ai.elata.senate.macos/bin/senate")
+            });
+            let own = own.filter(|own| own.is_file()).map_or_else(
+                || "senate".to_owned(),
+                |own| crate::install::shell_quote(&own.to_string_lossy()),
+            );
+            Some(locale.pick(
+                format!("这个 Senate 由 Senate.app 安装，用的是它自己的 senate。请运行 {own} update，或在 Senate.app 的菜单中选择“检查更新…”。"),
+                format!("Senate.app set up this Senate and runs its own senate. Run {own} update, or use Check for Updates… in the menu of Senate.app."),
+            ))
+        }
+    }
+}
+
+/// The release to install for the `senate` at `exe`, and how.
+fn find(
+    args: &Update,
+    exe: &Path,
+    rt: &tokio::runtime::Runtime,
+    locale: Locale,
+) -> anyhow::Result<(Plan, Target)> {
+    let current = Version::parse(env!("CARGO_PKG_VERSION"))?;
     let want = Want {
         version: args.version.clone(),
         force: args.force,
@@ -169,213 +376,557 @@ pub(super) fn run(args: Update, locale: Locale) -> anyhow::Result<()> {
     let source = Source::from_env();
     let cargo_bin = update::cargo_bin_dir();
     let use_cargo = args.cargo
-        || (source.download_base.is_none() && update::cargo_managed(&exe, cargo_bin.as_deref()));
-    // Cargo builds for this machine, prebuilt release or not.
-    let target = if use_cargo {
-        Target::current(locale).unwrap_or(Target::HOST)
-    } else {
-        Target::current(locale)?
-    };
-    let rt = super::runtime(false)?;
-    let mut plan = if use_cargo {
-        rt.block_on(update::plan_cargo(
-            &source,
-            &want,
-            &current,
-            &exe,
-            cargo_bin.as_deref(),
-            locale,
-        ))?
-    } else {
-        rt.block_on(update::plan(
-            &source,
-            target,
-            &want,
-            &current,
-            &exe,
-            cellar.as_deref(),
-            locale,
-        ))?
-    };
-    let service_installed = super::service_spec()
-        .map(|(spec, _)| spec.file().exists())
-        .unwrap_or(false);
-    // Only looked at here; written only after the install below.
-    plan.service_dir = home.as_deref().and_then(|home| {
-        update::service_copies_dir(&plan.install_dir, home, service_installed, target)
-    });
-    let plan = plan;
-
-    let report = |status, installed, service_warning| {
-        super::print_json(&Report {
-            status,
-            plan: &plan,
-            installed,
-            service_warning,
-            app_managed,
-        })
-    };
-
-    if args.fleet() {
-        return run_fleet(&args, &plan, &rt, locale);
+        || (source.download_base.is_none() && update::cargo_managed(exe, cargo_bin.as_deref()));
+    if use_cargo {
+        // Cargo builds for this machine, prebuilt release or not.
+        let target = Target::current(locale).unwrap_or(Target::HOST);
+        let plan = update::plan_cargo(&source, &want, &current, exe, cargo_bin.as_deref(), locale);
+        return Ok((rt.block_on(plan)?, target));
     }
-    if args.check {
-        let status = if plan.update_available {
-            "update_available"
-        } else {
-            "up_to_date"
-        };
-        if args.json {
-            return report(status, Vec::new(), None);
-        }
-        print!("{}", render_check(&plan, args.version.is_some(), locale));
-        if app_managed && plan.update_available {
-            println!("{}", app_managed_hint(locale));
-        }
-        return Ok(());
-    }
-    if args.dry_run {
-        if args.json {
-            return report("dry_run", Vec::new(), None);
-        }
-        print!("{}", render_dry_run(&plan, locale));
-        if app_managed {
-            println!("{}", app_managed_hint(locale));
-        }
-        return Ok(());
-    }
-    if args.restart {
-        let local = Local {
-            plan: &plan,
-            target,
-            rt: &rt,
-            exe: &exe,
-            app_managed,
-            service_installed,
-        };
-        return run_restart(&args, use_cargo, &local, locale);
-    }
-    if !plan.will_install {
-        if args.json {
-            return report("up_to_date", Vec::new(), None);
-        }
-        println!("{}", up_to_date(&plan, args.version.is_some(), locale));
-        return Ok(());
-    }
-    if plan.homebrew {
-        anyhow::bail!("{}", brew(&plan, locale));
-    }
-    if !ask(
-        &confirm_question(&plan, locale),
-        args.yes,
-        args.json,
+    let target = Target::current(locale)?;
+    let plan = update::plan(
+        &source,
+        target,
+        &want,
+        &current,
+        exe,
+        cellar.as_deref(),
         locale,
-    )? {
-        println!("{}", locale.pick("没有更新。", "Nothing updated."));
-        return Ok(());
+    );
+    Ok((rt.block_on(plan)?, target))
+}
+
+// ---------------------------------------------------------------------------
+// The programs.
+
+/// `a` is a newer version than `b`, prereleases included.
+fn newer(a: &str, b: &str) -> bool {
+    let parse = |v: &str| Version::parse(v.trim_start_matches('v')).ok();
+    matches!((parse(a), parse(b)), (Some(a), Some(b)) if a > b)
+}
+
+/// What `program` says its version is.
+fn version_of(program: &Path) -> Option<String> {
+    service::program_version(program).map(|v| v.trim_start_matches('v').to_owned())
+}
+
+impl Programs {
+    /// The `senate` at `exe`, which is `version`, with the `senated` beside
+    /// it (or on `PATH`), which must be too.
+    fn of(exe: &Path, version: &str, locale: Locale) -> anyhow::Result<Self> {
+        let senated = service::locate_senated(exe, std::env::var_os("PATH").as_deref())
+            .with_context(|| {
+                locale.pick(
+                    format!("{} 旁边没有 senated", exe.display()),
+                    format!("there is no senated beside {}", exe.display()),
+                )
+            })?;
+        let programs = Self {
+            senate: exe.to_owned(),
+            senated,
+            version: version.to_owned(),
+        };
+        is_version(&programs.senated, version, locale)?;
+        Ok(programs)
     }
 
-    let done = install_here(&plan, target, &rt, &exe, args.json, locale)?;
-    if args.json {
-        return report("installed", done.installed, done.warning);
+    /// The programs an update just put in `dir`.
+    fn installed_in(dir: &Path, target: Target, locale: Locale) -> anyhow::Result<Self> {
+        let senate = dir.join(target.exe("senate"));
+        let version = version_of(&senate).with_context(|| {
+            locale.pick(
+                format!("{} 无法运行", senate.display()),
+                format!("{} does not run", senate.display()),
+            )
+        })?;
+        let senated = dir.join(target.exe("senated"));
+        is_version(&senated, &version, locale)?;
+        Ok(Self {
+            senate,
+            senated,
+            version,
+        })
     }
-    print_installed(&plan, &done, service_installed, locale);
+}
+
+/// `program` runs on this machine and is `version`.
+fn is_version(program: &Path, version: &str, locale: Locale) -> anyhow::Result<()> {
+    let found = version_of(program);
+    anyhow::ensure!(
+        found.as_deref() == Some(version),
+        "{}",
+        match found {
+            Some(found) => locale.pick(
+                format!("{} 是 v{found}，不是 v{version}", program.display()),
+                format!("{} is v{found}, not v{version}", program.display()),
+            ),
+            None => locale.pick(
+                format!("{} 无法在这台机器上运行", program.display()),
+                format!("{} does not run on this machine", program.display()),
+            ),
+        }
+    );
     Ok(())
 }
 
-/// What [`install_here`] did.
-struct Installed {
-    installed: Vec<PathBuf>,
-    /// Why the service's copies or pin are not what they should be.
-    warning: Option<String>,
-    service: update::ServiceSync,
-}
-
-/// Install `plan` beside this `senate` (and the service's copies): the
-/// command's own installer, as `senate update` always did.
-fn install_here(
+/// Install the plan's programs where this `senate` is.
+fn install(
+    args: &Update,
     plan: &Plan,
     target: Target,
     rt: &tokio::runtime::Runtime,
-    exe: &std::path::Path,
-    json: bool,
     locale: Locale,
-) -> anyhow::Result<Installed> {
-    super::require_host_operator()?;
-    if let Some(dir) = exe.parent() {
-        update::remove_aside(dir, target);
+) -> anyhow::Result<Programs> {
+    if plan.homebrew {
+        return install_brew(args, plan, target, locale);
     }
-    let mut installed = if plan.cargo.is_some() {
-        if !json {
-            eprintln!(
-                "senate update: {}",
-                plan.cargo
-                    .as_ref()
-                    .map(|cargo| cargo.command.join(" "))
-                    .unwrap_or_default()
-            );
-        }
-        update::install_cargo(plan, target, locale)?
-    } else {
-        let mut reporter = DownloadReporter::new(!json && std::io::stderr().is_terminal());
-        let result = rt.block_on(update::install_with_progress(
-            plan,
-            target,
-            locale,
-            &mut |event| reporter.handle(event),
-        ));
-        reporter.finish_line();
-        result?
-    };
-    let service = update::sync_service_copies(plan, target, &installed);
-    installed.extend_from_slice(service.paths());
-    let warning = [
-        service.warning(locale),
-        update::refresh_service_pin(&service, locale),
-    ]
-    .into_iter()
-    .flatten()
-    .reduce(|a, b| format!("{a}\n{b}"));
-    Ok(Installed {
-        installed,
-        warning,
-        service,
+    update::remove_aside(&plan.install_dir, target);
+    if let Some(cargo) = &plan.cargo {
+        eprintln!("senate update: {}", cargo.command.join(" "));
+        update::install_cargo(plan, target, locale)?;
+        let new = Programs::installed_in(&plan.install_dir, target, locale)?;
+        is_version(&new.senate, &plan.target_version, locale)?;
+        return Ok(new);
+    }
+    let mut reporter = DownloadReporter::new(!args.json);
+    let check = |files: &[Program]| check_programs(files, &plan.target_version, locale);
+    let result = rt.block_on(update::install(
+        plan,
+        target,
+        locale,
+        &check,
+        &mut |event| reporter.handle(event),
+    ));
+    reporter.finish_line();
+    result.context(locale.pick("没有改动任何程序", "nothing installed was changed"))?;
+    Ok(Programs {
+        senate: plan.install_dir.join(target.exe("senate")),
+        senated: plan.install_dir.join(target.exe("senated")),
+        version: plan.target_version.clone(),
     })
 }
 
-fn print_installed(plan: &Plan, done: &Installed, service_installed: bool, locale: Locale) {
-    if let Some(warning) = &done.warning {
-        eprintln!("senate update: {warning}");
+/// The downloaded programs are the release's, and run on this machine.
+/// An official install on macOS takes only ones with Senate's Developer ID.
+fn check_programs(files: &[Program], version: &str, locale: Locale) -> anyhow::Result<()> {
+    for (path, name) in files {
+        // The Windows launcher says nothing.
+        let Some(_identifier) = update::engine::release_identifier(name) else {
+            continue;
+        };
+        #[cfg(target_os = "macos")]
+        {
+            use crate::app_confirmation::macos;
+            if macos::running_developer_id() {
+                macos::verify_developer_id(path, _identifier)?;
+            }
+        }
+        is_version(path, version, locale)?;
     }
-    println!(
+    Ok(())
+}
+
+/// Have Homebrew update its own `senate`. What it has then can be older
+/// than the release: its formula follows a little later.
+fn install_brew(
+    args: &Update,
+    plan: &Plan,
+    target: Target,
+    locale: Locale,
+) -> anyhow::Result<Programs> {
+    anyhow::ensure!(
+        args.version.is_none(),
         "{}",
         locale.pick(
-            format!(
-                "已把 senate 和 senated 从 v{} 更新到 {}（{}）。",
-                plan.current_version,
-                plan.tag,
-                plan.install_dir.display()
-            ),
-            format!(
-                "Updated senate and senated from v{} to {} in {}.",
-                plan.current_version,
-                plan.tag,
-                plan.install_dir.display()
-            ),
+            "这个 senate 由 Homebrew 安装，它只提供当前版本，不能用 --version 指定。",
+            "Homebrew installed this senate, and has only its current version: --version cannot choose another.",
         )
     );
-    let app_installed =
-        cfg!(target_os = "macos") && std::path::Path::new("/Applications/Senate.app").is_dir();
-    print!(
-        "{}",
-        update::next_steps(
-            plan,
-            service_installed,
-            &done.service,
-            app_installed,
+    // <prefix>/Cellar/senate/<version>/bin
+    let prefix = plan
+        .install_dir
+        .ancestors()
+        .nth(4)
+        .with_context(|| format!("{} is in no Cellar", plan.install_dir.display()))?;
+    let brew = Some(prefix.join("bin/brew"))
+        .filter(|brew| brew.is_file())
+        .unwrap_or_else(|| "brew".into());
+    let verb = if args.force { "reinstall" } else { "upgrade" };
+    for step in [&["update"][..], &[verb, "senate"]] {
+        let command = format!("brew {}", step.join(" "));
+        eprintln!("senate update: {command}");
+        let status = std::process::Command::new(&brew)
+            .args(step)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::io::stderr())
+            .status()
+            .with_context(|| format!("running {}", brew.display()))?;
+        anyhow::ensure!(
+            status.success(),
+            "{}",
+            locale.pick(
+                format!("{command} 失败（{status}）"),
+                format!("{command} failed ({status})"),
+            )
+        );
+    }
+    Programs::installed_in(&prefix.join("opt/senate/bin"), target, locale)
+}
+
+fn updated(from: &str, new: &Programs, locale: Locale) -> String {
+    let dir = new.senate.parent().unwrap_or(&new.senate).display();
+    if new.version == from {
+        return locale.pick(
+            format!("已重新安装 senate 和 senated v{from}（{dir}）。"),
+            format!("Installed senate and senated v{from} again in {dir}."),
+        );
+    }
+    locale.pick(
+        format!(
+            "已把 senate 和 senated 从 v{from} 更新到 v{}（{dir}）。",
+            new.version
+        ),
+        format!(
+            "Updated senate and senated from v{from} to v{} in {dir}.",
+            new.version
+        ),
+    )
+}
+
+/// The command line that has the `senate` just installed do the rest.
+#[cfg(any(unix, test))]
+fn hand_over_args(args: &Update, from: &str) -> Vec<String> {
+    let mut out = vec!["update".to_owned(), "--after".into(), from.to_owned()];
+    if args.json {
+        out.push("--json".into());
+    }
+    if args.machines {
+        out.push("--machines".into());
+    }
+    for name in &args.machine {
+        out.extend(["--machine".into(), name.clone()]);
+    }
+    out
+}
+
+/// Go on as the `senate` just installed, in this very process: the person
+/// who typed the command stays its parent, as the checks of who asks
+/// require. The new version writes its own service file and knows its own
+/// daemon. Comes back only when it could not be started. (Windows has no
+/// such call, so there this version does the rest.)
+#[cfg(unix)]
+fn hand_over(senate: &Path, args: &Update, from: &str) -> std::io::Error {
+    use std::os::unix::process::CommandExt as _;
+    let _ = std::io::stdout().flush();
+    std::process::Command::new(senate)
+        .args(hand_over_args(args, from))
+        .exec()
+}
+
+// ---------------------------------------------------------------------------
+// The rest: Senate.app, the service, the compute nodes.
+
+struct Rest<'a> {
+    args: &'a Update,
+    rt: &'a tokio::runtime::Runtime,
+    paths: Option<&'a Paths>,
+    programs: Programs,
+    /// The version before, when `programs` were just installed.
+    from: Option<&'a str>,
+    installed: Vec<PathBuf>,
+    /// The compute nodes to ask, as they were before.
+    nodes: Option<&'a Fleet>,
+    locale: Locale,
+}
+
+fn finish(rest: &Rest) -> anyhow::Result<()> {
+    let Rest {
+        args,
+        rt,
+        paths,
+        programs,
+        locale,
+        ..
+    } = rest;
+    let version = programs.version.as_str();
+    let mut notes = Vec::new();
+    let mut say = |line: String| {
+        println_unless(args.json, &line);
+        notes.push(line);
+    };
+    let mut service = Service::None;
+    let mut app = None;
+    if let Some(paths) = paths {
+        // Before the restart: the tunnels take a moment to come back.
+        let before = (!args.fleet()).then(|| rt.block_on(machines(paths)));
+        app = update_app(rest, paths, &mut say);
+        service = update_service(rest, paths, &mut say)?;
+        if let Some(line) = before
+            .flatten()
+            .and_then(|before| nodes_behind(&before, version, *locale))
+        {
+            say(line);
+        }
+    }
+    // Senate.app replaces its copy only with a newer one.
+    if let Some(dir) = programs.senate.parent() {
+        let marker = dir.join(update::APP_MANAGED_MARKER);
+        if marker.is_file() {
+            std::fs::write(&marker, format!("{version}\n"))
+                .with_context(|| format!("writing {}", marker.display()))?;
+        }
+    }
+    let from = rest.from.unwrap_or(version);
+    if args.fleet() {
+        let paths = paths.context("no Senate home")?;
+        return run_fleet(rest, paths, service, notes);
+    }
+    if args.json {
+        let changed = !rest.installed.is_empty()
+            || service == Service::Restarted
+            || app == Some(AppUpdate::Updated);
+        return super::print_json(&Outcome {
+            status: if changed { "installed" } else { "up_to_date" },
+            current_version: from.to_owned(),
+            target_version: version.to_owned(),
+            installed: rest.installed.clone(),
+            service,
+            app,
+            notes,
+        });
+    }
+    Ok(())
+}
+
+/// Bring an official Senate.app along with an official install. One that
+/// cannot be replaced now does not hold up the rest.
+fn update_app(rest: &Rest, paths: &Paths, say: &mut dyn FnMut(String)) -> Option<AppUpdate> {
+    let Rest { rt, locale, .. } = rest;
+    let version = rest.programs.version.as_str();
+    #[cfg(target_os = "macos")]
+    let installed = {
+        use crate::app_confirmation::macos;
+        macos::running_developer_id()
+            .then(|| macos::installed_app(paths.home()))
+            .flatten()
+    };
+    #[cfg(not(target_os = "macos"))]
+    let installed: Option<PathBuf> = None;
+    let app = SenateApp {
+        home: paths.home(),
+        path: installed.as_deref()?,
+        locale: *locale,
+    };
+    let source = Source::from_env();
+    let mut reporter = DownloadReporter::new(!rest.args.json);
+    let result = (|| {
+        let _lock = lock(Some(paths.home()))?;
+        let version = Version::parse(version)?;
+        rt.block_on(app.update(&version, &source, &mut |event| reporter.handle(event)))
+    })();
+    reporter.finish_line();
+    match result {
+        Ok(became) => {
+            if let Some(line) = app_text(became, version, &source, *locale) {
+                say(line);
+            }
+            Some(became)
+        }
+        Err(error) => {
+            say(locale.pick(
+                format!("Senate.app 没有更新（{error:#}）；请在它的菜单中选择“检查更新…”。"),
+                format!(
+                    "Senate.app was not updated ({error:#}): use Check for Updates… in its menu."
+                ),
+            ));
+            None
+        }
+    }
+}
+
+fn app_text(became: AppUpdate, version: &str, source: &Source, locale: Locale) -> Option<String> {
+    match became {
+        AppUpdate::None | AppUpdate::Current => None,
+        AppUpdate::Updated => Some(locale.pick(
+            format!("Senate.app 也已更新到 v{version}。"),
+            format!("Senate.app was updated to v{version} too."),
+        )),
+        AppUpdate::Open => Some(
             locale
+                .pick(
+                    "Senate.app 正在运行，没有更新它；请在它的菜单中选择“检查更新…”。",
+                    "Senate.app is open and was not updated: use Check for Updates… in its menu.",
+                )
+                .to_owned(),
+        ),
+        AppUpdate::NotWritable => {
+            let page = source.release_page(&format!("v{version}"));
+            Some(locale.pick(
+                format!("没有权限替换 Senate.app；新版本在 {page}。"),
+                format!("You cannot replace Senate.app here; its new version is on {page}."),
+            ))
+        }
+    }
+}
+
+/// What is to be done about the daemon.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Daemon {
+    /// Nothing: it runs the version, or none runs and there is no service.
+    Fine,
+    /// Install the service again: its daemon runs another version, or none
+    /// answers.
+    Install,
+    /// A person started it, and has to start the new one.
+    ByHand,
+    /// It is newer than this `senate`, whose person chose no version.
+    Newer,
+}
+
+/// `running`: the version the daemon says. `chosen`: `version` was just
+/// installed, so the daemon goes there from a newer one too. `force`: start
+/// it again even when it is there.
+fn daemon_needs(
+    service: bool,
+    running: Option<&str>,
+    version: &str,
+    chosen: bool,
+    force: bool,
+) -> Daemon {
+    match running {
+        Some(at) if at == version && !(force && service) => Daemon::Fine,
+        Some(at) if !chosen && newer(at, version) => Daemon::Newer,
+        Some(_) if !service => Daemon::ByHand,
+        None if !service => Daemon::Fine,
+        _ => Daemon::Install,
+    }
+}
+
+/// Bring this home's daemon to the version of the programs.
+fn update_service(
+    rest: &Rest,
+    paths: &Paths,
+    say: &mut dyn FnMut(String),
+) -> anyhow::Result<Service> {
+    let Rest {
+        rt,
+        programs,
+        locale,
+        ..
+    } = rest;
+    let locale = *locale;
+    let version = programs.version.as_str();
+    // Where Senate knows no service manager there is no service either.
+    let service = super::service_spec()
+        .ok()
+        .and_then(|(spec, _)| Some((service::installed_here(&spec)?, spec)));
+    let before = rt.block_on(running(paths));
+    let chosen = rest.from.is_some() || rest.args.force;
+    let mut mute = false;
+    match daemon_needs(
+        service.is_some(),
+        before.as_deref(),
+        version,
+        chosen,
+        rest.args.force,
+    ) {
+        Daemon::Install => {}
+        Daemon::Fine if service.is_none() => return Ok(Service::None),
+        Daemon::Fine => {
+            mute = rt
+                .block_on(ipc::caller_proofs_down(&paths.socket()))
+                .is_some();
+            if !mute {
+                return Ok(Service::UpToDate);
+            }
+        }
+        Daemon::Newer => {
+            let before = before.unwrap_or_default();
+            say(locale.pick(
+                format!("senated 运行的是更新的 v{before}，没有改动它。"),
+                format!("senated runs v{before}, which is newer, and was left alone."),
+            ));
+            return Ok(Service::Newer);
+        }
+        Daemon::ByHand => {
+            let before = before.unwrap_or_default();
+            say(locale.pick(
+                format!("senated 是手动启动的，仍在运行 v{before}：请重新启动它；或运行 senate setup service install --yes，以后由服务运行它。"),
+                format!("senated was started by hand and still runs v{before}: start it again, or have a service run it from now on with senate setup service install --yes."),
+            ));
+            return Ok(Service::None);
+        }
+    }
+    let Some((contents, spec)) = service else {
+        return Ok(Service::None);
+    };
+    // The PATH of the shell that installed it, not of this one (over SSH,
+    // say): the daemon finds the coding agents and git with it.
+    let spec = service::Spec {
+        path: service::path_in_file(spec.platform, &contents).or(spec.path.clone()),
+        ..spec
+    };
+    let plan = service::plan_install(&spec, &programs.senated);
+    let restarted = super::install_service(
+        &spec,
+        &plan,
+        &programs.senated,
+        None,
+        locale.pick("服务已重新安装。", "The service was installed again."),
+        locale,
+    )
+    .and_then(|()| {
+        // A senated someone started by hand can still hold the home.
+        let (there, now) = rt.block_on(wait_for_version(paths, version, RESTART_WAIT));
+        anyhow::ensure!(
+            there,
+            "{}",
+            match now {
+                Some(now) => locale.pick(
+                    format!("回应的仍是 v{now}：可能有一个手动启动的 senated 占着这个目录，请先停止它"),
+                    format!("v{now} still answers: a senated started by hand may hold this home, so stop that one first"),
+                ),
+                None => locale.pick("senated 没有回应".to_owned(), "senated does not answer".to_owned()),
+            }
+        );
+        Ok(())
+    });
+    restarted.with_context(|| {
+        let back = rest.from.filter(|from| *from != version);
+        let back = back.map(|from| {
+            locale.pick(
+                format!("，或用 senate update --version {from} 回到旧版本"),
+                format!(", or go back with senate update --version {from}"),
+            )
+        });
+        let back = back.unwrap_or_default();
+        locale.pick(
+            format!("senate 已是 v{version}，但没能让服务运行它。再运行一次 senate update 重试{back}"),
+            format!("senate is v{version} now, but its service does not run it. Run senate update again to retry{back}"),
         )
-    );
+    })?;
+    say(match before {
+        Some(before) if before != version => locale.pick(
+            format!("senated 已从 v{before} 重启到 v{version}。"),
+            format!("senated restarted from v{before} to v{version}."),
+        ),
+        Some(_) if mute => locale.pick(
+            format!("senated v{version} 无法确认请求来自谁，已重新启动。"),
+            format!("senated v{version} could not tell who asks it, so it was started again."),
+        ),
+        Some(_) => locale.pick(
+            format!("senated v{version} 已重新启动。"),
+            format!("senated v{version} was started again."),
+        ),
+        None => locale.pick(
+            format!("senated 没有运行，已启动 v{version}。"),
+            format!("senated did not run; v{version} was started."),
+        ),
+    });
+    for line in super::service_notes(&spec, &plan, true, locale)? {
+        say(line);
+    }
+    Ok(Service::Restarted)
 }
 
 /// Ask `question` on the terminal: `true` for yes. `--yes` answers it;
@@ -397,14 +948,6 @@ fn ask(question: &str, yes: bool, json: bool, locale: Locale) -> anyhow::Result<
     let mut answer = String::new();
     std::io::stdin().read_line(&mut answer)?;
     Ok(matches!(answer.trim(), "y" | "Y" | "yes"))
-}
-
-/// What `--check` adds for a `senate` Senate.app manages.
-fn app_managed_hint(locale: Locale) -> &'static str {
-    locale.pick(
-        "这个 senate 由 Senate.app 管理：更新 Senate.app，或运行 senate update --restart 让 senated 更新整套安装。",
-        "Senate.app manages this senate: update Senate.app, or run senate update --restart to have senated update the whole install.",
-    )
 }
 
 // ---------------------------------------------------------------------------
@@ -430,8 +973,7 @@ fn offline(error: &ClientError) -> bool {
 }
 
 /// The daemon answered, but does not serve `op` (`update_status`,
-/// `update_apply`): an older `senated`, or one that cannot apply updates
-/// yet.
+/// `update_apply`): an older `senated`, or one built without the updater.
 fn unsupported(error: &ClientError, op: &str) -> bool {
     match error {
         ClientError::Remote(error) => {
@@ -448,16 +990,16 @@ fn daemon_needed(error: ClientError, op: &str, locale: Locale) -> anyhow::Error 
         anyhow::anyhow!(
             "{}",
             locale.pick(
-                "senated 没有运行：这一步由它完成。请先启动它（senate setup service restart）。",
-                "senated is not running, and this goes through it. Start it first (senate setup service restart).",
+                "senated 没有运行：这一步由它完成。请先运行 senate update 启动它。",
+                "senated is not running, and this goes through it. Run senate update first, which starts it.",
             )
         )
     } else if unsupported(&error, op) {
         anyhow::anyhow!(
             "{}",
             locale.pick(
-                "正在运行的 senated 比这个 senate 旧，不支持这一步。请先重启它（senate setup service restart）。",
-                "The running senated is older than this senate and cannot do this. Restart it first (senate setup service restart).",
+                "正在运行的 senated 比这个 senate 旧，不支持这一步。请先运行 senate update。",
+                "The running senated is older than this senate and cannot do this. Run senate update first.",
             )
         )
     } else {
@@ -471,9 +1013,24 @@ fn runs(current: &str, version: &str) -> bool {
     current == version || newer_release(current, version)
 }
 
-/// Poll the daemon (`ping`, which every version serves) until it runs
-/// `version` or `limit` passes: whether it does, and what it last said it
-/// runs (`None`: it never answered).
+/// What the daemon says it runs (`ping`, which every version serves);
+/// `None` when none answers.
+async fn running(paths: &Paths) -> Option<String> {
+    let patience = super::cli_setup::PONG_PATIENCE;
+    ipc::request::<ipc::Pong>(
+        &paths.socket(),
+        &Request::Ping,
+        Duration::from_secs(1),
+        patience,
+    )
+    .await
+    .ok()
+    .map(|pong| pong.version)
+}
+
+/// Poll the daemon until it runs `version`, no other, or `limit` passes:
+/// whether it does, and what it last said it runs (`None`: it never
+/// answered).
 async fn wait_for_version(paths: &Paths, version: &str, limit: Duration) -> (bool, Option<String>) {
     let deadline = Instant::now() + limit;
     let connect = Duration::from_millis(800);
@@ -486,7 +1043,7 @@ async fn wait_for_version(paths: &Paths, version: &str, limit: Duration) -> (boo
         if let Ok(pong) =
             ipc::request::<ipc::Pong>(&paths.socket(), &Request::Ping, connect, reply).await
         {
-            let done = runs(&pong.version, version);
+            let done = pong.version == version;
             running = Some(pong.version);
             if done {
                 return (true, running);
@@ -515,11 +1072,9 @@ fn clamp_text(reason: ClampReason, locale: Locale) -> &'static str {
                 "设置了 [security] unsafe_allow_mixed_app，自动和远程更新关闭；保持 notify"
             }
             ClampReason::Homebrew => {
-                "这个 Senate 由 Homebrew 管理（brew upgrade senate）；保持 notify"
+                "这个 Senate 由 Homebrew 管理，由 senate update 更新；保持 notify"
             }
-            ClampReason::Cargo => {
-                "这个 Senate 由 Cargo 管理（cargo install senate senated）；保持 notify"
-            }
+            ClampReason::Cargo => "这个 Senate 由 Cargo 管理，由 senate update 更新；保持 notify",
             ClampReason::NotDeveloperId => {
                 "这个 Senate 没有用 Senate 的 Developer ID（团队 C9389K29F8）签名；保持 notify"
             }
@@ -637,9 +1192,9 @@ fn phase_text(phase: &UpdatePhase, locale: Locale) -> String {
             );
             if let Some(app) = staged_app_path {
                 text += &locale.pick(
-                    format!("（新的 Senate.app 在 {}，退出后替换）", app.display()),
+                    format!("（旧版本留下的 Senate.app 副本在 {}）", app.display()),
                     format!(
-                        " (the new Senate.app waits at {} until the app quits)",
+                        " (an older senated left a copy of Senate.app at {})",
                         app.display()
                     ),
                 );
@@ -950,425 +1505,6 @@ fn render_confirmed(policy: &UpdatePolicyStatus, locale: Locale) -> String {
 }
 
 // ---------------------------------------------------------------------------
-// `--restart`.
-
-/// What installing here needs: the plan and how it was made.
-struct Local<'a> {
-    plan: &'a Plan,
-    target: Target,
-    rt: &'a tokio::runtime::Runtime,
-    exe: &'a std::path::Path,
-    app_managed: bool,
-    service_installed: bool,
-}
-
-/// How `--restart` goes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Route {
-    /// senated runs its one update transaction and restarts once idle.
-    Daemon,
-    /// This command installs and restarts the service: there is no daemon
-    /// to ask, or it is Cargo's, `--force`, or an older release a person
-    /// named (the daemon only goes forward).
-    Here,
-    /// senate and senated already run the release.
-    Nothing,
-}
-
-/// `daemon`: the version the running senated reported (`None`: no daemon
-/// that serves `update_status`).
-fn restart_route(daemon: Option<&str>, plan: &Plan, use_cargo: bool, force: bool) -> Route {
-    match daemon {
-        Some(running) if !use_cargo && !force && newer_release(&plan.target_version, running) => {
-            Route::Daemon
-        }
-        Some(running) if !plan.will_install && runs(running, &plan.target_version) => {
-            Route::Nothing
-        }
-        _ => Route::Here,
-    }
-}
-
-/// What `--restart --json` prints.
-#[derive(Serialize)]
-struct RestartReport<'a> {
-    /// `daemon` or `here`.
-    route: &'static str,
-    /// `restarted`, `draining`, `failed`, `installed` (no service to
-    /// restart), `up_to_date`.
-    status: &'static str,
-    version: &'a str,
-    /// What senated last said it runs.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    running: Option<&'a str>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    apply: Option<&'a UpdateApplyReply>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    installed: Vec<PathBuf>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    service_warning: Option<String>,
-}
-
-fn run_restart(
-    args: &Update,
-    use_cargo: bool,
-    local: &Local<'_>,
-    locale: Locale,
-) -> anyhow::Result<()> {
-    let plan = local.plan;
-    if plan.homebrew {
-        anyhow::bail!("{}", brew(plan, locale));
-    }
-    let paths = Paths::from_env()?;
-    let daemon = match local
-        .rt
-        .block_on(call::<UpdateStatusReply>(&paths, &Request::UpdateStatus))
-    {
-        Ok(status) => Some(status.current_version),
-        Err(error) if offline(&error) || unsupported(&error, "update_status") => None,
-        Err(error) => return Err(error.into()),
-    };
-    match restart_route(daemon.as_deref(), plan, use_cargo, args.force) {
-        Route::Nothing => {
-            if args.json {
-                return super::print_json(&RestartReport {
-                    route: "daemon",
-                    status: "up_to_date",
-                    version: &plan.target_version,
-                    running: daemon.as_deref(),
-                    apply: None,
-                    installed: Vec::new(),
-                    service_warning: None,
-                });
-            }
-            println!(
-                "{}",
-                locale.pick(
-                    format!("senate 和 senated 已经运行 {}。", plan.tag),
-                    format!("senate and senated already run {}.", plan.tag),
-                )
-            );
-            Ok(())
-        }
-        Route::Daemon => {
-            let running = daemon.unwrap_or_default();
-            if restart_through_daemon(args, local, &paths, &running, locale)? {
-                Ok(())
-            } else {
-                restart_here(args, local, &paths, locale)
-            }
-        }
-        Route::Here => restart_here(args, local, &paths, locale),
-    }
-}
-
-/// The daemon's way: `false` when it cannot apply updates yet, so the
-/// caller installs here instead.
-fn restart_through_daemon(
-    args: &Update,
-    local: &Local<'_>,
-    paths: &Paths,
-    running: &str,
-    locale: Locale,
-) -> anyhow::Result<bool> {
-    let plan = local.plan;
-    let question = locale.pick(
-        format!(
-            "通过 senated 把 Senate 从 v{running} 更新到 {}（{} 中的副本、这个 senate，以及已安装的 Senate.app），并在空闲时重启 senated（托管会话保持运行）？[y/N] ",
-            plan.tag,
-            paths.home().join("bin").display()
-        ),
-        format!(
-            "Update Senate from v{running} to {} through senated (its copies in {}, this senate, and Senate.app where installed), and restart senated once idle (hosted sessions keep running)? [y/N] ",
-            plan.tag,
-            paths.home().join("bin").display()
-        ),
-    );
-    if !ask(&question, args.yes, args.json, locale)? {
-        println!("{}", locale.pick("没有更新。", "Nothing updated."));
-        return Ok(true);
-    }
-    super::require_host_operator()?;
-    let request = Request::UpdateApply {
-        version: args.version.clone(),
-        restart: true,
-        machines: Vec::new(),
-    };
-    let reply: UpdateApplyReply = match local.rt.block_on(call(paths, &request)) {
-        Ok(reply) => reply,
-        Err(error) if unsupported(&error, "update_apply") => {
-            eprintln!(
-                "senate update: {}",
-                locale.pick(
-                    "这个 senated 还不能自行更新：改为在这里安装并重启服务。",
-                    "this senated cannot update itself yet: installing here and restarting the service instead.",
-                )
-            );
-            return Ok(false);
-        }
-        Err(error) => return Err(error.into()),
-    };
-    if !args.json {
-        eprintln!(
-            "senate update: {}",
-            locale.pick(
-                format!("senated 正在安装 v{}；等待它重启……", reply.version),
-                format!(
-                    "senated is installing v{}; waiting for it to restart…",
-                    reply.version
-                ),
-            )
-        );
-    }
-    let (restarted, now_running) =
-        local
-            .rt
-            .block_on(wait_for_version(paths, &reply.version, RESTART_WAIT));
-    let phase = if restarted {
-        None
-    } else {
-        local
-            .rt
-            .block_on(call::<UpdateStatusReply>(paths, &Request::UpdateStatus))
-            .ok()
-            .map(|status| status.state.phase)
-    };
-    let outcome = restart_outcome(restarted, phase.as_ref());
-    if args.json {
-        super::print_json(&RestartReport {
-            route: "daemon",
-            status: outcome.name(),
-            version: &reply.version,
-            running: now_running.as_deref(),
-            apply: Some(&reply),
-            installed: Vec::new(),
-            service_warning: None,
-        })?;
-    } else {
-        print!("{}", render_restart(&reply, &outcome, locale));
-    }
-    if let RestartOutcome::Failed(error) = outcome {
-        anyhow::bail!("{error}");
-    }
-    Ok(true)
-}
-
-/// What became of `--restart` through the daemon.
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum RestartOutcome {
-    /// senated runs the new version.
-    Restarted,
-    /// Installed; senated restarts once what it waits for is done.
-    Draining,
-    /// The update failed; nothing installed was left half changed.
-    Failed(String),
-}
-
-impl RestartOutcome {
-    fn name(&self) -> &'static str {
-        match self {
-            Self::Restarted => "restarted",
-            Self::Draining => "draining",
-            Self::Failed(_) => "failed",
-        }
-    }
-}
-
-/// `restarted`: senated came back on the version; else `phase`, where the
-/// update stood after the wait.
-fn restart_outcome(restarted: bool, phase: Option<&UpdatePhase>) -> RestartOutcome {
-    match phase {
-        _ if restarted => RestartOutcome::Restarted,
-        Some(UpdatePhase::Failed { error, .. }) => RestartOutcome::Failed(error.clone()),
-        _ => RestartOutcome::Draining,
-    }
-}
-
-fn render_restart(reply: &UpdateApplyReply, outcome: &RestartOutcome, locale: Locale) -> String {
-    let version = &reply.version;
-    let mut out = match outcome {
-        RestartOutcome::Restarted => locale.pick(
-            format!("senated 已重启到 v{version}；托管会话保持运行。\n"),
-            format!("senated restarted onto v{version}; hosted sessions kept running.\n"),
-        ),
-        RestartOutcome::Draining => locale.pick(
-            format!("已安装 v{version}；senated 在空闲后重启到它，不会打断正在进行的工作。\n"),
-            format!(
-                "Installed v{version}; senated restarts onto it once idle, without cutting off work in flight.\n"
-            ),
-        ),
-        RestartOutcome::Failed(error) => locale.pick(
-            format!("更新到 v{version} 失败：{error}\n已安装的内容没有被改动一半。\n"),
-            format!(
-                "Updating to v{version} failed: {error}\nNothing installed was left half changed.\n"
-            ),
-        ),
-    };
-    if !reply.notes.is_empty() {
-        out += if *outcome == RestartOutcome::Draining {
-            locale.pick("正在等待：\n", "Waiting on:\n")
-        } else {
-            locale.pick("说明：\n", "Notes:\n")
-        };
-        for note in &reply.notes {
-            out += &format!("  - {note}\n");
-        }
-    } else if *outcome == RestartOutcome::Draining {
-        out += locale.pick(
-            "senate update --status 显示进展。\n",
-            "senate update --status shows where it stands.\n",
-        );
-    }
-    if let Some(app) = &reply.staged_app_path {
-        out += &locale.pick(
-            format!(
-                "Senate.app 正在运行：新的 Senate.app 在 {}，退出后替换。\n",
-                app.display()
-            ),
-            format!(
-                "Senate.app was running: the new one waits at {} and replaces it when it quits.\n",
-                app.display()
-            ),
-        );
-    }
-    out
-}
-
-/// This command's way: install here (when there is something to install),
-/// then restart the service, which is not idle-gated.
-fn restart_here(
-    args: &Update,
-    local: &Local<'_>,
-    paths: &Paths,
-    locale: Locale,
-) -> anyhow::Result<()> {
-    let plan = local.plan;
-    if local.app_managed {
-        anyhow::bail!("{}", update::app_managed_message(locale));
-    }
-    let restart = if local.service_installed {
-        locale.pick(
-            "，然后重启 Senate 服务（不等待空闲：进行中的工作会被打断）",
-            ", then restart the Senate service (not idle-gated: work in flight is cut off)",
-        )
-    } else {
-        ""
-    };
-    let question = if plan.will_install {
-        format!(
-            "{}{restart}{}",
-            install_sentence(plan, locale),
-            locale.pick("？[y/N] ", "? [y/N] ")
-        )
-    } else if local.service_installed {
-        locale.pick(
-            format!(
-                "重启 Senate 服务以运行 {}（不等待空闲：进行中的工作会被打断）？[y/N] ",
-                plan.tag
-            ),
-            format!(
-                "Restart the Senate service to run {} (not idle-gated: work in flight is cut off)? [y/N] ",
-                plan.tag
-            ),
-        )
-    } else {
-        anyhow::bail!(
-            "{}",
-            locale.pick(
-                "没有可安装的内容，也没有安装 Senate 服务可以重启（senate setup service install）。",
-                "There is nothing to install and no Senate service to restart (senate setup service install).",
-            )
-        );
-    };
-    if !ask(&question, args.yes, args.json, locale)? {
-        println!("{}", locale.pick("没有更新。", "Nothing updated."));
-        return Ok(());
-    }
-    let done = if plan.will_install {
-        Some(install_here(
-            plan,
-            local.target,
-            local.rt,
-            local.exe,
-            args.json,
-            locale,
-        )?)
-    } else {
-        super::require_host_operator()?;
-        None
-    };
-    let mut restarted = None;
-    if local.service_installed {
-        let (spec, _) = super::service_spec()?;
-        crate::service::restart(&spec, &crate::service::SystemManager)?;
-        let service_paths = Paths::new(&spec.senate_home);
-        restarted = Some(local.rt.block_on(wait_for_version(
-            &service_paths,
-            &plan.target_version,
-            Duration::from_secs(5),
-        )));
-    }
-    if args.json {
-        let status = match &restarted {
-            Some((true, _)) => "restarted",
-            Some((false, _)) => "draining",
-            None => "installed",
-        };
-        let (installed, service_warning) = done
-            .map(|done| (done.installed, done.warning))
-            .unwrap_or_default();
-        return super::print_json(&RestartReport {
-            route: "here",
-            status,
-            version: &plan.target_version,
-            running: restarted
-                .as_ref()
-                .and_then(|(_, running)| running.as_deref()),
-            apply: None,
-            installed,
-            service_warning,
-        });
-    }
-    if let Some(done) = &done {
-        print_installed(plan, done, local.service_installed, locale);
-    }
-    match restarted {
-        Some((true, _)) => println!(
-            "{}",
-            locale.pick(
-                format!("服务已重启；senated 运行 {}。", plan.tag),
-                format!("Service restarted; senated runs {}.", plan.tag),
-            )
-        ),
-        Some((false, running)) => anyhow::bail!(
-            "{}",
-            locale.pick(
-                format!(
-                    "服务已重启，但 senated 没有在 5 秒内以 {} 应答（当前：{}）。套接字：{}",
-                    plan.tag,
-                    running.as_deref().unwrap_or("无应答"),
-                    paths.socket().display()
-                ),
-                format!(
-                    "Service restarted, but senated did not answer on {} within 5 seconds (it runs: {}). Socket: {}",
-                    plan.tag,
-                    running.as_deref().unwrap_or("no answer"),
-                    paths.socket().display()
-                ),
-            )
-        ),
-        None => println!(
-            "{}",
-            locale.pick(
-                "没有安装 Senate 服务：请自行重启 senated 以运行新版本。",
-                "No Senate service is installed: restart senated yourself to run the new version.",
-            )
-        ),
-    }
-    Ok(())
-}
-
-// ---------------------------------------------------------------------------
 // `--machines` / `--machine NAME`.
 
 /// What became of one compute node.
@@ -1393,7 +1529,7 @@ enum NodeOutcome {
     NotOptedIn,
     /// It runs a Senate from before remote update: update it once by hand.
     TooOld,
-    /// Not asked (the control plane is not on the release yet).
+    /// Not asked, though it could have been (its control plane went away).
     NotAsked,
 }
 
@@ -1410,7 +1546,7 @@ struct NodeRow {
 /// What `--machines --json` prints.
 #[derive(Serialize)]
 struct FleetReport<'a> {
-    /// `done`, `nothing_to_do`, `control_plane_pending`, `declined`.
+    /// `done`, `nothing_to_do`.
     status: &'static str,
     version: &'a str,
     control_plane: ControlPlaneRow<'a>,
@@ -1572,6 +1708,29 @@ fn ensure_control_plane(reply: &MachinesReply, locale: Locale) -> anyhow::Result
     Ok(())
 }
 
+/// The compute nodes an update goes on to, as the control plane has them.
+#[derive(Debug, Clone)]
+struct Fleet {
+    plane: String,
+    /// What the control plane ran.
+    from: String,
+    nodes: Vec<MachineInfo>,
+}
+
+impl Fleet {
+    fn of(reply: MachinesReply, args: &Update, locale: Locale) -> anyhow::Result<Self> {
+        ensure_control_plane(&reply, locale)?;
+        let nodes = pick_nodes(&reply, args.machines, &args.machine, locale)?;
+        let from = reply.machines.iter().find(|m| m.is_local);
+        let from = from.map(|m| m.version.clone()).unwrap_or_default();
+        Ok(Self {
+            plane: reply.local,
+            from,
+            nodes,
+        })
+    }
+}
+
 /// The compute nodes `--machines` (all) or `--machine NAME` names.
 fn pick_nodes(
     reply: &MachinesReply,
@@ -1602,8 +1761,8 @@ fn pick_nodes(
             !machine.is_local,
             "{}",
             locale.pick(
-                format!("{name} 是控制平面本身：senate update --restart 更新它。"),
-                format!("{name} is the control plane itself: senate update --restart updates it."),
+                format!("{name} 是控制平面本身：senate update 就会更新它。"),
+                format!("{name} is the control plane itself: a plain senate update updates it."),
             )
         );
         if !picked.iter().any(|m| m.name == machine.name) {
@@ -1613,269 +1772,166 @@ fn pick_nodes(
     Ok(picked)
 }
 
-/// What `--machines` is about to do, shown before the question.
-fn render_fleet_plan(
-    plane: &str,
-    plane_version: &str,
-    plane_first: bool,
-    nodes: &[MachineInfo],
-    version: &str,
-    locale: Locale,
-) -> String {
+/// After a plain update of a control plane: which of its nodes are behind
+/// it now, and what updates them.
+fn nodes_behind(reply: &MachinesReply, version: &str, locale: Locale) -> Option<String> {
+    let here = reply.machines.iter().find(|m| m.name == reply.local)?;
+    let behind = || {
+        reply
+            .machines
+            .iter()
+            .filter(|m| !m.is_local && m.online && newer(version, &m.version))
+    };
+    if !here.is_local || behind().next().is_none() {
+        return None;
+    }
+    let names = |allows: bool| {
+        behind()
+            .filter(|m| m.update_capable == allows)
+            .map(|m| m.name.as_str())
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let list = behind()
+        .map(|m| format!("{} (v{})", m.name, m.version))
+        .collect::<Vec<_>>()
+        .join(", ");
     let mut out = locale.pick(
-        format!("更新到 v{version}：\n"),
-        format!("Update to v{version}:\n"),
+        format!("这些计算节点还是旧版本：{list}。"),
+        format!("These compute nodes are older: {list}."),
     );
-    if plane_first {
+    let (allowed, by_hand) = (names(true), names(false));
+    if !allowed.is_empty() {
         out += &locale.pick(
-            format!("  1. {plane}（控制平面）：{plane_version} → {version}，空闲后重启\n"),
-            format!(
-                "  1. {plane} (control plane): {plane_version} -> {version}, restarts once idle\n"
-            ),
+            format!("senate update --machines 会更新 {allowed}。"),
+            format!(" senate update --machines updates {allowed}."),
         );
     }
-    let asked: Vec<&str> = nodes
-        .iter()
-        .filter(|node| eligible(node, version))
-        .map(|node| node.name.as_str())
-        .collect();
-    if !asked.is_empty() {
-        let step = if plane_first { "2" } else { "1" };
-        let names = asked.join(", ");
-        out += &if plane_first {
-            locale.pick(
-                format!("  {step}. {names}：在控制平面运行 {version} 之后请求，各自空闲后重启\n"),
-                format!(
-                    "  {step}. {names}: asked once the control plane runs {version}; each restarts once idle\n"
-                ),
-            )
-        } else {
-            locale.pick(
-                format!("  {step}. {names}：各自空闲后重启\n"),
-                format!("  {step}. {names}: each restarts once idle\n"),
-            )
-        };
+    if !by_hand.is_empty() {
+        out += &locale.pick(
+            format!("请在 {by_hand} 上运行 senate update。"),
+            format!(" Run senate update on {by_hand}."),
+        );
     }
-    let rest: Vec<NodeRow> = nodes
-        .iter()
-        .filter(|node| !eligible(node, version))
-        .map(|node| NodeRow {
-            name: node.name.clone(),
-            version: node.version.clone(),
-            outcome: classify(node, None, version, false),
-        })
-        .collect();
-    if !rest.is_empty() {
-        out += locale.pick("不请求：\n", "Not asked:\n");
-        for row in &rest {
-            let name = if row.version.is_empty() {
-                row.name.clone()
-            } else {
-                format!("{} ({})", row.name, row.version)
-            };
-            out += &format!("  {name}: {}\n", outcome_text(row, version, locale));
-        }
-    }
-    out
+    Some(out)
 }
 
+/// Ask the compute nodes to update to this version, once this control plane
+/// runs it. `notes`: what the update of this machine said.
 fn run_fleet(
-    args: &Update,
-    plan: &Plan,
-    rt: &tokio::runtime::Runtime,
-    locale: Locale,
+    rest: &Rest,
+    paths: &Paths,
+    service: Service,
+    mut notes: Vec<String>,
 ) -> anyhow::Result<()> {
-    let paths = Paths::from_env()?;
-    let before: MachinesReply = rt
-        .block_on(call(&paths, &Request::Machines))
-        .map_err(|error| daemon_needed(error, "machines", locale))?;
-    ensure_control_plane(&before, locale)?;
-    let nodes = pick_nodes(&before, args.machines, &args.machine, locale)?;
-    let version = plan.target_version.as_str();
-    let status: UpdateStatusReply = rt
-        .block_on(call(&paths, &Request::UpdateStatus))
-        .map_err(|error| daemon_needed(error, "update_status", locale))?;
-    let plane = before.local.as_str();
-    let plane_from = status.current_version.clone();
-    let plane_first = newer_release(version, &plane_from);
-    let ask_nodes: Vec<String> = nodes
+    let Rest {
+        args, rt, locale, ..
+    } = rest;
+    let locale = *locale;
+    let version = rest.programs.version.as_str();
+    let fleet = match rest.nodes {
+        Some(fleet) => fleet.clone(),
+        None => {
+            let reply = rt.block_on(call(paths, &Request::Machines));
+            let reply = reply.map_err(|error| daemon_needed(error, "machines", locale))?;
+            Fleet::of(reply, args, locale)?
+        }
+    };
+    let asked: Vec<String> = fleet
+        .nodes
         .iter()
         .filter(|node| eligible(node, version))
         .map(|node| node.name.clone())
         .collect();
-    let rows_for = |after: Option<&MachinesReply>, asked: &[String]| -> Vec<NodeRow> {
-        nodes
-            .iter()
-            .map(|node| {
-                let now =
-                    after.and_then(|after| after.machines.iter().find(|m| m.name == node.name));
-                NodeRow {
-                    name: node.name.clone(),
-                    version: now.unwrap_or(node).version.clone(),
-                    outcome: classify(node, now, version, asked.contains(&node.name)),
-                }
-            })
-            .collect()
-    };
-    let report = |status, running: &str, rows: &[NodeRow], notes: Vec<String>| {
-        super::print_json(&FleetReport {
-            status,
-            version,
-            control_plane: ControlPlaneRow {
-                name: plane,
-                from: &plane_from,
-                running,
-            },
-            machines: rows,
-            notes,
-        })
-    };
-
-    if !plane_first && ask_nodes.is_empty() {
-        let rows = rows_for(None, &[]);
-        if args.json {
-            return report("nothing_to_do", &plane_from, &rows, Vec::new());
+    let mut after = None;
+    let mut said = Vec::new();
+    if !asked.is_empty() {
+        if service == Service::Restarted {
+            let online = |node: &MachineInfo| node.online;
+            rt.block_on(watch_nodes(paths, &asked, RECONNECT_WAIT, &online));
         }
-        println!(
-            "{}",
-            locale.pick(
-                format!("没有要更新的机器：{plane} 运行 {plane_from}。"),
-                format!("Nothing to update: {plane} runs {plane_from}."),
-            )
-        );
-        if !rows.is_empty() {
-            print!("{}", render_fleet(&rows, version, locale));
-        }
-        return Ok(());
-    }
-    if !args.json {
-        print!(
-            "{}",
-            render_fleet_plan(plane, &plane_from, plane_first, &nodes, version, locale)
-        );
-    }
-    let question = locale.pick("更新这些机器？[y/N] ", "Update these machines? [y/N] ");
-    if !ask(question, args.yes, args.json, locale)? {
-        if args.json {
-            return report("declined", &plane_from, &rows_for(None, &[]), Vec::new());
-        }
-        println!("{}", locale.pick("没有更新。", "Nothing updated."));
-        return Ok(());
-    }
-    super::require_host_operator()?;
-    let apply = |machines: Vec<String>| -> anyhow::Result<UpdateApplyReply> {
         let request = Request::UpdateApply {
             version: Some(version.to_owned()),
             restart: true,
-            machines,
+            machines: asked.clone(),
         };
-        rt.block_on(call(&paths, &request))
-            .map_err(|error| daemon_needed(error, "update_apply", locale))
-    };
-    let mut notes = Vec::new();
-    let mut plane_running = plane_from.clone();
-    if plane_first {
-        let reply = apply(Vec::new())?;
-        notes.extend(reply.notes.iter().cloned());
+        let reply: UpdateApplyReply = rt
+            .block_on(call(paths, &request))
+            .map_err(|error| daemon_needed(error, "update_apply", locale))?;
+        said = reply.notes;
         if !args.json {
+            let names = asked.join(", ");
             eprintln!(
                 "senate update: {}",
                 locale.pick(
-                    format!("控制平面正在安装 v{version}；等待 senated 重启……"),
-                    format!("the control plane is installing v{version}; waiting for senated to restart…"),
+                    format!("已请求 {names}；观察结果……"),
+                    format!("asked {names}; watching for the outcome…"),
                 )
             );
         }
-        let (restarted, running) =
-            rt.block_on(wait_for_version(&paths, version, CONTROL_PLANE_WAIT));
-        if let Some(running) = running {
-            plane_running = running;
-        }
-        if !restarted {
-            let rows = rows_for(None, &[]);
-            if args.json {
-                return report("control_plane_pending", &plane_running, &rows, notes);
-            }
-            let mut out = locale.pick(
-                format!(
-                    "{plane} 已安装 v{version}，但 senated 还没有重启到它（运行中：{plane_running}）。计算节点没有被请求：等 senate update --status 显示 {version} 运行后，再运行同一命令。\n"
-                ),
-                format!(
-                    "{plane} installed v{version}, but senated has not restarted onto it yet (it runs {plane_running}). The compute nodes were not asked: run the same command again once senate update --status shows {version} running.\n"
-                ),
-            );
-            if !notes.is_empty() {
-                out += locale.pick("正在等待：\n", "Waiting on:\n");
-                for note in &notes {
-                    out += &format!("  - {note}\n");
-                }
-            }
-            print!("{out}");
-            return Ok(());
-        }
+        let there = |node: &MachineInfo| runs(&node.version, version);
+        after = Some(rt.block_on(watch_nodes(paths, &asked, FLEET_WAIT, &there)));
     }
-    let mut after = None;
-    if !ask_nodes.is_empty() {
-        let reply = apply(ask_nodes.clone())?;
-        notes.extend(reply.notes.iter().cloned());
-        if !args.json {
-            eprintln!(
-                "senate update: {}",
-                locale.pick(
-                    format!("已请求 {}；观察结果……", ask_nodes.join(", ")),
-                    format!("asked {}; watching for the outcome…", ask_nodes.join(", ")),
-                )
-            );
-        }
-        after = Some(rt.block_on(watch_nodes(&paths, &ask_nodes, version, FLEET_WAIT)));
-    }
-    let rows = rows_for(after.as_ref(), &ask_nodes);
+    let rows: Vec<NodeRow> = fleet
+        .nodes
+        .iter()
+        .map(|node| {
+            let now = after.as_ref().and_then(|after: &MachinesReply| {
+                after.machines.iter().find(|m| m.name == node.name)
+            });
+            NodeRow {
+                name: node.name.clone(),
+                version: now.unwrap_or(node).version.clone(),
+                outcome: classify(node, now, version, asked.contains(&node.name)),
+            }
+        })
+        .collect();
     if args.json {
-        return report("done", &plane_running, &rows, notes);
+        let idle = asked.is_empty() && rest.installed.is_empty() && service != Service::Restarted;
+        notes.extend(said);
+        return super::print_json(&FleetReport {
+            status: if idle { "nothing_to_do" } else { "done" },
+            version,
+            control_plane: ControlPlaneRow {
+                name: &fleet.plane,
+                from: &fleet.from,
+                running: version,
+            },
+            machines: &rows,
+            notes,
+        });
     }
-    if plane_first {
+    if rows.is_empty() {
         println!(
             "{}",
-            locale.pick(
-                format!("{plane}（控制平面）已运行 v{version}。"),
-                format!("{plane} (control plane) runs v{version}."),
-            )
+            locale.pick("没有计算节点。", "There are no compute nodes.")
         );
+        return Ok(());
     }
     print!("{}", render_fleet(&rows, version, locale));
-    for note in &notes {
+    for note in &said {
         println!("  - {note}");
     }
     Ok(())
 }
 
-/// Watch the machine list until every node in `names` runs `version`, or
-/// `limit` passes: the last list seen.
+/// Watch the machine list until each node in `names` is `done`, or `limit`
+/// passes: the last list seen.
 async fn watch_nodes(
     paths: &Paths,
     names: &[String],
-    version: &str,
     limit: Duration,
+    done: &dyn Fn(&MachineInfo) -> bool,
 ) -> MachinesReply {
     let deadline = Instant::now() + limit;
     let mut last = MachinesReply::default();
     loop {
-        if let Ok(reply) = ipc::request::<MachinesReply>(
-            &paths.socket(),
-            &Request::Machines,
-            Duration::from_secs(1),
-            Duration::from_secs(5),
-        )
-        .await
-        {
-            let done = names.iter().all(|name| {
-                reply
-                    .machines
-                    .iter()
-                    .any(|m| &m.name == name && runs(&m.version, version))
-            });
+        if let Some(reply) = machines(paths).await {
+            let all = names
+                .iter()
+                .all(|name| reply.machines.iter().any(|m| &m.name == name && done(m)));
             last = reply;
-            if done {
+            if all {
                 return last;
             }
         }
@@ -1886,52 +1942,20 @@ async fn watch_nodes(
     }
 }
 
-/// The question asked before installing, naming every directory written.
-fn confirm_question(plan: &Plan, locale: Locale) -> String {
-    format!(
-        "{}{}",
-        install_sentence(plan, locale),
-        locale.pick("？[y/N] ", "? [y/N] ")
+/// The machine list, when a daemon that keeps one answers.
+async fn machines(paths: &Paths) -> Option<MachinesReply> {
+    ipc::request(
+        &paths.socket(),
+        &Request::Machines,
+        Duration::from_secs(1),
+        Duration::from_secs(5),
     )
+    .await
+    .ok()
 }
 
-/// What installing does, as the body of a question.
-fn install_sentence(plan: &Plan, locale: Locale) -> String {
-    let also = plan.service_dir.as_ref().map(|dir| {
-        locale.pick(
-            format!("（并更新服务在 {} 中的副本）", dir.display()),
-            format!(" (and the service's copies in {})", dir.display()),
-        )
-    });
-    let also = also.unwrap_or_default();
-    locale.pick(
-        format!(
-            "把 senate 和 senated 从 v{} 更新到 {}，安装到 {}{also}",
-            plan.current_version,
-            plan.tag,
-            plan.install_dir.display()
-        ),
-        format!(
-            "Update senate and senated from v{} to {} in {}{also}",
-            plan.current_version,
-            plan.tag,
-            plan.install_dir.display()
-        ),
-    )
-}
-
-fn brew(plan: &Plan, locale: Locale) -> String {
-    locale.pick(
-        format!(
-            "这个 senate 由 Homebrew 管理（{}）；请运行：brew upgrade senate",
-            plan.install_dir.display()
-        ),
-        format!(
-            "This senate is managed by Homebrew ({}); update it with: brew upgrade senate",
-            plan.install_dir.display()
-        ),
-    )
-}
+// ---------------------------------------------------------------------------
+// `--check` and `--dry-run`.
 
 fn up_to_date(plan: &Plan, named: bool, locale: Locale) -> String {
     if named {
@@ -1953,7 +1977,8 @@ fn up_to_date(plan: &Plan, named: bool, locale: Locale) -> String {
     }
 }
 
-fn render_check(plan: &Plan, named: bool, locale: Locale) -> String {
+/// `running`: what the daemon runs.
+fn render_check(plan: &Plan, named: bool, running: Option<&str>, locale: Locale) -> String {
     let mut out = source_line(plan, locale);
     out += &locale.pick(
         format!(
@@ -1965,14 +1990,18 @@ fn render_check(plan: &Plan, named: bool, locale: Locale) -> String {
             plan.current_version, plan.target_version, plan.tag
         ),
     );
-    let line = if !plan.update_available {
-        locale.pick("已是最新。".to_owned(), "Up to date.".to_owned())
-    } else if plan.homebrew {
+    let this = plan.current_version.as_str();
+    let line = if let Some(running) = running.filter(|running| newer(this, running))
+        && !plan.update_available
+    {
         locale.pick(
-            "有新版本。这个 senate 由 Homebrew 管理：运行 brew upgrade senate。".to_owned(),
-            "An update is available. This senate is managed by Homebrew: run brew upgrade senate."
-                .to_owned(),
+            format!("已是最新，但 senated 仍在运行 {running}：运行 senate update 更新它。"),
+            format!(
+                "Up to date, but senated still runs {running}: run senate update to bring it along."
+            ),
         )
+    } else if !plan.update_available {
+        locale.pick("已是最新。".to_owned(), "Up to date.".to_owned())
     } else {
         let command = match (named, plan.cargo.is_some()) {
             (true, false) => format!("senate update --version {}", plan.tag),
@@ -2001,61 +2030,45 @@ fn source_line(plan: &Plan, locale: Locale) -> String {
     }
 }
 
-fn render_dry_run(plan: &Plan, locale: Locale) -> String {
-    if let Some(cargo) = &plan.cargo {
-        return render_cargo_dry_run(plan, cargo, locale);
-    }
-    let would = match (plan.will_install, plan.homebrew) {
-        (_, true) => locale.pick(
-            "否：由 Homebrew 管理，请运行 brew upgrade senate",
-            "no: managed by Homebrew, run brew upgrade senate",
-        ),
-        (true, false) => locale.pick("是", "yes"),
-        (false, false) => locale.pick(
-            "否：已是这个版本（--force 重新安装）",
-            "no: already on this version (--force reinstalls)",
-        ),
+/// `service`: this home has one, which an update restarts.
+fn render_dry_run(plan: &Plan, service: bool, locale: Locale) -> String {
+    let row = |zh: &'static str, en: &'static str, value: String| (locale.pick(zh, en), value);
+    let mut rows = match &plan.cargo {
+        Some(cargo) => vec![
+            row("来源", "source", "cargo".to_owned()),
+            row("索引", "index", cargo.index_url.clone()),
+        ],
+        None => vec![row("仓库", "repo", plan.repo.clone())],
     };
-    let rows = [
-        (locale.pick("仓库", "repo"), plan.repo.clone()),
-        (
-            locale.pick("当前版本", "current"),
-            plan.current_version.clone(),
-        ),
-        (locale.pick("目标版本", "version"), plan.tag.clone()),
-        (locale.pick("平台", "target"), plan.target.to_owned()),
-        (locale.pick("压缩包", "archive"), plan.archive_url.clone()),
-        (
-            locale.pick("校验和", "checksums"),
-            plan.checksums_url.clone(),
-        ),
-        (
-            locale.pick("安装目录", "install dir"),
-            plan.install_dir.display().to_string(),
-        ),
-    ];
-    let service = plan.service_dir.as_ref().map(|dir| {
-        (
-            locale.pick("服务副本", "service copies"),
-            dir.display().to_string(),
-        )
-    });
-    let rows = rows
-        .into_iter()
-        .chain(service)
-        .chain([(locale.pick("将安装", "would install"), would.to_owned())]);
-    let mut out = locale
-        .pick("senate update（演习）：\n", "senate update (dry run):\n")
-        .to_owned();
-    for (label, value) in rows {
-        out.push_str(&format!("  {:<14} {value}\n", format!("{label}:")));
+    rows.extend([
+        row("当前版本", "current", plan.current_version.clone()),
+        row("目标版本", "version", plan.target_version.clone()),
+    ]);
+    match &plan.cargo {
+        Some(cargo) => rows.push(row("命令", "command", cargo.command.join(" "))),
+        None if plan.homebrew => {
+            rows.push(row("命令", "command", "brew upgrade senate".to_owned()));
+        }
+        None => rows.extend([
+            row("平台", "target", plan.target.to_owned()),
+            row("压缩包", "archive", plan.archive_url.clone()),
+            row("校验和", "checksums", plan.checksums_url.clone()),
+        ]),
     }
-    out
-}
-
-/// `--dry-run` of a `cargo install` update: the index, the command, and
-/// where it installs; no release archive.
-fn render_cargo_dry_run(plan: &Plan, cargo: &update::CargoPlan, locale: Locale) -> String {
+    rows.push(row(
+        "安装目录",
+        "install dir",
+        plan.install_dir.display().to_string(),
+    ));
+    if service {
+        rows.push(row(
+            "服务",
+            "service",
+            locale
+                .pick("随后重启到这个版本", "then restarted on this version")
+                .to_owned(),
+        ));
+    }
     let would = if plan.will_install {
         locale.pick("是", "yes")
     } else {
@@ -2064,33 +2077,7 @@ fn render_cargo_dry_run(plan: &Plan, cargo: &update::CargoPlan, locale: Locale) 
             "no: already on this version (--force reinstalls)",
         )
     };
-    let rows = [
-        (locale.pick("来源", "source"), "cargo".to_owned()),
-        (locale.pick("索引", "index"), cargo.index_url.clone()),
-        (
-            locale.pick("当前版本", "current"),
-            plan.current_version.clone(),
-        ),
-        (
-            locale.pick("目标版本", "version"),
-            plan.target_version.clone(),
-        ),
-        (locale.pick("命令", "command"), cargo.command.join(" ")),
-        (
-            locale.pick("安装目录", "install dir"),
-            plan.install_dir.display().to_string(),
-        ),
-    ];
-    let service = plan.service_dir.as_ref().map(|dir| {
-        (
-            locale.pick("服务副本", "service copies"),
-            dir.display().to_string(),
-        )
-    });
-    let rows = rows
-        .into_iter()
-        .chain(service)
-        .chain([(locale.pick("将安装", "would install"), would.to_owned())]);
+    rows.push(row("将安装", "would install", would.to_owned()));
     let mut out = locale
         .pick("senate update（演习）：\n", "senate update (dry run):\n")
         .to_owned();
@@ -2113,9 +2100,9 @@ struct DownloadReporter {
 impl DownloadReporter {
     const REDRAW_INTERVAL: Duration = Duration::from_millis(80);
 
-    fn new(interactive: bool) -> Self {
+    fn new(wanted: bool) -> Self {
         Self {
-            interactive,
+            interactive: wanted && std::io::stderr().is_terminal(),
             started_at: None,
             last_draw: None,
             line_open: false,
@@ -2256,7 +2243,6 @@ mod tests {
             archive_url: "https://x/a.tar.gz".into(),
             checksums_url: "https://x/SHA256SUMS.txt".into(),
             install_dir: PathBuf::from("/home/me/.local/bin"),
-            service_dir: None,
             homebrew,
             release_page: "https://x".into(),
             cargo: None,
@@ -2271,7 +2257,6 @@ mod tests {
             checksums_url: String::new(),
             release_page: String::new(),
             install_dir: PathBuf::from("/home/me/.cargo/bin"),
-            service_dir: Some(PathBuf::from("/home/me/.senate/bin")),
             cargo: Some(update::CargoPlan {
                 index_url: "https://index.crates.io/se/na/senate".into(),
                 command: [
@@ -2294,13 +2279,13 @@ mod tests {
     fn a_cargo_check_and_dry_run_name_the_index_and_command_not_github() {
         let en = Locale::En;
         let plan = cargo_plan("0.35.1", "0.36.0");
-        let check = render_check(&plan, false, en);
+        let check = render_check(&plan, false, None, en);
         assert!(
             check.contains("cargo (https://index.crates.io/se/na/senate)"),
             "{check}"
         );
         assert!(check.contains("run senate update --cargo to"), "{check}");
-        let dry = render_dry_run(&plan, en);
+        let dry = render_dry_run(&plan, true, en);
         for want in [
             "source:",
             "cargo",
@@ -2310,7 +2295,7 @@ mod tests {
             "version:       0.36.0",
             "cargo install --locked --version 0.36.0 senate senated",
             "/home/me/.cargo/bin",
-            "service copies: /home/me/.senate/bin",
+            "service:       then restarted on this version",
             "would install: yes",
         ] {
             assert!(dry.contains(want), "{want}: {dry}");
@@ -2318,36 +2303,47 @@ mod tests {
         let json = serde_json::to_value(Report {
             status: "dry_run",
             plan: &plan,
-            installed: Vec::new(),
-            service_warning: None,
-            app_managed: false,
+            service: true,
+            running: Some("0.35.1"),
         })
         .unwrap();
         assert_eq!(json["cargo"]["command"][1], "install");
+        assert_eq!(json["service"], true);
+        assert_eq!(json["running"], "0.35.1");
         assert!(json.get("archive_url").is_none());
         for text in [check, dry, json.to_string()] {
             assert!(!text.contains("github"), "{text}");
         }
-        let same = render_dry_run(&cargo_plan("0.36.0", "0.36.0"), Locale::Zh);
+        let same = render_dry_run(&cargo_plan("0.36.0", "0.36.0"), false, Locale::Zh);
         assert!(same.contains("--force"), "{same}");
     }
 
     #[test]
     fn check_and_dry_run_say_what_would_happen() {
         let en = Locale::En;
-        let newer = render_check(&plan("0.17.2", "0.18.0", false), false, en);
+        let newer = render_check(&plan("0.17.2", "0.18.0", false), false, None, en);
         assert!(newer.contains("An update is available"), "{newer}");
         assert!(newer.contains("run senate update to"), "{newer}");
-        let named = render_check(&plan("0.17.2", "0.18.0", false), true, en);
+        let named = render_check(&plan("0.17.2", "0.18.0", false), true, None, en);
         assert!(named.contains("senate update --version v0.18.0"), "{named}");
-        let same = render_check(&plan("0.18.0", "0.18.0", false), false, en);
-        assert!(same.contains("Up to date."), "{same}");
-        let brewed = render_check(&plan("0.17.2", "0.18.0", true), false, en);
-        assert!(brewed.contains("brew upgrade senate"), "{brewed}");
-        let zh = render_check(&plan("0.17.2", "0.18.0", false), false, Locale::Zh);
+        let current = plan("0.18.0", "0.18.0", false);
+        for running in [None, Some("0.18.0"), Some("0.19.0")] {
+            let same = render_check(&current, false, running, en);
+            assert!(same.ends_with("Up to date.\n"), "{same}");
+        }
+        // A daemon left behind is an update to do as well.
+        let behind = render_check(&current, false, Some("0.17.2"), en);
+        assert!(
+            behind.contains("senated still runs 0.17.2: run senate update"),
+            "{behind}"
+        );
+        // Homebrew's is updated with the same command.
+        let brewed = render_check(&plan("0.17.2", "0.18.0", true), false, None, en);
+        assert!(brewed.contains("run senate update to"), "{brewed}");
+        let zh = render_check(&plan("0.17.2", "0.18.0", false), false, None, Locale::Zh);
         assert!(zh.contains("有新版本"), "{zh}");
 
-        let dry = render_dry_run(&plan("0.17.2", "0.18.0", false), en);
+        let dry = render_dry_run(&plan("0.17.2", "0.18.0", false), false, en);
         for needle in [
             "aarch64-apple-darwin",
             "https://x/a.tar.gz",
@@ -2357,65 +2353,23 @@ mod tests {
         ] {
             assert!(dry.contains(needle), "{needle:?} in\n{dry}");
         }
+        assert!(!dry.contains("service:"), "{dry}");
+        let brewed = render_dry_run(&plan("0.17.2", "0.18.0", true), true, en);
+        for needle in ["brew upgrade senate", "service:", "would install: yes"] {
+            assert!(brewed.contains(needle), "{needle:?} in\n{brewed}");
+        }
+        assert!(!brewed.contains("archive"), "{brewed}");
         let json = serde_json::to_value(Report {
             status: "dry_run",
             plan: &plan("0.17.2", "0.18.0", false),
-            installed: Vec::new(),
-            service_warning: None,
-            app_managed: false,
+            service: false,
+            running: None,
         })
         .unwrap();
         assert_eq!(json["status"], "dry_run");
         assert_eq!(json["tag"], "v0.18.0");
         assert_eq!(json["update_available"], true);
-        assert!(json.get("installed").is_none());
-    }
-
-    #[test]
-    fn dry_run_json_and_the_question_name_the_service_copies() {
-        let en = Locale::En;
-        let bare = plan("0.17.2", "0.18.0", false);
-        assert!(!render_dry_run(&bare, en).contains("service copies"));
-        assert!(!confirm_question(&bare, en).contains("service"));
-
-        let mut synced = bare.clone();
-        synced.service_dir = Some(PathBuf::from("/home/me/.senate/bin"));
-        let dry = render_dry_run(&synced, en);
-        assert!(dry.contains("service copies:"), "{dry}");
-        assert!(dry.contains("/home/me/.senate/bin"), "{dry}");
-        assert!(render_dry_run(&synced, Locale::Zh).contains("服务副本"));
-        let question = confirm_question(&synced, en);
-        assert!(
-            question.contains(
-                "in /home/me/.local/bin (and the service's copies in /home/me/.senate/bin)? [y/N]"
-            ),
-            "{question}"
-        );
-        assert!(confirm_question(&synced, Locale::Zh).contains("/home/me/.senate/bin"));
-
-        let json = serde_json::to_value(Report {
-            status: "installed",
-            plan: &synced,
-            installed: vec![
-                PathBuf::from("/home/me/.local/bin/senated"),
-                PathBuf::from("/home/me/.senate/bin/senated"),
-            ],
-            service_warning: None,
-            app_managed: false,
-        })
-        .unwrap();
-        assert_eq!(json["service_dir"], "/home/me/.senate/bin");
-        assert_eq!(json["installed"][1], "/home/me/.senate/bin/senated");
-        assert!(json.get("service_warning").is_none());
-        let warned = serde_json::to_value(Report {
-            status: "installed",
-            plan: &synced,
-            installed: Vec::new(),
-            service_warning: Some("warning".into()),
-            app_managed: false,
-        })
-        .unwrap();
-        assert_eq!(warned["service_warning"], "warning");
+        assert!(json.get("running").is_none());
     }
 
     // -- Flags ---------------------------------------------------------------
@@ -2446,18 +2400,23 @@ mod tests {
             &["-y"],
         ] {
             let update = parse(old).unwrap_or_else(|e| panic!("{old:?}: {e:?}"));
-            assert!(!update.status && !update.confirm_policy && !update.restart);
-            assert!(!update.fleet(), "{old:?}");
+            assert!(!update.status && !update.confirm_policy && !update.fleet());
         }
-        let restart = parse(&["--restart", "--version", "0.38.0", "--yes"]).unwrap();
-        assert!(restart.restart && restart.yes);
-        assert_eq!(restart.version.as_deref(), Some("0.38.0"));
-        assert!(parse(&["--restart", "--cargo"]).unwrap().cargo);
+        // Still typed, and what every update does now.
+        for restart in [&["--restart"][..], &["--restart", "--cargo", "--yes"]] {
+            assert!(parse(restart).unwrap().restart, "{restart:?}");
+        }
         assert!(parse(&["--machines"]).unwrap().fleet());
         let named = parse(&["--machine", "mini", "--machine", "laptop", "--yes"]).unwrap();
         assert_eq!(named.machine, ["mini", "laptop"]);
         assert!(named.fleet() && !named.machines);
-        assert!(parse(&["--machines", "--version", "0.38.0", "--restart"]).is_ok());
+        for fleet in [
+            &["--machines", "--version", "0.38.0", "--restart"][..],
+            &["--machines", "--cargo"],
+            &["--machine", "mini", "--force"],
+        ] {
+            assert!(parse(fleet).unwrap().fleet(), "{fleet:?}");
+        }
         assert!(parse(&["--status", "--json"]).unwrap().status);
         assert!(
             parse(&["--confirm-policy", "--yes", "--json"])
@@ -2472,9 +2431,9 @@ mod tests {
             &["--restart", "--check"],
             &["--restart", "--dry-run"],
             &["--machines", "--machine", "mini"],
-            &["--machines", "--cargo"],
-            &["--machine", "mini", "--force"],
             &["--machines", "--check"],
+            &["--after", "0.49.1", "--version", "0.50.0"],
+            &["--after", "0.49.1", "--check"],
         ] {
             assert_eq!(parse(bad).err(), Some(ArgumentConflict), "{bad:?}");
         }
@@ -2690,7 +2649,7 @@ mod tests {
         assert_eq!(json["policy"]["effective"]["remote"], true);
     }
 
-    // -- Restart ---------------------------------------------------------------
+    // -- An update ---------------------------------------------------------------
 
     #[test]
     fn runs_means_that_version_or_newer() {
@@ -2702,130 +2661,223 @@ mod tests {
         assert!(runs("0.38.0-rc.1", "0.38.0-rc.1"));
     }
 
+    /// The version installed before this one starts it with these words, so
+    /// they have to parse for good.
     #[test]
-    fn restart_goes_through_senated_only_forward_and_never_for_cargo_or_force() {
-        let newer = plan("0.37.2", "0.38.0", false);
+    fn the_new_version_takes_over_with_what_was_asked() {
+        let words = |args: &[&str]| hand_over_args(&parse(args).unwrap(), "0.49.1");
+        assert_eq!(words(&[]), ["update", "--after", "0.49.1"]);
         assert_eq!(
-            restart_route(Some("0.37.2"), &newer, false, false),
-            Route::Daemon
-        );
-        assert_eq!(restart_route(None, &newer, false, false), Route::Here);
-        assert_eq!(
-            restart_route(Some("0.37.2"), &newer, true, false),
-            Route::Here
+            words(&["--version", "0.50.0", "--force", "--yes", "--json"]),
+            ["update", "--after", "0.49.1", "--json"]
         );
         assert_eq!(
-            restart_route(Some("0.37.2"), &newer, false, true),
-            Route::Here
+            words(&["--machine", "mini", "--machine", "laptop"])[3..],
+            ["--machine", "mini", "--machine", "laptop"]
         );
-        // This senate already updated; the daemon still runs the old one.
-        let same = plan("0.38.0", "0.38.0", false);
-        assert_eq!(
-            restart_route(Some("0.37.2"), &same, false, false),
-            Route::Daemon
-        );
-        assert_eq!(
-            restart_route(Some("0.38.0"), &same, false, false),
-            Route::Nothing
-        );
-        assert_eq!(restart_route(None, &same, false, false), Route::Here);
-        // An older release a person named: only this command goes back.
-        let older = plan("0.38.0", "0.36.0", false);
-        assert_eq!(
-            restart_route(Some("0.38.0"), &older, false, false),
-            Route::Here
-        );
-    }
-
-    fn applied(notes: &[&str], staged_app: bool) -> UpdateApplyReply {
-        UpdateApplyReply {
-            version: "0.38.0".into(),
-            phase: UpdatePhase::Swapped {
-                version: "0.38.0".into(),
-                prior_daemon_cdhash: None,
-                staged_app_path: None,
-            },
-            restart_required: true,
-            staged_app_path: staged_app.then(|| "/Applications/.Senate-0.38.0-x.app".into()),
-            notes: notes.iter().map(|note| (*note).to_owned()).collect(),
+        for asked in [&["--machines", "--json"][..], &["--machine", "mini"], &[]] {
+            let words = words(asked);
+            let words: Vec<&str> = words[1..].iter().map(String::as_str).collect();
+            let taken = parse(&words).unwrap();
+            assert_eq!(taken.after.as_deref(), Some("0.49.1"));
+            assert_eq!(taken.fleet(), !asked.is_empty());
         }
     }
 
     #[test]
-    fn a_restart_reports_restarted_draining_with_its_blockers_or_failed() {
-        let swapped = UpdatePhase::Swapped {
-            version: "0.38.0".into(),
-            prior_daemon_cdhash: None,
-            staged_app_path: None,
+    fn the_service_is_installed_again_only_when_its_daemon_is_not_there_yet() {
+        let needs = |service, running, chosen, force| {
+            daemon_needs(service, running, "0.50.0", chosen, force)
         };
-        assert_eq!(restart_outcome(true, None), RestartOutcome::Restarted);
-        assert_eq!(
-            restart_outcome(false, Some(&swapped)),
-            RestartOutcome::Draining
-        );
-        assert_eq!(restart_outcome(false, None), RestartOutcome::Draining);
-        let failed = UpdatePhase::Failed {
-            version: "0.38.0".into(),
-            error: "checksum mismatch".into(),
-        };
-        assert_eq!(
-            restart_outcome(false, Some(&failed)),
-            RestartOutcome::Failed("checksum mismatch".into())
-        );
-        assert_eq!(
-            restart_outcome(true, Some(&failed)),
-            RestartOutcome::Restarted
-        );
+        for (service, running, chosen, force, want) in [
+            // The daemon is behind, or does not answer.
+            (true, Some("0.49.0"), true, false, Daemon::Install),
+            (true, Some("0.49.0"), false, false, Daemon::Install),
+            (true, None, false, false, Daemon::Install),
+            // It is there already, installed by this run or not.
+            (true, Some("0.50.0"), false, false, Daemon::Fine),
+            (true, Some("0.50.0"), true, false, Daemon::Fine),
+            (true, Some("0.50.0"), true, true, Daemon::Install),
+            // Newer: back only for a person who chose the older version.
+            (true, Some("0.51.0"), false, false, Daemon::Newer),
+            (true, Some("0.51.0"), true, false, Daemon::Install),
+            (true, Some("0.50.0-rc.1"), false, false, Daemon::Install),
+            // No service: nothing here starts or stops a daemon.
+            (false, None, true, false, Daemon::Fine),
+            (false, Some("0.50.0"), true, true, Daemon::Fine),
+            (false, Some("0.49.0"), true, false, Daemon::ByHand),
+            (false, Some("0.51.0"), false, false, Daemon::Newer),
+        ] {
+            assert_eq!(
+                needs(service, running, chosen, force),
+                want,
+                "service {service}, running {running:?}, chosen {chosen}, force {force}"
+            );
+        }
+    }
 
+    /// A directory with a `senate` and `senated` that say their version.
+    #[cfg(unix)]
+    fn programs(dir: &Path, senate: &str, senated: &str) {
+        std::fs::create_dir_all(dir).unwrap();
+        for (name, version) in [("senate", senate), ("senated", senated)] {
+            script(&dir.join(name), &format!("echo {name} {version}"));
+        }
+    }
+
+    #[cfg(unix)]
+    fn script(path: &Path, body: &str) {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::write(path, format!("#!/bin/sh\n{body}\n")).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_senate_is_used_with_the_senated_of_its_version_only() {
+        let dir = tempfile::tempdir().unwrap();
         let en = Locale::En;
-        let done = render_restart(&applied(&[], true), &RestartOutcome::Restarted, en);
-        assert!(done.starts_with("senated restarted onto v0.38.0; hosted sessions kept running."));
-        assert!(done.contains("the new one waits at /Applications/.Senate-0.38.0-x.app"));
-        let draining = render_restart(
-            &applied(&["2 order runs in flight", "a Speaker turn"], false),
-            &RestartOutcome::Draining,
-            en,
+        programs(dir.path(), "0.50.0", "0.50.0");
+        let exe = dir.path().join("senate");
+        let pair = Programs::of(&exe, "0.50.0", en).unwrap();
+        assert_eq!(pair.senated, dir.path().join("senated"));
+        assert_eq!(
+            Programs::installed_in(dir.path(), Target::HOST, en).unwrap(),
+            pair
         );
+        programs(dir.path(), "0.50.0", "0.49.0");
+        let error = Programs::of(&exe, "0.50.0", en).unwrap_err().to_string();
         assert!(
-            draining.contains("restarts onto it once idle"),
-            "{draining}"
+            error.ends_with("senated is v0.49.0, not v0.50.0"),
+            "{error}"
         );
-        assert!(
-            draining.contains("Waiting on:\n  - 2 order runs in flight\n  - a Speaker turn\n"),
-            "{draining}"
-        );
-        let quiet = render_restart(&applied(&[], false), &RestartOutcome::Draining, en);
-        assert!(
-            quiet.contains("senate update --status shows where it stands"),
-            "{quiet}"
-        );
-        let failed = render_restart(
-            &applied(&[], false),
-            &RestartOutcome::Failed("checksum mismatch".into()),
-            en,
-        );
-        assert!(failed.contains("failed: checksum mismatch"), "{failed}");
-        let zh = render_restart(
-            &applied(&["x"], false),
-            &RestartOutcome::Draining,
-            Locale::Zh,
-        );
-        assert!(zh.contains("正在等待") && zh.contains("空闲"), "{zh}");
+        Programs::installed_in(dir.path(), Target::HOST, en).unwrap_err();
 
-        let json = serde_json::to_value(RestartReport {
-            route: "daemon",
-            status: RestartOutcome::Draining.name(),
-            version: "0.38.0",
-            running: Some("0.37.2"),
-            apply: Some(&applied(&["a Speaker turn"], false)),
-            installed: Vec::new(),
-            service_warning: None,
-        })
-        .unwrap();
-        assert_eq!(json["status"], "draining");
-        assert_eq!(json["apply"]["notes"][0], "a Speaker turn");
-        assert_eq!(json["apply"]["phase"]["phase"], "swapped");
-        assert!(json.get("installed").is_none());
+        // The downloaded programs are held to the release's version too.
+        let files = ["senate", "senated"].map(|name| (dir.path().join(name), name.to_owned()));
+        check_programs(&files[..1], "0.50.0", en).unwrap();
+        check_programs(&files, "0.50.0", en).unwrap_err();
+        script(&files[1].0, "exit 1");
+        let error = check_programs(&files, "0.50.0", en).unwrap_err();
+        assert!(
+            error.to_string().ends_with("does not run on this machine"),
+            "{error}"
+        );
+        // The Windows launcher is no console program.
+        let launcher = (dir.path().join("none"), update::WINDOWS_LAUNCHER.to_owned());
+        check_programs(&[launcher], "0.50.0", en).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn homebrew_updates_its_own_senate_and_may_not_have_the_release_yet() {
+        let root = tempfile::tempdir().unwrap();
+        let prefix = root.path();
+        let cellar = prefix.join("Cellar/senate");
+        let old = cellar.join("0.49.0/bin");
+        programs(&old, "0.49.0", "0.49.0");
+        programs(&cellar.join("0.50.0/bin"), "0.50.0", "0.50.0");
+        std::fs::create_dir_all(prefix.join("bin")).unwrap();
+        std::fs::create_dir_all(prefix.join("opt")).unwrap();
+        let link = prefix.join("opt/senate");
+        std::os::unix::fs::symlink(cellar.join("0.49.0"), &link).unwrap();
+        let log = prefix.join("log");
+        let brew = |upgrade: &str| {
+            script(
+                &prefix.join("bin/brew"),
+                &format!(
+                    "echo \"$*\" >> '{}'\nif [ \"$1\" = upgrade ]; then {upgrade}; fi",
+                    log.display()
+                ),
+            );
+        };
+        let mut plan = plan("0.49.0", "0.50.0", true);
+        plan.install_dir = old;
+        let run =
+            |args: &[&str]| install_brew(&parse(args).unwrap(), &plan, Target::HOST, Locale::En);
+        brew(":");
+        assert_eq!(run(&[]).unwrap().version, "0.49.0", "not there yet");
+        brew(&format!(
+            "ln -sfn '{}' '{}'",
+            cellar.join("0.50.0").display(),
+            link.display()
+        ));
+        let new = run(&[]).unwrap();
+        assert_eq!(new.version, "0.50.0");
+        assert_eq!(new.senate, link.join("bin/senate"));
+        run(&["--force"]).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&log).unwrap(),
+            "update\nupgrade senate\nupdate\nupgrade senate\nupdate\nreinstall senate\n"
+        );
+        brew("exit 3");
+        let error = run(&[]).unwrap_err().to_string();
+        assert!(error.starts_with("brew upgrade senate failed"), "{error}");
+        let error = run(&["--version", "0.48.0"]).unwrap_err().to_string();
+        assert!(error.contains("--version cannot choose"), "{error}");
+    }
+
+    #[test]
+    fn an_outcome_says_what_became_of_each_part() {
+        let mut outcome = Outcome {
+            status: "installed",
+            current_version: "0.49.0".into(),
+            target_version: "0.50.0".into(),
+            installed: vec!["/b/senate".into()],
+            service: Service::Restarted,
+            app: Some(AppUpdate::NotWritable),
+            notes: vec!["senated restarted from v0.49.0 to v0.50.0.".into()],
+        };
+        let json = serde_json::to_value(&outcome).unwrap();
+        assert_eq!(json["current_version"], "0.49.0");
+        assert_eq!(json["installed"][0], "/b/senate");
+        assert_eq!(json["service"], "restarted");
+        assert_eq!(json["app"], "not_writable");
+        assert_eq!(json["notes"].as_array().unwrap().len(), 1);
+        outcome.installed.clear();
+        outcome.notes.clear();
+        outcome.app = None;
+        outcome.service = Service::UpToDate;
+        let json = serde_json::to_value(&outcome).unwrap();
+        assert_eq!(json["service"], "up_to_date");
+        for absent in ["installed", "app", "notes"] {
+            assert!(json.get(absent).is_none(), "{absent}");
+        }
+    }
+
+    #[test]
+    fn senate_app_is_named_only_when_something_is_to_be_said() {
+        let source = Source::official();
+        let text = |became, locale| app_text(became, "0.50.0", &source, locale);
+        for locale in [Locale::En, Locale::Zh] {
+            assert_eq!(text(AppUpdate::None, locale), None);
+            assert_eq!(text(AppUpdate::Current, locale), None);
+            assert!(
+                text(AppUpdate::Updated, locale)
+                    .unwrap()
+                    .contains("v0.50.0")
+            );
+            let page = text(AppUpdate::NotWritable, locale).unwrap();
+            assert!(page.contains("/releases/tag/v0.50.0"), "{page}");
+        }
+        let open = text(AppUpdate::Open, Locale::En).unwrap();
+        assert!(open.contains("Check for Updates… in its menu"), "{open}");
+        // The menu's own words (apps/macos/Senate/Localizable.xcstrings).
+        let open = text(AppUpdate::Open, Locale::Zh).unwrap();
+        assert!(open.contains("“检查更新…”"), "{open}");
+    }
+
+    #[test]
+    fn the_copy_senate_app_installed_is_updated_and_the_app_itself_is_not() {
+        for locale in [Locale::En, Locale::Zh] {
+            assert_eq!(app_managed(AppManaged::Copy, locale), None);
+            for how in [AppManaged::Bundle, AppManaged::Home] {
+                let refusal = app_managed(how, locale).unwrap();
+                assert!(refusal.contains("Senate.app"), "{refusal}");
+            }
+        }
+        let home = app_managed(AppManaged::Home, Locale::En).unwrap();
+        assert!(home.contains("senate update"), "{home}");
     }
 
     #[test]
@@ -2934,7 +2986,7 @@ mod tests {
     }
 
     #[test]
-    fn the_fleet_table_and_plan_say_what_happens_to_each_machine() {
+    fn the_fleet_table_says_what_became_of_each_machine() {
         let v = "0.38.1";
         let reply = fleet();
         let nodes = pick_nodes(&reply, true, &[], Locale::En).unwrap();
@@ -2942,22 +2994,6 @@ mod tests {
             nodes.iter().map(|n| n.name.as_str()).collect::<Vec<_>>(),
             ["mini", "laptop", "old-mac", "away"]
         );
-        let plan = render_fleet_plan("studio", "0.37.2", true, &nodes, v, Locale::En);
-        for want in [
-            "Update to v0.38.1:",
-            "1. studio (control plane): 0.37.2 -> 0.38.1, restarts once idle",
-            "2. mini: asked once the control plane runs 0.38.1",
-            "Not asked:",
-            "laptop (0.38.1): up to date",
-            "old-mac (0.36.0): predates remote update: update it by hand there once",
-            "away (0.37.0): offline: not asked",
-        ] {
-            assert!(plan.contains(want), "{want:?} in\n{plan}");
-        }
-        let plan = render_fleet_plan("studio", "0.38.1", false, &nodes, v, Locale::En);
-        assert!(plan.contains("1. mini: each restarts once idle"), "{plan}");
-        assert!(!plan.contains("control plane"), "{plan}");
-
         let mut refusing = node("laptop", "0.38.0", true, false);
         refusing.update_available = Some(v.into());
         let rows = vec![
@@ -3036,6 +3072,33 @@ mod tests {
         assert_eq!(json["machines"][3]["phase"], "swapped");
         assert_eq!(json["control_plane"]["from"], "0.37.2");
         assert!(json.get("notes").is_none());
+    }
+
+    #[test]
+    fn a_plain_update_names_the_nodes_left_behind_and_what_updates_them() {
+        let en = Locale::En;
+        let mut reply = fleet();
+        reply.machines[0].version = "0.38.1".into();
+        let line = nodes_behind(&reply, "0.38.1", en).unwrap();
+        assert_eq!(
+            line,
+            "These compute nodes are older: mini (v0.38.0), old-mac (v0.36.0). senate update --machines updates mini. Run senate update on old-mac."
+        );
+        reply.machines.retain(|m| m.name != "mini");
+        let line = nodes_behind(&reply, "0.38.1", en).unwrap();
+        assert!(
+            line.ends_with("(v0.36.0). Run senate update on old-mac."),
+            "{line}"
+        );
+        let zh = nodes_behind(&reply, "0.38.1", Locale::Zh).unwrap();
+        assert!(zh.ends_with("请在 old-mac 上运行 senate update。"), "{zh}");
+        // A node that is not connected, or on this version, needs no word.
+        reply.machines.retain(|m| m.name != "old-mac");
+        assert_eq!(nodes_behind(&reply, "0.38.1", en), None);
+        // On a compute node: its control plane's machines are not its own.
+        let mut on_a_node = fleet();
+        on_a_node.local = "laptop".into();
+        assert_eq!(nodes_behind(&on_a_node, "0.39.0", en), None);
     }
 
     #[test]

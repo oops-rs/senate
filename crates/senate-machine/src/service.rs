@@ -707,8 +707,25 @@ pub trait Manager {
 /// The real thing: runs `launchctl`, `systemctl`, or `schtasks`.
 pub struct SystemManager;
 
+/// Whether this process may ask the service manager through `program`:
+/// always, unless a test started it confined, and then only a stand-in in
+/// the test's own directory. Every home has the same service label, so a
+/// test would stop the person's own daemon.
+fn may_run(program: &str) -> bool {
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let found = std::env::split_paths(&path)
+        .map(|dir| dir.join(program))
+        .find(|program| program.is_file());
+    crate::testenv::confined(&found.unwrap_or_default())
+}
+
 impl Manager for SystemManager {
     fn run(&self, cmd: &Cmd) -> io::Result<Ran> {
+        if !may_run(&cmd.program) {
+            return Err(io::Error::other(
+                "a test's process does not ask the real service manager",
+            ));
+        }
         let out = std::process::Command::new(&cmd.program)
             .args(&cmd.args)
             .stdin(std::process::Stdio::null())
@@ -1095,8 +1112,9 @@ pub fn program_copies(spec: &Spec, senated: &Path) -> Vec<ProgramCopy> {
 
 /// Copy `from` to a new file beside `to` and rename it into place, so
 /// whatever runs from the old file keeps it, and `to` is never seen half
-/// written.
-fn replace_program(copy: &ProgramCopy) -> anyhow::Result<()> {
+/// written. `aside`: the old one goes aside first, as on Windows, where a
+/// hosted terminal still runs the old `senate.exe`.
+fn replace_program(copy: &ProgramCopy, aside: bool) -> anyhow::Result<()> {
     use crate::fsmode::OpenOptionsExt as _;
     use std::io::Write as _;
     let dir = copy
@@ -1128,7 +1146,7 @@ fn replace_program(copy: &ProgramCopy) -> anyhow::Result<()> {
         drop(file);
         // Signed while nothing maps it yet, never in place after the rename.
         let signed = prepare_service_copy(&staged, &copy.to)?;
-        std::fs::rename(&staged, &copy.to)
+        crate::program::put(&staged, &copy.to, aside)
             .with_context(|| format!("replacing {}", copy.to.display()))?;
         record_signed_copy(&copy.to, &bytes, signed)?;
         // A directory cannot be opened as a file on Windows, nor synced.
@@ -1185,6 +1203,21 @@ pub fn runs_managed_copy(spec: &Spec) -> bool {
         .is_ok_and(|file| file_runs_managed_copy(spec, &file))
 }
 
+/// The service file, decoded, when the installed service is this home's: it
+/// runs Senate's copy in the home, or logs into the home. A user has one
+/// service on macOS and Linux, for whichever home it was installed.
+pub fn installed_here(spec: &Spec) -> Option<String> {
+    let contents = read_service_file(spec.platform, &spec.file()).ok()?;
+    let log = text(&spec.log());
+    let logs_here = match spec.platform {
+        Platform::Macos => contents.contains(&format!("<string>{}</string>", xml(&log))),
+        Platform::Linux => contents.contains(&systemd_quoted(&log)),
+        // The task file is in the home itself.
+        Platform::Windows => true,
+    };
+    (logs_here || file_runs_managed_copy(spec, &contents)).then_some(contents)
+}
+
 /// What to tell someone who upgraded Senate while the service runs an
 /// older copy: `None` when there is no service, or its copy is current.
 pub fn upgrade_note(spec: &Spec, senated: &Path, l: Locale) -> Option<String> {
@@ -1196,10 +1229,10 @@ pub fn upgrade_note(spec: &Spec, senated: &Path, l: Locale) -> Option<String> {
     Some(match versions {
         Some((running, found)) if running != found => l.pick(
             format!(
-                "Senate 服务运行 {running}，已安装的是 {found}：运行 `senate setup service install --yes` 来更新它。"
+                "Senate 服务运行 {running}，已安装的是 {found}：运行 `senate update` 来更新它。"
             ),
             format!(
-                "The Senate service runs {running}, {found} is installed: run `senate setup service install --yes` to update it."
+                "The Senate service runs {running}, {found} is installed: run `senate update` to update it."
             ),
         ),
         _ => l.pick(
@@ -1436,8 +1469,10 @@ pub fn apply_install_then(
     };
     // Each install makes new files: launchd (re)starts the daemon from a
     // file nothing has written into since it was signed.
+    let aside = plan.platform == Platform::Windows;
     for copy in &plan.copies {
-        replace_program(copy)?;
+        crate::program::remove_aside(&copy.to);
+        replace_program(copy, aside)?;
     }
     // Pinned before launchd starts the daemon from it.
     staged(&plan.program)?;
@@ -2083,6 +2118,27 @@ mod tests {
         }
     }
 
+    /// A user has one service, whichever home it was installed for: it is
+    /// this home's when it runs from there or logs there, no other's.
+    #[test]
+    fn a_service_is_the_homes_it_runs_from_or_logs_into() {
+        let dir = tempfile::tempdir().unwrap();
+        let user = dir.path().to_string_lossy().into_owned();
+        for platform in [Platform::Macos, Platform::Linux] {
+            let here = spec(platform, &user, &format!("{user}/a & \"b\"/.senate"));
+            let other = spec(platform, &user, &format!("{user}/a & \"b\"/.senate-two"));
+            assert_eq!(installed_here(&here), None, "nothing is installed");
+            std::fs::create_dir_all(here.file().parent().unwrap()).unwrap();
+            // Senate's own copy, and a program installed somewhere else.
+            for senated in [here.managed_senated(), PathBuf::from("/opt/senated")] {
+                let contents = service_file_contents(&here, &senated);
+                std::fs::write(here.file(), &contents).unwrap();
+                assert_eq!(installed_here(&here), Some(contents));
+                assert_eq!(installed_here(&other), None);
+            }
+        }
+    }
+
     #[test]
     fn the_launchd_plist_for_the_default_home() {
         let s = spec(Platform::Macos, "/Users/alice", "/Users/alice/.senate");
@@ -2333,8 +2389,7 @@ mod tests {
         assert_eq!(stale_copies(&s, &senated).len(), 1);
         let note = upgrade_note(&s, &senated, Locale::En).unwrap();
         assert!(
-            note.contains("runs 0.5.0, 0.5.1 is installed")
-                && note.contains("senate setup service install --yes"),
+            note.contains("runs 0.5.0, 0.5.1 is installed") && note.contains("run `senate update`"),
             "{note}"
         );
 
@@ -3292,6 +3347,11 @@ mod windows_tests {
             std::fs::read(spec.bin_dir().join("senated.exe")).unwrap(),
             b"senated-v2"
         );
+        // Windows lets a program that runs be renamed, not replaced: the old
+        // `senate.exe` of a hosted terminal went aside.
+        let aside = |name: &str| crate::program::aside_name(&spec.bin_dir().join(name));
+        assert_eq!(std::fs::read(aside("senate.exe")).unwrap(), b"senate-v1");
+        assert_eq!(std::fs::read(aside("senated.exe")).unwrap(), b"senated-v1");
         assert_eq!(
             std::fs::read(spec.bin_dir().join("senate.exe")).unwrap(),
             b"senate-v2"

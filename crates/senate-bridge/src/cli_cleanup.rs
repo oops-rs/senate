@@ -71,8 +71,8 @@ pub(super) fn run(args: Cleanup, output: Output) -> anyhow::Result<()> {
                 anyhow::anyhow!(
                     "{}",
                     locale.pick(
-                        "正在运行的 Senate daemon 比这个 senate 旧，还不认识 cleanup；运行 `senate setup service install --yes` 换上当前版本。",
-                        "The running Senate daemon is older than this senate and does not know `cleanup`; run `senate setup service install --yes` to start the current one."
+                        "正在运行的 Senate daemon 比这个 senate 旧，还不认识 cleanup；请先运行 `senate update`。",
+                        "The running Senate daemon is older than this senate and does not know `cleanup`; run `senate update` first."
                     )
                 )
             } else {

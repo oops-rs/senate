@@ -26,8 +26,9 @@
 //!    it: `<home>/bin` (re-verified, never signed ad hoc on an official
 //!    install), the daemon pin (the running daemon kept as prior), the
 //!    command's directory or link targets (the app's version marker only
-//!    after), `Senate.app` when it is not running (else left staged), and
-//!    the harness hooks (best effort). Any failure puts back what was kept.
+//!    after), `Senate.app` when it is not open (else left to update
+//!    itself), and the harness hooks (best effort). Any failure puts back
+//!    what was kept.
 //! 6. **Swapped** until the new daemon starts and calls
 //!    [`settle_after_restart`], which advances the high water mark.
 
@@ -42,10 +43,12 @@ use super::record::{
     FirstSeen, LOCK_FILE, PREVIOUS_DIR, UPDATE_DIR, UpdateApplyReply, UpdatePhase,
     UpdateStateRecord,
 };
+#[cfg(target_os = "macos")]
+use super::release::verify;
 use super::release::{
-    APP_MANAGED_MARKER, ArchiveKind, BINARIES, MAX_ARCHIVE_BYTES, MAX_SUMS_BYTES, Plan, Progress,
-    SUMS, Source, Target, WINDOWS_LAUNCHER, client, download_capped, extract, latest_tag,
-    normalize_tag, replace_binaries, replace_binaries_with, verify,
+    APP_MANAGED_MARKER, BINARIES, MAX_SUMS_BYTES, Plan, Program, Progress, SUMS, Source, Target,
+    client, download_capped, fetch, latest_tag, normalize_tag, replace_binaries,
+    replace_binaries_with,
 };
 
 /// How long a release must stay the latest before an unattended update
@@ -56,8 +59,7 @@ pub const SOAK_SECS: i64 = 24 * 60 * 60;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Trigger {
-    /// A local person: `senate update --restart`, or Senate.app's Update
-    /// Now.
+    /// A local person: Senate.app's Update Now.
     Manual,
     /// The daemon on its own (`[update] mode = "auto"`).
     Auto,
@@ -166,22 +168,30 @@ impl UpdateStateRecord {
     pub fn ensure_can_stage(&self) -> anyhow::Result<()> {
         if let UpdatePhase::Swapped { version, .. } = &self.phase {
             bail!(
-                "Senate {version} is installed and waits for senated to restart; restart it (senate setup service restart) before another update"
+                "Senate {version} is installed and waits for senated to restart: run senate update to restart it now"
             );
         }
         Ok(())
     }
 
-    /// The daemon now running is `current`: a pending swap to it is done,
-    /// and the high water mark moves up to it. Returns whether it settled.
+    /// The daemon now running is `current`: a swap to it is done, and the
+    /// high water mark moves up to it. Whatever else the record says of
+    /// `current` or an older version was overtaken: a person installed
+    /// `current` themselves. Returns whether anything changed.
     pub fn settle_after_restart(&mut self, current: &Version) -> bool {
-        let UpdatePhase::Swapped { version, .. } = &self.phase else {
+        let (UpdatePhase::Available { version }
+        | UpdatePhase::Staged { version }
+        | UpdatePhase::Swapped { version, .. }
+        | UpdatePhase::Failed { version, .. }) = &self.phase
+        else {
             return false;
         };
-        if Version::parse(version).ok().as_ref() != Some(current) {
+        if Version::parse(version).is_ok_and(|version| version > *current) {
             return false;
         }
-        if self.high_water().is_none_or(|high| high < *current) {
+        if matches!(self.phase, UpdatePhase::Swapped { .. })
+            && self.high_water().is_none_or(|high| high < *current)
+        {
             self.high_water_version = Some(current.to_string());
         }
         self.phase = UpdatePhase::Idle;
@@ -229,7 +239,7 @@ impl UpdateLock {
     }
 }
 
-/// The new daemon started as `current`: settle a pending swap to it
+/// The daemon started as `current`: settle the record
 /// ([`UpdateStateRecord::settle_after_restart`]). Returns whether it did.
 pub fn settle_after_restart(home: &Path, current: &Version) -> anyhow::Result<bool> {
     let _lock = UpdateLock::acquire(home)?;
@@ -287,8 +297,6 @@ pub struct UnifiedOptions {
     pub cli_dir: Option<PathBuf>,
     /// `/Applications/Senate.app` (macOS).
     pub app_path: Option<PathBuf>,
-    /// Whether that app runs now; `None`: look.
-    pub app_running: Option<bool>,
     /// The CDHash of the daemon running now, when it is the caller.
     pub running_daemon_cdhash: Option<[u8; 20]>,
     /// An official Developer ID signed macOS install
@@ -382,7 +390,7 @@ fn restore_previous(home: &Path, aside: bool) -> anyhow::Result<Vec<PathBuf>> {
         &std::fs::read(&path).with_context(|| format!("reading {}", path.display()))?,
     )
     .with_context(|| format!("reading {}", path.display()))?;
-    let mut by_dir: Vec<(PathBuf, Vec<(PathBuf, String)>)> = Vec::new();
+    let mut by_dir: Vec<(PathBuf, Vec<Program>)> = Vec::new();
     for file in &set.files {
         let dir = file
             .dest
@@ -535,39 +543,26 @@ async fn transact(
         .with_context(|| format!("creating {}", unpacked.display()))?;
     let base = options.source.base(&tag);
     let plan = release_plan(options, &tag, &version, &base);
-    let name = plan.archive_name();
     let client = client(true)?;
-    progress(Progress::Message(locale.pick(
-        format!("正在下载 {name}（{tag}）…"),
-        format!("downloading {name} ({tag})..."),
-    )));
-    let archive = download_capped(&client, &plan.archive_url, MAX_ARCHIVE_BYTES, progress).await?;
-    let sums = download_capped(&client, &plan.checksums_url, MAX_SUMS_BYTES, &mut |_| {}).await?;
-    let sums = String::from_utf8_lossy(&sums).into_owned();
-    let digest = verify(&archive, &sums, &name, locale)?;
-    progress(Progress::Message(locale.pick(
-        format!("SHA-256 校验通过（{digest}）"),
-        format!("verified SHA-256 ({digest})"),
-    )));
-    let mut names: Vec<String> = BINARIES.iter().map(|bin| target.exe(bin)).collect();
-    if target.archive == ArchiveKind::Zip {
-        names.push(WINDOWS_LAUNCHER.to_owned());
-    }
-    let extracted = extract(plan.archive_kind, &archive, &plan.stem(), &names, &unpacked)?;
-    drop(archive);
-    let new: Vec<(PathBuf, String)> = extracted.into_iter().zip(names).collect();
-    #[cfg(unix)]
-    for (path, _) in &new {
-        use std::os::unix::fs::PermissionsExt as _;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755))?;
-    }
+    let (new, sums) = fetch(&client, &plan, target, locale, &unpacked, progress).await?;
     if options.official_macos {
         verify_release_binaries(&new)?;
     }
 
     // Senate.app, verified and staged beside the installed one; nothing
     // installed changes yet.
-    let staged_app = stage_app(options, &version, &base, &sums, &client, progress).await?;
+    let app = options
+        .app_path
+        .as_deref()
+        .filter(|_| options.official_macos);
+    let app = app.map(|path| SenateApp { home, path, locale });
+    let staged_app = match &app {
+        Some(app) => {
+            app.stage(&version, &base, &sums, &work, &client, progress)
+                .await?
+        }
+        None => Staged::Left(AppUpdate::None),
+    };
     record.phase = UpdatePhase::Staged {
         version: version.to_string(),
     };
@@ -604,20 +599,20 @@ async fn transact(
     };
     let prior_daemon_cdhash = prior_daemon_cdhash(home);
 
-    // Senate.app: in place now when it is not running; else at its quit.
-    let staged_app_path = match staged_app {
-        Some(staged) => match place_app(options, &staged) {
-            Ok(None) => None,
-            Ok(Some(waiting)) => Some(waiting),
-            Err(error) => {
-                notes.push(format!(
-                    "Senate.app was not updated ({error:#}); update it from its own menu"
-                ));
-                None
-            }
-        },
-        None => None,
+    let placed = match (&app, staged_app) {
+        (Some(app), Staged::Ready(staged)) => app.place(&staged),
+        (_, Staged::Left(left)) => Ok(left),
+        (None, Staged::Ready(_)) => Ok(AppUpdate::None),
     };
+    match placed {
+        Ok(AppUpdate::Open) => notes.push(
+            "Senate.app is open and was not updated: use Check for Updates in its menu".into(),
+        ),
+        Ok(_) => {}
+        Err(error) => notes.push(format!(
+            "Senate.app was not updated ({error:#}); use Check for Updates in its menu"
+        )),
+    }
 
     if let Some(line) = refresh_hooks(home, locale).await {
         notes.push(line);
@@ -628,14 +623,14 @@ async fn transact(
     record.phase = UpdatePhase::Swapped {
         version: version.to_string(),
         prior_daemon_cdhash,
-        staged_app_path: staged_app_path.clone(),
+        staged_app_path: None,
     };
     record.save(home)?;
     Ok(UnifiedOutcome::Swapped(UpdateApplyReply {
         version: version.to_string(),
         phase: record.phase.clone(),
         restart_required: true,
-        staged_app_path,
+        staged_app_path: None,
         notes,
     }))
 }
@@ -653,7 +648,6 @@ fn release_plan(options: &UnifiedOptions, tag: &str, version: &Version, base: &s
         archive_url: String::new(),
         checksums_url: format!("{base}/{SUMS}"),
         install_dir: options.home.join("bin"),
-        service_dir: None,
         homebrew: false,
         release_page: options.source.release_page(tag),
         cargo: None,
@@ -673,7 +667,7 @@ pub fn release_identifier(name: &str) -> Option<&'static str> {
 
 /// Each binary of an official macOS release meets Senate's Developer ID
 /// requirement.
-fn verify_release_binaries(files: &[(PathBuf, String)]) -> anyhow::Result<()> {
+fn verify_release_binaries(files: &[Program]) -> anyhow::Result<()> {
     #[cfg(target_os = "macos")]
     {
         for (path, name) in files {
@@ -755,7 +749,7 @@ fn cli_destinations(options: &UnifiedOptions, service_dir: Option<&Path>) -> Cli
 /// directories, marking an app-managed one with the new version after.
 fn swap_all(
     options: &UnifiedOptions,
-    new: &[(PathBuf, String)],
+    new: &[Program],
     service_dir: Option<&Path>,
     cli: &CliDestinations,
     aside: bool,
@@ -787,7 +781,7 @@ fn swap_all(
         }
     }
     for (dir, files) in &cli.dirs {
-        let files: Vec<(PathBuf, String)> = files
+        let files: Vec<Program> = files
             .iter()
             .filter_map(|(name, real)| {
                 let from = new.iter().find(|(_, n)| n == name)?.0.clone();
@@ -864,40 +858,94 @@ async fn refresh_hooks(home: &Path, locale: Locale) -> Option<String> {
         .await
 }
 
-/// The `Senate.app` that replaces `options.app_path`, verified and copied
-/// out beside it (`/Applications/.Senate-<v>-<nonce>.app`): only on an
-/// official macOS install whose installed app is the official one, in a
-/// folder this user can write.
-async fn stage_app(
-    options: &UnifiedOptions,
-    version: &Version,
-    base: &str,
-    sums: &str,
-    client: &reqwest::Client,
-    progress: &mut dyn FnMut(Progress),
-) -> anyhow::Result<Option<PathBuf>> {
-    #[cfg(target_os = "macos")]
-    {
-        app::stage(options, version, base, sums, client, progress).await
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        let _ = (options, version, base, sums, client, progress);
-        Ok(None)
+/// What became of Senate.app in an update.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AppUpdate {
+    /// There is no official Senate.app.
+    None,
+    /// It is on this version already, or on a newer one.
+    Current,
+    /// It was replaced.
+    Updated,
+    /// It is open, so it was left as it is: it updates itself.
+    Open,
+    /// This user cannot write to the folder it is in.
+    NotWritable,
+}
+
+/// The new Senate.app beside the installed one, or why there is none.
+enum Staged {
+    #[cfg_attr(not(target_os = "macos"), expect(dead_code))]
+    Ready(PathBuf),
+    Left(AppUpdate),
+}
+
+/// The Senate.app an update of an official install brings along.
+#[derive(Debug, Clone, Copy)]
+pub struct SenateApp<'a> {
+    /// The Senate home whose pin of the app follows.
+    pub home: &'a Path,
+    /// `/Applications/Senate.app`.
+    pub path: &'a Path,
+    pub locale: Locale,
+}
+
+impl SenateApp<'_> {
+    /// Bring the app to `version` of `source`, unless it is there already
+    /// or cannot be replaced now. Nothing is downloaded in those cases.
+    pub async fn update(
+        &self,
+        version: &Version,
+        source: &Source,
+        progress: &mut dyn FnMut(Progress),
+    ) -> anyhow::Result<AppUpdate> {
+        if let Some(left) = self.left_alone(version) {
+            return Ok(left);
+        }
+        let base = source.base(&format!("v{version}"));
+        let client = client(true)?;
+        let sums = download_capped(
+            &client,
+            &format!("{base}/{SUMS}"),
+            MAX_SUMS_BYTES,
+            &mut |_| {},
+        )
+        .await?;
+        let sums = String::from_utf8_lossy(&sums);
+        let work = tempfile::tempdir().context("creating a temporary directory")?;
+        match self
+            .stage(version, &base, &sums, work.path(), &client, progress)
+            .await?
+        {
+            Staged::Ready(staged) => self.place(&staged),
+            Staged::Left(left) => Ok(left),
+        }
     }
 }
 
-/// Put the staged app in place when the app is not running: `None` once
-/// done; else the staged path, for the app to swap in at quit.
-fn place_app(options: &UnifiedOptions, staged: &Path) -> anyhow::Result<Option<PathBuf>> {
-    #[cfg(target_os = "macos")]
-    {
-        app::place(options, staged)
+#[cfg(not(target_os = "macos"))]
+impl SenateApp<'_> {
+    fn left_alone(&self, _version: &Version) -> Option<AppUpdate> {
+        Some(AppUpdate::None)
     }
-    #[cfg(not(target_os = "macos"))]
-    {
-        let _ = options;
-        Ok(Some(staged.to_path_buf()))
+
+    async fn stage(
+        &self,
+        version: &Version,
+        _base: &str,
+        _sums: &str,
+        _work: &Path,
+        _client: &reqwest::Client,
+        _progress: &mut dyn FnMut(Progress),
+    ) -> anyhow::Result<Staged> {
+        Ok(Staged::Left(
+            self.left_alone(version).unwrap_or(AppUpdate::None),
+        ))
+    }
+
+    fn place(&self, _staged: &Path) -> anyhow::Result<AppUpdate> {
+        Ok(AppUpdate::None)
     }
 }
 
@@ -910,100 +958,116 @@ mod app {
     };
     use crate::update::release::MAX_DMG_BYTES;
 
-    /// `/Applications/Senate.app`.
-    pub(super) const DEFAULT_APP: &str = "/Applications/Senate.app";
+    impl SenateApp<'_> {
+        /// Why the app is not replaced by `version` now.
+        pub(super) fn left_alone(&self, version: &Version) -> Option<AppUpdate> {
+            if !self.path.is_dir() || !is_developer_id(self.path, APP_IDENTIFIER) {
+                return Some(AppUpdate::None);
+            }
+            let at = plist_value(
+                &self.path.join("Contents/Info.plist"),
+                "CFBundleShortVersionString",
+            );
+            if at
+                .ok()
+                .and_then(|at| Version::parse(&at).ok())
+                .is_some_and(|at| at >= *version)
+            {
+                return Some(AppUpdate::Current);
+            }
+            if running(self.path) {
+                return Some(AppUpdate::Open);
+            }
+            let writable = self.path.parent().is_some_and(|folder| {
+                tempfile::Builder::new()
+                    .prefix(".senate-update-check")
+                    .tempdir_in(folder)
+                    .is_ok()
+            });
+            (!writable).then_some(AppUpdate::NotWritable)
+        }
 
-    pub(super) fn app_path(options: &UnifiedOptions) -> PathBuf {
-        options
-            .app_path
-            .clone()
-            .unwrap_or_else(|| PathBuf::from(DEFAULT_APP))
+        /// The app at `version`, verified and copied out beside the
+        /// installed one (`/Applications/.Senate-<v>-<nonce>.app`).
+        pub(super) async fn stage(
+            &self,
+            version: &Version,
+            base: &str,
+            sums: &str,
+            work: &Path,
+            client: &reqwest::Client,
+            progress: &mut dyn FnMut(Progress),
+        ) -> anyhow::Result<Staged> {
+            if let Some(left) = self.left_alone(version) {
+                return Ok(Staged::Left(left));
+            }
+            let folder = self.path.parent().context("Senate.app has no folder")?;
+            let name = format!("Senate-{version}.dmg");
+            progress(Progress::Message(self.locale.pick(
+                format!("正在下载 {name}…"),
+                format!("downloading {name}..."),
+            )));
+            let dmg =
+                download_capped(client, &format!("{base}/{name}"), MAX_DMG_BYTES, progress).await?;
+            // The image is checked before it is ever mounted.
+            verify(&dmg, sums, &name, self.locale)?;
+            let image = work.join(&name);
+            std::fs::write(&image, &dmg).with_context(|| format!("writing {}", image.display()))?;
+            drop(dmg);
+
+            let mount = tempfile::Builder::new()
+                .prefix("senate-dmg.")
+                .tempdir()
+                .context("creating a mount point")?;
+            run(
+                "/usr/bin/hdiutil",
+                &[
+                    "attach".as_ref(),
+                    "-nobrowse".as_ref(),
+                    "-readonly".as_ref(),
+                    "-noautoopen".as_ref(),
+                    "-plist".as_ref(),
+                    "-mountpoint".as_ref(),
+                    mount.path().as_os_str(),
+                    image.as_os_str(),
+                ],
+            )?;
+            let copied = copy_out(version, &mount.path().join("Senate.app"), folder);
+            let detached = run(
+                "/usr/bin/hdiutil",
+                &[
+                    "detach".as_ref(),
+                    mount.path().as_os_str(),
+                    "-quiet".as_ref(),
+                ],
+            );
+            let staged = copied?;
+            if let Err(error) = detached {
+                tracing::warn!(%error, "could not detach the Senate disk image");
+            }
+            // Again, as it now is on disk.
+            if let Err(error) = check_app(&staged, version) {
+                let _ = std::fs::remove_dir_all(&staged);
+                return Err(error);
+            }
+            Ok(Staged::Ready(staged))
+        }
+
+        /// Put the staged app in place, unless the app was opened meanwhile.
+        pub(super) fn place(&self, staged: &Path) -> anyhow::Result<AppUpdate> {
+            if running(self.path) {
+                std::fs::remove_dir_all(staged)
+                    .with_context(|| format!("removing {}", staged.display()))?;
+                return Ok(AppUpdate::Open);
+            }
+            swap_app(self.home, self.path, staged)?;
+            Ok(AppUpdate::Updated)
+        }
     }
 
-    pub(super) async fn stage(
-        options: &UnifiedOptions,
-        version: &Version,
-        base: &str,
-        sums: &str,
-        client: &reqwest::Client,
-        progress: &mut dyn FnMut(Progress),
-    ) -> anyhow::Result<Option<PathBuf>> {
-        if !options.official_macos {
-            return Ok(None);
-        }
-        let installed = app_path(options);
-        if !installed.is_dir() || !is_developer_id(&installed, APP_IDENTIFIER) {
-            return Ok(None);
-        }
-        let Some(folder) = installed.parent() else {
-            return Ok(None);
-        };
-        if tempfile::Builder::new()
-            .prefix(".senate-update-check")
-            .tempdir_in(folder)
-            .is_err()
-        {
-            return Ok(None);
-        }
-        let name = format!("Senate-{version}.dmg");
-        progress(Progress::Message(format!("downloading {name}...")));
-        let dmg =
-            download_capped(client, &format!("{base}/{name}"), MAX_DMG_BYTES, progress).await?;
-        // The image is checked before it is ever mounted.
-        verify(&dmg, sums, &name, options.locale)?;
-        let work = options.home.join(UPDATE_DIR).join(version.to_string());
-        std::fs::create_dir_all(&work)?;
-        let image = work.join(&name);
-        std::fs::write(&image, &dmg).with_context(|| format!("writing {}", image.display()))?;
-        drop(dmg);
-
-        let mount = tempfile::Builder::new()
-            .prefix("senate-dmg.")
-            .tempdir()
-            .context("creating a mount point")?;
-        run(
-            "/usr/bin/hdiutil",
-            &[
-                "attach".as_ref(),
-                "-nobrowse".as_ref(),
-                "-readonly".as_ref(),
-                "-noautoopen".as_ref(),
-                "-plist".as_ref(),
-                "-mountpoint".as_ref(),
-                mount.path().as_os_str(),
-                image.as_os_str(),
-            ],
-        )?;
-        let copied = copy_out(options, version, &mount.path().join("Senate.app"), folder);
-        let detached = run(
-            "/usr/bin/hdiutil",
-            &[
-                "detach".as_ref(),
-                mount.path().as_os_str(),
-                "-quiet".as_ref(),
-            ],
-        );
-        let staged = copied?;
-        if let Err(error) = detached {
-            tracing::warn!(%error, "could not detach the Senate disk image");
-        }
-        // Again, as it now is on disk.
-        if let Err(error) = check_app(&staged, version) {
-            let _ = std::fs::remove_dir_all(&staged);
-            return Err(error);
-        }
-        Ok(Some(staged))
-    }
-
-    fn copy_out(
-        options: &UnifiedOptions,
-        version: &Version,
-        app: &Path,
-        folder: &Path,
-    ) -> anyhow::Result<PathBuf> {
+    fn copy_out(version: &Version, app: &Path, folder: &Path) -> anyhow::Result<PathBuf> {
         check_app(app, version)?;
-        let nonce = format!("{:x}", options.now ^ i64::from(std::process::id()));
-        let staged = folder.join(format!(".Senate-{version}-{nonce}.app"));
+        let staged = folder.join(format!(".Senate-{version}-{}.app", std::process::id()));
         let _ = std::fs::remove_dir_all(&staged);
         run("/usr/bin/ditto", &[app.as_os_str(), staged.as_os_str()])?;
         Ok(staged)
@@ -1067,18 +1131,6 @@ mod app {
             .is_ok_and(|status| status.success())
     }
 
-    pub(super) fn place(
-        options: &UnifiedOptions,
-        staged: &Path,
-    ) -> anyhow::Result<Option<PathBuf>> {
-        let installed = app_path(options);
-        if options.app_running.unwrap_or_else(|| running(&installed)) {
-            return Ok(Some(staged.to_path_buf()));
-        }
-        swap_app(&options.home, &installed, staged)?;
-        Ok(None)
-    }
-
     /// Move `staged` over `installed` (the old one aside, put back on any
     /// failure), then re-pin the app.
     pub fn swap_app(home: &Path, installed: &Path, staged: &Path) -> anyhow::Result<()> {
@@ -1099,34 +1151,6 @@ mod app {
         let _ = std::fs::remove_dir_all(&backup);
         Ok(())
     }
-}
-
-/// Put a `Senate.app` an update staged while the app ran
-/// (`staged_app_path`) in place of the installed one, and re-pin it: what
-/// the app does as it quits. Only an app that still verifies is moved.
-#[cfg(target_os = "macos")]
-pub fn swap_staged_app(home: &Path, installed: &Path, staged: &Path) -> anyhow::Result<()> {
-    let _lock = UpdateLock::acquire(home)?;
-    let mut record = UpdateStateRecord::load(home)?;
-    let UpdatePhase::Swapped {
-        version,
-        staged_app_path,
-        ..
-    } = &mut record.phase
-    else {
-        bail!("no Senate.app update is staged");
-    };
-    anyhow::ensure!(
-        staged_app_path.as_deref() == Some(staged),
-        "{} is not the staged Senate.app",
-        staged.display()
-    );
-    let version = Version::parse(version)?;
-    app::check_app(staged, &version)?;
-    app::swap_app(home, installed, staged)?;
-    *staged_app_path = None;
-    record.save(home)?;
-    Ok(())
 }
 
 #[cfg(test)]
@@ -1254,12 +1278,45 @@ mod tests {
         // Still the old daemon: nothing settles.
         assert!(!record.settle_after_restart(&v("0.37.2")));
         assert!(record.ensure_can_stage().is_err());
+        // A person went past it before it ever ran: it is over too.
+        let mut overtaken = record.clone();
+        assert!(overtaken.settle_after_restart(&v("0.39.0")));
+        assert_eq!(overtaken.phase, UpdatePhase::Idle);
+        assert_eq!(overtaken.high_water_version.as_deref(), Some("0.39.0"));
         // The new daemon is up.
         assert!(record.settle_after_restart(&v("0.38.0")));
         assert_eq!(record.phase, UpdatePhase::Idle);
         assert_eq!(record.high_water_version.as_deref(), Some("0.38.0"));
         assert!(record.ensure_can_stage().is_ok());
         assert!(!record.settle_after_restart(&v("0.38.0")), "once");
+    }
+
+    /// `senate update` leaves the record alone: the daemon it starts drops
+    /// what the record still says of that version.
+    #[test]
+    fn a_version_a_person_installed_is_no_longer_on_offer() {
+        let at = |phase| UpdateStateRecord {
+            phase,
+            ..UpdateStateRecord::default()
+        };
+        let version = || "0.38.0".to_owned();
+        for phase in [
+            UpdatePhase::Available { version: version() },
+            UpdatePhase::Staged { version: version() },
+            UpdatePhase::Failed {
+                version: version(),
+                error: "offline".into(),
+            },
+        ] {
+            let mut record = at(phase.clone());
+            assert!(!record.settle_after_restart(&v("0.37.2")), "{phase:?}");
+            assert_eq!(record.phase, phase);
+            assert!(record.settle_after_restart(&v("0.38.0")), "{phase:?}");
+            assert_eq!(record.phase, UpdatePhase::Idle);
+            // Only a swap this daemon made moves the mark.
+            assert_eq!(record.high_water_version, None);
+        }
+        assert!(!at(UpdatePhase::Idle).settle_after_restart(&v("0.38.0")));
     }
 
     #[test]
@@ -1348,7 +1405,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(small.len(), 100);
-        assert_eq!(MAX_ARCHIVE_BYTES, 256 * 1024 * 1024);
+        assert_eq!(crate::update::MAX_ARCHIVE_BYTES, 256 * 1024 * 1024);
         assert_eq!(super::super::release::MAX_DMG_BYTES, 512 * 1024 * 1024);
     }
 
@@ -1477,7 +1534,6 @@ mod tests {
             target: Target::LINUX_X64,
             cli_dir: Some(install.cli.clone()),
             app_path: None,
-            app_running: None,
             running_daemon_cdhash: None,
             official_macos: false,
             now: T0,

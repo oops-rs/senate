@@ -375,7 +375,7 @@ fn version_check(id: &str, ours: &str, probe: &Probe, l: Locale) -> Option<Check
                     probe.url
                 ),
             ),
-            Some("cargo install senate senated"),
+            Some("senate update"),
         )
     } else {
         Check::ok(

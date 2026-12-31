@@ -16,10 +16,8 @@
 //! Windows, where a running `.exe` cannot be replaced, the old one is first
 //! renamed aside to `<name>.old` and removed on a later run.
 //!
-//! The installed service runs its own copies in `<home>/bin`
-//! (`senate setup service install` puts them there). When those exist
-//! apart from where this `senate` lives, they are replaced the same way
-//! after the install, so a service restart runs the new `senated`.
+//! The installed service runs its own copies in `<home>/bin`, which
+//! installing the service again replaces: that is the caller's next step.
 //!
 //! Neither path needs GitHub. A `senate` that Cargo installed (in
 //! `$CARGO_HOME/bin`), or `senate update --cargo`, is updated by
@@ -39,6 +37,8 @@ use serde::Serialize;
 use sha2::{Digest, Sha256};
 
 pub use super::policy::{cargo_bin_dir, cargo_managed, homebrew_managed};
+#[doc(hidden)]
+pub use crate::program::aside_name;
 
 pub const DEFAULT_REPO: &str = "oops-rs/senate";
 /// The crates.io sparse index (`SENATE_CRATES_INDEX_URL` replaces it).
@@ -267,14 +267,24 @@ pub fn normalize_tag(text: &str, locale: Locale) -> anyhow::Result<(String, Vers
 /// (apps/macos/Senate/ManagedDaemon.swift).
 pub const APP_MANAGED_MARKER: &str = ".managed-by-app";
 
-/// Whether `exe` (canonical) is a `senate` Senate.app manages: in an app
-/// bundle's `Contents/Helpers`, under the app's
-/// `Application Support/ai.elata.senate.macos` (or legacy `dev.senate.app`),
-/// or beside its marker; or whether the Senate home `home` is one the
-/// app set up. Senate.app updates those
-/// binaries itself, so `senate update` leaves them alone. A binary someone
-/// installed by hand elsewhere, for a home they set up, is not.
-pub fn app_managed(exe: &Path, home: Option<&Path>) -> bool {
+/// How Senate.app has a hand in the `senate` at `exe`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AppManaged {
+    /// It is inside the app bundle: replacing it would break the app's
+    /// signature.
+    Bundle,
+    /// It is the copy the app installed for the service. The app puts a
+    /// newer one there; so may `senate update`, which keeps the marker.
+    Copy,
+    /// It is somewhere else, but the app set up the Senate home and runs
+    /// its own copy there.
+    Home,
+}
+
+/// How Senate.app manages the `senate` at `exe` (canonical) for the Senate
+/// home `home`; `None` for a binary someone installed by hand for a home
+/// they set up.
+pub fn app_managed(exe: &Path, home: Option<&Path>) -> Option<AppManaged> {
     let in_bundle = exe.parent().is_some_and(|helpers| {
         helpers.ends_with("Contents/Helpers")
             && helpers
@@ -288,15 +298,13 @@ pub fn app_managed(exe: &Path, home: Option<&Path>) -> bool {
             || dir.ends_with("Library/Application Support/dev.senate.app")
     });
     let marked = |dir: Option<&Path>| dir.is_some_and(|d| d.join(APP_MANAGED_MARKER).exists());
-    in_bundle || in_support || marked(exe.parent()) || marked(home)
-}
-
-/// Why `senate update` refuses an app-managed `senate`.
-pub fn app_managed_message(locale: Locale) -> &'static str {
-    locale.pick(
-        "Senate 由 Senate.app 管理。请更新 Senate.app 来升级 senate 和 senated。",
-        "Senate is managed by Senate.app. Update Senate.app to upgrade `senate` and `senated`.",
-    )
+    if in_bundle {
+        Some(AppManaged::Bundle)
+    } else if in_support || marked(exe.parent()) {
+        Some(AppManaged::Copy)
+    } else {
+        marked(home).then_some(AppManaged::Home)
+    }
 }
 
 /// What `senate update` would do, before it downloads anything.
@@ -318,10 +326,6 @@ pub struct Plan {
     #[serde(skip_serializing_if = "String::is_empty")]
     pub checksums_url: String,
     pub install_dir: PathBuf,
-    /// The service's own copies (`<home>/bin`), updated after
-    /// `install_dir`: see [`service_copies_dir`].
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub service_dir: Option<PathBuf>,
     /// The running `senate` is Homebrew's: `brew upgrade senate` updates it.
     pub homebrew: bool,
     #[serde(skip_serializing_if = "String::is_empty")]
@@ -482,7 +486,6 @@ pub async fn plan(
         archive_url: String::new(),
         checksums_url: format!("{base}/{SUMS}"),
         install_dir,
-        service_dir: None,
         homebrew: homebrew_managed(&exe, cellar),
         release_page: source.release_page(&tag),
         cargo: None,
@@ -598,11 +601,7 @@ pub fn extract(
 /// their destinations first; only when every copy is there is any renamed
 /// over the old, so a failure before that leaves the old ones untouched.
 /// `aside`: rename the old one to `<name>.old` first (Windows).
-pub fn replace_binaries(
-    dir: &Path,
-    files: &[(PathBuf, String)],
-    aside: bool,
-) -> anyhow::Result<()> {
+pub fn replace_binaries(dir: &Path, files: &[Program], aside: bool) -> anyhow::Result<()> {
     replace_binaries_with(dir, files, aside, &mut |_, _| Ok(false)).map(drop)
 }
 
@@ -611,7 +610,7 @@ pub fn replace_binaries(
 /// signed). Returns, for each file, what `prepare` said.
 pub fn replace_binaries_with(
     dir: &Path,
-    files: &[(PathBuf, String)],
+    files: &[Program],
     aside: bool,
     prepare: &mut dyn FnMut(&Path, &Path) -> anyhow::Result<bool>,
 ) -> anyhow::Result<Vec<bool>> {
@@ -637,7 +636,7 @@ pub fn replace_binaries_with(
         staged.push((tmp, dest));
     }
     for (done, (tmp, dest)) in staged.iter().enumerate() {
-        if let Err(error) = swap(tmp, dest, aside) {
+        if let Err(error) = crate::program::put(tmp, dest, aside) {
             unstage(&staged[done..]);
             return Err(error).with_context(|| format!("replacing {}", dest.display()));
         }
@@ -655,60 +654,26 @@ fn stage(new: &Path, tmp: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Rename `tmp` over `dest`: a new file, never the old one rewritten.
-fn swap(tmp: &Path, dest: &Path, aside: bool) -> anyhow::Result<()> {
-    let old = aside_name(dest);
-    let moved = aside && dest.exists();
-    if moved {
-        // A `.old` an earlier update left may still be running: then this
-        // one goes aside under a name of its own.
-        let old = if std::fs::remove_file(&old).is_ok() || !old.exists() {
-            old
-        } else {
-            let mut name = old.into_os_string();
-            name.push(format!(".{}", std::process::id()));
-            PathBuf::from(name)
-        };
-        std::fs::rename(dest, &old)?;
-        if let Err(error) = std::fs::rename(tmp, dest) {
-            let _ = std::fs::rename(&old, dest);
-            return Err(error.into());
-        }
-        return Ok(());
-    }
-    std::fs::rename(tmp, dest)?;
-    Ok(())
-}
-
-#[doc(hidden)]
-pub fn aside_name(dest: &Path) -> PathBuf {
-    let mut name = dest.as_os_str().to_owned();
-    name.push(".old");
-    PathBuf::from(name)
-}
-
 /// Remove what an earlier update renamed aside in `dir` (`senate.exe.old`
 /// and the like), where nothing runs it any more.
 pub fn remove_aside(dir: &Path, target: Target) {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
-    };
-    let launcher = (target.exe_suffix == ".exe").then_some(format!("{WINDOWS_LAUNCHER}.old"));
-    let prefixes: Vec<String> = BINARIES
-        .iter()
-        .map(|bin| format!("{}.old", target.exe(bin)))
-        .chain(launcher)
-        .collect();
-    for entry in entries.flatten() {
-        let name = entry.file_name();
-        let name = name.to_string_lossy();
-        if prefixes.iter().any(|prefix| {
-            name.strip_prefix(prefix.as_str())
-                .is_some_and(|rest| rest.is_empty() || rest.starts_with('.'))
-        }) {
-            let _ = std::fs::remove_file(entry.path());
-        }
+    for name in release_names(target) {
+        crate::program::remove_aside(&dir.join(name));
     }
+}
+
+/// A new program: where it is, and the name it is installed by.
+pub type Program = (PathBuf, String);
+
+/// The programs in a release for `target`; the Windows launcher, which a
+/// release may lack, last.
+pub(crate) fn release_names(target: Target) -> Vec<String> {
+    let launcher = (target.exe_suffix == ".exe").then(|| WINDOWS_LAUNCHER.to_owned());
+    BINARIES
+        .iter()
+        .map(|bin| target.exe(bin))
+        .chain(launcher)
+        .collect()
 }
 
 /// On Windows, as `senate` starts: remove the binaries the last update
@@ -732,7 +697,7 @@ pub struct DownloadProgress {
     pub total: Option<u64>,
 }
 
-/// Status and byte-progress updates emitted by [`install_with_progress`].
+/// Status and byte-progress updates emitted by [`install`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Progress {
     Message(String),
@@ -740,37 +705,23 @@ pub enum Progress {
     DownloadFinished(DownloadProgress),
 }
 
-/// Download, check and install the plan's release. Progress goes to
-/// `progress`. Returns the paths written.
-pub async fn install(
+/// Download the plan's archive and its checksums, check one against the
+/// other, and unpack the programs into `into`: each with its name, ready to
+/// run. Also the checksums, for what else of the release is to be checked.
+pub(crate) async fn fetch(
+    client: &reqwest::Client,
     plan: &Plan,
     target: Target,
     locale: Locale,
-    progress: &mut dyn FnMut(String),
-) -> anyhow::Result<Vec<PathBuf>> {
-    install_with_progress(plan, target, locale, &mut |event| {
-        if let Progress::Message(line) = event {
-            progress(line);
-        }
-    })
-    .await
-}
-
-/// Download, check and install the plan's release, streaming byte-level
-/// download progress to `progress`. Returns the paths written.
-pub async fn install_with_progress(
-    plan: &Plan,
-    target: Target,
-    locale: Locale,
+    into: &Path,
     progress: &mut dyn FnMut(Progress),
-) -> anyhow::Result<Vec<PathBuf>> {
+) -> anyhow::Result<(Vec<Program>, String)> {
     let name = plan.archive_name();
-    let client = client(true)?;
     progress(Progress::Message(locale.pick(
         format!("正在下载 {name}（{}）…", plan.tag),
         format!("downloading {name} ({})...", plan.tag),
     )));
-    let archive = download_with_progress(&client, &plan.archive_url, progress)
+    let archive = download_capped(client, &plan.archive_url, MAX_ARCHIVE_BYTES, progress)
         .await
         .map_err(|error| {
             error.context(locale.pick(
@@ -781,28 +732,46 @@ pub async fn install_with_progress(
                 ),
             ))
         })?;
-    let sums = download_capped(&client, &plan.checksums_url, MAX_SUMS_BYTES, &mut |_| {}).await?;
-    let sums = String::from_utf8_lossy(&sums);
+    let sums = download_capped(client, &plan.checksums_url, MAX_SUMS_BYTES, &mut |_| {}).await?;
+    let sums = String::from_utf8_lossy(&sums).into_owned();
     let digest = verify(&archive, &sums, &name, locale)?;
     progress(Progress::Message(locale.pick(
         format!("SHA-256 校验通过（{digest}）"),
         format!("verified SHA-256 ({digest})"),
     )));
-
-    let unpacked = tempfile::tempdir().context("creating a temporary directory")?;
-    let mut names: Vec<String> = BINARIES.iter().map(|bin| target.exe(bin)).collect();
-    if target.exe_suffix == ".exe" {
-        names.push(WINDOWS_LAUNCHER.to_owned());
+    let names = release_names(target);
+    let extracted = extract(plan.archive_kind, &archive, &plan.stem(), &names, into)?;
+    #[cfg(unix)]
+    for path in &extracted {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755))?;
     }
-    let extracted = extract(
-        plan.archive_kind,
-        &archive,
-        &plan.stem(),
-        &names,
-        unpacked.path(),
-    )?;
     // The optional launcher is last, so every returned path matches its name.
-    let files: Vec<(PathBuf, String)> = extracted.into_iter().zip(names).collect();
+    Ok((extracted.into_iter().zip(names).collect(), sums))
+}
+
+/// Download, check and install the plan's release, streaming byte-level
+/// download progress to `progress`. `check` sees the unpacked programs
+/// before any installed one is replaced: an error from it changes nothing.
+/// Returns the paths written.
+pub async fn install(
+    plan: &Plan,
+    target: Target,
+    locale: Locale,
+    check: &dyn Fn(&[Program]) -> anyhow::Result<()>,
+    progress: &mut dyn FnMut(Progress),
+) -> anyhow::Result<Vec<PathBuf>> {
+    let unpacked = tempfile::tempdir().context("creating a temporary directory")?;
+    let (files, _) = fetch(
+        &client(true)?,
+        plan,
+        target,
+        locale,
+        unpacked.path(),
+        progress,
+    )
+    .await?;
+    check(&files)?;
     replace_binaries(&plan.install_dir, &files, target.exe_suffix == ".exe").map_err(|error| {
         error.context(locale.pick(
             format!("无法写入 {}", plan.install_dir.display()),
@@ -813,162 +782,6 @@ pub async fn install_with_progress(
         .into_iter()
         .map(|(_, name)| plan.install_dir.join(name))
         .collect())
-}
-
-/// Where the installed service's own copies of the programs are, when an
-/// update must replace them too: `<home>/bin` already holds a `senated` or
-/// `senate` (or the service is installed and runs from there), it is not
-/// `install_dir` itself, and Senate.app does not manage it. Only looks:
-/// creates and changes nothing.
-pub fn service_copies_dir(
-    install_dir: &Path,
-    home: &Path,
-    service_installed: bool,
-    target: Target,
-) -> Option<PathBuf> {
-    let dir = home.join("bin").canonicalize().ok()?;
-    if !dir.is_dir() {
-        return None;
-    }
-    let same = install_dir
-        .canonicalize()
-        .is_ok_and(|install_dir| install_dir == dir);
-    let managed = [home, dir.as_path()]
-        .iter()
-        .any(|d| d.join(APP_MANAGED_MARKER).exists());
-    if same || managed {
-        return None;
-    }
-    let holds_ours = BINARIES
-        .iter()
-        .any(|bin| dir.join(target.exe(bin)).is_file());
-    (holds_ours || service_installed).then_some(dir)
-}
-
-/// What became of the service's own copies after an install.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub enum ServiceSync {
-    /// There were none to keep in step (see [`service_copies_dir`]).
-    #[default]
-    Untouched,
-    /// The new programs replaced them: `paths`, in `dir`.
-    Synced { dir: PathBuf, paths: Vec<PathBuf> },
-    /// They could not be replaced and still are the old version.
-    Failed { dir: PathBuf, error: String },
-}
-
-impl ServiceSync {
-    /// The paths this wrote.
-    pub fn paths(&self) -> &[PathBuf] {
-        match self {
-            Self::Synced { paths, .. } => paths,
-            Self::Untouched | Self::Failed { .. } => &[],
-        }
-    }
-
-    /// What to tell someone whose service copies are still old.
-    pub fn warning(&self, locale: Locale) -> Option<String> {
-        let Self::Failed { dir, error } = self else {
-            return None;
-        };
-        Some(locale.pick(
-            format!(
-                "警告：无法更新服务在 {} 中的 senate 和 senated（{error}），服务仍在运行旧版本。准备好后请在你自己的终端运行：senate setup service install --yes",
-                dir.display()
-            ),
-            format!(
-                "warning: could not update the service's senate and senated in {} ({error}); the service still runs the old version. When ready, run from your own terminal: senate setup service install --yes",
-                dir.display()
-            ),
-        ))
-    }
-}
-
-/// Replace the service's own copies in `plan.service_dir` with the
-/// programs just `installed` (paths [`install_with_progress`] returned),
-/// each staged beside its destination and renamed over it, so a running
-/// `senated` keeps the file it started from.
-pub fn sync_service_copies(plan: &Plan, target: Target, installed: &[PathBuf]) -> ServiceSync {
-    let Some(dir) = plan.service_dir.clone() else {
-        return ServiceSync::Untouched;
-    };
-    let files: Vec<(PathBuf, String)> = installed
-        .iter()
-        .filter_map(|path| {
-            let name = path.file_name()?.to_string_lossy().into_owned();
-            Some((path.clone(), name))
-        })
-        .collect();
-    let aside = target.exe_suffix == ".exe";
-    if aside {
-        remove_aside(&dir, target);
-    }
-    // The service's `senated` is signed as it is staged, before the
-    // rename (see `service::prepare_staged_program`); one signed so is
-    // recorded as a current copy of what it was copied from.
-    let synced = replace_binaries_with(&dir, &files, aside, &mut |staged, dest| {
-        crate::service::prepare_staged_program(staged, dest)
-    })
-    .and_then(|signed| {
-        for ((from, name), signed) in files.iter().zip(signed) {
-            let bytes =
-                std::fs::read(from).with_context(|| format!("reading {}", from.display()))?;
-            crate::service::record_signed_copy(&dir.join(name), &bytes, signed)?;
-        }
-        Ok(())
-    });
-    match synced {
-        Ok(()) => ServiceSync::Synced {
-            paths: files.into_iter().map(|(_, name)| dir.join(name)).collect(),
-            dir,
-        },
-        Err(error) => ServiceSync::Failed {
-            dir,
-            error: format!("{error:#}"),
-        },
-    }
-}
-
-/// After the service's copies were synced: pin the new `<home>/bin/senated`
-/// in place of the old one (macOS, when a pin is recorded), so the service
-/// restarted onto it still proves itself. `Some` warning when that failed.
-pub fn refresh_service_pin(service: &ServiceSync, locale: Locale) -> Option<String> {
-    let ServiceSync::Synced { dir, .. } = service else {
-        return None;
-    };
-    #[cfg(target_os = "macos")]
-    {
-        let home = dir.parent()?;
-        let senated = dir.join("senated");
-        if !senated.is_file() {
-            return None;
-        }
-        crate::app_confirmation::macos::refresh_daemon_pin(home, &senated)
-            .err()
-            .map(|error| {
-                locale.pick(
-                    format!(
-                        "警告：无法更新已固定的 senated 代码哈希（{error:#}）。准备好后请在你自己的终端运行：senate setup service install --yes"
-                    ),
-                    format!(
-                        "warning: could not re-pin the updated senated's code hash ({error:#}). When ready, run from your own terminal: senate setup service install --yes"
-                    ),
-                )
-            })
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        let _ = (dir, locale);
-        None
-    }
-}
-
-async fn download_with_progress(
-    client: &reqwest::Client,
-    url: &str,
-    progress: &mut dyn FnMut(Progress),
-) -> anyhow::Result<Vec<u8>> {
-    download_capped(client, url, MAX_ARCHIVE_BYTES, progress).await
 }
 
 /// Download `url` whole, refusing it once it would pass `cap` bytes: by
@@ -1013,76 +826,6 @@ pub async fn download_capped(
         total,
     }));
     Ok(bytes)
-}
-
-/// What to run after an install: the service runs the new `senated` once
-/// restarted when its copies were updated, else once reinstalled; the
-/// Senate app is updated on its own.
-pub fn next_steps(
-    plan: &Plan,
-    service_installed: bool,
-    service: &ServiceSync,
-    app_installed: bool,
-    locale: Locale,
-) -> String {
-    let mut out = String::new();
-    if let ServiceSync::Synced { dir, .. } = service {
-        out.push_str(&locale.pick(
-            format!(
-                "服务在 {} 中的 senate 和 senated 也已更新。\n",
-                dir.display()
-            ),
-            format!(
-                "The service's senate and senated in {} were updated too.\n",
-                dir.display()
-            ),
-        ));
-    }
-    out.push_str(locale.pick("\n下一步：\n", "\nNext steps:\n"));
-    if let ServiceSync::Failed { dir, .. } = service {
-        out.push_str(&locale.pick(
-            format!(
-                "  senate setup service install --yes   {} 中的服务程序仍是旧版本：重新安装服务以运行新的 senated\n",
-                dir.display()
-            ),
-            format!(
-                "  senate setup service install --yes   The service's programs in {} are still the old version: reinstall the service to run the new senated\n",
-                dir.display()
-            ),
-        ));
-    } else if service_installed && matches!(service, ServiceSync::Synced { .. }) {
-        out.push_str(locale.pick(
-            "  senate setup service restart         准备好后在你自己的终端运行，让后台守护进程切换到新的 senated（正在运行的守护进程未被重启）\n",
-            "  senate setup service restart         Run from your own terminal when ready, so the background daemon switches to the new senated (the running daemon was not restarted)\n",
-        ));
-    } else if service_installed {
-        out.push_str(locale.pick(
-            "  senate setup service install --yes   让服务运行新的 senated（正在运行的守护进程未被重启）\n",
-            "  senate setup service install --yes   Run the new senated as the service (the running daemon was not restarted)\n",
-        ));
-    } else {
-        out.push_str(locale.pick(
-            "  重启正在运行的 senated，让它运行新版本\n",
-            "  Restart senated if it is running, to run the new version\n",
-        ));
-    }
-    out.push_str(locale.pick(
-        "  senate setup doctor                  检查一切正常\n",
-        "  senate setup doctor                  Check that everything is in order\n",
-    ));
-    if app_installed && !plan.release_page.is_empty() {
-        out.push_str(&locale.pick(
-            format!(
-                "\n也在用 Senate 应用？在 {} 下载 Senate-{}.dmg。\n",
-                plan.release_page, plan.target_version
-            ),
-            format!(
-                "\nAlso using the Senate app? Senate-{}.dmg is on {}\n",
-                plan.target_version, plan.release_page
-            ),
-        ));
-    }
-    out
 }
 
 /// The latest version a mirror (`SENATE_DOWNLOAD_BASE_URL`) offers: its
@@ -1291,7 +1034,6 @@ pub async fn plan_cargo(
         archive_url: String::new(),
         checksums_url: String::new(),
         install_dir: dir,
-        service_dir: None,
         homebrew: false,
         release_page: String::new(),
         cargo: Some(CargoPlan {
@@ -1315,8 +1057,7 @@ pub fn install_cargo(plan: &Plan, target: Target, locale: Locale) -> anyhow::Res
     let status = std::process::Command::new(program)
         .args(args)
         .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::inherit())
-        .stderr(std::process::Stdio::inherit())
+        .stdout(std::io::stderr())
         .status()
         .with_context(|| {
             locale.pick(
@@ -1328,12 +1069,9 @@ pub fn install_cargo(plan: &Plan, target: Target, locale: Locale) -> anyhow::Res
         status.success(),
         "{}",
         locale.pick(
+            format!("{} 失败（{status}）；服务没有改动", cargo.command.join(" ")),
             format!(
-                "{} 失败（{status}）；没有改动服务的副本",
-                cargo.command.join(" ")
-            ),
-            format!(
-                "{} failed ({status}); the service's copies were not changed",
+                "{} failed ({status}); the service was not changed",
                 cargo.command.join(" ")
             ),
         )
