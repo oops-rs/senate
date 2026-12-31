@@ -40,6 +40,8 @@ type Subscriber = (usize, mpsc::UnboundedSender<Vec<u8>>);
 pub struct CodexState {
     pub threads: HashMap<String, FakeThread>,
     pub loaded_list_unsupported: bool,
+    /// A method that answers with an error.
+    pub refused: Option<&'static str>,
     model_settings: HashMap<String, ModelSettings>,
     pub reported_effort_override: Option<String>,
     /// Every request, `(method, params)`, in arrival order.
@@ -464,6 +466,7 @@ fn answer(st: &mut CodexState, method: &str, params: &Value) -> Result<Value, St
     let thread_id = params["threadId"].as_str().unwrap_or_default().to_string();
     let thread = st.threads.get(&thread_id).cloned();
     match method {
+        _ if st.refused == Some(method) => Err(format!("{method} refused")),
         "initialize" => Ok(json!({
             "userAgent": "fake/0.167.0",
             "codexHome": "/nonexistent",
@@ -492,6 +495,10 @@ fn answer(st: &mut CodexState, method: &str, params: &Value) -> Result<Value, St
             Ok(json!({"thread": {"id": id}}))
         }
         "thread/inject_items" if thread.is_some() => Ok(json!({})),
+        "thread/archive" if thread.is_some() => {
+            st.threads.remove(&thread_id);
+            Ok(json!({}))
+        }
         "thread/name/set" if thread.is_some() => Ok(json!({})),
         "thread/settings/update" if thread.as_ref().is_some_and(|thread| thread.loaded) => {
             let settings = st.model_settings.entry(thread_id.clone()).or_default();

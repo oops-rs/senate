@@ -4897,8 +4897,10 @@ async fn expect_spawn_outcome_unknown(h: &Harness, request: &Request) -> ipc::Ip
     error
 }
 
+/// Nothing is left of a launch that was undone. It says why it failed, and
+/// the same attempt starts a session once the cause is gone.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn spawn_attempt_stays_unknown_if_the_session_receipt_was_not_saved() {
+async fn spawn_attempt_that_was_undone_says_why_and_may_be_made_again() {
     let (mut h, project, _) = fixture_daemon(2).await;
     let request = tracked_spawn(project, None);
     let db = rusqlite::Connection::open(h.paths.state_db()).unwrap();
@@ -4906,6 +4908,42 @@ async fn spawn_attempt_stays_unknown_if_the_session_receipt_was_not_saved() {
     db.execute_batch(
         "CREATE TRIGGER fail_spawn_receipt BEFORE UPDATE ON spawn_attempts
          WHEN json_type(NEW.record, '$.phase.Bound') IS NOT NULL
+         BEGIN SELECT RAISE(ABORT, 'injected receipt failure'); END;",
+    )
+    .unwrap();
+
+    for _ in 0..2 {
+        let error = ipc::request::<SpawnReply>(&h.socket(), &request, TIMEOUT, TIMEOUT)
+            .await
+            .unwrap_err();
+        let ipc::ClientError::Remote(error) = error else {
+            panic!("expected a daemon error, got {error}");
+        };
+        assert_ne!(error.code, ipc::codes::SPAWN_OUTCOME_UNKNOWN);
+        assert!(
+            error.message.contains("injected receipt failure"),
+            "{error}"
+        );
+        assert!(h.store().all_sessions().unwrap().is_empty());
+    }
+    db.execute_batch("DROP TRIGGER fail_spawn_receipt").unwrap();
+    h.stop().await;
+    start(&mut h).await;
+    let reply: SpawnReply = call(&h, &request).await;
+    assert_eq!(call::<SpawnReply>(&h, &request).await, reply);
+    assert_eq!(h.store().all_sessions().unwrap().len(), 1);
+    h.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn spawn_attempt_stays_unknown_if_its_end_could_not_be_recorded() {
+    let (mut h, project, _) = fixture_daemon(2).await;
+    let request = tracked_spawn(project, None);
+    let db = rusqlite::Connection::open(h.paths.state_db()).unwrap();
+    db.busy_timeout(TIMEOUT).unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER fail_spawn_receipt BEFORE UPDATE ON spawn_attempts
+         WHEN json_extract(OLD.record, '$.phase') = 'Launching'
          BEGIN SELECT RAISE(ABORT, 'injected receipt failure'); END;",
     )
     .unwrap();
@@ -6155,7 +6193,7 @@ async fn unnamed_agy(body: &str, agy_naming: Duration) -> String {
         &h.socket(),
         &Request::Spawn {
             remote_caller: None,
-            attempt_id: None,
+            attempt_id: Some(uuid::Uuid::now_v7().to_string()),
             session: Default::default(),
             runtime: Some(HostedRuntime::Agy),
             profile: None,
@@ -6175,6 +6213,7 @@ async fn unnamed_agy(body: &str, agy_naming: Duration) -> String {
     .await
     .unwrap_err()
     .to_string();
+    assert!(!error.contains("outcome unknown"), "{error}");
     assert!(h.store().all_sessions().unwrap().is_empty());
     let hosts = h.paths.home().join("hosts");
     eventually("the unnamed host removed", TIMEOUT, || {
@@ -7288,7 +7327,7 @@ async fn harness_bootstrap_shared_launch_starts_once_and_retries() {
     start(&mut h).await;
     let request = Request::Spawn {
         remote_caller: None,
-        attempt_id: None,
+        attempt_id: Some(uuid::Uuid::now_v7().to_string()),
         session: Default::default(),
         runtime: Some(HostedRuntime::Codex),
         profile: None,
@@ -7327,6 +7366,22 @@ async fn harness_bootstrap_shared_launch_starts_once_and_retries() {
     assert_eq!(std::fs::read_to_string(&actions).unwrap(), "start\n");
 
     std::fs::remove_file(fail).unwrap();
+    // A thread that could not be prepared is archived.
+    fake.state.lock().unwrap().refused = Some("thread/inject_items");
+    let error = ipc::request::<SpawnReply>(&h.socket(), &request, TIMEOUT, TIMEOUT)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("answered thread/inject_items") && !error.contains("outcome unknown"),
+        "{error}"
+    );
+    {
+        let mut codex = fake.state.lock().unwrap();
+        assert!(codex.threads.is_empty());
+        codex.refused = None;
+    }
+
     let reply: SpawnReply = call(&h, &request).await;
     assert!(reply.session_id.starts_with("hosted-thread-"));
     assert_eq!(std::fs::read_to_string(actions).unwrap(), "start\nstart\n");
@@ -7335,7 +7390,7 @@ async fn harness_bootstrap_shared_launch_starts_once_and_retries() {
             .iter()
             .filter(|m| *m == "thread/start")
             .count(),
-        1
+        2
     );
     h.stop().await;
 }

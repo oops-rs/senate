@@ -1894,6 +1894,9 @@ impl Shared {
                             _ => IpcError::new(codes::SERVER, "timed out seeding the Codex thread"),
                         };
                         return if rollback_errors.is_empty() {
+                            if let Some(attempt) = attempt {
+                                attempt.launch_undone();
+                            }
                             Err(error)
                         } else {
                             Err(IpcError::new(
@@ -2005,13 +2008,15 @@ impl Shared {
         let mut staged = None;
         let mut recorded_model = model.clone();
         let check_cwd = cwd.clone();
+        // What could not be undone of a launch that failed.
+        let mut rollback = Vec::new();
         let result: Result<(), IpcError> = async {
             if unnamed {
                 // A new agy names its conversation only once it runs: start
                 // it, then wait for verified conversation evidence.
                 let guard=self.check_appointment(&committee,appointment.as_ref()).await?;
                 let (child, errors) = start_terminal(&cwd, attempt.as_deref_mut())?;
-                let (ready, ack) = await_ready(child, &errors).await?;
+                let (ready, ack) = await_ready(child, &errors, &mut rollback).await?;
                 drop(guard);
                 let owner = process.insert(ready);
                 publication = Some(ack);
@@ -2063,7 +2068,7 @@ impl Shared {
             if !unnamed {
                 let guard=self.check_appointment(&committee,appointment.as_ref()).await?;
                 let (child, errors) = start_terminal(&cwd, attempt.as_deref_mut())?;
-                let (ready, ack) = await_ready(child, &errors).await?;
+                let (ready, ack) = await_ready(child, &errors, &mut rollback).await?;
                 drop(guard);
                 process = Some(ready);
                 publication = Some(ack);
@@ -2206,7 +2211,7 @@ impl Shared {
             }).await.map_err(|_| IpcError::new(codes::SERVER, "timed out publishing the hosted session"))??;
             // Last fallible publication step. Until the receipt is durable
             // the binding is provisional and a failure still rolls it back.
-            if let Some(attempt) = attempt {
+            if let Some(attempt) = attempt.as_deref_mut() {
                 attempt.bind_worker(&self.store, &reply)?;
             }
             // The publication is committed. Losing the host at this point
@@ -2245,11 +2250,8 @@ impl Shared {
         .await;
         if let Err(error) = result {
             drop(publication);
-            let mut rollback = Vec::new();
-            if let Some(process) = process
-                && let Err(stop) = process.stop().await
-            {
-                rollback.push(format!("could not stop terminal host: {stop}"));
+            if let Some(process) = process {
+                rollback.extend(process.stop().await.err().map(still_running));
             }
             if let Some(seed_cursor) = staged
                 && let Err(error) = self.store.discard_hosted_launch(&reply, &id, seed_cursor)
@@ -2293,6 +2295,9 @@ impl Shared {
                 .await;
             }
             return if rollback.is_empty() {
+                if let Some(attempt) = attempt {
+                    attempt.launch_undone();
+                }
                 Err(error)
             } else {
                 Err(IpcError::new(
@@ -2507,18 +2512,25 @@ fn with_host_report(error: IpcError, errors: &std::fs::File) -> IpcError {
     IpcError::new(&error.code, format!("{error}: {}", details.trim()))
 }
 
+fn still_running(stop: IpcError) -> String {
+    format!("could not stop terminal host: {stop}")
+}
+
+/// Wait for the terminal host `child` to be ready. One that fails is
+/// stopped, or `rollback` says why not.
 async fn await_ready(
     mut child: Child,
     errors: &std::fs::File,
+    rollback: &mut Vec<String>,
 ) -> Result<(HostProcess, ChildStdin), IpcError> {
     let Some(ack) = child.stdin.take() else {
-        let _ = stop_child(&mut child).await;
+        rollback.extend(stop_child(&mut child).await.err().map(still_running));
         return Err(IpcError::internal(
             "the terminal host has no publication pipe",
         ));
     };
     let Some(mut ready) = child.stdout.take() else {
-        let _ = stop_child(&mut child).await;
+        rollback.extend(stop_child(&mut child).await.err().map(still_running));
         return Err(IpcError::internal(
             "the terminal host has no readiness pipe",
         ));
@@ -2535,9 +2547,7 @@ async fn await_ready(
     };
     let process = HostProcess::monitor(child);
     if let Err(error) = result {
-        if let Err(stop_error) = process.stop().await {
-            tracing::warn!(%stop_error, "stopping a failed terminal launch");
-        }
+        rollback.extend(process.stop().await.err().map(still_running));
         return Err(with_host_report(error, errors));
     }
     Ok((process, ack))

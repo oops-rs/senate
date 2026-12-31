@@ -90,6 +90,18 @@ pub(super) async fn rig_under(
                 routes.send(request, in_person).await
             });
         }
+        if let Ok((what, tries)) = AWAY.try_with(Clone::clone)
+            && text.contains(what)
+        {
+            tries.fetch_add(1, Ordering::SeqCst);
+            return Box::pin(async {
+                Ok(http::Response::builder()
+                    .status(503)
+                    .body(String::new())
+                    .unwrap()
+                    .into())
+            });
+        }
         if text.contains("fixture-refuse") {
             return Box::pin(async {
                 Ok(http::Response::builder()
@@ -762,6 +774,68 @@ async fn appointed_queue_posts_the_first_task_once() -> anyhow::Result<()> {
         }
         server.shutdown().await?;
     }
+    Ok(())
+}
+
+/// A worker that waited for a place and then failed to start is dropped. Its
+/// asker is told why, and the queue does not start it again.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_queued_launch_that_was_undone_is_dropped_with_a_word() -> anyhow::Result<()> {
+    let dir = crate::testenv::short_tempdir()?;
+    let (server, front) = rig(dir.path(), Arc::new(senate_log::MemoryStore::new())).await;
+    let shared = front.primary();
+    enable(&front).await;
+    appoint(shared, "lead").await;
+    let c = project();
+    let caller = ipc::RemoteSpawnCaller::Session {
+        senator: agent("lead"),
+        committee: Some(c.clone()),
+        managed_acp: false,
+    };
+    let mut input = first_task_input(dir.path())?;
+    input.duty = None;
+    let file = Paths::new(dir.path()).senate_toml();
+    let config = std::fs::read_to_string(&file)?;
+    let allowed = "allow_agent_spawn_from = [\"studio\"]\n[worktrees]";
+    std::fs::write(&file, config.replace("[worktrees]", allowed))?;
+    let every_place = async || -> Result<Vec<_>, IpcError> {
+        let mut held = Vec::new();
+        for i in 0..8 {
+            let id = i.to_string();
+            let place = shared.reserve_worker(&c, &id, "lead".into(), workers::Source::Agent);
+            held.push(place.await?);
+        }
+        Ok(held)
+    };
+    let held = every_place().await?;
+    let id = ipc::new_spawn_attempt_id();
+    let nobody = SessionSelector::default();
+    let waiting = Box::pin(shared.on_spawn_attempt(&nobody, Some(&caller), input, &id));
+    assert_eq!(waiting.await.unwrap_err().code, "worker_waiting");
+    drop(held);
+    // The server is away for a moment: before it began, the launch would
+    // only have waited for it.
+    let tries = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    for _ in 0..3 {
+        let away = (" spawned ", tries.clone());
+        let round = AWAY.scope(away, Box::pin(shared.drain_workers()));
+        round.await?;
+    }
+    assert_eq!(tries.load(Ordering::SeqCst), 1);
+    let saved: serde_json::Value =
+        serde_json::from_str(&shared.store.spawn_attempt(&id)?.unwrap())?;
+    assert_eq!(saved["phase"], "Withdrawn");
+    assert!(shared.store.hosted_sessions()?.is_empty());
+    // Its place is free, and it is not in the queue any more.
+    assert_eq!(every_place().await?.len(), 8);
+    let page = shared.api.events(&c, Seq::ZERO, None).await?;
+    let said = |text: &str| {
+        let bodies = page.events.iter().filter_map(|e| e["body"].as_str());
+        bodies.filter(|body| body.contains(text)).count()
+    };
+    assert_eq!(said(&format!("Queued worker {id} dropped.")), 1, "{page:?}");
+    server.shutdown().await?;
     Ok(())
 }
 
@@ -2924,6 +2998,10 @@ async fn review_cf_waiting_json() -> anyhow::Result<()> {
 }
 
 tokio::task_local! {static CF_HOLD: Arc<(&'static str,tokio::sync::Notify,tokio::sync::Notify)>;}
+tokio::task_local! {
+    /// The server does not take what holds this text. Counts the tries.
+    static AWAY: (&'static str, Arc<std::sync::atomic::AtomicUsize>);
+}
 #[cfg(unix)]
 #[tokio::test]
 async fn review_cf_start_swap() -> anyhow::Result<()> {

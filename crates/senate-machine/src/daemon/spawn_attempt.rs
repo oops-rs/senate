@@ -1,6 +1,7 @@
 //! Durable receipt for one hosted spawn. The preparing state is safe to
 //! retry. Once creation may have started, only a recorded receipt can tell
-//! us which session it produced.
+//! us which session it produced. A launch that failed and was undone returns
+//! to the preparing state.
 
 use serde::{Deserialize, Serialize};
 use uuid::{Uuid, Version};
@@ -62,6 +63,7 @@ pub(super) struct SpawnAttempt {
     expires: i64,
     record: Record,
     saved: String,
+    undone: bool,
 }
 
 impl SpawnAttempt {
@@ -137,6 +139,11 @@ impl SpawnAttempt {
             });
         }
         self.advance(store, Phase::Launching)
+    }
+
+    /// The launch failed, and nothing of it is left.
+    pub(super) fn launch_undone(&mut self) {
+        self.undone = true;
     }
 
     pub(super) fn record_created(
@@ -397,6 +404,7 @@ impl Shared {
                 record,
                 expires,
                 saved,
+                undone: false,
             };
             let auth = self.saved_authority(&attempt.record).await;
             Box::pin(self.resume_worker(&mut attempt, auth.as_ref().map_err(Clone::clone)))
@@ -558,6 +566,14 @@ impl Shared {
         Ok(reply)
     }
 
+    fn withdrawn(&self, id: &str) -> bool {
+        let saved = self.store.spawn_attempt(id).ok().flatten();
+        saved.is_some_and(|json| {
+            serde_json::from_str::<Record>(&json)
+                .is_ok_and(|record| matches!(record.phase, Phase::Withdrawn))
+        })
+    }
+
     pub(super) async fn retry_worker(&self, entry: workers::Entry) {
         // The launch lock covers begin_launch through durable creation.
         // Seeing Launching under it means the writer has gone away.
@@ -610,10 +626,14 @@ impl Shared {
             .run_spawn_attempt(&caller, remote.as_ref(), input, &entry.id, true)
             .await
         {
-            if matches!(
-                error.code.as_str(),
-                "worker_waiting" | codes::SERVER | codes::MACHINE_OFFLINE
-            ) {
+            // Undone after it had begun. Whatever the reason, it is over.
+            let over = self.withdrawn(&entry.id);
+            if !over
+                && matches!(
+                    error.code.as_str(),
+                    "worker_waiting" | codes::SERVER | codes::MACHINE_OFFLINE
+                )
+            {
                 return;
             }
             if error.code == codes::SPAWN_OUTCOME_UNKNOWN {
@@ -621,11 +641,12 @@ impl Shared {
                 return;
             }
             record.phase = Phase::Withdrawn;
-            if let Ok(next) = serde_json::to_string(&record)
-                && self
-                    .store
-                    .advance_spawn_attempt(&entry.id, &json, &next)
-                    .unwrap_or(false)
+            if over
+                || serde_json::to_string(&record).is_ok_and(|next| {
+                    self.store
+                        .advance_spawn_attempt(&entry.id, &json, &next)
+                        .unwrap_or(false)
+                })
             {
                 let _ = self.remove_waiter(entry.id.clone()).await;
                 let body = self.locale.pick(
@@ -706,6 +727,15 @@ impl Shared {
             term: auth.term(),
             queued,
         };
+        // If the process dies after the hub queues the attempt but before
+        // the reply, polling still has the caller.
+        let preparing = || {
+            if person {
+                Phase::Prepared
+            } else {
+                pending(false)
+            }
+        };
         let (record, saved) = match saved {
             Some(json) => {
                 let record: Record = serde_json::from_str(&json).map_err(|error| {
@@ -757,6 +787,7 @@ impl Shared {
                             expires,
                             record,
                             saved: json,
+                            undone: false,
                         };
                         let reply = self.resume_worker(&mut attempt, Ok(&auth)).await?;
                         self.store
@@ -775,13 +806,7 @@ impl Shared {
                     actor,
                     order: self.resolve_spawn_order(input.clone())?,
                     input: Some(input),
-                    // If the process dies after the hub queues the attempt
-                    // but before the reply, polling still has the caller.
-                    phase: if person {
-                        Phase::Prepared
-                    } else {
-                        pending(false)
-                    },
+                    phase: preparing(),
                 };
                 let json = serde_json::to_string(&record).map_err(IpcError::internal)?;
                 if !self
@@ -800,6 +825,7 @@ impl Shared {
             expires,
             record,
             saved,
+            undone: false,
         };
         let order = &attempt.record.order;
         let retry =
@@ -846,6 +872,14 @@ impl Shared {
                 .settle_followup(&attempt.id, false)
                 .map_err(internal)?;
             return Ok(reply);
+        }
+        if attempt.undone && matches!(attempt.record.phase, Phase::Launching) {
+            // The same attempt may be made again. One that waited for a
+            // place has had its turn: the queue would never stop starting it.
+            let next = if retry { Phase::Withdrawn } else { preparing() };
+            if let Err(error) = attempt.advance(&self.store, next) {
+                tracing::warn!(%error, "recording that a launch was undone");
+            }
         }
         match result {
             Err(error)
