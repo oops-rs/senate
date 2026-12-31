@@ -490,7 +490,7 @@ pub(crate) fn node_gate(
             _ => String::new(),
         };
         return Err(format!(
-            "this machine does not take updates from its control plane{why}: set [update] remote = true in its senate.toml and confirm it there with `senate update policy --confirm`"
+            "this machine does not take updates from its control plane{why}: set [update] remote = true in its senate.toml and confirm it there with `senate update --confirm-policy`"
         ));
     }
     if caller_is_agent || !user_verified {

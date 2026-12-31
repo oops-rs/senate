@@ -336,7 +336,7 @@ fn a_node_obeys_its_control_plane_only_under_its_own_remote_policy_and_for_the_p
     ] {
         let error = node_gate(&refused, true, false, none).unwrap_err();
         assert!(error.contains("[update] remote = true"), "{error}");
-        assert!(error.contains("senate update policy --confirm"), "{error}");
+        assert!(error.contains("senate update --confirm-policy"), "{error}");
     }
     let open = policy(AUTO_REMOTE, official);
     assert_eq!(node_gate(&open, true, false, none), Ok(()));
