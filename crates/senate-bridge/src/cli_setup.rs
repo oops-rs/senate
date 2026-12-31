@@ -759,6 +759,7 @@ pub(super) fn install_service(
         // The pin is the CDHash of the copy the service runs,
         // `<home>/bin/senated` as staged (and signed `dev.senate.daemon`
         // when it was not), taken before launchd starts it.
+        let _loaded_again = service::Uninterrupted::hold();
         service::apply_install_then(plan, senated, &service::SystemManager, &mut |program| {
             if crate::app_confirmation::code_identity() {
                 macos::sign_daemon_by_replacing(program)?;

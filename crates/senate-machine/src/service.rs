@@ -819,6 +819,39 @@ fn launchd_runs(manager: &dyn Manager, target: &str, program: &Path) -> bool {
         .any(|l| l.trim() == "state = running" || l.trim().starts_with("pid = "))
 }
 
+/// While this is held, neither Ctrl-C nor a terminal that closes ends this
+/// process or a program it starts. Between `bootout` and `bootstrap` launchd
+/// has no service to keep running, and nobody else would load it again.
+#[cfg(target_os = "macos")]
+pub struct Uninterrupted([(libc::c_int, libc::sigaction); 2]);
+
+#[cfg(target_os = "macos")]
+impl Uninterrupted {
+    #[allow(unsafe_code)]
+    pub fn hold() -> Self {
+        Self([libc::SIGINT, libc::SIGHUP].map(|signal| {
+            // SAFETY: `sigaction` is plain data, all zeros being the default
+            // action, and both pointers are to live values.
+            let mut before: libc::sigaction = unsafe { std::mem::zeroed() };
+            let mut ignore: libc::sigaction = unsafe { std::mem::zeroed() };
+            ignore.sa_sigaction = libc::SIG_IGN;
+            unsafe { libc::sigaction(signal, &raw const ignore, &raw mut before) };
+            (signal, before)
+        }))
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl Drop for Uninterrupted {
+    #[allow(unsafe_code)]
+    fn drop(&mut self) {
+        for (signal, before) in &self.0 {
+            // SAFETY: what `sigaction` said of this signal in `hold`.
+            unsafe { libc::sigaction(*signal, before, std::ptr::null_mut()) };
+        }
+    }
+}
+
 /// Load the launchd service: `bootout`, wait until the old one is gone,
 /// then `bootstrap`, tried again on launchd's transient error 5. When the
 /// tries run out the label may be loaded all the same: if it runs
@@ -1467,6 +1500,24 @@ pub fn apply_install_then(
         }
         _ => plan.steps.as_slice(),
     };
+    let installed = place_and_load(plan, remaining_steps, manager, staged);
+    if installed.is_err()
+        && plan.platform == Platform::Windows
+        && let Some(start) = remaining_steps.last()
+    {
+        // The daemon was stopped for this: run what is there again.
+        let _ = run_all(manager, std::slice::from_ref(start));
+    }
+    installed
+}
+
+/// The part of [`apply_install_then`] a running Windows task would refuse.
+fn place_and_load(
+    plan: &InstallPlan,
+    steps: &[Cmd],
+    manager: &dyn Manager,
+    staged: &mut dyn FnMut(&Path) -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
     // Each install makes new files: launchd (re)starts the daemon from a
     // file nothing has written into since it was signed.
     let aside = plan.platform == Platform::Windows;
@@ -1481,11 +1532,11 @@ pub fn apply_install_then(
         .with_context(|| format!("writing {}", plan.file.display()))?;
     // Before the daemon (re)starts: it reads them when it starts.
     record_programs(plan)?;
-    match (plan.platform, remaining_steps) {
+    match (plan.platform, steps) {
         (Platform::Macos, [bootout, bootstrap]) => {
             load_launchd(manager, bootout, bootstrap, &plan.target, &plan.program)
         }
-        _ => run_all(manager, remaining_steps),
+        _ => run_all(manager, steps),
     }
 }
 
@@ -3357,6 +3408,20 @@ mod windows_tests {
             b"senate-v2"
         );
         assert_eq!(std::fs::read(&staged_launcher).unwrap(), b"launcher-v2");
+
+        // A program that cannot be copied: the daemon runs again all the same.
+        let stuck = spec
+            .bin_dir()
+            .join(format!(".senate.exe.{}.new", std::process::id()));
+        std::fs::create_dir(&stuck).unwrap();
+        let stopped = MockManager::scripted(vec![
+            ("schtasks /End /TN \\Senate\\senated", false, String::new()),
+            ("schtasks /Run /TN \\Senate\\senated", true, String::new()),
+        ]);
+        let error = apply_install(&plan2, &senated, &stopped).unwrap_err();
+        assert!(error.to_string().contains("senate.exe"), "{error:#}");
+        stopped.done();
+        std::fs::remove_dir(&stuck).unwrap();
 
         // An older source installation can use the console daemon even if a
         // previously staged launcher remains on disk.

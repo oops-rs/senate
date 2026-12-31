@@ -410,16 +410,21 @@ impl Machine {
     }
 
     async fn update_with(&self, base: &str, args: &[&str], env: &[(&str, &Path)]) -> Output {
+        let mut cmd = self.command(base, args);
+        cmd.envs(env.iter().copied());
+        tokio::task::spawn_blocking(move || cmd.output().unwrap())
+            .await
+            .unwrap()
+    }
+
+    fn command(&self, base: &str, args: &[&str]) -> Command {
         let root = self.root();
         let mut cmd = update_command(&root.join("bin/senate"), &root, base, args);
         // Nothing but the scripts: the real manager cannot even be found.
         cmd.env("HOME", root.join("home"))
             .env("SENATE_HOME", &self.spec.senate_home)
-            .env("PATH", root.join("manager"))
-            .envs(env.iter().copied());
-        tokio::task::spawn_blocking(move || cmd.output().unwrap())
-            .await
-            .unwrap()
+            .env("PATH", root.join("manager"));
+        cmd
     }
 
     /// What the service manager was told, `print` aside.
@@ -599,6 +604,75 @@ async fn with_nothing_to_install_only_the_daemon_is_put_right() {
     assert!(!behind.told().is_empty() && !stopped.told().is_empty());
     assert_eq!(there.told(), Vec::<String>::new());
     task.abort();
+}
+
+/// Which version is the latest cannot be found out. The service is started
+/// all the same, and the command still says what it could not do.
+#[tokio::test]
+async fn the_service_is_put_right_without_a_network_too() {
+    let stopped = Machine::new(None, THIS).with_its_service();
+    let output = stopped.update(NO_NETWORK, &[]).await;
+    assert!(!output.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        format!("senated did not run; v{THIS} was started.\n")
+    );
+    let said = String::from_utf8_lossy(&output.stderr);
+    assert!(said.contains("127.0.0.1:9"), "{said}");
+}
+
+/// Once launchd has let go of the service, neither Ctrl-C nor a terminal
+/// that closes keeps the command from loading it again. After that they end
+/// the command as ever.
+#[cfg(target_os = "macos")]
+#[tokio::test]
+#[allow(unsafe_code)]
+async fn nothing_interrupts_the_command_while_the_service_is_unloaded() {
+    use std::os::unix::process::{CommandExt as _, ExitStatusExt as _};
+    let machine = Machine::new(None, THIS).with_its_service();
+    let root = machine.root();
+    // The terminal signals every program in it.
+    script(
+        &root.join("manager/launchctl"),
+        &format!(
+            "echo \"$*\" >> '{0}/told'\ncase \"$*\" in\n  *print*) exit 1 ;;\n  *bootout*) for signal in INT HUP; do kill -$signal $PPID $$; done ;;\n  *bootstrap*) echo \"$PPID\" > '{0}/loaded.new' && /bin/mv '{0}/loaded.new' '{0}/loaded' ;;\nesac",
+            root.display()
+        ),
+    );
+    // The daemon it then waits for says nothing, and a second Ctrl-C comes.
+    let interrupt = async {
+        let loaded = root.join("loaded");
+        while !loaded.exists() {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        let socket = Paths::new(&machine.spec.senate_home).socket();
+        let listener = tokio::net::UnixListener::bind(socket).unwrap();
+        let _asked = listener.accept().await.unwrap();
+        let pid = std::fs::read_to_string(loaded).unwrap();
+        let sent = Command::new("kill").args(["-INT", pid.trim()]).status();
+        assert!(sent.unwrap().success());
+    };
+    let mut command = machine.command(NO_NETWORK, &["--after", BEFORE]);
+    // Whoever runs this test may ignore them, as a shell does for a program
+    // it starts in the background.
+    // SAFETY: `signal` may be called between `fork` and `exec`.
+    unsafe {
+        command.pre_exec(|| {
+            for signal in [libc::SIGINT, libc::SIGHUP] {
+                libc::signal(signal, libc::SIG_DFL);
+            }
+            Ok(())
+        });
+    }
+    let mut update = tokio::task::spawn_blocking(move || command.output().unwrap());
+    tokio::select! {
+        ended = &mut update => panic!("it ended before the service was loaded: {ended:?}"),
+        () = interrupt => {}
+    }
+    let output = update.await.unwrap();
+    assert_eq!(output.status.signal(), Some(libc::SIGINT), "{output:?}");
+    let told = machine.told();
+    assert_eq!(told.len(), 2, "{told:?}");
 }
 
 /// A step back takes the service along, also from where an earlier one or the

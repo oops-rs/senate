@@ -233,8 +233,20 @@ pub(super) fn run(args: Update, locale: Locale) -> anyhow::Result<()> {
         return rest(programs, Some(from), installed);
     }
 
-    let (plan, target) = find(&args, &exe, &rt, locale)?;
     let named = args.version.is_some();
+    let (plan, target) = match find(&args, &exe, &rt, locale) {
+        Ok(found) => found,
+        Err(error) => {
+            // Without a network the service can still be put right with the
+            // programs that are here.
+            let asked_for_more = looking || named || args.force || args.fleet() || args.json;
+            if !asked_for_more && let Ok(programs) = Programs::of(&exe, this, locale) {
+                rest(programs, None, Vec::new())
+                    .unwrap_or_else(|error| eprintln!("senate update: {error:#}"));
+            }
+            return Err(error);
+        }
+    };
     if looking {
         let service =
             super::service_spec().is_ok_and(|(spec, _)| service::installed_here(&spec).is_some());
@@ -902,6 +914,13 @@ fn update_service(
     if let Err(error) = noted {
         eprintln!("senate update: {error:#}");
     }
+    eprintln!(
+        "senate update: {}",
+        locale.pick(
+            "正在重启 senated；如果它要先暂停会话，最长约两分钟…",
+            "restarting senated; this takes up to two minutes if it pauses its sessions first...",
+        )
+    );
     let plan = service::plan_install(&spec, &programs.senated);
     let restarted = super::install_service(
         &spec,
