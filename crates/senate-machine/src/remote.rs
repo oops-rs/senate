@@ -3668,8 +3668,13 @@ impl Service {
         };
         let read = app::AppScope::Read;
         // A compute node reads its control plane's sessions' timelines for
-        // its own person, as `node_request` lists them.
-        let node_reads = device.scopes.node && matches!(stream, AppStream::Timeline { .. });
+        // its own person, as `node_request` lists them, and what is said on
+        // the committees, which `node_api` gives it one by one.
+        let node_reads = device.scopes.node
+            && matches!(
+                stream,
+                AppStream::Timeline { .. } | AppStream::Activity { .. }
+            );
         if !read.granted(&device.scopes) && !node_reads {
             let refusal = app::Refusal::NoGrant(read);
             self.audit

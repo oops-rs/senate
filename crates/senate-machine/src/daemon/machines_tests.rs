@@ -2146,25 +2146,10 @@ async fn agents_beside_the_apps_threads(committees: usize) {
     hub.until("every agent's stream", |_| agents(&open) == 20)
         .await;
 
-    // The app opens its threads.
-    let (app, socket) = tokio::io::duplex(1 << 16);
-    let (reader, writer) = tokio::io::split(socket);
-    let (_running, shutdown) = watch::channel(false);
-    let serving = shared.clone();
-    tokio::spawn(async move {
-        activity::serve(
-            &serving,
-            None,
-            BTreeMap::new(),
-            tokio::io::BufReader::new(reader),
-            writer,
-            shutdown,
-        )
-        .await;
-    });
-    // Its first batch says that it follows them all.
-    let mut app = tokio::io::BufReader::new(app);
-    within(app.read_line(&mut String::new())).await.unwrap();
+    // The app opens its threads. Its first batch says that it follows them
+    // all.
+    let mut app = AppThreads::open(&shared, None, BTreeMap::new());
+    app.batch().await;
     hub.until("every committee's stream", |_| {
         followed(&open) == 17 + views
     })
@@ -2199,6 +2184,286 @@ async fn agents_beside_the_apps_threads(committees: usize) {
     drop(app);
     hub.until("the view's streams to end", |_| lock(&open).len() == 20)
         .await;
+}
+
+/// The app's view of the committees' threads, as `shared` serves it.
+struct AppThreads {
+    lines: tokio::io::BufReader<tokio::io::DuplexStream>,
+    _running: watch::Sender<bool>,
+}
+
+impl AppThreads {
+    fn open(
+        shared: &Arc<Shared>,
+        committees: Option<Vec<CommitteeId>>,
+        after: BTreeMap<CommitteeId, Seq>,
+    ) -> Self {
+        let (app, socket) = tokio::io::duplex(1 << 16);
+        let (reader, writer) = tokio::io::split(socket);
+        let reader = tokio::io::BufReader::new(reader);
+        let (running, shutdown) = watch::channel(false);
+        let shared = shared.clone();
+        tokio::spawn(async move {
+            activity::serve(&shared, committees, after, reader, writer, shutdown).await;
+        });
+        Self {
+            lines: tokio::io::BufReader::new(app),
+            _running: running,
+        }
+    }
+
+    /// Its next line, empty at its end.
+    async fn line(&mut self) -> String {
+        let mut line = String::new();
+        within(self.lines.read_line(&mut line)).await.unwrap();
+        line
+    }
+
+    async fn batch(&mut self) -> crate::ipc::ActivityBatch {
+        let line = self.line().await;
+        serde_json::from_str(&line).unwrap_or_else(|_| panic!("no batch: {line:?}"))
+    }
+
+    /// Where it is told of the next `count` events, in their order.
+    async fn events(&mut self, count: usize) -> Vec<(CommitteeId, Seq)> {
+        let mut heard = Vec::new();
+        while heard.len() < count {
+            let batch = self.batch().await;
+            assert!(!batch.reset);
+            heard.extend(batch.events.into_iter().map(|e| (e.committee, e.seq)));
+        }
+        heard
+    }
+}
+
+/// A Senate with something said on each of its committees, its control plane
+/// and a compute node.
+struct FollowingNode {
+    hub: Hub,
+    senate: senate_server::Running,
+    committees: Vec<CommitteeId>,
+    laptop: Arc<Front>,
+    link: Arc<node_mode::HubLink>,
+    /// What the node asked the Senate's server about a committee.
+    asked: Arc<Mutex<Vec<String>>>,
+    _tunnel: watch::Sender<bool>,
+    _home: tempfile::TempDir,
+}
+
+impl FollowingNode {
+    async fn start(committees: usize) -> Self {
+        Self::under(committees, true).await
+    }
+
+    /// `serves_nodes`: the control plane serves its nodes the stream of every
+    /// committee. An older one refuses it, as this one does to a device that
+    /// is no node.
+    async fn under(committees: usize, serves_nodes: bool) -> Self {
+        use senate_core::{Administration, Principal, RosterConfig, SeatedAgent};
+        senate_keystore::keychain::use_fake();
+        let alice: senate_core::Name = "alice".parse().unwrap();
+        let roster = RosterConfig {
+            principals: vec![Principal::new(alice.clone())],
+            agents: vec![SeatedAgent::new("lead".parse().unwrap(), alice.clone())],
+            ..Default::default()
+        };
+        let senate = senate_server::Server::builder(
+            senate_server::ServerConfig::new(roster, vec![]),
+            Arc::new(senate_log::MemoryStore::new()),
+        )
+        .local_person(alice)
+        .with_administration(Administration::ServicesAndGovernance)
+        .start()
+        .await
+        .unwrap();
+        let routes = senate.local_bridge.clone().unwrap();
+        let hub = Hub::start_with(Some(Arc::new(move |request, in_person| {
+            let routes = routes.clone();
+            Box::pin(async move { routes.send(request, in_person).await })
+        })))
+        .await;
+
+        let home = tempfile::tempdir().unwrap();
+        let (_, client) = hub.device(
+            "laptop",
+            Scopes {
+                node: true,
+                ..Scopes::default()
+            },
+        );
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let (seen, api) = (
+            asked.clone(),
+            crate::remote::node_api::transport(client.clone()),
+        );
+        let api: crate::client::LocalTransport =
+            Arc::new(move |request: reqwest::Request, in_person| {
+                let path = request.url().path();
+                if path.starts_with("/v1/committees/") {
+                    lock(&seen).push(path.to_owned());
+                }
+                api(request, in_person)
+            });
+        let laptop = Arc::new(test_front_with(home.path(), "laptop", Some(api)).await);
+        let streams = match serves_nodes {
+            true => client.clone(),
+            false => hub.device("no-node", Scopes::default()).1,
+        };
+        let link = Arc::new(node_mode::HubLink::new("studio".into(), streams));
+        let hub_of = &laptop.primary().workers.hub;
+        assert!(hub_of.set(link.clone()).is_ok());
+        let (tunnel, shutdown) = watch::channel(false);
+        let handler = node_mode::FrontNode::new(laptop.clone(), "studio".into());
+        let connector = NodeConnector::new(client, Arc::new(handler))
+            .with_status(link.connected.clone())
+            .with_backoff(Duration::from_millis(50), Duration::from_millis(200));
+        tokio::spawn(connector.run(shutdown));
+
+        let committees = (0..committees)
+            .map(|i| format!("committee-{i:02}").parse().unwrap())
+            .collect();
+        let node = Self {
+            hub,
+            senate,
+            committees,
+            laptop,
+            link,
+            asked,
+            _tunnel: tunnel,
+            _home: home,
+        };
+        for committee in &node.committees {
+            node.say(committee).await;
+        }
+        until_linked(&node.link, true).await;
+        lock(&node.asked).clear();
+        node
+    }
+
+    /// Something said on `committee`, and where.
+    async fn say(&self, committee: &CommitteeId) -> (CommitteeId, Seq) {
+        let lead = Address::senator(&"lead".parse().unwrap());
+        let said = NewEvent::new(committee.clone(), Kind::Note, lead, "Said");
+        let said = self.senate.admin().unwrap().append(said).await.unwrap();
+        (committee.clone(), said.event.seq)
+    }
+
+    /// The app on the node opens its threads: all the committees, from now.
+    fn app(&self) -> AppThreads {
+        AppThreads::open(self.laptop.primary(), None, BTreeMap::new())
+    }
+
+    async fn lose_the_link(&self) {
+        self.hub._stop.send_replace(true);
+        until_linked(&self.link, false).await;
+    }
+
+    async fn bring_it_back(&mut self) {
+        let at = self.link.client.at();
+        let listener = tokio::net::TcpListener::bind(at).await.unwrap();
+        let (stop, shutdown) = watch::channel(false);
+        self.hub._stop = stop;
+        let (service, front) = (self.hub.service.clone(), self.hub.front.clone());
+        tokio::spawn(service.serve(listener, front, shutdown));
+        until_linked(&self.link, true).await;
+    }
+}
+
+/// More committees than a node has places for streams. Followed one by one,
+/// they took every place that its agents left, and those left over were not
+/// heard.
+#[tokio::test]
+async fn machines_a_nodes_app_follows_every_committee_on_one_stream() {
+    let node = FollowingNode::start(crate::remote::node_api::MAX_STREAMS + 6).await;
+    let mut app = node.app();
+    let first = app.batch().await;
+    assert_eq!(first.cursors.len(), node.committees.len());
+    for committee in [&node.committees[0], node.committees.last().unwrap()] {
+        let said = node.say(committee).await;
+        assert_eq!(app.events(1).await, [said]);
+    }
+    assert_eq!(*lock(&node.asked), [""; 0], "asked by the node itself");
+    // The control plane stops with the app.
+    let studio = node.hub.front.primary();
+    assert_eq!(studio.activity.followed(), node.committees.len());
+    drop(app);
+    node.hub
+        .until("the control plane to stop", |_| {
+            studio.activity.followed() == 0
+        })
+        .await;
+}
+
+/// The laptop is closed and opened: the app's stream goes on, with what was
+/// said in between, each once.
+#[tokio::test]
+async fn machines_a_nodes_app_hears_what_was_said_while_the_link_was_lost() {
+    let mut node = FollowingNode::start(3).await;
+    let mut app = node.app();
+    assert_eq!(app.batch().await.cursors.len(), 3);
+    let [first, second, _] = &node.committees[..] else {
+        panic!("three committees");
+    };
+    let (first, second) = (first.clone(), second.clone());
+    let said = node.say(&first).await;
+    assert_eq!(app.events(1).await, [said]);
+    for _ in 0..2 {
+        node.lose_the_link().await;
+        let mut missed = vec![
+            node.say(&first).await,
+            node.say(&first).await,
+            node.say(&second).await,
+        ];
+        node.bring_it_back().await;
+        let mut heard = app.events(3).await;
+        heard.sort_unstable();
+        missed.sort_unstable();
+        assert_eq!(heard, missed);
+        let said = node.say(&second).await;
+        assert_eq!(app.events(1).await, [said]);
+    }
+    assert_eq!(*lock(&node.asked), [""; 0], "asked by the node itself");
+}
+
+/// A reset or a refusal is the control plane's last word, and the node's.
+#[tokio::test]
+async fn machines_a_nodes_app_is_told_when_its_stream_is_over() {
+    let node = FollowingNode::start(2).await;
+    let shared = node.laptop.primary();
+    // Further than the log goes.
+    let ahead = BTreeMap::from([(node.committees[1].clone(), Seq(9999))]);
+    let mut app = AppThreads::open(shared, None, ahead);
+    assert!(!app.batch().await.reset);
+    assert!(app.batch().await.reset);
+    assert_eq!(app.line().await, "");
+
+    let foreign = Some(vec!["foreign".parse().unwrap()]);
+    let mut app = AppThreads::open(shared, foreign, BTreeMap::new());
+    let refused: Reply = serde_json::from_str(&app.line().await).unwrap();
+    let refused = refused.error.unwrap();
+    assert_eq!(refused.message, "committee is not available");
+    assert_eq!(app.line().await, "");
+
+    // Not reached at all: it says so instead of keeping the app waiting.
+    node.lose_the_link().await;
+    let refused: Reply = serde_json::from_str(&node.app().line().await).unwrap();
+    assert_eq!(refused.error.unwrap().code, codes::MACHINE_OFFLINE);
+}
+
+/// A control plane that was not updated yet refuses its nodes that stream.
+/// The node follows each committee itself, as before.
+#[tokio::test]
+async fn machines_a_nodes_app_follows_an_older_control_plane_as_before() {
+    let node = FollowingNode::under(5, false).await;
+    let mut app = node.app();
+    assert_eq!(app.batch().await.cursors.len(), 5);
+    for committee in &node.committees {
+        let said = node.say(committee).await;
+        assert_eq!(app.events(1).await, [said]);
+    }
+    let asked = lock(&node.asked).clone();
+    let of = |end: &str| asked.iter().filter(|path| path.ends_with(end)).count();
+    assert_eq!((of("/presence"), of("/stream")), (5, 5));
 }
 
 /// A stream whose opening nobody answers does not look for ever as if it

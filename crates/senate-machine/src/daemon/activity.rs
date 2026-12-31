@@ -2,16 +2,20 @@
 //! truth for permissions and for replay. A watcher attaches to the existing
 //! intake bus before reading a head, so a write racing replay is seen either
 //! in the replay or on the bus (and deduplicated by committee and seq).
+//!
+//! On a compute node a watcher gets the control plane's stream of them
+//! instead ([`relay`]).
 
 use std::sync::Weak;
 
 use eventsource_stream::Eventsource;
 use futures::StreamExt;
-use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::broadcast;
 
 use super::*;
 use crate::ipc::{ActivityBatch, ActivityEntry, CommitteeThread, CommitteeThreadPage, StreamState};
+use crate::remote::{AppStream, Refused, SILENCE_LIMIT};
 
 const BACKLOG: u64 = 4096;
 const BATCH_SIZE: usize = 32;
@@ -75,6 +79,13 @@ impl ActivityHub {
         ))));
         feeds.insert(committee, Arc::downgrade(&feed));
         feed
+    }
+
+    /// How many committees are followed now.
+    #[cfg(test)]
+    pub(super) fn followed(&self) -> usize {
+        let feeds = lock(&self.feeds);
+        feeds.values().filter(|f| f.strong_count() > 0).count()
     }
 }
 
@@ -436,11 +447,111 @@ pub(super) async fn serve(
     let mut epoch = shared.resyncs();
     let mut invalidated = shared.activity.reset.subscribe();
     tokio::select! {
-        () = stream(shared, committees, after, &mut write) => {}
+        () = batches(shared, committees, after, &mut write) => {}
         _ = reader.fill_buf() => {}
         _ = shutdown.changed() => {}
         _ = epoch.changed() => { reset(&mut write).await; }
         _ = invalidated.changed() => { reset(&mut write).await; }
+    }
+}
+
+async fn batches(
+    shared: &Arc<Shared>,
+    committees: Option<Vec<CommitteeId>>,
+    after: BTreeMap<CommitteeId, Seq>,
+    write: &mut (impl AsyncWrite + Unpin + Send),
+) {
+    if let Some(hub) = shared.workers.hub.get() {
+        let open = |stream| hub.client.app_stream_kept_alive(stream);
+        if relay(shared, hub, open, &committees, &after, write).await {
+            return;
+        }
+    }
+    stream(shared, committees, after, write).await;
+}
+
+/// Pass on the control plane's stream of `committees`, on a compute node:
+/// one stream, where following them from here takes one for each. A node has
+/// only so many places for streams, and its agents need them.
+///
+/// Once it has begun, a lost link does not end it: when the link is back, it
+/// goes on after what was passed on. `false`: the control plane refuses it to
+/// a node, as an older one does.
+async fn relay<S, O>(
+    shared: &Shared,
+    hub: &node_mode::HubLink,
+    open: impl Fn(AppStream) -> O,
+    committees: &Option<Vec<CommitteeId>>,
+    after: &BTreeMap<CommitteeId, Seq>,
+    write: &mut (impl AsyncWrite + Unpin + Send),
+) -> bool
+where
+    S: AsyncBufRead + Unpin,
+    O: Future<Output = anyhow::Result<(S, bool)>>,
+{
+    let mut after = after.clone();
+    let mut begun = false;
+    // Tries in a row that brought no more than where the committees are.
+    let mut failed = 0;
+    loop {
+        failed += 1;
+        let next = tokio::time::Instant::now() + crate::stream::backoff(&shared.timing, failed);
+        let stream = AppStream::Activity {
+            committees: committees.clone(),
+            after: after.clone(),
+        };
+        match open(stream).await {
+            Ok((stream, kept_alive)) => {
+                let silence = if kept_alive {
+                    SILENCE_LIMIT
+                } else {
+                    Duration::MAX
+                };
+                let mut lines = stream.lines();
+                let mut first = true;
+                while let Ok(Ok(Some(mut line))) =
+                    tokio::time::timeout(silence, lines.next_line()).await
+                {
+                    if !std::mem::take(&mut first) {
+                        failed = 0;
+                    }
+                    if line.trim().is_empty() {
+                        continue;
+                    }
+                    let batch = serde_json::from_str::<ActivityBatch>(&line);
+                    line.push('\n');
+                    let passed_on = write.write_all(line.as_bytes());
+                    let passed_on = tokio::time::timeout(WRITE_TIMEOUT, passed_on).await;
+                    match batch {
+                        Ok(batch) if !batch.reset && matches!(passed_on, Ok(Ok(()))) => {
+                            begun = true;
+                            after.extend(batch.cursors);
+                            after.extend(batch.events.into_iter().map(|e| (e.committee, e.seq)));
+                        }
+                        // Nothing follows a reset, or a refusal.
+                        _ => return true,
+                    }
+                }
+            }
+            // Refused later on, it ends. Its watcher asks again and is served
+            // without it.
+            Err(error) if error.is::<Refused>() => return begun,
+            Err(error) => {
+                tracing::debug!(error = %format!("{error:#}"), "the control plane's committee activity did not open");
+            }
+        }
+        if !begun {
+            send_ipc_line(write, &Reply::err(hub.offline())).await;
+            return true;
+        }
+        match failed {
+            0 => tokio::time::sleep(FOLLOW_RETRY).await,
+            _ => tokio::time::sleep_until(next).await,
+        }
+        while !hub.online() {
+            failed = 0;
+            tokio::time::sleep(FOLLOW_RETRY).await;
+        }
     }
 }
 
@@ -692,6 +803,18 @@ mod tests {
         machines::tests::test_front_with(dir, "laptop", Some(senate)).await
     }
 
+    /// The link of a compute node to its control plane, there now.
+    async fn linked(front: &Front, dir: &Path) -> Arc<node_mode::HubLink> {
+        let remote = dir.join("remote");
+        let (studio, _) = crate::remote::Service::for_test(&remote).await.unwrap();
+        let (_, laptop) = studio.grant_for_test("laptop", Default::default()).unwrap();
+        let client = crate::remote::Client::from_credentials(&laptop).unwrap();
+        let link = Arc::new(node_mode::HubLink::new("studio".into(), client));
+        assert!(front.primary().workers.hub.set(link.clone()).is_ok());
+        link.connected.store(true, Ordering::SeqCst);
+        link
+    }
+
     const PING: &str = "event: ping\ndata: now\n\n";
 
     /// There is one feed for each committee. Each asked four times a second
@@ -729,12 +852,8 @@ mod tests {
         let (senate, tries) = senate(|_| None);
         let dir = tempfile::tempdir().unwrap();
         let front = front(dir.path(), senate).await;
-        let remote = dir.path().join("remote");
-        let (studio, _) = crate::remote::Service::for_test(&remote).await.unwrap();
-        let (_, laptop) = studio.grant_for_test("laptop", Default::default()).unwrap();
-        let client = crate::remote::Client::from_credentials(&laptop).unwrap();
-        let link = Arc::new(node_mode::HubLink::new("studio".into(), client));
-        assert!(front.primary().workers.hub.set(link.clone()).is_ok());
+        let link = linked(&front, dir.path()).await;
+        link.connected.store(false, Ordering::SeqCst);
         let _feed = feed(&front);
         for _ in 0..2 {
             lock(&tries).clear();
@@ -746,5 +865,60 @@ mod tests {
             assert_eq!(lock(&tries).len(), 1);
             link.connected.store(false, Ordering::SeqCst);
         }
+    }
+
+    /// What a control plane's stream of the committees says first: where they
+    /// are.
+    const HEADS: &[u8] = b"{\"events\":[],\"cursors\":{\"refunds\":7},\"reset\":false}\n";
+
+    /// When a node asks for the control plane's stream within `during`, and
+    /// after which seq of the one committee, if it gets what `opened` gives.
+    async fn relayed<S: AsyncBufRead + Unpin>(
+        during: Duration,
+        opened: impl Fn() -> (S, bool),
+    ) -> Vec<(Duration, Option<Seq>)> {
+        let dir = tempfile::tempdir().unwrap();
+        let front = front(dir.path(), senate(|_| None).0).await;
+        let link = linked(&front, dir.path()).await;
+        let (started, asked) = (tokio::time::Instant::now(), Mutex::new(Vec::new()));
+        let open = |stream| {
+            let AppStream::Activity { after, .. } = stream else {
+                panic!("{stream:?}");
+            };
+            lock(&asked).push((started.elapsed(), after.values().next().copied()));
+            std::future::ready(Ok(opened()))
+        };
+        let (all, after) = (None, BTreeMap::new());
+        let mut app = tokio::io::sink();
+        let relaying = relay(front.primary(), &link, open, &all, &after, &mut app);
+        assert!(tokio::time::timeout(during, relaying).await.is_err());
+        asked.into_inner().unwrap()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_control_planes_stream_that_only_opens_is_asked_for_less_and_less_often() {
+        let asked = relayed(Duration::from_secs(600), || (HEADS, true)).await;
+        assert!((8..=20).contains(&asked.len()), "{asked:?}");
+        // From where it was.
+        assert_eq!((asked[0].1, asked[1].1), (None, Some(Seq(7))));
+    }
+
+    /// The network can go without a word, as when a laptop sleeps.
+    #[tokio::test(start_paused = true)]
+    async fn a_control_planes_stream_that_falls_silent_is_opened_again() {
+        // Kept, so that none of them ends.
+        let ends = Mutex::new(Vec::new());
+        let silent = |alive| {
+            let (ours, theirs) = tokio::io::duplex(64);
+            lock(&ends).push(theirs);
+            let said = tokio::io::AsyncReadExt::chain(HEADS, ours);
+            (tokio::io::BufReader::new(said), alive)
+        };
+        let asked = relayed(SILENCE_LIMIT * 3, || silent(true)).await;
+        assert!(asked.len() >= 3, "{asked:?}");
+        assert!(asked[1].0 >= SILENCE_LIMIT, "{asked:?}");
+        // One that is never kept alive says nothing by it.
+        let asked = relayed(SILENCE_LIMIT * 3, || silent(false)).await;
+        assert_eq!(asked.len(), 1);
     }
 }
