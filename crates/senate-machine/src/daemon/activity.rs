@@ -279,6 +279,22 @@ fn preview(event: &Event) -> ActivityEntry {
     }
 }
 
+/// Whether an agent's stream here brings everything on `committee` after
+/// `cursor`: it is open, and has not taken in more than that.
+fn carried(shared: &Shared, committee: &CommitteeId, cursor: Seq) -> bool {
+    let agents: Vec<_> = lock(&shared.streams)
+        .iter()
+        .filter(|((_, on), worker)| {
+            on == committee && matches!(worker.state(), StreamState::Connected { .. })
+        })
+        .map(|((agent, _), _)| agent.clone())
+        .collect();
+    agents.iter().any(|agent| {
+        let taken_in = shared.store.delivered_cursor(agent, committee);
+        taken_in.is_ok_and(|taken_in| taken_in <= cursor)
+    })
+}
+
 async fn follow(shared: Arc<Shared>, committee: CommitteeId, mut cursor: Seq) {
     let mut bus = shared.activity.live.subscribe();
     loop {
@@ -346,6 +362,12 @@ async fn follow(shared: Arc<Shared>, committee: CommitteeId, mut cursor: Seq) {
                     cursor = cursor.max(event.seq);
                     shared.activity.publish(&event, false);
                     shared.order_runs_dispatched(&event);
+                }
+                // Looked at with every ping too: a compute node has only so
+                // many places for streams, and a quiet committee says
+                // nothing that would hand it back.
+                if carried(&shared, &committee, cursor) {
+                    break;
                 }
             }
         }

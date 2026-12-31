@@ -231,6 +231,44 @@ async fn committee_threads_list_both_copies_and_keep_inbox_filtering_separate() 
     );
 }
 
+/// A second stream of a committee that says nothing would hold a place that
+/// a compute node needs for an agent's.
+#[tokio::test]
+async fn a_quiet_committee_is_handed_to_a_newly_seated_stream_too() {
+    let mut h = Harness::with_committees(&["refund-v2"]).await;
+    h.start().await;
+    h.server
+        .append(note(senator("bob"), "Before anyone looked"));
+    let mut reader = watch(&h, activity(None)).await;
+    assert!(batch(&mut reader).await.events.is_empty());
+    h.wait_stream("refund-v2").await;
+    let cwd = h.workdir("activity-quiet", Some("refund-v2"));
+    h.hook(
+        senate_bridge::hook::HookKind::SessionStart,
+        "activity-quiet",
+        &cwd,
+        None,
+    )
+    .await;
+    h.wait_stream_of("refund-v2", "claude").await;
+    common::eventually("the passive stream's end", TIMEOUT, || {
+        (h.server.active_streams_of("refund-v2", "alice") == 0).then_some(())
+    })
+    .await;
+    assert_eq!(h.server.active_streams("refund-v2"), 1);
+    // Nothing is lost by it, an external bot's words included, which no
+    // agent is given.
+    let mut bot = common::chat_source();
+    bot.sender_is_bot = true;
+    let bot = NewEvent::new(committee(), Kind::Chat, senator("bob"), "Beep").with_source(bot);
+    for said in [bot, note(senator("bob"), "And a note")] {
+        let event = h.server.append(said);
+        let heard = batch(&mut reader).await.events;
+        assert_eq!(heard.len(), 1, "{heard:?}");
+        assert_eq!(heard[0].seq, event.seq);
+    }
+}
+
 #[tokio::test]
 async fn an_existing_watch_hands_off_to_a_newly_seated_stream() {
     let mut h = Harness::with_committees(&["refund-v2"]).await;

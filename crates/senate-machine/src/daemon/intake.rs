@@ -618,6 +618,8 @@ impl Shared {
         // Raw external chat is for the built-in Speaker policy alone. In
         // particular, an alternate desk worker must not receive it directly.
         if event.is_bot_chat() {
+            // The person's own view shows it.
+            self.activity.publish(event, true);
             if self.store.advance(agent, &event.committee, event.seq)? {
                 dirty.notify_one();
             }

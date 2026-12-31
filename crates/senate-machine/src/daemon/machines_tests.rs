@@ -2014,6 +2014,193 @@ async fn machines_a_node_reaches_its_control_plane_at_a_fallback_address() {
     assert!(response.status().as_u16() >= 200);
 }
 
+/// The event streams open on a Senate server now: how many of each
+/// committee for each agent, or for none (a view's).
+type OpenStreams = Arc<Mutex<BTreeMap<(String, Option<String>), usize>>>;
+
+/// A Senate server with `committees`, whose event streams stay open and say
+/// nothing but that they are.
+fn quiet_senate(committees: Vec<String>) -> (crate::client::LocalTransport, OpenStreams) {
+    struct Open(OpenStreams, (String, Option<String>));
+    impl Drop for Open {
+        fn drop(&mut self) {
+            let mut open = lock(&self.0);
+            let left = open[&self.1] - 1;
+            if left == 0 {
+                open.remove(&self.1);
+            } else {
+                open.insert(self.1.clone(), left);
+            }
+        }
+    }
+    let open = OpenStreams::default();
+    let streams = open.clone();
+    let transport: crate::client::LocalTransport = Arc::new(move |request: reqwest::Request, _| {
+        let path: Vec<_> = request.url().path().split('/').map(str::to_owned).collect();
+        let response = if path.last().is_some_and(|last| last == "stream") {
+            let agent = request
+                .url()
+                .query_pairs()
+                .find(|(key, _)| key == "senator");
+            let of = (path[3].clone(), agent.map(|(_, agent)| agent.into_owned()));
+            *lock(&streams).entry(of.clone()).or_default() += 1;
+            let held = Open(streams.clone(), of);
+            let pings = futures::stream::unfold(held, |held| async move {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                let ping = bytes::Bytes::from("event: ping\ndata: now\n\n");
+                Some((Ok::<_, std::io::Error>(ping), held))
+            });
+            http::Response::builder()
+                .header("content-type", "text/event-stream")
+                .body(reqwest::Body::wrap_stream(pings))
+        } else {
+            let body = match path.last().map(String::as_str) {
+                Some("me") => serde_json::json!({
+                    "name": "alice",
+                    "person": "alice",
+                    "role": "person",
+                    "committees": committees,
+                    "agents": [],
+                    "private": [],
+                }),
+                _ => serde_json::json!({ "agents": [], "head": 0 }),
+            };
+            http::Response::builder()
+                .header("content-type", "application/json")
+                .body(reqwest::Body::from(body.to_string()))
+        };
+        Box::pin(async move { Ok(response.map_err(std::io::Error::other)?.into()) })
+    });
+    (transport, open)
+}
+
+/// The app's threads follow every committee, one stream to each. On a node
+/// they come back before its agents do when the link is lost. With 51
+/// committees they left places for 13 of these 20 agents, and with 70 for
+/// none. The others heard nothing until the app was closed.
+#[tokio::test]
+async fn machines_every_agent_of_a_node_hears_its_committee_beside_the_apps_threads() {
+    for committees in [51, 70] {
+        agents_beside_the_apps_threads(committees).await;
+    }
+}
+
+/// Twenty agents on seventeen of `committees` committees, and the app.
+async fn agents_beside_the_apps_threads(committees: usize) {
+    // A committee without an agent has a stream for the view, while there
+    // are places.
+    let views = (committees - 17).min(crate::remote::node_api::MAX_STREAMS - 20);
+    let committees: Vec<_> = (0..committees).map(|i| format!("committee-{i}")).collect();
+    let (senate, open) = quiet_senate(committees.clone());
+    let hub = Hub::start_with(Some(senate)).await;
+    let (_, client) = hub.device(
+        "laptop",
+        Scopes {
+            node: true,
+            ..Scopes::default()
+        },
+    );
+    let at = client.at();
+    let dir = tempfile::tempdir().unwrap();
+    let api = crate::remote::node_api::transport(client);
+    let laptop = test_front_with(dir.path(), "laptop", Some(api)).await;
+    let shared = laptop.primary().clone();
+    for i in 0..20 {
+        let agent: SenatorName = format!("claude-{i}").parse().unwrap();
+        let committee: CommitteeId = committees[i % 17].parse().unwrap();
+        shared
+            .store
+            .upsert_session(&crate::state::SessionUpsert {
+                session_id: format!("session-{i}"),
+                cwd: PathBuf::from("/laptop/work"),
+                git_root: None,
+                branch: None,
+                inferred_committee: Some((
+                    committee.clone(),
+                    crate::session::CommitteeSource::File,
+                )),
+                socket: None,
+                token: None,
+                claude_pid: Some(std::process::id()),
+                transcript_path: None,
+                ancestor_pids: Vec::new(),
+                runtime: crate::session::Runtime::Claude,
+                agent: agent.clone(),
+                agent_source: crate::agent::AgentSource::Session,
+            })
+            .unwrap();
+        shared
+            .store
+            .seed_cursor(&agent, &committee, Seq::ZERO, Seq::ZERO)
+            .unwrap();
+    }
+    let agents = |open: &OpenStreams| lock(open).keys().filter(|(_, a)| a.is_some()).count();
+    let followed = |open: &OpenStreams| {
+        let open = lock(open);
+        committees
+            .iter()
+            .filter(|c| open.keys().any(|(on, _)| on == *c))
+            .count()
+    };
+    shared.reconcile();
+    hub.until("every agent's stream", |_| agents(&open) == 20)
+        .await;
+
+    // The app opens its threads.
+    let (app, socket) = tokio::io::duplex(1 << 16);
+    let (reader, writer) = tokio::io::split(socket);
+    let (_running, shutdown) = watch::channel(false);
+    let serving = shared.clone();
+    tokio::spawn(async move {
+        activity::serve(
+            &serving,
+            None,
+            BTreeMap::new(),
+            tokio::io::BufReader::new(reader),
+            writer,
+            shutdown,
+        )
+        .await;
+    });
+    // Its first batch says that it follows them all.
+    let mut app = tokio::io::BufReader::new(app);
+    within(app.read_line(&mut String::new())).await.unwrap();
+    hub.until("every committee's stream", |_| {
+        followed(&open) == 17 + views
+    })
+    .await;
+
+    let mut link = hub._stop.clone();
+    for _ in 0..2 {
+        // The link is lost, and comes back.
+        link.send_replace(true);
+        hub.until("every stream's end", |_| lock(&open).is_empty())
+            .await;
+        let listener = tokio::net::TcpListener::bind(at).await.unwrap();
+        let (again, shutdown) = watch::channel(false);
+        link = again;
+        tokio::spawn(
+            hub.service
+                .clone()
+                .serve(listener, hub.front.clone(), shutdown),
+        );
+        hub.until("every agent's stream again", |_| agents(&open) == 20)
+            .await;
+        hub.until("every committee's stream again", |_| {
+            followed(&open) == 17 + views
+        })
+        .await;
+        // A committee an agent hears has no second stream for the view.
+        hub.until("one stream to a committee without an agent", |_| {
+            lock(&open).len() == 20 + views
+        })
+        .await;
+    }
+    drop(app);
+    hub.until("the view's streams to end", |_| lock(&open).len() == 20)
+        .await;
+}
+
 /// A compute node forwards a person's `Docket` request to the control plane
 /// in one hop (avoiding N per-committee `node_api` handshakes) and refuses
 /// agent callers.
