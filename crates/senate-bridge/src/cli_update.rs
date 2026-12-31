@@ -383,6 +383,16 @@ fn set_up_by_app(own: Option<&Path>, locale: Locale) -> String {
     )
 }
 
+/// Whether Cargo installed this `senate`, at `exe`, and so replaces it. An
+/// official one in Cargo's folder was copied there.
+fn from_cargo(exe: &Path) -> bool {
+    #[cfg(target_os = "macos")]
+    if crate::app_confirmation::macos::running_developer_id() {
+        return false;
+    }
+    update::cargo_managed(exe, update::cargo_bin_dir().as_deref())
+}
+
 /// The release to install for the `senate` at `exe`, and how.
 fn find(
     args: &Update,
@@ -398,8 +408,7 @@ fn find(
     let cellar = update::homebrew_cellar();
     let source = Source::from_env();
     let cargo_bin = update::cargo_bin_dir();
-    let use_cargo = args.cargo
-        || (source.download_base.is_none() && update::cargo_managed(exe, cargo_bin.as_deref()));
+    let use_cargo = args.cargo || (source.download_base.is_none() && from_cargo(exe));
     if use_cargo {
         // Cargo builds for this machine, prebuilt release or not.
         let target = Target::current(locale).unwrap_or(Target::HOST);
@@ -868,6 +877,20 @@ fn has_another(spec: &service::Spec, senated: &Path, version: &str) -> bool {
         .any(|copy| version_of(&copy.to).as_deref() != Some(version))
 }
 
+/// Whether the service has an official release, which only macOS can tell.
+fn official(spec: &service::Spec) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        use crate::app_confirmation::{DAEMON_IDENTIFIER, macos};
+        macos::is_developer_id(&spec.managed_senated(), DAEMON_IDENTIFIER)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = spec;
+        false
+    }
+}
+
 /// Bring this home's daemon to the version of the programs, or to that of
 /// the service's own when they are newer: also says which one it runs.
 fn update_service(
@@ -977,6 +1000,7 @@ fn update_service(
             "restarting senated; this takes up to two minutes if it pauses its sessions first...",
         )
     );
+    let was_official = official(&spec);
     let plan = service::plan_install(&spec, &senated);
     let restarted = super::install_service(
         &spec,
@@ -1050,6 +1074,14 @@ fn update_service(
             format!("senated did not run; v{version} was started."),
         ),
     });
+    if was_official && !official(&spec) {
+        say(locale
+            .pick(
+                "服务运行的不再是官方版本，因此不会自动更新，也不接受远程更新。",
+                "The service no longer has an official release, so it takes no automatic or remote updates.",
+            )
+            .to_owned());
+    }
     for line in super::service_notes(&spec, &plan, true, locale)? {
         say(line);
     }
