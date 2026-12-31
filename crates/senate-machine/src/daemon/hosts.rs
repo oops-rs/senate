@@ -957,22 +957,35 @@ impl Shared {
                 "this terminal host is still waiting for publication",
             ));
         }
-        let codex = self
+        let dedicated = self
             .dedicated_codex_route(&session.session_id)
-            .map_err(internal)?
-            .unwrap_or_else(|| self.codex_transport.clone());
+            .map_err(internal)?;
+        let shared = dedicated.is_none();
+        let route = dedicated.unwrap_or_else(|| self.codex_transport.clone());
+        let codex =
+            (session.runtime == Runtime::Codex).then_some((&route, session.session_id.as_str()));
         let stop = host::control::begin_stop(
             &paths,
             &target.host_id,
             force,
             unconfirmed_audit.clone(),
-            (session.runtime == Runtime::Codex).then_some((&codex, session.session_id.as_str())),
+            codex,
             idle_only,
         )
         .await?;
-        // What it holds cannot be asked either: unsent text, a question.
-        if stop.is_none() && !force {
-            return Err(self.hung_up_on(&session.session_id));
+        if stop.is_none() {
+            // What it holds cannot be asked either: unsent text, a question.
+            if !force {
+                return Err(self.hung_up_on(&session.session_id));
+            }
+            // A shared app-server would go on with the turn. A dedicated one
+            // ends with the host, and may refuse this daemon as the host does.
+            if let Some((route, thread)) = codex {
+                let interrupted = host::control::interrupt_codex(route, thread, false).await;
+                if shared {
+                    interrupted?;
+                }
+            }
         }
         // Stopped on purpose: presence goes at once, not after the grace.
         self.depart_explicitly((target.senator.clone(), target.committee.clone()));

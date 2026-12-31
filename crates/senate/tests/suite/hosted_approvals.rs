@@ -854,6 +854,52 @@ async fn hosted_codex_stop_can_be_retried_if_the_turn_does_not_end() {
     h.stop().await;
 }
 
+/// A host that refuses the daemon takes no part in the stop, and a shared
+/// app-server would go on with the turn. So a forced stop interrupts the turn,
+/// and ends the terminal only once that has stopped.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_forced_stop_of_a_refusing_codex_host_interrupts_its_turn_first() {
+    let (mut h, project) = fixture(true, Locale::En).await;
+    let fake = h.codex();
+    start(&mut h).await;
+    let (launch, terminal) = Terminal::spawn(&h, project, HostedRuntime::Codex).await;
+    let thread = &launch.session_id;
+    let ctl = terminal.socket.with_file_name("ctl");
+    std::fs::remove_file(&ctl).unwrap();
+    let refusing = tokio::net::UnixListener::bind(&ctl).unwrap();
+    let refusing = tokio::spawn(async move { while refusing.accept().await.is_ok() {} });
+    fake.busy(thread, "running");
+    fake.state.lock().unwrap().defer_interrupt = true;
+    let socket = h.socket();
+    let stop = async |force| {
+        let request = Request::Stop {
+            session: Default::default(),
+            senator: launch.senator.clone().into(),
+            cleanup_worktree: false,
+            force,
+        };
+        ipc::request::<senate_bridge::ipc::StopReply>(&socket, &request, WAIT, WAIT).await
+    };
+
+    let refused = stop(false).await.unwrap_err().to_string();
+    let command = "`senate session restart refund-v2::codex1 --force`";
+    assert!(refused.contains(command), "{refused}");
+    assert!(!fake.methods().iter().any(|m| m == "turn/interrupt"));
+
+    let busy = stop(true).await.unwrap_err().to_string();
+    assert!(
+        busy.contains("timed out waiting for Codex thread"),
+        "{busy}"
+    );
+    assert!(terminal.socket.exists(), "its turn still runs");
+    fake.state.lock().unwrap().defer_interrupt = false;
+    stop(true).await.unwrap();
+    assert!(fake.active_turn(thread).is_none());
+    assert!(!terminal.socket.exists());
+    refusing.abort();
+    h.stop().await;
+}
+
 /// What a hosted Codex restore does: it rejoins the same thread on the
 /// app-server, with no new `thread/start`. Codex keeps a loaded thread's MCP
 /// connections, and so the tools it listed, until the thread has had no

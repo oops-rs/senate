@@ -934,10 +934,42 @@ fn hung_up(error: &io::Error) -> bool {
     )
 }
 
+/// Interrupt the turn that `thread` runs and wait until it has stopped. With
+/// `idle_only`, change nothing and return whether it is idle.
+pub(crate) async fn interrupt_codex(
+    transport: &crate::delivery::codex::Transport,
+    thread: &str,
+    idle_only: bool,
+) -> Result<bool, IpcError> {
+    use crate::delivery::codex::{AppServer, ThreadState};
+    let interrupt = async {
+        let mut server = AppServer::connect(transport).await?;
+        if idle_only {
+            return server
+                .thread_state(thread)
+                .await
+                .map(|state| matches!(state, ThreadState::Idle | ThreadState::NotLoaded));
+        }
+        server.interrupt_for_stop(thread).await.map(|()| true)
+    };
+    tokio::time::timeout(INTERRUPT_LIMIT, interrupt)
+        .await
+        .map_err(|_| {
+            IpcError::internal(format!(
+                "timed out waiting for Codex thread {thread} to stop"
+            ))
+        })?
+        .map_err(|e| {
+            IpcError::internal(format!(
+                "could not confirm Codex thread {thread} stopped: {e}"
+            ))
+        })
+}
+
 /// Release the session binding guard after this acknowledgement, before the
 /// host sends its normal HostedSessionEnd request back to the daemon. `None`:
-/// the host hung up, and so does its Codex backend. Nothing was stopped; only
-/// [`end_unasked`] ends them.
+/// the host hung up and nothing was stopped, a Codex turn neither. Only
+/// [`end_unasked`] ends it.
 pub(crate) async fn begin_stop(
     paths: &Paths,
     id: &EventId,
@@ -980,32 +1012,9 @@ pub(crate) async fn begin_stop(
     {
         // Hosts from before the handshake already committed on ACCEPTED. Still
         // interrupt their shared thread before reporting a successful stop.
-        let interrupt = async {
-            use crate::delivery::codex::ThreadState;
-            let mut server = crate::delivery::codex::AppServer::connect(transport).await?;
-            if idle_only {
-                // An unforced restart must not interrupt a turn that began
-                // after preflight. A dropped stream cancels a staged stop.
-                return server
-                    .thread_state(thread)
-                    .await
-                    .map(|state| matches!(state, ThreadState::Idle | ThreadState::NotLoaded));
-            }
-            server.interrupt_for_stop(thread).await.map(|()| true)
-        };
-        let ready = tokio::time::timeout(INTERRUPT_LIMIT, interrupt)
-            .await
-            .map_err(|_| {
-                IpcError::internal(format!(
-                    "timed out waiting for Codex thread {thread} to stop"
-                ))
-            })?
-            .map_err(|e| {
-                IpcError::internal(format!(
-                    "could not confirm Codex thread {thread} stopped: {e}"
-                ))
-            })?;
-        if !ready {
+        // An unforced restart must not interrupt a turn that began after
+        // preflight. A dropped stream cancels a staged stop.
+        if !interrupt_codex(transport, thread, idle_only).await? {
             return Err(IpcError::bad_request(
                 "Codex started a turn before restart could stop the host. Use --force to interrupt it.",
             ));
@@ -1060,8 +1069,8 @@ pub(super) async fn acknowledge(mut stream: UnixStream, stopped: bool, recorded:
 }
 
 /// End a host that hung up on [`begin_stop`]: record the stop, as a host
-/// does before it accepts one, then signal its process. Its Codex backend
-/// ends with it.
+/// does before it accepts one, then signal its process. A dedicated Codex
+/// backend ends with it.
 pub(crate) async fn end_unasked(
     paths: &Paths,
     id: &EventId,
