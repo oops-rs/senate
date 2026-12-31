@@ -317,7 +317,7 @@ mod tests {
             std::fs::write(path, format!("new {name}")).unwrap();
         }
         // Nothing is renamed over a folder.
-        for (stuck, partly) in [("senate", false), ("senated", true)] {
+        for (stuck, partly) in [("senated", false), ("senate", true)] {
             let dir = tempfile::tempdir().unwrap();
             std::fs::create_dir_all(dir.path().join(stuck).join("full")).unwrap();
             let error = replace_binaries(dir.path(), &files, false).unwrap_err();

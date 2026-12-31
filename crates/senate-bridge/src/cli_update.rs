@@ -692,6 +692,13 @@ fn finish(rest: &Rest) -> anyhow::Result<()> {
         println_unless(args.json, &line);
         notes.push(line);
     };
+    // At once, however the rest goes: Senate.app would bring back what a
+    // person leaves.
+    if let Some(from) = rest.from.filter(|from| newer(from, version))
+        && let Err(error) = note_for_app(programs, from)
+    {
+        eprintln!("senate update: {error:#}");
+    }
     let mut service = Service::None;
     // The compute nodes follow the daemon, which can be ahead.
     let mut runs = version.to_owned();
@@ -708,14 +715,7 @@ fn finish(rest: &Rest) -> anyhow::Result<()> {
             say(line);
         }
     }
-    // Senate.app replaces its copy only with a newer one.
-    if let Some(dir) = programs.senate.parent() {
-        let marker = dir.join(update::APP_MANAGED_MARKER);
-        if marker.is_file() {
-            std::fs::write(&marker, format!("{version}\n"))
-                .with_context(|| format!("writing {}", marker.display()))?;
-        }
-    }
+    note_for_app(programs, version)?;
     let from = rest.from.unwrap_or(version);
     if args.fleet() {
         let paths = paths.context("no Senate home")?;
@@ -734,6 +734,19 @@ fn finish(rest: &Rest) -> anyhow::Result<()> {
             app,
             notes,
         });
+    }
+    Ok(())
+}
+
+/// Senate.app replaces the programs it installed once it is newer than the
+/// marker beside them says. The marker never goes down: after a step back it
+/// still names the version that was left.
+fn note_for_app(programs: &Programs, version: &str) -> anyhow::Result<()> {
+    let marker = programs.senate.with_file_name(update::APP_MANAGED_MARKER);
+    let at = std::fs::read_to_string(&marker);
+    if marker.is_file() && !at.is_ok_and(|at| newer(at.trim(), version)) {
+        std::fs::write(&marker, format!("{version}\n"))
+            .with_context(|| format!("writing {}", marker.display()))?;
     }
     Ok(())
 }
@@ -991,6 +1004,11 @@ fn update_service(
     });
     restarted.with_context(|| {
         let again = match &rest.args.version {
+            // That `senate` is the older one now, and its update may leave
+            // the service as it is.
+            _ if newer(env!("CARGO_PKG_VERSION"), &programs.version) => {
+                "senate setup service install --yes".to_owned()
+            }
             Some(version) => format!("senate update --version {version}"),
             None => "senate update".to_owned(),
         };
@@ -1010,8 +1028,8 @@ fn update_service(
         });
         let back = back.unwrap_or_default();
         locale.pick(
-            format!("已安装 v{version}，但没能让服务运行它。再运行一次 {again} 重试{back}"),
-            format!("v{version} is installed, but the service does not run it. Run {again} again to retry{back}"),
+            format!("已安装 v{version}，但没能让服务运行它。请运行 {again} 重试{back}"),
+            format!("v{version} is installed, but the service does not run it. Run {again} to retry{back}"),
         )
     })?;
     say(match before {

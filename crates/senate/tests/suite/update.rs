@@ -766,6 +766,51 @@ async fn a_step_back_reaches_the_service() {
     assert_eq!(record.high_water_version.as_deref(), Some(NEWER));
 }
 
+/// After a step back `senate` is the older one, whose update may leave the
+/// service as it is: the way to retry is one it has too. Senate.app would
+/// replace a copy that is marked older than itself, so the mark names what
+/// was left, also when that never got to run.
+#[tokio::test]
+async fn a_step_back_holds_and_says_how_to_retry() {
+    const OLDER: &str = "0.1.0";
+    let Ok(target) = Target::current(Locale::En) else {
+        return;
+    };
+    let (name, archive, sums) = release(&format!("v{OLDER}"), target);
+    let sums = ("SHA256SUMS.txt".into(), sums.into_bytes());
+    let (base, task) = serve(vec![(name, archive), sums]).await;
+    let works = Machine::new(Some(THIS), OLDER).with_its_service();
+    let stuck = Machine::new(Some(THIS), THIS).with_its_service();
+    let marks = [(&works, THIS), (&stuck, OLDER)].map(|(machine, version)| {
+        let mark = machine.root().join("bin/.managed-by-app");
+        std::fs::write(&mark, format!("{version}\n")).unwrap();
+        mark
+    });
+    let args = ["--version", OLDER];
+    let (done, failed) = tokio::join!(works.update(&base, &args), stuck.update(&base, &args));
+    task.abort();
+    let said = text(&done);
+    assert!(
+        said.ends_with(&format!("senated restarted from v{THIS} to v{OLDER}.\n")),
+        "{said}"
+    );
+    for mark in marks {
+        assert_eq!(std::fs::read_to_string(mark).unwrap(), format!("{THIS}\n"));
+    }
+    let record = UpdateStateRecord::load(&works.spec.senate_home).unwrap();
+    assert_eq!(record.high_water_version.as_deref(), Some(THIS));
+
+    assert!(!failed.status.success());
+    let said = String::from_utf8_lossy(&failed.stderr);
+    for want in [
+        format!("v{OLDER} is installed, but the service does not run it"),
+        "Run senate setup service install --yes to retry".into(),
+        format!("go back with senate update --version {THIS}"),
+    ] {
+        assert!(said.contains(&want), "{want:?} in\n{said}");
+    }
+}
+
 /// The one service of this user runs another home's daemon: it is not this
 /// home's to touch, nor is a daemon someone started by hand.
 #[tokio::test]
@@ -809,7 +854,7 @@ async fn a_service_that_does_not_come_up_on_the_new_version_fails_the_update() {
     );
     assert!(!output.status.success() && !brewed.status.success() && !ahead.status.success());
     let said = String::from_utf8_lossy(&brewed.stderr);
-    assert!(said.contains("Run senate update again to retry"), "{said}");
+    assert!(said.contains("Run senate update to retry"), "{said}");
     assert!(!said.contains("go back with"), "{said}");
     let said = String::from_utf8_lossy(&ahead.stderr);
     let back = format!("go back with senate update --version {THIS}");
@@ -820,7 +865,7 @@ async fn a_service_that_does_not_come_up_on_the_new_version_fails_the_update() {
     let said = String::from_utf8_lossy(&output.stderr);
     for want in [
         format!("v{THIS} is installed, but the service does not run it"),
-        "Run senate update again to retry".into(),
+        "Run senate update to retry".into(),
         format!("go back with senate update --version {BEFORE}"),
         format!("v{BEFORE} still answers"),
     ] {

@@ -643,11 +643,13 @@ pub fn replace_binaries_with(
         }
         staged.push((tmp, dest));
     }
-    for (done, (tmp, dest)) in staged.iter().enumerate() {
+    // `senate` comes first in a release and last here. As long as it is what
+    // it was, the same command does all of this again.
+    for (at, (tmp, dest)) in staged.iter().enumerate().rev() {
         if let Err(error) = crate::program::put(tmp, dest, aside) {
-            unstage(&staged[done..]);
+            unstage(&staged[..=at]);
             let error = anyhow::Error::from(error).context(format!("replacing {}", dest.display()));
-            return Err(if done > 0 {
+            return Err(if at + 1 < staged.len() {
                 error.context(Partly)
             } else {
                 error
