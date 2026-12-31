@@ -19,6 +19,10 @@ struct Gate {
     session: String,
     #[serde(default)]
     restore: bool,
+    /// The person typed the first turn of the restored session. It lasts as
+    /// long as its work does.
+    #[serde(default)]
+    typed: bool,
     seed: SeedState,
     delivery_released: bool,
     expired: bool,
@@ -35,6 +39,7 @@ pub(super) fn register(
     let gate = Gate {
         session: session.to_owned(),
         restore,
+        typed: false,
         seed: SeedState::Unseen,
         delivery_released: false,
         expired: false,
@@ -85,6 +90,7 @@ fn advance(
             Delivery => return Ok(None),
             Prompt | Wake => {
                 gate.deadline = chrono::Utc::now().timestamp() + TIMEOUT;
+                gate.typed = matches!(signal, Prompt);
                 gate.seed = SeedState::Terminating;
                 crate::host::write_metadata(&path, serde_json::to_vec(&gate)?)?;
                 return Ok(Some(if matches!(signal, Wake) {
@@ -122,7 +128,11 @@ fn advance(
     } else if !gate.delivery_released
         && (gate.expired || chrono::Utc::now().timestamp() >= gate.deadline)
     {
-        tracing::warn!(%id, "agy bootstrap timed out, check scoped hooks, MCP and agy version / agy 启动超时，请检查工作区钩子、MCP 和版本");
+        if gate.typed && gate.seed == SeedState::Terminating {
+            tracing::debug!(%id, "the first turn of the restored agy is still at work");
+        } else {
+            tracing::warn!(%id, "agy bootstrap timed out, check scoped hooks, MCP and agy version / agy 启动超时，请检查工作区钩子、MCP 和版本");
+        }
         gate.expired = true;
         gate.delivery_released = true;
     }
@@ -359,6 +369,53 @@ mod tests {
         Ok(())
     }
 
+    /// Counts the warnings logged while it is the subscriber.
+    #[derive(Default)]
+    struct Warnings(Arc<std::sync::atomic::AtomicUsize>);
+
+    impl tracing::Subscriber for Warnings {
+        fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+            *metadata.level() == tracing::Level::WARN
+        }
+        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+        fn event(&self, _: &tracing::Event<'_>) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+        fn enter(&self, _: &tracing::span::Id) {}
+        fn exit(&self, _: &tracing::span::Id) {}
+    }
+
+    /// The person's first words to a restored agy can start an hour of work.
+    /// Senate's own first line there starts none.
+    #[test]
+    fn a_first_turn_that_was_typed_may_take_its_time() -> anyhow::Result<()> {
+        for (input, warnings) in [(Prompt, 0), (Wake, 1)] {
+            let root = tempfile::tempdir()?;
+            let paths = Paths::new(root.path());
+            let id = EventId::new();
+            let dir = crate::host::directory(&paths, &id);
+            std::fs::create_dir_all(&dir)?;
+            register(&paths, &id, "agy:back", true)?;
+            let next = |signal| advance(&paths, &id, "agy:back", signal);
+            next(input)?;
+            let path = dir.join(FILE);
+            let mut gate: Gate = serde_json::from_str(&crate::host::read_metadata(&path)?)?;
+            gate.deadline = 0;
+            crate::host::write_metadata(&path, serde_json::to_vec(&gate)?)?;
+            let logged = Warnings::default();
+            let seen = logged.0.clone();
+            // Messages wait no longer in either case.
+            let released = tracing::subscriber::with_default(logged, || next(Delivery))?;
+            assert_eq!(released, None);
+            assert_eq!(seen.load(Ordering::SeqCst), warnings);
+        }
+        Ok(())
+    }
+
     #[test]
     fn expiry_releases_delivery_even_without_input() -> anyhow::Result<()> {
         let root = tempfile::tempdir()?;
@@ -371,6 +428,7 @@ mod tests {
             let gate = Gate {
                 session: "agy:lost".to_owned(),
                 restore: false,
+                typed: false,
                 seed,
                 delivery_released: false,
                 expired: false,
