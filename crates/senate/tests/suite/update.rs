@@ -834,12 +834,15 @@ async fn another_homes_service_and_a_daemon_started_by_hand_are_left_alone() {
 }
 
 /// The daemon that answers after the restart is still the old one: the
-/// command fails, and says how to go on and how to go back. Homebrew has no
-/// older version to go back to, but its `senate` is the older one where the
-/// service had newer programs of its own.
+/// command fails, and says how to go on and how to go back, also when an
+/// earlier run installed the programs. Homebrew has no older version to go
+/// back to, but its `senate` is the older one where the service had newer
+/// programs of its own.
 #[tokio::test]
 async fn a_service_that_does_not_come_up_on_the_new_version_fails_the_update() {
     let machine = Machine::new(Some(BEFORE), BEFORE).with_its_service();
+    let second = Machine::new(Some(BEFORE), BEFORE).with_its_service();
+    let third = Machine::new(None, BEFORE).with_its_service();
     let brewed = Machine::new(Some(BEFORE), BEFORE).with_its_service();
     let ahead = Machine::new(Some(THIS), THIS).with_its_service();
     script(&ahead.spec.managed_senated(), "echo senated 99.0.0");
@@ -847,12 +850,14 @@ async fn a_service_that_does_not_come_up_on_the_new_version_fails_the_update() {
     let cellar = [("HOMEBREW_CELLAR", root.as_path())];
     let ahead_root = ahead.root();
     let ahead_cellar = [("HOMEBREW_CELLAR", ahead_root.as_path())];
-    let (output, brewed, ahead) = tokio::join!(
+    let (output, second, third, brewed, ahead) = tokio::join!(
         machine.update(NO_NETWORK, &args),
+        second.update(NO_NETWORK, &[]),
+        third.update(NO_NETWORK, &[]),
         brewed.update_with(NO_NETWORK, &args, &cellar),
         ahead.update_with(NO_NETWORK, &args, &ahead_cellar),
     );
-    assert!(!output.status.success() && !brewed.status.success() && !ahead.status.success());
+    assert!(!brewed.status.success() && !ahead.status.success());
     let said = String::from_utf8_lossy(&brewed.stderr);
     assert!(said.contains("Run senate update to retry"), "{said}");
     assert!(!said.contains("go back with"), "{said}");
@@ -862,14 +867,21 @@ async fn a_service_that_does_not_come_up_on_the_new_version_fails_the_update() {
         said.contains("v99.0.0 is installed, but") && said.contains(&back),
         "{said}"
     );
-    let said = String::from_utf8_lossy(&output.stderr);
-    for want in [
-        format!("v{THIS} is installed, but the service does not run it"),
-        "Run senate update to retry".into(),
-        format!("go back with senate update --version {BEFORE}"),
-        format!("v{BEFORE} still answers"),
+    for (output, back) in [
+        (output, BEFORE),
+        (second, BEFORE),
+        (third, "<older version>"),
     ] {
-        assert!(said.contains(&want), "{want:?} in\n{said}");
+        assert!(!output.status.success());
+        let said = String::from_utf8_lossy(&output.stderr);
+        for want in [
+            format!("v{THIS} is installed, but the service does not run it"),
+            "Run senate update to retry".into(),
+            format!("go back with senate update --version {back}"),
+            format!("v{BEFORE} still answers"),
+        ] {
+            assert!(said.contains(&want), "{want:?} in\n{said}");
+        }
     }
 }
 

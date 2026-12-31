@@ -1036,15 +1036,18 @@ fn update_service(
             Some(version) => format!("senate update --version {version}"),
             None => "senate update".to_owned(),
         };
-        // Homebrew has no older one to go back to. Where the service had the
-        // newer programs, this `senate` is the older one, and is here.
+        // Where the service had the newer programs, this `senate` is the
+        // older one, and is here. Homebrew has no other. The daemon knows
+        // what it was when an earlier run installed the programs.
         let senate = programs.senate.canonicalize().unwrap_or_default();
         let brewed = update::homebrew_managed(&senate, update::homebrew_cellar().as_deref());
-        let back = match ahead {
+        let older = match ahead {
             true => Some(programs.version.as_str()),
-            false => rest.from.filter(|from| *from != version && !brewed),
+            false => rest.from.or(before.as_deref()),
         };
-        let back = back.map(|from| {
+        let older = older.filter(|older| *older != version);
+        let back = (ahead || !brewed).then(|| {
+            let from = older.unwrap_or(locale.pick("<旧版本号>", "<older version>"));
             locale.pick(
                 format!("，或用 senate update --version {from} 回到旧版本"),
                 format!(", or go back with senate update --version {from}"),
