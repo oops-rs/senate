@@ -36,7 +36,7 @@ use senate_core::Locale;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 
-pub use super::policy::{cargo_bin_dir, cargo_managed, homebrew_managed};
+pub use super::policy::{cargo_bin_dir, cargo_managed, homebrew_cellar, homebrew_managed};
 #[doc(hidden)]
 pub use crate::program::aside_name;
 

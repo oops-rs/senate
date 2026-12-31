@@ -348,16 +348,27 @@ fn app_managed(how: AppManaged, locale: Locale) -> Option<String> {
             let own = dirs::home_dir().map(|home| {
                 home.join("Library/Application Support/ai.elata.senate.macos/bin/senate")
             });
-            let own = own.filter(|own| own.is_file()).map_or_else(
-                || "senate".to_owned(),
-                |own| crate::install::shell_quote(&own.to_string_lossy()),
-            );
-            Some(locale.pick(
-                format!("这个 Senate 由 Senate.app 安装，用的是它自己的 senate。请运行 {own} update，或在 Senate.app 的菜单中选择“检查更新…”。"),
-                format!("Senate.app set up this Senate and runs its own senate. Run {own} update, or use Check for Updates… in the menu of Senate.app."),
-            ))
+            Some(set_up_by_app(own.filter(|own| own.is_file()).as_deref(), locale))
         }
     }
+}
+
+/// `own`: the `senate` Senate.app runs. While the app is there but has none
+/// yet, only the app can put it there.
+fn set_up_by_app(own: Option<&Path>, locale: Locale) -> String {
+    let Some(own) = own else {
+        return locale
+            .pick(
+                "这个 Senate 由 Senate.app 安装：请在 Senate.app 的菜单中选择“检查更新…”。",
+                "Senate.app set up this Senate: use Check for Updates… in the menu of Senate.app.",
+            )
+            .to_owned();
+    };
+    let own = crate::install::shell_quote(&own.to_string_lossy());
+    locale.pick(
+        format!("这个 Senate 由 Senate.app 安装，用的是它自己的 senate。请运行 {own} update，或在 Senate.app 的菜单中选择“检查更新…”。"),
+        format!("Senate.app set up this Senate and runs its own senate. Run {own} update, or use Check for Updates… in the menu of Senate.app."),
+    )
 }
 
 /// The release to install for the `senate` at `exe`, and how.
@@ -372,9 +383,7 @@ fn find(
         version: args.version.clone(),
         force: args.force,
     };
-    let cellar = std::env::var_os("HOMEBREW_CELLAR")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from);
+    let cellar = update::homebrew_cellar();
     let source = Source::from_env();
     let cargo_bin = update::cargo_bin_dir();
     let use_cargo = args.cargo
@@ -923,7 +932,10 @@ fn update_service(
             Some(version) => format!("senate update --version {version}"),
             None => "senate update".to_owned(),
         };
-        let back = rest.from.filter(|from| *from != version);
+        // Homebrew has no older one to go back to.
+        let senate = programs.senate.canonicalize().unwrap_or_default();
+        let brewed = update::homebrew_managed(&senate, update::homebrew_cellar().as_deref());
+        let back = rest.from.filter(|from| *from != version && !brewed);
         let back = back.map(|from| {
             locale.pick(
                 format!("，或用 senate update --version {from} 回到旧版本"),
@@ -1021,8 +1033,8 @@ fn daemon_needed(error: ClientError, op: &str, locale: Locale) -> anyhow::Error 
         anyhow::anyhow!(
             "{}",
             locale.pick(
-                "senated 没有运行：这一步由它完成。请先运行 senate update 启动它。",
-                "senated is not running, and this goes through it. Run senate update first, which starts it.",
+                "senated 没有运行，而这一步由它完成。如果它是服务，运行 senate update 会启动它；否则请自己启动它。",
+                "senated is not running, and this goes through it. Where a service runs it, senate update starts it; otherwise start it yourself.",
             )
         )
     } else if unsupported(&error, op) {
@@ -2034,7 +2046,8 @@ fn render_check(plan: &Plan, named: bool, running: Option<&str>, locale: Locale)
     } else if !plan.update_available {
         locale.pick("已是最新。".to_owned(), "Up to date.".to_owned())
     } else {
-        let command = match (named, plan.cargo.is_some()) {
+        // Homebrew has only its current version, whichever was named.
+        let command = match (named && !plan.homebrew, plan.cargo.is_some()) {
             (true, false) => format!("senate update --version {}", plan.tag),
             (false, false) => "senate update".to_owned(),
             (true, true) => format!("senate update --cargo --version {}", plan.tag),
@@ -2371,6 +2384,8 @@ mod tests {
         // Homebrew's is updated with the same command.
         let brewed = render_check(&plan("0.17.2", "0.18.0", true), false, None, en);
         assert!(brewed.contains("run senate update to"), "{brewed}");
+        let named_there = render_check(&plan("0.17.2", "0.18.0", true), true, None, en);
+        assert_eq!(named_there, brewed);
         let zh = render_check(&plan("0.17.2", "0.18.0", false), false, None, Locale::Zh);
         assert!(zh.contains("有新版本"), "{zh}");
 
@@ -2915,8 +2930,15 @@ mod tests {
                 assert!(refusal.contains("Senate.app"), "{refusal}");
             }
         }
-        let home = app_managed(AppManaged::Home, Locale::En).unwrap();
-        assert!(home.contains("senate update"), "{home}");
+        // It names the one to run, never the `senate` that was just refused.
+        let own = Path::new("/Users/me/Library/Application Support/x/bin/senate");
+        let there = set_up_by_app(Some(own), Locale::En);
+        assert!(
+            there.contains("Run '/Users/me/Library/Application Support/x/bin/senate' update"),
+            "{there}"
+        );
+        let gone = set_up_by_app(None, Locale::En);
+        assert!(!gone.contains("senate update"), "{gone}");
     }
 
     #[test]

@@ -122,14 +122,13 @@ impl InstallFacts {
     /// The facts of the running program `exe` for the Senate home `home`.
     pub fn detect(home: &Path, exe: &Path) -> Self {
         let exe = exe.canonicalize().unwrap_or_else(|_| exe.to_path_buf());
-        let cellar = std::env::var_os("HOMEBREW_CELLAR").map(PathBuf::from);
         let cargo_bin = cargo_bin_dir();
         Self {
             macos: cfg!(target_os = "macos"),
             developer_id: running_developer_id(),
             self_built: crate::app_confirmation::SELF_BUILT,
             unsafe_mixed_app: crate::app_confirmation::unsafe_mixed_app_at(home),
-            homebrew: homebrew_managed(&exe, cellar.as_deref()),
+            homebrew: homebrew_managed(&exe, homebrew_cellar().as_deref()),
             cargo: cargo_managed(&exe, cargo_bin.as_deref()),
         }
     }
@@ -303,8 +302,15 @@ pub fn confirm_update_policy(
     Ok(effective_policy(configured, configured, facts))
 }
 
+/// `HOMEBREW_CELLAR`, for a Homebrew in a place of its own.
+pub fn homebrew_cellar() -> Option<PathBuf> {
+    std::env::var_os("HOMEBREW_CELLAR")
+        .filter(|cellar| !cellar.is_empty())
+        .map(PathBuf::from)
+}
+
 /// Whether `exe` (canonical) is a file Homebrew manages: under a Cellar,
-/// the standard ones or `cellar` (`HOMEBREW_CELLAR`).
+/// the standard ones or `cellar` ([`homebrew_cellar`]).
 pub fn homebrew_managed(exe: &Path, cellar: Option<&Path>) -> bool {
     const CELLARS: [&str; 3] = [
         "/opt/homebrew/Cellar",

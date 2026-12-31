@@ -740,7 +740,7 @@ fn cli_destinations(options: &UnifiedOptions, service_dir: Option<&Path>) -> Cli
         return out;
     };
     let service = service_dir.and_then(|dir| dir.canonicalize().ok());
-    let cellar = std::env::var_os("HOMEBREW_CELLAR").map(PathBuf::from);
+    let cellar = super::policy::homebrew_cellar();
     let cargo_bin = super::policy::cargo_bin_dir();
     for bin in BINARIES {
         let name = options.target.exe(bin);

@@ -406,12 +406,17 @@ impl Machine {
     }
 
     async fn update(&self, base: &str, args: &[&str]) -> Output {
+        self.update_with(base, args, &[]).await
+    }
+
+    async fn update_with(&self, base: &str, args: &[&str], env: &[(&str, &Path)]) -> Output {
         let root = self.root();
         let mut cmd = update_command(&root.join("bin/senate"), &root, base, args);
         // Nothing but the scripts: the real manager cannot even be found.
         cmd.env("HOME", root.join("home"))
             .env("SENATE_HOME", &self.spec.senate_home)
-            .env("PATH", root.join("manager"));
+            .env("PATH", root.join("manager"))
+            .envs(env.iter().copied());
         tokio::task::spawn_blocking(move || cmd.output().unwrap())
             .await
             .unwrap()
@@ -663,12 +668,22 @@ async fn another_homes_service_and_a_daemon_started_by_hand_are_left_alone() {
 }
 
 /// The daemon that answers after the restart is still the old one: the
-/// command fails, and says how to go on and how to go back.
+/// command fails, and says how to go on and how to go back. Homebrew has no
+/// older version to go back to.
 #[tokio::test]
 async fn a_service_that_does_not_come_up_on_the_new_version_fails_the_update() {
     let machine = Machine::new(Some(BEFORE), BEFORE).with_its_service();
-    let output = machine.update(NO_NETWORK, &["--after", BEFORE]).await;
-    assert!(!output.status.success());
+    let brewed = Machine::new(Some(BEFORE), BEFORE).with_its_service();
+    let (root, args) = (brewed.root(), ["--after", BEFORE]);
+    let cellar = [("HOMEBREW_CELLAR", root.as_path())];
+    let (output, brewed) = tokio::join!(
+        machine.update(NO_NETWORK, &args),
+        brewed.update_with(NO_NETWORK, &args, &cellar),
+    );
+    assert!(!output.status.success() && !brewed.status.success());
+    let said = String::from_utf8_lossy(&brewed.stderr);
+    assert!(said.contains("Run senate update again to retry"), "{said}");
+    assert!(!said.contains("go back with"), "{said}");
     let said = String::from_utf8_lossy(&output.stderr);
     for want in [
         format!("senate is v{THIS} now, but its service does not run it"),
