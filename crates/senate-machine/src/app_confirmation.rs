@@ -1967,13 +1967,12 @@ pub mod macos {
         requirement(DAEMON_IDENTIFIER).and_then(|rule| guest_hash(None, std::process::id(), &rule))
     }
 
-    /// After a verified upgrade replaced the `Senate.app` at `app` (the
-    /// path that is pinned): pin the new app's CDHash in its place, keeping
-    /// the daemon pins and the Touch ID policy. Only an official app
-    /// (Developer ID, team `C9389K29F8`) replacing an official app already
-    /// pinned at that path is re-pinned; anything else changes nothing and
-    /// returns `false`. An app installed by hand still needs `senate setup
-    /// service install --app`.
+    /// The `Senate.app` at `app` (the path that is pinned) was replaced: pin
+    /// the new app's CDHash in its place, keeping the daemon pins and the
+    /// Touch ID policy. Only an official app (Developer ID, team
+    /// `C9389K29F8`) is pinned so, where one is pinned already; anything
+    /// else changes nothing and returns `false`. An app somewhere else still
+    /// needs `senate setup service install --app`.
     pub fn refresh_app_pin(home: &Path, app: &Path) -> anyhow::Result<bool> {
         use anyhow::Context as _;
         unsafe_mixed_app_at(home);
@@ -1992,13 +1991,13 @@ pub mod macos {
         if pinned_path != app {
             return Ok(false);
         }
-        verify_developer_id(&app, APP_IDENTIFIER)?;
         let rule = requirement(APP_IDENTIFIER).context("Invalid app signing requirement")?;
         let hash = hash_path(&app, &rule)
             .with_context(|| format!("{} is not the official Senate.app", app.display()))?;
         if hash == pinned_hash {
             return Ok(false);
         }
+        verify_developer_id(&app, APP_IDENTIFIER)?;
         write_install(
             home,
             &InstalledCode {

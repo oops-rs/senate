@@ -933,6 +933,12 @@ impl SenateApp<'_> {
         progress: &mut dyn FnMut(Progress),
     ) -> anyhow::Result<AppUpdate> {
         if let Some(left) = self.left_alone(version) {
+            // The daemon may know another one still: the app was put there
+            // by hand, or an update of it was cut short.
+            #[cfg(target_os = "macos")]
+            if left == AppUpdate::Current {
+                crate::app_confirmation::macos::refresh_app_pin(self.home, self.path)?;
+            }
             return Ok(left);
         }
         let base = source.base(&format!("v{version}"));
