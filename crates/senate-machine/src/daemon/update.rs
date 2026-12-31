@@ -569,7 +569,10 @@ pub(crate) fn service_restarts_on_exit(home: &Path) -> bool {
         windows_user: None,
         path: None,
     };
-    let running = std::env::current_exe().and_then(|exe| exe.canonicalize());
+    // Asked once the update has replaced this program.
+    let running = std::env::current_exe()
+        .map(crate::program::installed_path)
+        .and_then(|exe| exe.canonicalize());
     let managed = spec.managed_senated().canonicalize();
     spec.file().is_file() && matches!((running, managed), (Ok(a), Ok(b)) if a == b)
 }

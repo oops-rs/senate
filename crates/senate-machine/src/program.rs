@@ -30,6 +30,24 @@ pub fn put(new: &Path, dest: &Path, aside: bool) -> io::Result<()> {
     })
 }
 
+/// Where the program that runs from `exe` was installed. Linux marks the
+/// path once the file was replaced, as an update does; the next start is
+/// from the same path without the mark.
+pub fn installed_path(exe: PathBuf) -> PathBuf {
+    #[cfg(target_os = "linux")]
+    let exe = without_mark(exe);
+    exe
+}
+
+#[cfg(any(target_os = "linux", all(unix, test)))]
+fn without_mark(exe: PathBuf) -> PathBuf {
+    use std::os::unix::ffi::OsStrExt as _;
+    match exe.as_os_str().as_bytes().strip_suffix(b" (deleted)") {
+        Some(path) => PathBuf::from(std::ffi::OsStr::from_bytes(path)),
+        None => exe,
+    }
+}
+
 /// Where [`put`] moves the program at `dest` aside.
 pub fn aside_name(dest: &Path) -> PathBuf {
     let mut name = dest.as_os_str().to_owned();
@@ -92,6 +110,18 @@ mod tests {
         put(&new, &dest, false).unwrap();
         assert_eq!(read(&dest), "three");
         assert!(!aside_name(&dest).exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_mark_of_a_replaced_file_is_not_part_of_the_path() {
+        for (exe, installed) in [
+            ("/x/bin/senated (deleted)", "/x/bin/senated"),
+            ("/x/bin/senated", "/x/bin/senated"),
+            ("/x (deleted)/senated", "/x (deleted)/senated"),
+        ] {
+            assert_eq!(without_mark(exe.into()), Path::new(installed));
+        }
     }
 
     /// The old program is back when the new one cannot take its place.

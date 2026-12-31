@@ -658,16 +658,8 @@ impl DaemonIdentity {
         use crate::kernel_process;
         let process =
             kernel_process::BoundProcess::capture(kernel_process::inspect(pid)?.identity)?;
-        let executable = kernel_process::executable(pid)?;
-        // Linux marks the path once the file was replaced, as an update does.
-        // The next daemon runs from the same path without the mark.
-        #[cfg(target_os = "linux")]
-        let executable = {
-            use std::os::unix::ffi::OsStrExt;
-            let path = executable.as_os_str().as_bytes();
-            let path = path.strip_suffix(b" (deleted)").unwrap_or(path);
-            PathBuf::from(std::ffi::OsStr::from_bytes(path))
-        };
+        // The next daemon runs from the same path.
+        let executable = crate::program::installed_path(kernel_process::executable(pid)?);
         #[cfg(target_os = "linux")]
         let hardened_linux = crate::linux_scope::available();
         #[cfg(not(target_os = "linux"))]
