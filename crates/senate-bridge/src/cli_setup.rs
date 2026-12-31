@@ -567,15 +567,7 @@ async fn confirm_service_start(
             log.display()
         );
     }
-    let mut down = ipc::caller_proofs_down(&paths.socket()).await;
-    for _ in 0..PROOF_RETRIES {
-        if down.is_none() {
-            return Ok(());
-        }
-        tokio::time::sleep(Duration::from_secs(1)).await;
-        down = ipc::caller_proofs_down(&paths.socket()).await;
-    }
-    if let Some(why) = down {
+    if let Some(why) = proofs_stay_down(&paths.socket()).await {
         anyhow::bail!(
             "{completed} {} {}",
             locale.pick(
@@ -588,7 +580,19 @@ async fn confirm_service_start(
     Ok(())
 }
 
-/// How often to ask a new daemon's proof service again, a second apart.
+/// [`ipc::caller_proofs_down`], when it is still so after a few seconds: a
+/// daemon that just started, or a busy machine, can take that long.
+pub(super) async fn proofs_stay_down(socket: &std::path::Path) -> Option<String> {
+    let mut down = ipc::caller_proofs_down(socket).await;
+    for _ in 0..PROOF_RETRIES {
+        down.as_ref()?;
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        down = ipc::caller_proofs_down(socket).await;
+    }
+    down
+}
+
+/// How often to ask the daemon's proof service again, a second apart.
 const PROOF_RETRIES: usize = 5;
 
 #[cfg(test)]

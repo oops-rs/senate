@@ -954,7 +954,7 @@ fn update_service(
         Daemon::Fine if service.is_none() => return Ok((Service::None, version.to_owned())),
         Daemon::Fine => {
             mute = rt
-                .block_on(ipc::caller_proofs_down(&paths.socket()))
+                .block_on(super::cli_setup::proofs_stay_down(&paths.socket()))
                 .is_some();
             if !mute && ahead {
                 say(left_alone(version));
@@ -1173,18 +1173,19 @@ fn runs(current: &str, version: &str) -> bool {
 }
 
 /// What the daemon says it runs (`ping`, which every version serves);
-/// `None` when none answers.
+/// `None` when none answers. One that is only slow is asked again, as it is
+/// restarted otherwise.
 async fn running(paths: &Paths) -> Option<String> {
+    let (socket, connect) = (paths.socket(), Duration::from_secs(1));
     let patience = super::cli_setup::PONG_PATIENCE;
-    ipc::request::<ipc::Pong>(
-        &paths.socket(),
-        &Request::Ping,
-        Duration::from_secs(1),
-        patience,
-    )
-    .await
-    .ok()
-    .map(|pong| pong.version)
+    for _ in 0..3 {
+        match ipc::request::<ipc::Pong>(&socket, &Request::Ping, connect, patience).await {
+            Ok(pong) => return Some(pong.version),
+            Err(ClientError::Timeout) => {}
+            Err(_) => return None,
+        }
+    }
+    None
 }
 
 /// Poll the daemon until it runs `version`, no other, or `limit` passes:
@@ -2854,6 +2855,31 @@ mod tests {
             let taken = parse(&words).unwrap();
             assert_eq!(taken.after.as_deref(), Some("0.49.1"));
             assert_eq!(taken.fleet(), !asked.is_empty());
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_daemon_that_is_only_slow_is_asked_again() {
+        use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
+        let home = crate::testenv::short_tempdir().unwrap();
+        let paths = Paths::new(home.path());
+        let listener = crate::local::Listener::bind(paths.socket()).unwrap();
+        let daemon = async {
+            let _no_answer = listener.accept().await.unwrap();
+            let (stream, _) = listener.accept().await.unwrap();
+            tokio::time::resume();
+            let mut stream = BufReader::new(stream);
+            stream.read_line(&mut String::new()).await.unwrap();
+            let pong = ipc::Reply::ok(&serde_json::json!({
+                "protocol": 1, "pid": 1, "person": "alice", "locale": "en", "version": "9.9.9",
+            }));
+            let pong = format!("{}\n", serde_json::to_string(&pong).unwrap());
+            stream.get_mut().write_all(pong.as_bytes()).await.unwrap();
+            std::future::pending::<()>().await;
+        };
+        tokio::select! {
+            version = running(&paths) => assert_eq!(version.as_deref(), Some("9.9.9")),
+            () = daemon => unreachable!(),
         }
     }
 
