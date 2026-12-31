@@ -1498,6 +1498,17 @@ struct MuxShared {
 }
 
 impl MuxShared {
+    /// Take the stream `id` in, unless the connection is lost: nothing
+    /// would end it any more.
+    fn enter(&self, id: u32, stream: tokio::sync::mpsc::Sender<Incoming>) -> std::io::Result<()> {
+        let mut streams = super::locked(&self.streams);
+        if self.dead.load(Ordering::Acquire) {
+            return Err(mux_lost());
+        }
+        streams.insert(id, stream);
+        Ok(())
+    }
+
     /// The connection is lost: every stream on it fails.
     fn lose(&self) {
         self.dead.store(true, Ordering::Release);
@@ -1590,10 +1601,9 @@ impl Mux {
 
     /// Open a stream: `open`, then `body`.
     fn open(&self, open: &MuxOpen, body: &[u8]) -> anyhow::Result<MuxStream> {
-        ensure!(self.alive(), mux_lost());
         let id = self.inner.next.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = tokio::sync::mpsc::channel(MUX_WINDOW as usize + 2);
-        super::locked(&self.inner.shared.streams).insert(id, tx);
+        self.inner.shared.enter(id, tx)?;
         let stream = MuxStream {
             id,
             rx,
@@ -2452,6 +2462,23 @@ mod tests {
         let (agent, view) = tokio::join!(places.for_an_agent(), opening);
         drop(agent?);
         assert!(view.unwrap_err().to_string().contains("needed this one's"));
+        Ok(())
+    }
+
+    /// A stream that is opened just as the connection is lost fails with it:
+    /// no one would end it later.
+    #[tokio::test]
+    async fn a_lost_connection_takes_no_stream_in() -> anyhow::Result<()> {
+        let (node, _hub) = tokio::io::duplex(1 << 16);
+        let mux = Mux::start(Pipe::new(node), true, MuxTiming::default());
+        let open = MuxOpen::Api {
+            head: head("GET", "/v1/committees/a/stream"),
+        };
+        let _stream = mux.open(&open, &[])?;
+        mux.inner.shared.lose();
+        let refused = mux.open(&open, &[]).err().map(|error| error.to_string());
+        assert_eq!(refused, Some(mux_lost().to_string()));
+        assert!(super::super::locked(&mux.inner.shared.streams).is_empty());
         Ok(())
     }
 

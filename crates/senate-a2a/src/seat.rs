@@ -82,6 +82,9 @@ pub const MAX_ANSWER_CHARS: usize = 60_000;
 /// The server pings every [`api::SSE_PING_SECS`]; a stream silent for this
 /// long is reopened.
 const KEEPALIVE: Duration = Duration::from_secs(api::SSE_PING_SECS * 3);
+/// A stream not opened in this time is asked for again. On a compute node it
+/// may first wait in line for the connection.
+const OPENING: Duration = Duration::from_secs(api::SSE_PING_SECS * 12);
 const MAX_BACKOFF: Duration = Duration::from_secs(30);
 /// A thread's worker with nothing to do for this long ends; the thread's
 /// mapping stays.
@@ -1411,9 +1414,12 @@ async fn follow(
     let mut tick = tokio::time::interval(tick_period);
     let mut saved = after;
     'connect: loop {
+        let opening = inner.api.stream(&committee, after, inner.senator());
         let stream = tokio::select! {
             () = shutdown.cancelled() => break 'connect,
-            stream = inner.api.stream(&committee, after, inner.senator()) => stream,
+            stream = tokio::time::timeout(OPENING, opening) => {
+                stream.unwrap_or_else(|_| Err(anyhow::anyhow!("no answer in {OPENING:?}")))
+            }
         };
         match stream {
             Ok(mut stream) => {
@@ -1777,6 +1783,8 @@ mod tests {
         permit_read: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
         delegation: Mutex<Option<senate_core::DelegationPermit>>,
         stream_rx: Mutex<Option<mpsc::UnboundedReceiver<StreamItem>>>,
+        /// Whether nobody answers the next opening of the stream.
+        unanswered: Mutex<bool>,
     }
 
     impl MockSenate {
@@ -1800,6 +1808,7 @@ mod tests {
                     permit_read: Mutex::new(None),
                     delegation: Mutex::new(None),
                     stream_rx: Mutex::new(Some(rx)),
+                    unanswered: Mutex::new(false),
                 }),
                 tx,
             )
@@ -1876,6 +1885,9 @@ mod tests {
             _: Seq,
             _: &SenatorName,
         ) -> anyhow::Result<crate::senate::SenateStream> {
+            if std::mem::take(&mut *lock(&self.unanswered)) {
+                std::future::pending::<()>().await;
+            }
             let rx = lock(&self.stream_rx)
                 .take()
                 .ok_or_else(|| anyhow::anyhow!("stream already consumed"))?;
@@ -2020,6 +2032,29 @@ mod tests {
                 [ActionReceiptPhase::Started]
             );
         }
+    }
+
+    /// A stream whose opening nobody answers is asked for again.
+    #[tokio::test(start_paused = true)]
+    async fn a_stream_that_is_never_opened_is_asked_for_again() {
+        let (api, _tx) = MockSenate::new(false);
+        *lock(&api.unanswered) = true;
+        let agent = Arc::new(RecordingAgent {
+            prompts: Mutex::new(Vec::new()),
+            gate: None,
+        });
+        let committees = vec!["refund-v2".parse().unwrap()];
+        let config = SeatConfig::new("a2a-runner".parse().unwrap(), committees);
+        let shutdown = CancellationToken::new();
+        let seat = A2aSenator::with_text_agent(api.clone(), agent, config);
+        let running = tokio::spawn(seat.run(shutdown.clone()));
+        tokio::time::sleep(OPENING - Duration::from_secs(1)).await;
+        assert!(!*lock(&api.unanswered), "it was asked for");
+        assert!(lock(&api.stream_rx).is_some());
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        assert!(lock(&api.stream_rx).is_none(), "it was asked for again");
+        shutdown.cancel();
+        running.await.unwrap().unwrap();
     }
 
     /// An agent's request without an authorization is dropped, with or

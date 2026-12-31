@@ -2201,6 +2201,46 @@ async fn agents_beside_the_apps_threads(committees: usize) {
         .await;
 }
 
+/// A stream whose opening nobody answers does not look for ever as if it
+/// were on its way: it fails, says so, and is asked for again. A dial on the
+/// link takes seconds, and many may wait in line for it, so that takes a
+/// while.
+#[tokio::test(start_paused = true)]
+async fn machines_a_stream_that_is_never_opened_is_asked_for_again() {
+    let asked = Arc::new(Mutex::new(Vec::new()));
+    let seen = asked.clone();
+    let senate: crate::client::LocalTransport = Arc::new(move |request: reqwest::Request, _| {
+        if request.url().path().ends_with("/stream") {
+            lock(&seen).push(tokio::time::Instant::now());
+        }
+        Box::pin(std::future::pending())
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let front = test_front_with(dir.path(), "laptop", Some(senate)).await;
+    let shared = front.primary().clone();
+    let (agent, committee): (SenatorName, CommitteeId) =
+        ("claude-a".parse().unwrap(), "refunds".parse().unwrap());
+    shared
+        .store
+        .seed_cursor(&agent, &committee, Seq::ZERO, Seq::ZERO)
+        .unwrap();
+    let worker = crate::stream::spawn(shared, agent, committee);
+    let mut said = None;
+    for _ in 0..10_000 {
+        if let crate::ipc::StreamState::Backoff { error, .. } = worker.state() {
+            said = Some(error);
+        }
+        if lock(&asked).len() == 3 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(said.unwrap().contains("did not open the stream in 180s"));
+    let asked = lock(&asked).clone();
+    assert_eq!(asked.len(), 3);
+    assert!(asked[1] - asked[0] >= Duration::from_secs(180), "{asked:?}");
+}
+
 /// A compute node forwards a person's `Docket` request to the control plane
 /// in one hop (avoiding N per-committee `node_api` handshakes) and refuses
 /// agent callers.

@@ -11,9 +11,9 @@
 //! `GET .../stream` with `Last-Event-ID` = the agent's durable `delivered`
 //! cursor, checks the log epoch the response names, hands every event to
 //! [`Shared::take_in`] (which persists before the cursor moves), and
-//! reconnects with exponential backoff when the stream ends, errors, or goes
+//! reconnects with exponential backoff when the stream ends, errors, goes
 //! quiet past [`Timing::stall_timeout`](crate::Timing) (the server pings
-//! every 15 s).
+//! every 15 s) or does not open in [`OPENING_STALLS`] times that.
 //!
 //! An event that cannot be decoded is passed by seq, never retried: the
 //! cursor moves past it with a warning. A changed epoch or a 409
@@ -149,6 +149,12 @@ fn backoff(timing: &Timing, attempt: u32) -> Duration {
 /// How many times the backoff cap a stream waits after the server refused
 /// it outright: 5 minutes with the cap as shipped.
 const REFUSED_BACKOFFS: u32 = 5;
+
+/// How many times the stall limit a stream may take to open: 3 minutes with
+/// the limit as shipped. On a compute node it may first wait in line for the
+/// connection, where each one before it tries for some seconds to make one. A
+/// shorter limit could cut off every try on a slow link.
+const OPENING_STALLS: u32 = 4;
 
 /// Whether the server refused the stream itself (an agent unseated from
 /// the committee "must explicitly join … before connecting"), as against a
@@ -303,13 +309,17 @@ async fn consume(
         Ok(c) => c,
         Err(e) => return Ended::Lost(e.into()),
     };
+    let stall = shared.timing.stall_timeout;
+    let limit = stall.saturating_mul(OPENING_STALLS);
+    let opening = shared.api.open_delivery_stream(committee, cursor, agent);
     let opened = tokio::select! {
-        r = shared.api.open_delivery_stream(committee, cursor, agent) => r,
+        r = tokio::time::timeout(limit, opening) => r,
         _ = stop.changed() => return Ended::Stop,
     };
     let response = match opened {
-        Ok(r) => r,
-        Err(e) => return ended(shared.api_failure(e)),
+        Ok(Ok(r)) => r,
+        Ok(Err(e)) => return ended(shared.api_failure(e)),
+        Err(_) => return Ended::Lost(anyhow!("the server did not open the stream in {limit:?}")),
     };
     if let Err(e) = shared.check_epoch(client::epoch_of(response.headers()).as_deref()) {
         return ended(e);
@@ -324,7 +334,6 @@ async fn consume(
     set(state, StreamState::Connected { since: Utc::now() });
     tracing::info!(%agent, %committee, after = %cursor, "stream open");
     let mut messages = response.bytes_stream().eventsource();
-    let stall = shared.timing.stall_timeout;
     loop {
         let next = tokio::select! {
             n = tokio::time::timeout(stall, messages.next()) => n,

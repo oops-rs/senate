@@ -28,7 +28,7 @@ tracing = { workspace = true }
 axum = { workspace = true }
 senate-log = { workspace = true }
 senate-server = { workspace = true }
-tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "sync", "time"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "sync", "test-util", "time"] }
 
 [lints]
 workspace = true
