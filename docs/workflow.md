@@ -629,6 +629,7 @@ senate setup doctor --fix    # start the managed shared Codex daemon
 | `install.agy.grant` | Optional global agy grant | Hosted agy supplies its own grant |
 | `leftovers.*` | Another bridge or old Senate still has hooks or MCP registered | Remove via `claude mcp remove` / `codex mcp remove` or edit named hook file |
 | `daemon`, `daemon.version` | Daemon is down or runs a different version than `senate` | `senate setup service install --yes` |
+| `daemon.caller_proof` | Daemon runs without its macOS proof service, so `attach`, new hosted sessions and other requests are refused | `senate setup service install --yes` |
 | `codex.app_server` | A stopped managed daemon is optional in dedicated mode and fails in shared mode | `senate setup doctor --fix` for a managed daemon, or start the configured `codex.listen` endpoint |
 | `sessions.git.*` | Hosted Codex worktree's shared `.git` is outside `workspace-write` sandbox | Add path to `[sandbox_workspace_write] writable_roots` as shown |
 | `sessions.*` | Orphan hosted terminals (`senate session prune`), or waiting permission prompt / screen choice (`senate attach <name>`) | As shown |

@@ -673,6 +673,7 @@ fn healthy() -> Live {
         config: Ok(()),
         unsafe_allow_mixed_app: false,
         daemon: Ok(status_reply("0.4.0")),
+        proofs_down: None,
         sessions: Some(SessionsReply {
             rows: vec![
                 session("claude", true, false),
@@ -852,6 +853,7 @@ fn a_healthy_machine_passes_every_live_check() {
 fn every_live_problem_is_named_with_its_fix() {
     let mut l = healthy();
     l.daemon = Ok(status_reply("0.3.9"));
+    l.proofs_down = Some("its proof service was not found".into());
     l.sessions = Some(SessionsReply {
         rows: vec![session("claude", true, true)],
         local_rows: Vec::new(),
@@ -875,6 +877,10 @@ fn every_live_problem_is_named_with_its_fix() {
     let fix = |id| by_id(&checks, id).fix.clone();
     assert_eq!(status("daemon.version"), Status::Warn);
     assert_eq!(fix("daemon.version").as_deref(), Some(SERVICE_INSTALL));
+    let proofs = by_id(&checks, "daemon.caller_proof");
+    assert_eq!(proofs.status, Status::Fail);
+    assert!(proofs.found.contains("its proof service was not found"));
+    assert_eq!(proofs.fix.as_deref(), Some(SERVICE_INSTALL));
     assert_eq!(status("sessions.orphans"), Status::Warn);
     assert_eq!(
         fix("sessions.orphans").as_deref(),

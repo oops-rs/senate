@@ -763,9 +763,10 @@ impl Manager for SystemManager {
 }
 
 /// How often, and how long, install waits for launchd to let go of the
-/// old service after `bootout`, which returns before it has.
+/// old service after `bootout`, which returns before it has: as long as
+/// launchd gives a daemon that pauses its sessions first.
 const BOOTOUT_POLL: Duration = Duration::from_millis(100);
-const BOOTOUT_POLLS: usize = 50;
+const BOOTOUT_POLLS: usize = STOP_TIMEOUT_SECS as usize * 10;
 /// `bootstrap` sometimes fails with "5: Input/output error" though
 /// nothing is wrong (seen right after a `bootout`); trying again a moment
 /// later works.
@@ -1374,7 +1375,7 @@ fn stop_windows_task(
     };
     if stopped {
         let query = windows_status_command(task);
-        for _ in 0..BOOTOUT_POLLS {
+        for _ in 0..WINDOWS_STOP_POLLS {
             let ran = manager.run(&query);
             if matches!(parse_windows_status(&ran), (_, Some(true))) {
                 manager.sleep(BOOTOUT_POLL);

@@ -532,7 +532,9 @@ async fn wait_for_service(paths: &Paths, limit: Duration) -> bool {
 }
 
 /// Installing the service and getting a local Pong are separate milestones.
-/// Keep the same probe alive across the progress notice.
+/// Keep the same probe alive across the progress notice. A daemon that
+/// answers but cannot tell who asks it refuses the person everything, so
+/// that is a failed start as well.
 async fn confirm_service_start(
     paths: &Paths,
     completed: &str,
@@ -565,8 +567,29 @@ async fn confirm_service_start(
             log.display()
         );
     }
+    let mut down = ipc::caller_proofs_down(&paths.socket()).await;
+    for _ in 0..PROOF_RETRIES {
+        if down.is_none() {
+            return Ok(());
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        down = ipc::caller_proofs_down(&paths.socket()).await;
+    }
+    if let Some(why) = down {
+        anyhow::bail!(
+            "{completed} {} {}",
+            locale.pick(
+                format!("senated 已运行，但无法确认请求来自谁，本人操作都会被拒绝（{why}）。请查看日志"),
+                format!("senated runs but cannot tell who asks it, so it refuses whatever you ask ({why}). Check the log at"),
+            ),
+            paths.home().join(service::LOG_FILE).display()
+        );
+    }
     Ok(())
 }
+
+/// How often to ask a new daemon's proof service again, a second apart.
+const PROOF_RETRIES: usize = 5;
 
 #[cfg(test)]
 #[tokio::test(start_paused = true)]
@@ -664,11 +687,12 @@ async fn service_readiness_timeout_reports_completed_action_and_next_steps() {
 pub(super) fn require_host_operator() -> anyhow::Result<()> {
     let paths = Paths::from_env()?;
     let locale = BridgeConfig::locale_at(&paths.config());
+    let socket = paths.socket();
     runtime(false)?.block_on(async {
         // A selectable socket cannot vouch for a mutation of the host OS.
         crate::daemon::approval_guard::check_host_process_tree(locale).await?;
         match ipc::request::<()>(
-            &paths.socket(),
+            &socket,
             &Request::VerifyHostOperator,
             Duration::from_secs(1),
             Duration::from_secs(5),
@@ -690,7 +714,17 @@ pub(super) fn require_host_operator() -> anyhow::Result<()> {
             {
                 // Upgrading an older (<= 0.20.0) daemon falls back to the local process-tree check above.
             }
-            result => result?,
+            Err(error) => {
+                // A daemon that cannot tell who asks it can say nothing about
+                // this caller either, and only another start helps it: the
+                // local checks decide, as when no daemon listens.
+                if ipc::known_agent_caller(&socket)
+                    || ipc::caller_proofs_down(&socket).await.is_none()
+                {
+                    return Err(error.into());
+                }
+            }
+            Ok(()) => {}
         }
         Ok(())
     })
@@ -733,10 +767,8 @@ pub(super) fn run_service(command: ServiceCmd, output: Output) -> anyhow::Result
                 {
                     let paths = Paths::new(&spec.senate_home);
                     paths.ensure_home()?;
-                    let default_app = std::path::Path::new("/Applications/Senate.app");
-                    let app = app
-                        .as_deref()
-                        .or_else(|| default_app.is_dir().then_some(default_app));
+                    let app =
+                        app.or_else(|| crate::app_confirmation::macos::installed_app(paths.home()));
                     // The pin is the CDHash of the copy the service runs,
                     // `<home>/bin/senated` as staged (and signed
                     // `dev.senate.daemon` when it was not), taken before
@@ -749,7 +781,11 @@ pub(super) fn run_service(command: ServiceCmd, output: Output) -> anyhow::Result
                             if crate::app_confirmation::code_identity() {
                                 crate::app_confirmation::macos::sign_daemon_by_replacing(program)?;
                             }
-                            crate::app_confirmation::macos::install_pins(paths.home(), app, program)
+                            crate::app_confirmation::macos::install_pins(
+                                paths.home(),
+                                app.as_deref(),
+                                program,
+                            )
                         },
                     )?;
                 }
@@ -804,12 +840,22 @@ pub(super) fn run_service(command: ServiceCmd, output: Output) -> anyhow::Result
                                     .is_some_and(|health| health.outdated)
                             })
                             .count();
-                        println!(
-                            "{outdated} running host(s) need restart to be protected. Review with senate session restart --all-outdated --dry-run."
-                        );
+                        if outdated > 0 {
+                            println!(
+                                "{}",
+                                locale.pick(
+                                    format!("{outdated} 个运行中的会话需要重启才能受到保护。用 senate session restart --all-outdated --dry-run 查看。"),
+                                    format!("{outdated} running host(s) need restart to be protected. Review with senate session restart --all-outdated --dry-run."),
+                                )
+                            );
+                        }
                     }
                     Err(error) => eprintln!(
-                        "Could not check the host protocol after install: {error}. Run senate setup doctor."
+                        "{}",
+                        locale.pick(
+                            format!("安装后未能检查运行中的会话：{error}。请运行 senate setup doctor。"),
+                            format!("Could not check the running hosts after install: {error}. Run senate setup doctor."),
+                        )
                     ),
                 }
             }

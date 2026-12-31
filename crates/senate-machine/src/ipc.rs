@@ -5521,7 +5521,6 @@ pub(crate) fn proof_kind(request: &Request) -> Option<(crate::mac_scope::ProofKi
 
 /// Environment variables Senate sets for the agents it runs: a hosted
 /// Claude or agy session, a companion session.
-#[cfg(any(target_os = "macos", test))]
 const SENATE_AGENT_ENV: [&str; 3] = [
     crate::host::HOSTED_CLAUDE_ENV,
     crate::host::HOSTED_AGY_ENV,
@@ -5529,7 +5528,6 @@ const SENATE_AGENT_ENV: [&str; 3] = [
 ];
 
 /// Whether `var` names one of [`SENATE_AGENT_ENV`] as set.
-#[cfg(any(target_os = "macos", test))]
 pub(crate) fn senate_agent_env(var: impl Fn(&str) -> Option<std::ffi::OsString>) -> bool {
     SENATE_AGENT_ENV
         .iter()
@@ -5542,10 +5540,40 @@ pub(crate) fn senate_agent_env(var: impl Fn(&str) -> Option<std::ffi::OsString>)
 /// optional one (`sessions`) is not asked for: the request goes without, as
 /// it would after the refusal. Nothing is granted on this: a required proof
 /// is still asked for, and the daemon still decides.
-#[cfg(target_os = "macos")]
-fn known_agent_caller(socket: &Path) -> bool {
-    senate_agent_env(|name| std::env::var_os(name))
-        || socket.parent().is_some_and(crate::mac_scope::hosted_here)
+pub fn known_agent_caller(socket: &Path) -> bool {
+    #[cfg(target_os = "macos")]
+    let hosted = socket.parent().is_some_and(crate::mac_scope::hosted_here);
+    #[cfg(not(target_os = "macos"))]
+    let hosted = {
+        let _ = socket;
+        false
+    };
+    hosted || senate_agent_env(|name| std::env::var_os(name))
+}
+
+/// Why the daemon at `socket` cannot tell who asks it, in one sentence: its
+/// proof service on macOS is not there, does not answer, or is not the
+/// installed daemon's. Whatever the person asks is refused then, whoever
+/// they are, until a daemon starts that has one. `None` when the service
+/// answers, a refusal included, and where a daemon needs no such service.
+pub async fn caller_proofs_down(socket: &Path) -> Option<String> {
+    #[cfg(target_os = "macos")]
+    {
+        use crate::app_confirmation::macos::CallFailure;
+        use crate::mac_scope::{ProofFailure, ProofKind, prove};
+        let (failure, service) = prove(socket, b"", ProofKind::Session).await.err()?;
+        match failure {
+            ProofFailure::Call(CallFailure::NoTeam)
+            | ProofFailure::Refused(_)
+            | ProofFailure::Unexplained => None,
+            _ => Some(failure.sentence(&service)),
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = socket;
+        None
+    }
 }
 
 /// Whether to ask the daemon's XPC scope helper for a caller proof before

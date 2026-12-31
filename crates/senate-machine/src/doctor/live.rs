@@ -42,6 +42,9 @@ pub struct Live {
     pub unsafe_allow_mixed_app: bool,
     /// The daemon's status, or why it could not be asked.
     pub daemon: Result<StatusReply, String>,
+    /// Why the running daemon cannot tell who asks it
+    /// ([`ipc::caller_proofs_down`]), if it cannot.
+    pub proofs_down: Option<String>,
     /// The hosted sessions; `None` with the daemon down.
     pub sessions: Option<SessionsReply>,
     /// The Senate this machine's bridge serves: the one it hosts, else the
@@ -194,6 +197,10 @@ pub async fn gather(paths: &Paths) -> Live {
     )
     .await
     .map_err(|e| e.to_string());
+    let proofs_down = match &daemon {
+        Ok(_) => ipc::caller_proofs_down(&paths.socket()).await,
+        Err(_) => None,
+    };
     let sessions = match &daemon {
         Ok(_) => ipc::request::<SessionsReply>(
             &paths.socket(),
@@ -226,6 +233,7 @@ pub async fn gather(paths: &Paths) -> Live {
         config: Ok(()),
         unsafe_allow_mixed_app: BridgeConfig::unsafe_allow_mixed_app_at(&paths.config()),
         daemon,
+        proofs_down,
         sessions,
         served: None,
         hosted: false,
@@ -452,6 +460,16 @@ pub fn live(live: &Live, l: Locale) -> Vec<Check> {
                 )
             {
                 checks.push(check);
+            }
+            if let Some(why) = &live.proofs_down {
+                checks.push(Check::fail(
+                    "daemon.caller_proof",
+                    l.pick(
+                        format!("守护进程无法确认请求来自谁，本人操作都会被拒绝：{why}"),
+                        format!("the daemon cannot tell who asks it, so it refuses whatever you ask: {why}"),
+                    ),
+                    Some(SERVICE_INSTALL),
+                ));
             }
             if let Some(notice) = &status.person_guard_advisory {
                 checks.push(Check::warn("daemon.person_guard", notice, None::<String>));

@@ -1751,6 +1751,17 @@ pub mod macos {
         Ok(())
     }
 
+    /// This machine's Senate app: the one pinned before, wherever it is,
+    /// else the one in `/Applications`.
+    pub fn installed_app(home: &Path) -> Option<PathBuf> {
+        accepted(home)
+            .and_then(|code| code.app)
+            .map(|(path, _)| path)
+            .into_iter()
+            .chain([PathBuf::from("/Applications/Senate.app")])
+            .find(|app| app.is_dir())
+    }
+
     pub fn install_pins(home: &Path, app: Option<&Path>, daemon: &Path) -> anyhow::Result<()> {
         use anyhow::Context as _;
         unsafe_mixed_app_at(home);
