@@ -268,6 +268,23 @@ pub trait ChatSurface: Send + Sync + 'static {
         unsupported("group adoption")
     }
 
+    /// [`adopt_group`](Self::adopt_group) for a group whose `group_id` is
+    /// known, which is how the gateway asks. `message_ref` still names the
+    /// group and goes first. A platform may no longer know an old message.
+    /// `group_id` then confirms access the bot already has to that group
+    /// (`already_joined`). It never gives any: without that access the
+    /// answer is [`Rejected`](SurfaceError::Rejected), as before.
+    ///
+    /// By default this is [`adopt_group`](Self::adopt_group), for a surface
+    /// that goes by the message alone.
+    async fn adopt_known_group(
+        &self,
+        _group_id: &str,
+        message_ref: &str,
+    ) -> Result<AdoptedGroup, SurfaceError> {
+        self.adopt_group(message_ref).await
+    }
+
     /// Leave a group joined by [`adopt_group`](Self::adopt_group) (or
     /// created by [`create_group`](Self::create_group)), once it is bound to
     /// nothing. Returns whether the bot left anything; leaving a group the
@@ -456,6 +473,10 @@ mod tests {
             Err(SurfaceError::Unsupported(_))
         ));
         assert!(matches!(
+            surface.adopt_known_group("backend", "m-1").await,
+            Err(SurfaceError::Unsupported(_))
+        ));
+        assert!(matches!(
             surface.release_group("backend").await,
             Err(SurfaceError::Unsupported(_))
         ));
@@ -475,6 +496,37 @@ mod tests {
                 .await,
             Err(SurfaceError::Unsupported(_))
         ));
+    }
+
+    #[tokio::test]
+    async fn a_surface_that_goes_by_messages_needs_no_group_id() {
+        struct ByMessage;
+
+        #[async_trait]
+        impl ChatSurface for ByMessage {
+            fn platform(&self) -> &str {
+                "chat"
+            }
+
+            async fn post(
+                &self,
+                _target: PostTarget,
+                _markdown: &str,
+                _operation_id: &str,
+            ) -> Result<Posted, SurfaceError> {
+                unsupported("posts")
+            }
+
+            async fn adopt_group(&self, message_ref: &str) -> Result<AdoptedGroup, SurfaceError> {
+                Ok(AdoptedGroup {
+                    group_id: format!("the group of {message_ref}"),
+                    already_joined: false,
+                })
+            }
+        }
+
+        let adopted = ByMessage.adopt_known_group("backend", "m-1").await;
+        assert_eq!(adopted.unwrap().group_id, "the group of m-1");
     }
 
     #[test]

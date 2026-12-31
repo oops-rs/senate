@@ -937,6 +937,62 @@ async fn a_rejected_adopt_is_not_retried_until_a_new_real_message() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_restart_confirms_a_group_whose_last_message_the_platform_forgot() {
+    let hub = MemoryHub::new();
+    binding(&hub, "alpha", GROUP, BindingAction::Bind).await;
+    chat(&hub, "alpha", GROUP, "m_forgotten").await;
+    let rig = rig_on(hub, |fake| fake.join(GROUP)).await;
+    pass(Duration::from_secs(3_600)).await;
+    let adopts = rig.adopts();
+    assert_eq!(adopts.len(), 1, "{adopts:?}");
+    assert_eq!(adopts[0].subject, "m_forgotten", "still named by a message");
+    assert_eq!(adopts[0].outcome, MembershipOutcome::Done);
+    assert_eq!(rig.gateway.parked_groups(), []);
+    rig.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_forgotten_message_joins_no_group_the_bot_is_not_in() {
+    let hub = MemoryHub::new();
+    binding(&hub, "alpha", GROUP, BindingAction::Bind).await;
+    chat(&hub, "alpha", GROUP, "m_forgotten").await;
+    let rig = rig_on(hub, |fake| fake.join("another-group")).await;
+    pass(Duration::from_secs(1)).await;
+    assert_eq!(rig.adopts()[0].outcome, MembershipOutcome::Rejected);
+    assert_eq!(rig.fake.joined(), ["another-group"]);
+    let parked = rig.gateway.parked_groups();
+    assert_eq!(parked.len(), 1, "{parked:?}");
+    assert_eq!(parked[0].group_id, GROUP);
+    rig.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_post_is_healed_when_the_platform_forgot_the_message_that_names_its_group() {
+    let rig = rig().await;
+    rig.fake.join(GROUP);
+    // The gateway has heard this message; the platform no longer knows it.
+    let heard = Message::ambient(GROUP, "u_1", "m_forgotten", "hi");
+    rig.gateway.deliver(heard.inbound().clone()).await.unwrap();
+    // The bind's own adopt fails, so nothing is confirmed when the post is
+    // refused.
+    rig.fake.fail_adopts(1);
+    rig.bind("alpha").await;
+    rig.fake.reject_next_posts(1);
+    let root = PostTarget::NewRoot {
+        group_id: GROUP.into(),
+    };
+    let mount = rig.gateway.mount().unwrap();
+    mount.surface.post(root, "hello", "op-1").await.unwrap();
+    let outcomes: Vec<_> = rig.adopts().into_iter().map(|c| c.outcome).collect();
+    assert_eq!(
+        outcomes,
+        [MembershipOutcome::Failed, MembershipOutcome::Done]
+    );
+    assert_eq!(rig.gateway.parked_groups(), []);
+    rig.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_rebind_tries_a_rejected_adopt_once_more() {
     let rig = refused_on_restart().await;
     rig.bind("alpha").await;
@@ -1017,6 +1073,8 @@ async fn a_simulated_ref_this_run_no_longer_holds_never_reaches_the_platform() {
     assert!(rejected(
         &mount.surface.adopt_group(orphan).await.map(|_| ())
     ));
+    let known = mount.surface.adopt_known_group(GROUP, orphan).await;
+    assert!(rejected(&known.map(|_| ())));
     assert!(rejected(
         &mount
             .surface

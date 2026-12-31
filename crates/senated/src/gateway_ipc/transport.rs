@@ -190,6 +190,15 @@ struct AdoptedReply {
     already_granted: bool,
 }
 
+impl From<AdoptedReply> for AdoptedGroup {
+    fn from(reply: AdoptedReply) -> Self {
+        Self {
+            group_id: reply.group_id,
+            already_joined: reply.already_granted,
+        }
+    }
+}
+
 #[async_trait]
 impl ChatSurface for RemoteSurface {
     fn platform(&self) -> &str {
@@ -359,10 +368,23 @@ impl ChatSurface for RemoteSurface {
         let reply: AdoptedReply = self
             .call("adopt_group", json!({"message_ref":message_ref}))
             .await?;
-        Ok(AdoptedGroup {
-            group_id: reply.group_id,
-            already_joined: reply.already_granted,
-        })
+        Ok(reply.into())
+    }
+
+    /// The same op with the optional `group_id`, which an older adapter
+    /// ignores.
+    async fn adopt_known_group(
+        &self,
+        group_id: &str,
+        message_ref: &str,
+    ) -> Result<AdoptedGroup, SurfaceError> {
+        let reply: AdoptedReply = self
+            .call(
+                "adopt_group",
+                json!({"message_ref":message_ref,"group_id":group_id}),
+            )
+            .await?;
+        Ok(reply.into())
     }
 
     async fn release_group(&self, group_id: &str) -> Result<bool, SurfaceError> {

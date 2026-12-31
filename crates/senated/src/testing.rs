@@ -422,6 +422,13 @@ impl FakeChat {
             .or_insert((Some(group_id.to_owned()), None));
     }
 
+    /// The bot is in `group_id` already, as from before the daemon
+    /// (re)started. The platform need not know a message from it
+    /// ([`know_message`](Self::know_message)): it forgets old ones.
+    pub fn join(&self, group_id: &str) {
+        self.lock().joined.insert(group_id.to_owned());
+    }
+
     /// Someone says something. Unmentioned chat from a group the platform
     /// does not deliver from is [`Delivered::Dropped`] here, before any
     /// gateway sees it.
@@ -879,6 +886,17 @@ impl ChatSurface for FakeChat {
     }
 
     async fn adopt_group(&self, message_ref: &str) -> Result<AdoptedGroup, SurfaceError> {
+        // No group has an empty id.
+        self.adopt_known_group("", message_ref).await
+    }
+
+    /// The message names the group. When the platform does not know it, the
+    /// id confirms a group the bot is in, and joins none.
+    async fn adopt_known_group(
+        &self,
+        group_id: &str,
+        message_ref: &str,
+    ) -> Result<AdoptedGroup, SurfaceError> {
         let (delay, hang, call) = {
             let mut state = self.lock();
             if !state.caps.membership {
@@ -917,7 +935,9 @@ impl ChatSurface for FakeChat {
         }
         tokio::time::sleep(delay).await;
         let mut state = self.lock();
-        let Some(group_id) = state.messages.get(message_ref).and_then(|(g, _)| g.clone()) else {
+        let named = state.messages.get(message_ref).and_then(|(g, _)| g.clone());
+        let held = state.joined.get(group_id).cloned();
+        let Some(group_id) = named.or(held) else {
             state.membership_calls[call].outcome = MembershipOutcome::Rejected;
             return Err(SurfaceError::Rejected(format!(
                 "unknown message {message_ref}"

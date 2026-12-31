@@ -93,6 +93,13 @@ none of them.
 gateway that `[chat_gateway]` configures. For an in-process
 `ChatGateway`, use `ChatGateway::with_join_messages`.
 
+`ChatSurface::adopt_known_group` is what `ChatGateway` calls to join a bound
+group. It gets the group's id as well as the message that names the group.
+By default it calls `adopt_group` with the message, so a surface needs no
+change. Implement it if your platform forgets old messages: when it no
+longer knows the message, the id may confirm access the bot still has to
+the group. It must never give new access.
+
 ## No `Assembly`
 
 An `Assembly` always starts the HTTP listener. A host that wants Senate's

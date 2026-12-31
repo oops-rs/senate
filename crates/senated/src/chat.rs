@@ -23,7 +23,7 @@
 //!   anything else is dropped.
 //! - **Bind = join.** When the log binds a group, the bot joins it: the
 //!   platform is asked to let the bot see and post in it
-//!   ([`ChatSurface::adopt_group`], named by the latest message it
+//!   ([`ChatSurface::adopt_known_group`], named by the latest message it
 //!   delivered from that group); when the log leaves a group bound to
 //!   nothing, the bot leaves it
 //!   ([`ChatSurface::release_group`]). The log decides, and the gateway
@@ -47,7 +47,9 @@
 //!   - *After a restart* nothing is stored: the log's bindings are replayed,
 //!     every group it says is bound is adopted again (idempotent; named by
 //!     the latest real (never simulated) chat the log holds from the group,
-//!     else by its first new real message), and every group it ever bound that is bound to nothing is
+//!     else by its first new real message). A platform that no longer knows
+//!     that message can confirm by the group's id that the bot is still in
+//!     it. Every group it ever bound that is bound to nothing is
 //!     released again (idempotent) once the grace has passed.
 //!   - *Self-heal.* A post into a bound group that the platform refuses
 //!     ([`SurfaceError::Rejected`]) while the bot's membership is not confirmed
@@ -1449,6 +1451,18 @@ impl ChatSurface for RecordingSurface {
     async fn adopt_group(&self, message_ref: &str) -> Result<AdoptedGroup, SurfaceError> {
         Self::orphaned_sim_ref(message_ref)?;
         self.inner.surface.adopt_group(message_ref).await
+    }
+
+    async fn adopt_known_group(
+        &self,
+        group_id: &str,
+        message_ref: &str,
+    ) -> Result<AdoptedGroup, SurfaceError> {
+        Self::orphaned_sim_ref(message_ref)?;
+        self.inner
+            .surface
+            .adopt_known_group(group_id, message_ref)
+            .await
     }
 
     async fn release_group(&self, group_id: &str) -> Result<bool, SurfaceError> {

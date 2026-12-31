@@ -171,7 +171,7 @@ Platform user ids (`user`, `users`, `invite`, `not_added`) are the people's acco
 | `invite` | `group_id`, `users: [user ids]`, `operation_id` | null |
 | `rename_group` | `group_id`, `name`, `operation_id` | null |
 | `set_announcement` | `group_id`, `section: {"title", "markdown"}`, `operation_id` | null |
-| `adopt_group` | `message_ref` | `{"group_id", "already_granted": bool}` |
+| `adopt_group` | `message_ref`, `group_id` (optional) | `{"group_id", "already_granted": bool}` |
 | `release_group` | `group_id` | bool |
 | `group_members` | `group_id` | `[user ids]` |
 | `start_reply_progress` | `message_ref`, `label`, `operation_id` | null |
@@ -189,7 +189,7 @@ Platform user ids (`user`, `users`, `invite`, `not_added`) are the people's acco
 - **invite**: add `users` to `group_id`. Users who are already members are not an error.
 - **rename_group**: rename `group_id` to `name`. Senate does this to mark a group archived, for example.
 - **set_announcement**: replace the Speaker's own section of `group_id`'s announcement (its standing notice) with `section`, adding the section if the announcement has none. Leave the rest of the announcement exactly as it is. How the adapter marks off the Speaker's section, and how the platform stores an announcement, is up to the adapter. If the platform has no announcements, or the bot may not edit this group's, answer `unsupported`. The Speaker then says so once in the group and stops trying until the group is bound again or `senated` restarts. The Speaker sets announcements only in groups bound for people, never in the Agent group, and only when the content changed. Seat membership, availability and recent decisions refresh after the normal debounce. Other changes wait up to an hour.
-- **adopt_group**: join an existing group because a person bound it: ask the platform to let the bot see and post in this group (unmentioned chat as well as mentions, posts of its own). The group is identified by `message_ref`, a message the adapter delivered from it. Return the group's unchanged `group_id`, and set `already_granted` if the bot was already in the group. Joining twice is not an error.
+- **adopt_group**: join an existing group because a person bound it: ask the platform to let the bot see and post in this group (unmentioned chat as well as mentions, posts of its own). The group is identified by `message_ref`, a message the adapter delivered from it. Return the group's unchanged `group_id`, and set `already_granted` if the bot was already in the group. Joining twice is not an error. The `group_id` argument is the id Senate has the group bound by. Use it only when the platform no longer knows `message_ref`, for example because the group has been quiet for longer than the platform keeps messages. It confirms access the bot already has and never gives any: if the bot may still see and post in that group, return it with `already_granted: true`; otherwise answer `rejected`. An older `senated` sends no `group_id`.
 - **release_group**: leave a group joined by `adopt_group` or created by `create_group`, once it is bound to nothing. Return whether the bot left anything. Leaving a group the bot is not in returns `false` and is not an error.
 - **group_members**: return the platform user ids of people currently in `group_id`. Used to scope the human roster shown by default in group chats so people outside the group are not listed there. Read-only; carries no `operation_id`.
 
@@ -206,6 +206,8 @@ Platform user ids (`user`, `users`, `invite`, `not_added`) are the people's acco
 {"type":"result","id":"s5","value":null}
 {"type":"call","id":"s6","op":"set_announcement","args":{"group_id":"g-refund","section":{"title":"Committee refund","markdown":"**Seats**\n- refund-dev (alice-desk) online · duty: refund backend"},"operation_id":"5e21…"}}
 {"type":"result","id":"s6","value":null}
+{"type":"call","id":"s12","op":"adopt_group","args":{"message_ref":"m-bind","group_id":"g-refund"}}
+{"type":"result","id":"s12","value":{"group_id":"g-refund","already_granted":true}}
 ```
 
 ### Reply progress
@@ -280,7 +282,7 @@ Keep the `operation_id` table durable, because a retry can arrive after the adap
 
 ## Versioning
 
-The `version` in `hello` and `ready` changes only when a frame changes. A new op is not a new version. Ops are added by name and negotiated through capabilities, so adapters and daemons of different revisions within one version work together: the daemon sends only what the adapter advertised, and the adapter ignores nothing because it receives only those ops. A frame change (a new frame type, or a changed field of an existing frame) bumps the version, and a daemon refuses a `hello` with a version it doesn't speak.
+The `version` in `hello` and `ready` changes only when a frame changes. A new op is not a new version. Ops are added by name and negotiated through capabilities, so adapters and daemons of different revisions within one version work together: the daemon sends only the ops the adapter advertised. A later revision may add an optional argument to an op. The daemon then sends it to every adapter, so an adapter ignores arguments it doesn't know, and works without an optional one that an older daemon leaves out. A frame change (a new frame type, or a changed field of an existing frame) bumps the version, and a daemon refuses a `hello` with a version it doesn't speak.
 
 | Revision | Version | Change |
 |---|---|---|
@@ -289,6 +291,7 @@ The `version` in `hello` and `ready` changes only when a frame changes. A new op
 | announcements | 1 | op `set_announcement` |
 | reply progress | 1 | ops `start_reply_progress`, `update_reply_progress`, `finish_reply_progress` |
 | direct messages | 1 | op `post_direct`; optional `is_direct` on `inbound` |
+| known groups | 1 | optional `group_id` in the arguments of `adopt_group` |
 
 ## Acceptance
 

@@ -1163,7 +1163,10 @@ platform follow, without ever holding the log or the Speaker up:
   `binding` events: every bound group is adopted again, named by the latest
   real (never simulated) chat the log holds from it, or by its first new
   real message when there is none, and every group once bound and now
-  bound to nothing is released again. Both calls are idempotent.
+  bound to nothing is released again. Both calls are idempotent. An adopt
+  also carries the group's id. A platform that no longer knows the message
+  can confirm by it access the bot still has to the group. The id never
+  gives new access.
 - A post refused (`SurfaceError::Rejected`) into a bound group the bot is not
   confirmed to be in adopts the group (waiting for an adopt already under way) and
   is tried once more; posts otherwise never wait for an adopt, and a post

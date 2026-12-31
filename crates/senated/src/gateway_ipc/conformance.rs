@@ -3,7 +3,7 @@
 //! every `ChatSurface` method driven through the surface the Speaker gets.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -70,6 +70,7 @@ async fn fake_adapter(path: &Path, capabilities: &[&str], calls: Calls) {
     assert_eq!(ready, json!({"type":"ready","version":1}));
 
     let mut done: HashMap<String, Value> = HashMap::new();
+    let mut joined: BTreeSet<String> = BTreeSet::new();
     let mut serial = 0;
     while let Ok(Some(line)) = lines.next_line().await {
         let frame: Value = serde_json::from_str(&line).unwrap();
@@ -78,50 +79,60 @@ async fn fake_adapter(path: &Path, capabilities: &[&str], calls: Calls) {
         let args = frame["args"].clone();
         calls.lock().unwrap().push((op.clone(), args.clone()));
         let key = args["operation_id"].as_str().map(str::to_owned);
-        let value = match key.as_ref().and_then(|key| done.get(key)) {
+        let outcome = match key.as_ref().and_then(|key| done.get(key)) {
             // A replayed operation: the original outcome, marked as such.
             Some(first) => {
                 let mut first = first.clone();
                 if first.get("duplicate").is_some() {
                     first["duplicate"] = json!(true);
                 }
-                first
+                Ok(first)
             }
             None => {
                 serial += 1;
-                let value = match op.as_str() {
+                let outcome = match op.as_str() {
                     "post" | "post_mentioning" | "post_bot_mention" | "post_card"
-                    | "post_direct" => json!({
+                    | "post_direct" => Ok(json!({
                         "message_ref": format!("m-{serial}"),
                         "thread_ref": null,
                         "duplicate": false,
-                    }),
-                    "create_group" => json!({
+                    })),
+                    "create_group" => Ok(json!({
                         "group_id": format!("g-{serial}"),
                         "not_added": args["group"]["invite"].as_array().unwrap()
                             .iter().filter(|u| *u == "u-stranger").collect::<Vec<_>>(),
-                    }),
-                    "adopt_group" => json!({"group_id":"g-bound","already_granted":false}),
-                    "release_group" => json!(true),
-                    "group_members" => json!(["u-alice", "u-bob"]),
-                    "rename_group" if args["name"] == "" => {
-                        let error = json!({"kind":"rejected","detail":"empty name"});
-                        let reply = json!({"type":"result","id":frame["id"],"error":error});
-                        write
-                            .write_all(format!("{reply}\n").as_bytes())
-                            .await
-                            .unwrap();
-                        continue;
+                    })),
+                    "adopt_group" => {
+                        // The message goes first. For one the platform no
+                        // longer knows, the id only confirms a group the bot
+                        // is in.
+                        let named = (args["message_ref"] == "m-bind").then_some("g-bound");
+                        let held = args["group_id"].as_str().filter(|id| joined.contains(*id));
+                        match named.or(held) {
+                            Some(id) => {
+                                let already = !joined.insert(id.to_owned());
+                                Ok(json!({"group_id":id,"already_granted":already}))
+                            }
+                            None => Err("unknown message"),
+                        }
                     }
-                    _ => Value::Null,
+                    "release_group" => Ok(json!(joined.remove(args["group_id"].as_str().unwrap()))),
+                    "group_members" => Ok(json!(["u-alice", "u-bob"])),
+                    "rename_group" if args["name"] == "" => Err("empty name"),
+                    _ => Ok(Value::Null),
                 };
-                if let Some(key) = key {
+                if let (Some(key), Ok(value)) = (key, &outcome) {
                     done.insert(key, value.clone());
                 }
-                value
+                outcome
             }
         };
-        let reply = json!({"type":"result","id":frame["id"],"value":value});
+        let reply = match outcome {
+            Ok(value) => json!({"type":"result","id":frame["id"],"value":value}),
+            Err(detail) => {
+                json!({"type":"result","id":frame["id"],"error":{"kind":"rejected","detail":detail}})
+            }
+        };
         write
             .write_all(format!("{reply}\n").as_bytes())
             .await
@@ -402,17 +413,36 @@ async fn an_adapter_with_every_op_serves_every_surface_method() {
         )
     );
 
+    // As an older `senated` asks: by the message alone.
     let adopted = surface.adopt_group("m-bind").await.unwrap();
     assert_eq!(adopted.group_id, "g-bound");
+    assert!(!adopted.already_joined);
     assert_eq!(
         served.last(),
         ("adopt_group".into(), json!({"message_ref":"m-bind"}))
+    );
+    // As the gateway asks: the group's id confirms what an old message no
+    // longer can.
+    let confirmed = surface.adopt_known_group("g-bound", "m-old").await.unwrap();
+    assert_eq!(confirmed.group_id, "g-bound");
+    assert!(confirmed.already_joined);
+    assert_eq!(
+        served.last(),
+        (
+            "adopt_group".into(),
+            json!({"message_ref":"m-old","group_id":"g-bound"})
+        )
     );
     assert!(surface.release_group("g-bound").await.unwrap());
     assert_eq!(
         served.last(),
         ("release_group".into(), json!({"group_id":"g-bound"}))
     );
+    // It never joins a group the bot is not in.
+    assert!(matches!(
+        surface.adopt_known_group("g-bound", "m-old").await,
+        Err(SurfaceError::Rejected(detail)) if detail == "unknown message"
+    ));
     assert_eq!(
         surface.group_members("g-bound").await.unwrap(),
         vec!["u-alice", "u-bob"]
@@ -519,7 +549,11 @@ async fn an_adapter_from_before_the_new_ops_keeps_working() {
         .await
         .unwrap();
     assert_eq!(
-        surface.adopt_group("m-bind").await.unwrap().group_id,
+        surface
+            .adopt_known_group("g-bound", "m-bind")
+            .await
+            .unwrap()
+            .group_id,
         "g-bound"
     );
     assert!(surface.release_group("g-bound").await.unwrap());

@@ -15,7 +15,8 @@
 //!   [`MembershipPolicy::retry_initial`] up to [`MembershipPolicy::retry_max`], with no
 //!   end) until it succeeds or the log's bindings make it unwanted;
 //! - but one the platform refuses outright ([`SurfaceError::Rejected`]: it
-//!   does not know the message the group was named by, say) is *parked*:
+//!   does not know the message the group was named by, and the bot is not in
+//!   the group, say) is *parked*:
 //!   not tried again until something changes (a new real message from the
 //!   group, a rebind, the log wanting the opposite, or a restart), logged
 //!   once, and listed by [`ChatGateway::parked_groups`](super::ChatGateway::parked_groups);
@@ -29,7 +30,9 @@
 //! the last answer, never stored: after a restart it starts empty and the
 //! log's bindings are replayed, so every bound group is adopted again
 //! (idempotent) and every group the log ever bound that is bound to nothing
-//! now is released again (idempotent).
+//! now is released again (idempotent). An adopt says which group it means
+//! besides the message that names it, so a platform that no longer knows an
+//! old message can still confirm a group the bot is in.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -350,7 +353,10 @@ impl Inner {
             },
         };
         let called = match &by {
-            Some(by) => self.call(stop, policy, self.surface.adopt_group(by)).await,
+            Some(by) => {
+                self.call(stop, policy, self.surface.adopt_known_group(group, by))
+                    .await
+            }
             None => {
                 self.call_release(stop, policy, self.surface.release_group(group))
                     .await
@@ -546,7 +552,7 @@ impl Inner {
             return true;
         }
         match self
-            .call(&stop, &policy, self.surface.adopt_group(&by))
+            .call(&stop, &policy, self.surface.adopt_known_group(group, &by))
             .await
         {
             Called::Adopted(_) => {
