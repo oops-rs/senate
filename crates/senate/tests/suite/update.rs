@@ -987,11 +987,12 @@ async fn cargo_and_homebrew_update_what_they_installed() {
         );
         script(&bin.join("senated"), "echo senated 99.0.0");
     }
-    // What each installer prints is not the command's result.
+    // What each installer prints is not the command's result. Cargo moves new
+    // files into place: Linux lets nobody write to a program that runs.
     script(
         &root.join("cargo/fake"),
         &format!(
-            "echo cargo \"$@\"\ncp '{}'/* '{}'",
+            "echo cargo \"$@\"\nmv '{}'/* '{}'",
             fresh.display(),
             cargo_bin.display()
         ),
