@@ -2087,6 +2087,8 @@ async fn a_host_that_hangs_up_on_the_daemon_is_ended_by_force() {
         serde_json::from_slice(&std::fs::read(&protocol).unwrap()).unwrap();
     seen["daemon"]["pid"] = 1.into();
     std::fs::write(&protocol, seen.to_string()).unwrap();
+    let (_, status) = senate(h, &["status"]).await;
+    assert!(!status.contains("need a restart"), "not asked: {status}");
     let (_, listed) = senate(h, &["session", "list"]).await;
     assert!(!listed.contains("need a restart"), "it is slow: {listed}");
     let deaf = tokio::spawn(async move { while deaf.accept().await.is_ok() {} });

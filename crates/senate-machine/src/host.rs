@@ -659,6 +659,15 @@ impl DaemonIdentity {
         let process =
             kernel_process::BoundProcess::capture(kernel_process::inspect(pid)?.identity)?;
         let executable = kernel_process::executable(pid)?;
+        // Linux marks the path once the file was replaced, as an update does.
+        // The next daemon runs from the same path without the mark.
+        #[cfg(target_os = "linux")]
+        let executable = {
+            use std::os::unix::ffi::OsStrExt;
+            let path = executable.as_os_str().as_bytes();
+            let path = path.strip_suffix(b" (deleted)").unwrap_or(path);
+            PathBuf::from(std::ffi::OsStr::from_bytes(path))
+        };
         #[cfg(target_os = "linux")]
         let hardened_linux = crate::linux_scope::available();
         #[cfg(not(target_os = "linux"))]
@@ -2016,7 +2025,9 @@ pub(crate) fn status(
         if let Some(id) = store.session_host(&session.session_id)?
             && running(paths, &id)?
         {
-            if let Some(health) = health(paths, &id) {
+            // Whether a host refuses this daemon shows only when it is asked,
+            // as the list and the doctor do.
+            if let Some(health) = health(paths, &id).filter(|health| health.outdated) {
                 status.health.insert(session.session_id.clone(), health);
             }
             status.hosted.insert(
@@ -2094,7 +2105,7 @@ pub(crate) async fn terminate(paths: &Paths, id: &EventId, grace: Duration) -> i
     let deadline = tokio::time::Instant::now() + grace;
     while running(paths, id)? {
         if tokio::time::Instant::now() >= deadline {
-            break;
+            return Err(io::Error::other("the terminal host did not end"));
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
@@ -2860,9 +2871,11 @@ mod tests {
         }
         let home = tempfile::tempdir_in("/tmp")?;
         let paths = Paths::new(home.path());
+        let program = home.path().join("senated");
+        std::fs::copy(std::env::current_exe()?, &program)?;
         let listener = UnixListener::bind(home.path().join("control"))?;
         let start = || {
-            let mut command = tokio::process::Command::new(std::env::current_exe()?);
+            let mut command = tokio::process::Command::new(&program);
             command
                 .args(["--exact", "host::tests::replacement_daemon_fixture_process"])
                 .env("SENATE_DAEMON_HANDOFF_FIXTURE", home.path())
@@ -2876,12 +2889,19 @@ mod tests {
         let owner = DaemonIdentity::capture(original.id().context("original daemon PID")?)?;
         assert!(owner.admits(&paths, &peer).await);
         assert!(!owner.admits(&paths, &UnixStream::pair()?.0).await);
+        // An update replaces the file while the daemon runs from it. A host
+        // that starts only now takes the next daemon too.
+        let update = home.path().join("update");
+        std::fs::copy(&program, &update)?;
+        std::fs::rename(&update, &program)?;
+        let late = DaemonIdentity::capture(original.id().context("original daemon PID")?)?;
         drop(original.stdin.take());
         assert!(original.wait().await?.success());
         std::fs::remove_file(paths.socket())?;
         let mut replacement = start()?;
         let (peer, _) = tokio::time::timeout(Duration::from_secs(5), listener.accept()).await??;
         assert!(owner.admits(&paths, &peer).await);
+        assert!(late.admits(&paths, &peer).await);
         #[cfg(target_os = "macos")]
         {
             let mut signed = owner.clone();
