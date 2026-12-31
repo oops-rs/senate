@@ -923,13 +923,15 @@ pub(crate) async fn continue_api_drop(
 }
 
 /// Whether the host hung up instead of answering. It does so on a daemon it
-/// cannot verify, as after the login it started in has ended.
+/// cannot verify, as after the login it started in has ended. macOS reports
+/// `NotConnected` when that happens during the write.
 fn hung_up(error: &io::Error) -> bool {
     matches!(
         error.kind(),
         io::ErrorKind::UnexpectedEof
             | io::ErrorKind::ConnectionReset
             | io::ErrorKind::ConnectionAborted
+            | io::ErrorKind::NotConnected
             | io::ErrorKind::BrokenPipe
     )
 }

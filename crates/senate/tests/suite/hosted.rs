@@ -2123,7 +2123,8 @@ async fn a_host_that_hangs_up_on_the_daemon_is_ended_by_force() {
 
     let (ok, out) = senate(h, &["session", "stop", "seat-fixture", "--force"]).await;
     assert!(ok, "{out}");
-    assert!(!dir.exists(), "its host has ended");
+    let gone = || (!dir.exists()).then_some(());
+    eventually("its host has ended", TIMEOUT, gone).await;
     let restore = Request::Restore {
         session: Default::default(),
         senator: fixture.seat.senator.clone().into(),

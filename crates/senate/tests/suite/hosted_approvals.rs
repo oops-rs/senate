@@ -895,7 +895,8 @@ async fn a_forced_stop_of_a_refusing_codex_host_interrupts_its_turn_first() {
     fake.state.lock().unwrap().defer_interrupt = false;
     stop(true).await.unwrap();
     assert!(fake.active_turn(thread).is_none());
-    assert!(!terminal.socket.exists());
+    let gone = || (!terminal.socket.exists()).then_some(());
+    eventually("its host has ended", WAIT, gone).await;
     refusing.abort();
     h.stop().await;
 }
