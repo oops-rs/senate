@@ -146,6 +146,40 @@ async fn activity_reuses_a_running_agent_feed_and_refuses_a_foreign_committee() 
     assert!(batch(&mut ahead).await.reset);
 }
 
+/// The app follows every committee, and goes on from the cursors it has when
+/// its stream ends. One was archived since: the others were refused with it,
+/// however often the app asked.
+#[tokio::test]
+async fn following_every_committee_leaves_out_one_archived_since() {
+    let mut h = Harness::new().await;
+    h.start().await;
+    let said = h.server.append(note(senator("bob"), "Before"));
+    let every = |after: BTreeMap<_, _>| Request::ActivityWatch {
+        committees: None,
+        after,
+    };
+    let archived = "archived-since".parse().unwrap();
+    let cursors = BTreeMap::from([(committee(), said.seq), (archived, Seq(7))]);
+    let mut reader = watch(&h, every(cursors.clone())).await;
+    let first = batch(&mut reader).await;
+    assert_eq!(first.cursors.get(&committee()), Some(&said.seq));
+    assert!(first.cursors.keys().all(|c| c.as_str() != "archived-since"));
+    let said = h.server.append(note(senator("bob"), "After"));
+    assert_eq!(batch(&mut reader).await.events[0].seq, said.seq);
+
+    // Asked for by name, it is refused as before.
+    let mut denied = watch(
+        &h,
+        Request::ActivityWatch {
+            committees: Some(vec![committee()]),
+            after: cursors,
+        },
+    )
+    .await;
+    let reply: Reply = serde_json::from_str(&read(&mut denied).await).unwrap();
+    assert!(!reply.ok);
+}
+
 #[tokio::test]
 async fn committee_threads_list_both_copies_and_keep_inbox_filtering_separate() {
     let mut h = Harness::new().await;

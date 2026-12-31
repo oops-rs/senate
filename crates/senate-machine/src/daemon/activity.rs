@@ -405,12 +405,16 @@ async fn follow(shared: Arc<Shared>, committee: CommitteeId, mut cursor: Seq) {
     }
 }
 
+/// The committees to follow: those `requested`, or all of them. Who follows
+/// them all may still have a cursor of one that was archived since.
 fn selected(
     readable: Vec<CommitteeId>,
     requested: Option<Vec<CommitteeId>>,
     after: &BTreeMap<CommitteeId, Seq>,
 ) -> Result<Vec<CommitteeId>, IpcError> {
-    let mut committees = requested.unwrap_or_else(|| readable.clone());
+    let Some(mut committees) = requested else {
+        return Ok(readable);
+    };
     committees.sort_unstable();
     committees.dedup();
     if committees.iter().any(|c| !readable.contains(c))
