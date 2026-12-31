@@ -369,11 +369,20 @@ fn elder(pid: i32) -> std::io::Result<Option<i32>> {
 /// does the XPC listener, which is handed out for any name and only later told
 /// that the name is not this process's, nor `launch_activate_socket`, which
 /// answers `ESRCH` to a job without sockets as well.
-fn require_launchd_job() -> anyhow::Result<()> {
+///
+/// A job that launchd starts again without unloading it (after an exit, a
+/// crash or `kickstart -k`) keeps its coalition, and with it the sessions the
+/// last daemon left there, all older than this one. A coalition that is
+/// already `hosted` on this boot's record is therefore enough: whoever runs
+/// there is refused as an agent either way.
+fn require_launchd_job(own: u64, hosted: &HashSet<u64>) -> anyhow::Result<()> {
     anyhow::ensure!(
         std::os::unix::process::parent_id() == 1,
         "the daemon must run as a launchd job"
     );
+    if hosted.contains(&own) {
+        return Ok(());
+    }
     if let Some(other) = elder(i32::try_from(std::process::id())?)? {
         anyhow::bail!(
             "the daemon was started outside launchd: it shares its resource coalition with an \
@@ -476,11 +485,12 @@ impl Scope {
     /// no scope, and nothing is hosted without one.
     pub(crate) fn start(home: &Path) -> anyhow::Result<(Arc<Self>, macos::Listener)> {
         use std::io::Write;
-        require_launchd_job()?;
         let boot = boot_id()?;
         let path = home.join("host-coalitions.json");
         let mut hosted = recorded(&path, &boot)?;
-        hosted.insert(coalition(i32::try_from(std::process::id())?, None)?);
+        let own = coalition(i32::try_from(std::process::id())?, None)?;
+        require_launchd_job(own, &hosted)?;
+        hosted.insert(own);
         let mut pending = tempfile::NamedTempFile::new_in(home)?;
         serde_json::to_writer(&mut pending, &(boot, &hosted))?;
         pending.flush()?;
@@ -953,38 +963,61 @@ mod tests {
         std::fs::rename(home.join("pending"), home.join("result")).unwrap();
     }
 
+    /// What a daemon without a parent, in this test's own coalition with
+    /// this older process in it, says of its start under `home`.
+    fn orphan_in(home: &Path) -> String {
+        let left = std::process::Command::new("/bin/sh")
+            .args(["-c", "\"$0\" --exact \"$1\" >/dev/null 2>&1 &"])
+            .arg(std::env::current_exe().unwrap())
+            .arg("mac_scope::tests::orphan_starts_a_scope")
+            .env("SENATE_TEST_ORPHAN_HOME", home)
+            .status()
+            .unwrap();
+        assert!(left.success());
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            if let Ok(result) = std::fs::read_to_string(home.join("result")) {
+                return result;
+            }
+            assert!(Instant::now() < deadline, "the orphan did not report");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
     /// A daemon whose parent has exited has PID 1 as its parent and still
     /// runs in the coalition of the terminal it came from. Recording that
     /// would refuse the person in their own terminal until the next boot.
     #[test]
     fn an_orphan_outside_launchd_gets_no_scope_and_records_nothing() {
-        let record = serde_json::to_vec(&(boot_id().unwrap(), [42_u64])).unwrap();
-        for before in [None, Some(record)] {
+        let own = coalition(i32::try_from(std::process::id()).unwrap(), None).unwrap();
+        let record = |boot: &str, hosted: u64| serde_json::to_vec(&(boot, [hosted])).unwrap();
+        let another = record(&boot_id().unwrap(), 42);
+        // Coalition IDs start over at every boot.
+        let earlier = record("an-earlier-boot", own);
+        for before in [None, Some(another), Some(earlier)] {
             let home = tempfile::tempdir().unwrap();
             let path = home.path().join("host-coalitions.json");
             if let Some(record) = &before {
                 std::fs::write(&path, record).unwrap();
             }
-            let left = std::process::Command::new("/bin/sh")
-                .args(["-c", "\"$0\" --exact \"$1\" >/dev/null 2>&1 &"])
-                .arg(std::env::current_exe().unwrap())
-                .arg("mac_scope::tests::orphan_starts_a_scope")
-                .env("SENATE_TEST_ORPHAN_HOME", home.path())
-                .status()
-                .unwrap();
-            assert!(left.success());
-            let deadline = Instant::now() + Duration::from_secs(30);
-            let result = loop {
-                if let Ok(result) = std::fs::read_to_string(home.path().join("result")) {
-                    break result;
-                }
-                assert!(Instant::now() < deadline, "the orphan did not report");
-                std::thread::sleep(Duration::from_millis(10));
-            };
+            let result = orphan_in(home.path());
             assert!(result.starts_with("Ok(true) Err("), "{result}");
             assert!(result.contains("senate setup service install"), "{result}");
             assert_eq!(std::fs::read(&path).ok(), before);
         }
+    }
+
+    /// launchd starts a job again in the coalition it has, where the agents'
+    /// sessions the last daemon left are older than the new one.
+    #[test]
+    fn a_daemon_started_again_among_its_own_sessions_gets_its_scope_back() {
+        let own = coalition(i32::try_from(std::process::id()).unwrap(), None).unwrap();
+        let record = serde_json::to_vec(&(boot_id().unwrap(), [own])).unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path().join("host-coalitions.json");
+        std::fs::write(&path, &record).unwrap();
+        assert_eq!(orphan_in(home.path()), "Ok(true) Ok(())");
+        assert_eq!(std::fs::read(&path).unwrap(), record, "nothing is added");
     }
 
     #[test]

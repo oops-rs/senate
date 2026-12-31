@@ -93,9 +93,12 @@ The macOS bridge binds each operator proof to the exact request digest and
 Mach sender's process generation for five seconds and consumes it once.
 Managed launchd hosting persists its coalition before publishing the bridge,
 and only when no older process shares that coalition: launchd gives each job a
-new one, with the job as its first member. A daemon started any other way,
-including one whose parent has exited, records nothing and hosts nothing: its
-coalition is that of the terminal or login it came from. `senate setup doctor`
+new one, with the job as its first member. A job that launchd starts again
+without unloading it keeps its coalition, and in it the sessions of the daemon
+before: one already recorded since this boot is accepted, and nothing is added
+to the record. A daemon started any other way, including one whose parent has
+exited, records nothing and hosts nothing: its coalition is that of the terminal
+or login it came from. `senate setup doctor`
 warns when the terminal it runs in is recorded as an agent's, and when the
 record is damaged.
 Existing shared Codex backends remain advisory until restored to dedicated mode.
