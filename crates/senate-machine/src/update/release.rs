@@ -605,6 +605,12 @@ pub fn replace_binaries(dir: &Path, files: &[Program], aside: bool) -> anyhow::R
     replace_binaries_with(dir, files, aside, &mut |_, _| Ok(false)).map(drop)
 }
 
+/// What [`replace_binaries_with`] fails with once some programs are the new
+/// ones already: the next could not be replaced.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("only some of the programs were replaced")]
+pub struct Partly;
+
 /// [`replace_binaries`], with `prepare(staged, dest)` run on each staged
 /// copy before any is renamed into place (where the service's `senated` is
 /// signed). Returns, for each file, what `prepare` said.
@@ -623,14 +629,16 @@ pub fn replace_binaries_with(
         }
     };
     for (new, name) in files {
-        let tmp = dir.join(format!(".{name}.new.{pid}"));
+        // The name stays at the end: Windows runs a copy that is an `.exe`.
+        let tmp = dir.join(format!(".new-{pid}-{name}"));
         let dest = dir.join(name);
-        match stage(new, &tmp).and_then(|()| prepare(&tmp, &dest)) {
+        let written = stage(new, &tmp).with_context(|| format!("writing {}", tmp.display()));
+        match written.and_then(|()| prepare(&tmp, &dest)) {
             Ok(done) => prepared.push(done),
             Err(error) => {
                 let _ = std::fs::remove_file(&tmp);
                 unstage(&staged);
-                return Err(error).with_context(|| format!("writing {}", tmp.display()));
+                return Err(error);
             }
         }
         staged.push((tmp, dest));
@@ -638,7 +646,12 @@ pub fn replace_binaries_with(
     for (done, (tmp, dest)) in staged.iter().enumerate() {
         if let Err(error) = crate::program::put(tmp, dest, aside) {
             unstage(&staged[done..]);
-            return Err(error).with_context(|| format!("replacing {}", dest.display()));
+            let error = anyhow::Error::from(error).context(format!("replacing {}", dest.display()));
+            return Err(if done > 0 {
+                error.context(Partly)
+            } else {
+                error
+            });
         }
     }
     Ok(prepared)
@@ -751,14 +764,16 @@ pub(crate) async fn fetch(
 }
 
 /// Download, check and install the plan's release, streaming byte-level
-/// download progress to `progress`. `check` sees the unpacked programs
-/// before any installed one is replaced: an error from it changes nothing.
+/// download progress to `progress`. `check` sees each new program and its
+/// name before any installed one is replaced: an error from it changes
+/// nothing. The program is in the folder it is for by then, and can be run
+/// there; a temporary folder may be mounted `noexec`.
 /// Returns the paths written.
 pub async fn install(
     plan: &Plan,
     target: Target,
     locale: Locale,
-    check: &dyn Fn(&[Program]) -> anyhow::Result<()>,
+    check: &dyn Fn(&Path, &str) -> anyhow::Result<()>,
     progress: &mut dyn FnMut(Progress),
 ) -> anyhow::Result<Vec<PathBuf>> {
     let unpacked = tempfile::tempdir().context("creating a temporary directory")?;
@@ -771,8 +786,12 @@ pub async fn install(
         progress,
     )
     .await?;
-    check(&files)?;
-    replace_binaries(&plan.install_dir, &files, target.exe_suffix == ".exe").map_err(|error| {
+    let aside = target.exe_suffix == ".exe";
+    replace_binaries_with(&plan.install_dir, &files, aside, &mut |staged, dest| {
+        let name = dest.file_name().unwrap_or_default().to_string_lossy();
+        check(staged, &name).map(|()| false)
+    })
+    .map_err(|error| {
         error.context(locale.pick(
             format!("无法写入 {}", plan.install_dir.display()),
             format!("could not install into {}", plan.install_dir.display()),

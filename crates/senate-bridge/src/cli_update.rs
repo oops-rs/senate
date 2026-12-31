@@ -35,7 +35,7 @@ use super::{Paths, Request, service};
 use crate::ipc::{self, ClientError, MachineInfo, MachinesReply};
 use crate::update::engine::{AppUpdate, SenateApp, UpdateLock};
 use crate::update::{
-    self, AppManaged, ClampReason, DownloadProgress, Plan, Program, Progress, Source, Target,
+    self, AppManaged, ClampReason, DownloadProgress, Plan, Progress, Source, Target,
     UpdateApplyReply, UpdateConfig, UpdatePhase, UpdatePolicyStatus, UpdateStateRecord,
     UpdateStatusReply, Want, newer_release,
 };
@@ -268,8 +268,9 @@ pub(super) fn run(args: Update, locale: Locale) -> anyhow::Result<()> {
         return Ok(());
     }
 
-    // Both programs or neither: a `senated` that is missing or was left at
-    // another version is put right with the `senate` that is here.
+    // Both programs or neither: a `senated` that is missing, was left at
+    // another version, or is not the official one beside an official
+    // `senate`, is put right with the `senate` that is here.
     let half =
         !plan.homebrew && plan.target_version == this && Programs::of(&exe, this, locale).is_err();
     if !(plan.will_install || half) {
@@ -427,7 +428,7 @@ impl Programs {
             senated,
             version: version.to_owned(),
         };
-        is_version(&programs.senated, version, locale)?;
+        check_program(&programs.senated, "senated", version, locale)?;
         Ok(programs)
     }
 
@@ -490,7 +491,8 @@ fn install(
         return Ok(new);
     }
     let mut reporter = DownloadReporter::new(!args.json);
-    let check = |files: &[Program]| check_programs(files, &plan.target_version, locale);
+    let check =
+        |program: &Path, name: &str| check_program(program, name, &plan.target_version, locale);
     let result = rt.block_on(update::install(
         plan,
         target,
@@ -499,7 +501,17 @@ fn install(
         &mut |event| reporter.handle(event),
     ));
     reporter.finish_line();
-    result.context(locale.pick("没有改动任何程序", "nothing installed was changed"))?;
+    result.map_err(|error| {
+        let changed = if error.is::<update::Partly>() {
+            locale.pick(
+                "更新没有完成，请再运行一次同样的命令",
+                "the update stopped halfway: run the same command again",
+            )
+        } else {
+            locale.pick("没有改动任何程序", "nothing installed was changed")
+        };
+        error.context(changed)
+    })?;
     Ok(Programs {
         senate: plan.install_dir.join(target.exe("senate")),
         senated: plan.install_dir.join(target.exe("senated")),
@@ -507,24 +519,22 @@ fn install(
     })
 }
 
-/// The downloaded programs are the release's, and run on this machine.
-/// An official install on macOS takes only ones with Senate's Developer ID.
-fn check_programs(files: &[Program], version: &str, locale: Locale) -> anyhow::Result<()> {
-    for (path, name) in files {
-        // The Windows launcher says nothing.
-        let Some(_identifier) = update::engine::release_identifier(name) else {
-            continue;
-        };
-        #[cfg(target_os = "macos")]
-        {
-            use crate::app_confirmation::macos;
-            if macos::running_developer_id() {
-                macos::verify_developer_id(path, _identifier)?;
-            }
+/// `program` is the release's `name`, and runs on this machine. An official
+/// install on macOS takes only one with Senate's Developer ID, and does not
+/// run another to ask it.
+fn check_program(program: &Path, name: &str, version: &str, locale: Locale) -> anyhow::Result<()> {
+    // The Windows launcher says nothing.
+    let Some(_identifier) = update::engine::release_identifier(name) else {
+        return Ok(());
+    };
+    #[cfg(target_os = "macos")]
+    {
+        use crate::app_confirmation::macos;
+        if macos::running_developer_id() {
+            macos::verify_developer_id(program, _identifier)?;
         }
-        is_version(path, version, locale)?;
     }
-    Ok(())
+    is_version(program, version, locale)
 }
 
 /// Have Homebrew update its own `senate`. What it has then can be older
@@ -2787,18 +2797,14 @@ mod tests {
         Programs::installed_in(dir.path(), Target::HOST, en).unwrap_err();
 
         // The downloaded programs are held to the release's version too.
-        let files = ["senate", "senated"].map(|name| (dir.path().join(name), name.to_owned()));
-        check_programs(&files[..1], "0.50.0", en).unwrap();
-        check_programs(&files, "0.50.0", en).unwrap_err();
-        script(&files[1].0, "exit 1");
-        let error = check_programs(&files, "0.50.0", en).unwrap_err();
-        assert!(
-            error.to_string().ends_with("does not run on this machine"),
-            "{error}"
-        );
+        let check = |name: &str| check_program(&dir.path().join(name), name, "0.50.0", en);
+        check("senate").unwrap();
+        check("senated").unwrap_err();
+        script(&dir.path().join("senated"), "exit 1");
+        let error = check("senated").unwrap_err().to_string();
+        assert!(error.ends_with("does not run on this machine"), "{error}");
         // The Windows launcher is no console program.
-        let launcher = (dir.path().join("none"), update::WINDOWS_LAUNCHER.to_owned());
-        check_programs(&[launcher], "0.50.0", en).unwrap();
+        check(update::WINDOWS_LAUNCHER).unwrap();
     }
 
     #[cfg(unix)]

@@ -297,9 +297,36 @@ mod tests {
             false,
         )
         .unwrap_err();
-        assert!(format!("{error:#}").contains(".senated.new."), "{error:#}");
+        let said = format!("{error:#}");
+        assert!(
+            said.contains("writing") && said.contains("-senated"),
+            "{said}"
+        );
+        assert!(!error.is::<Partly>(), "{said}");
         assert_eq!(std::fs::read(dir.path().join("senate")).unwrap(), b"old");
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn a_replacement_that_stops_halfway_is_told_apart() {
+        let new = tempfile::tempdir().unwrap();
+        let files: Vec<Program> = ["senate", "senated"]
+            .map(|bin| (new.path().join(bin), bin.to_owned()))
+            .into();
+        for (path, name) in &files {
+            std::fs::write(path, format!("new {name}")).unwrap();
+        }
+        // Nothing is renamed over a folder.
+        for (stuck, partly) in [("senate", false), ("senated", true)] {
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::create_dir_all(dir.path().join(stuck).join("full")).unwrap();
+            let error = replace_binaries(dir.path(), &files, false).unwrap_err();
+            let error = error.context("installing");
+            assert_eq!(error.is::<Partly>(), partly, "{error:#}");
+            assert!(format!("{error:#}").contains("replacing"), "{error:#}");
+            let left = std::fs::read_dir(dir.path()).unwrap().count();
+            assert_eq!(left, if partly { 2 } else { 1 }, "{stuck}");
+        }
     }
 
     // A release server: GitHub's `/releases/latest` redirect (or its API),
@@ -545,7 +572,7 @@ mod tests {
         target: Target,
         progress: &mut dyn FnMut(Progress),
     ) -> anyhow::Result<Vec<PathBuf>> {
-        install(plan, target, EN, &|_| Ok(()), progress).await
+        install(plan, target, EN, &|_, _| Ok(()), progress).await
     }
 
     #[tokio::test]
@@ -766,8 +793,8 @@ mod tests {
         );
     }
 
-    /// The programs are looked at once they are out of the archive and can
-    /// run; what is refused then replaces nothing.
+    /// The programs are looked at where they are to run, not in a temporary
+    /// folder; what is refused then replaces nothing.
     #[tokio::test]
     async fn a_program_refused_after_the_download_changes_nothing() {
         let target = Target::MACOS_ARM;
@@ -783,23 +810,26 @@ mod tests {
             &plan,
             target,
             EN,
-            &|files| {
-                for (path, name) in files {
-                    #[cfg(unix)]
-                    {
-                        use std::os::unix::fs::PermissionsExt as _;
-                        let mode = std::fs::metadata(path)?.permissions().mode();
-                        assert_eq!(mode & 0o777, 0o755, "{name}");
-                    }
-                    seen.borrow_mut().push((name.clone(), std::fs::read(path)?));
+            &|path, name| {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt as _;
+                    let mode = std::fs::metadata(path)?.permissions().mode();
+                    assert_eq!(mode & 0o777, 0o755, "{name}");
                 }
-                anyhow::bail!("not this one")
+                assert_eq!(path.parent(), Some(plan.install_dir.as_path()));
+                let old = std::fs::read(plan.install_dir.join(name))?;
+                assert_eq!(old, format!("old {name}").into_bytes());
+                seen.borrow_mut()
+                    .push((name.to_owned(), std::fs::read(path)?));
+                anyhow::ensure!(name != "senated", "not this one");
+                Ok(())
             },
             &mut |_| {},
         )
         .await
         .unwrap_err();
-        assert_eq!(error.to_string(), "not this one");
+        assert_eq!(error.root_cause().to_string(), "not this one");
         assert_eq!(
             seen.into_inner(),
             [
