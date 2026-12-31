@@ -34,6 +34,9 @@ final class ThreadsModel {
     /// long, up to 16 times this.
     @ObservationIgnored var retry: Duration = .seconds(1)
     @ObservationIgnored private var cursors: [String: UInt64] = [:]
+    /// The committees there are. A stream follows those there were when it
+    /// was opened.
+    @ObservationIgnored private var listed: Set<String> = []
     @ObservationIgnored private var pending: Set<String> = []
     @ObservationIgnored private var reload: Task<Void, Never>?
     @ObservationIgnored private var archived = false
@@ -137,6 +140,12 @@ final class ThreadsModel {
         for c in committees where rows[c] == nil { await read(c) }
         // Touched just before the last `stop`.
         reloadSoon()
+        let founded = !listed.isSuperset(of: committees)
+        listed = Set(committees)
+        if founded, let watch {
+            core.stopActivity(id: watch)
+            self.watch = nil
+        }
         guard watch == nil, again == nil else { return }
         follow(core)
     }

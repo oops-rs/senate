@@ -1825,6 +1825,21 @@ extension CoreStoreTests {
         #expect(activityStreams == 3)
     }
 
+    /// A stream follows the committees there were when it was opened. One
+    /// founded later was read once and then never again.
+    @Test func aCommitteeFoundedLaterIsFollowedToo() async throws {
+        let store = store()
+        for committees in [["refund-v2"], ["refund-v2"], []] {
+            await store.threads.start(committees: committees, archived: false)
+            #expect(activityStreams == 1, "\(committees): the stream follows them")
+        }
+        await store.threads.start(committees: ["refund-v2", "payments"], archived: false)
+        #expect(activityStreams == 2)
+        #expect(core.calls.contains("unwatch-activity 1"))
+        #expect(!core.calls.contains("unwatch-activity 2"))
+        store.threads.stop()
+    }
+
     /// Offline a moment after something was said, before it was read: it is
     /// read once the sidebar follows again, and so is what comes later.
     @Test func whatWasSaidJustBeforeAStopIsReadAfterIt() async throws {
