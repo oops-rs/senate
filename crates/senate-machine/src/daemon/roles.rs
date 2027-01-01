@@ -1906,6 +1906,7 @@ impl Shared {
             .await
             .map_err(|e| self.refusal(e))?;
         self.forget_aliases();
+        self.seat_decided(&committee, &info.senator);
         match self.store.clear_paused_on(&info.senator, &committee) {
             Ok(true) => self.publish(WatchEvent::Sessions),
             Ok(false) => {}

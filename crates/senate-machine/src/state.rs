@@ -241,6 +241,11 @@ CREATE TABLE IF NOT EXISTS hosted_stopped (
     agent      TEXT PRIMARY KEY,
     stopped_at INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS seats_given_up (
+    agent      TEXT NOT NULL,
+    committee  TEXT NOT NULL,
+    PRIMARY KEY (agent, committee)
+);
 CREATE TABLE IF NOT EXISTS hosted_auto_resume (
     agent      TEXT PRIMARY KEY,
     paused_at  INTEGER NOT NULL,
@@ -2133,6 +2138,45 @@ impl Store {
         let conn = self.conn();
         let mut stmt = conn.prepare("SELECT 1 FROM hosted_stopped WHERE agent = ?1")?;
         Ok(stmt.exists([agent_text(agent)])?)
+    }
+
+    /// Record that this daemon gave up `agent`'s seat on `committee` by itself,
+    /// its sessions long ended: one that is resumed gets it back.
+    pub(crate) fn mark_seat_given_up(
+        &self,
+        agent: &SenatorName,
+        committee: &CommitteeId,
+    ) -> Result<(), StoreError> {
+        self.conn().execute(
+            "INSERT OR IGNORE INTO seats_given_up (agent, committee) VALUES (?1, ?2)",
+            params![agent_text(agent), committee.as_str()],
+        )?;
+        Ok(())
+    }
+
+    /// Forget that: the seat was taken or removed by somebody's decision.
+    pub(crate) fn clear_seat_given_up(
+        &self,
+        agent: &SenatorName,
+        committee: &CommitteeId,
+    ) -> Result<(), StoreError> {
+        self.conn().execute(
+            "DELETE FROM seats_given_up WHERE agent = ?1 AND committee = ?2",
+            params![agent_text(agent), committee.as_str()],
+        )?;
+        Ok(())
+    }
+
+    /// Whether this daemon gave up `agent`'s seat on `committee` by itself.
+    pub(crate) fn seat_given_up(
+        &self,
+        agent: &SenatorName,
+        committee: &CommitteeId,
+    ) -> Result<bool, StoreError> {
+        let conn = self.conn();
+        let mut stmt =
+            conn.prepare("SELECT 1 FROM seats_given_up WHERE agent = ?1 AND committee = ?2")?;
+        Ok(stmt.exists(params![agent_text(agent), committee.as_str()])?)
     }
 
     /// Claim this start's one auto-resume of `paused`'s pause. `Ok(None)`:

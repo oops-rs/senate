@@ -30,6 +30,10 @@
 //! # Optional: `senate setup clean` forgets the queued items and cursors of an
 //! # agent with no session and no contact for this many days.
 //! free_after_days = 30
+//! # Optional: an agent's seat is given up once its last session on this machine
+//! # ended this many days ago. Its alias and record stay, and a session that
+//! # is resumed gets its seat back. Chairs and secretaries keep theirs. 0: never.
+//! unseat_after_days = 7
 //! # Optional: at most this many Senate-hosted sessions on the machine.
 //! # Absent: no limit. 0: none may start.
 //! hosted_session_limit = 4
@@ -235,6 +239,10 @@ pub struct BridgeConfig {
     /// for this many days left in the daemon's state.
     #[serde(default = "default_free_after_days")]
     pub free_after_days: u64,
+    /// The daemon gives up the seat of an agent whose last session here ended
+    /// this many days ago. Zero: never.
+    #[serde(default = "default_unseat_after_days")]
+    pub unseat_after_days: u64,
     /// Maximum running or starting Senate-hosted sessions. `None` (the
     /// key absent): no limit. Zero disables starting and restoring hosted
     /// sessions.
@@ -894,6 +902,10 @@ fn default_free_after_days() -> u64 {
     crate::binding::DEFAULT_FREE_AFTER_DAYS
 }
 
+fn default_unseat_after_days() -> u64 {
+    7
+}
+
 fn default_branch_prefix() -> String {
     DEFAULT_BRANCH_PREFIX.to_string()
 }
@@ -910,6 +922,7 @@ impl fmt::Debug for BridgeConfig {
             .field("chair", &self.chair)
             .field("committee_from_branch", &self.committee_from_branch)
             .field("free_after_days", &self.free_after_days)
+            .field("unseat_after_days", &self.unseat_after_days)
             .field("context", &self.context)
             .field("hibernation", &self.hibernation)
             .field("hosted_session_limit", &self.hosted_session_limit)
@@ -1513,6 +1526,7 @@ impl BridgeConfig {
             brief_chars: DEFAULT_BRIEF_CHARS,
             committee_from_branch: false,
             free_after_days: default_free_after_days(),
+            unseat_after_days: default_unseat_after_days(),
             context: ContextConfig::default(),
             hibernation: Default::default(),
             hosted_session_limit: None,
@@ -2123,6 +2137,22 @@ note = "Use for diagnosis."
         assert_eq!(
             BridgeConfig::new("http://x", "t", Name::new("a").unwrap()).hosted_session_limit,
             None
+        );
+    }
+
+    #[test]
+    fn a_seat_is_given_up_a_week_after_the_last_session_unless_set() {
+        let base = "server_url = \"http://x\"\ntoken = \"t\"\nperson = \"a\"\n";
+        let days = |extra: &str| {
+            toml::from_str::<BridgeConfig>(&format!("{base}{extra}"))
+                .unwrap()
+                .unseat_after_days
+        };
+        assert_eq!(days(""), 7);
+        assert_eq!(days("unseat_after_days = 0\n"), 0, "0: never");
+        assert_eq!(
+            BridgeConfig::new("http://x", "t", Name::new("a").unwrap()).unseat_after_days,
+            7
         );
     }
 

@@ -22,7 +22,7 @@ use futures::{StreamExt, TryStreamExt};
 use senate_core::alias::{CommitteeAliases, KnownAliases, display_name};
 use senate_core::api::{Me, PresencePage, ThreadsQuery};
 use senate_core::task::{ThreadSummary, WaitsOn};
-use senate_core::{PresenceState, StatusPayload, StatusState};
+use senate_core::{CommitteeSeatAction, PresenceState, StatusPayload, StatusState};
 
 use super::*;
 use crate::cleanup::{
@@ -71,6 +71,19 @@ fn worktree_size(path: &Path) -> std::io::Result<u64> {
     Ok(size)
 }
 
+/// What the daemon asks for when it gives a seat up, or takes it again, by
+/// itself: nothing but the seat.
+fn seat_change(agent: &SenatorName, action: CommitteeSeatAction) -> api::SetCommitteeSeat {
+    api::SetCommitteeSeat {
+        senator: agent.clone(),
+        action,
+        id: EventId::new(),
+        acted_by: None,
+        duty: None,
+        keep_alias: true,
+    }
+}
+
 /// One session on record here, and whether it is still there.
 struct LocalSession {
     launch_dir: Option<PathBuf>,
@@ -97,6 +110,17 @@ struct Seen {
     chair: Option<SenatorName>,
 }
 
+/// What a run is judged by ([`cleanup::standing`]).
+struct Survey {
+    me: Me,
+    aliases: CommitteeAliases,
+    local: Local,
+    seen: Vec<Seen>,
+    facts: BTreeMap<SenatorName, Facts>,
+    chairs: BTreeSet<SenatorName>,
+    desk: BTreeSet<SenatorName>,
+}
+
 /// What a thread sweep judges threads by: who is gone, which threads are
 /// followed locally, the people and aliases to show, and the time now.
 struct ThreadSweep<'a> {
@@ -114,14 +138,8 @@ impl Shared {
             .map(|(plan, _)| plan)
     }
 
-    /// The plan for `scope` as things are at `now`, and who the Senate
-    /// says the person is.
-    async fn cleanup_plan(
-        &self,
-        scope: Scope,
-        now: chrono::DateTime<chrono::Utc>,
-        estimate_worktrees: bool,
-    ) -> Result<(Plan, Me), IpcError> {
+    /// Who is where as things are now, for a run over `scope`.
+    async fn cleanup_survey(&self, scope: &Scope) -> Result<Survey, IpcError> {
         let (me, aliases, secretaries) =
             tokio::try_join!(self.api.me(), self.api.aliases(), self.api.secretaries())
                 .map_err(server_error)?;
@@ -188,7 +206,7 @@ impl Shared {
             .flat_map(|office| office.desk.iter().cloned())
             .chain(secretaries.values().flatten().cloned())
             .collect();
-        let kept = self.cleanup_kept(&scope, &aliases, &facts)?;
+        let kept = self.cleanup_kept(scope, &aliases, &facts)?;
         let people = me.people.clone();
         for (senator, entry) in &mut facts {
             entry.session_name = senator.is_session_name() && !people.is_person(senator);
@@ -198,6 +216,35 @@ impl Shared {
             entry.role = chairs.contains(senator) || desk.contains(senator);
             entry.kept = kept.contains(senator);
         }
+        Ok(Survey {
+            me,
+            aliases,
+            local,
+            seen,
+            facts,
+            chairs,
+            desk,
+        })
+    }
+
+    /// The plan for `scope` as things are at `now`, and who the Senate
+    /// says the person is.
+    async fn cleanup_plan(
+        &self,
+        scope: Scope,
+        now: chrono::DateTime<chrono::Utc>,
+        estimate_worktrees: bool,
+    ) -> Result<(Plan, Me), IpcError> {
+        let Survey {
+            me,
+            aliases,
+            local,
+            seen,
+            facts,
+            chairs,
+            desk,
+        } = self.cleanup_survey(&scope).await?;
+        let people = me.people.clone();
         let standing: BTreeMap<&SenatorName, Standing> = facts
             .iter()
             .map(|(senator, facts)| (senator, cleanup::standing(facts, &scope, now)))
@@ -394,6 +441,116 @@ impl Shared {
             sessions,
         };
         Ok((plan, me))
+    }
+
+    /// Give up the seats of agents whose sessions on this machine all ended
+    /// more than `after` ago. Nobody is asked first, so less is done than in a
+    /// cleanup: what is not on record here is left to the machine that ran it,
+    /// and the alias, the session's record and its worktree stay. A session
+    /// that is resumed gets its seat back ([`Self::take_seat_back`]).
+    /// How many were given up.
+    pub(super) async fn give_up_ended_seats(
+        &self,
+        after: chrono::Duration,
+    ) -> Result<usize, IpcError> {
+        let scope = Scope {
+            ended_for_secs: after.num_seconds().unsigned_abs(),
+            ..Scope::default()
+        };
+        let now = chrono::Utc::now();
+        let survey = self.cleanup_survey(&scope).await?;
+        let sessions = survey.local.sessions.iter();
+        let here: BTreeSet<_> = sessions.map(|local| &local.session.agent).collect();
+        let mut given_up = 0;
+        for committee in survey.seen.iter().filter(|committee| !committee.archived) {
+            for presence in &committee.presence.agents {
+                let agent = &presence.agent;
+                let gone = || cleanup::standing(&survey.facts[agent], &scope, now);
+                if !here.contains(agent)
+                    // Somebody may have seated it since, without a session.
+                    || now.signed_duration_since(presence.since) < after
+                    || gone() != Standing::Dead
+                {
+                    continue;
+                }
+                match self.give_up_seat(&committee.committee, agent).await {
+                    Ok(done) => given_up += usize::from(done),
+                    Err(error) => tracing::warn!(
+                        %agent, committee = %committee.committee, code = %error.code,
+                        "giving up the seat of an ended session"
+                    ),
+                }
+            }
+        }
+        Ok(given_up)
+    }
+
+    /// Whether the seat was given up: not when a session of `agent` is back.
+    async fn give_up_seat(
+        &self,
+        committee: &CommitteeId,
+        agent: &SenatorName,
+    ) -> Result<bool, IpcError> {
+        // A restore holds this from before it looks at the seat.
+        let _gate = self.sleep_gates.enter(agent).await;
+        if self.has_session(agent)? {
+            return Ok(false);
+        }
+        // Noted first: were the daemon to end here, a session could still
+        // come back.
+        self.store
+            .mark_seat_given_up(agent, committee)
+            .map_err(internal)?;
+        self.api
+            .set_committee_seat(committee, &seat_change(agent, CommitteeSeatAction::Unseat))
+            .await
+            .map_err(server_error)?;
+        // A session in a terminal of its own starts without that gate.
+        if self.has_session(agent)? {
+            self.seat_again(committee, agent).await?;
+            return Ok(false);
+        }
+        Ok(true)
+    }
+
+    /// A session of `agent` is here again: seat it on `committee` if this
+    /// daemon gave its seat up, not when somebody removed it. Whether it did.
+    pub(super) async fn take_seat_back(
+        &self,
+        committee: &CommitteeId,
+        agent: &SenatorName,
+    ) -> Result<bool, IpcError> {
+        let ours = self.store.seat_given_up(agent, committee);
+        if !ours.map_err(internal)? {
+            return Ok(false);
+        }
+        self.seat_again(committee, agent).await?;
+        tracing::info!(%agent, %committee, "a session is back, and so is its seat");
+        Ok(true)
+    }
+
+    /// Somebody seated `agent` on `committee` or removed it: that this daemon
+    /// had given the seat up by itself no longer counts.
+    pub(super) fn seat_decided(&self, committee: &CommitteeId, agent: &SenatorName) {
+        if let Err(error) = self.store.clear_seat_given_up(agent, committee) {
+            tracing::warn!(%agent, %committee, %error, "recording a seat change");
+        }
+    }
+
+    async fn seat_again(
+        &self,
+        committee: &CommitteeId,
+        agent: &SenatorName,
+    ) -> Result<(), IpcError> {
+        let request = seat_change(agent, CommitteeSeatAction::Join);
+        self.set_committee_seat(committee, &request).await.map(drop)
+    }
+
+    /// Whether a session of `agent` lives here or is to be resumed.
+    fn has_session(&self, agent: &SenatorName) -> Result<bool, IpcError> {
+        let sessions = self.store.live_sessions().map_err(internal)?;
+        Ok(sessions.iter().any(|session| &session.agent == agent)
+            || self.store.paused(agent).map_err(internal)?.is_some())
     }
 
     fn worktree_in_use(
@@ -924,7 +1081,7 @@ impl Shared {
         if seat.seated {
             let request = api::SetCommitteeSeat {
                 senator: senator.clone(),
-                action: senate_core::CommitteeSeatAction::Unseat,
+                action: CommitteeSeatAction::Unseat,
                 id: EventId::derived(stamp, &format!("cleanup:unseat:{committee}:{senator}")),
                 acted_by: None,
                 duty: None,

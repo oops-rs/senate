@@ -77,6 +77,12 @@ person = "alice"
 # with no session and no contact for this many days. Default 30.
 # free_after_days = 30
 
+# Optional: once a day, the seat of an agent whose last session on this
+# machine ended this many days ago is given up. Its alias and its record
+# stay, and a session that is resumed gets its seat back. Chairs and
+# secretaries keep their seats. Default 7; 0 turns it off.
+# unseat_after_days = 7
+
 # Optional maximum for running and starting Senate-hosted sessions on
 # this machine. Absent (the default): no limit. Set it to 0 to disable
 # spawn and restore.

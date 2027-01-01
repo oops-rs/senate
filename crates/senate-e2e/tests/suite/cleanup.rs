@@ -522,6 +522,134 @@ async fn a_dead_chair_goes_only_when_asked_and_a_kept_senator_never() {
     desk.stop().await;
 }
 
+/// Who sits on the committee, as the server has it.
+async fn seated(desk: &Desk) -> Vec<String> {
+    let presence = desk.senate().daemon.admin.presence(&committee()).await;
+    let mut agents: Vec<String> = presence
+        .unwrap()
+        .agents
+        .iter()
+        .map(|p| p.agent.to_string())
+        .collect();
+    agents.sort();
+    agents
+}
+
+/// Without anybody asking, once a day: the seats of sessions that ended long
+/// ago are given up, and nothing else of them is. Whichever way such a session
+/// comes back, its seat does too, unless somebody has removed it since.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_seats_of_long_ended_sessions_go_by_themselves_and_come_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut desk = Desk::new(
+        dir.path(),
+        "alice",
+        Locale::En,
+        "unseat_after_days = 2\nhosted_session_limit = 0\n\n[local]\n",
+    );
+    let codex = desk.codex_app_server();
+    desk.start_with(senate_bridge::Timing {
+        ended_seats: Duration::from_millis(100),
+        day: Duration::from_millis(500),
+        ..fast_timing()
+    })
+    .await;
+    // The first seated chairs the committee: its seat stays.
+    for id in ["chair", "live", "back", "restored", "removed"] {
+        codex.idle(id);
+        desk.codex_start_with_identity(id, true).await.unwrap();
+        desk.wait_connected(&format!("codex-{id}"), true).await;
+    }
+    for id in ["back", "restored"] {
+        let _: JoinReply = desk
+            .ipc(Request::JoinAs {
+                session: Laptop::session(id),
+                committee: committee(),
+                senator: path(&format!("{id}-alias")),
+            })
+            .await;
+    }
+    // An agent of hers that another machine ran, and that ended too.
+    let senate = desk.senate();
+    let api = ApiClient::new(&senate.url, &senate.token).unwrap();
+    for left in [false, true] {
+        let heartbeat = serde_json::from_value(json!({
+            "agent": "codex-elsewhere", "sessions": 1, "cursor": 0, "left": left,
+        }))
+        .unwrap();
+        api.heartbeat(&committee(), &heartbeat).await.unwrap();
+    }
+
+    for id in ["chair", "back", "restored", "removed"] {
+        desk.codex_end(id).await;
+    }
+    eventually_async("the ended sessions' seats given up", || async {
+        (seated(&desk).await == ["codex-chair", "codex-elsewhere", "codex-live"]).then_some(())
+    })
+    .await;
+    let KnownAliases::Scoped(aliases) = desk.ipc(Request::Aliases).await else {
+        panic!("a current server keeps aliases per committee");
+    };
+    for id in ["back", "restored"] {
+        let alias = aliases.alias_of(&committee(), &path(&format!("codex-{id}")));
+        assert_eq!(alias, Some(&path(&format!("{id}-alias"))));
+    }
+    let store = Store::open_read_only(&desk.paths.state_db()).unwrap();
+    assert!(store.session("removed").unwrap().is_some());
+
+    // One starts again in its own terminal.
+    desk.codex_start_with_identity("back", true).await.unwrap();
+    desk.wait_connected("codex-back", true).await;
+    // One is resumed by Senate, as far as this machine's limit lets it.
+    let error = desk
+        .try_ipc::<ipc::SpawnReply>(Request::Restore {
+            session: Default::default(),
+            senator: path("restored-alias").into(),
+            model: Default::default(),
+        })
+        .await
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("hosted session limit (0)"),
+        "{error}"
+    );
+    let sits = async |agent: &str| {
+        let status = api.committee_seat_status(&committee(), &path(agent)).await;
+        !status.unwrap().unseated
+    };
+    assert!(sits("codex-back").await && sits("codex-restored").await);
+
+    // And one was removed in the meantime: it stays out.
+    let _: senate_core::api::CommitteeSeatInfo = desk
+        .ipc(Request::SetCommitteeSeat {
+            committee: committee(),
+            request: senate_core::api::SetCommitteeSeat {
+                senator: path("codex-removed"),
+                action: senate_core::CommitteeSeatAction::Unseat,
+                id: senate_core::EventId::new(),
+                acted_by: None,
+                duty: None,
+                keep_alias: true,
+            },
+        })
+        .await;
+    desk.codex_start_with_identity("removed", true)
+        .await
+        .unwrap();
+    assert!(!sits("codex-removed").await);
+
+    // The one that was not started has its seat given up again.
+    eventually_async("the seat of the session that did not start", || async {
+        (!sits("codex-restored").await).then_some(())
+    })
+    .await;
+    assert_eq!(
+        seated(&desk).await,
+        ["codex-back", "codex-chair", "codex-elsewhere", "codex-live"]
+    );
+    desk.stop().await;
+}
+
 /// The plan names every committee's senators and threads, and applying it
 /// changes them: both are the person's. A process below the daemon (as an
 /// agent's shell is below its session) is refused both.

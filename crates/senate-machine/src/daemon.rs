@@ -331,6 +331,11 @@ pub struct Timing {
     /// The most `pause_on_shutdown` spends pausing, all sessions together
     /// ([`crate::config::SHUTDOWN_PAUSE_SECS`]).
     pub shutdown_pause: Duration,
+    /// How often the daemon looks whether it is time to give up the seats of
+    /// ended sessions again. The first look is this long after its start.
+    pub ended_seats: Duration,
+    /// A day of [`BridgeConfig::unseat_after_days`], and between two such runs.
+    pub day: Duration,
 }
 
 impl Default for Timing {
@@ -356,6 +361,8 @@ impl Default for Timing {
             agy_naming: crate::host::SLOW_START,
             pause_quiet: Duration::from_secs(10),
             shutdown_pause: Duration::from_secs(crate::config::SHUTDOWN_PAUSE_SECS),
+            ended_seats: Duration::from_secs(3600),
+            day: Duration::from_secs(24 * 3600),
         }
     }
 }
@@ -1633,6 +1640,7 @@ async fn start_bridge(
         )));
         tasks.push(tokio::spawn(host_notices(shared.clone(), rx.clone())));
         tasks.push(tokio::spawn(checkpointer(shared.clone(), rx.clone())));
+        tasks.push(tokio::spawn(seat_keeper(shared.clone(), rx.clone())));
         // A compute node runs what its control plane hands it; the machine
         // with the Senate claims its worktree runs ([`order_runner`]).
         if front.hub.is_none() {
@@ -3238,6 +3246,46 @@ async fn checkpointer(shared: Arc<Shared>, mut shutdown: watch::Receiver<bool>) 
             _ = tick.tick() => shared.poll_checkpoints().await,
             _ = shutdown.changed() => return,
         }
+    }
+}
+
+/// Once a day, give up the seats of sessions that ended long ago
+/// ([`Shared::give_up_ended_seats`]). The day is the clock's: this machine may
+/// have slept through most of it.
+async fn seat_keeper(shared: Arc<Shared>, mut shutdown: watch::Receiver<bool>) {
+    // A hundred years are as good as more.
+    let days = shared.config.unseat_after_days.min(36_500) as i32;
+    let day = chrono::Duration::from_std(shared.timing.day).unwrap_or(chrono::Duration::days(1));
+    if days == 0 {
+        return;
+    }
+    let mut tick = tokio::time::interval(shared.timing.ended_seats);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    tick.tick().await;
+    let mut last: Option<chrono::DateTime<chrono::Utc>> = None;
+    let run = async {
+        loop {
+            tick.tick().await;
+            let now = chrono::Utc::now();
+            if last.is_some_and(|last| now.signed_duration_since(last) < day) {
+                continue;
+            }
+            match shared.give_up_ended_seats(day * days).await {
+                Ok(seats) => {
+                    last = Some(now);
+                    if seats > 0 {
+                        tracing::info!(seats, days, "gave up the seats of long-ended sessions");
+                    }
+                }
+                Err(error) => {
+                    tracing::warn!(code = %error.code, "looking for the seats of ended sessions");
+                }
+            }
+        }
+    };
+    tokio::select! {
+        () = run => {}
+        _ = shutdown.changed() => {}
     }
 }
 

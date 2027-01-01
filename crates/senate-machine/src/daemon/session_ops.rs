@@ -458,6 +458,7 @@ impl Shared {
             .map_err(server_error)?;
         // A seat's aliases go and come with it.
         self.forget_aliases();
+        self.seat_decided(committee, &info.senator);
         if info.action == senate_core::CommitteeSeatAction::Unseat {
             match self.store.clear_paused_on(&info.senator, committee) {
                 Ok(true) => self.publish(WatchEvent::Sessions),
@@ -944,6 +945,17 @@ impl Shared {
             Some(ipc::AgyBootstrap::FirstTurn) => (HookEvent::SessionStart, true),
             None => (context_event, false),
         };
+        if let Some(committee) = session.committee() {
+            let back = self.take_seat_back(committee, &session.agent);
+            // The hook does not wait long, and the next one tries again.
+            match tokio::time::timeout(Duration::from_secs(2), back).await {
+                Ok(Ok(_)) => {}
+                Ok(Err(error)) => {
+                    tracing::warn!(code = %error.code, %committee, "taking a session's seat again");
+                }
+                Err(_) => tracing::warn!(%committee, "taking a session's seat again timed out"),
+            }
+        }
         if report.event == HookEvent::UserPromptSubmit {
             self.checks.alive(&report.session_id);
         }

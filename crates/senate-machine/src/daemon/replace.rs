@@ -589,6 +589,7 @@ impl Shared {
                 let _guard = self.chair_change(&record.committee).await;
                 timed(self.api.set_committee_seat(&record.committee, &request)).await?;
                 self.forget_aliases();
+                self.seat_decided(&record.committee, &record.old);
                 self.seed_chair(&record.committee).await;
                 // What came for the old seat after the handover.
                 let late = self.inherit_waiting(record, auth).await?;

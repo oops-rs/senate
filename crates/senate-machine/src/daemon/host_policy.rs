@@ -1070,7 +1070,9 @@ impl Shared {
         committee: &CommitteeId,
         senator: &SenatorName,
     ) -> Result<(), IpcError> {
-        if self.seat_is_unseated(committee, senator).await? {
+        if self.seat_is_unseated(committee, senator).await?
+            && !self.take_seat_back(committee, senator).await?
+        {
             let who = Address::senator(senator).in_text();
             let join = format!("senate senator seat {senator} --committee {committee}");
             let message = match self.locale {

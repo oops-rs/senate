@@ -13,6 +13,7 @@ use senate_bridge::{BridgeConfig, testenv};
 use senate_core::alias::AliasName;
 use senate_core::{Address, Kind, Locale, NewEvent, SenatorName};
 use std::os::unix::fs::PermissionsExt;
+use std::time::Duration;
 
 const CLI: &str = env!("CARGO_BIN_EXE_senate-e2e-cli");
 
@@ -296,6 +297,151 @@ async fn replacing_a_hosted_chair_transfers_its_alias_and_prompt_on_the_server()
     assert_eq!(
         chair.chair.as_ref(),
         aliases.get(&committee(), &path("claude1"))
+    );
+    laptop.close().await;
+    world.stop().await;
+}
+
+/// A session that ended so long ago that the daemon gave its seat up by itself
+/// still hands over what it had, and then goes for good.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_session_whose_seat_was_given_up_is_replaced_like_any_other() {
+    let world = Setup::new()
+        .without_speaker()
+        .server(|c| c.roster.speaker = Some("senator::alice".parse().unwrap()))
+        .locale(Locale::En)
+        .start()
+        .await;
+    world
+        .hub()
+        .append(NewEvent::new(
+            committee(),
+            Kind::Note,
+            person("alice"),
+            "Open the committee",
+        ))
+        .await
+        .unwrap();
+    let root = tempfile::tempdir_in("/tmp").unwrap();
+    let fixture = root.path().join("fixture-claude");
+    std::fs::write(&fixture, "#!/bin/sh\nwhile IFS= read -r line; do :; done\n").unwrap();
+    std::fs::set_permissions(&fixture, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let mut desk = Desk::new(
+        root.path(),
+        "alice",
+        Locale::En,
+        &format!("[companion]\nclaude_bin = {:?}", fixture),
+    );
+    let laptop = &mut desk.laptop;
+    laptop.config = BridgeConfig::new(&world.server_url(), "tok-alice", name("alice"));
+    laptop.config.locale = Locale::En;
+    laptop.config.unseat_after_days = 2;
+    laptop.daemon = Some(
+        start_with_host_binary(
+            DaemonOptions {
+                paths: laptop.paths.clone(),
+                config: laptop.config.clone(),
+                timing: senate_bridge::Timing {
+                    ended_seats: Duration::from_millis(100),
+                    day: Duration::from_millis(500),
+                    ..fast_timing()
+                },
+                desktop: None,
+            },
+            CLI.into(),
+        )
+        .await
+        .unwrap(),
+    );
+
+    let mut seats = Vec::new();
+    for (alias, chair) in [("lead", true), ("reviewer", false)] {
+        let seat: SpawnReply = laptop
+            .ipc(Request::Spawn {
+                remote_caller: None,
+                attempt_id: None,
+                session: Default::default(),
+                runtime: Some(HostedRuntime::Claude),
+                profile: None,
+                committee: committee(),
+                alias: Some(path(alias)),
+                duty: Some(format!("The {alias}'s work")),
+                cwd: laptop.work.clone().into(),
+                chair,
+                secretary: false,
+                prompt: None,
+                model: Default::default(),
+                machine: None,
+            })
+            .await;
+        world.wait_connected(seat.senator.as_str(), true).await;
+        seats.push(seat.senator);
+    }
+    let old = seats.pop().unwrap();
+    let _: serde_json::Value = laptop
+        .ipc(Request::Stop {
+            session: Default::default(),
+            senator: AliasName::bare(path("reviewer")),
+            cleanup_worktree: false,
+            force: true,
+        })
+        .await;
+    let seated = async || {
+        let presence = world.hub().presence(&committee()).await.unwrap();
+        let agents = presence.agents.into_iter().map(|p| p.agent);
+        agents.collect::<Vec<_>>()
+    };
+    eventually_async("the seat of the ended session given up", || async {
+        (!seated().await.contains(&old)).then_some(())
+    })
+    .await;
+
+    let mut cmd = tokio::process::Command::new(CLI);
+    cmd.kill_on_drop(true);
+    let out = testenv::isolate_async(&mut cmd, root.path())
+        .env("SENATE_HOME", laptop.paths.home())
+        .args(["session", "replace", "reviewer"])
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stdout={} stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let presence = world.hub().presence(&committee()).await.unwrap();
+    let new = presence
+        .agents
+        .iter()
+        .find(|p| !seats.contains(&p.agent))
+        .expect("the new session sits");
+    assert_ne!(new.agent, old, "the old one does not");
+    assert_eq!(presence.agents.len(), 2);
+    let aliases = senate_core::Admin::aliases(world.hub().as_ref())
+        .await
+        .unwrap();
+    assert_eq!(
+        aliases.alias_of(&committee(), &new.agent),
+        Some(&path("reviewer"))
+    );
+    assert_eq!(aliases.alias_of(&committee(), &old), None);
+    assert_eq!(
+        presence.duties.get(&new.agent).map(String::as_str),
+        Some("The reviewer's work")
+    );
+    // Its seat is the new session's now: it does not get it back any more.
+    let error = laptop
+        .try_ipc::<SpawnReply>(Request::Restore {
+            session: Default::default(),
+            senator: AliasName::bare(old.clone()),
+            model: Default::default(),
+        })
+        .await
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("was unseated from committee"),
+        "{error}"
     );
     laptop.close().await;
     world.stop().await;

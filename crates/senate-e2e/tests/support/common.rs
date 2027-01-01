@@ -664,6 +664,8 @@ pub fn fast_timing() -> Timing {
         agy_naming: Timing::default().agy_naming,
         pause_quiet: Duration::from_millis(300),
         shutdown_pause: Duration::from_secs(90),
+        ended_seats: Duration::from_secs(3600),
+        day: Duration::from_secs(24 * 3600),
     }
 }
 

@@ -455,6 +455,16 @@ Archived open threads record their cause in `meta.cleanup`:
 
 `senate setup clean` is the local-files half: expired saved branch copies and local records.
 
+### What Happens by Itself
+
+Nobody has to run anything for the following, and nothing is deleted.
+
+- **A thread says in progress only while somebody works on it.** An agent or the Speaker has an open question, request or task there, and something was said in the last 24 hours. Otherwise the thread is open.
+- **A thread that is settled and quiet for 7 days counts as closed.** Settled means that nobody has anything left to do there, except an agent that never accepted what was delivered to it. The thread leaves the lists of open threads and is read with the closed ones. When somebody writes in it, it is back. Nothing is written to the log for this. A thread stays open for as long as it waits for an answer, for you to decide or accept something, or for the decision on a proposal.
+- **A seat is given up 7 days after the agent's last session on this machine ended.** The daemon looks once a day, and writes the change to the committee's log under your name, as a cleanup does. The alias, the session's record and its worktree stay. Whoever asked the agent a question that it never answered is told that its seat is gone. When the session is resumed, or starts again in its own terminal, it gets its seat back, unless somebody removed the seat in the meantime. Chairs, secretaries, paused and hibernated sessions keep their seats. So does an agent that no machine of yours has on record: `senate session cleanup` is for those. Set `unseat_after_days` in `senate.toml` to change the 7 days, or to `0` to turn this off.
+
+以上无需手动运行，也不会删除任何内容。只有智能体或 Speaker 手上还有问题、请求或任务，并且最近 24 小时内有人说过话，讨论串才显示“处理中”。已有结果且 7 天没有新消息的讨论串视为已关闭，有人再发言就会回到列表；还在等答复、等你决定或验收、或提案尚未决定的不受影响。智能体在本机的最后一个会话结束 7 天后，它的席位会自动释放：别名、会话记录和工作树都保留；问过它却没得到回答的一方会收到席位已不在的提示；恢复会话时席位随之恢复，除非期间有人移除了它。主席、秘书、已暂停和已休眠的会话不受影响。用 `senate.toml` 的 `unseat_after_days` 调整天数，设为 `0` 即关闭。
+
 ## Whether a Message Got Through
 
 Senate tracks message delivery uniformly across runtimes:
