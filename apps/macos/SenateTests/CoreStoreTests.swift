@@ -1760,6 +1760,55 @@ extension CoreStoreTests {
                         lastAuthor: nil, messageCount: nil, otherCommittee: other)
     }
 
+    /// The committee page's Work: what somebody has in hand, is stuck or waits
+    /// for acceptance. A thread that is merely open is on the threads page.
+    @Test func workIsWhatIsInFlight() {
+        func row(_ root: UInt64, _ standing: String, state: String = "processing") -> InboxThread {
+            var row = thread(root, "Thread \(root)", forPerson: false)
+            (row.state, row.standing) = (state, standing)
+            return row
+        }
+        var delivered = row(4, "active", state: "active")
+        delivered.awaitingAcceptance = true
+        var accepted = delivered
+        (accepted.root, accepted.standing) = (5, "archived")
+        var escalated = committeeThread("refund-v2", 13, last: 13, state: "active")
+        escalated.escalatedTo = "senator::alice"
+        let ledger = WorkLedger(
+            inbox: [row(1, "processing"), row(2, "active"), row(3, "processing"), delivered, accepted,
+                    row(6, "suspended", state: "suspended"), row(7, "processing")],
+            listed: [
+                // The list knows that the agent of this one has ended.
+                committeeThread("refund-v2", 3, last: 3, state: "active"),
+                committeeThread("refund-v2", 10, last: 10),
+                committeeThread("refund-v2", 11, last: 11, state: "active", waits: "agents"),
+                committeeThread("refund-v2", 12, last: 12, state: "active", waits: "acceptance"),
+                escalated,
+                committeeThread("refund-v2", 14, last: 14, state: "archived"),
+            ],
+            excluding: ["refund-v2:7"]
+        )
+        func roots(_ band: WorkLedger.Band) -> [String] { ledger.items(band).map(\.id) }
+        #expect(roots(.inProgress) == ["refund-v2:1", "refund-v2:10"])
+        #expect(roots(.awaiting) == ["refund-v2:4", "refund-v2:12"])
+        #expect(roots(.blocked) == ["refund-v2:6", "refund-v2:13"])
+        #expect(ledger.count == 6)
+    }
+
+    /// A hand is raised for a person, not for an agent that has yet to answer.
+    @Test func aThreadSaysWhomItWaitsOn() {
+        func label(_ state: String, _ waits: String?) -> String {
+            ThreadStateMark.label(committeeThread("refund-v2", 1, last: 1, state: state, waits: waits))
+        }
+        #expect(label("processing", "agents") == L("thread.state_processing"))
+        #expect(label("active", "agents") == L("thread.state_active"))
+        #expect(label("active", "person") == L("thread.state_waiting"))
+        #expect(label("active", "acceptance") == L("thread.pending_acceptance"))
+        #expect(label("archived", "person") == L("thread.state_archived"))
+        #expect(ThreadStateMark(committeeThread("refund-v2", 1, last: 1, waits: "person")).waiting)
+        #expect(!ThreadStateMark(committeeThread("refund-v2", 1, last: 1, waits: "agents")).waiting)
+    }
+
     /// The sidebar's threads: newest first, each committee its own (its
     /// side of a crossing), archived ones only with Show inactive, news since the
     /// thread was last opened, kept live from activity.

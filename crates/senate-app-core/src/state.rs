@@ -664,6 +664,12 @@ pub struct InboxThread {
     /// listed.
     pub state: String,
     pub state_label: String,
+    /// How it stands now, in the words of [`crate::activity::CommitteeThread`]:
+    /// `processing` while it is in progress, `archived` once it closed by
+    /// itself. Where that list holds it too, the list knows better: the daemon
+    /// also asks who is there to do it.
+    #[uniffi(default = "")]
+    pub standing: String,
     /// Who wrote it: `[senator::copilot]`, or `[speaker::claude]`
     /// for the Speaker speaking for a senator.
     pub from: String,
@@ -1064,7 +1070,12 @@ impl AppState {
             prompts,
             offline_reason.as_deref(),
         );
-        let inbox: Vec<InboxThread> = waiting.iter().map(|w| inbox_thread(w, locale)).collect();
+        let people = model.status.as_ref().map(|s| s.people.clone());
+        let people = people.unwrap_or_default();
+        let inbox: Vec<InboxThread> = waiting
+            .iter()
+            .map(|w| inbox_thread(w, &people, locale))
+            .collect();
         let commissions: Vec<CommissionThread> = if model.online {
             model
                 .commissions()
@@ -1529,9 +1540,17 @@ pub(crate) fn step_counts(t: &ThreadSummary) -> (u32, u32) {
     )
 }
 
-pub(crate) fn inbox_thread(w: &Waiting, locale: Locale) -> InboxThread {
+pub(crate) fn inbox_thread(
+    w: &Waiting,
+    people: &senate_core::People,
+    locale: Locale,
+) -> InboxThread {
     let t: &ThreadSummary = &w.thread;
     let author = Mention::author(&t.from, t.on_behalf_of.as_ref());
+    // Who holds an office is not known here.
+    let person = |address: &Address| {
+        matches!(address, Address::Chair | Address::Speaker) || people.is_person_address(address)
+    };
     InboxThread {
         committee: w.committee.to_string(),
         root: t.root.0,
@@ -1541,6 +1560,11 @@ pub(crate) fn inbox_thread(w: &Waiting, locale: Locale) -> InboxThread {
         kind_label: text::kind(locale, &t.kind),
         state: wire(&t.state),
         state_label: text::state(locale, t.state).to_string(),
+        standing: wire(&senate_machine::thread_state::state(
+            t,
+            person,
+            chrono::Utc::now(),
+        )),
         from: author
             .as_ref()
             .map_or_else(|| t.from.in_text(), ToString::to_string),
@@ -1968,6 +1992,7 @@ pub(crate) mod inbox_fixtures {
             kind_label: if to_decide { "request" } else { "question" }.to_string(),
             state: "suspended".to_string(),
             state_label: "suspended".to_string(),
+            standing: "suspended".to_string(),
             from: "[senator::claude]".to_string(),
             on_behalf_of: None,
             to: agents.iter().map(|a| format!("[senator::{a}]")).collect(),

@@ -1712,8 +1712,15 @@ struct ThreadStateMark: View {
             .accessibilityHidden(true)
     }
 
-    static func label(_ state: String, waiting: Bool) -> String {
-        waiting ? L("thread.state_waiting") : L("thread.state_\(state)")
+    static func label(_ t: CommitteeThread) -> String {
+        if t.waitsOnPerson { return L("thread.state_waiting") }
+        return t.waitsOn == "acceptance" ? L("thread.pending_acceptance") : L("thread.state_\(t.state)")
+    }
+}
+
+extension ThreadStateMark {
+    init(_ t: CommitteeThread) {
+        self.init(state: t.state, waiting: t.waitsOnPerson)
     }
 }
 

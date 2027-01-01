@@ -166,8 +166,14 @@ impl Shared {
             // (and of the thread it was relayed into).
             self.mark_seen_all(&committee, &roots, last.seq)?;
         }
+        let state = if selector == &SessionSelector::default() {
+            self.thread_state(&committee, roots[0], &events).await
+        } else {
+            None
+        };
         Ok(ThreadReply {
             handoff,
+            state,
             committee,
             root: roots[0],
             events,
@@ -1209,6 +1215,7 @@ impl Shared {
         }
         Ok(ThreadReply {
             handoff: None,
+            state: None,
             committee: room.clone(),
             root: seq,
             events: read.events,

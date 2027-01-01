@@ -134,6 +134,7 @@ mod stream;
 pub mod terminal;
 pub mod terminal_use;
 pub mod testenv;
+pub mod thread_state;
 mod timeline;
 pub mod transfer;
 pub mod update;

@@ -1501,7 +1501,7 @@ pub(crate) mod tests {
                 for_person: false,
                 section: None,
             };
-            crate::state::inbox_thread(&w, Locale::En).escalated_to
+            crate::state::inbox_thread(&w, &Default::default(), Locale::En).escalated_to
         };
         let alice = Name::new("alice").unwrap();
         // Before: nothing was escalated.
@@ -1951,6 +1951,7 @@ pub(crate) mod tests {
         let view = crate::reads::thread_view(
             senate_machine::ipc::ThreadReply {
                 handoff: None,
+                state: None,
                 committee: c.clone(),
                 root: Seq(10),
                 events: vec![req, st_ev],

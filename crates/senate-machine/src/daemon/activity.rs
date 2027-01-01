@@ -10,12 +10,14 @@ use std::sync::Weak;
 
 use eventsource_stream::Eventsource;
 use futures::StreamExt;
+use senate_core::{StatusState, ThreadSummary};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::sync::broadcast;
+use tokio::sync::{OnceCell, broadcast};
 
 use super::*;
 use crate::ipc::{ActivityBatch, ActivityEntry, CommitteeThread, CommitteeThreadPage, StreamState};
 use crate::remote::{AppStream, Refused, SILENCE_LIMIT};
+use crate::thread_state;
 
 const BACKLOG: u64 = 4096;
 const BATCH_SIZE: usize = 32;
@@ -24,6 +26,10 @@ const COALESCE: Duration = Duration::from_millis(40);
 /// two looks at what may let it go on.
 const FOLLOW_RETRY: Duration = Duration::from_millis(250);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+/// Threads read at a time once the first page was not enough, and the most
+/// pages read for one answer. The next one goes on from there.
+const THREAD_PAGE: usize = 100;
+const THREAD_PAGES: usize = 10;
 pub(super) const LIFECYCLE: &str = "hosted_lifecycle";
 
 pub(super) struct ActivityHub {
@@ -114,91 +120,192 @@ impl Shared {
             })
             .transpose()?;
         let limit = limit.unwrap_or(40).clamp(1, 100);
-        let page = self
-            .api
-            .thread_page(
-                &committee,
-                api::ThreadsQuery {
-                    before,
-                    limit: Some(limit + 1),
-                    include_discussions: true,
-                    include_archived,
-                    ..Default::default()
-                },
-            )
-            .await
-            .map_err(server_error)?;
-        let mut rows: Vec<_> = page
-            .threads
-            .into_iter()
-            .filter(|t| include_archived || t.state != senate_core::StatusState::Archived)
-            .filter(|t| before.is_none_or(|before| t.updated < before))
-            .collect();
-        rows.sort_unstable_by_key(|t| std::cmp::Reverse(t.updated));
-        let has_more = rows.len() > limit;
-        rows.truncate(limit);
-        let next_cursor = rows
-            .last()
-            .filter(|_| has_more)
-            .map(|t| t.updated.to_string());
-        let person_presides = self.person_is_speaker();
+        let standing = Standing::new(self, &committee);
+        let mut rows = Vec::new();
+        let mut read_to = before;
+        let mut ask = limit + 1;
+        let mut more = true;
+        // What has closed by itself is left out here, not by the server: read
+        // on until enough is left.
+        for _ in 0..THREAD_PAGES {
+            let page = self
+                .api
+                .thread_page(
+                    &committee,
+                    api::ThreadsQuery {
+                        before: read_to,
+                        limit: Some(ask),
+                        include_discussions: true,
+                        include_archived,
+                        ..Default::default()
+                    },
+                )
+                .await
+                .map_err(server_error)?;
+            more = page.threads.len() >= ask;
+            let mut threads = page.threads;
+            threads.retain(|t| read_to.is_none_or(|read_to| t.updated < read_to));
+            threads.sort_unstable_by_key(|t| std::cmp::Reverse(t.updated));
+            read_to = threads.last().map(|t| t.updated);
+            for thread in threads {
+                let state = standing.of(&thread).await;
+                if include_archived || state != StatusState::Archived {
+                    rows.push((thread, state));
+                }
+            }
+            if rows.len() > limit || !more || read_to.is_none() {
+                break;
+            }
+            ask = THREAD_PAGE;
+        }
+        let next = if rows.len() > limit {
+            rows.truncate(limit);
+            rows.last().map(|(t, _)| t.updated)
+        } else {
+            read_to.filter(|_| more)
+        };
+        let row = |(thread, state)| standing.row(thread, state);
         Ok(CommitteeThreadPage {
-            rows: rows
-                .into_iter()
-                .map(|t| thread_row(&committee, t, person_presides))
-                .collect(),
-            next_cursor,
+            rows: rows.into_iter().map(row).collect(),
+            next_cursor: next.map(|seq| seq.to_string()),
         })
+    }
+
+    /// How the thread at `root` stands now, from the `events` in it.
+    pub(super) async fn thread_state(
+        &self,
+        committee: &CommitteeId,
+        root: Seq,
+        events: &[Event],
+    ) -> Option<StatusState> {
+        let mut board = senate_core::TaskBoard::with_discussions(self.people());
+        for event in events.iter().filter(|e| &e.committee == committee) {
+            board.observe(event);
+        }
+        let all = board.committee_threads(None, true, None, usize::MAX);
+        let thread = all.into_iter().find(|t| t.root == root)?;
+        Some(Standing::new(self, committee).of(thread).await)
     }
 }
 
-fn thread_row(
-    committee: &CommitteeId,
-    t: senate_core::task::ThreadSummary,
-    person_presides: bool,
-) -> CommitteeThread {
-    CommitteeThread {
-        committee: committee.clone(),
-        root: t.root,
-        title: t.title.chars().take(200).collect(),
-        kind: t.kind.to_string(),
-        opener: t
-            .activity
+/// Says how a committee's threads stand now ([`thread_state`]). Who is there, and
+/// which proposals are open, is asked once, and only when it decides something;
+/// without an answer a thread stays as the log has it.
+pub(super) struct Standing<'a> {
+    shared: &'a Shared,
+    committee: &'a CommitteeId,
+    now: chrono::DateTime<chrono::Utc>,
+    presence: OnceCell<Option<api::PresencePage>>,
+    proposals: OnceCell<Option<api::ProposalsPage>>,
+}
+
+impl<'a> Standing<'a> {
+    pub(super) fn new(shared: &'a Shared, committee: &'a CommitteeId) -> Self {
+        Self {
+            shared,
+            committee,
+            now: chrono::Utc::now(),
+            presence: OnceCell::new(),
+            proposals: OnceCell::new(),
+        }
+    }
+
+    pub(super) async fn of(&self, t: &ThreadSummary) -> StatusState {
+        let state = thread_state::state(t, |address| self.is_person(address), self.now);
+        let open = match state {
+            StatusState::Processing => !self.somebody_there(t).await,
+            StatusState::Archived if t.state != state => self.undecided(t).await,
+            _ => false,
+        };
+        if open { StatusState::Active } else { state }
+    }
+
+    async fn somebody_there(&self, t: &ThreadSummary) -> bool {
+        let Shared { api, .. } = self.shared;
+        let ask = || async { api.presence(self.committee).await.ok() };
+        let presence = self.presence.get_or_init(ask).await;
+        thread_state::somebody_there(t, |agent| {
+            presence.as_ref().is_none_or(|page| {
+                let there = |p: &senate_core::AgentPresence| {
+                    &p.agent == agent && p.state == senate_core::PresenceState::Online
+                };
+                page.agents.iter().any(there)
+            })
+        })
+    }
+
+    /// A proposal is a note, until it is decided.
+    async fn undecided(&self, t: &ThreadSummary) -> bool {
+        if t.kind != Kind::Note {
+            return false;
+        }
+        let Shared { api, .. } = self.shared;
+        let open = api::ProposalStateFilter::Open;
+        let ask = || async { api.proposals(self.committee, open).await.ok() };
+        let proposals = self.proposals.get_or_init(ask).await;
+        proposals
             .as_ref()
-            .and_then(|a| a.opener.clone())
-            .unwrap_or_else(|| t.on_behalf_of.as_ref().unwrap_or(&t.from).to_string()),
-        addressees: t
-            .to
-            .iter()
-            .map(ToString::to_string)
-            .chain(t.activity.as_ref().and_then(|a| a.addressee.clone()))
-            .collect(),
-        owner: t
-            .owner
-            .as_ref()
-            .map(|o| Address::senator(&o.agent).to_string()),
-        state: t.state.to_string(),
-        waits_on: t.waits().map(|waits| match waits {
-            senate_core::task::WaitsOn::Decision {
-                owner: Address::Speaker,
-            } if person_presides => "person".into(),
-            // The chair, the Speaker or an agent decides first: not the person.
-            senate_core::task::WaitsOn::Agents | senate_core::task::WaitsOn::Decision { .. } => {
-                "agents".into()
-            }
-            senate_core::task::WaitsOn::Person => "person".into(),
-            senate_core::task::WaitsOn::Acceptance { .. } => "acceptance".into(),
-        }),
-        escalated_to: t.escalated_to.as_ref().map(ToString::to_string),
-        takeover: t.takeover.as_ref().map(ToString::to_string),
-        last_seq: t.updated,
-        last_at: t.activity.as_ref().map(|activity| activity.last_at),
-        last_author: t
-            .activity
-            .as_ref()
-            .map(|activity| activity.last_author.to_string()),
-        message_count: t.activity.as_ref().map(|activity| activity.message_count),
-        other_committee: t.activity.and_then(|activity| activity.other_committee),
+            .is_none_or(|page| page.proposals.iter().any(|p| p.root_seq == t.root))
+    }
+
+    fn row(&self, t: ThreadSummary, state: StatusState) -> CommitteeThread {
+        let waits = thread_state::waits(&t, |address| self.is_person(address))
+            .filter(|_| state != StatusState::Archived);
+        CommitteeThread {
+            committee: self.committee.clone(),
+            root: t.root,
+            title: t.title.chars().take(200).collect(),
+            kind: t.kind.to_string(),
+            opener: t
+                .activity
+                .as_ref()
+                .and_then(|a| a.opener.clone())
+                .unwrap_or_else(|| t.on_behalf_of.as_ref().unwrap_or(&t.from).to_string()),
+            addressees: t
+                .to
+                .iter()
+                .map(ToString::to_string)
+                .chain(t.activity.as_ref().and_then(|a| a.addressee.clone()))
+                .collect(),
+            owner: t
+                .owner
+                .as_ref()
+                .map(|o| Address::senator(&o.agent).to_string()),
+            state: state.to_string(),
+            waits_on: waits.map(|waits| match waits {
+                senate_core::task::WaitsOn::Decision {
+                    owner: Address::Speaker,
+                } if self.shared.person_is_speaker() => "person".into(),
+                // The chair, the Speaker or an agent decides first: not the person.
+                senate_core::task::WaitsOn::Agents
+                | senate_core::task::WaitsOn::Decision { .. } => "agents".into(),
+                senate_core::task::WaitsOn::Person => "person".into(),
+                senate_core::task::WaitsOn::Acceptance { .. } => "acceptance".into(),
+            }),
+            escalated_to: t.escalated_to.as_ref().map(ToString::to_string),
+            takeover: t.takeover.as_ref().map(ToString::to_string),
+            last_seq: t.updated,
+            last_at: t.activity.as_ref().map(|activity| activity.last_at),
+            last_author: t
+                .activity
+                .as_ref()
+                .map(|activity| activity.last_author.to_string()),
+            message_count: t.activity.as_ref().map(|activity| activity.message_count),
+            other_committee: t.activity.and_then(|activity| activity.other_committee),
+        }
+    }
+
+    /// A person, or an office that a person holds as far as this side knows.
+    fn is_person(&self, address: &Address) -> bool {
+        let people = self.shared.people();
+        match address {
+            Address::Speaker => self.shared.person_is_speaker(),
+            Address::Chair => self
+                .shared
+                .chair_of(self.committee)
+                .is_none_or(|chair| people.is_person(&chair)),
+            address => people.is_person_address(address),
+        }
     }
 }
 

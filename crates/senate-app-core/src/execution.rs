@@ -587,6 +587,7 @@ mod tests {
         );
         let reply = ThreadReply {
             handoff: None,
+            state: None,
             committee: root.committee.clone(),
             root: Seq(1),
             events: vec![root.clone()],

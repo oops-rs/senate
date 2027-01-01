@@ -954,8 +954,8 @@ private struct InspectorWorkRow: View {
                 .compactMap { $0 }.joined(separator: " · "),
              row.state, row.forPerson || row.escalated, row.since)
         case let .listed(t):
-            (t.root, t.title, "#\(t.root) · " + ThreadStateMark.label(t.state, waiting: t.waitsOn != nil),
-             t.state, t.waitsOn != nil && t.state != "archived", t.lastAt)
+            (t.root, t.title, "#\(t.root) · " + ThreadStateMark.label(t),
+             t.state, t.waitsOnPerson, t.lastAt)
         }
         let focused = store.focusedThread?.committee == committee && store.focusedThread?.seq == root
         InspectorRowButton(selected: focused) {
@@ -1187,7 +1187,7 @@ private struct ThreadFacts: View {
                     .fixedSize(horizontal: false, vertical: true)
                     .textSelection(.enabled)
                 // How it stands, in plain secondary text: no pills.
-                let standing = [row?.stateLabel ?? listed.map { ThreadStateMark.label($0.state, waiting: $0.waitsOn != nil) }, row?.kindLabel]
+                let standing = [row?.stateLabel ?? listed.map { ThreadStateMark.label($0) }, row?.kindLabel]
                     .compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · ")
                 if awaiting || !standing.isEmpty {
                     HStack(spacing: 4) {
@@ -1293,7 +1293,7 @@ private struct ThreadFacts: View {
                             .fixedSize(horizontal: false, vertical: true)
                     }
                     Fact(label: L("inspector.status")) {
-                        Text(verbatim: ThreadStateMark.label(listed.state, waiting: listed.waitsOn != nil))
+                        Text(verbatim: ThreadStateMark.label(listed))
                     }
                     if let owner = listed.owner {
                         Fact(label: LFallback("summary.owner", "Owner")) {
@@ -1459,7 +1459,7 @@ private struct CommitteeContext: View {
                 } label: {
                     InspectorThreadLabel(thread: t, unread: store.threads.unread(t))
                 }
-                .help(ThreadStateMark.label(t.state, waiting: t.waitsOn != nil))
+                .help(ThreadStateMark.label(t))
             }
             if InspectorThreads.showsAll(
                 total: visible.count, displayed: threads.count,
@@ -1524,7 +1524,7 @@ private struct InspectorThreadLabel: View {
             ? Theme.onSelection(active: true).opacity(contrast == .increased ? 1.0 : 0.92)
             : Theme.onSurfaceVariant
         HStack(alignment: .firstTextBaseline, spacing: 6) {
-            ThreadStateMark(state: thread.state, waiting: thread.waitsOn != nil && thread.state != "archived")
+            ThreadStateMark(thread)
             VStack(alignment: .leading, spacing: 1) {
                 Text(verbatim: Mentions.shared.plain(thread.title, committee: thread.committee))
                     .font(InspectorFonts.row.weight(unread ? .semibold : .regular))

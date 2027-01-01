@@ -1238,6 +1238,7 @@ fn handle(world: &Mutex<World>, events: &broadcast::Sender<WatchEvent>, request:
         {
             Reply::ok(&ThreadReply {
                 handoff: None,
+                state: None,
                 committee: c,
                 root: thread,
                 events: events.clone(),
@@ -1280,6 +1281,7 @@ fn handle(world: &Mutex<World>, events: &broadcast::Sender<WatchEvent>, request:
         } if let Some(event) = w.desk_sources.get(&(c.clone(), thread)) => {
             Reply::ok(&ThreadReply {
                 handoff: None,
+                state: None,
                 committee: c,
                 root: thread,
                 events: vec![event.clone()],
@@ -1296,6 +1298,7 @@ fn handle(world: &Mutex<World>, events: &broadcast::Sender<WatchEvent>, request:
         {
             Some(t) => Reply::ok(&ThreadReply {
                 handoff: None,
+                state: None,
                 committee: c,
                 root: t.root,
                 events: match w.long.get(&t.root.0) {
@@ -1320,6 +1323,7 @@ fn handle(world: &Mutex<World>, events: &broadcast::Sender<WatchEvent>, request:
                 }
                 Reply::ok(&ThreadReply {
                     handoff: None,
+                    state: None,
                     committee: c,
                     root: thread,
                     events,

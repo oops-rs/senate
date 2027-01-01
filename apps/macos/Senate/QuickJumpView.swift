@@ -66,7 +66,7 @@ enum QuickJump {
         let listed = store.threads.rows.values.flatMap { $0 }
             .filter { $0.state != "archived" && !hiddenPrivate.contains($0.committee) }
             .sorted { $0.lastSeq > $1.lastSeq }
-            .map { (ThreadsModel.key($0), $0.title, $0.committee, ThreadStateMark.label($0.state, waiting: $0.waitsOn != nil)) }
+            .map { (ThreadsModel.key($0), $0.title, $0.committee, ThreadStateMark.label($0)) }
         for (key, title, committee, state) in waiting + listed where seen.insert(key).inserted {
             out.append(QuickJumpItem(
                 id: "thread:\(key)", kind: .thread, title: Mentions.shared.plain(title, committee: committee),

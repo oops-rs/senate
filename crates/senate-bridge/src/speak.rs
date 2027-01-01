@@ -901,6 +901,7 @@ mod tests {
         );
         let reply = ThreadReply {
             handoff: None,
+            state: None,
             committee: c,
             root: Seq(4),
             events: vec![question, status, answer],

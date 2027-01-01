@@ -4203,6 +4203,10 @@ pub struct ConferencePosted {
 pub struct ThreadReply {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub handoff: Option<senate_core::api::HandoffView>,
+    /// How it stands now, as a list of threads says it
+    /// ([`crate::thread_state`]): given to a person, who sees both.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state: Option<senate_core::StatusState>,
     pub committee: CommitteeId,
     pub root: Seq,
     pub events: Vec<Event>,
@@ -5039,7 +5043,9 @@ pub struct CommitteeThread {
     pub opener: String,
     pub addressees: Vec<String>,
     pub owner: Option<String>,
+    /// How it stands now ([`crate::thread_state`]), which the log does not say.
     pub state: String,
+    /// `agents`, `person` or `acceptance`.
     pub waits_on: Option<String>,
     pub escalated_to: Option<String>,
     pub takeover: Option<String>,

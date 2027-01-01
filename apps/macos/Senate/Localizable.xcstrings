@@ -3586,7 +3586,7 @@
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "没有进行中的线程"
+            "value": "没有未关闭的线程"
           }
         }
       }
@@ -8317,7 +8317,7 @@
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "进行中"
+            "value": "未关闭"
           }
         }
       }
@@ -17447,7 +17447,7 @@
               "other": {
                 "stringUnit": {
                   "state": "translated",
-                  "value": "%lld 个进行中"
+                  "value": "%lld 个未关闭"
                 }
               }
             }

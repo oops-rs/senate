@@ -215,7 +215,7 @@ private struct ThreadFocusToolbar: ToolbarContent {
         let title = row?.title ?? listed?.title ?? "#\(focus.seq)"
         let state = row?.state ?? listed?.state ?? view?.state ?? "active"
         let stateLabel = row?.stateLabel.nilIfEmpty ?? view?.stateLabel
-            ?? listed.map { ThreadStateMark.label($0.state, waiting: $0.waitsOn != nil) }
+            ?? listed.map { ThreadStateMark.label($0) }
         let awaiting = view?.awaitingAcceptance ?? (row?.awaitingAcceptance == true)
         let needsYou = row?.forPerson == true || row?.escalated == true
         let busy = store.isBusy(focus.key)
@@ -300,7 +300,7 @@ private struct ThreadFocusHeader: View {
         let title = row?.title ?? listed?.title ?? "#\(focus.seq)"
         let state = row?.state ?? listed?.state ?? view?.state ?? "active"
         let stateLabel = row?.stateLabel.nilIfEmpty ?? view?.stateLabel
-            ?? listed.map { ThreadStateMark.label($0.state, waiting: $0.waitsOn != nil) }
+            ?? listed.map { ThreadStateMark.label($0) }
         let awaiting = row?.awaitingAcceptance == true || view?.awaitingAcceptance == true
         let needsYou = row?.forPerson == true || row?.escalated == true
         let busy = store.isBusy(focus.key)

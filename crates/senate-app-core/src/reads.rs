@@ -64,6 +64,10 @@ pub struct ThreadView {
     /// that in words, when it is a task thread.
     pub state: Option<String>,
     pub state_label: Option<String>,
+    /// Somebody closed it. One that is `archived` without this closed by
+    /// itself: the next word in it brings it back.
+    #[uniffi(default = false)]
+    pub closed: bool,
     /// What kind its root is, in words.
     pub kind_label: String,
     pub phase: Option<String>,
@@ -317,6 +321,7 @@ pub(crate) fn desk_item_view(
         thread: thread_view(
             ThreadReply {
                 handoff: None,
+                state: None,
                 committee: detail.item.committee,
                 root: detail.item.thread.unwrap_or(detail.item.seq),
                 events: detail.events,
@@ -357,12 +362,20 @@ fn desk_message(e: &Event, me: Option<&Address>, locale: Locale) -> ThreadEvent 
 
 pub(crate) fn thread_view(reply: ThreadReply, person: Option<&Name>, locale: Locale) -> ThreadView {
     let me = person.map(Address::senior);
-    let mut board = senate_core::TaskBoard::new(crate::names::current().people.clone());
+    let people = crate::names::current().people.clone();
+    let mut board = senate_core::TaskBoard::with_discussions(people);
     for e in &reply.events {
         board.observe(e);
     }
+    let closed = board
+        .committee_threads(None, true, None, usize::MAX)
+        .iter()
+        .any(|t| t.root == reply.root && t.state == senate_core::StatusState::Archived);
+    // A task: a discussion is none.
     let summary = board.get(reply.root);
     let root = reply.events.iter().find(|e| e.seq == reply.root);
+    // An older daemon leaves it to the log.
+    let state = reply.state.or(summary.map(|t| t.state));
     ThreadView {
         title: summary.map_or_else(
             || {
@@ -371,8 +384,9 @@ pub(crate) fn thread_view(reply: ThreadReply, person: Option<&Name>, locale: Loc
             },
             |t| t.title.clone(),
         ),
-        state: summary.map(|t| crate::state::wire(&t.state)),
-        state_label: summary.map(|t| text::state(locale, t.state).to_string()),
+        state: state.as_ref().map(crate::state::wire),
+        state_label: state.map(|state| text::state(locale, state).to_string()),
+        closed,
         kind_label: root.map_or_else(String::new, |e| text::kind(locale, &e.kind)),
         committee: reply.committee.to_string(),
         root: reply.root.0,
@@ -509,7 +523,7 @@ impl Task {
             }
             (S::Suspended, None, None) => locale.pick("已暂停", "suspended").to_string(),
             (S::Processing, ..) => locale.pick("处理中", "working on it").to_string(),
-            (S::Active, ..) => locale.pick("进行中", "active").to_string(),
+            (S::Active, ..) => locale.pick("未关闭", "active").to_string(),
             (S::Archived, ..) => locale.pick("已归档", "archived").to_string(),
         };
         let line = match self.title.as_deref().filter(|t| !t.trim().is_empty()) {
@@ -835,6 +849,7 @@ mod tests {
         let claude: SenatorName = "claude".parse().unwrap();
         let reply = ThreadReply {
             handoff: None,
+            state: None,
             committee: CommitteeId::new("refund-v2").unwrap(),
             root: Seq(1),
             events: vec![
@@ -854,6 +869,7 @@ mod tests {
         let zh = thread_view(
             ThreadReply {
                 handoff: None,
+                state: None,
                 committee: CommitteeId::new("refund-v2").unwrap(),
                 root: Seq(1),
                 events: vec![event(1, Kind::Question, Address::senator(&claude), "?")],
@@ -941,6 +957,7 @@ mod tests {
         let view = thread_view(
             ThreadReply {
                 handoff: None,
+                state: None,
                 committee: CommitteeId::new("senate").unwrap(),
                 root: Seq(1),
                 events: events.clone(),
@@ -970,6 +987,7 @@ mod tests {
         let zh = thread_view(
             ThreadReply {
                 handoff: None,
+                state: None,
                 committee: CommitteeId::new("senate").unwrap(),
                 root: Seq(1),
                 events,
@@ -1129,6 +1147,7 @@ mod tests {
         let by = Address::senator(&agent);
         let reply = ThreadReply {
             handoff: None,
+            state: None,
             committee: CommitteeId::new("refund-v2").unwrap(),
             root: Seq(1),
             events: vec![
@@ -1196,6 +1215,7 @@ mod tests {
         let zh = thread_view(
             ThreadReply {
                 handoff: None,
+                state: None,
                 committee: CommitteeId::new("refund-v2").unwrap(),
                 root: Seq(1),
                 events: vec![
@@ -1212,12 +1232,54 @@ mod tests {
         );
     }
 
+    /// The page says how the daemon has the thread stand. Only what somebody
+    /// closed cannot be gone on with, be it a task or a discussion.
+    #[test]
+    fn a_thread_that_closed_by_itself_can_still_be_written_in() {
+        use senate_core::{StatusPayload, StatusState};
+
+        let agent = Address::senator(&"codex-one".parse().unwrap());
+        let view = |reply: &ThreadReply| {
+            let view = thread_view(reply.clone(), None, Locale::En);
+            (view.state, view.closed)
+        };
+        let archived = || Some("archived".to_owned());
+        for (kind, in_the_log) in [
+            (Kind::Request, Some("active".to_owned())),
+            (Kind::Note, None),
+        ] {
+            let mut root = event(1, kind, Address::Speaker, "Fix it");
+            root.to = vec![agent.clone()];
+            let answer = event(2, Kind::Answer, agent.clone(), "Done");
+            let mut reply = ThreadReply {
+                handoff: None,
+                state: Some(StatusState::Archived),
+                committee: CommitteeId::new("refund-v2").unwrap(),
+                root: Seq(1),
+                events: vec![root, answer],
+            };
+            assert_eq!(view(&reply), (archived(), false));
+            // An older daemon says nothing: what the log has of a task is shown.
+            reply.state = None;
+            assert_eq!(view(&reply), (in_the_log, false));
+            let mut closed = event(3, Kind::Status, agent.clone(), "");
+            let payload = StatusPayload::new(StatusState::Archived).value();
+            closed
+                .meta
+                .insert(senate_core::meta::STATUS.into(), payload);
+            reply.events.push(closed);
+            reply.state = Some(StatusState::Archived);
+            assert_eq!(view(&reply), (archived(), true));
+        }
+    }
+
     /// A status event without a readable payload is not shown at all.
     #[test]
     fn a_status_without_a_payload_is_not_shown() {
         let agent: SenatorName = "announceseats".parse().unwrap();
         let reply = ThreadReply {
             handoff: None,
+            state: None,
             committee: CommitteeId::new("refund-v2").unwrap(),
             root: Seq(1),
             events: vec![
@@ -1273,6 +1335,7 @@ mod tests {
         };
         let reply = ThreadReply {
             handoff: None,
+            state: None,
             committee: CommitteeId::new("refund-v2").unwrap(),
             root: Seq(10),
             events: vec![forwarded, control],
@@ -1314,6 +1377,7 @@ mod tests {
         };
         let reply = ThreadReply {
             handoff: None,
+            state: None,
             committee: CommitteeId::new("senate").unwrap(),
             root: Seq(10),
             events: vec![root, grant],

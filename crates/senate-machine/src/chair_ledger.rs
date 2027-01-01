@@ -37,6 +37,7 @@ use senate_core::{
 use serde::{Deserialize, Serialize};
 
 use crate::format::one_line;
+use crate::thread_state;
 
 /// Longest thread title a row shows, in characters.
 const TITLE_CHARS: usize = 80;
@@ -74,7 +75,7 @@ pub struct WorkerRow {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub alias: Option<String>,
     pub live: bool,
-    /// The chair's requests to it that are not archived, oldest first.
+    /// The chair's requests to it that are not closed, oldest first.
     #[serde(default)]
     pub requests: Vec<RequestRow>,
 }
@@ -167,10 +168,27 @@ pub fn fold(inputs: &Inputs<'_>, mut ancestry: impl FnMut(&str) -> Merged) -> Ch
     let from_chair =
         |t: &ThreadSummary| t.on_behalf_of.as_ref().unwrap_or(&t.from) == &Address::senator(chair);
 
+    // What closes by itself is closed here too ([`thread_state`]). Only the
+    // threads with their activity say when; the log is in order, so whatever
+    // ended before one that is quiet is quiet as well.
+    let quiet = (inputs.discussions.iter())
+        .filter(|t| thread_state::quiet(t, inputs.now))
+        .map(|t| t.updated)
+        .max();
+    let person = |address: &Address| match address {
+        // Who holds the office is not known here.
+        Address::Speaker => true,
+        address => address.as_senator().is_some_and(inputs.is_person),
+    };
+    let open = |t: &ThreadSummary| {
+        t.state != StatusState::Archived
+            && !(quiet.is_some_and(|seq| t.updated <= seq) && thread_state::finished(t, person))
+    };
+
     // Each open request, and whether it still waits on its worker's answer.
     let mut requests: BTreeMap<SenatorName, Vec<(RequestRow, bool)>> = BTreeMap::new();
     for t in inputs.threads {
-        if t.state == StatusState::Archived || !from_chair(t) {
+        if !open(t) || !from_chair(t) {
             continue;
         }
         let unanswered = matches!(t.state, StatusState::Processing | StatusState::Active)
@@ -273,7 +291,7 @@ pub fn fold(inputs: &Inputs<'_>, mut ancestry: impl FnMut(&str) -> Merged) -> Ch
     let mut peers: Vec<OwedRow> = inputs
         .discussions
         .iter()
-        .filter(|t| t.state != StatusState::Archived)
+        .filter(|t| open(t))
         .filter_map(|t| {
             let activity = t.activity.as_ref()?;
             let other = activity.other_committee.clone()?;
@@ -974,6 +992,70 @@ mod tests {
         let zh = ledger.render(Locale::Zh, usize::MAX);
         assert!(zh.contains("主席台账"));
         assert!(zh.contains("待你验收"));
+    }
+
+    /// What was done and left for a week is closed in the lists. The ledger
+    /// drops it too, but not what nobody answered, nor an acceptance that the
+    /// chair still owes.
+    #[test]
+    fn what_closed_by_itself_is_not_open_in_the_ledger() {
+        let (c, chair, now) = (committee(), name("main"), Utc::now());
+        let request = |root: u64, answered: bool| {
+            let mut t = thread(root, "senator::main", "senator::gone", StatusState::Active);
+            t.answered = answered;
+            t
+        };
+        let mut owed = request(3, true);
+        owed.awaiting_acceptance = true;
+        let threads = vec![request(1, true), request(2, false), owed, request(5, true)];
+        let peer = |root: u64, days: i64| {
+            let mut t = thread(root, "committee", "senator::main", StatusState::Processing);
+            t.kind = Kind::Note;
+            t.activity = Some(ThreadActivity {
+                last_at: now - chrono::Duration::days(days),
+                last_author: "committee".into(),
+                opener: None,
+                addressee: None,
+                message_count: 2,
+                other_committee: Some(CommitteeId::new("ios").unwrap()),
+            });
+            t
+        };
+        let ledger = |discussions: &[ThreadSummary]| {
+            fold(
+                &Inputs {
+                    committee: &c,
+                    chair: &chair,
+                    head: Seq(6),
+                    seats: &[],
+                    online: &BTreeSet::new(),
+                    threads: &threads,
+                    discussions,
+                    checkpoints: &[],
+                    is_person: &no_people,
+                    default_branch: None,
+                    now,
+                },
+                |_| Merged::Unknown,
+            )
+        };
+        let seqs = |ledger: &ChairLedger| {
+            let requests = ledger.workers.iter().flat_map(|w| &w.requests);
+            (
+                requests.map(|r| r.seq.0).collect::<Vec<_>>(),
+                ledger
+                    .acceptance
+                    .iter()
+                    .map(|r| r.seq.0)
+                    .collect::<Vec<_>>(),
+                ledger.peers.iter().map(|r| r.seq.0).collect::<Vec<_>>(),
+            )
+        };
+        let week = seqs(&ledger(&[peer(4, 8), peer(6, 1)]));
+        assert_eq!(week, (vec![2, 5], vec![3], vec![6]));
+        // Nothing says how long ago it was: nothing is dropped.
+        let unknown = seqs(&ledger(&[peer(6, 1)]));
+        assert_eq!(unknown, (vec![1, 2, 3, 5], vec![3], vec![6]));
     }
 
     /// A delivery left a day or more is marked with how long; a request

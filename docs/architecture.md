@@ -673,6 +673,22 @@ With no chat platform the person would learn nothing unless they polled.
   the message when the step ends, and the person is not told. A session Senate
   does not host and cannot push to is told of at once.
 
+## How a thread stands where it is listed
+
+The log moves a thread on only when somebody writes. Read literally, a note that
+got a reply is in progress for good, and a task stays open until someone
+archives it. The machine's daemon therefore derives how a thread stands now when
+it lists a committee's threads, shows one, or writes a chair's ledger
+(`senate_machine::thread_state`, [the rules in
+words](workflow.md#what-happens-by-itself)).
+
+- Nothing is written for it. An `archived` status would sign a decision nobody
+  made, and a later word would not reopen the thread.
+- The server's thread pages, search, replay and a person's inbox keep the state
+  of the log.
+- Who is online and which proposals are open are asked only when they decide
+  something. Without an answer the thread is shown as open.
+
 ## Guests
 
 A guest may ask questions and receive answers. A guest may not change state:

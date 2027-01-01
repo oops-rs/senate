@@ -188,7 +188,7 @@ struct CommitteePage: View {
                 .listSectionSeparator(.hidden)
             }
 
-            if let committeeName, !work.isEmpty {
+            if let committeeName, !(work.isEmpty && committeeThreads.isEmpty) {
                 Section {
                     ForEach(WorkLedger.Band.allCases, id: \.self) { band in
                         let items = work.items(band)
@@ -213,7 +213,7 @@ struct CommitteePage: View {
                 } header: {
                     PageSectionHeader(L("ledger.work"), count: work.count) {
                         if work.truncated || store.threads.more.contains(committeeName)
-                            || committeeThreads.contains(where: { $0.state == "archived" }) {
+                            || committeeThreads.contains(where: { WorkLedger.band($0) == nil }) {
                             Button(L("sidebar.threads_all")) {
                                 store.place = .threads(committeeName)
                             }
@@ -695,8 +695,8 @@ private struct NeedsYouLedgerRow: View {
 
 /// The committee's work in flight, by how it stands: blocked first, then
 /// delivered work waiting on acceptance, then what is in progress. Threads
-/// waiting on you are under Needs You, not here; archived ones are on the
-/// threads page.
+/// waiting on you are under Needs You, not here; the others, open or closed,
+/// are on the threads page.
 struct WorkLedger {
     enum Band: CaseIterable {
         case blocked, awaiting, inProgress
@@ -745,24 +745,33 @@ struct WorkLedger {
 
     init(inbox: [InboxThread], listed: [CommitteeThread], excluding: Set<String>) {
         var seen = excluding
-        for row in inbox where row.state != "archived" {
-            guard seen.insert(row.key).inserted else { continue }
-            bands[Self.band(row), default: []].append(Item(id: row.key, source: .inbox(row)))
+        let standing = Dictionary(listed.map { (ThreadsModel.key($0), $0.state) }, uniquingKeysWith: { first, _ in first })
+        for row in inbox where seen.insert(row.key).inserted {
+            // The list also knows whether anybody is there to do it.
+            guard let band = Self.band(row, standing: standing[row.key] ?? row.standing) else { continue }
+            bands[band, default: []].append(Item(id: row.key, source: .inbox(row)))
         }
-        for thread in listed where thread.state != "archived" {
-            let key = "\(thread.committee):\(thread.root)"
-            guard seen.insert(key).inserted else { continue }
-            let band: Band = thread.escalatedTo != nil || thread.state == "suspended" ? .blocked : .inProgress
-            bands[band, default: []].append(Item(id: key, source: .listed(thread)))
+        for thread in listed where seen.insert(ThreadsModel.key(thread)).inserted {
+            guard let band = Self.band(thread) else { continue }
+            bands[band, default: []].append(Item(id: ThreadsModel.key(thread), source: .listed(thread)))
         }
     }
 
-    static func band(_ row: InboxThread) -> Band {
+    /// Nil: it is not in flight. What is merely open is on the threads page.
+    static func band(_ row: InboxThread, standing: String) -> Band? {
+        if row.state == "archived" || standing == "archived" { return nil }
         if row.awaitingAcceptance { return .awaiting }
         if row.escalated || row.escalatedTo != nil || row.triage == "needs_human" || row.state == "suspended" {
             return .blocked
         }
-        return .inProgress
+        return standing == "processing" ? .inProgress : nil
+    }
+
+    static func band(_ thread: CommitteeThread) -> Band? {
+        if thread.state == "archived" { return nil }
+        if thread.escalatedTo != nil || thread.state == "suspended" { return .blocked }
+        if thread.waitsOn == "acceptance" { return .awaiting }
+        return thread.state == "processing" ? .inProgress : nil
     }
 
     func items(_ band: Band) -> [Item] { bands[band] ?? [] }
@@ -983,7 +992,7 @@ extension CoreStore {
         var seen = Set<String>()
         var items: [WorkLedger.Item] = []
         for row in state.inbox where row.committee == committee && row.state != "archived"
-            && (mine(row.owner) || mine(row.nextOwner)) {
+            && row.standing != "archived" && (mine(row.owner) || mine(row.nextOwner)) {
             if seen.insert(row.key).inserted { items.append(.init(id: row.key, source: .inbox(row))) }
         }
         for t in threads.threads(committee) where t.state != "archived" && mine(t.owner) {

@@ -265,6 +265,167 @@ async fn committee_threads_list_both_copies_and_keep_inbox_filtering_separate() 
     );
 }
 
+async fn threads_of(h: &Harness, all: bool, limit: usize) -> CommitteeThreadPage {
+    threads_from(h, all, limit, None).await
+}
+
+async fn threads_from(
+    h: &Harness,
+    all: bool,
+    limit: usize,
+    cursor: Option<String>,
+) -> CommitteeThreadPage {
+    let op = Request::CommitteeThreads {
+        committee: committee(),
+        include_archived: all,
+        limit: Some(limit),
+        cursor,
+    };
+    ipc::request::<CommitteeThreadPage>(&h.socket(), &op, TIMEOUT, TIMEOUT)
+        .await
+        .unwrap()
+}
+
+/// `(title, state, who it waits on)` of each row.
+fn states(page: &CommitteeThreadPage) -> Vec<(&str, &str, Option<&str>)> {
+    page.rows
+        .iter()
+        .map(|r| (r.title.as_str(), r.state.as_str(), r.waits_on.as_deref()))
+        .collect()
+}
+
+/// The log never says that a note is over or that an answer settled it, so a
+/// list of threads tells by itself: what is done and was left for a week is
+/// closed, and "in progress" is what somebody works on.
+#[tokio::test]
+async fn a_thread_that_is_done_and_quiet_is_closed_until_somebody_speaks() {
+    let mut h = Harness::new().await;
+    h.start().await;
+    let claude = || senator("claude");
+    let say = |event: NewEvent| h.server.append(event).seq;
+
+    let read = say(note(senator("bob"), "Old note"));
+    say(note(senator("alice"), "Read it").in_thread(read));
+    let settled = say(question(senator("bob"), claude(), "Old answered question"));
+    say(NewEvent::new(committee(), Kind::Answer, claude(), "Yes").in_thread(settled));
+    say(question(
+        claude(),
+        senator("alice"),
+        "Old question to the person",
+    ));
+    let payload = senate_core::ProposalPayload {
+        v: senate_core::proposal::PROPOSAL_V1,
+        title: "Old proposal".into(),
+        resolution: "Do it.".into(),
+        effect: senate_core::ProposalEffect::Decision,
+        origin_order: None,
+        origin_order_rev: None,
+        matters: Vec::new(),
+        supersedes: None,
+    };
+    let proposal = say(note(claude(), "Old proposal").with_meta(meta::PROPOSAL, payload.value()));
+    say(note(senator("bob"), "Sounds right").in_thread(proposal));
+    say(question(
+        senator("alice"),
+        claude(),
+        "Old question to an agent",
+    ));
+    h.server.age("refund-v2", 8);
+
+    let discussed = say(note(senator("bob"), "New note"));
+    say(note(senator("alice"), "And a reply").in_thread(discussed));
+    let asked = say(question(senator("alice"), claude(), "New question"));
+
+    let open = [
+        ("New question", "active", Some("agents")),
+        ("New note", "active", None),
+        ("Old question to an agent", "active", Some("agents")),
+        ("Old proposal", "active", None),
+        ("Old question to the person", "active", Some("person")),
+    ];
+    assert_eq!(states(&threads_of(&h, false, 40).await), open);
+
+    // It is in progress while the agent it was put to is there.
+    h.server.state.inner.lock().unwrap().present = vec![common::path("claude")];
+    let now = threads_of(&h, false, 40).await;
+    assert_eq!(
+        states(&now)[0],
+        ("New question", "processing", Some("agents"))
+    );
+    assert_eq!(states(&now)[1..], open[1..]);
+
+    // The closed ones are still there to be read, and say that they are.
+    let all = threads_of(&h, true, 40).await;
+    assert_eq!(
+        states(&all)[5..],
+        [
+            ("Old answered question", "archived", None),
+            ("Old note", "archived", None),
+        ]
+    );
+    assert!(all.next_cursor.is_none());
+
+    // Its own page says the same as the list.
+    let state = async |seq: Seq| {
+        let op = Request::Thread {
+            session: Default::default(),
+            committee: Some(committee()),
+            thread: seq,
+            mark_seen: false,
+        };
+        let reply: ipc::ThreadReply = ipc::request(&h.socket(), &op, TIMEOUT, TIMEOUT)
+            .await
+            .unwrap();
+        reply.state.unwrap()
+    };
+    assert_eq!(state(read).await, senate_core::StatusState::Archived);
+    assert_eq!(state(asked).await, senate_core::StatusState::Processing);
+
+    say(note(senator("bob"), "One more thing").in_thread(read));
+    let back = threads_of(&h, false, 40).await;
+    assert_eq!(states(&back)[0], ("Old note", "active", None));
+    assert_eq!(state(read).await, senate_core::StatusState::Active);
+}
+
+/// Closed threads are not counted among those asked for: the list reads on
+/// for the open ones, and its cursor goes on from where it stopped.
+#[tokio::test]
+async fn a_page_of_open_threads_reads_past_the_closed_ones() {
+    let mut h = Harness::new().await;
+    h.start().await;
+    let ask = |body: &str| question(senator("claude"), senator("alice"), body);
+    h.server.append(ask("First"));
+    let closed = |many: usize| {
+        for n in 0..many {
+            let root = h.server.append(note(senator("bob"), &format!("Note {n}")));
+            h.server
+                .append(note(senator("alice"), "Read").in_thread(root.seq));
+        }
+    };
+    closed(150);
+    h.server.append(ask("Second"));
+    h.server.append(ask("Third"));
+    h.server.age("refund-v2", 8);
+
+    let titles = |page: &CommitteeThreadPage| {
+        let titles = page.rows.iter().map(|r| r.title.clone());
+        titles.collect::<Vec<_>>()
+    };
+    let page = threads_of(&h, false, 2).await;
+    assert_eq!(titles(&page), ["Third", "Second"]);
+    let rest = threads_from(&h, false, 2, page.next_cursor).await;
+    assert_eq!(titles(&rest), ["First"]);
+    assert_eq!(rest.next_cursor, None);
+
+    // One answer reads only so much, and says where the next one goes on.
+    closed(1_000);
+    h.server.age("refund-v2", 8);
+    let none = threads_of(&h, false, 2).await;
+    assert!(none.rows.is_empty());
+    let found = threads_from(&h, false, 2, none.next_cursor).await;
+    assert_eq!(titles(&found), ["Third", "Second"]);
+}
+
 /// A second stream of a committee that says nothing would hold a place that
 /// a compute node needs for an agent's.
 #[tokio::test]

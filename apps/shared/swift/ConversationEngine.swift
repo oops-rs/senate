@@ -60,6 +60,14 @@ struct ThreadSummary: Equatable {
     }
 }
 
+extension CommitteeThread {
+    /// A person has to say or to decide something in it. `waitsOn` names
+    /// agents too, and whoever has to accept what was delivered.
+    var waitsOnPerson: Bool {
+        state != "archived" && (waitsOn == "person" || escalatedTo != nil)
+    }
+}
+
 /// The pill under a Timeline message that belongs to a Senate thread:
 /// how many replies it has (when known here), how it stands, whether
 /// something was said since the person last opened it.

@@ -137,7 +137,7 @@ private struct A2AThreadRow: View {
             store.openThreadFocus(committee: t.committee, seq: t.root)
         } label: {
             HStack(alignment: .center, spacing: Theme.Space.s) {
-                ThreadStateMark(state: t.state, waiting: t.waitsOn != nil)
+                ThreadStateMark(t)
                 VStack(alignment: .leading, spacing: 2) {
                     Text(verbatim: Mentions.shared.plain(t.title, committee: t.committee))
                         .font(Theme.Fonts.row)

@@ -328,6 +328,8 @@ pub struct Inner {
     /// seat holds while that one has a stream open and is not unseated.
     pub duplicate_duty: bool,
     pub unseated: Option<SenatorName>,
+    /// Who the presence of every committee says is online.
+    pub present: Vec<SenatorName>,
     /// What `/v1/me` says about a Speaker judging roots here.
     pub triaged: bool,
     pub offline: bool,
@@ -1243,8 +1245,8 @@ async fn brief(State(st): St, UrlPath(committee): UrlPath<String>, headers: Head
     Json(Brief::from_events(id, &events)).into_response()
 }
 
-/// `GET .../presence`: no live presence here, only each seat's duty
-/// folded from the committee's events.
+/// `GET .../presence`: who a test says is there ([`Inner::present`]), and each
+/// seat's duty folded from the committee's events.
 async fn presence(
     State(st): St,
     UrlPath(committee): UrlPath<String>,
@@ -1260,9 +1262,42 @@ async fn presence(
         duties.observe(event);
     }
     Json(senate_core::api::PresencePage {
-        agents: Vec::new(),
+        agents: inner
+            .present
+            .iter()
+            .map(|agent| {
+                serde_json::from_value(json!({
+                    "agent": agent, "state": "online", "since": Utc::now(), "since_seq": 0
+                }))
+                .expect("valid fixture")
+            })
+            .collect(),
         head: events.last().map_or(Seq::ZERO, |e| e.seq),
         duties: duties.duties(),
+    })
+    .into_response()
+}
+
+/// `GET .../proposals`: the open ones.
+async fn proposals(
+    State(st): St,
+    UrlPath(committee): UrlPath<CommitteeId>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(r) = auth(&st, &headers) {
+        return r;
+    }
+    let inner = st.inner.lock().unwrap();
+    let events = inner.events.get(committee.as_str());
+    let events = events.map(Vec::as_slice).unwrap_or_default();
+    let mut fold = senate_core::ProposalFold::new();
+    for event in events {
+        fold.observe(event);
+    }
+    Json(senate_core::api::ProposalsPage {
+        head: events.last().map_or(Seq::ZERO, |e| e.seq),
+        proposals: fold.open().map(|p| p.summary()).collect(),
+        committee,
     })
     .into_response()
 }
@@ -1672,6 +1707,7 @@ impl FakeServer {
                 speaker: None,
                 chair: None,
                 unseated: None,
+                present: Vec::new(),
                 triaged: true,
                 offline: false,
                 refuse_read_cursor: false,
@@ -1752,6 +1788,7 @@ impl FakeServer {
             .route("/v1/committees/{committee}/memory", get(memory))
             .route("/v1/committees/{committee}/presence", get(presence))
             .route("/v1/committees/{committee}/threads", get(threads))
+            .route("/v1/committees/{committee}/proposals", get(proposals))
             .route(
                 "/v1/committees/{committee}/checkpoints/latest",
                 get(latest_checkpoint),
@@ -1820,6 +1857,14 @@ impl FakeServer {
             .get(committee)
             .cloned()
             .unwrap_or_default()
+    }
+
+    /// As if all that was said on `committee` so far had been said `days` ago.
+    pub fn age(&self, committee: &str, days: i64) {
+        let mut inner = self.state.inner.lock().unwrap();
+        for event in inner.events.get_mut(committee).into_iter().flatten() {
+            event.ts -= chrono::Duration::days(days);
+        }
     }
 
     pub fn last_event(&self, committee: &str) -> Event {

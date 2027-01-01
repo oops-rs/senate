@@ -287,6 +287,7 @@ async fn headless_secretary_streams_progress_and_continues_its_thread() {
             assert_eq!(thread, seq);
             ipc::Reply::ok(&ipc::ThreadReply {
                 handoff: None,
+                state: None,
                 committee: office(),
                 root,
                 events: events.clone(),
@@ -318,6 +319,7 @@ async fn headless_secretary_streams_progress_and_continues_its_thread() {
             assert!(matches!(request, Request::Thread { thread, .. } if thread == seq));
             ipc::Reply::ok(&ipc::ThreadReply {
                 handoff: None,
+                state: None,
                 committee: office(),
                 root,
                 events: events.clone(),

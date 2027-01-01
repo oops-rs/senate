@@ -68,7 +68,7 @@ struct CommitteeThreadRow: View {
         HStack(spacing: Theme.Space.s) {
             Button { store.openThreadFocus(committee: t.committee, seq: t.root) } label: {
                 HStack(spacing: Theme.Space.s) {
-                    ThreadStateMark(state: t.state, waiting: t.waitsOn != nil || t.escalatedTo != nil)
+                    ThreadStateMark(t)
                         .frame(width: 20)
                     VStack(alignment: .leading, spacing: 2) {
                         Text(verbatim: Mentions.shared.plain(t.title, committee: t.committee))

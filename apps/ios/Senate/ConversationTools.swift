@@ -273,7 +273,7 @@ private struct A2AThreadRow: View {
 
     var body: some View {
         HStack(alignment: .center, spacing: 10) {
-            ThreadStateMark(state: thread.state, waiting: thread.waitsOn != nil)
+            ThreadStateMark(state: thread.state, waiting: thread.waitsOnPerson)
             VStack(alignment: .leading, spacing: 2) {
                 Text(verbatim: Mentions.shared.plain(thread.title, committee: thread.committee))
                     .font(Theme.Fonts.row)

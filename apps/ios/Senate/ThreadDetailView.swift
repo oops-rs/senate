@@ -68,8 +68,9 @@ struct ThreadDetailView: View {
                     actionPills
                 } card: {
                     ComposerCard(text: $reply, placeholder: String(localized: "Reply"),
-                                 enabled: store.canControl && view?.state != "archived",
-                                 caption: view?.state == "archived" ? String(localized: "Closed") : nil,
+                                 // One that closed by itself goes on with a reply.
+                                 enabled: store.canControl && view?.closed != true,
+                                 caption: view?.closed == true ? String(localized: "Closed") : nil,
                                  mentions: ComposerMentions.candidates(
                                      groups: store.state?.groups ?? [], committee: ref.committee,
                                      roster: store.state?.senates.first?.roster.first { $0.committee == ref.committee })) {

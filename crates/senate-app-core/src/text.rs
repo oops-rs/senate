@@ -118,7 +118,7 @@ pub fn stream(locale: Locale, state: Option<&StreamState>, now: DateTime<Utc>) -
 pub fn state(locale: Locale, state: StatusState) -> &'static str {
     match state {
         StatusState::Processing => locale.pick("处理中", "processing"),
-        StatusState::Active => locale.pick("进行中", "active"),
+        StatusState::Active => locale.pick("未关闭", "active"),
         StatusState::Suspended => locale.pick("等待中", "suspended"),
         StatusState::Archived => locale.pick("已归档", "archived"),
     }
